@@ -73,7 +73,7 @@ describe('credential profile draft lifecycle', () => {
     mocks.adminDb = {
       queryOne: vi.fn(async (sql: string) => {
         if (sql.includes('MAX(version_number)')) return { max_version: 4 };
-        if (sql.includes('credential_profile_versions')) return version;
+        if (sql.includes('mapping_profile_versions')) return version;
         return profile;
       }),
       execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }),
@@ -93,7 +93,8 @@ describe('credential profile draft lifecycle', () => {
     expect(response.status).toBe(201);
     expect(await response.json()).toEqual({ credential_profile: profile });
     const [sql, params] = vi.mocked(mocks.adminDb.execute).mock.calls[0];
-    expect(sql).toContain('INSERT INTO credential_profiles');
+    expect(sql).toContain('INSERT INTO mapping_profiles');
+    expect(sql).toContain("VALUES (?, ?, 'credential',");
     expect(params?.[1]).toBe('tenant-1');
     expect(params?.[2]).toBe('EmployeeCard');
     expect(params?.[3]).toBe('Employee card');
@@ -107,7 +108,7 @@ describe('credential profile draft lifecycle', () => {
       { profile_key: 'EmployeeCard' }
     );
     expect(mocks.adminDb.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('WHERE tenant_id = ? AND id = ?'),
+      expect.stringContaining("WHERE tenant_id = ? AND profile_kind = 'credential' AND id = ?"),
       ['tenant-1', expect.any(String)]
     );
   });
@@ -131,7 +132,7 @@ describe('credential profile draft lifecycle', () => {
     expect(response.status).toBe(400);
     expect(await response.json()).toMatchObject({ error: 'invalid_request' });
     expect(mocks.adminDb.queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('WHERE tenant_id = ? AND id = ?'),
+      expect.stringContaining("WHERE tenant_id = ? AND profile_kind = 'credential' AND id = ?"),
       ['tenant-1', 'profile-1']
     );
     expect(mocks.adminDb.execute).not.toHaveBeenCalled();
@@ -146,7 +147,8 @@ describe('credential profile draft lifecycle', () => {
     expect(response.status).toBe(201);
     expect(await response.json()).toEqual({ version });
     const [sql, params] = vi.mocked(mocks.adminDb.execute).mock.calls[0];
-    expect(sql).toContain('INSERT INTO credential_profile_versions');
+    expect(sql).toContain('INSERT INTO mapping_profile_versions');
+    expect(sql).toContain("VALUES (?, ?, 'credential_version',");
     expect(params?.[1]).toBe('tenant-1');
     expect(params?.[2]).toBe('profile-1');
     expect(params?.[3]).toBe(5);

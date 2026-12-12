@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -10,17 +10,13 @@ const KEY = '22'.repeat(32);
 let db: DatabaseSync;
 let store: TenantBackupRestoreHoldStore;
 
-function migration(name: string): string {
-  return readRenderedMigrationSql(
-    new URL(`../../../../../../migrations/admin/d1/`, import.meta.url),
-    `${name}`
-  );
-}
-
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const name of ['001_0_5_0_admin_baseline.sql']) db.exec(migration(name));
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   db.prepare(
     `INSERT INTO tenant_backup_operations
      (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,
@@ -64,7 +60,11 @@ describe('tenant backup restored hold store', () => {
     expect(await store.summaries('tenant-a', 'operation-a')).toEqual([
       { datasetId: 'core.plugin_hook_outbox', reason: 'source_outbox', count: 1 },
     ]);
-    const row = db.prepare('SELECT payload_encrypted FROM tenant_backup_restored_holds').get() as {
+    const row = db
+      .prepare(
+        "SELECT payload_text AS payload_encrypted FROM tenant_backup_artifacts WHERE artifact_kind='restored_hold'"
+      )
+      .get() as {
       payload_encrypted: string;
     };
     expect(row.payload_encrypted).toMatch(/^enc:v1:gcm:/);
@@ -76,9 +76,14 @@ describe('tenant backup restored hold store', () => {
     await expect(
       store.write({ ...input, rowJson: JSON.stringify({ changed: ['text', 'yes'] }), now: 201 })
     ).rejects.toThrow('backup_restore_hold_conflict');
-    expect(() =>
-      db.prepare("DELETE FROM tenant_backup_restored_holds WHERE operation_id='operation-a'").run()
-    ).toThrow('backup_restored_hold_immutable');
+    db.prepare(
+      "UPDATE tenant_backup_artifacts SET sub_key='tampered' WHERE artifact_kind='restored_hold' AND operation_id='operation-a'"
+    ).run();
+    await expect(store.verify(input)).rejects.toThrow('backup_restore_hold_conflict');
+    db.prepare(
+      "DELETE FROM tenant_backup_artifacts WHERE artifact_kind='restored_hold' AND operation_id='operation-a'"
+    ).run();
+    await expect(store.verify(input)).rejects.toThrow('backup_restore_hold_conflict');
   });
 
   const witness: GuestCurrentDenyWitness = {
@@ -132,8 +137,8 @@ describe('tenant backup restored hold store', () => {
     ]);
     const stored = db
       .prepare(
-        `SELECT payload_encrypted FROM tenant_backup_restored_holds
-      WHERE dataset_id='internal.guest_current_deny_authority'`
+        `SELECT payload_text AS payload_encrypted FROM tenant_backup_artifacts
+      WHERE artifact_kind='restored_hold' AND dataset_id='internal.guest_current_deny_authority'`
       )
       .get() as { payload_encrypted: string };
     expect(stored.payload_encrypted).toMatch(/^enc:v1:gcm:/);

@@ -13,6 +13,25 @@ const SAFE_KIND = /^[a-z][a-z0-9._:-]{0,127}$/u;
 const SAFE_IDEMPOTENCY_KEY = /^[\x21-\x7e]{1,256}$/u;
 const SAFE_KEY_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const BASE64URL = /^[A-Za-z0-9_-]+$/u;
+const SAFE_PROVIDER_JSON_CHARS =
+  'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-",[] ';
+
+function intentActiveProviderParamEquals(tableName: string): string {
+  const ids = `${tableName}.provider_installation_ids_json`;
+  const idx = `${tableName}.active_provider_index`;
+  const prefix = `RTRIM(REPLACE(',' || SUBSTR(${ids}, 2, LENGTH(${ids}) - 2) || ',', ',"' || target_arg.target || '",', '#,'), '${SAFE_PROVIDER_JSON_CHARS}')`;
+  return `EXISTS (
+    SELECT 1
+      FROM (SELECT CAST(? AS TEXT) AS target) AS target_arg
+     WHERE target_arg.target IS NOT NULL
+       AND LENGTH(${ids}) >= 4
+       AND SUBSTR(${ids}, 1, 1) = '['
+       AND SUBSTR(${ids}, LENGTH(${ids}), 1) = ']'
+       AND RTRIM(${ids}, '${SAFE_PROVIDER_JSON_CHARS}') = ''
+       AND ${prefix} LIKE '%#'
+       AND LENGTH(${prefix}) - LENGTH(REPLACE(${prefix}, ',', '')) = ${idx}
+  )`;
+}
 
 interface NotificationIntentRow {
   intent_id: string;
@@ -487,10 +506,7 @@ export class D1NotificationIntentDeliveryStore {
                 delivery_status = 'provider_accepted', delivery_status_updated_at = ?,
                 attempt_count = attempt_count + 1, last_error_code = NULL, updated_at = ?
           WHERE intent_id = ? AND tenant_id = ?
-            AND json_extract(
-              provider_installation_ids_json,
-              '$[' || active_provider_index || ']'
-            ) = ?
+            AND ${intentActiveProviderParamEquals('notification_delivery_intents')}
             AND state = 'pending'`
       )
       .bind(
@@ -507,16 +523,26 @@ export class D1NotificationIntentDeliveryStore {
     if ((result.meta.changes ?? 0) === 1) return;
     const reflected = await primary(this.db)
       .prepare(
-        `SELECT state FROM notification_delivery_intents
-          WHERE intent_id = ? AND tenant_id = ?
-            AND json_extract(
-              provider_installation_ids_json,
-              '$[' || active_provider_index || ']'
-            ) = ?`
+        `SELECT intent_id, tenant_id, plugin_installation_id,
+                provider_installation_ids_json, active_provider_index, provider_started_at,
+                channel, notification_kind, payload_version, payload_key_id,
+                payload_envelope_json, idempotency_key, state, expires_at
+           FROM notification_delivery_intents
+          WHERE intent_id = ? AND tenant_id = ?`
       )
-      .bind(input.intentId, input.tenantId, input.pluginInstallationId)
-      .first<{ state: string }>();
-    if (reflected?.state !== 'delivered') throw new Error('notification_intent_completion_stale');
+      .bind(input.intentId, input.tenantId)
+      .first<NotificationIntentRow>();
+    let reflectedProvider: string | null = null;
+    if (reflected) {
+      try {
+        reflectedProvider = activeProvider(reflected);
+      } catch {
+        reflectedProvider = null;
+      }
+    }
+    if (reflected?.state !== 'delivered' || reflectedProvider !== input.pluginInstallationId) {
+      throw new Error('notification_intent_completion_stale');
+    }
   }
 
   async failPermanent(input: {
@@ -540,10 +566,7 @@ export class D1NotificationIntentDeliveryStore {
             SET state = 'dead_letter', payload_key_id = NULL, payload_envelope_json = NULL,
                 dead_lettered_at = ?, updated_at = ?
           WHERE intent_id = ? AND tenant_id = ?
-            AND json_extract(
-              provider_installation_ids_json,
-              '$[' || active_provider_index || ']'
-            ) = ?
+            AND ${intentActiveProviderParamEquals('notification_delivery_intents')}
             AND state = 'pending'`
       )
       .bind(input.now, input.now, input.intentId, input.tenantId, input.pluginInstallationId)
@@ -551,16 +574,26 @@ export class D1NotificationIntentDeliveryStore {
     if ((result.meta.changes ?? 0) === 1) return;
     const reflected = await primary(this.db)
       .prepare(
-        `SELECT state FROM notification_delivery_intents
-          WHERE intent_id = ? AND tenant_id = ?
-            AND json_extract(
-              provider_installation_ids_json,
-              '$[' || active_provider_index || ']'
-            ) = ?`
+        `SELECT intent_id, tenant_id, plugin_installation_id,
+                provider_installation_ids_json, active_provider_index, provider_started_at,
+                channel, notification_kind, payload_version, payload_key_id,
+                payload_envelope_json, idempotency_key, state, expires_at
+           FROM notification_delivery_intents
+          WHERE intent_id = ? AND tenant_id = ?`
       )
-      .bind(input.intentId, input.tenantId, input.pluginInstallationId)
-      .first<{ state: string }>();
-    if (reflected?.state !== 'dead_letter') throw new Error('notification_intent_failure_stale');
+      .bind(input.intentId, input.tenantId)
+      .first<NotificationIntentRow>();
+    let reflectedProvider: string | null = null;
+    if (reflected) {
+      try {
+        reflectedProvider = activeProvider(reflected);
+      } catch {
+        reflectedProvider = null;
+      }
+    }
+    if (reflected?.state !== 'dead_letter' || reflectedProvider !== input.pluginInstallationId) {
+      throw new Error('notification_intent_failure_stale');
+    }
   }
 
   private async wipePending(

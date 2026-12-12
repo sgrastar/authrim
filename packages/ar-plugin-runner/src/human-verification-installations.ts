@@ -1,6 +1,13 @@
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import type { PluginEncryptionKeyring } from './encryption-keyring';
 import { D1PluginConfigStore } from './config-store';
+import { pluginPolicyInstallationId } from './external-gate';
+import {
+  parseJsonObject,
+  upsertEgressRuleJson,
+  upsertHookPolicyJson,
+  type StoredHumanVerificationConfig,
+} from './schema-json';
 import {
   HUMAN_VERIFICATION_HOSTNAME_PATTERN,
   HUMAN_VERIFICATION_LIMITS,
@@ -8,8 +15,6 @@ import {
 } from '@authrim/ar-lib-core';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
-// The configuration limits are shared with the settings API and the admin guards
-// (ar-lib-core human-verification-policy.ts), so what they call usable the runner accepts.
 const SAFE_HOST = HUMAN_VERIFICATION_HOSTNAME_PATTERN;
 
 const PROVIDERS = {
@@ -79,15 +84,12 @@ interface InstallationRow {
   script_name: string | null;
   state: string;
   config_version: number | string;
+  human_verification_json: string;
 }
 
-interface ConfigRow {
-  provider: string;
-  site_key: string;
-  expected_hostname: string | null;
-  widget_mode: string;
-  score_threshold: number | string;
-  config_fingerprint: string;
+interface PolicyRecordRow {
+  hook_policies_json: string;
+  egress_allowed_hosts_json: string;
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -193,60 +195,95 @@ export class D1HumanVerificationInstallationStore {
       throw new Error('plugin_human_verification_now_invalid');
     }
     const session = primary(this.db);
+    const policyId = pluginPolicyInstallationId(input.pluginId);
+    const existingPolicy = await session
+      .prepare(
+        `SELECT hook_policies_json, egress_allowed_hosts_json
+           FROM plugin_installations
+          WHERE installation_id = ? AND record_kind = 'plugin_policy'`
+      )
+      .bind(policyId)
+      .first<PolicyRecordRow>();
+    const hookPoliciesJson = upsertHookPolicyJson(
+      existingPolicy?.hook_policies_json,
+      {
+        capability: 'human_verification.verify',
+        timeout_ms: 10_000,
+        failure_policy: 'fail_closed',
+        max_attempts: 1,
+        async_retry_budget_seconds: 60,
+        circuit_breaker_threshold: 5,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: now,
+      },
+      'plugin_human_verification_reflection_invalid'
+    );
+    const egressJson = upsertEgressRuleJson(
+      existingPolicy?.egress_allowed_hosts_json,
+      {
+        rule_id: 'siteverify',
+        match_kind: 'exact',
+        host_pattern: provider.host,
+        created_at: now,
+      },
+      'plugin_human_verification_reflection_invalid'
+    );
     await session.batch([
       session
         .prepare(
-          `INSERT INTO plugin_runner_installations (
-             installation_id, tenant_id, plugin_id, backend_kind, script_name,
+          `INSERT INTO plugin_installations (
+             installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
              state, config_version, platform_concurrency_cap,
-             platform_rate_per_minute, created_at, updated_at
-           ) VALUES (?, ?, ?, 'in_process', NULL, 'disabled', 1, 8, 120, ?, ?)
-           ON CONFLICT(installation_id) DO UPDATE SET updated_at = excluded.updated_at
-           WHERE plugin_runner_installations.tenant_id = excluded.tenant_id
-             AND plugin_runner_installations.plugin_id = excluded.plugin_id
-             AND plugin_runner_installations.backend_kind = 'in_process'
-             AND plugin_runner_installations.script_name IS NULL`
-        )
-        .bind(input.installationId, input.tenantId, input.pluginId, now, now),
-      session
-        .prepare(
-          `INSERT INTO plugin_runner_hook_policies (
-             plugin_id, capability, timeout_ms, failure_policy, max_attempts,
-             async_retry_budget_seconds, circuit_breaker_threshold,
-             circuit_breaker_cooldown_seconds, updated_at
-           ) SELECT ?, 'human_verification.verify', 10000, 'fail_closed', 1, 60, 5, 60, ?
-            WHERE EXISTS (
-              SELECT 1 FROM plugin_runner_installations
-               WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
-                 AND backend_kind = 'in_process' AND script_name IS NULL
-            )
-           ON CONFLICT(plugin_id, capability) DO UPDATE SET
-             timeout_ms = excluded.timeout_ms,
-             failure_policy = excluded.failure_policy,
-             max_attempts = excluded.max_attempts,
-             async_retry_budget_seconds = excluded.async_retry_budget_seconds,
-             circuit_breaker_threshold = excluded.circuit_breaker_threshold,
-             circuit_breaker_cooldown_seconds = excluded.circuit_breaker_cooldown_seconds,
-             updated_at = excluded.updated_at`
-        )
-        .bind(input.pluginId, now, input.installationId, input.tenantId, input.pluginId),
-      session
-        .prepare(
-          `INSERT INTO plugin_runner_egress_allowed_hosts (
-             plugin_id, rule_id, match_kind, host_pattern, created_at
-           ) SELECT ?, 'siteverify', 'exact', ?, ?
-            WHERE EXISTS (
-              SELECT 1 FROM plugin_runner_installations
-               WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
-                 AND backend_kind = 'in_process' AND script_name IS NULL
-            )
-           ON CONFLICT(plugin_id, rule_id) DO UPDATE SET
-             match_kind = excluded.match_kind,
-             host_pattern = excluded.host_pattern`
+             platform_rate_per_minute, hook_policies_json, egress_allowed_hosts_json,
+             created_at, updated_at
+           ) VALUES (?, 'installation', ?, ?, 'in_process', NULL, 'disabled', 1, 8, 120, ?, ?, ?, ?)
+           ON CONFLICT(installation_id) DO UPDATE SET
+             hook_policies_json = excluded.hook_policies_json,
+             egress_allowed_hosts_json = excluded.egress_allowed_hosts_json,
+             updated_at = excluded.updated_at
+           WHERE plugin_installations.record_kind = 'installation'
+             AND plugin_installations.tenant_id = excluded.tenant_id
+             AND plugin_installations.plugin_id = excluded.plugin_id
+             AND plugin_installations.backend_kind = 'in_process'
+             AND plugin_installations.script_name IS NULL`
         )
         .bind(
+          input.installationId,
+          input.tenantId,
           input.pluginId,
-          provider.host,
+          hookPoliciesJson,
+          egressJson,
+          now,
+          now
+        ),
+      session
+        .prepare(
+          `INSERT INTO plugin_installations (
+             installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+             state, config_version, hook_policies_json, egress_allowed_hosts_json,
+             created_at, updated_at
+           )
+           SELECT ?, 'plugin_policy', '__platform__', ?, 'in_process', NULL,
+                  'enabled', 1, ?, ?, ?, ?
+            WHERE EXISTS (
+              SELECT 1 FROM plugin_installations
+               WHERE installation_id = ? AND record_kind = 'installation'
+                 AND tenant_id = ? AND plugin_id = ?
+                 AND backend_kind = 'in_process' AND script_name IS NULL
+            )
+           ON CONFLICT(installation_id) DO UPDATE SET
+             hook_policies_json = excluded.hook_policies_json,
+             egress_allowed_hosts_json = excluded.egress_allowed_hosts_json,
+             updated_at = excluded.updated_at
+           WHERE plugin_installations.record_kind = 'plugin_policy'
+             AND plugin_installations.plugin_id = excluded.plugin_id`
+        )
+        .bind(
+          policyId,
+          input.pluginId,
+          hookPoliciesJson,
+          egressJson,
+          now,
           now,
           input.installationId,
           input.tenantId,
@@ -257,8 +294,9 @@ export class D1HumanVerificationInstallationStore {
     if (!input.enabled) {
       const disabled = await session
         .prepare(
-          `UPDATE plugin_runner_installations SET state = 'disabled', updated_at = ?
-            WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?`
+          `UPDATE plugin_installations SET state = 'disabled', updated_at = ?
+            WHERE installation_id = ? AND record_kind = 'installation'
+              AND tenant_id = ? AND plugin_id = ?`
         )
         .bind(now, input.installationId, input.tenantId, input.pluginId)
         .run();
@@ -272,8 +310,10 @@ export class D1HumanVerificationInstallationStore {
     const config = normalizeConfig(input);
     const priorMutation = await session
       .prepare(
-        `SELECT target_config_version FROM plugin_runner_config_mutations
-          WHERE operation_id = ? AND installation_id = ? AND tenant_id = ?`
+        `SELECT config_version AS target_config_version
+           FROM plugin_encrypted_configs
+          WHERE record_kind = 'mutation'
+            AND operation_id = ? AND installation_id = ? AND tenant_id = ?`
       )
       .bind(input.operationId, input.installationId, input.tenantId)
       .first<{ target_config_version: number | string }>();
@@ -299,36 +339,48 @@ export class D1HumanVerificationInstallationStore {
         config.scoreThreshold,
       ])
     );
-    await session
-      .prepare(
-        `INSERT INTO plugin_runner_human_verification_configs (
-           installation_id, config_version, provider, site_key, expected_hostname,
-           widget_mode, score_threshold, config_fingerprint, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(installation_id, config_version) DO NOTHING`
-      )
-      .bind(
-        input.installationId,
-        targetVersion,
-        config.provider.provider,
-        config.siteKey,
-        config.expectedHostname,
-        config.widgetMode,
-        config.scoreThreshold,
-        fingerprint,
-        now,
-        now
-      )
-      .run();
-    const reflectedConfig = await session
-      .prepare(
-        `SELECT provider, site_key, expected_hostname, widget_mode, score_threshold,
-                config_fingerprint
-           FROM plugin_runner_human_verification_configs
-          WHERE installation_id = ? AND config_version = ?`
-      )
-      .bind(input.installationId, targetVersion)
-      .first<ConfigRow>();
+    const existingConfigs = parseJsonObject<Record<string, StoredHumanVerificationConfig>>(
+      installation.human_verification_json,
+      'plugin_human_verification_config_conflict'
+    );
+    if (!Object.hasOwn(existingConfigs, String(targetVersion))) {
+      const nextConfigs: Record<string, StoredHumanVerificationConfig> = {
+        ...existingConfigs,
+        [String(targetVersion)]: {
+          provider: config.provider.provider,
+          site_key: config.siteKey,
+          expected_hostname: config.expectedHostname,
+          widget_mode: config.widgetMode as WidgetMode,
+          score_threshold: config.scoreThreshold,
+          config_fingerprint: fingerprint,
+          created_at: now,
+          updated_at: now,
+        },
+      };
+      await session
+        .prepare(
+          `UPDATE plugin_installations
+              SET human_verification_json = ?, updated_at = ?
+            WHERE installation_id = ? AND record_kind = 'installation'
+              AND tenant_id = ? AND plugin_id = ?
+              AND human_verification_json = ?`
+        )
+        .bind(
+          JSON.stringify(nextConfigs),
+          now,
+          input.installationId,
+          input.tenantId,
+          input.pluginId,
+          installation.human_verification_json
+        )
+        .run();
+    }
+    const afterConfigWrite = await this.reflectInstallation(session, input);
+    const reflectedMap = parseJsonObject<Record<string, StoredHumanVerificationConfig>>(
+      afterConfigWrite.human_verification_json,
+      'plugin_human_verification_config_conflict'
+    );
+    const reflectedConfig = reflectedMap[String(targetVersion)];
     if (
       !reflectedConfig ||
       reflectedConfig.provider !== config.provider.provider ||
@@ -366,8 +418,9 @@ export class D1HumanVerificationInstallationStore {
     }
     const enabled = await session
       .prepare(
-        `UPDATE plugin_runner_installations SET state = 'enabled', updated_at = ?
-          WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
+        `UPDATE plugin_installations SET state = 'enabled', updated_at = ?
+          WHERE installation_id = ? AND record_kind = 'installation'
+            AND tenant_id = ? AND plugin_id = ?
             AND config_version = ?`
       )
       .bind(now, input.installationId, input.tenantId, input.pluginId, targetVersion)
@@ -386,9 +439,10 @@ export class D1HumanVerificationInstallationStore {
     const row = await session
       .prepare(
         `SELECT installation_id, tenant_id, plugin_id, backend_kind, script_name,
-                state, config_version
-           FROM plugin_runner_installations
-          WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?`
+                state, config_version, human_verification_json
+           FROM plugin_installations
+          WHERE installation_id = ? AND record_kind = 'installation'
+            AND tenant_id = ? AND plugin_id = ?`
       )
       .bind(input.installationId, input.tenantId, input.pluginId)
       .first<InstallationRow>();

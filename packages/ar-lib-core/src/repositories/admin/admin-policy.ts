@@ -101,6 +101,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
       softDelete: false,
       allowedFields: [
         'tenant_id',
+        'policy_kind',
         'name',
         'display_name',
         'description',
@@ -141,10 +142,10 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
 
     const sql = `
       INSERT INTO admin_policies (
-        id, tenant_id, name, display_name, description,
+        id, tenant_id, policy_kind, name, display_name, description,
         effect, priority, resource_pattern, actions_json, conditions_json,
         is_active, is_system, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, 'access_policy', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
@@ -172,7 +173,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
    */
   async getPolicy(id: string): Promise<AdminPolicy | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_policies WHERE id = ?',
+      "SELECT * FROM admin_policies WHERE id = ? AND policy_kind = 'access_policy'",
       [id]
     );
     return row ? this.rowToPolicy(row) : null;
@@ -183,7 +184,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
    */
   async getPolicyByName(tenantId: string, name: string): Promise<AdminPolicy | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_policies WHERE tenant_id = ? AND name = ?',
+      "SELECT * FROM admin_policies WHERE tenant_id = ? AND policy_kind = 'access_policy' AND name = ?",
       [tenantId, name]
     );
     return row ? this.rowToPolicy(row) : null;
@@ -201,8 +202,9 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
       offset?: number;
     }
   ): Promise<{ policies: AdminPolicy[]; total: number }> {
-    let countSql = 'SELECT COUNT(*) as count FROM admin_policies WHERE tenant_id = ?';
-    let sql = 'SELECT * FROM admin_policies WHERE tenant_id = ?';
+    let countSql =
+      "SELECT COUNT(*) as count FROM admin_policies WHERE tenant_id = ? AND policy_kind = 'access_policy'";
+    let sql = "SELECT * FROM admin_policies WHERE tenant_id = ? AND policy_kind = 'access_policy'";
     const params: unknown[] = [tenantId];
 
     if (options?.activeOnly) {
@@ -218,11 +220,11 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
 
     sql += ' ORDER BY priority DESC, created_at DESC';
 
-    const countResult = await this.adapter.queryOne<{ count: number }>(
+    const countResult = await this.adapter.queryOne<{ count: number | string }>(
       countSql,
       params.slice(0, params.length)
     );
-    const total = countResult?.count ?? 0;
+    const total = Number(countResult?.count ?? 0);
 
     if (options?.limit) {
       sql += ' LIMIT ?';
@@ -251,7 +253,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
     // (More complex pattern matching would require SQL GLOB or LIKE)
     const rows = await this.adapter.query<Record<string, unknown>>(
       `SELECT * FROM admin_policies
-       WHERE tenant_id = ? AND is_active = 1
+       WHERE tenant_id = ? AND policy_kind = 'access_policy' AND is_active = 1
        ORDER BY priority DESC`,
       [tenantId]
     );
@@ -314,7 +316,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
     params.push(id);
 
     await this.adapter.execute(
-      `UPDATE admin_policies SET ${setClauses.join(', ')} WHERE id = ?`,
+      `UPDATE admin_policies SET ${setClauses.join(', ')} WHERE id = ? AND policy_kind = 'access_policy'`,
       params
     );
 
@@ -327,7 +329,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
   async setActive(id: string, isActive: boolean): Promise<boolean> {
     const now = getCurrentTimestamp();
     const result = await this.adapter.execute(
-      'UPDATE admin_policies SET is_active = ?, updated_at = ? WHERE id = ? AND is_system = 0',
+      "UPDATE admin_policies SET is_active = ?, updated_at = ? WHERE id = ? AND policy_kind = 'access_policy' AND is_system = 0",
       [isActive ? 1 : 0, now, id]
     );
     return result.rowsAffected > 0;
@@ -338,7 +340,7 @@ export class AdminPolicyRepository extends BaseRepository<AdminPolicyEntity> {
    */
   async deletePolicy(id: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      'DELETE FROM admin_policies WHERE id = ? AND is_system = 0',
+      "DELETE FROM admin_policies WHERE id = ? AND policy_kind = 'access_policy' AND is_system = 0",
       [id]
     );
     return result.rowsAffected > 0;

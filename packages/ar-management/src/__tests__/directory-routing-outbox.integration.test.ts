@@ -1,5 +1,5 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -205,27 +205,25 @@ describe('directory routing outbox processor', () => {
   beforeEach(async () => {
     tenantDatabase = new DatabaseSync(':memory:');
     lookupDatabase = new DatabaseSync(':memory:');
-    tenantDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
+    tenantDatabase.exec('PRAGMA foreign_keys = ON');
     tenantDatabase.exec(
       `INSERT INTO identity_subjects (id, tenant_id, subject_type, lifecycle_state, created_at, updated_at)
        VALUES ('subject:user-a', 'tenant-a', 'person', 'active', ${NOW}, ${NOW});
        INSERT INTO identity_accounts (
-         id, tenant_id, legacy_user_id, account_type, lifecycle_state,
+         id, tenant_id, user_id, account_type, lifecycle_state,
          primary_subject_id, created_at, updated_at
        ) VALUES (
          'account:user-a', 'tenant-a', 'user-a', 'end_user', 'active',
          'subject:user-a', ${NOW}, ${NOW}
        );`
     );
-    lookupDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookupDatabase.exec(sql);
+    }
+    lookupDatabase.exec('PRAGMA foreign_keys = ON');
     tenant = new SqliteD1(tenantDatabase);
     lookup = new SqliteD1(lookupDatabase);
     value = await publication();
@@ -307,11 +305,11 @@ describe('directory routing outbox processor', () => {
     if (!email) throw new Error('missing_test_email_index');
     lookupDatabase
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, lease_expires_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'email_exact', ?, ?, ?, 'account:user-a',
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, lease_expires_at, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'email_exact', ?, ?, ?, '', 'account:user-a',
                    'reserved', 'operation-account-a', ?, ?, ?)`
       )
       .run(
@@ -742,7 +740,7 @@ describe('directory routing outbox processor', () => {
          id, tenant_id, subject_type, lifecycle_state, created_at, updated_at
        ) VALUES ('subject:user-b', 'tenant-a', 'person', 'active', ${NOW}, ${NOW});
        INSERT INTO identity_accounts (
-         id, tenant_id, legacy_user_id, account_type, lifecycle_state,
+         id, tenant_id, user_id, account_type, lifecycle_state,
          primary_subject_id, created_at, updated_at
        ) VALUES (
          'account:user-b', 'tenant-a', 'user-b', 'end_user', 'active',
@@ -832,7 +830,7 @@ describe('directory routing outbox processor', () => {
     tenantDatabase
       .prepare(
         `INSERT INTO identity_accounts (
-           id, tenant_id, legacy_user_id, account_type, lifecycle_state,
+           id, tenant_id, user_id, account_type, lifecycle_state,
            primary_subject_id, created_at, updated_at
          ) VALUES (?, ?, ?, 'end_user', 'active', ?, ?, ?)`
       )
@@ -936,11 +934,11 @@ describe('directory routing outbox processor', () => {
     };
     lookupDatabase
       .prepare(
-        `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, lease_expires_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'external_subject', ?, ?, ?, 'account:user-a',
+        `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, lease_expires_at, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', ?, ?, ?, '', 'account:user-a',
                    'reserved', ?, ?, ?, ?)`
       )
       .run(

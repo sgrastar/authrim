@@ -22,10 +22,14 @@ import {
 } from './log-iceberg-config';
 import { validateLogIcebergTable, type LogIcebergCatalogEnv } from './log-iceberg-catalog';
 import { createLogIcebergWritePort, logIcebergMutationScope } from './log-iceberg-runtime';
-import { logIcebergDigest } from './log-iceberg-store';
+import { logIcebergDigest, logIcebergEventReceiptId } from './log-iceberg-store';
 import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
   logIcebergRetentionScopeId,
   LOG_ICEBERG_PURGE_CUTOFF,
+  parseLogIcebergRetentionJobConfig,
+  type LogIcebergRetentionJobConfig,
 } from './log-iceberg-retention-scope';
 import { prepareLogIcebergStreamObservations } from './log-iceberg-subject-erasure';
 import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
@@ -37,6 +41,7 @@ import {
 } from './log-iceberg-physical-erasure';
 import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
+import type { PreparedStatement } from '../db/adapter';
 
 interface Scope {
   tenantId: string;
@@ -45,6 +50,8 @@ interface Scope {
 }
 interface Job {
   id: string;
+  table_uuid: string;
+  storage_generation: string;
   tenant_id: string;
   tenant_key: string;
   source_dataset: string;
@@ -55,6 +62,17 @@ interface Job {
   scan_cursor_json: string | null;
   mutation_receipt_json: string | null;
   mutation_history_json: string;
+}
+interface RawRetentionJobRow {
+  id: string;
+  tenant_id: string;
+  tenant_key: string | null;
+  status: string;
+  purge_state: string;
+  config: string | null;
+  cursor_json: string | null;
+  steps_json: string | null;
+  result: string | null;
 }
 interface Receipt {
   version: 1;
@@ -91,14 +109,59 @@ function history(job: Job): string[] {
 function purging(job: Pick<Job, 'cutoff' | 'purge_state'>): boolean {
   return job.purge_state === 'requested' && job.cutoff === LOG_ICEBERG_PURGE_CUTOFF;
 }
+function jobConfigJson(
+  job: Pick<Job, 'table_uuid' | 'storage_generation' | 'source_dataset' | 'cutoff' | 'snapshot_id'>,
+  overrides: Partial<Pick<LogIcebergRetentionJobConfig, 'cutoff' | 'snapshot_id'>> = {}
+): string {
+  return encodeLogIcebergRetentionJobConfig({
+    table_uuid: job.table_uuid,
+    storage_generation: job.storage_generation,
+    source_dataset: job.source_dataset,
+    cutoff: overrides.cutoff !== undefined ? overrides.cutoff : job.cutoff,
+    snapshot_id: overrides.snapshot_id !== undefined ? overrides.snapshot_id : job.snapshot_id,
+  });
+}
+async function readDbClock(admin: DatabaseAdapter): Promise<number> {
+  const clock = await admin.queryOne<{ now: number }>(`SELECT ${LOG_ICEBERG_DB_NOW} AS now`, [], {
+    consistencyClass: 'primary_required',
+  });
+  const value = Number(clock?.now);
+  if (!Number.isSafeInteger(value) || value < 0)
+    throw new Error('log_iceberg_retention_clock_invalid');
+  return value;
+}
 async function load(admin: DatabaseAdapter, id: string): Promise<Job> {
-  const row = await admin.queryOne<Job>(
-    'SELECT * FROM log_iceberg_retention_jobs WHERE id=?',
+  const row = await admin.queryOne<RawRetentionJobRow>(
+    `SELECT id,tenant_id,tenant_key,status,purge_state,config,cursor_json,steps_json,result FROM admin_jobs WHERE job_type='log_iceberg_retention' AND id=?`,
     [id],
     { consistencyClass: 'primary_required' }
   );
   if (!row) throw new Error('log_iceberg_retention_job_missing');
-  return row;
+  const cfg = parseLogIcebergRetentionJobConfig(row.config);
+  if (
+    !cfg ||
+    typeof row.tenant_key !== 'string' ||
+    (row.status !== 'pending' && row.status !== 'sweeping' && row.status !== 'completed') ||
+    (row.purge_state !== 'none' &&
+      row.purge_state !== 'requested' &&
+      row.purge_state !== 'completed')
+  )
+    throw new Error('log_iceberg_retention_identity_changed');
+  return {
+    id: row.id,
+    table_uuid: cfg.table_uuid,
+    storage_generation: cfg.storage_generation,
+    tenant_id: row.tenant_id,
+    tenant_key: row.tenant_key,
+    source_dataset: cfg.source_dataset,
+    cutoff: cfg.cutoff,
+    purge_state: row.purge_state,
+    state: row.status,
+    snapshot_id: cfg.snapshot_id,
+    scan_cursor_json: row.cursor_json,
+    mutation_receipt_json: row.result,
+    mutation_history_json: row.steps_json ?? '[]',
+  };
 }
 async function save(
   admin: DatabaseAdapter,
@@ -110,7 +173,7 @@ async function save(
   if (new TextEncoder().encode(text).length > 512 * 1024)
     throw new Error('log_iceberg_retention_receipt_budget');
   await admin.execute(
-    `UPDATE log_iceberg_retention_jobs SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+    `UPDATE admin_jobs SET status='sweeping',result=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
     [text, id, ...lease.params]
   );
   await lease.assert();
@@ -122,52 +185,60 @@ async function localExpired(
 ): Promise<number> {
   const rows = await admin.query<{
     id: string;
-    payload_hmac: string;
-    expires_at: number;
+    payload_hmac: string | null;
+    expires_at: number | null;
     batch_id: string | null;
   }>(
-    `SELECT id,payload_hmac,expires_at,batch_id FROM log_iceberg_records WHERE tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) ORDER BY id LIMIT 32`,
+    `SELECT id,payload_hmac,expires_at,batch_id FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) ORDER BY id LIMIT 32`,
     [job.tenant_id, job.source_dataset, purging(job) ? 1 : 0, job.cutoff],
     { consistencyClass: 'primary_required' }
   );
   if (!rows.length) return 0;
-  const ids = JSON.stringify(rows.map((r) => r.id)),
-    batches = JSON.stringify([...new Set(rows.flatMap((r) => (r.batch_id ? [r.batch_id] : [])))]);
-  await admin.batch([
-    {
-      sql: `INSERT INTO log_iceberg_event_receipts(id,tenant_id,source_dataset,payload_hmac,expires_at,state,created_at) SELECT json_extract(value,'$.id'),?,?,json_extract(value,'$.payload_hmac'),json_extract(value,'$.expires_at'),'erased',${LOG_ICEBERG_DB_NOW} FROM json_each(?) WHERE ${lease.predicate} ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_event_receipts.tenant_id=excluded.tenant_id AND log_iceberg_event_receipts.source_dataset=excluded.source_dataset AND log_iceberg_event_receipts.payload_hmac=excluded.payload_hmac AND log_iceberg_event_receipts.expires_at IS excluded.expires_at THEN 'erased' ELSE NULL END`,
-      params: [job.tenant_id, job.source_dataset, JSON.stringify(rows), ...lease.params],
-    },
-    {
-      sql: `UPDATE log_iceberg_export_batches SET state='done',last_error_code=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
-      params: [
-        'log_iceberg_retention_' + job.id,
-        batches,
-        job.tenant_id,
-        job.source_dataset,
-        ...lease.params,
-      ],
-    },
-    {
-      sql: `UPDATE log_iceberg_records SET batch_id=NULL WHERE batch_id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
-      params: [batches, job.tenant_id, job.source_dataset, ...lease.params],
-    },
-    {
-      sql: `DELETE FROM log_iceberg_record_parts WHERE record_id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND ${lease.predicate}`,
-      params: [ids, job.tenant_id, ...lease.params],
-    },
-    {
-      sql: `DELETE FROM log_iceberg_records WHERE id IN(SELECT value FROM json_each(?)) AND tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) AND ${lease.predicate}`,
-      params: [
-        ids,
-        job.tenant_id,
-        job.source_dataset,
-        purging(job) ? 1 : 0,
-        job.cutoff,
-        ...lease.params,
-      ],
-    },
-  ]);
+  const ids = rows.map((r) => r.id);
+  const batches = [...new Set(rows.flatMap((r) => (r.batch_id ? [r.batch_id] : [])))];
+  const statements: PreparedStatement[] = rows.map((r) => ({
+    sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at) SELECT ?,'event_receipt',?,?,?,'erased',${LOG_ICEBERG_DB_NOW},?,?,${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate} ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_records.record_kind='event_receipt' AND log_iceberg_records.tenant_id=excluded.tenant_id AND log_iceberg_records.source_dataset=excluded.source_dataset AND log_iceberg_records.payload_hmac=excluded.payload_hmac AND (log_iceberg_records.expires_at=excluded.expires_at OR (log_iceberg_records.expires_at IS NULL AND excluded.expires_at IS NULL)) THEN 'erased' ELSE NULL END`,
+    params: [
+      logIcebergEventReceiptId(r.id),
+      job.tenant_id,
+      job.source_dataset,
+      r.id,
+      r.expires_at,
+      r.payload_hmac,
+      ...lease.params,
+    ],
+  }));
+  if (batches.length > 0) {
+    const batchPlaceholders = batches.map(() => '?').join(',');
+    statements.push(
+      {
+        sql: `UPDATE log_object_catalog SET status='done',last_error_code=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+        params: [
+          'log_iceberg_retention_' + job.id,
+          ...batches,
+          job.tenant_id,
+          job.source_dataset,
+          ...lease.params,
+        ],
+      },
+      {
+        sql: `UPDATE log_iceberg_records SET batch_id=NULL WHERE record_kind='record' AND batch_id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+        params: [...batches, job.tenant_id, job.source_dataset, ...lease.params],
+      }
+    );
+  }
+  statements.push({
+    sql: `DELETE FROM log_iceberg_records WHERE record_kind='record' AND id IN(${ids.map(() => '?').join(',')}) AND tenant_id=? AND source_dataset=? AND (?=1 OR (expires_at IS NOT NULL AND expires_at<=?)) AND ${lease.predicate}`,
+    params: [
+      ...ids,
+      job.tenant_id,
+      job.source_dataset,
+      purging(job) ? 1 : 0,
+      job.cutoff,
+      ...lease.params,
+    ],
+  });
+  await admin.batch(statements);
   await lease.assert();
   return rows.length;
 }
@@ -193,20 +264,28 @@ export async function retainLogIcebergScopePage(
   let processed = 0;
   try {
     const id = await logIcebergRetentionScopeId(config, input);
+    const initialCutoff = await readDbClock(ports.admin);
+    const scopeKey = encodeLogIcebergRetentionScopeKey({
+      tableUuid: config.tableUuid,
+      storageGeneration: config.generation,
+      tenantKey: input.tenantKey,
+      sourceDataset: input.sourceDataset,
+    });
+    const initialConfig = encodeLogIcebergRetentionJobConfig({
+      table_uuid: config.tableUuid,
+      storage_generation: config.generation,
+      source_dataset: input.sourceDataset,
+      cutoff: initialCutoff,
+      snapshot_id: null,
+    });
     await ports.admin.execute(
-      `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) SELECT ?,?,?,?,?,?,${LOG_ICEBERG_DB_NOW},'pending',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate} ON CONFLICT(id) DO NOTHING`,
-      [
-        id,
-        config.tableUuid,
-        config.generation,
-        input.tenantId,
-        input.tenantKey,
-        input.sourceDataset,
-        ...lease.params,
-      ]
+      `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) SELECT ?,?,?,'log_iceberg_retention','pending',?,?,'[]','none',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate} ON CONFLICT(id) DO NOTHING`,
+      [id, input.tenantId, input.tenantKey, scopeKey, initialConfig, ...lease.params]
     );
     let job = await load(ports.admin, id);
     if (
+      job.table_uuid !== config.tableUuid ||
+      job.storage_generation !== config.generation ||
       job.tenant_id !== input.tenantId ||
       job.tenant_key !== input.tenantKey ||
       job.source_dataset !== input.sourceDataset
@@ -218,14 +297,12 @@ export async function retainLogIcebergScopePage(
       : listCapturingTenantBackupTenantKeys(ports.admin));
     if (capturing.has(input.tenantKey)) return { complete: false, processed };
     if (job.state === 'completed') {
+      const nextCutoff =
+        job.purge_state === 'requested' ? LOG_ICEBERG_PURGE_CUTOFF : await readDbClock(ports.admin);
       await ports.admin.execute(
         // A requested purge starts here, at a clean boundary: nothing of an earlier run is in flight.
-        `UPDATE log_iceberg_retention_jobs SET state='pending',cutoff=${job.purge_state === 'requested' ? '?' : LOG_ICEBERG_DB_NOW},snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,mutation_history_json='[]',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-        [
-          ...(job.purge_state === 'requested' ? [LOG_ICEBERG_PURGE_CUTOFF] : []),
-          id,
-          ...lease.params,
-        ]
+        `UPDATE admin_jobs SET status='pending',config=?,cursor_json=NULL,result=NULL,steps_json='[]',updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+        [jobConfigJson(job, { cutoff: nextCutoff, snapshot_id: null }), id, ...lease.params]
       );
       job = await load(ports.admin, id);
     }
@@ -264,8 +341,8 @@ export async function retainLogIcebergScopePage(
             new TextEncoder().encode(JSON.stringify(next)).length <= 256 * 1024
           ) {
             await ports.admin.execute(
-              `UPDATE log_iceberg_retention_jobs SET mutation_history_json=?,mutation_receipt_json=NULL,scan_cursor_json=NULL,snapshot_id=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-              [JSON.stringify(next), id, ...lease.params]
+              `UPDATE admin_jobs SET steps_json=?,result=NULL,cursor_json=NULL,config=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+              [JSON.stringify(next), jobConfigJson(job, { snapshot_id: null }), id, ...lease.params]
             );
             await lease.assert();
             return { complete: false, processed };
@@ -290,7 +367,7 @@ export async function retainLogIcebergScopePage(
           if (proof.retiredOperationIds?.length) {
             const removed = new Set(proof.retiredOperationIds);
             await ports.admin.execute(
-              `UPDATE log_iceberg_retention_jobs SET mutation_history_json=? WHERE id=? AND ${lease.predicate}`,
+              `UPDATE admin_jobs SET steps_json=? WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
               [
                 JSON.stringify(
                   previous.filter((s) => !removed.has(decodeSnapshotDeleteState(s).operationId))
@@ -326,7 +403,7 @@ export async function retainLogIcebergScopePage(
       await ports.admin.batch([
         ...(await prepareLogIcebergStreamObservations(lease, input, mutation.plan.deletes)),
         {
-          sql: `UPDATE log_iceberg_retention_jobs SET state='sweeping',mutation_receipt_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+          sql: `UPDATE admin_jobs SET status='sweeping',result=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
           params: [verified, id, ...lease.params],
         },
       ]);
@@ -372,8 +449,8 @@ export async function retainLogIcebergScopePage(
       if (page.deletes.length) {
         if (page.snapshotId !== String(table.metadata['current-snapshot-id'])) {
           await ports.admin.execute(
-            `UPDATE log_iceberg_retention_jobs SET scan_cursor_json=NULL,snapshot_id=NULL WHERE id=? AND ${lease.predicate}`,
-            [id, ...lease.params]
+            `UPDATE admin_jobs SET cursor_json=NULL,config=? WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+            [jobConfigJson(job, { snapshot_id: null }), id, ...lease.params]
           );
           return { complete: false, processed };
         }
@@ -392,8 +469,13 @@ export async function retainLogIcebergScopePage(
       }
       if (!page.complete) {
         await ports.admin.execute(
-          `UPDATE log_iceberg_retention_jobs SET state='sweeping',snapshot_id=?,scan_cursor_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-          [page.snapshotId, JSON.stringify(page.nextCursor), id, ...lease.params]
+          `UPDATE admin_jobs SET status='sweeping',config=?,cursor_json=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+          [
+            jobConfigJson(job, { snapshot_id: page.snapshotId ?? null }),
+            JSON.stringify(page.nextCursor),
+            id,
+            ...lease.params,
+          ]
         );
         await lease.assert();
         return { complete: false, processed };
@@ -421,8 +503,8 @@ export async function retainLogIcebergScopePage(
     );
     if (proof.needsLogicalRescan) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_retention_jobs SET state='pending',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL WHERE id=? AND ${lease.predicate}`,
-        [id, ...lease.params]
+        `UPDATE admin_jobs SET status='pending',config=?,cursor_json=NULL,result=NULL WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+        [jobConfigJson(job, { snapshot_id: null }), id, ...lease.params]
       );
       await lease.assert();
       return { complete: false, processed };
@@ -430,7 +512,7 @@ export async function retainLogIcebergScopePage(
     const removed = new Set(proof.retiredOperationIds ?? []);
     const retained = previous.filter((s) => !removed.has(decodeSnapshotDeleteState(s).operationId));
     await ports.admin.execute(
-      `UPDATE log_iceberg_retention_jobs SET mutation_history_json=? WHERE id=? AND ${lease.predicate}`,
+      `UPDATE admin_jobs SET steps_json=? WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
       [JSON.stringify(retained), id, ...lease.params]
     );
     value.gcReceiptJson = proof.proofJson;
@@ -438,19 +520,20 @@ export async function retainLogIcebergScopePage(
     if (!proof.complete || retained.length) return { complete: false, processed };
     if (value.deleteState) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_retention_jobs SET mutation_receipt_json=NULL,scan_cursor_json=NULL,snapshot_id=NULL WHERE id=? AND ${lease.predicate}`,
-        [id, ...lease.params]
+        `UPDATE admin_jobs SET result=NULL,cursor_json=NULL,config=? WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+        [jobConfigJson(job, { snapshot_id: null }), id, ...lease.params]
       );
       return { complete: false, processed };
     }
     table = await ports.catalog.loadTable();
     await validateLogIcebergTable(config, table);
     await lease.assert();
+    const completedSnapshotId = String(table.metadata['current-snapshot-id'] ?? '');
     await ports.admin.execute(
-      `UPDATE log_iceberg_retention_jobs SET state='completed',purge_state=CASE WHEN cutoff=? AND purge_state='requested' THEN 'completed' ELSE purge_state END,snapshot_id=?,scan_cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+      `UPDATE admin_jobs SET status='completed',purge_state=CASE WHEN ?=1 AND purge_state='requested' THEN 'completed' ELSE purge_state END,config=?,cursor_json=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
       [
-        LOG_ICEBERG_PURGE_CUTOFF,
-        String(table.metadata['current-snapshot-id'] ?? ''),
+        job.cutoff === LOG_ICEBERG_PURGE_CUTOFF ? 1 : 0,
+        jobConfigJson(job, { snapshot_id: completedSnapshotId }),
         id,
         ...lease.params,
       ]
@@ -463,7 +546,7 @@ export async function retainLogIcebergScopePage(
 }
 async function jobProgress(admin: DatabaseAdapter, id: string): Promise<string> {
   const row = await admin.queryOne(
-    'SELECT state,cutoff,scan_cursor_json,mutation_receipt_json,mutation_history_json FROM log_iceberg_retention_jobs WHERE id=?',
+    `SELECT status,config,cursor_json,result,steps_json FROM admin_jobs WHERE job_type='log_iceberg_retention' AND id=?`,
     [id],
     { consistencyClass: 'primary_required' }
   );
@@ -508,21 +591,38 @@ export async function maintainLogIcebergMetadataPage(
     const id = await logIcebergDigest(
       JSON.stringify(['snapshot-maintenance', config.tableUuid, config.generation])
     );
+    const initialCutoff = await readDbClock(ports.admin);
+    const scopeKey = encodeLogIcebergRetentionScopeKey({
+      tableUuid: config.tableUuid,
+      storageGeneration: config.generation,
+      tenantKey: '__environment__',
+      sourceDataset: 'system.snapshot_gc',
+    });
+    const initialConfig = encodeLogIcebergRetentionJobConfig({
+      table_uuid: config.tableUuid,
+      storage_generation: config.generation,
+      source_dataset: 'system.snapshot_gc',
+      cutoff: initialCutoff,
+      snapshot_id: null,
+    });
     await ports.admin.execute(
-      `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) SELECT ?,?,?,'__environment__','__environment__','system.snapshot_gc',${LOG_ICEBERG_DB_NOW},'pending',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate} ON CONFLICT(id) DO NOTHING`,
-      [id, config.tableUuid, config.generation, ...lease.params]
+      `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) SELECT ?,'__environment__','__environment__','log_iceberg_retention','pending',?,?,'[]','none',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate} ON CONFLICT(id) DO NOTHING`,
+      [id, scopeKey, initialConfig, ...lease.params]
     );
     let job = await load(ports.admin, id);
     if (
+      job.table_uuid !== config.tableUuid ||
+      job.storage_generation !== config.generation ||
       job.tenant_id !== '__environment__' ||
       job.tenant_key !== '__environment__' ||
       job.source_dataset !== 'system.snapshot_gc'
     )
       throw new Error('log_iceberg_metadata_identity_changed');
     if (job.state === 'completed') {
+      const nextCutoff = await readDbClock(ports.admin);
       await ports.admin.execute(
-        `UPDATE log_iceberg_retention_jobs SET state='pending',cutoff=${LOG_ICEBERG_DB_NOW},mutation_receipt_json=NULL,snapshot_id=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
-        [id, ...lease.params]
+        `UPDATE admin_jobs SET status='pending',config=?,result=NULL,updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
+        [jobConfigJson(job, { cutoff: nextCutoff, snapshot_id: null }), id, ...lease.params]
       );
       job = await load(ports.admin, id);
     }
@@ -545,7 +645,7 @@ export async function maintainLogIcebergMetadataPage(
     await save(ports.admin, lease, id, value);
     if (proof.complete) {
       await ports.admin.execute(
-        `UPDATE log_iceberg_retention_jobs SET state='completed',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND ${lease.predicate}`,
+        `UPDATE admin_jobs SET status='completed',updated_at=${LOG_ICEBERG_DB_NOW} WHERE job_type='log_iceberg_retention' AND id=? AND ${lease.predicate}`,
         [id, ...lease.params]
       );
       await lease.assert();

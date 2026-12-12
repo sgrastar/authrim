@@ -61,7 +61,7 @@ describe('invitation assignments under routed account storage', () => {
       .run(NOW + 86_400, NOW, NOW);
     account.db
       .prepare(
-        `INSERT INTO identity_accounts (id, tenant_id, account_type, legacy_user_id, created_at, updated_at)
+        `INSERT INTO identity_accounts (id, tenant_id, account_type, user_id, created_at, updated_at)
          VALUES ('account:user-new', 'tenant-a', 'user', 'user-new', ?, ?)`
       )
       .run(NOW, NOW);

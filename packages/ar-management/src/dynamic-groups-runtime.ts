@@ -79,41 +79,41 @@ export async function processServiceGroupShard(
   const now = Date.now();
   const lease = crypto.randomUUID();
   await db.execute(
-    `INSERT INTO service_group_scans(tenant_id, binding_ref, rule_version, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(tenant_id, binding_ref) DO NOTHING`,
-    [tenantId, bindingRef, catalog.revision, now]
+    `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, binding_ref, input_revision, rule_version, updated_at) VALUES (?, 'shard_scan', ?, ?, 0, ?, ?) ON CONFLICT(tenant_id, eval_kind, eval_key) DO NOTHING`,
+    [tenantId, bindingRef, bindingRef, catalog.revision, now]
   );
   const claim = await db.execute(
-    `UPDATE service_group_scans SET lease_token = ?, lease_until = ?, status = 'processing' WHERE tenant_id = ? AND binding_ref = ? AND lease_until <= ?`,
+    `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, status = 'processing' WHERE tenant_id = ? AND eval_kind = 'shard_scan' AND eval_key = ? AND lease_until <= ?`,
     [lease, now + 120_000, tenantId, bindingRef, now]
   );
   if (claim.rowsAffected !== 1) return;
   try {
     const row = await db.queryOne<Scan>(
-      'SELECT cursor_id, rule_version, processed, failures FROM service_group_scans WHERE tenant_id = ? AND binding_ref = ?',
+      "SELECT cursor_id, rule_version, processed, failures FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'shard_scan' AND eval_key = ?",
       [tenantId, bindingRef],
       { consistencyClass: 'primary_required' }
     );
     if (!row) throw new Error('group_scan_missing');
     const reset = Number(row.rule_version) !== catalog.revision;
     const cursor = reset ? '' : row.cursor_id;
-    const users = await source.query<{ legacy_user_id: string }>(
-      `SELECT legacy_user_id FROM identity_accounts WHERE tenant_id = ? AND account_type = 'user' AND legacy_user_id > ? ORDER BY legacy_user_id LIMIT ?`,
+    const users = await source.query<{ user_id: string }>(
+      `SELECT user_id FROM identity_accounts WHERE tenant_id = ? AND account_type = 'user' AND user_id > ? ORDER BY user_id LIMIT ?`,
       [tenantId, cursor, Math.min(50, Math.max(1, pageSize))],
       { consistencyClass: 'primary_required' }
     );
     let failures = reset || !cursor ? 0 : Number(row.failures);
     for (const user of users) {
       try {
-        await evaluate(user.legacy_user_id);
+        await evaluate(user.user_id);
       } catch {
         failures++;
       }
     }
     const complete = users.length < pageSize;
     await db.execute(
-      `UPDATE service_group_scans SET cursor_id = ?, rule_version = ?, processed = ?, failures = ?, status = ?, lease_until = 0, updated_at = ? WHERE tenant_id = ? AND binding_ref = ? AND lease_token = ? AND lease_until > ?`,
+      `UPDATE dynamic_group_evaluations SET cursor_id = ?, rule_version = ?, processed = ?, failures = ?, status = ?, lease_until = 0, updated_at = ? WHERE tenant_id = ? AND eval_kind = 'shard_scan' AND eval_key = ? AND lease_token = ? AND lease_until > ?`,
       [
-        complete ? '' : users[users.length - 1].legacy_user_id,
+        complete ? '' : users[users.length - 1].user_id,
         catalog.revision,
         (reset || !cursor ? 0 : Number(row.processed)) + users.length,
         failures,
@@ -127,7 +127,7 @@ export async function processServiceGroupShard(
     );
   } catch {
     await db.execute(
-      `UPDATE service_group_scans SET status = 'failed', failures = failures + 1, lease_until = 0, updated_at = ? WHERE tenant_id = ? AND binding_ref = ? AND lease_token = ?`,
+      `UPDATE dynamic_group_evaluations SET status = 'failed', failures = failures + 1, lease_until = 0, updated_at = ? WHERE tenant_id = ? AND eval_kind = 'shard_scan' AND eval_key = ? AND lease_token = ?`,
       [Date.now(), tenantId, bindingRef, lease]
     );
   }

@@ -779,7 +779,7 @@ describe('directory connectors admin API', () => {
       })
     );
     expect(mocks.coreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM directory_jit_pending_users'),
+      expect.stringContaining('FROM directory_migration_user_states'),
       ['tenant-a', 'pending', 10]
     );
   });
@@ -833,7 +833,7 @@ describe('directory connectors admin API', () => {
     expect(response.status).toBe(200);
     expect(body.status).toBe('rejected');
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining("SET status = 'rejected'"),
+      expect.stringContaining("SET state = 'rejected'"),
       expect.arrayContaining(['admin-1', 'No matching SCIM user', 'tenant-a', 'pending-1'])
     );
     expect(JSON.stringify(mocks.createAuditLogFromContext.mock.calls)).not.toContain(
@@ -880,11 +880,11 @@ describe('directory connectors admin API', () => {
     });
     expect(mocks.coreAdapter.transaction).not.toHaveBeenCalled();
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO directory_identity_links'),
+      expect.stringContaining('INSERT INTO directory_migration_user_states'),
       expect.arrayContaining(['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X', 'subject-1', 'user-1'])
     );
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining("SET status = 'linked'"),
+      expect.stringContaining("SET state = 'linked'"),
       expect.arrayContaining(['user-1', 'admin-1', 'SCIM profile verified'])
     );
   });
@@ -995,21 +995,26 @@ describe('directory connectors admin API', () => {
         updated_at: 2000,
       },
     ]);
+    const now = Date.now();
     mocks.coreAdapter.query.mockResolvedValueOnce([
       {
-        id: 'dcepi_1',
-        tenant_id: 'tenant-a',
-        connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
-        instance_id: 'wwi_1234567890123456789012',
-        status: 'connected',
-        started_at: 1000,
-        ended_at: null,
-        last_seen_at: 2000,
-        reason: null,
-        acknowledged_at: null,
-        acknowledged_by: null,
-        created_at: 1000,
-        updated_at: 2000,
+        episodes_json: JSON.stringify([
+          {
+            id: 'dcepi_1',
+            tenant_id: 'tenant-a',
+            connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
+            instance_id: 'wwi_1234567890123456789012',
+            status: 'connected',
+            started_at: now - 1000,
+            ended_at: null,
+            last_seen_at: now,
+            reason: null,
+            acknowledged_at: null,
+            acknowledged_by: null,
+            created_at: now - 1000,
+            updated_at: now,
+          },
+        ]),
       },
     ]);
     const context = createContext(
@@ -1040,40 +1045,80 @@ describe('directory connectors admin API', () => {
   });
 
   it('applies fleet episode retention per connector when listing all connectors', async () => {
+    const now = Date.now();
+    const tenDaysMs = 10 * 24 * 60 * 60 * 1000;
     mocks.coreAdapter.query.mockResolvedValueOnce([]);
     mocks.coreAdapter.query
       .mockResolvedValueOnce([
         {
-          id: 'dcepi_older',
-          tenant_id: 'tenant-a',
-          connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
-          instance_id: 'wwi_1234567890123456789012',
-          status: 'connected',
-          started_at: 1000,
-          ended_at: null,
-          last_seen_at: 1000,
-          reason: null,
-          acknowledged_at: null,
-          acknowledged_by: null,
-          created_at: 1000,
-          updated_at: 1000,
+          episodes_json: JSON.stringify([
+            {
+              id: 'dcepi_expired_7d',
+              tenant_id: 'tenant-a',
+              connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
+              instance_id: 'wwi_1234567890123456789012',
+              status: 'stale',
+              started_at: now - tenDaysMs,
+              ended_at: now - tenDaysMs + 1000,
+              last_seen_at: now - tenDaysMs + 1000,
+              reason: 'heartbeat_stale',
+              acknowledged_at: null,
+              acknowledged_by: null,
+              created_at: now - tenDaysMs,
+              updated_at: now - tenDaysMs + 1000,
+            },
+            {
+              id: 'dcepi_older',
+              tenant_id: 'tenant-a',
+              connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
+              instance_id: 'wwi_1234567890123456789012',
+              status: 'connected',
+              started_at: now - 3000,
+              ended_at: null,
+              last_seen_at: now - 3000,
+              reason: null,
+              acknowledged_at: null,
+              acknowledged_by: null,
+              created_at: now - 3000,
+              updated_at: now - 3000,
+            },
+          ]),
         },
       ])
       .mockResolvedValueOnce([
         {
-          id: 'dcepi_newer',
-          tenant_id: 'tenant-a',
-          connector_id: 'wwcon_4R7T9K2M6Q1F3D8H',
-          instance_id: 'wwi_abcdefghijklmno1234567',
-          status: 'unhealthy',
-          started_at: 3000,
-          ended_at: null,
-          last_seen_at: 3000,
-          reason: 'unhealthy',
-          acknowledged_at: null,
-          acknowledged_by: null,
-          created_at: 3000,
-          updated_at: 3000,
+          episodes_json: JSON.stringify([
+            {
+              id: 'dcepi_newer',
+              tenant_id: 'tenant-a',
+              connector_id: 'wwcon_4R7T9K2M6Q1F3D8H',
+              instance_id: 'wwi_abcdefghijklmno1234567',
+              status: 'unhealthy',
+              started_at: now - 1000,
+              ended_at: null,
+              last_seen_at: now - 1000,
+              reason: 'unhealthy',
+              acknowledged_at: null,
+              acknowledged_by: null,
+              created_at: now - 1000,
+              updated_at: now - 1000,
+            },
+            {
+              id: 'dcepi_retained_30d',
+              tenant_id: 'tenant-a',
+              connector_id: 'wwcon_4R7T9K2M6Q1F3D8H',
+              instance_id: 'wwi_abcdefghijklmno1234567',
+              status: 'connected',
+              started_at: now - tenDaysMs,
+              ended_at: null,
+              last_seen_at: now - tenDaysMs,
+              reason: null,
+              acknowledged_at: null,
+              acknowledged_by: null,
+              created_at: now - tenDaysMs,
+              updated_at: now - tenDaysMs,
+            },
+          ]),
         },
       ]);
     const config = {
@@ -1113,16 +1158,20 @@ describe('directory connectors admin API', () => {
     };
 
     expect(response.status).toBe(200);
-    expect(body.episodes.map((episode) => episode.id)).toEqual(['dcepi_newer', 'dcepi_older']);
+    expect(body.episodes.map((episode) => episode.id)).toEqual([
+      'dcepi_newer',
+      'dcepi_older',
+      'dcepi_retained_30d',
+    ]);
     expect(mocks.coreAdapter.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringContaining('FROM directory_connector_status_episodes'),
-      ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X', expect.any(Number), 10]
+      expect.stringContaining('SELECT episodes_json'),
+      ['tenant-a', 'wwcon_8K4M2Q9F7D3H6P1X']
     );
     expect(mocks.coreAdapter.query).toHaveBeenNthCalledWith(
       3,
-      expect.stringContaining('FROM directory_connector_status_episodes'),
-      ['tenant-a', 'wwcon_4R7T9K2M6Q1F3D8H', expect.any(Number), 10]
+      expect.stringContaining('SELECT episodes_json'),
+      ['tenant-a', 'wwcon_4R7T9K2M6Q1F3D8H']
     );
   });
 
@@ -1153,7 +1202,7 @@ describe('directory connectors admin API', () => {
       action: 'deactivate',
     });
     expect(mocks.coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE directory_connector_instances'),
+      expect.stringContaining('UPDATE directory_connectors'),
       expect.arrayContaining(['deactivated', 'admin-1', 'suspected host compromise'])
     );
     expect(JSON.stringify(mocks.createAuditLogFromContext.mock.calls)).not.toContain(

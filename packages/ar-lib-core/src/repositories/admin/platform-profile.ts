@@ -1,6 +1,9 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import { generateId, getCurrentTimestamp } from '../base';
-import { AUTHENTICATION_METHOD_PROFILE_LIMIT } from './authentication-method-profile';
+import {
+  AUTHENTICATION_METHOD_PROFILE_LIMIT,
+  type NamedProfileDocKind,
+} from './authentication-method-profile';
 
 /**
  * The platform's authentication method and session profiles (admin migration 015): profiles
@@ -57,23 +60,35 @@ export type PlatformProfileUpdateResult =
  */
 export const PLATFORM_PROFILE_DELETE_STALE_MS = 15 * 60 * 1000;
 
-const TABLE: Readonly<Record<PlatformProfileKind, string>> = {
-  method: 'platform_authentication_method_profiles',
-  session: 'platform_session_profiles',
+const DOC_KIND: Readonly<Record<PlatformProfileKind, NamedProfileDocKind>> = {
+  method: 'authentication_method_profile',
+  session: 'session_profile',
 };
 
 const nameKey = (name: string) => name.trim().toLowerCase();
-const isUniqueViolation = (error: unknown) =>
-  error instanceof Error && /UNIQUE constraint/i.test(error.message);
+const isUniqueViolation = (error: unknown) => {
+  if (
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    (error as { code?: unknown }).code === '23505'
+  ) {
+    return true;
+  }
+  return (
+    error instanceof Error &&
+    /UNIQUE constraint|duplicate key value violates unique constraint/i.test(error.message)
+  );
+};
 
 function fromRow(row: Record<string, unknown>): PlatformProfile {
   return {
     id: String(row.id),
     name: String(row.name),
-    values: JSON.parse(String(row.values_json)) as Record<string, unknown>,
-    version: Number(row.version),
+    values: JSON.parse(String(row.document_json)) as Record<string, unknown>,
+    version: Number(row.revision),
     locked: Number(row.locked) === 1,
-    state: row.state === 'deleting' || row.state === 'deleted' ? row.state : 'active',
+    state: row.status === 'deleting' || row.status === 'deleted' ? row.status : 'active',
     created_by: typeof row.created_by === 'string' ? row.created_by : null,
     created_at: Number(row.created_at),
     updated_at: Number(row.updated_at),
@@ -81,20 +96,21 @@ function fromRow(row: Record<string, unknown>): PlatformProfile {
 }
 
 export class PlatformProfileRepository {
-  private readonly table: string;
+  private readonly docKind: NamedProfileDocKind;
 
   constructor(
     private readonly adapter: DatabaseAdapter,
     private readonly kind: PlatformProfileKind
   ) {
-    this.table = TABLE[kind];
+    this.docKind = DOC_KIND[kind];
   }
 
   async list(): Promise<PlatformProfile[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM ${this.table} WHERE state <> 'deleted'
-       ORDER BY updated_at DESC, id ASC LIMIT ?`,
-      [AUTHENTICATION_METHOD_PROFILE_LIMIT]
+      `SELECT * FROM settings_documents
+        WHERE doc_kind = ? AND scope_kind = 'platform' AND status <> 'deleted'
+        ORDER BY updated_at DESC, id ASC LIMIT ?`,
+      [this.docKind, AUTHENTICATION_METHOD_PROFILE_LIMIT]
     );
     return rows.map(fromRow);
   }
@@ -106,8 +122,8 @@ export class PlatformProfileRepository {
   async find(id: string): Promise<PlatformProfile | null> {
     if (!isPlatformProfileId(this.kind, id)) return null;
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM ${this.table} WHERE id = ?`,
-      [id]
+      `SELECT * FROM settings_documents WHERE doc_kind = ? AND scope_kind = 'platform' AND id = ?`,
+      [this.docKind, id]
     );
     return row ? fromRow(row) : null;
   }
@@ -118,21 +134,30 @@ export class PlatformProfileRepository {
     now: number = getCurrentTimestamp()
   ): Promise<PlatformProfileCreateResult> {
     const id = `${PLATFORM_PROFILE_ID_PREFIX[this.kind]}${generateId()}`;
+    const key = nameKey(input.name);
     try {
       const result = await this.adapter.execute(
-        `INSERT INTO ${this.table}
-           (id, name, name_key, values_json, version, locked, state, created_by, created_at,
-            updated_at)
-         SELECT ?, ?, ?, ?, 1, 0, 'active', ?, ?, ?
-          WHERE (SELECT COUNT(*) FROM ${this.table} WHERE state <> 'deleted') < ?`,
+        `INSERT INTO settings_documents (
+           id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+           name, name_key, locked, status, document_json, revision,
+           created_by, created_at, updated_at
+         )
+         SELECT ?, ?, 'platform', 'platform', 'platform', ?, ?, ?, 0, 'active', ?, 1, ?, ?, ?
+          WHERE (
+            SELECT COUNT(*) FROM settings_documents
+             WHERE doc_kind = ? AND scope_kind = 'platform' AND status <> 'deleted'
+          ) < ?`,
         [
           id,
+          this.docKind,
+          key,
           input.name,
-          nameKey(input.name),
+          key,
           JSON.stringify(input.values),
           createdBy,
           now,
           now,
+          this.docKind,
           AUTHENTICATION_METHOD_PROFILE_LIMIT,
         ]
       );
@@ -142,7 +167,7 @@ export class PlatformProfileRepository {
       throw error;
     }
     const profile = await this.find(id);
-    if (!profile) throw new Error(`${this.table}_row_missing_after_insert`);
+    if (!profile) throw new Error(`${this.docKind}_row_missing_after_insert`);
     return { status: 'created', profile };
   }
 
@@ -153,11 +178,12 @@ export class PlatformProfileRepository {
     expectedVersion: number,
     now: number = getCurrentTimestamp()
   ): Promise<PlatformProfileUpdateResult> {
+    const key = nameKey(input.name);
     return this.change(
       id,
       expectedVersion,
-      `name = ?, name_key = ?, values_json = ?`,
-      [input.name, nameKey(input.name), JSON.stringify(input.values)],
+      `category_or_key = ?, name = ?, name_key = ?, document_json = ?`,
+      [key, input.name, key, JSON.stringify(input.values)],
       now
     );
   }
@@ -185,9 +211,10 @@ export class PlatformProfileRepository {
   ): Promise<boolean> {
     if (!isPlatformProfileId(this.kind, id)) return false;
     const result = await this.adapter.execute(
-      `UPDATE ${this.table} SET state = 'deleting', state_token = ?, updated_at = ?
-        WHERE id = ? AND (state = 'active' OR (state = 'deleting' AND updated_at < ?))`,
-      [token, now, id, now - staleAfterMs]
+      `UPDATE settings_documents SET status = 'deleting', state_token = ?, updated_at = ?
+        WHERE doc_kind = ? AND scope_kind = 'platform' AND id = ?
+          AND (status = 'active' OR (status = 'deleting' AND updated_at < ?))`,
+      [token, now, this.docKind, id, now - staleAfterMs]
     );
     return result.rowsAffected > 0;
   }
@@ -195,9 +222,10 @@ export class PlatformProfileRepository {
   /** Gives it back as active (the operation found it in use, or failed): only its own operation. */
   async releaseDeleting(id: string, token: string): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE ${this.table} SET state = 'active', state_token = NULL
-        WHERE id = ? AND state = 'deleting' AND state_token = ?`,
-      [id, token]
+      `UPDATE settings_documents SET status = 'active', state_token = NULL
+        WHERE doc_kind = ? AND scope_kind = 'platform' AND id = ?
+          AND status = 'deleting' AND state_token = ?`,
+      [this.docKind, id, token]
     );
     return result.rowsAffected > 0;
   }
@@ -209,9 +237,10 @@ export class PlatformProfileRepository {
     now: number = getCurrentTimestamp()
   ): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE ${this.table} SET state = 'deleted', state_token = NULL, updated_at = ?
-        WHERE id = ? AND state = 'deleting' AND state_token = ?`,
-      [now, id, token]
+      `UPDATE settings_documents SET status = 'deleted', state_token = NULL, updated_at = ?
+        WHERE doc_kind = ? AND scope_kind = 'platform' AND id = ?
+          AND status = 'deleting' AND state_token = ?`,
+      [now, this.docKind, id, token]
     );
     return result.rowsAffected > 0;
   }
@@ -226,9 +255,9 @@ export class PlatformProfileRepository {
     if (!isPlatformProfileId(this.kind, id)) return { status: 'not_found' };
     try {
       const result = await this.adapter.execute(
-        `UPDATE ${this.table} SET ${set}, version = version + 1, updated_at = ?
-          WHERE id = ? AND version = ?`,
-        [...params, now, id, expectedVersion]
+        `UPDATE settings_documents SET ${set}, revision = revision + 1, updated_at = ?
+          WHERE doc_kind = ? AND scope_kind = 'platform' AND id = ? AND revision = ?`,
+        [...params, now, this.docKind, id, expectedVersion]
       );
       if (result.rowsAffected === 0) {
         const current = await this.find(id);

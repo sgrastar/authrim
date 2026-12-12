@@ -1,6 +1,9 @@
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readMigrationSource,
+} from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { generateVersion, type Env } from '@authrim/ar-lib-core';
@@ -50,47 +53,9 @@ function renderSqliteMigration(sql: string): string {
 export function freshDatabase(family: Family) {
   const database = new DatabaseSync(':memory:');
   const directory = `${root}migrations/${family}/d1`;
-  // The 0.5.0 baseline, and the later admin tables the backup registry requires.
-  for (const file of [
-    `001_0_5_0_${family}_baseline.sql`,
-    ...(family === 'admin'
-      ? [
-          '009_login_ui_themes.sql',
-          '012_admin_groups.sql',
-          '013_authentication_method_profiles.sql',
-          '014_session_profiles.sql',
-          '015_platform_profiles.sql',
-          '017_mapped_identifier_values.sql',
-          '018_drop_persistent_identifier_profiles.sql',
-          '019_mapped_identifier_values_account_binding.sql',
-          '020_identifier_source_values.sql',
-          '021_mapping_transform_step_target.sql',
-          '022_mapped_identifier_exceptions.sql',
-          '023_mapping_rule_graph.sql',
-          '026_platform_launchers.sql',
-          '029_drop_logging_key_registry.sql',
-        ]
-      : []),
-    ...(family === 'core'
-      ? [
-          '007_account_registration_pending.sql',
-          '009_consent_policies_removed.sql',
-          '011_saml_sp_release_consent.sql',
-          '014_shared_launcher_states.sql',
-          '015_end_user_groups.sql',
-          '016_invitation_group.sql',
-          '017_service_group_scim_membership_inputs.sql',
-          '018_remove_organizations.sql',
-          '019_dynamic_publication_unknown_groups.sql',
-          '020_relationship_userset_relation.sql',
-          '021_check_resource_registry.sql',
-        ]
-      : []),
-    ...(family === 'pii'
-      ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
-      : []),
-  ])
-    database.exec(renderSqliteMigration(readMigrationSource(directory, file)));
+  for (const sql of readCurrentStreamSql(directory)) {
+    database.exec(sql);
+  }
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }
@@ -150,6 +115,7 @@ export async function realDiscardPlans(databases: Record<Family, DatabaseSync>) 
               id: entry.dataset.id,
               kind: entry.dataset.kind,
               capture: entry.capture,
+              partitions: entry.partitions,
               tenantKey: policy.restoreTenantKey,
               referenceOnly: policy.restoreDisposition === 'reference_only',
               deferredColumns: policy.deferredColumns ?? [],
@@ -184,27 +150,28 @@ describe('tenant restore discard plan on the installed schema', () => {
       const plans = await realDiscardPlans(databases);
       const tables = (family: Family) => plans.get(family)!.tables.map(({ table }) => table);
       expect(tables('core')).not.toContain('tenants');
-      expect(tables('core')).not.toContain('audit_log');
-      expect(tables('core')).not.toContain('log_iceberg_core_publications');
-      expect(tables('core')).toContain('provisioning_revocation_receipts');
-      expect(tables('pii')).toContain('pii_log_purge_operations');
-      expect(tables('core')).not.toContain('consent_history');
-      expect(tables('core')).not.toContain('object_catalog');
-      expect(tables('core')).toContain('users_core');
+      expect(tables('core')).not.toContain('core_audit_events');
+      expect(tables('core')).not.toContain('config_change_history');
+      expect(tables('pii')).toContain('pii_identity_operations');
+      expect(tables('core')).toContain('identity_accounts');
+      expect(tables('core')).toContain('contact_points');
       expect(tables('core')).toContain('sessions');
-      expect(tables('core')).toContain('service_group_inputs');
-      expect(tables('admin')).not.toContain('admin_audit_log');
+      expect(tables('core')).toContain('dynamic_group_evaluations');
+      expect(tables('admin')).not.toContain('log_object_catalog');
+      expect(tables('admin')).not.toContain('object_catalog');
       expect(tables('admin')).not.toContain('admin_users');
       expect(tables('admin')).not.toContain('tenant_backup_operations');
-      expect(tables('admin')).toContain('tenant_settings_documents');
-      expect(tables('admin')).toContain('field_catalogs');
-      expect(tables('pii')).toContain('users_pii');
+      expect(tables('admin')).toContain('settings_documents');
+      expect(tables('admin')).toContain('schema_catalogs');
+      expect(tables('pii')).toContain('linked_identities');
       expect(tables('pii')).not.toContain('pii_log');
       // Children (by foreign key or by ownership) come before their parents.
       const core = tables('core');
-      expect(core.indexOf('sessions')).toBeLessThan(core.indexOf('users_core'));
+      expect(core.indexOf('contact_points')).toBeLessThan(core.indexOf('identity_accounts'));
       const admin = tables('admin');
-      expect(admin.indexOf('field_catalog_versions')).toBeLessThan(admin.indexOf('field_catalogs'));
+      expect(admin.indexOf('schema_catalog_versions')).toBeLessThan(
+        admin.indexOf('schema_catalogs')
+      );
     } finally {
       for (const database of Object.values(databases)) database.close();
     }
@@ -319,26 +286,41 @@ async function environment(
     ['tenant-a', 'user-a'],
     ['tenant-a', 'user-a2'],
     ['tenant-b', 'user-b'],
-  ])
+  ]) {
     core
-      .prepare('INSERT INTO users_core(id,tenant_id,created_at,updated_at) VALUES (?,?,1,1)')
-      .run(user, tenant);
+      .prepare(
+        "INSERT INTO identity_subjects(id,tenant_id,subject_type,lifecycle_state,display_label,created_at,updated_at) VALUES (?,?,'person','active',?,1,1)"
+      )
+      .run(`subject:${user}`, tenant, user);
+    core
+      .prepare(
+        "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,primary_subject_id,user_id,created_at,updated_at) VALUES (?,?,'user','active',?,?,1,1)"
+      )
+      .run(`account:${user}`, tenant, `subject:${user}`, user);
+  }
   core.exec(`
+    INSERT INTO contact_points(id,tenant_id,subject_id,account_id,contact_type,created_at,updated_at) VALUES
+      ('cp-a','tenant-a','subject:user-a','account:user-a','email',1,1),
+      ('cp-b','tenant-b','subject:user-b','account:user-b','email',1,1);
     INSERT INTO sessions(id,user_id,tenant_id,expires_at,created_at) VALUES
       ('session-a','user-a','tenant-a',9,1),('session-b','user-b','tenant-b',9,1);
-    INSERT INTO consent_history(id,tenant_id,user_id,client_id,action,created_at) VALUES
-      ('consent-a','tenant-a','user-a','client','granted',1),
-      ('consent-b','tenant-b','user-b','client','granted',1);
+    INSERT INTO config_change_history(id,tenant_id,config_domain,target_key,operation,created_at) VALUES
+      ('history-a','tenant-a','settings','tenant','update',1),
+      ('history-b','tenant-b','settings','tenant','update',1);
     INSERT INTO roles(id,tenant_id,name,permissions_json,created_at) VALUES
       ('role-parent','tenant-a','parent','[]',1),('role-b','tenant-b','b','[]',1);
     INSERT INTO roles(id,tenant_id,name,permissions_json,created_at) VALUES
       ('role-child','tenant-a','child','[]',1);
-    INSERT INTO audit_log(id,tenant_id,action,created_at) VALUES
-      ('audit-a','tenant-a','restored.history',1),('audit-b','tenant-b','b.history',1);
+    INSERT INTO core_audit_events(id,tenant_id,event_category,event_type,created_at) VALUES
+      ('audit-a','tenant-a','audit','restored.history',1),('audit-b','tenant-b','audit','b.history',1);
   `);
   pii.exec(`
-    INSERT INTO users_pii(id,tenant_id,email,created_at,updated_at) VALUES
-      ('user-a','tenant-a','a@example.test',1,1),('user-b','tenant-b','b@example.test',1,1);
+    INSERT INTO account_pii_records(tenant_id,account_id,user_id,subject_id,lifecycle_state,claims_json,custom_attributes_json,version,created_at,updated_at) VALUES
+      ('tenant-a','account:user-a','user-a','subject:user-a','active','{}','{}',1,1,1),
+      ('tenant-b','account:user-b','user-b','subject:user-b','active','{}','{}',1,1,1);
+    INSERT INTO linked_identities(id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at,updated_at) VALUES
+      ('li-a','tenant-a','account:user-a','user-a','idp','ext-a',1,1),
+      ('li-b','tenant-b','account:user-b','user-b','idp','ext-b',1,1);
   `);
   adminDb.exec(`
     INSERT INTO admin_audit_log(id,tenant_id,action,result,created_at) VALUES
@@ -350,20 +332,20 @@ async function environment(
   for (const tenant of ['tenant-a', 'tenant-b'])
     adminDb
       .prepare(
-        `INSERT INTO tenant_settings_documents
-        (tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at)
-        VALUES (?,'tenant',?,'security','{}',?,1,'pending',1)`
+        `INSERT INTO settings_documents
+        (id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,projection_state,created_at,updated_at)
+        VALUES (?,'settings_document','tenant',?,?,'security','{}',?,1,'pending',1,1)`
       )
-      .run(tenant, tenant, generateVersion({}));
+      .run(`settings:tenant:${tenant}:security`, tenant, tenant, generateVersion({}));
   for (let index = 0; index < (options.clients ?? 0); index++) {
     const client = `client-${String(index).padStart(4, '0')}-${'x'.repeat(30)}`;
     adminDb
       .prepare(
-        `INSERT INTO tenant_settings_documents
-        (tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at)
-        VALUES ('tenant-a','client',?,'oauth','{}',?,1,'pending',1)`
+        `INSERT INTO settings_documents
+        (id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,projection_state,created_at,updated_at)
+        VALUES (?,'settings_document','client','tenant-a',?,'oauth','{}',?,1,'pending',1,1)`
       )
-      .run(client, generateVersion({}));
+      .run(`settings:client:tenant-a:${client}:oauth`, client, generateVersion({}));
   }
   if (options.legalHold)
     core.exec(`
@@ -405,13 +387,6 @@ async function environment(
     now.value
   ))!;
   // The sealed restore plan: one target per written database and the restore sequence.
-  adminDb
-    .prepare(
-      `INSERT INTO tenant_backup_restore_plan_inventories
-      (operation_id,tenant_id,input_inventory_digest,state,item_count,chain_digest,created_at)
-      VALUES (?,?,?,'building',0,?,1)`
-    )
-    .run(OPERATION, 'tenant-a', digest('1'), digest('0'));
   const items = [
     ...['admin-db', 'core-db'].map((resourceId) => ({
       id: `restore-target:${OPERATION}:${resourceId}`,
@@ -448,48 +423,57 @@ async function environment(
       },
     },
   ];
+  adminDb
+    .prepare(
+      `INSERT INTO tenant_backup_operation_datasets
+      (id,tenant_id,operation_id,entry_kind,dataset_id,state,ordinal,digest_sha256,secondary_digest_sha256,created_at)
+      VALUES (?,?,?,'restore_plan_head','__head__','sealed',?,?,?,1)`
+    )
+    .run(
+      `restore_plan_head:${OPERATION}`,
+      'tenant-a',
+      OPERATION,
+      items.length,
+      digest('2'),
+      digest('1')
+    );
   items.forEach((item, ordinal) => {
     adminDb
       .prepare(
-        `INSERT INTO tenant_backup_restore_plan_inventory_items
-        (operation_id,tenant_id,ordinal,item_id,payload_json,chain_digest,payload_digest)
-        VALUES (?,?,?,?,?,?,?)`
+        `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,dataset_id,ordinal,payload_json,digest_sha256,secondary_digest_sha256,created_at)
+        VALUES (?,?,?,'restore_plan_item',?,?,?,?,?,1)`
       )
       .run(
-        OPERATION,
+        `restore_plan_item:${OPERATION}:${ordinal}`,
         'tenant-a',
-        ordinal,
+        OPERATION,
         item.id,
+        ordinal,
         JSON.stringify(item.payload),
         digest('6'),
         digest('7')
       );
   });
-  adminDb
-    .prepare(
-      "UPDATE tenant_backup_restore_plan_inventories SET state='sealed',chain_digest=? WHERE operation_id=?"
-    )
-    .run(digest('2'), OPERATION);
   if (options.written !== false)
-    for (const [database, resourceId] of [
-      [adminDb, 'admin-db'],
-      [core, 'core-db'],
+    for (const [database, boundaryTable, resourceId] of [
+      [adminDb, 'admin_snapshot_boundaries', 'admin-db'],
+      [core, 'core_snapshot_boundaries', 'core-db'],
     ] as const)
       database
         .prepare(
-          `INSERT INTO tenant_backup_restore_targets
-          (id,tenant_id,operation_id,resource_id,plan_digest,seed_fingerprint,owner,fencing_token,lease_expires_at,state)
-          VALUES (?,?,?,?,?,?,'restore-worker',?,?,'loading')`
+          `INSERT INTO "${boundaryTable}"
+          (boundary_id,tenant_id,boundary_kind,state,operation_id,resource_id,exclusive_lock_key,lease_owner,fencing_token,lease_expires_at,boundary_clock,metadata_json,created_at,updated_at)
+          VALUES (?,?,'restore_target','loading',?,?,'restore_target','restore-worker',?,?,1,?,1,1)`
         )
         .run(
           `${OPERATION}:${resourceId}`,
           'tenant-a',
           OPERATION,
           resourceId,
-          digest('2'),
-          digest('3'),
           claimed.fencing_token,
-          applying.lease_expires_at
+          applying.lease_expires_at,
+          JSON.stringify({ plan_digest: digest('2'), seed_fingerprint: digest('3') })
         );
 
   const settings = kv();
@@ -609,6 +593,21 @@ async function environment(
 const count = (database: DatabaseSync, sql: string) =>
   Number((database.prepare(sql).get() as { n: number }).n);
 
+const readDiscard = (adminDb: DatabaseSync) => {
+  const row = adminDb
+    .prepare('SELECT discard_state_json FROM tenant_backup_operations WHERE id=?')
+    .get(OPERATION) as { discard_state_json: string | null } | undefined;
+  return row?.discard_state_json
+    ? (JSON.parse(row.discard_state_json) as {
+        decision: string | null;
+        blocker_kind: string | null;
+        blocker_json: string | null;
+        settings_deleted_at: number | null;
+        kv_sweep_json: string | null;
+      })
+    : null;
+};
+
 describe('tenant restore discard after a partially written import', () => {
   it('discards the restored tenant on cancel, keeps audit rows and leaves tenant b untouched', async () => {
     const env = await environment();
@@ -626,26 +625,19 @@ describe('tenant restore discard after a partially written import', () => {
           const receiptId = `${prefix}${acknowledged ? '1' : '0'}`.repeat(32);
           receiptDatabase
             .prepare(
-              `INSERT INTO support_ops_account_result_receipts
-              (receipt_id,tenant_id,action_id,account_id,legacy_user_id,operation_id,
+              `INSERT INTO support_operation_actions
+              (id,record_kind,tenant_id,action_id,account_id,user_id,operation_id,
                source_version_ms,actor_id,request_hash,attempt_token,succeeded,applied,
-               created_at_ms,acknowledged_at_ms,delete_after_ms)
-              VALUES (?,?,'shared-action','absent-account','absent-user','shared-op',?,'admin',?,
-                '00000000-0000-4000-8000-000000000001',1,1,1,?,?)`
+               created_at,updated_at)
+              VALUES (?,'account_receipt',?,'shared-action','absent-account','absent-user','shared-op',?,'admin',?,
+                '00000000-0000-4000-8000-000000000001',1,1,1,1)`
             )
-            .run(
-              receiptId,
-              tenant,
-              acknowledged ? 2 : 1,
-              receiptId,
-              acknowledged ? 2 : null,
-              acknowledged ? 86_400_002 : null
-            );
+            .run(receiptId, tenant, acknowledged ? 2 : 1, receiptId);
         }
       }
       const retainedReceipts = receiptDatabase
         .prepare(
-          "SELECT * FROM support_ops_account_result_receipts WHERE tenant_id='tenant-b' ORDER BY receipt_id"
+          "SELECT * FROM support_operation_actions WHERE record_kind='account_receipt' AND tenant_id='tenant-b' ORDER BY id"
         )
         .all();
       expect(retainedReceipts).toHaveLength(2);
@@ -658,22 +650,22 @@ describe('tenant restore discard after a partially written import', () => {
       expect(operation).toMatchObject({ state: 'cancelled', failure_reason: null });
 
       for (const table of [
-        'users_core',
+        'identity_accounts',
+        'contact_points',
         'sessions',
         'roles',
-        'service_group_inputs',
-        'support_ops_account_result_receipts',
+        'dynamic_group_evaluations',
+        'support_operation_actions',
       ])
         expect(
           count(core, `SELECT count(*) AS n FROM ${table} WHERE tenant_id='tenant-a'`),
           table
         ).toBe(0);
-      expect(count(pii, "SELECT count(*) AS n FROM users_pii WHERE tenant_id='tenant-a'")).toBe(0);
       expect(
-        count(
-          adminDb,
-          "SELECT count(*) AS n FROM tenant_settings_documents WHERE tenant_id='tenant-a'"
-        )
+        count(pii, "SELECT count(*) AS n FROM linked_identities WHERE tenant_id='tenant-a'")
+      ).toBe(0);
+      expect(
+        count(adminDb, "SELECT count(*) AS n FROM settings_documents WHERE tenant_id='tenant-a'")
       ).toBe(0);
       // The tenant row stays and is marked deleted; audit and log rows stay.
       expect(core.prepare("SELECT lifecycle_state FROM tenants WHERE id='tenant-a'").get()).toEqual(
@@ -687,18 +679,26 @@ describe('tenant restore discard after a partially written import', () => {
           .all()
           .map((row: { id: string }) => row.id)
       ).toEqual(['approval-a', 'cancel-a', 'request-a']);
-      expect(count(core, "SELECT count(*) AS n FROM audit_log WHERE id='audit-a'")).toBe(1);
-      // Kept history tied to a discarded user follows its ON DELETE CASCADE.
-      expect(count(core, "SELECT count(*) AS n FROM consent_history WHERE id='consent-a'")).toBe(0);
+      expect(count(core, "SELECT count(*) AS n FROM core_audit_events WHERE id='audit-a'")).toBe(1);
+      // Kept history without a cascading user FK stays alongside core_audit_events.
+      expect(
+        count(core, "SELECT count(*) AS n FROM config_change_history WHERE id='history-a'")
+      ).toBe(1);
       // Restore receipts are fenced and kept.
-      expect(core.prepare('SELECT state FROM tenant_backup_restore_targets').all()).toEqual([
-        { state: 'invalid' },
-      ]);
+      expect(
+        core
+          .prepare(
+            "SELECT state FROM core_snapshot_boundaries WHERE boundary_kind='restore_target'"
+          )
+          .all()
+      ).toEqual([{ state: 'invalid' }]);
       expect(env.settings.values.has('settings:tenant:tenant-a:security')).toBe(false);
       expect(env.settings.values.has('settings:tenant:tenant-b:security')).toBe(true);
       expect(
         receiptDatabase
-          .prepare('SELECT * FROM support_ops_account_result_receipts ORDER BY receipt_id')
+          .prepare(
+            "SELECT * FROM support_operation_actions WHERE record_kind='account_receipt' ORDER BY id"
+          )
           .all()
       ).toEqual(retainedReceipts);
       expect(env.tenantB()).toEqual(before);
@@ -725,9 +725,9 @@ describe('tenant restore discard after a partially written import', () => {
         state: 'failed',
         failure_reason: 'backup_sqlite_row_too_large',
       });
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        0
-      );
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(0);
       expect(env.tenantB()).toEqual(before);
     } finally {
       env.close();
@@ -766,7 +766,7 @@ describe('tenant restore discard after a partially written import', () => {
       const { operation } = await env.drive();
       expect(operation).toMatchObject({ state: 'cancelled' });
       for (const sql of [
-        "SELECT count(*) AS n FROM tenant_settings_documents WHERE tenant_id='tenant-a'",
+        "SELECT count(*) AS n FROM settings_documents WHERE tenant_id='tenant-a'",
         "SELECT count(*) AS n FROM admin_role_assignments WHERE tenant_id='tenant-a'",
       ])
         expect(count(adminDb, sql), sql).toBe(0);
@@ -811,18 +811,15 @@ describe('tenant restore discard after a partially written import', () => {
       expect(codes).toContain('backup_import_cleanup_legal_hold');
       // Later ticks keep stopping on it: the decision and the stop were recorded together.
       expect((await env.drive(3)).codes).toEqual(['backup_import_cleanup_legal_hold']);
+      expect(JSON.parse(readDiscard(adminDb)?.blocker_json ?? '{}')).toEqual({
+        holdIds: ['hold-a'],
+        restoredHolds: 1,
+        bundleHoldIds: [],
+        bundleHolds: 0,
+      });
       expect(
-        JSON.parse(
-          (
-            adminDb.prepare('SELECT blocker_json FROM tenant_backup_import_discards').get() as {
-              blocker_json: string;
-            }
-          ).blocker_json
-        )
-      ).toEqual({ holdIds: ['hold-a'], restoredHolds: 1, bundleHoldIds: [], bundleHolds: 0 });
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        2
-      );
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(3);
       expect(core.prepare("SELECT lifecycle_state FROM tenants WHERE id='tenant-a'").get()).toEqual(
         {
           lifecycle_state: 'provisioning',
@@ -838,39 +835,39 @@ describe('tenant restore discard after a partially written import', () => {
     const { core, admin: adminDb } = env.databases;
     try {
       // The validated input still lists the holds' keys.
-      adminDb.exec(`
-        INSERT INTO tenant_backup_validation_sessions(id,tenant_id,operation_id,fencing_token,state,created_at)
-        VALUES ('session-a','tenant-a','${OPERATION}',1,'sealed',1);
-        INSERT INTO tenant_backup_validation_records(session_id,tenant_id,module,collection,record_id,bundle_id)
-        VALUES ('session-a','tenant-a','core','core.legal_holds','[["text","hold-in-bundle"]]','${'a'.repeat(32)}');
-      `);
+      adminDb
+        .prepare('UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id=?')
+        .run(
+          JSON.stringify({
+            sessions: { 'session-a': { fencing_token: 1, state: 'sealed', created_at: 1 } },
+            finalized: {
+              session_id: 'session-a',
+              input_inventory_digest: digest('e'),
+              examined_references: 0,
+              unresolved_provenance: 0,
+            },
+          }),
+          OPERATION
+        );
       adminDb
         .prepare(
-          `INSERT INTO tenant_backup_input_validations
-          (operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance)
-          VALUES (?,'tenant-a','session-a',?,0,0)`
+          `INSERT INTO tenant_backup_operation_datasets
+          (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,dataset_id,module_name,record_key,bundle_id,created_at)
+          VALUES ('valrec-1','tenant-a',?,'validation_record','session-a','core.legal_holds','core','[["text","hold-in-bundle"]]',?,1)`
         )
-        .run(OPERATION, digest('e'));
+        .run(OPERATION, 'a'.repeat(32));
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       const { codes } = await env.drive(10);
       expect(codes).toContain('backup_import_cleanup_legal_hold');
-      expect(
-        JSON.parse(
-          (
-            adminDb.prepare('SELECT blocker_json FROM tenant_backup_import_discards').get() as {
-              blocker_json: string;
-            }
-          ).blocker_json
-        )
-      ).toEqual({
+      expect(JSON.parse(readDiscard(adminDb)?.blocker_json ?? '{}')).toEqual({
         holdIds: [],
         restoredHolds: 0,
         bundleHoldIds: ['hold-in-bundle'],
         bundleHolds: 2,
       });
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        2
-      );
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(2);
     } finally {
       env.close();
     }
@@ -880,9 +877,9 @@ describe('tenant restore discard after a partially written import', () => {
     const env = await environment();
     const { core } = env.databases;
     try {
-      // Tenant b's session points at tenant a's user: deleting the user would cascade into it.
+      // Tenant b's contact_point points at tenant a's account: deleting the account would cascade into it.
       core.exec(
-        "INSERT INTO sessions(id,user_id,tenant_id,expires_at,created_at) VALUES ('session-b-on-a','user-a','tenant-b',9,1)"
+        "INSERT INTO contact_points(id,tenant_id,subject_id,account_id,contact_type,created_at,updated_at) VALUES ('cp-b-on-a','tenant-b','subject:user-b','account:user-a','email',1,1)"
       );
       const before = env.tenantB();
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
@@ -890,9 +887,13 @@ describe('tenant restore discard after a partially written import', () => {
       expect(operation?.state).toBe('cancelling');
       expect(codes).toContain('backup_import_cleanup_blocked');
       expect(env.tenantB()).toEqual(before);
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE id='user-a'")).toBe(1);
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE id='account:user-a'")
+      ).toBe(1);
       // The other restored user had no such reference and is gone.
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE id='user-a2'")).toBe(0);
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE id='account:user-a2'")
+      ).toBe(0);
     } finally {
       env.close();
     }
@@ -928,19 +929,19 @@ describe('tenant restore discard after a partially written import', () => {
       // Admin keeps one receipt per tenant, so tenant b can still start a restore there.
       adminDb
         .prepare(
-          `INSERT INTO tenant_backup_restore_targets
-          (id,tenant_id,operation_id,resource_id,plan_digest,seed_fingerprint,owner,fencing_token,lease_expires_at,state)
-          VALUES ('b-target','tenant-b','b-import','admin-db',?,?,'worker',1,1,'loading')`
+          `INSERT INTO admin_snapshot_boundaries
+          (boundary_id,tenant_id,boundary_kind,state,operation_id,resource_id,exclusive_lock_key,lease_owner,fencing_token,lease_expires_at,boundary_clock,metadata_json,created_at,updated_at)
+          VALUES ('b-target','tenant-b','restore_target','loading','b-import','admin-db','restore_target','worker',1,1,1,?,1,1)`
         )
-        .run(digest('8'), digest('9'));
+        .run(JSON.stringify({ plan_digest: digest('8'), seed_fingerprint: digest('9') }));
       expect(() =>
         adminDb
           .prepare(
-            `INSERT INTO tenant_backup_restore_targets
-            (id,tenant_id,operation_id,resource_id,plan_digest,seed_fingerprint,owner,fencing_token,lease_expires_at,state)
-            VALUES ('a-again','tenant-a','a-import-2','admin-db',?,?,'worker',1,1,'loading')`
+            `INSERT INTO admin_snapshot_boundaries
+            (boundary_id,tenant_id,boundary_kind,state,operation_id,resource_id,exclusive_lock_key,lease_owner,fencing_token,lease_expires_at,boundary_clock,metadata_json,created_at,updated_at)
+            VALUES ('a-again','tenant-a','restore_target','loading','a-import-2','admin-db','restore_target','worker',1,1,1,?,1,1)`
           )
-          .run(digest('8'), digest('9'))
+          .run(JSON.stringify({ plan_digest: digest('8'), seed_fingerprint: digest('9') }))
       ).toThrow();
     } finally {
       env.close();
@@ -957,9 +958,7 @@ describe('tenant restore discard after a partially written import', () => {
       for (let i = 0; i < 40; i++) {
         env.now.value += 60_000;
         await env.drive(1);
-        const row = env.databases.admin
-          .prepare('SELECT settings_deleted_at FROM tenant_backup_import_discards')
-          .get() as { settings_deleted_at: number | null } | undefined;
+        const row = readDiscard(env.databases.admin);
         if (row?.settings_deleted_at) break;
       }
       core.prepare("UPDATE tenants SET lifecycle_state='provisioning' WHERE id='tenant-a'").run();
@@ -981,9 +980,7 @@ describe('tenant restore discard after a partially written import', () => {
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       for (let i = 0; i < 40; i++) {
         await env.drive(1);
-        const row = env.databases.admin
-          .prepare('SELECT settings_deleted_at FROM tenant_backup_import_discards')
-          .get() as { settings_deleted_at: number | null } | undefined;
+        const row = readDiscard(env.databases.admin);
         if (row?.settings_deleted_at) break;
       }
       // A projection that read the document before it was deleted writes its key afterwards,
@@ -1011,7 +1008,7 @@ describe('tenant restore discard after a partially written import', () => {
     const documents = () =>
       count(
         env.databases.admin,
-        "SELECT count(*) AS n FROM tenant_settings_documents WHERE tenant_id='tenant-a'"
+        "SELECT count(*) AS n FROM settings_documents WHERE tenant_id='tenant-a'"
       );
     try {
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
@@ -1024,9 +1021,7 @@ describe('tenant restore discard after a partially written import', () => {
         ({ operation } = await env.drive(1));
         if (documents() < rows) documentsLeft.push(documents());
         if (clientKeys() < keys) deletedPerCall.push(keys - clientKeys());
-        const row = env.databases.admin
-          .prepare('SELECT kv_sweep_json FROM tenant_backup_import_discards')
-          .get() as { kv_sweep_json: string | null } | undefined;
+        const row = readDiscard(env.databases.admin);
         const sweep = JSON.parse(row?.kv_sweep_json ?? '{}')[prefix];
         if (sweep?.cursor) recordedMidPass.push(sweep.deleted);
       }
@@ -1049,23 +1044,21 @@ describe('tenant restore discard after a partially written import', () => {
       // Let the cleanup decide (3.5 minutes), then change the core schema before it deletes.
       for (let i = 0; i < 10; i++) {
         await env.drive(1);
-        const row = adminDb.prepare('SELECT decision FROM tenant_backup_import_discards').get() as
-          | { decision: string | null }
-          | undefined;
+        const row = readDiscard(adminDb);
         if (row?.decision) break;
       }
-      core.exec('CREATE INDEX late_addition ON users_core(created_at)');
+      core.exec('CREATE INDEX late_addition ON identity_accounts(created_at)');
       const stopped = await env.drive(3);
       expect(stopped.codes).toContain('backup_import_cleanup_schema_changed');
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        2
-      );
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(2);
       core.exec('DROP INDEX late_addition');
       const { operation } = await env.drive();
       expect(operation?.state).toBe('cancelled');
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        0
-      );
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(0);
     } finally {
       env.close();
     }
@@ -1078,14 +1071,12 @@ describe('tenant restore discard after a partially written import', () => {
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       for (let i = 0; i < 10; i++) {
         await env.drive(1);
-        const row = adminDb.prepare('SELECT decision FROM tenant_backup_import_discards').get() as
-          | { decision: string | null }
-          | undefined;
+        const row = readDiscard(adminDb);
         if (row?.decision) break;
       }
       // The next lease plans on a changed schema, which is reverted to the recorded one right
       // after planning: the recorded and current schemas match, but the plan does not.
-      core.exec('CREATE INDEX plan_only ON users_core(created_at)');
+      core.exec('CREATE INDEX plan_only ON identity_accounts(created_at)');
       // Reads 1-3 belong to the planning of a lease; the 4th is the check before a delete.
       let reverted = false;
       env.coreSchemaReads.onRead = (read) => {
@@ -1099,12 +1090,12 @@ describe('tenant restore discard after a partially written import', () => {
       env.coreSchemaReads.onRead = undefined;
       expect(reverted).toBe(true);
       expect(codes).toContain('backup_import_cleanup_schema_changed');
+      expect({ blocker_kind: readDiscard(adminDb)?.blocker_kind ?? null }).toEqual({
+        blocker_kind: 'schema_changed',
+      });
       expect(
-        adminDb.prepare('SELECT blocker_kind FROM tenant_backup_import_discards').get()
-      ).toEqual({ blocker_kind: 'schema_changed' });
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        2
-      );
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(2);
       // A later lease plans on the recorded schema again and finishes.
       const { operation } = await env.drive();
       expect(operation?.state).toBe('cancelled');
@@ -1122,23 +1113,23 @@ describe('tenant restore discard after a partially written import', () => {
         expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, external_provider_id TEXT,
         external_provider_sub TEXT, tenant_id TEXT NOT NULL DEFAULT 'default',
         external_provider_sid TEXT,
-        FOREIGN KEY (user_id) REFERENCES users_core(id) ON DELETE ${action});
-      INSERT INTO sessions_next SELECT id,user_id,expires_at,created_at,external_provider_id,
+        FOREIGN KEY (user_id) REFERENCES identity_accounts(id) ON DELETE ${action});
+      INSERT INTO sessions_next SELECT id,
+        CASE WHEN user_id LIKE 'account:%' THEN user_id ELSE 'account:' || user_id END,
+        expires_at,created_at,external_provider_id,
         external_provider_sub,tenant_id,external_provider_sid FROM sessions;
       DROP TABLE sessions;
       ALTER TABLE sessions_next RENAME TO sessions;
       PRAGMA foreign_keys = ON;`;
     try {
       core.exec(
-        "INSERT INTO sessions(id,user_id,tenant_id,expires_at,created_at) VALUES ('session-b-on-a','user-a','tenant-b',9,1)"
+        "INSERT INTO sessions(id,user_id,tenant_id,expires_at,created_at) VALUES ('session-b-on-a','account:user-a','tenant-b',9,1)"
       );
       core.exec(sessionsWith('CASCADE'));
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       for (let i = 0; i < 10; i++) {
         await env.drive(1);
-        const row = adminDb.prepare('SELECT decision FROM tenant_backup_import_discards').get() as
-          | { decision: string | null }
-          | undefined;
+        const row = readDiscard(adminDb);
         if (row?.decision) break;
       }
       // While the planner reads the sessions page, its foreign key briefly does not cascade.
@@ -1171,9 +1162,7 @@ describe('tenant restore discard after a partially written import', () => {
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       for (let i = 0; i < 10; i++) {
         await env.drive(1);
-        const row = adminDb.prepare('SELECT decision FROM tenant_backup_import_discards').get() as
-          | { decision: string | null }
-          | undefined;
+        const row = readDiscard(adminDb);
         if (row?.decision) break;
       }
       // sessions is away only while the planner lists the tables.
@@ -1243,15 +1232,15 @@ describe('tenant restore discard after a partially written import', () => {
       await env.store.requestCancel('tenant-a', OPERATION, env.now.value);
       const { operation } = await env.drive();
       expect(operation?.state).toBe('cancelled');
-      expect(count(core, "SELECT count(*) AS n FROM users_core WHERE tenant_id='tenant-a'")).toBe(
-        2
-      );
+      expect(
+        count(core, "SELECT count(*) AS n FROM identity_accounts WHERE tenant_id='tenant-a'")
+      ).toBe(2);
       expect(core.prepare("SELECT lifecycle_state FROM tenants WHERE id='tenant-a'").get()).toEqual(
         {
           lifecycle_state: 'provisioning',
         }
       );
-      expect(adminDb.prepare('SELECT decision FROM tenant_backup_import_discards').get()).toEqual({
+      expect({ decision: readDiscard(adminDb)?.decision ?? null }).toEqual({
         decision: 'none',
       });
     } finally {

@@ -8,18 +8,12 @@
 
 import type { DatabaseAdapter, DatabaseSource } from '../../db';
 import {
-  chunkForBoundParameters,
   ensureDatabaseAdapter,
   ensureOptionalDatabaseAdapter,
-  sqlPlaceholders,
 } from '../../db';
 import { createLogger } from '../../utils/logger';
 import type { CustomClaimSchema } from './resolver';
-import {
-  customAttributeFieldKey,
-  customAttributeValueKey,
-  deserializeCustomAttributeValue,
-} from './pii-field-storage';
+import { readUserCustomFields } from './non-pii-storage';
 
 const log = createLogger().module('CUSTOM-CLAIMS-DATA-FETCHER');
 
@@ -81,22 +75,11 @@ export class UserCustomDataFetcher {
           : nonPiiKeys;
 
       try {
-        const pages = await Promise.all(
-          chunkForBoundParameters(keysToFetch, 2).map((chunk) =>
-            this.coreAdapter.query<{
-              field_name: string;
-              field_value: string | null;
-            }>(
-              `SELECT field_name, field_value FROM user_custom_fields
-               WHERE tenant_id = ? AND user_id = ? AND field_name IN (${sqlPlaceholders(chunk.length)})`,
-              [tenantId, userId, ...chunk]
-            )
-          )
-        );
-        const rows = pages.flat();
-        for (const row of rows) {
-          if (row.field_value !== null) {
-            result.set(row.field_name, row.field_value);
+        const stored = await readUserCustomFields(this.coreAdapter, tenantId, userId);
+        for (const key of keysToFetch) {
+          const entry = stored[key];
+          if (entry && entry.value !== null && entry.value !== undefined) {
+            result.set(key, entry.value);
           }
         }
       } catch (error) {
@@ -105,7 +88,7 @@ export class UserCustomDataFetcher {
       }
     }
 
-    // Fetch PII data
+    // Fetch PII data from account_pii_records.custom_attributes_json
     if (piiKeys.length > 0 && this.piiAdapter) {
       const keysToFetch =
         piiKeys.length > MAX_FIELDS_PER_QUERY
@@ -117,38 +100,42 @@ export class UserCustomDataFetcher {
             piiKeys.slice(0, MAX_FIELDS_PER_QUERY))
           : piiKeys;
       try {
-        const valueKeys = keysToFetch.map(customAttributeValueKey);
-        const piiAdapter = this.piiAdapter;
-        // PostgreSQL returns JSONB decoded: read it as the JSON text D1 stores, as the profile's
-        // sensitive values are read.
-        const valueColumn =
-          piiAdapter.getType?.() === 'postgres' ? 'value_json::text AS value_json' : 'value_json';
-        const pages = await Promise.all(
-          chunkForBoundParameters(valueKeys, 2).map((chunk) =>
-            piiAdapter.query<{
-              value_key: string;
-              value_json: unknown;
-            }>(
-              `SELECT value_key, ${valueColumn}
-                 FROM identity_sensitive_values
-                WHERE tenant_id = ?
-                  AND owner_type = 'runtime_user'
-                  AND owner_id = ?
-                  AND value_key IN (${sqlPlaceholders(chunk.length)})
-                  AND lifecycle_state = 'active'
-                ORDER BY value_key ASC`,
-              [tenantId, userId, ...chunk]
-            )
-          )
+        const row = await this.piiAdapter.queryOne<{ custom_attributes_json: unknown }>(
+          `SELECT custom_attributes_json
+             FROM account_pii_records
+            WHERE tenant_id = ?
+              AND user_id = ?
+              AND lifecycle_state = 'active'
+            LIMIT 1`,
+          [tenantId, userId]
         );
-        const rows = pages.flat();
-        for (const row of rows) {
-          const fieldKey = customAttributeFieldKey(row.value_key);
-          const value = deserializeCustomAttributeValue(row.value_json);
-          if (this.strict && fieldKey && value === null && row.value_json !== null) {
-            throw new Error('custom_data_unreadable');
+        if (row && row.custom_attributes_json !== null && row.custom_attributes_json !== undefined) {
+          let parsed: unknown = row.custom_attributes_json;
+          if (typeof parsed === 'string') {
+            try {
+              parsed = JSON.parse(parsed) as unknown;
+            } catch {
+              if (this.strict) throw new Error('custom_data_unreadable');
+              parsed = null;
+            }
           }
-          if (fieldKey && value !== null) result.set(fieldKey, value);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            if (this.strict) throw new Error('custom_data_unreadable');
+          } else {
+            const record = parsed as Record<string, unknown>;
+            for (const key of keysToFetch) {
+              if (!Object.prototype.hasOwnProperty.call(record, key)) continue;
+              const rawVal = record[key];
+              if (rawVal === null || rawVal === undefined) continue;
+              if (typeof rawVal === 'string') {
+                result.set(key, rawVal);
+              } else if (typeof rawVal === 'number' || typeof rawVal === 'boolean') {
+                result.set(key, String(rawVal));
+              } else {
+                result.set(key, JSON.stringify(rawVal));
+              }
+            }
+          }
         }
       } catch (error) {
         log.error('Failed to fetch PII custom data', { tenantId }, error as Error);

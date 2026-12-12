@@ -121,7 +121,7 @@ export async function processAgentTokenRevocationOutbox(
           id: createId('audit'),
           tenantId: claimed.tenantId,
           action: 'agent.token.revocation.dead_letter',
-          resourceType: 'admin_agent_token_revocation_outbox',
+          resourceType: 'admin_event_outbox',
           resourceId: claimed.id,
           severity: 'critical',
           actorType: 'system',

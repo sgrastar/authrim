@@ -380,7 +380,7 @@ describe('Audit Utils', () => {
       );
       expect(
         adapter.execute.mock.calls.some(([sql]) =>
-          String(sql).includes('INSERT INTO sensitive_detail_chunk_index')
+          String(sql).includes('INSERT INTO log_chunk_record_index')
         )
       ).toBe(true);
     });
@@ -558,7 +558,7 @@ describe('Audit Utils', () => {
       );
       expect(
         adapter.execute.mock.calls.some(([sql]) =>
-          String(sql).includes('INSERT INTO sensitive_detail_chunk_index')
+          String(sql).includes('INSERT INTO log_chunk_record_index')
         )
       ).toBe(true);
     });

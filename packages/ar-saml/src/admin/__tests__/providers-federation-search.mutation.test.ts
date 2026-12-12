@@ -59,8 +59,32 @@ function source(overrides: Record<string, unknown> = {}): FederationLoginSource 
   } as unknown as FederationLoginSource;
 }
 
+function validDocumentsJson(documentId = 'doc-1') {
+  return JSON.stringify([
+    {
+      id: documentId,
+      document_type: 'saml_aggregate_runtime_snapshot',
+      source_url: 'https://metadata.example.test/federation.xml',
+      document_hash: 'doc-hash-1',
+      document_ref: 'job-1',
+      fetched_at: 1,
+      validated_at: 1,
+      validation_state: 'valid',
+      created_at: 1,
+      updated_at: 1,
+    },
+  ]);
+}
+
 function row(entityId: string, extra: Record<string, unknown> = {}) {
-  return { entity_id: entityId, display_name: null, summary_json: null, ...extra };
+  return {
+    entity_id: entityId,
+    display_name: null,
+    summary_json: null,
+    active_metadata_document_id: 'doc-1',
+    metadata_documents_json: validDocumentsJson('doc-1'),
+    ...extra,
+  };
 }
 
 const rows = (count: number, prefix = 'https://idp') =>
@@ -241,6 +265,8 @@ describe('getFederationSourceForLogin', () => {
     admin().queryOne.mockResolvedValue({
       display_name: 'Federation',
       protocol_payload_json: payload(),
+      active_metadata_document_id: 'doc-1',
+      metadata_documents_json: validDocumentsJson('doc-1'),
     });
 
     const result = await getFederationSourceForLogin(env, 'tenant-a', 'src-1');
@@ -253,15 +279,39 @@ describe('getFederationSourceForLogin', () => {
   it.each([
     ['no row', null],
     [
-      'a payload that cannot serve IdPs',
-      { display_name: 'F', protocol_payload_json: JSON.stringify({}) },
+      'a source whose active document is not valid',
+      {
+        display_name: 'F',
+        protocol_payload_json: payload(),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: '[]',
+      },
     ],
-    ['a payload without a payload at all', { display_name: 'F', protocol_payload_json: null }],
+    [
+      'a payload that cannot serve IdPs',
+      {
+        display_name: 'F',
+        protocol_payload_json: JSON.stringify({}),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
+      },
+    ],
+    [
+      'a payload without a payload at all',
+      {
+        display_name: 'F',
+        protocol_payload_json: null,
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
+      },
+    ],
     [
       'a source in manual mode',
       {
         display_name: 'F',
         protocol_payload_json: payload({ runtimeResolution: { ...policy, mode: 'manual' } }),
+        active_metadata_document_id: 'doc-1',
+        metadata_documents_json: validDocumentsJson('doc-1'),
       },
     ],
   ])('answers null for %s', async (_label, queried) => {
@@ -286,6 +336,8 @@ describe('hasExternalDiscoverySource', () => {
         ...(mode === 'external_ds' ? { discoveryServiceUrl: 'https://ds.example.test/' } : {}),
       },
     }),
+    active_metadata_document_id: 'doc-1',
+    metadata_documents_json: validDocumentsJson('doc-1'),
   });
 
   it('is true when any servable active source uses an external discovery service', async () => {

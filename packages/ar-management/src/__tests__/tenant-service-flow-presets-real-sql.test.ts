@@ -154,11 +154,11 @@ describe('tenant service-flow provisioning with the migrated SQL schema', () => 
     const adminDb = openAdminDatabase();
     opened.push(adminDb);
     const admin = sqliteAdapterFor(adminDb);
-    await admin.execute(`INSERT INTO destination_profiles (id,tenant_id,destination_type,profile_key,display_name,lifecycle_state,active_version_id,created_at,updated_at)
-      VALUES ('output','default','oidc','output','Output','active','output-v1',1,1)`);
+    await admin.execute(`INSERT INTO mapping_profiles (id,tenant_id,profile_kind,profile_type,profile_key,display_name,lifecycle_state,active_version_id,created_at,updated_at)
+      VALUES ('output','default','destination','oidc','output','Output','active','output-v1',1,1)`);
     await admin.execute(
-      `INSERT INTO destination_profile_versions (id,tenant_id,profile_id,version_label,lifecycle_state,schema_hash,schema_json,validation_summary_json,warning_summary_json,release_impact_json,created_at,updated_at)
-      VALUES ('output-v1','default','output','v1','active','hash',?,'{}','{}','{}',1,1)`,
+      `INSERT INTO mapping_profile_versions (id,tenant_id,version_kind,profile_id,version_label,lifecycle_state,schema_hash,schema_json,details_json,created_at,updated_at)
+      VALUES ('output-v1','default','destination_version','output','v1','active','hash',?,'{"validation_summary":{},"warning_summary":{},"release_impact":{}}',1,1)`,
       [
         JSON.stringify({
           destinationType: 'oidc',
@@ -425,12 +425,41 @@ describe('tenant service-flow provisioning with the migrated SQL schema', () => 
   it('rebinds custom-screen ids and copies a referenced attribute and method profile', async () => {
     const source = store('source');
     const target = store('target');
-    const profileSql =
-      'CREATE TABLE authentication_method_profiles (id TEXT PRIMARY KEY, tenant_id TEXT, name TEXT, name_key TEXT, values_json TEXT, version INTEGER, created_by TEXT, created_at INTEGER, updated_at INTEGER, base_profile_id TEXT)';
+    const profileSql = `CREATE TABLE settings_documents (
+      id TEXT PRIMARY KEY NOT NULL,
+      doc_kind TEXT NOT NULL,
+      scope_kind TEXT NOT NULL,
+      tenant_id TEXT NOT NULL DEFAULT 'platform',
+      scope_id TEXT NOT NULL DEFAULT 'platform',
+      category_or_key TEXT NOT NULL,
+      name TEXT,
+      name_key TEXT,
+      base_profile_id TEXT,
+      base_version INTEGER,
+      locked INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL DEFAULT 'active',
+      state_token TEXT,
+      document_json TEXT NOT NULL DEFAULT '{}',
+      version_hash TEXT,
+      revision INTEGER NOT NULL DEFAULT 1,
+      projection_state TEXT,
+      projected_at INTEGER,
+      reconciled_at INTEGER NOT NULL DEFAULT 0,
+      published_at INTEGER,
+      deleted_at INTEGER,
+      created_by TEXT,
+      updated_by TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`;
     source.db.exec(profileSql);
     target.db.exec(profileSql);
     await source.adapter.execute(
-      "INSERT INTO authentication_method_profiles VALUES ('method-source','default','Members','members','{}',1,'admin',1,1,NULL)"
+      `INSERT INTO settings_documents (
+         id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+         name, name_key, base_profile_id, document_json, revision, status,
+         created_by, created_at, updated_at
+       ) VALUES ('method-source','authentication_method_profile','tenant','default','default','named:members','Members','members',NULL,'{}',1,'active','admin',1,1)`
     );
     await source.adapter.execute(
       "INSERT INTO custom_claim_schemas (id,tenant_id,field_key,active_field_key,display_label,field_type,created_at,updated_at) VALUES ('claim-color','default','favorite_color','favorite_color','Favorite color','string',1,1)"
@@ -466,7 +495,7 @@ describe('tenant service-flow provisioning with the migrated SQL schema', () => 
     expect(copiedStep!.config.authentication_profile_ref).not.toBe('method-source');
     expect(
       await target.adapter.queryOne(
-        'SELECT id FROM authentication_method_profiles WHERE tenant_id=? AND id=?',
+        "SELECT id FROM settings_documents WHERE doc_kind='authentication_method_profile' AND scope_kind='tenant' AND tenant_id=? AND id=?",
         ['target', copiedStep!.config.authentication_profile_ref]
       )
     ).not.toBeNull();
@@ -534,11 +563,11 @@ describe('tenant service-flow provisioning with the migrated SQL schema', () => 
       "SELECT id FROM consent_statements WHERE tenant_id='target'"
     );
     expect(copied?.id).not.toBe(statement.id);
-    expect(
-      await target.adapter.query(
-        "SELECT id FROM consent_statement_localizations WHERE tenant_id='target'"
-      )
-    ).not.toHaveLength(0);
+    const copiedVersions = await target.adapter.query<{ localizations_json: string }>(
+      "SELECT localizations_json FROM consent_statement_versions WHERE tenant_id='target'"
+    );
+    expect(copiedVersions).not.toHaveLength(0);
+    expect(Object.keys(JSON.parse(copiedVersions[0].localizations_json))).not.toHaveLength(0);
     expect(
       await target.adapter.query("SELECT id FROM flows WHERE tenant_id='target' AND is_builtin=1")
     ).toHaveLength(1);

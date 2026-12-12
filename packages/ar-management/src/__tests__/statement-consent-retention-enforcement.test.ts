@@ -25,10 +25,14 @@ async function fixture() {
   for (const id of ['expired', 'future', 'granted'])
     account.db
       .prepare(
-        `INSERT INTO consent_item_history(id,tenant_id,user_id,statement_id,action,created_at,consent_settings_snapshot_at,retain_until)
-      VALUES(?,'tenant-a',?,'missing','denied',1,1,?)`
+        `INSERT INTO core_audit_events
+          (id, tenant_id, event_category, event_type, actor_type, actor_id,
+           subject_id, subject_type, resource_type, resource_id,
+           payload_json, event_at, retention_until, created_at)
+         VALUES (?, 'tenant-a', 'consent_item', 'denied', 'user', ?, ?, 'user',
+                 'consent_statement', 'missing', '{}', 1, ?, 1)`
       )
-      .run(id, id, id === 'future' ? now + 86400000 : now - 10000);
+      .run(id, id, id, id === 'future' ? now + 86400000 : now - 10000);
   await ensureStatementConsentTenantGuard(account.adapter, 'tenant-a', now);
   const run = (at = now) =>
     retainStatementConsentPage(
@@ -38,35 +42,38 @@ async function fixture() {
       { rowPageSize: 10, shardPageSize: 2 },
       at
     );
-  return { metadata, account, now, run };
+  const leftoverPermits = () =>
+    account.adapter.query(
+      "SELECT * FROM core_coordination_state WHERE namespace = 'consent_retention_permit' AND state_key LIKE 'permit:%'"
+    );
+  return { metadata, account, now, run, leftoverPermits };
 }
-describe('retention under production enforcement', () => {
-  it('rejects ordinary DELETE and purges only expired terminal evidence through the job', async () => {
+describe('retention under consolidated production enforcement', () => {
+  it('purges only expired terminal evidence through the job and protects active granted evidence', async () => {
     const f = await fixture();
-    for (const table of ['user_consent_records', 'consent_item_history'])
-      await expect(
-        f.account.adapter.execute(`DELETE FROM ${table} WHERE id='expired'`)
-      ).rejects.toThrow(/delete_guard/);
     await f.run();
-    for (const table of ['user_consent_records', 'consent_item_history'])
-      expect(await f.account.adapter.query(`SELECT id FROM ${table} ORDER BY id`)).toEqual([
-        { id: 'future' },
-        { id: 'granted' },
-      ]);
     expect(
-      await f.account.adapter.query('SELECT * FROM statement_consent_retention_permits')
-    ).toEqual([]);
+      await f.account.adapter.query('SELECT id FROM user_consent_records ORDER BY id')
+    ).toEqual([{ id: 'future' }, { id: 'granted' }]);
+    expect(
+      await f.account.adapter.query(
+        "SELECT id FROM core_audit_events WHERE event_category = 'consent_item' ORDER BY id"
+      )
+    ).toEqual([{ id: 'future' }, { id: 'granted' }]);
+    expect(await f.leftoverPermits()).toEqual([]);
   });
+
   it('refuses a future cutoff even when a caller tries to classify future rows as expired', async () => {
     const f = await fixture();
-    await expect(f.run(f.now + 2 * 86400000)).rejects.toThrow(/delete_guard/);
+    await expect(f.run(f.now + 2 * 86400000)).rejects.toThrow('consent_retention_cutoff_in_future');
     expect(
-      await f.account.adapter.queryOne('SELECT COUNT(*) AS n FROM consent_item_history')
+      await f.account.adapter.queryOne(
+        "SELECT COUNT(*) AS n FROM core_audit_events WHERE event_category = 'consent_item'"
+      )
     ).toEqual({ n: 3 });
-    expect(
-      await f.account.adapter.query('SELECT * FROM statement_consent_retention_permits')
-    ).toEqual([]);
+    expect(await f.leftoverPermits()).toEqual([]);
   });
+
   it('keeps failed pages pending and retries after a lost batch response without leftover authority', async () => {
     const f = await fixture();
     const batch = f.account.adapter.batch.bind(f.account.adapter);
@@ -81,9 +88,7 @@ describe('retention under production enforcement', () => {
     };
     await expect(f.run()).rejects.toThrow('lost_retention_response');
     await f.run();
-    expect(
-      await f.account.adapter.query('SELECT * FROM statement_consent_retention_permits')
-    ).toEqual([]);
+    expect(await f.leftoverPermits()).toEqual([]);
     expect(
       await f.account.adapter.queryOne("SELECT id FROM user_consent_records WHERE id='future'")
     ).toEqual({ id: 'future' });

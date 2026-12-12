@@ -35,30 +35,30 @@ export async function fixture(seedAll = false) {
       )
       .run(...Object.values(row));
   const t = receipt.tenantId,
-    u = receipt.userId;
+    u = receipt.userId,
+    a = receipt.accountId;
   const rows: Record<GuestPiiErasureTable, Record<string, string | number | null>> = {
-    users_pii: {
-      id: u,
+    account_pii_records: {
       tenant_id: t,
+      account_id: a,
+      user_id: u,
+      subject_id: `subject:${u}`,
+      lifecycle_state: 'active',
       email: 'secret@example.invalid',
-      email_blind_index: 'private-index',
-      created_at: 1,
-      updated_at: 1,
-    },
-    identity_sensitive_values: {
-      id: 'sensitive',
-      tenant_id: t,
-      owner_type: 'runtime_user',
-      owner_id: u,
-      value_key: 'email',
-      value_json: '"secret@example.invalid"',
-      value_hash: 'hash',
+      phone_number: null,
+      preferred_username: 'guest-handle',
+      display_name: 'Guest User',
+      claims_json: '{"given_name":"Secret"}',
+      custom_attributes_json: '{"secret":true}',
+      webhook_snapshot_json: '{"wh":{"account_id":"x"}}',
+      version: 1,
       created_at: 1,
       updated_at: 1,
     },
     linked_identities: {
       id: 'linked',
       tenant_id: t,
+      account_id: a,
       user_id: u,
       provider_id: 'issuer',
       provider_user_id: 'subject',
@@ -68,123 +68,93 @@ export async function fixture(seedAll = false) {
     subject_identifiers: {
       id: 'identifier',
       tenant_id: t,
+      account_id: a,
+      user_id: u,
       subject_id: u,
+      identifier_kind: 'email',
       identifier_type: 'email',
       identifier_value: 'secret@example.invalid',
       created_at: 1,
       updated_at: 1,
     },
-    pairwise_subject_identifiers: {
-      id: 'pairwise',
-      tenant_id: t,
-      user_id: u,
-      client_id: 'client',
-      sector_identifier: 'sector',
-      subject: 'pairwise-value',
-      created_at: 1,
-    },
-    guest_upgrade_operations: {
-      operation_id: 'upgrade',
-      tenant_id: t,
-      user_id: u,
-      client_id: 'client',
-      initiating_session_id: 'session',
-      request_token_hash: 'a'.repeat(64),
-      method: 'email',
-      proof_payload_json: '{"secret":true}',
-      challenge_verifier: 'b'.repeat(64),
-      reservation_publication_json: '{}',
-      expires_at: 100,
-      created_at: 1,
-      updated_at: 1,
-    },
-    identity_identifier_replacement_challenges: {
-      challenge_id: 'challenge',
-      tenant_id: t,
-      account_id: u,
-      identifier_kind: 'email_exact',
-      normalized_value_json: '"secret@example.invalid"',
-      value_sha256: 'a'.repeat(64),
-      otp_verifier: 'b'.repeat(64),
-      attempt_limit: 5,
-      expires_at: 100,
-      initiating_session_ref: 'session',
-      recent_reauth_verified_at: 1,
-      created_at: 1,
-      updated_at: 1,
-    },
-    identity_identifier_replacement_operations: {
+    pii_identity_operations: {
       operation_id: 'replacement',
       tenant_id: t,
-      account_id: u,
+      operation_kind: 'identifier_replacement',
+      account_id: a,
+      user_id: u,
+      state: 'pending',
       identifier_kind: 'email_exact',
       authority: 'admin',
       idempotency_key_sha256: 'a'.repeat(64),
       request_fingerprint_sha256: 'b'.repeat(64),
       outbox_id: 'outbox',
-      retry_budget_expires_at: 100,
+      raw_payload_json: '{"email":"secret@example.invalid"}',
+      projections_json: '{"lookup":[]}',
+      expires_at: 100,
       created_at: 1,
       updated_at: 1,
     },
-    identity_identifier_replacement_history: {
+    pii_audit_events: {
+      id: 'audit-replacement',
+      tenant_id: t,
+      event_kind: 'identifier_replacement',
+      account_id: a,
+      user_id: u,
       operation_id: 'replacement',
       old_value_json: '"old@example.invalid"',
       new_value_json: '"secret@example.invalid"',
       old_value_sha256: 'a'.repeat(64),
       new_value_sha256: 'b'.repeat(64),
       normalization_version: 1,
-      actor_ref: 'actor',
+      actor_user_id: 'actor',
       authority_evidence_json: '{}',
       verification_evidence_json: '{}',
       created_at: 1,
     },
-    identity_identifier_replacement_outbox: {
-      outbox_id: 'outbox',
-      operation_id: 'replacement',
+    pii_event_outbox: {
+      id: 'outbox',
       tenant_id: t,
-      account_id: u,
-      event_kind: 'identifier_replacement',
+      topic: 'identifier.replacement',
+      partition_key: 'replacement',
       payload_json: JSON.stringify({
         operationId: 'replacement',
         tenantId: t,
-        accountId: u,
+        accountId: a,
         projections: [],
       }),
+      status: 'pending',
+      attempt_count: 0,
+      next_attempt_at: 0,
       created_at: 1,
       updated_at: 1,
     },
-    external_identifier_unlink_operations: {
-      operation_id: 'unlink',
+    pii_erasure_tombstones: {
       tenant_id: t,
-      account_id: receipt.accountId,
+      erasure_kind: 'anonymization_map',
+      record_id: u,
       user_id: u,
-      issuer_json: '"issuer"',
-      subject_json: '"subject"',
-      issuer_sha256: 'a'.repeat(64),
-      subject_sha256: 'b'.repeat(64),
-      route_projection_json: '{}',
-      created_at: 1,
-      updated_at: 1,
-    },
-    user_anonymization_map: {
-      id: 'mapping',
-      tenant_id: t,
-      user_id: u,
+      account_id: a,
       anonymized_user_id: 'anonymous',
+      revision: 1,
       created_at: 1,
+      updated_at: 1,
     },
   };
-  if (seedAll) for (const table of GUEST_PII_ERASURE_TABLES) insert(table, rows[table]);
+  if (seedAll) {
+    // Seed parent anchor row first so child FKs (linked_identities, subject_identifiers) succeed.
+    insert('account_pii_records', rows.account_pii_records);
+    for (const table of GUEST_PII_ERASURE_TABLES) {
+      if (table !== 'account_pii_records') insert(table, rows[table]);
+    }
+  }
   return { ...store, adapter, port, receipt, insert, rows };
 }
 export const primaryKey = (table: GuestPiiErasureTable) =>
-  table === 'identity_identifier_replacement_challenges'
-    ? 'challenge_id'
-    : table === 'identity_identifier_replacement_outbox'
-      ? 'outbox_id'
-      : table === 'guest_upgrade_operations' ||
-          table === 'external_identifier_unlink_operations' ||
-          table === 'identity_identifier_replacement_history' ||
-          table === 'identity_identifier_replacement_operations'
-        ? 'operation_id'
+  table === 'account_pii_records'
+    ? 'account_id'
+    : table === 'pii_identity_operations'
+      ? 'operation_id'
+      : table === 'pii_erasure_tombstones'
+        ? 'record_id'
         : 'id';

@@ -26,7 +26,7 @@ describe('physical erasure receipt parsing', () => {
     tableUuid = f.config.tableUuid;
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,?,?,?,?,?,?)`
       )
       .run(erasureId, 'tenant-a', tenantKey, 'pii.pii_log', subjectId, 'pending', 1, 1);
     gc = {

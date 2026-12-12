@@ -70,7 +70,10 @@ function createAdminDbAdapter(
   return {
     query: vi.fn().mockResolvedValue([]),
     queryOne: vi.fn().mockImplementation((sql: string, params: unknown[]) => {
-      if (sql.includes('FROM logging_dlq_items')) {
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'")
+      ) {
         return Promise.resolve({
           id: options.dlqItemId ?? params[0] ?? 'dlq_1',
           tenant_key: options.tenantKey ?? 'tk_failure',
@@ -187,7 +190,7 @@ describe('logging failure smoke', () => {
     expect(payloadObjectRef).toContain('dlq/tenant_key=');
     expect(payloadObjectRef).not.toContain('tenant-failure');
     expect(dlqAdminDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_dlq_items'),
+      expect.stringContaining("'dlq_item'"),
       expect.arrayContaining(['audit_queue_message', 1, 'critical'])
     );
     expect(dlqAdminDb.execute).toHaveBeenCalledWith(

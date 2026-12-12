@@ -1,12 +1,13 @@
 # Lookup directory: known limits of identifier reservations
 
 The account lookup directory resolves a blind-indexed identifier (an external subject
-such as a DID, a passkey credential, or an email address) to an account. One row of
-`lookup_identifier_reservations` is the only claim on an identifier: it records the
-account, the operation that holds it, its state, and when it was acquired
-(`created_at`). It does not record which **link** (the `linked_identities` row, passkey,
-or email value in the authoritative database) it belongs to. This page describes what
-that costs, how to find the leftovers, how to repair them, and when to close the gap.
+such as a DID, a passkey credential, or an email address) to an account. One reservation row
+of `lookup_identifier_claims` (`claim_kind = 'reservation'`, `claim_id = ''`) is the only
+claim on an identifier: it records the account, the operation that holds it, its state, and
+when it was acquired (`created_at`). It does not record which **link** (the
+`linked_identities` row, passkey, or email value in the authoritative database) it belongs
+to. This page describes what that costs, how to find the leftovers, how to repair them, and
+when to close the gap.
 
 Login is not weakened by any of this. Login resolves an identifier through the
 directory and then **always** confirms the link in the authoritative database
@@ -14,11 +15,11 @@ directory and then **always** confirms the link in the authoritative database
 login fail, never let someone into another account. The cost is availability:
 a person cannot sign in with an identifier, or an identifier cannot be linked again.
 
-Reservation states (`reservation_state`): `reserved` (held under a lease), `committed`
-(published), `releasing`, `released` (free), `repair_required`. A new add takes a row over
-only when it is `released` (by an operation other than the one that released it) or
-`reserved` with an expired lease. A row in any other state is never taken over by code; a
-stuck one is repaired by an operator (below).
+Reservation states (`claim_state` where `claim_kind = 'reservation'`): `reserved` (held under
+a lease), `committed` (published), `releasing`, `released` (free), `repair_required`. A new
+add takes a row over only when it is `released` (by an operation other than the one that
+released it) or `reserved` with an expired lease. A row in any other state is never taken
+over by code; a stuck one is repaired by an operator (below).
 
 ## Known limits and their symptoms
 
@@ -42,11 +43,11 @@ reservation, and when it finds the link gone it sets the row it created to `rele
 (only a row whose `operation_id` is its own `hmac-reindex:<operation>`; a reservation held
 by another operation is left alone, and so is its route). One exception: when the address
 that disappeared is an email address with an unfinished email replacement (in the tenant PII
-database, `identity_identifier_replacement_operations` not `completed`/`canceled`, with the
-address's digest in `identity_identifier_replacement_projections` as the `old` side), the
-reindex touches neither the reservation nor the route. The replacement moves that reservation
-to `releasing` itself and releases it, and verifies the release by account, when it
-completes; releasing it earlier would let another account take the address and leave the
+database, `pii_identity_operations` with `operation_kind = 'identifier_replacement'` not
+`completed`/`canceled`, with the address's digest in `projections_json` as the `old` side),
+the reindex touches neither the reservation nor the route. The replacement moves that
+reservation to `releasing` itself and releases it, and verifies the release by account, when
+it completes; releasing it earlier would let another account take the address and leave the
 replacement in `blocked_forward_repair`.
 
 The reindex also writes (or re-activates) a route only while the reservation is still
@@ -138,11 +139,11 @@ change both together.
 Placeholders used below. Two forms of the account identifier appear, and the wrong one
 silently matches nothing, so use the form in the right-hand column:
 
-| Placeholder | Meaning                                                                                                       | Used in                                                            |
-| ----------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `:user_id`  | the bare user id, as in `linked_identities.user_id`, `passkeys.user_id`, `identity_sensitive_values.owner_id` | authority lists (step 2 table)                                     |
-| `:account`  | `account:<user id>`, as stored in the Lookup `account_id` columns and in `account_routing_outbox.account_id`  | Lookup statements, the routing outbox check, the repair statements |
-| `:tenant`   | the tenant id                                                                                                 | all                                                                |
+| Placeholder | Meaning                                                                                                      | Used in                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------ |
+| `:user_id`  | the bare user id, as in `linked_identities.user_id`, `passkeys.user_id`, `account_pii_records.user_id`       | authority lists (step 2 table)                                     |
+| `:account`  | `account:<user id>`, as stored in the Lookup `account_id` columns and in `account_routing_outbox.account_id` | Lookup statements, the routing outbox check, the repair statements |
+| `:tenant`   | the tenant id                                                                                                | all                                                                |
 
 (The replacement operations table is checked with both forms, because its `account_id`
 column is written either way.)
@@ -152,10 +153,11 @@ column is written either way.)
 ```sql
 -- runbook: stuck-rows
 SELECT virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-       identifier_blind_digest, account_id, reservation_state, operation_id,
+       identifier_blind_digest, account_id, claim_state, operation_id,
        created_at, updated_at
-  FROM lookup_identifier_reservations
- WHERE reservation_state IN ('releasing', 'repair_required')
+  FROM lookup_identifier_claims
+ WHERE claim_kind = 'reservation' AND claim_id = ''
+   AND claim_state IN ('releasing', 'repair_required')
    AND updated_at < unixepoch() - 7200
  ORDER BY updated_at
  LIMIT 200;
@@ -174,8 +176,9 @@ one, do not repair the row, resume or repair the replacement instead:
 ```sql
 -- runbook: unfinished-replacements
 SELECT operation_id, identifier_kind, state, updated_at
-  FROM identity_identifier_replacement_operations
- WHERE tenant_id = :tenant AND account_id IN (:account, :user_id)
+  FROM pii_identity_operations
+ WHERE operation_kind = 'identifier_replacement'
+   AND tenant_id = :tenant AND account_id IN (:account, :user_id)
    AND state NOT IN ('completed', 'canceled');
 ```
 
@@ -190,13 +193,13 @@ normal account with one passkey and no external IdP link would otherwise look li
 List what the authority holds for the account (columns as in the reindex source queries,
 `lookup-hmac-reindex.ts`):
 
-| Authority (database)                    | Statement                                                                                                                                                                                   | Identifier (kind: issuer, subject)                                                         |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| External IdP and DID links (tenant PII) | `SELECT provider_id, provider_user_id FROM linked_identities WHERE tenant_id = :tenant AND user_id = :user_id`                                                                              | `external_subject`: provider_id, provider_user_id                                          |
-| Passkeys (tenant core users)            | `SELECT rp_id, credential_id FROM passkeys WHERE tenant_id = :tenant AND user_id = :user_id AND rp_id IS NOT NULL AND rp_id <> ''`                                                          | `external_subject`: `urn:authrim:passkey:` + lowercase rp_id, credential_id                |
-| Guest devices (tenant core users)       | `SELECT resume_credential_hash FROM guest_devices WHERE tenant_id = :tenant AND user_id = :user_id AND is_active = 1`                                                                       | `external_subject`: `urn:authrim:guest-resume:v1`, resume_credential_hash                  |
-| Email address (tenant PII)              | `SELECT value_json FROM identity_sensitive_values WHERE tenant_id = :tenant AND owner_type = 'runtime_user' AND owner_id = :user_id AND value_key = 'email' AND lifecycle_state = 'active'` | `email_exact`: the address (JSON string)                                                   |
-| SCIM user name (tenant PII)             | the same with `value_key = 'preferred_username'`                                                                                                                                            | `external_subject`: `urn:authrim:scim:<tenant>:username`, lowercased and trimmed user name |
+| Authority (database)                    | Statement                                                                                                                                                                                            | Identifier (kind: issuer, subject)                                                         |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| External IdP and DID links (tenant PII) | `SELECT provider_id, provider_user_id FROM linked_identities WHERE tenant_id = :tenant AND user_id = :user_id`                                                                                       | `external_subject`: provider_id, provider_user_id                                          |
+| Passkeys (tenant core users)            | `SELECT rp_id, credential_id FROM passkeys WHERE tenant_id = :tenant AND user_id = :user_id AND rp_id IS NOT NULL AND rp_id <> ''`                                                                   | `external_subject`: `urn:authrim:passkey:` + lowercase rp_id, credential_id                |
+| Guest devices (tenant core users)       | `SELECT resume_credential_hash FROM guest_devices WHERE tenant_id = :tenant AND user_id = :user_id AND is_active = 1`                                                                                | `external_subject`: `urn:authrim:guest-resume:v1`, resume_credential_hash                  |
+| Email address (tenant PII)              | `SELECT email FROM account_pii_records WHERE tenant_id = :tenant AND user_id = :user_id AND email IS NOT NULL AND email <> '' AND lifecycle_state = 'active'`                                        | `email_exact`: the address                                                                 |
+| SCIM user name (tenant PII)             | `SELECT preferred_username FROM account_pii_records WHERE tenant_id = :tenant AND user_id = :user_id AND preferred_username IS NOT NULL AND preferred_username <> '' AND lifecycle_state = 'active'` | `external_subject`: `urn:authrim:scim:<tenant>:username`, lowercased and trimmed user name |
 
 Then compute the digest of each identifier under each key generation that has reservation
 rows (the current one and, during a rotation, the previous one). This needs the HMAC key
@@ -274,11 +277,12 @@ Put the digests of every identifier of the account, for every generation, into t
 ```sql
 -- runbook: committed-without-link
 SELECT virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-       identifier_blind_digest, account_id, reservation_state, operation_id,
+       identifier_blind_digest, account_id, claim_state, operation_id,
        created_at, updated_at
-  FROM lookup_identifier_reservations
- WHERE tenant_id = :tenant AND account_id = :account
-   AND reservation_state = 'committed'
+  FROM lookup_identifier_claims
+ WHERE claim_kind = 'reservation' AND claim_id = ''
+   AND tenant_id = :tenant AND account_id = :account
+   AND claim_state = 'committed'
    AND identifier_blind_digest NOT IN ('<digest 1>', '<digest 2>');
 ```
 
@@ -328,15 +332,16 @@ unfinished replacement.
 
    ```sql
    -- runbook: repair-reservation
-   UPDATE lookup_identifier_reservations
-      SET reservation_state = 'released', lease_expires_at = NULL,
+   UPDATE lookup_identifier_claims
+      SET claim_state = 'released', lease_expires_at = NULL,
           released_at = COALESCE(released_at, unixepoch()), updated_at = unixepoch()
-    WHERE virtual_bucket = :bucket AND tenant_id = :tenant AND index_kind = :kind
-      AND normalization_version = :norm AND hmac_key_generation = :generation
-      AND identifier_blind_digest = :digest AND account_id = :account
-      AND reservation_state = :observed_state AND operation_id = :observed_operation
+    WHERE claim_kind = 'reservation' AND virtual_bucket = :bucket AND tenant_id = :tenant
+      AND index_kind = :kind AND normalization_version = :norm
+      AND hmac_key_generation = :generation AND identifier_blind_digest = :digest
+      AND claim_id = '' AND account_id = :account
+      AND claim_state = :observed_state AND operation_id = :observed_operation
       AND created_at = :observed_created_at AND updated_at = :observed_updated_at
-      AND reservation_state IN ('releasing', 'repair_required', 'committed');
+      AND claim_state IN ('releasing', 'repair_required', 'committed');
    ```
 
    The result must say exactly one row changed. Zero: stop, the row is not what you
@@ -361,32 +366,52 @@ unfinished replacement.
       AND hmac_key_generation = :generation AND identifier_blind_digest = :digest
       AND tenant_id = :tenant AND account_id = :account AND lifecycle_state <> 'disabled'
       AND NOT EXISTS (
-        SELECT 1 FROM lookup_identifier_reservations reservation
-         WHERE reservation.virtual_bucket = lookup_identifiers.virtual_bucket
+        SELECT 1 FROM lookup_identifier_claims reservation
+         WHERE reservation.claim_kind = 'reservation'
+           AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
            AND reservation.tenant_id = lookup_identifiers.tenant_id
            AND reservation.index_kind = lookup_identifiers.index_kind
            AND reservation.normalization_version = lookup_identifiers.normalization_version
            AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
            AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
+           AND reservation.claim_id = ''
            AND reservation.account_id = lookup_identifiers.account_id
-           AND reservation.reservation_state IN ('reserved', 'committed')
+           AND reservation.claim_state IN ('reserved', 'committed')
       );
    ```
 
-   One row changed, or zero if the route was already disabled or missing. If it changed zero
-   rows because the same account's reservation exists again, that account linked the
-   identifier during the repair: leave it, and re-diagnose that link. The route and the
-   reservation of the **same key generation** only; repeat steps 3 and 4 for each generation
-   the diagnosis lists.
+   One row changed, or zero if the route was already disabled or missing. Because the Lookup
+   schema is trigger-free, reconcile the bucket's active identifier counter after disabling the
+   route (the scheduled `bucket_counter_reconciliation` job also converges it periodically):
+
+   ```sql
+   -- runbook: repair-counter
+   UPDATE lookup_bucket_counters
+      SET estimated_active_identifier_count = (
+            SELECT COUNT(*) FROM lookup_identifiers
+             WHERE virtual_bucket = :bucket AND lifecycle_state = 'active'
+          ),
+          exact_count_checked_at = unixepoch(),
+          reconciliation_cursor = 'manual-repair',
+          reconciliation_error_code = NULL,
+          updated_at = unixepoch()
+    WHERE virtual_bucket = :bucket;
+   ```
+
+   If `repair-route` changed zero rows because the same account's reservation exists again,
+   that account linked the identifier during the repair: leave it, and re-diagnose that link.
+   The route and the reservation of the **same key generation** only; repeat steps 3 and 4 for
+   each generation the diagnosis lists.
 
 5. **Verify.** Both must hold, and nothing else may have changed:
 
    ```sql
    -- runbook: verify
-   SELECT reservation_state, released_at FROM lookup_identifier_reservations
-    WHERE virtual_bucket = :bucket AND tenant_id = :tenant AND index_kind = :kind
-      AND normalization_version = :norm AND hmac_key_generation = :generation
-      AND identifier_blind_digest = :digest;
+   SELECT claim_state, released_at FROM lookup_identifier_claims
+    WHERE claim_kind = 'reservation' AND virtual_bucket = :bucket AND tenant_id = :tenant
+      AND index_kind = :kind AND normalization_version = :norm
+      AND hmac_key_generation = :generation AND identifier_blind_digest = :digest
+      AND claim_id = '';
    ```
 
    `released` with a `released_at`; the route select (`lifecycle_state` of the same key in
@@ -413,15 +438,16 @@ unfinished replacement.
 
       ```sql
       -- runbook: restore-reservation-row
-      UPDATE lookup_identifier_reservations
-         SET account_id = :old_account, reservation_state = :old_state,
+      UPDATE lookup_identifier_claims
+         SET account_id = :old_account, claim_state = :old_state,
              operation_id = :old_operation, lease_expires_at = :old_lease_expires_at,
              committed_at = :old_committed_at, released_at = :old_released_at,
              created_at = :old_created_at, updated_at = :old_updated_at
-       WHERE virtual_bucket = :bucket AND tenant_id = :tenant AND index_kind = :kind
-         AND normalization_version = :norm AND hmac_key_generation = :generation
-         AND identifier_blind_digest = :digest
-         AND account_id = :now_account AND reservation_state = :now_state
+       WHERE claim_kind = 'reservation' AND virtual_bucket = :bucket AND tenant_id = :tenant
+         AND index_kind = :kind AND normalization_version = :norm
+         AND hmac_key_generation = :generation AND identifier_blind_digest = :digest
+         AND claim_id = ''
+         AND account_id = :now_account AND claim_state = :now_state
          AND operation_id = :now_operation AND created_at = :now_created_at
          AND updated_at = :now_updated_at;
       ```
@@ -465,9 +491,10 @@ code (or `conflict`) stays, find the row:
 
    ```sql
    -- runbook: reindex-job-error
-   SELECT job_class, last_error_code, last_started_at, last_completed_at, updated_at
-     FROM lookup_directory_job_cursors
-    WHERE job_class = 'hmac_reindex';
+   SELECT state_key AS job_class, last_error_code, last_started_at, last_completed_at, updated_at
+     FROM lookup_coordination_state
+    WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+      AND state_key = 'hmac_reindex';
    ```
 
    The error names no identifier (error codes are kept free of identifiers).
@@ -485,11 +512,13 @@ code (or `conflict`) stays, find the row:
 
    ```sql
    -- email addresses (tenant PII)
-   SELECT id, tenant_id, owner_id, value_json, created_at FROM identity_sensitive_values
-    WHERE owner_type = 'runtime_user' AND value_key = 'email' AND lifecycle_state = 'active'
+   SELECT account_id AS id, tenant_id, user_id AS owner_id, email, created_at
+     FROM account_pii_records
+    WHERE email IS NOT NULL AND email <> '' AND lifecycle_state = 'active'
       AND created_at < :cutoff_at
-      AND (created_at > :after_created_at OR (created_at = :after_created_at AND id > :after_id))
-    ORDER BY created_at, id LIMIT 50;
+      AND (created_at > :after_created_at
+           OR (created_at = :after_created_at AND account_id > :after_id))
+    ORDER BY created_at, account_id LIMIT 50;
 
    -- external IdP and DID links (tenant PII)
    SELECT 'linked:' || id AS id, tenant_id, user_id, provider_id, provider_user_id, linked_at
@@ -525,25 +554,27 @@ code (or `conflict`) stays, find the row:
      VALUES ('<account>', '<source digest>', '<candidate digest>')
    )
    SELECT batch.account_id, batch.candidate_digest,
-          source.reservation_state AS source_state, source.account_id AS source_holder,
-          candidate.reservation_state AS candidate_state,
+          source.claim_state AS source_state, source.account_id AS source_holder,
+          candidate.claim_state AS candidate_state,
           candidate.account_id AS candidate_holder,
           candidate.operation_id AS candidate_operation,
           candidate.updated_at AS candidate_updated_at,
           CASE
-            WHEN source.reservation_state IS NULL OR source.reservation_state <> 'committed'
+            WHEN source.claim_state IS NULL OR source.claim_state <> 'committed'
                  OR source.account_id <> batch.account_id THEN 'source_reservation_invalid'
-            WHEN candidate.reservation_state IS NULL THEN 'none (the reindex creates it)'
+            WHEN candidate.claim_state IS NULL THEN 'none (the reindex creates it)'
             WHEN candidate.account_id = batch.account_id
-                 AND candidate.reservation_state = 'committed' THEN 'none'
+                 AND candidate.claim_state = 'committed' THEN 'none'
             ELSE 'reservation_conflict'
           END AS blocks_with
      FROM batch
-     LEFT JOIN lookup_identifier_reservations source
-       ON source.tenant_id = :tenant AND source.hmac_key_generation = :source_generation
+     LEFT JOIN lookup_identifier_claims source
+       ON source.claim_kind = 'reservation' AND source.claim_id = ''
+      AND source.tenant_id = :tenant AND source.hmac_key_generation = :source_generation
       AND source.identifier_blind_digest = batch.source_digest
-     LEFT JOIN lookup_identifier_reservations candidate
-       ON candidate.tenant_id = :tenant AND candidate.hmac_key_generation = :candidate_generation
+     LEFT JOIN lookup_identifier_claims candidate
+       ON candidate.claim_kind = 'reservation' AND candidate.claim_id = ''
+      AND candidate.tenant_id = :tenant AND candidate.hmac_key_generation = :candidate_generation
       AND candidate.identifier_blind_digest = batch.candidate_digest
     ORDER BY blocks_with LIKE 'none%', batch.account_id;
    ```
@@ -554,15 +585,15 @@ code (or `conflict`) stays, find the row:
 
 5. Decide by what the row shows:
 
-   | Source reservation                         | Candidate reservation               | Error                                                                           | What to do                                                                                                                                                                                                                                                                        |
-   | ------------------------------------------ | ----------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+   | Source reservation                         | Candidate reservation               | Error                                                                           | What to do                                                                                                                                                                                                                                                                                                            |
+   | ------------------------------------------ | ----------------------------------- | ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
    | missing, not committed, or another account | any                                 | `source_reservation_invalid`                                                    | The directory lost the link's old-generation reservation. If the authority still has the link, unlink and link it again through the product. A source row captured before an unlink is finished as stale after the primary authority recheck; unexplained leftovers still require the diagnostics and Repair section. |
-   | committed, same account                    | none                                | none                                                                            | The reindex creates it.                                                                                                                                                                                                                                                           |
-   | committed, same account                    | `committed`, same account           | none                                                                            | Done.                                                                                                                                                                                                                                                                             |
-   | committed, same account                    | `committed`, **another account**    | `reservation_conflict`                                                          | Another account holds the identifier in the new generation (a link added after the rotation started took it). Find which of the two the authority has (step 2 of the diagnostics for both accounts); the other is the orphan to repair.                                           |
-   | committed, same account                    | `reserved` (any account)            | `reservation_conflict`                                                          | An add holds it under a lease (up to two hours). Wait for it to finish or expire; if the add is the authority's link, nothing is wrong.                                                                                                                                           |
-   | committed, same account                    | `releasing` or `repair_required`    | `reservation_conflict`                                                          | An email replacement is running or blocked (check `identity_identifier_replacement_operations`: wait for it, or repair it first), otherwise a stuck leftover: Repair section, after the authority check.                                                                          |
-   | committed, same account                    | `released`, same or another account | `reservation_conflict` (`not_committed` on the run that raced with the release) | The authority has the link but the directory has no usable row: unlink and link the identifier again through the product. If the authority no longer has it, the row is finished by itself.                                                                                       |
+   | committed, same account                    | none                                | none                                                                            | The reindex creates it.                                                                                                                                                                                                                                                                                               |
+   | committed, same account                    | `committed`, same account           | none                                                                            | Done.                                                                                                                                                                                                                                                                                                                 |
+   | committed, same account                    | `committed`, **another account**    | `reservation_conflict`                                                          | Another account holds the identifier in the new generation (a link added after the rotation started took it). Find which of the two the authority has (step 2 of the diagnostics for both accounts); the other is the orphan to repair.                                                                               |
+   | committed, same account                    | `reserved` (any account)            | `reservation_conflict`                                                          | An add holds it under a lease (up to two hours). Wait for it to finish or expire; if the add is the authority's link, nothing is wrong.                                                                                                                                                                               |
+   | committed, same account                    | `releasing` or `repair_required`    | `reservation_conflict`                                                          | An email replacement is running or blocked (check `pii_identity_operations` where `operation_kind = 'identifier_replacement'`: wait for it, or repair it first), otherwise a stuck leftover: Repair section, after the authority check.                                                                               |
+   | committed, same account                    | `released`, same or another account | `reservation_conflict` (`not_committed` on the run that raced with the release) | The authority has the link but the directory has no usable row: unlink and link the identifier again through the product. If the authority no longer has it, the row is finished by itself.                                                                                                                           |
 
    The reindex does not take over a candidate reservation that exists in any other state.
 
@@ -601,9 +632,10 @@ Implement the persisted generation (below) when any of these holds:
 
 Goal: a removal releases only the reservation that belongs to the link it removes.
 
-- Where: a nullable `link_ref TEXT` column on `lookup_identifier_reservations`, set to a
-  stable opaque id of the link (the `linked_identities.id`, passkey id, device id, or
-  email value id; not the identifier itself), carried in the publication payload
+- Where: a nullable `link_ref TEXT` column on `lookup_identifier_claims` (for
+  `claim_kind = 'reservation'`), set to a stable opaque id of the link (the
+  `linked_identities.id`, passkey id, device id, or email value id; not the identifier
+  itself), carried in the publication payload
   (`AccountDirectoryPublication` and `AccountDirectoryRemovalPublication` gain
   `linkRef`; both are validated and compared byte-for-byte in the outbox, so the payload
   format changes with a version bump).

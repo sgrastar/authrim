@@ -24,7 +24,8 @@ interface ControlGeneratedKeyRow extends Record<string, unknown> {
   key_id: unknown;
   fingerprint: unknown;
   key_state: unknown;
-  state_revision: unknown;
+  state_revision?: unknown;
+  payload_json?: unknown;
   generation: unknown;
   previous_slot: unknown;
   previous_key_id: unknown;
@@ -65,8 +66,15 @@ function requiredFingerprint(value: unknown, code: string): string {
 }
 
 function requiredSlot(value: unknown, code: string): 'A' | 'B' {
-  if (value !== 'A' && value !== 'B') throw new Error(code);
-  return value;
+  if (typeof value === 'string') {
+    const upper = value.toUpperCase();
+    if (upper === 'A' || upper === 'B') return upper;
+  }
+  throw new Error(code);
+}
+
+function isPreviousSigningState(value: unknown): boolean {
+  return value === 'retiring' || value === 'previous';
 }
 
 function parseSigningKeyState(
@@ -77,11 +85,11 @@ function parseSigningKeyState(
     (row) => row.row_kind === 'signing' && row.key_purpose === purpose
   );
   const activeRows = purposeRows.filter((row) => row.key_state === 'active');
-  const previousRows = purposeRows.filter((row) => row.key_state === 'previous');
+  const previousRows = purposeRows.filter((row) => isPreviousSigningState(row.key_state));
   if (activeRows.length !== 1 || previousRows.length > 1 || purposeRows.length === 0) {
     throw new Error(`control_generated_${purpose}_key_state_incomplete`);
   }
-  if (purposeRows.some((row) => row.key_state !== 'active' && row.key_state !== 'previous')) {
+  if (purposeRows.some((row) => row.key_state !== 'active' && !isPreviousSigningState(row.key_state))) {
     throw new Error(`control_generated_${purpose}_key_state_invalid`);
   }
   const active = activeRows[0];
@@ -127,9 +135,21 @@ function parseLookupHmacKeyState(row: ControlGeneratedKeyRow): ControlKeyState['
   if (row.row_kind !== 'lookup_hmac' || row.key_purpose !== 'lookup_hmac') {
     throw new Error('control_generated_lookup_hmac_key_state_invalid');
   }
+  let stateRevisionValue: unknown = row.state_revision;
+  if (
+    (stateRevisionValue === undefined || stateRevisionValue === null) &&
+    typeof row.payload_json === 'string'
+  ) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+      stateRevisionValue = parsed.stateRevision ?? parsed.state_revision ?? 1;
+    } catch {
+      throw new Error('control_generated_lookup_hmac_revision_invalid');
+    }
+  }
   const result: ControlKeyState['lookupHmac'] = {
     stateRevision: requiredPositiveInteger(
-      row.state_revision,
+      stateRevisionValue,
       'control_generated_lookup_hmac_revision_invalid'
     ),
     activeGeneration: requiredPositiveInteger(
@@ -205,6 +225,10 @@ function parseControlGeneratedKeyRows(
 
 function sqlString(value: string): string {
   return `'${value.replaceAll("'", "''")}'`;
+}
+
+function escapeLike(value: string): string {
+  return value.replaceAll('\\', '\\\\').replaceAll('%', '\\%').replaceAll('_', '\\_');
 }
 
 /**
@@ -290,26 +314,73 @@ export async function loadControlGeneratedD1Bindings(input: {
   if (!SAFE_ENVIRONMENT_ID.test(input.environmentId)) {
     throw new Error('invalid_control_generated_environment_id');
   }
+  const envSql = sqlString(input.environmentId);
+  const likePrefixSql = sqlString(
+    `${escapeLike(`${getTenantDatabaseBindingPrefix(input.environmentId)}_`)}%`
+  );
   const query = input.query ?? queryD1Rows;
   const rows = await query<ControlGeneratedD1Row>(
     input.controlDatabaseName,
-    `SELECT DISTINCT
-       b.binding_name,
-       d.deterministic_name,
-       o.provider_resource_id,
-       o.observed_state,
-       d.provisioning_state
-     FROM control_desired_worker_binding_export b
-     JOIN control_desired_resources d
-       ON d.environment_id = b.environment_id
-      AND d.desired_resource_id = b.logical_resource_id
-     LEFT JOIN control_observed_resources o
-       ON o.environment_id = d.environment_id
-      AND o.desired_resource_id = d.desired_resource_id
-     WHERE b.environment_id = ${sqlString(input.environmentId)}
-       AND b.binding_kind = 'd1'
-       AND b.binding_name GLOB ${sqlString(`${getTenantDatabaseBindingPrefix(input.environmentId)}_*`)}
-     ORDER BY b.binding_name`
+    `WITH exported_bindings AS (
+       SELECT b.environment_id, b.binding_name, b.target_identifier AS resource_id
+         FROM control_service_inventory i
+         JOIN control_service_bindings b
+           ON b.environment_id = i.environment_id
+          AND b.binding_scope = 'service'
+          AND b.service_key = i.inventory_key
+        WHERE i.environment_id = ${envSql}
+          AND i.record_kind = 'service'
+          AND i.status = 'active'
+          AND b.binding_kind = 'd1'
+          AND b.desired_state = 'present'
+          AND b.target_identifier IS NOT NULL
+       UNION ALL
+       SELECT i.environment_id, s.binding_ref AS binding_name, s.desired_resource_id AS resource_id
+         FROM control_service_inventory i
+         JOIN control_tenant_shards s
+           ON s.environment_id = i.environment_id
+          AND (
+            (s.data_role = 'tenant_core/default' AND i.requires_tenant_core_default = 1) OR
+            (s.data_role = 'tenant_core/users' AND i.requires_tenant_core_users = 1) OR
+            (s.data_role = 'tenant_pii' AND i.requires_tenant_pii = 1)
+          )
+        WHERE i.environment_id = ${envSql}
+          AND i.record_kind = 'service'
+          AND i.status = 'active'
+          AND s.status <> 'retired'
+       UNION ALL
+       SELECT i.environment_id, l.binding_ref AS binding_name, l.desired_resource_id AS resource_id
+         FROM control_service_inventory i
+         JOIN control_lookup_shards l
+           ON l.environment_id = i.environment_id
+        WHERE i.environment_id = ${envSql}
+          AND i.record_kind = 'service'
+          AND i.status = 'active'
+          AND i.requires_lookup = 1
+          AND l.status <> 'retired'
+          AND NOT EXISTS (
+            SELECT 1
+              FROM control_service_bindings b
+             WHERE b.environment_id = i.environment_id
+               AND b.binding_scope = 'service'
+               AND b.service_key = i.inventory_key
+               AND b.binding_name = l.binding_ref
+          )
+     )
+     SELECT DISTINCT
+       e.binding_name,
+       r.deterministic_name,
+       r.provider_resource_id,
+       r.observed_state,
+       r.provisioning_state
+     FROM exported_bindings e
+     JOIN control_resources r
+       ON r.environment_id = e.environment_id
+      AND r.resource_id = e.resource_id
+      AND r.resource_class = 'managed'
+      AND r.resource_kind = 'd1'
+     WHERE e.binding_name LIKE ${likePrefixSql} ESCAPE '\\'
+     ORDER BY e.binding_name`
   );
   return parseControlGeneratedD1Rows(rows);
 }
@@ -329,37 +400,39 @@ export async function loadControlGeneratedKeyState(input: {
     `SELECT
        'signing' AS row_kind,
        key_purpose,
-       upper(slot) AS slot,
+       slot,
        key_id,
-       public_key_fingerprint AS fingerprint,
+       key_fingerprint AS fingerprint,
        state AS key_state,
-       NULL AS state_revision,
+       payload_json,
        NULL AS generation,
        NULL AS previous_slot,
        NULL AS previous_key_id,
        NULL AS previous_fingerprint,
        NULL AS previous_generation,
        updated_at
-     FROM control_signing_key_metadata
+     FROM control_key_states
      WHERE environment_id = ${sqlString(input.environmentId)}
-       AND state IN ('active', 'previous')
+       AND record_kind = 'signing_key'
+       AND state IN ('active', 'retiring')
      UNION ALL
      SELECT
        'lookup_hmac' AS row_kind,
        'lookup_hmac' AS key_purpose,
-       current_key_slot AS slot,
-       current_key_id AS key_id,
-       current_key_fingerprint AS fingerprint,
-       rotation_state AS key_state,
-       state_revision,
-       current_key_generation AS generation,
-       previous_key_slot AS previous_slot,
-       previous_key_id,
-       previous_key_fingerprint,
-       previous_key_generation,
+       slot,
+       key_id,
+       key_fingerprint AS fingerprint,
+       state AS key_state,
+       payload_json,
+       key_generation AS generation,
+       secondary_slot AS previous_slot,
+       secondary_key_id AS previous_key_id,
+       secondary_key_fingerprint AS previous_fingerprint,
+       secondary_key_generation AS previous_generation,
        updated_at
-     FROM control_lookup_hmac_key_states
+     FROM control_key_states
      WHERE environment_id = ${sqlString(input.environmentId)}
+       AND record_kind = 'lookup_hmac_state'
      ORDER BY row_kind, key_purpose, key_state, slot`
   );
   return parseControlGeneratedKeyRows(rows);
@@ -380,19 +453,20 @@ export async function loadControlStagedSigningKeys(input: {
     `SELECT
        'signing' AS row_kind,
        key_purpose,
-       upper(slot) AS slot,
+       slot,
        key_id,
-       public_key_fingerprint AS fingerprint,
+       key_fingerprint AS fingerprint,
        state AS key_state,
-       NULL AS state_revision,
+       payload_json,
        NULL AS generation,
        NULL AS previous_slot,
        NULL AS previous_key_id,
        NULL AS previous_fingerprint,
        NULL AS previous_generation,
        updated_at
-     FROM control_signing_key_metadata
+     FROM control_key_states
      WHERE environment_id = ${sqlString(input.environmentId)}
+       AND record_kind = 'signing_key'
        AND state = 'staged'
      ORDER BY key_purpose, slot`
   );

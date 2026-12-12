@@ -1,5 +1,5 @@
 import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,17 @@ function currentStreamSchema(streamId: 'core-d1' | 'pii-d1'): TenantMigrationTab
   try {
     database.exec('PRAGMA foreign_keys = OFF');
     const directory = join(MIGRATIONS_ROOT, streamId === 'core-d1' ? 'core' : 'pii', 'd1');
-    const files = [`001_0_5_0_${streamId === 'core-d1' ? 'core' : 'pii'}_baseline.sql`];
+    const baseline = `001_0_5_0_${streamId === 'core-d1' ? 'core' : 'pii'}_baseline.sql`;
+    const deltas = readdirSync(directory)
+      .filter(
+        (file) =>
+          file.endsWith('.sql') &&
+          !file.startsWith('001_') &&
+          !file.includes('_0_4_') &&
+          !file.includes('_0_5_0_')
+      )
+      .sort();
+    const files = [baseline, ...deltas];
     for (const file of files) {
       database.exec(renderSql(readFileSync(join(directory, file), 'utf8')));
     }
@@ -73,65 +83,60 @@ describe('tenant placement migration inventory', () => {
     );
 
     expect(result).toMatchObject({ state: 'ready', blockedReasons: [] });
+    expect(result.tables).toHaveLength(80);
     for (const table of [
-      'tenant_backup_snapshots',
-      'tenant_backup_preimages',
-      'tenant_backup_restore_targets',
-      'guest_core_mutation_epoch',
-      'statement_consent_guards',
-      'statement_consent_retention_permits',
+      'core_coordination_state',
+      'core_event_outbox',
+      'core_snapshot_boundaries',
+      'migration_metadata',
     ]) {
       expect(result.tables.find((entry) => entry.table === table)).toMatchObject({
         disposition: 'retain_target_local',
         ownership: { kind: 'shard_local' },
       });
     }
-    expect(result.tables.find((table) => table.table === 'users')?.ownership).toEqual({
+    expect(result.tables.find((table) => table.table === 'tenants')?.ownership).toEqual({
+      kind: 'tenant_row',
+      column: 'id',
+    });
+    expect(result.tables.find((table) => table.table === 'identity_accounts')?.ownership).toEqual({
       kind: 'tenant_column',
       column: 'tenant_id',
     });
-    expect(
-      result.tables.find((table) => table.table === 'internal_notification_delivery_attempts')
-        ?.ownership
-    ).toMatchObject({ kind: 'parent', parentTable: 'internal_notification_events' });
-    expect(result.tables.find((table) => table.table === 'log_object_catalog')?.ownership).toEqual({
-      kind: 'tenant_key',
-      column: 'tenant_key',
-    });
-    expect(result.tables.find((table) => table.table === 'did_document_cache')).toMatchObject({
-      disposition: 'retain_target_local',
-      ownership: { kind: 'global_reference' },
-    });
-    expect(orderTenantMigrationTables(result.tables).map(({ table }) => table)).not.toContain(
-      'guest_core_mutation_epoch'
-    );
+    const ordered = orderTenantMigrationTables(result.tables).map(({ table }) => table);
+    expect(ordered).not.toContain('core_coordination_state');
+    expect(ordered).not.toContain('core_event_outbox');
+    expect(ordered).not.toContain('core_snapshot_boundaries');
+    expect(ordered).toContain('core_audit_events');
+    expect(ordered).toContain('config_change_history');
+    expect(ordered).toContain('directory_connectors');
+    expect(ordered).toContain('external_identity_providers');
+    expect(ordered).toContain('guest_accounts');
+    expect(ordered).toContain('idempotency_records');
+    expect(ordered).toContain('identity_onboarding_operations');
+    expect(ordered).toContain('protocol_release_consents');
+    expect(ordered).toContain('security_findings');
+    expect(ordered).toContain('subject_verifications');
+    expect(ordered).toContain('tenant_domains');
+    expect(ordered).toContain('vc_interaction_sessions');
   }, 15_000);
 
   it('classifies every table in the current PII migration stream', () => {
     const result = classifyTenantMigrationSchema('tenant_pii', currentStreamSchema('pii-d1'));
 
     expect(result).toMatchObject({ state: 'ready', blockedReasons: [] });
-    for (const table of [
-      'tenant_backup_snapshots',
-      'tenant_backup_preimages',
-      'tenant_backup_restore_targets',
-      'guest_pii_mutation_epoch',
-    ]) {
+    for (const table of ['pii_coordination_state', 'pii_snapshot_boundaries']) {
       expect(result.tables.find((entry) => entry.table === table)).toMatchObject({
         disposition: 'retain_target_local',
         ownership: { kind: 'shard_local' },
       });
     }
     const ordered = orderTenantMigrationTables(result.tables).map(({ table }) => table);
-    expect(ordered).not.toContain('guest_pii_mutation_epoch');
-    expect(ordered).toContain('guest_pii_erasure_markers');
-    expect(result.tables.find(({ table }) => table === 'guest_pii_erasure_markers')).toMatchObject({
+    expect(ordered).not.toContain('pii_coordination_state');
+    expect(ordered).toContain('pii_erasure_tombstones');
+    expect(result.tables.find(({ table }) => table === 'pii_erasure_tombstones')).toMatchObject({
       disposition: 'migrate',
       ownership: { kind: 'tenant_column', column: 'tenant_id' },
-    });
-    expect(result.tables.find((table) => table.table === 'users_pii')?.ownership).toEqual({
-      kind: 'tenant_column',
-      column: 'tenant_id',
     });
     expect(result.tables.find((table) => table.table === 'subject_identifiers')?.ownership).toEqual(
       {
@@ -139,15 +144,12 @@ describe('tenant placement migration inventory', () => {
         column: 'tenant_id',
       }
     );
-    expect(
-      result.tables.find((table) => table.table === 'pairwise_subject_identifiers')?.ownership
-    ).toEqual({
-      kind: 'parent',
-      foreignKeyColumn: 'user_id',
-      parentTable: 'users_pii',
-      parentKeyColumn: 'id',
-      parentTenantColumn: 'tenant_id',
-    });
+    expect(result.tables.find((table) => table.table === 'account_pii_records')?.ownership).toEqual(
+      {
+        kind: 'tenant_column',
+        column: 'tenant_id',
+      }
+    );
   }, 15_000);
 
   it('does not classify a Guest epoch from the wrong database family as tenant data', () => {
@@ -171,7 +173,7 @@ describe('tenant placement migration inventory', () => {
       });
   });
 
-  it('blocks an unclassified table and a broken indirect ownership rule', () => {
+  it('blocks an unclassified table and a broken foreign key', () => {
     const unknown = classifyTenantMigrationSchema('tenant_core/users', [
       {
         name: 'custom_extension_rows',
@@ -183,18 +185,20 @@ describe('tenant placement migration inventory', () => {
       blockedReasons: ['tenant_migration_table_unclassified:custom_extension_rows'],
     });
 
-    const missingParent = classifyTenantMigrationSchema('tenant_pii', [
+    const brokenForeignKey = classifyTenantMigrationSchema('tenant_core/users', [
       {
-        name: 'pairwise_subject_identifiers',
+        name: 'child_rows',
         columns: [
           { name: 'id', primaryKeyPosition: 1 },
-          { name: 'user_id', primaryKeyPosition: 0 },
+          { name: 'tenant_id', primaryKeyPosition: 0 },
+          { name: 'parent_id', primaryKeyPosition: 0 },
         ],
+        foreignKeys: [{ column: 'parent_id', parentTable: 'missing_parent', parentColumn: 'id' }],
       },
     ]);
-    expect(missingParent).toMatchObject({
+    expect(brokenForeignKey).toMatchObject({
       state: 'blocked',
-      blockedReasons: ['tenant_migration_table_parent_missing:pairwise_subject_identifiers'],
+      blockedReasons: ['tenant_migration_table_foreign_key_invalid:child_rows'],
     });
   });
 

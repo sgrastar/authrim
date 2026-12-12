@@ -158,7 +158,7 @@ describe('outbox against real SQLite', () => {
   });
   const apply = (records: TenantMigrationOutboxRecord[]) => {
     database.exec(
-      'CREATE TABLE IF NOT EXISTS tenant_placement_migration_outbox (operation_id, tenant_id, capture_fencing_token, delivery_state, applied_at, source_sequence)'
+      'CREATE TABLE IF NOT EXISTS core_event_outbox (outbox_kind, operation_id, tenant_id, fencing_token, status, completed_at, updated_at, sequence_number)'
     );
     return applyTenantMigrationOutboxBatch({
       executor: executor(),

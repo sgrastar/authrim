@@ -19,19 +19,18 @@ function database() {
   databases.push(db);
   db.exec(`
     CREATE TABLE identity_accounts (
-      id TEXT, tenant_id TEXT, legacy_user_id TEXT, account_type TEXT,
+      id TEXT, tenant_id TEXT, user_id TEXT, account_type TEXT,
       registration_state TEXT, lifecycle_state TEXT, directory_publication_state TEXT,
       account_route_generation INTEGER, created_at INTEGER, deleted_at INTEGER,
-      metadata_json TEXT, primary_subject_id TEXT
+      last_login_at INTEGER, metadata_json TEXT, primary_subject_id TEXT
     );
-    CREATE TABLE guest_devices (
-      id TEXT, tenant_id TEXT, user_id TEXT, expires_at INTEGER,
-      created_at INTEGER, last_used_at INTEGER, is_active INTEGER
-    );
-    CREATE TABLE guest_account_upgrades (
-      id TEXT, tenant_id TEXT, guest_user_id TEXT, upgraded_user_id TEXT,
-      upgrade_method TEXT, provider_id TEXT, preserve_sub INTEGER,
-      upgraded_at INTEGER, data_migrated INTEGER
+    CREATE TABLE guest_accounts (
+      tenant_id TEXT, user_id TEXT, account_id TEXT, client_id TEXT, phase TEXT,
+      policy_version TEXT, upgrade_operation_id TEXT, upgraded_user_id TEXT,
+      upgrade_method TEXT, upgrade_provider_id TEXT, preserve_sub INTEGER,
+      upgraded_at INTEGER, data_migrated INTEGER, primary_device_id TEXT,
+      primary_resume_credential_hash TEXT, devices_json TEXT, upgrades_json TEXT,
+      created_at INTEGER, updated_at INTEGER
     );
   `);
   const bind = (params: unknown[] = []) => params as SQLInputValue[];
@@ -52,21 +51,43 @@ function database() {
 function seed(db: SQLiteDatabase, tenantId: string, id: string, at = 10) {
   db.prepare(
     `INSERT INTO identity_accounts VALUES
-    (?, ?, ?, 'user', 'guest', 'active', 'published', 1, ?, NULL, ?, NULL)`
+    (?, ?, ?, 'user', 'guest', 'active', 'published', 1, ?, NULL, NULL, ?, NULL)`
   ).run(`account:${id}`, tenantId, id, at, JSON.stringify({ last_login_at: at * 1000 }));
-  db.prepare('INSERT INTO guest_devices VALUES (?, ?, ?, NULL, ?, ?, 1)').run(
-    `credential:${id}`,
+  db.prepare(
+    `INSERT INTO guest_accounts VALUES
+    (?, ?, ?, 'client', 'active', 'v1', ?, 'registered-target', 'email', NULL, 1, ?, 0, ?, ?, ?, ?, ?, ?)`
+  ).run(
     tenantId,
     id,
+    `account:${id}`,
+    `upgrade:${id}`,
+    at,
+    `credential:${id}`,
+    'a'.repeat(64),
+    JSON.stringify([
+      {
+        id: `credential:${id}`,
+        resume_credential_hash: 'a'.repeat(64),
+        expires_at: null,
+        created_at: at * 1000,
+        last_used_at: at * 1000,
+        is_active: 1,
+      },
+    ]),
+    JSON.stringify([
+      {
+        id: `upgrade:${id}`,
+        guest_user_id: id,
+        upgraded_user_id: 'registered-target',
+        upgrade_method: 'email',
+        provider_id: null,
+        preserve_sub: 1,
+        upgraded_at: at,
+        data_migrated: 0,
+      },
+    ]),
     at * 1000,
     at * 1000
-  );
-  db.prepare("INSERT INTO guest_account_upgrades VALUES (?, ?, ?, ?, 'email', NULL, 1, ?, 0)").run(
-    `upgrade:${id}`,
-    tenantId,
-    id,
-    'registered-target',
-    at
   );
 }
 function source(bindingRef: string, db: DatabaseAdapter): ResolvedTenantDatabaseSource {
@@ -274,8 +295,9 @@ describe('Guest reads use account storage, with real separate SQLite databases',
       expect(ids).toEqual(['a', 'b', 'z', 'é', 'あ']);
       for (const account of [f.account, f.second]) {
         for (const [sql, params] of account.adapter.query.mock.calls) {
-          expect(sql).toMatch(/LIMIT \?/u);
-          expect(params?.at(-1)).toBe(2);
+          expect(sql).toContain('FROM guest_accounts');
+          expect(sql).not.toMatch(/json_each|json_extract/iu);
+          expect(params?.[0]).toBe('tenant-a');
         }
       }
     }
@@ -392,7 +414,25 @@ describe('Guest reads use account storage, with real separate SQLite databases',
     expect(await (await f.request('/guests/a/upgrades')).json()).toMatchObject({
       upgrades: [{ upgraded_at: 10, preserve_sub: true, data_migrated: false }],
     });
-    f.account.adapter.queryOne.mockResolvedValueOnce({ count: '9007199254740992' });
+    f.account.adapter.query.mockResolvedValueOnce([
+      {
+        user_id: 'a',
+        primary_device_id: 'credential:a',
+        primary_resume_credential_hash: 'a'.repeat(64),
+        devices_json: JSON.stringify([
+          {
+            id: 'credential:a',
+            resume_credential_hash: 'a'.repeat(64),
+            expires_at: null,
+            created_at: '9007199254740992',
+            last_used_at: 1,
+            is_active: 1,
+          },
+        ]),
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
     expect((await f.request('/guests')).status).toBe(503);
   });
   it('keeps the inventory order stable and invalidates a changed assignment generation', async () => {
@@ -420,7 +460,18 @@ describe('Guest reads use account storage, with real separate SQLite databases',
     seed(f.second.db, 'tenant-a', 'b');
     const now = Date.now();
     vi.spyOn(Date, 'now').mockReturnValue(now);
-    f.second.db.prepare('UPDATE guest_devices SET expires_at = ?').run(now + 1000);
+    f.second.db.prepare('UPDATE guest_accounts SET devices_json = ?').run(
+      JSON.stringify([
+        {
+          id: 'credential:b',
+          resume_credential_hash: 'a'.repeat(64),
+          expires_at: now + 1000,
+          created_at: 10000,
+          last_used_at: 10000,
+          is_active: 1,
+        },
+      ])
+    );
     const first = await readJson<{ total: number; next_cursor: string }>(
       await f.request('/guests?limit=1')
     );

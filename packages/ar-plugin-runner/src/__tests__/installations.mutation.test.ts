@@ -36,22 +36,69 @@ const HOST_INTERFACE = {
   scope: 'tenant',
 };
 
+const HOOK_POLICY_KEYS = new Set([
+  'timeout_ms',
+  'failure_policy',
+  'max_attempts',
+  'async_retry_budget_seconds',
+  'circuit_breaker_threshold',
+  'circuit_breaker_cooldown_seconds',
+]);
+
+function patchPolicyRow(value: unknown, patch: Record<string, unknown>): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const row = { ...(value as Record<string, unknown>) };
+  const policyPatch: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(patch)) {
+    if (HOOK_POLICY_KEYS.has(key)) {
+      policyPatch[key] = val;
+    } else {
+      row[key] = val;
+    }
+  }
+  if (Object.keys(policyPatch).length > 0) {
+    for (const jsonCol of [
+      'release_hook_policies_json',
+      'plugin_hook_policies_json',
+      'hook_policies_json',
+    ]) {
+      if (typeof row[jsonCol] === 'string') {
+        const parsed = JSON.parse(row[jsonCol] as string) as Array<Record<string, unknown>>;
+        if (parsed.length > 0) {
+          parsed[0] = { ...parsed[0], ...policyPatch };
+          row[jsonCol] = JSON.stringify(parsed);
+        }
+      }
+    }
+  }
+  return row;
+}
+
 function dynamicPolicy(
   capability: string,
   over: { timeout?: number; attempts?: number; budget?: number; failure?: string } = {}
 ) {
+  const existing = database
+    .prepare(
+      `SELECT hook_policies_json FROM plugin_releases WHERE plugin_id = 'dyn-plugin' AND version_digest = ?`
+    )
+    .get(VERSION_1) as { hook_policies_json: string } | undefined;
+  const entries = existing ? (JSON.parse(existing.hook_policies_json) as unknown[]) : [];
+  entries.push({
+    capability,
+    timeout_ms: over.timeout ?? 900,
+    failure_policy: over.failure ?? 'retry_async',
+    max_attempts: over.attempts ?? 100,
+    async_retry_budget_seconds: over.budget ?? 604_800,
+    circuit_breaker_threshold: 5,
+    circuit_breaker_cooldown_seconds: 60,
+    updated_at: 1,
+  });
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_hook_policies (plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at) VALUES ('dyn-plugin', ?, ?, ?, ?, ?, ?, 5, 60, 1)`
+      `UPDATE plugin_releases SET hook_policies_json = ? WHERE plugin_id = 'dyn-plugin' AND version_digest = ?`
     )
-    .run(
-      VERSION_1,
-      capability,
-      over.timeout ?? 900,
-      over.failure ?? 'retry_async',
-      over.attempts ?? 100,
-      over.budget ?? 604_800
-    );
+    .run(JSON.stringify(entries), VERSION_1);
 }
 async function dynamic(
   options: {
@@ -74,12 +121,18 @@ async function dynamic(
   seedArtifact(database, id, VERSION_1, 'active', 'dyn-plugin');
   if (options.caps) {
     database.exec(
-      `UPDATE plugin_runner_installations SET platform_concurrency_cap = ${options.caps[0]}, platform_rate_per_minute = ${options.caps[1]}`
+      `UPDATE plugin_installations SET platform_concurrency_cap = ${options.caps[0]}, platform_rate_per_minute = ${options.caps[1]} WHERE installation_id = 'dyn-installation'`
     );
   }
   if (options.gate !== false) {
     database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+       )`
     );
   }
 }
@@ -90,16 +143,34 @@ async function builtin(capability = 'notifier.send', failure = 'retry_async') {
     backendKind: 'in_process',
     state: 'enabled',
   });
+  const policies = JSON.stringify([
+    {
+      capability,
+      timeout_ms: 700,
+      failure_policy: failure,
+      max_attempts: 3,
+      async_retry_budget_seconds: 120,
+      circuit_breaker_threshold: 5,
+      circuit_breaker_cooldown_seconds: 60,
+      updated_at: 1,
+    },
+  ]);
   database
     .prepare(
-      `INSERT INTO plugin_runner_hook_policies (plugin_id, capability, timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at) VALUES ('builtin-plugin', ?, 700, ?, 3, 120, 5, 60, 1)`
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, hook_policies_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:builtin-plugin', 'plugin_policy', '__platform__', 'builtin-plugin',
+         'in_process', NULL, 'enabled', 1, ?, 1, 1
+       )`
     )
-    .run(capability, failure);
+    .run(policies);
 }
 function resourceRow(over: Record<string, string> = {}) {
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES ('dyn-installation', 'tenant-a', 'dyn-plugin', ?, ?, ?, ?, ?, ?, 'op', 'active', 1)`
+      `INSERT INTO plugin_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES ('dyn-installation', 'tenant-a', 'dyn-plugin', ?, ?, ?, ?, ?, ?, 'op', 'active', 1)`
     )
     .run(
       over.logical ?? 'state',
@@ -120,11 +191,19 @@ describe('external gate', () => {
     const { resolver: r } = resolver();
     await expect(r.isExternalGateOpen('tenant-a')).resolves.toBe(false);
     database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+       )`
     );
     await expect(r.isExternalGateOpen('tenant-a')).resolves.toBe(true);
     await expect(r.isExternalGateOpen('tenant-b')).resolves.toBe(false);
-    database.exec('UPDATE plugin_runner_tenant_external_gates SET allowed = 0');
+    database.exec(
+      "UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'tenant-gate:tenant-a'"
+    );
     await expect(r.isExternalGateOpen('tenant-a')).resolves.toBe(false);
   });
 });
@@ -154,16 +233,11 @@ describe('resolveBackend', () => {
       resolver().resolver.resolveBackend(query({ pluginInstallationId: 'builtin-installation' }))
     ).resolves.toEqual({ pluginId: 'builtin-plugin', backendKind: 'in_process', timeoutMs: 700 });
   });
-  it('binds the capability twice, then the installation and tenant', async () => {
+  it('binds the installation and tenant', async () => {
     await dynamic();
     const { resolver: r, calls } = resolver();
     await r.resolveBackend(query());
-    expect(calls.find((c) => c.kind === 'first')?.values).toEqual([
-      'notifier.send',
-      'notifier.send',
-      'dyn-installation',
-      'tenant-a',
-    ]);
+    expect(calls.find((c) => c.kind === 'first')?.values).toEqual(['dyn-installation', 'tenant-a']);
   });
   it.each([
     ['a disabled installation', () => dynamic({ state: 'disabled' })],
@@ -198,7 +272,7 @@ describe('resolveBackend', () => {
     await expect(
       resolver({
         rewrite: (call, value) =>
-          call.kind === 'first' && value ? { ...value, timeout_ms: timeout } : value,
+          call.kind === 'first' && value ? patchPolicyRow(value, { timeout_ms: timeout }) : value,
       }).resolver.resolveBackend(query())
     ).rejects.toThrow(/^plugin_installation_timeout_invalid$/u);
   });
@@ -264,10 +338,10 @@ describe('resolve', () => {
   });
   it('finds nothing for a withdrawn manifest or a revoked release', async () => {
     await dynamic();
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET manifest_state = 'revoked'");
     await expect(resolver().resolver.resolve(query())).resolves.toBeNull();
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'active'");
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET manifest_state = 'active'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
     await expect(resolver().resolver.resolve(query())).resolves.toBeNull();
   });
   it('does not resolve a built-in installation', async () => {
@@ -311,7 +385,7 @@ describe('resolve', () => {
     await expect(
       resolver({
         rewrite: (call, value) =>
-          call.kind === 'first' && value ? { ...value, timeout_ms: timeout } : value,
+          call.kind === 'first' && value ? patchPolicyRow(value, { timeout_ms: timeout }) : value,
       }).resolver.resolve(query())
     ).rejects.toThrow(/^plugin_installation_timeout_invalid$/u);
   });
@@ -351,7 +425,7 @@ describe('resolve', () => {
       await expect(
         resolver({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+            call.kind === 'all' && call.sql.includes('FROM plugin_resources')
               ? {
                   ...(value as { results: object[] }),
                   results: (value as { results: object[] }).results.map((row) => ({
@@ -407,7 +481,7 @@ describe('resolve', () => {
       const withRows = (results: object[]) =>
         resolver({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+            call.kind === 'all' && call.sql.includes('FROM plugin_resources')
               ? { ...(value as object), results }
               : value,
         }).resolver.resolve(query());
@@ -442,7 +516,7 @@ describe('resolve', () => {
       await expect(
         resolver({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+            call.kind === 'all' && call.sql.includes('FROM plugin_resources')
               ? { ...(value as object), results: [row('one', 'KV_ONE'), row('two', 'KV_TWO')] }
               : value,
         }).resolver.resolve(query())
@@ -453,7 +527,7 @@ describe('resolve', () => {
       await expect(
         resolver({
           rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('plugin_runner_dynamic_worker_resources')
+            call.kind === 'all' && call.sql.includes('FROM plugin_resources')
               ? { ...(value as object), results: Array.from({ length: 17 }, () => ({})) }
               : value,
         }).resolver.resolve(query())
@@ -462,7 +536,7 @@ describe('resolve', () => {
     it('ignores resources that are disabled or belong to another tenant', async () => {
       await dynamic();
       resourceRow();
-      database.exec("UPDATE plugin_runner_dynamic_worker_resources SET state = 'disabled'");
+      database.exec("UPDATE plugin_resources SET state = 'disabled'");
       await expect(resolver().resolver.resolve(query())).resolves.toMatchObject({ resources: [] });
     });
   });
@@ -523,16 +597,11 @@ describe('resolveDispatchPolicy', () => {
       retryBudgetSeconds: 120,
     });
   });
-  it('binds the capability twice, then the installation and tenant', async () => {
+  it('binds the installation and tenant', async () => {
     await dynamic();
     const { resolver: r, calls } = resolver();
     await r.resolveDispatchPolicy(query());
-    expect(calls.find((c) => c.kind === 'first')?.values).toEqual([
-      'notifier.send',
-      'notifier.send',
-      'dyn-installation',
-      'tenant-a',
-    ]);
+    expect(calls.find((c) => c.kind === 'first')?.values).toEqual(['dyn-installation', 'tenant-a']);
   });
   it('asks to retry while an enabled external installation has no gate row at all', async () => {
     await dynamic({ gate: false });
@@ -543,7 +612,13 @@ describe('resolveDispatchPolicy', () => {
   it('treats a closed gate as an unavailable policy, not as an uninitialised one', async () => {
     await dynamic({ gate: false });
     database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 0, 1, 1)"
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'disabled', 1, '{"allowed":0,"generation":1}', 1, 1
+       )`
     );
     await expect(resolver().resolver.resolveDispatchPolicy(query())).rejects.toThrow(
       /^plugin_policy_unavailable$/u
@@ -601,7 +676,7 @@ describe('resolveDispatchPolicy', () => {
       resolver({
         rewrite: (call, v) =>
           call.kind === 'first' && call.sql.includes('platform_rate_per_minute') && v
-            ? { ...v, [column]: value }
+            ? patchPolicyRow(v, { [column]: value })
             : v,
       }).resolver.resolveDispatchPolicy(query())
     ).rejects.toThrow(new RegExp(`^${code}$`, 'u'));
@@ -626,7 +701,7 @@ describe('resolveDispatchPolicy', () => {
         resolver({
           rewrite: (call, v) =>
             call.kind === 'first' && call.sql.includes('platform_rate_per_minute') && v
-              ? { ...v, ...patch }
+              ? patchPolicyRow(v, patch)
               : v,
         }).resolver.resolveDispatchPolicy(query())
       ).resolves.toBeTruthy();

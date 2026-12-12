@@ -52,7 +52,7 @@ const accountDefaults = (id: string): Values => ({
   updated_at: '1000',
   deleted_at: null,
   account_route_generation: '1',
-  legacy_user_id: `legacy-${id}`,
+  user_id: `legacy-${id}`,
 });
 const passkeyDefaults = (id: string): Values => ({
   id,
@@ -197,8 +197,8 @@ describe('live database verification (mutation hardening)', () => {
       skipDatasetIds: [
         'core.identity_accounts',
         'core.passkeys',
-        'core.service_group_inputs',
-        'core.account_webhook_outbox',
+        'core.dynamic_group_evaluations',
+        'core.core_event_outbox',
       ],
     });
     expect(piiCall).toMatchObject({ connectionString: 'postgres://pii', targetId: 'pii-target' });

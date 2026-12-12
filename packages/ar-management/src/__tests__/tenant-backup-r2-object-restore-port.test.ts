@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -155,11 +155,8 @@ let finalizer: TenantBackupR2ObjectFinalizer;
 let now: number;
 const planDigest = 'f'.repeat(64);
 
-function migration(name: string): string {
-  return readRenderedMigrationSql(
-    new URL(`../../../../migrations/admin/d1/`, import.meta.url),
-    `${name}`
-  );
+function migrations(): string[] {
+  return readCurrentStreamSql(new URL(`../../../../migrations/admin/d1/`, import.meta.url));
 }
 
 function sha256(bytes: Uint8Array): Promise<string> {
@@ -229,7 +226,7 @@ async function chunk(
 beforeEach(() => {
   database = new DatabaseSync(':memory:');
   database.exec('PRAGMA foreign_keys=ON');
-  for (const name of ['001_0_5_0_admin_baseline.sql']) database.exec(migration(name));
+  for (const sql of migrations()) database.exec(sql);
   database
     .prepare(
       `INSERT INTO tenant_backup_operations(
@@ -698,18 +695,19 @@ describe('tenant backup R2 object restore port', () => {
         'gzip_block'
       )
     ).resolves.toEqual({ audit: 'inside' });
-    expect(
-      database
-        .prepare(
-          'SELECT source_encoding,log_records_json,target_key_version,target_encryption_scope FROM tenant_backup_r2_restore_objects WHERE object_id=?'
-        )
-        .get('admin:log-object-repacked')
-    ).toMatchObject({
+    const savedArtifact = database
+      .prepare(
+        "SELECT payload_text,metadata_json FROM tenant_backup_artifacts WHERE artifact_kind='object_restore' AND record_key=?"
+      )
+      .get('admin:log-object-repacked') as
+      | { payload_text: string | null; metadata_json: string }
+      | undefined;
+    expect(JSON.parse(savedArtifact?.metadata_json ?? '{}')).toMatchObject({
       source_encoding: 'log_chunk_records_v1',
       target_key_version: 6,
       target_encryption_scope: 'tenant-log-archive',
-      log_records_json: expect.stringContaining('record-kept'),
     });
+    expect(savedArtifact?.payload_text).toEqual(expect.stringContaining('record-kept'));
     await expect(
       ports.verifyR2Chunk(context(), planDigest, 'logs.archive_object_bodies', source)
     ).resolves.toBe(true);

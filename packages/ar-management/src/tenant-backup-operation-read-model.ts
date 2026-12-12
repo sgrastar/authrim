@@ -18,10 +18,9 @@ import {
 } from '@authrim/ar-lib-core/services/tenant-portability/restore-hold-store';
 import { buildTenantBackupDatasetExecutionPlan } from '@authrim/ar-lib-core/services/tenant-portability/dataset-execution-plan';
 import type { TenantPortableDataset } from '@authrim/ar-lib-core/services/tenant-portability/module-contract';
+import { parseValidationSummaryDocument } from '@authrim/ar-lib-core/services/tenant-portability/validation-index';
+import type { SavedContainerInput } from '@authrim/ar-lib-core/services/tenant-portability/container-input-store';
 
-interface PublicationRow {
-  expires_at: number;
-}
 interface PlanRow {
   state: string;
   item_count: number;
@@ -31,9 +30,6 @@ interface DatasetRow {
   dataset_id: string;
   record_count: number;
 }
-interface ContainerInputRow {
-  dataset_stats_json: string;
-}
 interface RestoreSequenceRow {
   payload_json: string;
 }
@@ -42,6 +38,13 @@ interface DiscardRow {
   blocker_kind: string | null;
   blocker_json: string | null;
 }
+type OperationColumns = TenantBackupOperation & {
+  publication_expires_at?: number | null;
+  publication_json?: string | null;
+  container_inputs_json?: string | null;
+  validation_summary_json?: string | null;
+  discard_state_json?: string | null;
+};
 
 export interface TenantBackupOperationProgress {
   registered: number;
@@ -61,7 +64,6 @@ export interface TenantBackupOperationSummary {
   createdAt: number;
   updatedAt: number;
   lastErrorCode: string | null;
-  /** Why a 'failed' operation can never succeed, e.g. backup_export_too_large. */
   failureReason: string | null;
 }
 
@@ -71,10 +73,6 @@ export interface TenantBackupOperationView extends TenantBackupOperationSummary 
   adminMapping: TenantBackupAdminMappingStatus | null;
   heldRecords: TenantBackupRestoreHoldSummary[];
   progress: TenantBackupOperationProgress | null;
-  /**
-   * Import cleanup that discards the restored tenant: whether it does, and while it is stopped,
-   * why (for example the legal holds that keep it from deleting anything).
-   */
   discard: {
     decision: 'none' | 'discard' | null;
     blocker: { kind: string; detail: unknown } | null;
@@ -139,36 +137,29 @@ export class TenantBackupOperationReadModel {
     intent: TenantBackupRequestIntent;
     view: TenantBackupOperationView;
   } | null> {
-    const operation = await this.operations.get(tenantId, operationId);
+    const operation = (await this.operations.get(tenantId, operationId)) as OperationColumns | null;
     if (!operation) return null;
     const intent = await this.requests.load(tenantId, operationId);
-    const [
-      publication,
-      plan,
-      datasets,
-      adminMapping,
-      heldRecords,
-      containerInputs,
-      sequence,
-      discardRow,
-    ] = await Promise.all([
-      this.database.queryOne<PublicationRow>(
-        'SELECT expires_at FROM tenant_backup_publications WHERE tenant_id=? AND operation_id=?',
-        [tenantId, operationId]
-      ),
+    const valSummary = parseValidationSummaryDocument(operation.validation_summary_json);
+    const activeSessionIds = Object.keys(valSummary.sessions);
+
+    const [plan, rawDatasets, adminMapping, heldRecords, sequence] = await Promise.all([
       this.database.queryOne<PlanRow>(
-        `SELECT state,item_count,chain_digest FROM tenant_backup_restore_plan_inventories
-         WHERE tenant_id=? AND operation_id=?`,
+        `SELECT state,ordinal AS item_count,digest_sha256 AS chain_digest
+         FROM tenant_backup_operation_datasets
+         WHERE entry_kind='restore_plan_head' AND tenant_id=? AND operation_id=?`,
         [tenantId, operationId]
       ),
-      this.database.query<DatasetRow>(
-        `SELECT i.dataset_id,sum(i.record_count) record_count
-         FROM tenant_backup_dataset_inspections i
-         JOIN tenant_backup_validation_sessions s ON s.id=i.session_id AND s.tenant_id=i.tenant_id
-         WHERE s.tenant_id=? AND s.operation_id=?
-         GROUP BY i.dataset_id ORDER BY i.dataset_id LIMIT 4096`,
-        [tenantId, operationId]
-      ),
+      activeSessionIds.length > 0
+        ? this.database.query<DatasetRow>(
+            `SELECT dataset_id,CAST(coalesce(sum(ordinal),0) AS BIGINT) AS record_count
+             FROM tenant_backup_operation_datasets
+             WHERE entry_kind='dataset_inspection' AND tenant_id=? AND operation_id=?
+               AND session_or_attempt_id IN (${activeSessionIds.map(() => '?').join(',')})
+             GROUP BY dataset_id ORDER BY dataset_id LIMIT 4096`,
+            [tenantId, operationId, ...activeSessionIds]
+          )
+        : Promise.resolve([] as DatasetRow[]),
       intent.kind === 'import' && intent.selection.admin
         ? new TenantBackupAdminMappingStore(this.database).status(tenantId, operationId)
         : null,
@@ -176,27 +167,59 @@ export class TenantBackupOperationReadModel {
         ? new TenantBackupRestoreHoldStore(this.database).summaries(tenantId, operationId)
         : [],
       intent.kind === 'import'
-        ? this.database.query<ContainerInputRow>(
-            `SELECT dataset_stats_json FROM tenant_backup_container_inputs
-             WHERE tenant_id=? AND operation_id=? ORDER BY bundle_id`,
-            [tenantId, operationId]
-          )
-        : [],
-      intent.kind === 'import'
         ? this.database.queryOne<RestoreSequenceRow>(
-            `SELECT payload_json FROM tenant_backup_restore_plan_inventory_items
-             WHERE tenant_id=? AND operation_id=? AND item_id='sqlite-restore-sequence'`,
-            [tenantId, operationId]
-          )
-        : null,
-      intent.kind === 'import'
-        ? this.database.queryOne<DiscardRow>(
-            `SELECT decision,blocker_kind,blocker_json FROM tenant_backup_import_discards
-             WHERE tenant_id=? AND operation_id=?`,
+            `SELECT payload_json FROM tenant_backup_operation_datasets
+             WHERE entry_kind='restore_plan_item' AND tenant_id=? AND operation_id=?
+               AND dataset_id='sqlite-restore-sequence'`,
             [tenantId, operationId]
           )
         : null,
     ]);
+
+    const datasets = rawDatasets.map((row) => ({
+      dataset_id: row.dataset_id,
+      record_count: Number(row.record_count),
+    }));
+
+    let publicationExpiresAt: number | null = null;
+    if (typeof operation.publication_expires_at === 'number') {
+      publicationExpiresAt = operation.publication_expires_at;
+    } else if (operation.publication_json) {
+      try {
+        const parsed = JSON.parse(operation.publication_json) as { expires_at?: unknown };
+        if (typeof parsed?.expires_at === 'number') publicationExpiresAt = parsed.expires_at;
+      } catch {
+        publicationExpiresAt = null;
+      }
+    }
+
+    const containerInputs: { dataset_stats_json: string }[] = [];
+    if (intent.kind === 'import' && operation.container_inputs_json) {
+      try {
+        const parsed = JSON.parse(operation.container_inputs_json) as Record<
+          string,
+          SavedContainerInput
+        >;
+        for (const bundleId of Object.keys(parsed).sort()) {
+          const entry = parsed[bundleId];
+          if (entry && typeof entry.dataset_stats_json === 'string') {
+            containerInputs.push({ dataset_stats_json: entry.dataset_stats_json });
+          }
+        }
+      } catch {
+        // Handled by progress fallback below.
+      }
+    }
+
+    let discardRow: DiscardRow | null = null;
+    if (intent.kind === 'import' && operation.discard_state_json) {
+      try {
+        discardRow = JSON.parse(operation.discard_state_json) as DiscardRow;
+      } catch {
+        discardRow = null;
+      }
+    }
+
     if (
       datasets.some(
         ({ dataset_id, record_count }) =>
@@ -313,9 +336,13 @@ export class TenantBackupOperationReadModel {
                   : null,
             }
           : null,
-        publication: publication
-          ? { expiresAt: publication.expires_at, downloadAvailable: publication.expires_at > now }
-          : null,
+        publication:
+          publicationExpiresAt !== null
+            ? {
+                expiresAt: publicationExpiresAt,
+                downloadAvailable: publicationExpiresAt > now,
+              }
+            : null,
         preview,
       },
     };

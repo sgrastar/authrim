@@ -55,7 +55,16 @@ const service = (now = 1_000, extra: Record<string, unknown> = {}) =>
 const write = (input: unknown = MUTATION, now = 1_000, context: unknown = CONTEXT) =>
   service(now).write(context as PluginEgressContext, input);
 const metadata = () => tenant.prepare('SELECT * FROM plugin_account_metadata').all();
-const mutations = () => tenant.prepare('SELECT * FROM plugin_account_metadata_mutations').all();
+const mutations = () =>
+  tenant
+    .prepare('SELECT mutations_json FROM plugin_account_metadata')
+    .all()
+    .flatMap(
+      (row) =>
+        JSON.parse(String((row as { mutations_json: string }).mutations_json)) as Array<
+          Record<string, unknown>
+        >
+    );
 
 beforeEach(() => {
   runner = openRunnerDatabase();
@@ -63,10 +72,27 @@ beforeEach(() => {
   tenantOptions = {};
   runnerOptions = {};
   runner.exec(
-    `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1);
-     INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a', 'enabled', 1, 1, 1);
-     INSERT INTO plugin_runner_approved_mutation_scopes (plugin_id, mutation_scope, approved_at) VALUES ('plugin-a', 'account.metadata.write', 1);
-     INSERT INTO plugin_runner_installation_mutation_scopes (installation_id, mutation_scope, state, updated_at) VALUES ('installation-a', 'account.metadata.write', 'enabled', 1);`
+    `INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, external_gate_json, created_at, updated_at
+     ) VALUES (
+       'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+       'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+     );
+     INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, approved_scopes_json, created_at, updated_at
+     ) VALUES (
+       'plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL,
+       'enabled', 1, '[{"mutation_scope":"account.metadata.write","approved_at":1}]', 1, 1
+     );
+     INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, mutation_scopes_json, created_at, updated_at
+     ) VALUES (
+       'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
+       'enabled', 1, '[{"mutation_scope":"account.metadata.write","state":"enabled","updated_at":1}]', 1, 1
+     );`
   );
   tenant.exec(
     `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, metadata_json, created_at, updated_at) VALUES ('account-a', 'tenant-a', 'human', 'active', '{}', 1, 1)`
@@ -81,7 +107,7 @@ describe('versions and idempotency', () => {
       metadataKey: 'delivery.preference',
       version: 1,
     });
-    expect(metadata()).toEqual([
+    expect(metadata()).toMatchObject([
       {
         tenant_id: 'tenant-a',
         account_id: 'account-a',
@@ -90,6 +116,11 @@ describe('versions and idempotency', () => {
         metadata_key: 'delivery.preference',
         value_json: '{"channel":"email","enabled":true}',
         version: 1,
+        last_operation_id: 'operation-a',
+        last_fingerprint_key_id: 'mutation-v1',
+        last_request_id: 'request-a',
+        last_capability: 'notifier.send',
+        residency_partition: 'jp',
         created_at: 1_000,
         updated_at: 1_000,
       },
@@ -112,24 +143,31 @@ describe('versions and idempotency', () => {
         applied_at: 1_000,
       },
     ]);
-    expect(tenant.prepare('SELECT * FROM plugin_account_metadata_audit').all()).toMatchObject([
-      {
-        tenant_id: 'tenant-a',
-        plugin_installation_id: 'installation-a',
-        operation_id: 'operation-a',
-        plugin_id: 'plugin-a',
-        account_id: 'account-a',
-        metadata_key: 'delivery.preference',
-        result_version: 1,
-        actor_type: 'plugin',
-        request_id: 'request-a',
-        capability: 'notifier.send',
-        mutation_scope: 'account.metadata.write',
-        data_role: 'tenant_core/users',
-        residency_partition: 'jp',
-        created_at: 1_000,
-      },
-    ]);
+    const auditRows = tenant
+      .prepare(
+        "SELECT tenant_id, account_id, actor_type, actor_id, request_id, payload_json, created_at FROM core_audit_events WHERE event_category = 'plugin_metadata'"
+      )
+      .all() as Array<Record<string, unknown>>;
+    expect(auditRows).toHaveLength(1);
+    expect(auditRows[0]).toMatchObject({
+      tenant_id: 'tenant-a',
+      account_id: 'account-a',
+      actor_type: 'plugin',
+      actor_id: 'installation-a',
+      request_id: 'request-a',
+      created_at: 1_000,
+    });
+    expect(JSON.parse(String(auditRows[0]?.payload_json))).toEqual({
+      plugin_installation_id: 'installation-a',
+      operation_id: 'operation-a',
+      plugin_id: 'plugin-a',
+      metadata_key: 'delivery.preference',
+      result_version: 1,
+      capability: 'notifier.send',
+      mutation_scope: 'account.metadata.write',
+      data_role: 'tenant_core/users',
+      residency_partition: 'jp',
+    });
   });
   it('updates against the expected version and moves the row to the writing installation', async () => {
     await write();
@@ -194,8 +232,14 @@ describe('versions and idempotency', () => {
       runnerOptions = {};
       tenantOptions = {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_account_metadata_mutations')
-            ? { value: { ...original, [column]: value } }
+          call.kind === 'all' && call.sql.includes('FROM plugin_account_metadata')
+            ? {
+                value: {
+                  success: true,
+                  results: [{ ...original, [column]: value }],
+                  meta: {},
+                },
+              }
             : undefined,
       };
       await expect(write()).rejects.toThrow(/^plugin_data_idempotency_conflict$/u);
@@ -206,8 +250,14 @@ describe('versions and idempotency', () => {
     const original = must(mutations()[0]) as Record<string, string>;
     tenantOptions = {
       intercept: (call) =>
-        call.kind === 'first' && call.sql.includes('FROM plugin_account_metadata_mutations')
-          ? { value: { ...original, fingerprint_key_id: 'mutation-v0' } }
+        call.kind === 'all' && call.sql.includes('FROM plugin_account_metadata')
+          ? {
+              value: {
+                success: true,
+                results: [{ ...original, fingerprint_key_id: 'mutation-v0' }],
+                meta: {},
+              },
+            }
           : undefined,
     };
     await expect(write()).rejects.toThrow(/^plugin_data_idempotency_key_unavailable$/u);
@@ -228,11 +278,17 @@ describe('versions and idempotency', () => {
     const original = must(mutations()[0]) as Record<string, string>;
     tenantOptions = {
       intercept: (call) =>
-        call.kind === 'first' && call.sql.includes('FROM plugin_account_metadata_mutations')
+        call.kind === 'all' && call.sql.includes('FROM plugin_account_metadata')
           ? {
               value: {
-                ...original,
-                request_fingerprint: mutate(String(original.request_fingerprint)),
+                success: true,
+                results: [
+                  {
+                    ...original,
+                    request_fingerprint: mutate(String(original.request_fingerprint)),
+                  },
+                ],
+                meta: {},
               },
             }
           : undefined,
@@ -260,8 +316,14 @@ describe('versions and idempotency', () => {
     ] as const) {
       tenantOptions = {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_account_metadata_mutations')
-            ? { value: { ...original, result_version: version } }
+          call.kind === 'all' && call.sql.includes('FROM plugin_account_metadata')
+            ? {
+                value: {
+                  success: true,
+                  results: [{ ...original, result_version: version }],
+                  meta: {},
+                },
+              }
             : undefined,
       };
       if (ok) await expect(write()).resolves.toMatchObject({ version: 1 });
@@ -309,11 +371,11 @@ describe('versions and idempotency', () => {
       };
       await expect(write()).rejects.toThrow(/^plugin_data_version_conflict$/u);
     });
-    it('writes the metadata, mutation and audit rows as one batch of three statements', async () => {
+    it('writes the consolidated metadata/mutation state and audit row as one batch of two statements', async () => {
       await write();
       expect(tenantCalls.filter((c) => c.kind === 'batch')).toHaveLength(1);
       const batch = must(tenantCalls.find((c) => c.kind === 'batch'));
-      expect(batch.sql.split('\n;\n')).toHaveLength(3);
+      expect(batch.sql.split('\n;\n')).toHaveLength(2);
     });
   });
 });

@@ -76,7 +76,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-    String(sql).includes('FROM logging_export_jobs') ? exportJobRow() : null
+    String(sql).includes('FROM admin_jobs') ? exportJobRow() : null
   );
 });
 afterEach(() => vi.useRealTimers());
@@ -183,37 +183,29 @@ describe('message-job-repair-findings/apply-safe', () => {
       })
     );
     const executed = mockAdapter.execute.mock.calls as Array<[string, unknown[]]>;
-    expect(executed[0][0]).toContain('INSERT INTO logging_message_export_builds');
-    expect(executed[0][1]).toEqual([
-      expect.stringMatching(/^lexp_/),
-      jobId,
-      'lexp_1',
-      'plan',
-      'time_bucket_shard',
-      null,
-      0,
-      1,
-      NOW,
-      null,
-      null,
-      0,
-      0,
-      null,
-      null,
-      0,
-      0,
-      0,
-      0,
-      0,
-      'not_required',
-      JSON.stringify({
-        filters: write.payload.filters,
-        repair_finding_id: 'lmrf_1',
+    expect(executed[0][0]).toContain('UPDATE logging_message_jobs');
+    expect(executed[0][1]).toEqual(['lexp_1', expect.any(String), NOW, jobId]);
+    expect(JSON.parse(executed[0][1][1] as string)).toEqual([
+      expect.objectContaining({
+        id: expect.stringMatching(/^lexp_/),
+        message_job_id: jobId,
+        export_job_id: 'lexp_1',
+        phase: 'plan',
+        partition_strategy: 'time_bucket_shard',
+        partition_key: null,
+        partition_index: 0,
+        partition_count: 1,
+        snapshot_cutoff_at: NOW,
+        cleanup_status: 'not_required',
+        metadata_json: JSON.stringify({
+          filters: write.payload.filters,
+          repair_finding_id: 'lmrf_1',
+        }),
+        created_at: NOW,
+        updated_at: NOW,
       }),
-      NOW,
-      NOW,
     ]);
-    expect(executed[1][0]).toContain('UPDATE logging_export_jobs');
+    expect(executed[1][0]).toContain('UPDATE admin_jobs');
     expect(executed[1][1]).toEqual(['queued', NOW, 'lexp_1']);
     expect(messagingFakes.markRepairFindingApplied).toHaveBeenCalledWith({
       id: 'lmrf_1',
@@ -266,7 +258,9 @@ describe('message-job-repair-findings/apply-safe', () => {
     for (const [overrides, expected] of cases) {
       messagingFakes.writePayload.mockClear();
       messagingFakes.createJob.mockClear();
-      mockAdapter.queryOne.mockResolvedValue(exportJobRow(overrides));
+      mockAdapter.queryOne.mockImplementation(async (sql: string) =>
+        String(sql).includes('FROM admin_jobs') ? exportJobRow(overrides) : null
+      );
       messagingFakes.listRepairFindings.mockResolvedValue([repairFinding()]);
       const res = await call(createPlatformApp(RUN), 'POST', APPLY_SAFE, {});
       expect(res.status).toBe(200);
@@ -287,7 +281,9 @@ describe('message-job-repair-findings/apply-safe', () => {
       expect(job.scopeType).toBe(expected.tenantKey ? 'tenant' : 'platform');
       expect(job.topology.topologyType).toBe(expected.tenantKey ? 'unknown' : 'platform');
     }
-    mockAdapter.queryOne.mockResolvedValue(exportJobRow({ expires_at: null }));
+    mockAdapter.queryOne.mockImplementation(async (sql: string) =>
+      String(sql).includes('FROM admin_jobs') ? exportJobRow({ expires_at: null }) : null
+    );
     await call(createPlatformApp(RUN), 'POST', APPLY_SAFE, {});
     expect(messagingFakes.createJob.mock.calls.at(-1)?.[0].expiresAt).toBe(NOW + 7 * DAY);
   });
@@ -301,8 +297,12 @@ describe('message-job-repair-findings/apply-safe', () => {
       repairFinding({ id: 'f_emptyexport', impact: { export_job_id: '' } }),
       repairFinding({ id: 'f_missing', impact: { export_job_id: 'lexp_gone' } }),
     ]);
-    mockAdapter.queryOne.mockImplementation(async (_sql: string, params?: unknown[]) =>
-      params?.[0] === 'lexp_gone' ? null : exportJobRow()
+    mockAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) =>
+      !String(sql).includes('FROM admin_jobs')
+        ? null
+        : params?.[0] === 'lexp_gone'
+          ? null
+          : exportJobRow()
     );
     const res = await call(createPlatformApp(RUN), 'POST', APPLY_SAFE, {});
     expect(res.body.result.applied_count).toBe(0);

@@ -1,7 +1,4 @@
-import {
-  listMigrationSourceFiles,
-  readRenderedMigrationSql,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { CanonicalRuntimeUserWriter, CanonicalIdentityRepository } from '@authrim/ar-lib-core';
 import { Hono } from 'hono';
@@ -17,21 +14,23 @@ import {
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
-import type { DatabaseAdapter } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
+import {
+  bumpDynamicGroupEpochStatement,
+  type DatabaseAdapter,
+} from '@authrim/ar-lib-core';
 import {
   DynamicGroupStore,
   type GroupInputReader,
-} from '../../../ar-lib-core/dist/services/dynamic-groups/store';
+} from '@authrim/ar-lib-core/services/dynamic-groups/store';
 import {
   SavedGroupInputReader,
   loadGroupFields,
-} from '../../../ar-lib-core/dist/services/dynamic-groups/inputs';
+} from '@authrim/ar-lib-core/services/dynamic-groups/inputs';
 import {
   BUILTIN_GROUP_FIELDS,
   type ServiceGroup,
-} from '../../../ar-lib-core/dist/services/dynamic-groups/model';
-import { withGroupInputWrite } from '../../../ar-lib-core/dist/services/dynamic-groups/write-boundary';
+} from '@authrim/ar-lib-core/services/dynamic-groups/model';
+import { withGroupInputWrite } from '@authrim/ar-lib-core/services/dynamic-groups/write-boundary';
 import {
   processServiceGroupShard,
   refreshExpiringDynamicMemberships,
@@ -40,25 +39,18 @@ import {
   reevaluateDynamicMembershipsAfterErasure,
   stopDynamicMembershipsForErasure,
 } from '../account-pii-only-erasure';
-import { evaluateAndPublishDynamicMemberships } from '../../../ar-lib-core/dist/services/dynamic-groups/publication';
-import { resolveSubjectGroups } from '../../../ar-lib-core/dist/services/group-membership';
+import { evaluateAndPublishDynamicMemberships } from '@authrim/ar-lib-core/services/dynamic-groups/publication';
+import {
+  replaceSourceMemberships,
+  resolveSubjectGroups,
+  upsertGroupMembership,
+} from '@authrim/ar-lib-core/services/group-membership';
 let databases: SQLiteDatabase[];
 function database(family: 'core' | 'pii') {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   const directory = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  // The core schema as deployed: the 0.5.0 baseline and the migrations after it (canonical
-  // groups, SCIM membership input triggers).
-  // The listing has the consolidated history first; the later migrations start where its
-  // numbering drops (as sqliteAdapter in ar-lib-core reads them).
-  const listed = listMigrationSourceFiles(directory);
-  const number = (name: string) => Number(name.split('_')[0]);
-  const start = listed.findIndex((name, i) => i > 0 && number(name) < number(listed[i - 1]));
-  const later = start < 0 ? [] : listed.slice(start).filter((name) => number(name) > 2);
-  const files =
-    family === 'core' ? ['001_0_5_0_core_baseline.sql', ...later] : ['001_0_5_0_pii_baseline.sql'];
-  for (const file of files)
-    db.exec(renderPortableMigrationSql(readRenderedMigrationSql(directory, `${file}`), 'sqlite'));
+  for (const sql of readCurrentStreamSql(directory)) db.exec(sql);
   const adapter: DatabaseAdapter = {
     query: async <T>(sql: string, params: unknown[] = []) =>
       db.prepare(sql).all(...(params as SQLInputValue[])) as T[],
@@ -114,16 +106,20 @@ const group = (id = 'japan'): ServiceGroup => ({
 function account(id = 'u', tenant = 't') {
   core.db
     .prepare(
-      `INSERT INTO identity_accounts(id, tenant_id, legacy_user_id, account_type, lifecycle_state, registration_state, directory_publication_state, created_at, updated_at) VALUES (?, ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
+      `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state, registration_state, directory_publication_state, created_at, updated_at) VALUES (?, ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
     )
     .run(`account:${tenant}:${id}`, tenant, id);
 }
 function country(value: string) {
   pii.db
     .prepare(
-      `INSERT INTO identity_sensitive_values(id, tenant_id, owner_type, owner_id, value_key, value_json, classification, lifecycle_state, created_at, updated_at) VALUES ('country', 't', 'runtime_user', 'u', 'address_country', ?, 'sensitive', 'active', 1, 1) ON CONFLICT(id) DO UPDATE SET value_json = excluded.value_json`
+      `INSERT INTO account_pii_records(tenant_id, account_id, user_id, subject_id, lifecycle_state, claims_json, version, created_at, updated_at)
+       VALUES ('t', 'account:u', 'u', 'subject:u', 'active', json_object('address_country', ?), 1, 1, 1)
+       ON CONFLICT(tenant_id, account_id) DO UPDATE SET
+         claims_json = json_set(account_pii_records.claims_json, '$.address_country', ?),
+         version = account_pii_records.version + 1`
     )
-    .run(JSON.stringify(value));
+    .run(value, value);
 }
 let logs: Awaited<ReturnType<typeof logProducerFixture>>;
 describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s)', (mode) => {
@@ -186,7 +182,11 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
           expect(await response.json()).toEqual({ error: 'group_request_invalid' });
         }
         expect(await store.catalog()).toBeNull();
-        expect(meta.db.prepare('SELECT * FROM service_group_audit').all()).toEqual([]);
+        expect(
+          meta.db
+            .prepare("SELECT * FROM core_audit_events WHERE event_category = 'dynamic_group'")
+            .all()
+        ).toEqual([]);
       }
     );
     it('retains a failed freshness marker when one member cannot be routed, without failing the page', async () => {
@@ -245,7 +245,13 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       expect(canonical()).toEqual({ kind: 'dynamic', lifecycle_state: 'active' });
       const preview = await request('/validate', 'POST', { ...group(), id, userId: 'u' });
       expect(preview.status).toBe(200);
-      expect(meta.db.prepare('SELECT * FROM service_group_results').all()).toHaveLength(0);
+      expect(
+        meta.db
+          .prepare(
+            "SELECT * FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation' AND result_json IS NOT NULL"
+          )
+          .all()
+      ).toHaveLength(0);
       expect((await request('/' + id, 'PUT', { ...group(), ifMatch: 0 })).status).toBe(409);
       expect(
         (
@@ -324,7 +330,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       });
       // Model the existing directory producer's final publication, after the authoritative write.
       core.db.exec(
-        "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = 't' AND legacy_user_id = 'created'"
+        "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = 't' AND user_id = 'created'"
       );
       await store.save(
         [
@@ -385,7 +391,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
         })
       );
       expect(
-        (await logs.rows('core.service_group_audit')).map((r) => JSON.stringify(r)).join('')
+        (await logs.rows('core.core_audit_events')).map((r) => JSON.stringify(r)).join('')
       ).not.toContain('address_country');
     });
     it('changes routing generations without comparing counters from different shards', async () => {
@@ -465,7 +471,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       await expect(store.evaluate('u', failing)).rejects.toThrow('input_unavailable');
       expect((await store.snapshot('u', reader)).freshness).toBe('failed');
       await meta.adapter.execute(
-        `UPDATE service_group_results SET lease_until = ? WHERE tenant_id = 't' AND user_id = 'u'`,
+        `UPDATE dynamic_group_evaluations SET lease_until = ? WHERE tenant_id = 't' AND eval_kind = 'user_evaluation' AND eval_key = 'u'`,
         [Date.now() + 60000]
       );
       await expect(store.evaluate('u', reader)).rejects.toThrow('busy');
@@ -478,13 +484,19 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
         version: () => reader.version(),
         load: async (plan) => {
           await meta.adapter.execute(
-            "UPDATE service_group_results SET lease_token = 'new-worker' WHERE tenant_id = 't' AND user_id = 'u'"
+            "UPDATE dynamic_group_evaluations SET lease_token = 'new-worker' WHERE tenant_id = 't' AND eval_kind = 'user_evaluation' AND eval_key = 'u'"
           );
           return reader.load(plan);
         },
       };
       await expect(store.evaluate('u', stale)).rejects.toThrow('superseded');
-      expect(meta.db.prepare('SELECT result_json FROM service_group_results').get()).toEqual({
+      expect(
+        meta.db
+          .prepare(
+            "SELECT result_json FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation' AND eval_key = 'u'"
+          )
+          .get()
+      ).toEqual({
         result_json: null,
       });
     });
@@ -494,15 +506,20 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       meta.db.exec(
         "INSERT INTO \"groups\"(id, tenant_id, group_key, display_name, kind, created_at, updated_at) VALUES ('scim', 't', 'scim:scim', 'Scim', 'scim', 1, 1)"
       );
-      core.db.exec(
-        "INSERT INTO group_memberships(id, tenant_id, group_id, subject_id, assignment_source, source_ref, created_at, updated_at) VALUES ('m', 't', 'scim', 'u', 'scim', 'scim', 1, 1)"
-      );
+      const epochStmt = bumpDynamicGroupEpochStatement('t');
+      await meta.adapter.execute(epochStmt.sql, epochStmt.params);
+      const dbs = { metadata: meta.adapter, account: core.adapter };
+      await upsertGroupMembership(dbs, 't', 'u', {
+        groupId: 'scim',
+        source: 'scim',
+        sourceRef: 'scim',
+      });
       await store.save([{ ...group(), scimRoleId: 'scim' }], BUILTIN_GROUP_FIELDS, 0, 'admin');
       country('US');
       expect((await store.evaluate('u', reader)).evaluation?.groups.japan.sources).toEqual([
         'scim',
       ]);
-      core.db.exec("DELETE FROM group_memberships WHERE tenant_id = 't' AND id = 'm'");
+      await replaceSourceMemberships(dbs, 't', 'u', 'scim', 'scim', []);
       expect((await store.snapshot('u', reader)).freshness).toBe('stale');
       expect((await store.evaluate('u', reader)).evaluation?.groups.japan.member).toBe(false);
     });
@@ -544,7 +561,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       });
       expect((await store.evaluate('u', reader)).evaluation?.groups.japan.member).toBe(false);
       await expect(
-        withGroupInputWrite(pii.adapter, 't', 'u', 'canonical-user', async () => {
+        withGroupInputWrite(core.adapter, 't', 'u', 'canonical-user', async () => {
           throw new Error('write failed');
         })
       ).rejects.toThrow('write failed');
@@ -560,7 +577,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       );
       expect((await store.evaluate('u', reader)).freshness).toBe('fresh');
       expect(
-        (await logs.rows('core.service_group_audit')).filter(
+        (await logs.rows('core.core_audit_events')).filter(
           (row) => row.event_type === 'input_recovery'
         )
       ).toHaveLength(1);
@@ -614,7 +631,13 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
       expect(visited).toEqual(['u', 'v']);
       await processServiceGroupShard(store, core.adapter, 'core-1', evaluate, 2);
       expect(visited).toEqual(['u', 'v', 'w']);
-      expect(meta.db.prepare('SELECT status, failures FROM service_group_scans').get()).toEqual({
+      expect(
+        meta.db
+          .prepare(
+            "SELECT status, failures FROM dynamic_group_evaluations WHERE eval_kind = 'shard_scan'"
+          )
+          .get()
+      ).toEqual({
         status: 'failed',
         failures: 1,
       });
@@ -652,10 +675,9 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
           'group_input_write_unsettled'
         );
         expect(await effective()).toEqual([]);
-        // The erasure's own statement for the account's values (eraseRetainedAccountPii's
-        // first; this PII schema is the baseline only, without the later tables it clears).
+        // The erasure's own statement for the account's values (eraseRetainedAccountPii's first).
         pii.db.exec(
-          "UPDATE identity_sensitive_values SET value_json = NULL, lifecycle_state = 'deleted' WHERE tenant_id = 't' AND owner_id = 'u'"
+          "UPDATE account_pii_records SET claims_json = '{}', custom_attributes_json = '{}', version = version + 1 WHERE tenant_id = 't' AND user_id = 'u'"
         );
         await stopDynamicMembershipsForErasure(core.adapter, { tenantId: 't', userId: 'u' });
       });
@@ -829,7 +851,7 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
           expect(
             db.db
               .prepare(
-                'SELECT invalidation_pending FROM dynamic_membership_publications WHERE subject_id = ?'
+                "SELECT invalidation_pending FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation' AND eval_key = ?"
               )
               .get(subject)
           ).toEqual({ invalidation_pending: 1 }); // no claims cache bound here: stays pending

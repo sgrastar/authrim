@@ -68,10 +68,27 @@ beforeEach(() => {
   tenantOptions = {};
   runnerOptions = {};
   runner.exec(
-    `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1);
-     INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a', 'enabled', 1, 1, 1);
-     INSERT INTO plugin_runner_approved_mutation_scopes (plugin_id, mutation_scope, approved_at) VALUES ('plugin-a', 'account.metadata.write', 1);
-     INSERT INTO plugin_runner_installation_mutation_scopes (installation_id, mutation_scope, state, updated_at) VALUES ('installation-a', 'account.metadata.write', 'enabled', 1);`
+    `INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, external_gate_json, created_at, updated_at
+     ) VALUES (
+       'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+       'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+     );
+     INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, approved_scopes_json, created_at, updated_at
+     ) VALUES (
+       'plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL,
+       'enabled', 1, '[{"mutation_scope":"account.metadata.write","approved_at":1}]', 1, 1
+     );
+     INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, mutation_scopes_json, created_at, updated_at
+     ) VALUES (
+       'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
+       'enabled', 1, '[{"mutation_scope":"account.metadata.write","state":"enabled","updated_at":1}]', 1, 1
+     );`
   );
   tenant.exec(
     `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, metadata_json, created_at, updated_at) VALUES ('account-a', 'tenant-a', 'human', 'active', '{}', 1, 1)`
@@ -455,32 +472,47 @@ describe('write scope', () => {
   });
   describe('installation authorization', () => {
     it.each([
-      ['a disabled installation', "UPDATE plugin_runner_installations SET state = 'disabled'"],
-      ['a blocked installation', "UPDATE plugin_runner_installations SET state = 'blocked'"],
-      ['another tenant', "UPDATE plugin_runner_installations SET tenant_id = 'tenant-b'"],
+      [
+        'a disabled installation',
+        "UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'installation-a'",
+      ],
+      [
+        'a blocked installation',
+        "UPDATE plugin_installations SET state = 'blocked' WHERE installation_id = 'installation-a'",
+      ],
+      [
+        'another tenant',
+        "UPDATE plugin_installations SET tenant_id = 'tenant-b' WHERE installation_id = 'installation-a'",
+      ],
       [
         'a disabled scope',
-        "UPDATE plugin_runner_installation_mutation_scopes SET state = 'disabled'",
+        `UPDATE plugin_installations SET mutation_scopes_json = '[{"mutation_scope":"account.metadata.write","state":"disabled","updated_at":1}]' WHERE installation_id = 'installation-a'`,
       ],
-      ['an unapproved scope', 'DELETE FROM plugin_runner_approved_mutation_scopes'],
-      ['a closed tenant gate', 'UPDATE plugin_runner_tenant_external_gates SET allowed = 0'],
-      ['no tenant gate', 'DELETE FROM plugin_runner_tenant_external_gates'],
+      [
+        'an unapproved scope',
+        "UPDATE plugin_installations SET approved_scopes_json = '[]' WHERE record_kind = 'plugin_policy'",
+      ],
+      [
+        'a closed tenant gate',
+        "UPDATE plugin_installations SET state = 'disabled' WHERE record_kind = 'tenant_gate'",
+      ],
+      ['no tenant gate', "DELETE FROM plugin_installations WHERE record_kind = 'tenant_gate'"],
     ])('denies %s', async (_label, sql) => {
       runner.exec(sql);
       await expect(write()).rejects.toThrow(DENIED);
       expect(metadata()).toEqual([]);
     });
     it('does not apply the tenant gate to a built-in installation', async () => {
-      runner.exec('DELETE FROM plugin_runner_tenant_external_gates');
+      runner.exec("DELETE FROM plugin_installations WHERE record_kind = 'tenant_gate'");
       runner.exec(
-        "UPDATE plugin_runner_installations SET backend_kind = 'in_process', script_name = NULL"
+        "UPDATE plugin_installations SET backend_kind = 'in_process', script_name = NULL WHERE installation_id = 'installation-a'"
       );
       await expect(write()).resolves.toMatchObject({ version: 1 });
     });
     it('refuses a plugin id the store would not accept', async () => {
       runnerOptions = {
         intercept: (call) =>
-          call.kind === 'first' && call.sql.includes('plugin_runner_installations')
+          call.kind === 'first' && call.sql.includes('FROM plugin_installations')
             ? { value: { plugin_id: 'Bad Plugin' } }
             : undefined,
       };
@@ -584,7 +616,11 @@ describe('documented value limits and wire contract', () => {
       .update(`authrim-plugin-account-metadata-v1\0${payload}`)
       .digest('hex');
     expect(
-      tenant.prepare('SELECT request_fingerprint FROM plugin_account_metadata_mutations').get()
+      tenant
+        .prepare(
+          'SELECT last_request_fingerprint AS request_fingerprint FROM plugin_account_metadata'
+        )
+        .get()
     ).toEqual({ request_fingerprint: expected });
   });
   it('refuses a request body that starts with a byte order mark', async () => {

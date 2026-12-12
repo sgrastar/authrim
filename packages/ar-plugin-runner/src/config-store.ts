@@ -5,6 +5,12 @@ import {
   validatePluginEncryptionKeyring,
 } from './encryption-keyring';
 import { isApprovedCredentialInjectionHeader } from './egress-headers';
+import {
+  parseCredentialSlots,
+  parseEgressRules,
+  parseJsonObject,
+  type StoredConfigMutation,
+} from './schema-json';
 
 const MAX_CREDENTIALS = 16;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
@@ -42,24 +48,22 @@ interface InstallationRow {
   state: string;
   config_version: number | string;
   backend_kind: string;
-  dynamic_version_digest: string | null;
+  pinned_version_digest: string | null;
+  installation_egress_json: string | null;
+  plugin_egress_json: string | null;
 }
 
 interface MutationRow {
   installation_id: string;
-  tenant_id: string;
-  request_fingerprint: string;
-  fingerprint_key_id: string;
-  target_config_version: number | string;
-  state: string;
+  tenant_id: string | null;
+  config_version: number | string;
+  last_mutation_json: string | null;
 }
 
-interface CredentialSlotRow {
-  config_key: string;
-  required: number | string;
-  destination_host: string;
-  injection_kind: string;
-  injection_name: string;
+interface DynamicReleasePolicyRow {
+  version_digest: string;
+  egress_allowed_hosts_json: string;
+  credential_slots_json: string;
 }
 
 function primary(db: D1Database): D1DatabaseSession {
@@ -205,29 +209,33 @@ export class D1PluginConfigStore {
     });
     const existing = await session
       .prepare(
-        `SELECT installation_id, tenant_id, request_fingerprint, fingerprint_key_id,
-                target_config_version, state
-           FROM plugin_runner_config_mutations WHERE operation_id = ?`
+        `SELECT installation_id, tenant_id, config_version, last_mutation_json
+           FROM plugin_encrypted_configs
+          WHERE record_kind = 'mutation' AND operation_id = ?`
       )
       .bind(input.operationId)
       .first<MutationRow>();
     if (existing) {
-      if (existing.fingerprint_key_id !== 'mutation-v1') {
+      const mutation = parseJsonObject<Record<string, unknown>>(
+        existing.last_mutation_json,
+        'plugin_config_idempotency_conflict'
+      ) as unknown as StoredConfigMutation;
+      if (mutation.fingerprint_key_id !== 'mutation-v1') {
         throw new Error('plugin_config_idempotency_conflict');
       }
       const retryFingerprint = await hmacHex(this.fingerprintSecret, canonical);
       if (
         existing.installation_id !== input.installationId ||
         existing.tenant_id !== input.tenantId ||
-        existing.request_fingerprint !== retryFingerprint ||
-        existing.state !== 'applied'
+        mutation.request_fingerprint !== retryFingerprint ||
+        mutation.state !== 'applied'
       ) {
         throw new Error('plugin_config_idempotency_conflict');
       }
       return {
         operationId: input.operationId,
         installationId: input.installationId,
-        configVersion: integer(existing.target_config_version, 'plugin_config_version_invalid'),
+        configVersion: integer(existing.config_version, 'plugin_config_version_invalid'),
         credentialCount: input.credentials.length,
       };
     }
@@ -236,9 +244,17 @@ export class D1PluginConfigStore {
 
     const installation = await session
       .prepare(
-        `SELECT plugin_id, state, config_version, backend_kind, NULL AS dynamic_version_digest
-           FROM plugin_runner_installations
-          WHERE installation_id = ? AND tenant_id = ? AND state IN ('disabled', 'enabled')`
+        `SELECT installation.plugin_id, installation.state, installation.config_version,
+                installation.backend_kind, installation.pinned_version_digest,
+                installation.egress_allowed_hosts_json AS installation_egress_json,
+                plugin_policy.egress_allowed_hosts_json AS plugin_egress_json
+           FROM plugin_installations installation
+           LEFT JOIN plugin_installations plugin_policy
+             ON plugin_policy.installation_id = 'plugin-policy:' || installation.plugin_id
+            AND plugin_policy.record_kind = 'plugin_policy'
+          WHERE installation.installation_id = ? AND installation.tenant_id = ?
+            AND installation.record_kind = 'installation'
+            AND installation.state IN ('disabled', 'enabled')`
       )
       .bind(input.installationId, input.tenantId)
       .first<InstallationRow>();
@@ -256,66 +272,69 @@ export class D1PluginConfigStore {
     const targetVersion = currentVersion + 1;
     if (!Number.isSafeInteger(targetVersion)) throw new Error('plugin_config_version_invalid');
 
-    const dynamicVersion =
+    const dynamicRelease =
       installation.backend_kind === 'dynamic_worker'
         ? await session
             .prepare(
-              `SELECT CASE WHEN installation.state = 'enabled'
-                        THEN artifact.version_digest ELSE manifest.active_version_digest END
-                        AS version_digest
-                 FROM plugin_runner_installations installation
-                 LEFT JOIN plugin_runner_dynamic_worker_artifacts artifact
-                   ON artifact.installation_id = installation.installation_id
-                  AND artifact.plugin_id = installation.plugin_id AND artifact.state = 'active'
-                 JOIN plugin_runner_dynamic_worker_manifests manifest
-                   ON manifest.plugin_id = installation.plugin_id AND manifest.state = 'active'
-                 JOIN plugin_runner_dynamic_worker_releases release
+              `SELECT release.version_digest,
+                      release.egress_allowed_hosts_json,
+                      release.credential_slots_json
+                 FROM plugin_installations installation
+                 JOIN plugin_releases manifest
+                   ON manifest.plugin_id = installation.plugin_id
+                  AND manifest.manifest_state = 'active'
+                 JOIN plugin_releases release
                    ON release.plugin_id = installation.plugin_id
-                  AND release.version_digest = CASE WHEN installation.state = 'enabled'
-                    THEN artifact.version_digest ELSE manifest.active_version_digest END
+                  AND release.version_digest = CASE
+                    WHEN installation.state = 'enabled' THEN installation.pinned_version_digest
+                    ELSE manifest.version_digest
+                  END
                   AND release.state = 'published'
-                WHERE installation.installation_id = ? AND installation.tenant_id = ?`
+                WHERE installation.installation_id = ?
+                  AND installation.tenant_id = ?
+                  AND installation.record_kind = 'installation'`
             )
             .bind(input.installationId, input.tenantId)
-            .first<{ version_digest: string }>()
+            .first<DynamicReleasePolicyRow>()
         : null;
-    const dynamicVersionDigest = dynamicVersion?.version_digest ?? null;
-    if (installation.backend_kind === 'dynamic_worker' && !dynamicVersionDigest) {
+    if (installation.backend_kind === 'dynamic_worker' && !dynamicRelease) {
       throw new Error('plugin_config_installation_unavailable');
     }
-    const approvedHosts = await session
-      .prepare(
-        installation.backend_kind === 'dynamic_worker'
-          ? `SELECT host_pattern FROM plugin_runner_dynamic_worker_egress_allowed_hosts
-              WHERE plugin_id = ? AND version_digest = ? AND match_kind = 'exact'
-              ORDER BY host_pattern LIMIT 101`
-          : `SELECT host_pattern FROM plugin_runner_egress_allowed_hosts
-              WHERE plugin_id = ? AND match_kind = 'exact' ORDER BY host_pattern LIMIT 101`
-      )
-      .bind(
-        ...(installation.backend_kind === 'dynamic_worker'
-          ? [installation.plugin_id, dynamicVersionDigest]
-          : [installation.plugin_id])
-      )
-      .all<{ host_pattern: string }>();
-    if (approvedHosts.results.length > 100) throw new Error('plugin_config_host_policy_invalid');
-    const approved = new Set(approvedHosts.results.map((row) => row.host_pattern));
+    const egressRules =
+      installation.backend_kind === 'dynamic_worker'
+        ? parseEgressRules(
+            dynamicRelease?.egress_allowed_hosts_json,
+            'plugin_config_host_policy_invalid'
+          )
+        : (() => {
+            const fromPolicy = parseEgressRules(
+              installation.plugin_egress_json,
+              'plugin_config_host_policy_invalid'
+            );
+            return fromPolicy.length > 0
+              ? fromPolicy
+              : parseEgressRules(
+                  installation.installation_egress_json,
+                  'plugin_config_host_policy_invalid'
+                );
+          })();
+    const exactHosts = egressRules
+      .filter((rule) => rule.match_kind === 'exact')
+      .map((rule) => rule.host_pattern);
+    if (exactHosts.length > 100) throw new Error('plugin_config_host_policy_invalid');
+    const approved = new Set(exactHosts);
     if (input.credentials.some((credential) => !approved.has(credential.destinationHost))) {
       throw new Error('plugin_config_host_not_approved');
     }
     if (installation.backend_kind === 'dynamic_worker') {
-      const slots = await session
-        .prepare(
-          `SELECT config_key, required, destination_host, injection_kind, injection_name
-           FROM plugin_runner_dynamic_worker_credential_slots
-            WHERE plugin_id = ? AND version_digest = ? ORDER BY config_key LIMIT 17`
-        )
-        .bind(installation.plugin_id, dynamicVersionDigest)
-        .all<CredentialSlotRow>();
-      if (slots.results.length > MAX_CREDENTIALS) {
+      const slots = parseCredentialSlots(
+        dynamicRelease?.credential_slots_json,
+        'plugin_config_credential_policy_invalid'
+      );
+      if (slots.length > MAX_CREDENTIALS) {
         throw new Error('plugin_config_credential_policy_invalid');
       }
-      const byKey = new Map(slots.results.map((slot) => [slot.config_key, slot]));
+      const byKey = new Map(slots.map((slot) => [slot.config_key, slot]));
       for (const credential of input.credentials) {
         const slot = byKey.get(credential.configKey);
         if (
@@ -328,9 +347,7 @@ export class D1PluginConfigStore {
         }
       }
       const provided = new Set(input.credentials.map((credential) => credential.configKey));
-      if (
-        slots.results.some((slot) => Number(slot.required) === 1 && !provided.has(slot.config_key))
-      ) {
+      if (slots.some((slot) => Number(slot.required) === 1 && !provided.has(slot.config_key))) {
         throw new Error('plugin_config_required_credential_missing');
       }
     }
@@ -362,37 +379,49 @@ export class D1PluginConfigStore {
     );
     const now = this.now();
     if (!Number.isSafeInteger(now) || now < 1) throw new Error('plugin_config_now_invalid');
+    const applyingJson = JSON.stringify({
+      request_fingerprint: requestFingerprint,
+      fingerprint_key_id: 'mutation-v1',
+      state: 'applying',
+      applied_at: null,
+    } satisfies StoredConfigMutation);
+    const appliedJson = JSON.stringify({
+      request_fingerprint: requestFingerprint,
+      fingerprint_key_id: 'mutation-v1',
+      state: 'applied',
+      applied_at: now,
+    } satisfies StoredConfigMutation);
     const statements = [
       session
         .prepare(
-          `INSERT INTO plugin_runner_config_mutations (
-             operation_id, installation_id, tenant_id, request_fingerprint,
-             fingerprint_key_id, target_config_version, state, created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, 'applying', ?, ?)`
+          `INSERT INTO plugin_encrypted_configs (
+             installation_id, config_key, config_version, record_kind, tenant_id,
+             operation_id, reencrypt_state, last_mutation_json, created_at, updated_at
+           ) VALUES (?, '__mutation__', ?, 'mutation', ?, ?, 'not_applicable', ?, ?, ?)`
         )
         .bind(
-          input.operationId,
           input.installationId,
-          input.tenantId,
-          requestFingerprint,
-          'mutation-v1',
           targetVersion,
+          input.tenantId,
+          input.operationId,
+          applyingJson,
           now,
           now
         ),
       ...encrypted.map((credential) =>
         session
           .prepare(
-            `INSERT INTO plugin_runner_encrypted_configs (
-               installation_id, config_key, config_version, injection_kind, injection_name,
-               destination_host, encryption_key_id, encrypted_value, nonce_fingerprint,
-               reencrypt_state, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'current', ?, ?)`
+            `INSERT INTO plugin_encrypted_configs (
+               installation_id, config_key, config_version, record_kind, tenant_id,
+               injection_kind, injection_name, destination_host, encryption_key_id,
+               encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
+             ) VALUES (?, ?, ?, 'credential', ?, ?, ?, ?, ?, ?, ?, 'current', ?, ?)`
           )
           .bind(
             input.installationId,
             credential.configKey,
             targetVersion,
+            input.tenantId,
             credential.injectionKind,
             credential.injectionName,
             credential.destinationHost,
@@ -405,17 +434,27 @@ export class D1PluginConfigStore {
       ),
       session
         .prepare(
-          `UPDATE plugin_runner_installations SET config_version = ?, updated_at = ?
-            WHERE installation_id = ? AND tenant_id = ? AND config_version = ?`
+          `UPDATE plugin_installations SET config_version = ?, updated_at = ?
+            WHERE installation_id = ? AND record_kind = 'installation'
+              AND tenant_id = ? AND config_version = ?`
         )
         .bind(targetVersion, now, input.installationId, input.tenantId, currentVersion),
       session
         .prepare(
-          `UPDATE plugin_runner_config_mutations
-              SET state = 'applied', applied_at = ?, updated_at = ?
-            WHERE operation_id = ? AND state = 'applying'`
+          `UPDATE plugin_encrypted_configs
+              SET last_mutation_json = ?, updated_at = ?
+            WHERE installation_id = ? AND config_key = '__mutation__'
+              AND config_version = ? AND record_kind = 'mutation'
+              AND operation_id = ? AND last_mutation_json = ?`
         )
-        .bind(now, now, input.operationId),
+        .bind(
+          appliedJson,
+          now,
+          input.installationId,
+          targetVersion,
+          input.operationId,
+          applyingJson
+        ),
     ];
     assertBatch(await session.batch(statements), statements.length);
     return {

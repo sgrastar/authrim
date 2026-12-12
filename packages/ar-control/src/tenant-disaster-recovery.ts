@@ -22,6 +22,7 @@ import { LOOKUP_VIRTUAL_BUCKET_COUNT } from '@authrim/ar-lib-core/services/looku
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_BINDING = /^[A-Z][A-Z0-9_]{0,127}$/u;
 const SHA256 = /^[0-9a-f]{64}$/u;
+const ZERO_DIGEST = '0'.repeat(64);
 const DRAIN_SECONDS = 1800;
 const LOOKUP_LEASE_SECONDS = 120;
 const LOOKUP_STAGES: readonly ControlTenantDisasterRecoveryLookupStage[] = [
@@ -33,41 +34,80 @@ const LOOKUP_STAGES: readonly ControlTenantDisasterRecoveryLookupStage[] = [
   'verify',
 ];
 
+type PhysicalLookupReprojectionStage =
+  | 'pending'
+  | 'purging_existing'
+  | 'projecting_identifiers'
+  | 'projecting_aliases'
+  | 'verifying_counts'
+  | 'complete';
+
+export interface DisasterRecoveryCursorEnvelope {
+  stage?: ControlTenantDisasterRecoveryLookupStage;
+  targetIndex?: number;
+  afterCreatedAt?: number;
+  afterId?: string;
+  afterRowId?: number;
+  verifiedRows?: number;
+  registryDigest?: string | null;
+  lookupShardCount?: number | null;
+  leaseOwner?: string | null;
+  fencingToken?: number;
+  leaseExpiresAt?: number | null;
+  denyRuntimeGeneration?: number | null;
+  drainNotBefore?: number | null;
+  restoreConfirmedBy?: string | null;
+  reactivationRequestedBy?: string | null;
+  reactivatedRuntimeGeneration?: number | null;
+  cancelRequestedBy?: string | null;
+}
+
 interface RecoveryRow {
   operation_id: string;
   environment_id: string;
   tenant_id: string;
-  recovery_state: ControlTenantDisasterRecoveryState;
-  pinned_route_generation: number;
-  deny_runtime_generation: number | null;
-  deny_registry_generation: number | null;
-  deny_observed_at: number | null;
-  drain_not_before: number | null;
-  restore_reference_digest: string | null;
+  isolation_policy: 'tenant_exclusive';
+  disaster_reason: string;
+  restore_reference: string;
+  pinned_release_id: string;
+  pinned_core_manifest_digest: string;
+  pinned_pii_manifest_digest: string;
+  previous_route_generation: number;
+  recovery_route_generation: number;
+  deny_published_generation: number | null;
+  state:
+    | 'fencing'
+    | 'awaiting_restore'
+    | 'verifying_migrations'
+    | 'reprojecting_lookup'
+    | 'verifying_bindings'
+    | 'ready_for_reopen'
+    | 'completed'
+    | 'canceled'
+    | 'rolled_back'
+    | 'blocked';
+  lookup_reprojection_stage: PhysicalLookupReprojectionStage;
+  lookup_reprojection_cursor_json: string;
+  lookup_purged_row_count: number;
+  lookup_projected_row_count: number;
+  lookup_expected_row_count: number | null;
+  targets_json: string;
+  restore_confirm_idempotency_key: string | null;
+  reopen_idempotency_key: string | null;
+  cancel_idempotency_key: string | null;
+  fenced_at: number | null;
   restored_at: number | null;
   migration_verified_at: number | null;
   lookup_reprojected_at: number | null;
-  lookup_reprojection_registry_digest: string | null;
-  lookup_reprojection_shard_count: number | null;
-  lookup_reprojection_stage: ControlTenantDisasterRecoveryLookupStage;
-  lookup_reprojection_target_index: number;
-  lookup_reprojection_after_created_at: number;
-  lookup_reprojection_after_id: string;
-  lookup_reprojection_after_row_id: number;
-  lookup_reprojection_projected_rows: number;
-  lookup_reprojection_verified_rows: number;
-  lookup_reprojection_lease_owner: string | null;
-  lookup_reprojection_fencing_token: number;
-  lookup_reprojection_lease_expires_at: number | null;
   binding_smoke_verified_at: number | null;
-  reactivated_runtime_generation: number | null;
-  reactivated_at: number | null;
+  reopened_at: number | null;
+  canceled_at: number | null;
   last_error_code: string | null;
   created_at: number;
   updated_at: number;
 }
 
-interface TargetRow {
+export interface TargetRow {
   shard_id: string;
   data_role: ControlTenantDisasterRecoveryTarget['dataRole'];
   residency_partition: string;
@@ -75,7 +115,7 @@ interface TargetRow {
   shard_generation: number;
   binding_ref: string;
   provider_database_id: string;
-  migration_stream_id: 'core-d1' | 'pii-d1';
+  migration_stream_id: ControlTenantDisasterRecoveryTarget['migrationStreamId'];
   release_id: string;
   manifest_digest: string;
   restore_confirmed_at: number | null;
@@ -84,33 +124,41 @@ interface TargetRow {
   binding_smoke_verified_at: number | null;
 }
 
-interface StartTargetRow extends TargetRow {
+interface StartTargetQueryRow extends TargetRow {
   tenant_id: string;
+  isolation_policy: string;
+  isolation_mode: string;
+  owner_tenant_id: string | null;
   route_generation: number;
-  route_projection_json: string;
+  route_payload_json: string;
+}
+
+interface ServiceInventoryRow {
+  service_name: string;
+  requires_tenant_core_default: number;
+  requires_tenant_core_users: number;
+  requires_tenant_pii: number;
 }
 
 interface RecoveryBindingTargetRow {
-  worker_script_name: string;
+  service_name: string;
   shard_id: string;
   binding_ref: string;
   data_role: ControlTenantDisasterRecoveryTarget['dataRole'];
   residency_partition: string;
   migration_generation: number;
   provider_database_id: string;
-  state?: string;
+  status?: string;
 }
 
-interface RecoveryCommandIdempotencyRow {
-  recovery_state: ControlTenantDisasterRecoveryState;
-  restore_reference_digest: string | null;
-  restored_at: number | null;
-  restore_confirmed_by: string | null;
-  restore_idempotency_key: string | null;
-  reactivation_requested_by: string | null;
-  reactivation_idempotency_key: string | null;
-  cancel_requested_by: string | null;
-  cancel_idempotency_key: string | null;
+interface OperationBindingTargetRow {
+  service_name: string | null;
+  subject_id: string | null;
+  binding_ref: string | null;
+  secondary_key: string | null;
+  observed_resource_id: string | null;
+  status: string;
+  payload_json: string;
 }
 
 function id(value: unknown, code = 'invalid_tenant_disaster_recovery_request'): string {
@@ -136,6 +184,110 @@ async function operationId(
     value.toString(16).padStart(2, '0')
   ).join('');
   return `tenant-dr:${hex}`;
+}
+
+export function parseDisasterRecoveryCursor(raw: string | null): DisasterRecoveryCursorEnvelope {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {
+    // Default to empty cursor object when malformed.
+  }
+  return {};
+}
+
+function serializeCursor(
+  current: DisasterRecoveryCursorEnvelope,
+  patch: Partial<DisasterRecoveryCursorEnvelope>
+): string {
+  return JSON.stringify({ ...current, ...patch });
+}
+
+function parseTargetsJson(raw: string): TargetRow[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('control_tenant_dr_target_metadata_invalid');
+  }
+  if (!Array.isArray(parsed)) {
+    throw new Error('control_tenant_dr_target_metadata_invalid');
+  }
+  const rows = parsed as TargetRow[];
+  return [...rows].sort(
+    (left, right) =>
+      left.data_role.localeCompare(right.data_role) ||
+      left.residency_partition.localeCompare(right.residency_partition) ||
+      left.shard_id.localeCompare(right.shard_id)
+  );
+}
+
+function resolveLogicalState(row: RecoveryRow): ControlTenantDisasterRecoveryState {
+  switch (row.state) {
+    case 'fencing':
+      return row.deny_published_generation !== null || row.fenced_at !== null
+        ? 'draining'
+        : 'publishing_deny';
+    case 'awaiting_restore':
+      return 'operator_restore_required';
+    case 'verifying_migrations':
+      return 'verifying_restore';
+    case 'reprojecting_lookup':
+      return 'reprojecting_lookup';
+    case 'verifying_bindings':
+      return 'smoke_verifying';
+    case 'ready_for_reopen':
+      return row.reopen_idempotency_key !== null ? 'reactivating' : 'ready_for_reactivation';
+    case 'completed':
+      return 'succeeded';
+    case 'canceled':
+    case 'rolled_back':
+      return 'canceled';
+    case 'blocked':
+    default:
+      return 'blocked';
+  }
+}
+
+function physicalLookupStage(
+  logical: ControlTenantDisasterRecoveryLookupStage
+): PhysicalLookupReprojectionStage {
+  switch (logical) {
+    case 'cleanup':
+      return 'purging_existing';
+    case 'account_id':
+    case 'email_exact':
+      return 'projecting_identifiers';
+    case 'external_core':
+    case 'external_pii':
+      return 'projecting_aliases';
+    case 'verify':
+      return 'verifying_counts';
+  }
+}
+
+function resolveLogicalLookupStage(
+  row: RecoveryRow,
+  cursor: DisasterRecoveryCursorEnvelope
+): ControlTenantDisasterRecoveryLookupStage {
+  if (cursor.stage && LOOKUP_STAGES.includes(cursor.stage)) {
+    return cursor.stage;
+  }
+  switch (row.lookup_reprojection_stage) {
+    case 'pending':
+    case 'purging_existing':
+      return 'cleanup';
+    case 'projecting_identifiers':
+      return 'account_id';
+    case 'projecting_aliases':
+      return 'external_core';
+    case 'verifying_counts':
+    case 'complete':
+      return 'verify';
+  }
 }
 
 function target(row: TargetRow): ControlTenantDisasterRecoveryTarget {
@@ -165,45 +317,56 @@ function view(
   targets: TargetRow[],
   now: number
 ): ControlTenantDisasterRecoveryView {
+  const cursor = parseDisasterRecoveryCursor(row.lookup_reprojection_cursor_json);
+  const logicalState = resolveLogicalState(row);
+  const stage = resolveLogicalLookupStage(row, cursor);
+  const drainNotBefore =
+    cursor.drainNotBefore ??
+    (row.fenced_at !== null ? Number(row.fenced_at) + DRAIN_SECONDS : null);
+  const verifiedRows = Number(cursor.verifiedRows ?? row.lookup_expected_row_count ?? 0);
+  const leaseOwner = cursor.leaseOwner ?? null;
+  const leaseExpiresAt = cursor.leaseExpiresAt ?? null;
+  const registryDigest = cursor.registryDigest ?? null;
+
   return {
     operationId: row.operation_id,
     environmentId: row.environment_id,
     tenantId: row.tenant_id,
-    state: row.recovery_state,
-    pinnedRouteGeneration: Number(row.pinned_route_generation),
-    denyRuntimeGeneration: row.deny_runtime_generation,
-    denyRegistryGeneration: row.deny_registry_generation,
-    denyObservedAt: row.deny_observed_at,
-    drainNotBefore: row.drain_not_before,
-    restoreReferenceRecorded: row.restore_reference_digest !== null,
+    state: logicalState,
+    pinnedRouteGeneration: Number(row.previous_route_generation),
+    denyRuntimeGeneration: cursor.denyRuntimeGeneration ?? null,
+    denyRegistryGeneration: row.deny_published_generation,
+    denyObservedAt: row.fenced_at,
+    drainNotBefore,
+    restoreReferenceRecorded: row.restore_reference !== '',
     restoredAt: row.restored_at,
     migrationVerifiedAt: row.migration_verified_at,
     lookupReprojectedAt: row.lookup_reprojected_at,
     lookupReprojection: {
-      stage: row.lookup_reprojection_stage,
-      targetIndex: Number(row.lookup_reprojection_target_index),
-      afterCreatedAt: Number(row.lookup_reprojection_after_created_at),
-      afterId: row.lookup_reprojection_after_id,
-      afterRowId: Number(row.lookup_reprojection_after_row_id),
-      projectedRows: Number(row.lookup_reprojection_projected_rows),
-      verifiedRows: Number(row.lookup_reprojection_verified_rows),
-      registryDigestPinned: row.lookup_reprojection_registry_digest !== null,
-      leaseActive:
-        row.lookup_reprojection_lease_owner !== null &&
-        row.lookup_reprojection_lease_expires_at !== null &&
-        row.lookup_reprojection_lease_expires_at > now,
+      stage,
+      targetIndex: Number(cursor.targetIndex ?? 0),
+      afterCreatedAt: Number(cursor.afterCreatedAt ?? 0),
+      afterId: cursor.afterId ?? '',
+      afterRowId: Number(cursor.afterRowId ?? 0),
+      projectedRows: Number(row.lookup_projected_row_count),
+      verifiedRows,
+      registryDigestPinned: registryDigest !== null,
+      leaseActive: leaseOwner !== null && leaseExpiresAt !== null && leaseExpiresAt > now,
     },
     bindingSmokeVerifiedAt: row.binding_smoke_verified_at,
-    reactivatedRuntimeGeneration: row.reactivated_runtime_generation,
-    reactivatedAt: row.reactivated_at,
+    reactivatedRuntimeGeneration: cursor.reactivatedRuntimeGeneration ?? null,
+    reactivatedAt: row.reopened_at,
     lastErrorCode: row.last_error_code,
-    canCancel: row.recovery_state === 'publishing_deny' && row.deny_observed_at === null,
+    canCancel:
+      logicalState === 'publishing_deny' &&
+      row.fenced_at === null &&
+      row.deny_published_generation === null,
     canConfirmRestore:
-      row.recovery_state === 'operator_restore_required' &&
-      row.drain_not_before !== null &&
-      now >= row.drain_not_before,
-    canVerify: row.recovery_state === 'verifying_restore',
-    canReactivate: row.recovery_state === 'ready_for_reactivation',
+      logicalState === 'operator_restore_required' &&
+      drainNotBefore !== null &&
+      now >= drainNotBefore,
+    canVerify: logicalState === 'verifying_restore',
+    canReactivate: logicalState === 'ready_for_reactivation',
     targets: targets.map(target),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -277,24 +440,45 @@ function lookupCursorId(value: unknown): string {
   return id(value, 'control_tenant_dr_lookup_cursor_invalid');
 }
 
+function serviceRequiresDataRole(
+  service: ServiceInventoryRow,
+  role: ControlTenantDisasterRecoveryTarget['dataRole']
+): boolean {
+  switch (role) {
+    case 'tenant_core/default':
+      return Number(service.requires_tenant_core_default) === 1;
+    case 'tenant_core/users':
+      return Number(service.requires_tenant_core_users) === 1;
+    case 'tenant_pii':
+      return Number(service.requires_tenant_pii) === 1;
+  }
+}
+
 export class TenantDisasterRecoveryService {
   constructor(
     private readonly db: D1Database,
     private readonly now: () => number = () => Math.floor(Date.now() / 1000)
   ) {}
 
-  async get(environmentIdInput: unknown, operationIdInput: unknown) {
-    const environmentId = id(environmentIdInput);
-    const recoveryOperationId = id(operationIdInput);
-    const row = await this.db
+  private async readRow(
+    environmentId: string,
+    recoveryOperationId: string
+  ): Promise<RecoveryRow | null> {
+    return this.db
       .prepare(
-        `SELECT * FROM control_tenant_disaster_recovery_operations
+        `SELECT * FROM control_disaster_recovery_operations
           WHERE environment_id = ? AND operation_id = ?`
       )
       .bind(environmentId, recoveryOperationId)
       .first<RecoveryRow>();
+  }
+
+  async get(environmentIdInput: unknown, operationIdInput: unknown) {
+    const environmentId = id(environmentIdInput);
+    const recoveryOperationId = id(operationIdInput);
+    const row = await this.readRow(environmentId, recoveryOperationId);
     if (!row) return null;
-    const targets = await this.targets(environmentId, recoveryOperationId);
+    const targets = parseTargetsJson(row.targets_json);
     return view(row, targets, this.now());
   }
 
@@ -314,77 +498,118 @@ export class TenantDisasterRecoveryService {
       .prepare(
         `SELECT
            EXISTS (
-             SELECT 1 FROM control_lookup_bucket_migrations
-              WHERE environment_id = ? AND state NOT IN ('complete', 'blocked')
+             SELECT 1 FROM control_lookup_bucket_assignments
+              WHERE environment_id = ?
+                AND migration_state IS NOT NULL
+                AND migration_state NOT IN ('complete', 'rolled_back', 'blocked')
            ) AS bucket_migration,
            EXISTS (
-             SELECT 1 FROM control_hmac_rotation_operations
-              WHERE environment_id = ? AND state NOT IN ('complete', 'blocked')
+             SELECT 1 FROM control_key_states
+              WHERE environment_id = ?
+                AND record_kind = 'lookup_hmac_rotation'
+                AND state NOT IN ('complete', 'blocked')
            ) AS hmac_rotation,
            EXISTS (
-             SELECT 1 FROM control_route_projection_migrations
-              WHERE environment_id = ? AND state NOT IN ('complete', 'blocked')
-           ) AS route_projection_migration`
+             SELECT 1 FROM control_operation_targets
+              WHERE environment_id = ?
+                AND target_kind = 'service_binding_reconciliation'
+                AND status NOT IN ('succeeded', 'rolled_back', 'blocked', 'canceled', 'aborted')
+           ) AS binding_reconciliation`
       )
       .bind(environmentId, environmentId, environmentId)
       .first<{
         bucket_migration: number;
         hmac_rotation: number;
-        route_projection_migration: number;
+        binding_reconciliation: number;
       }>();
     if (
       !topologyConflict ||
       Number(topologyConflict.bucket_migration) !== 0 ||
       Number(topologyConflict.hmac_rotation) !== 0 ||
-      Number(topologyConflict.route_projection_migration) !== 0
+      Number(topologyConflict.binding_reconciliation) !== 0
     ) {
       throw new Error('control_tenant_dr_lookup_topology_busy');
     }
 
+    const activeDr = await this.db
+      .prepare(
+        `SELECT operation_id
+           FROM control_disaster_recovery_operations
+          WHERE environment_id = ? AND tenant_id = ?
+            AND state NOT IN ('completed', 'canceled', 'rolled_back')
+          LIMIT 1`
+      )
+      .bind(environmentId, tenantId)
+      .first<{ operation_id: string }>();
+    if (activeDr) {
+      throw new Error('control_tenant_dr_active_operation_conflict');
+    }
+
     const result = await this.db
       .prepare(
-        `SELECT assignment.tenant_id, assignment.shard_id, assignment.data_role,
+        `SELECT assignment.tenant_id, policy.isolation_policy, shard.isolation_mode,
+                shard.owner_tenant_id, assignment.shard_id, assignment.data_role,
                 assignment.residency_partition, assignment.assignment_generation,
                 shard.generation AS shard_generation, shard.binding_ref,
-                observed.provider_resource_id AS provider_database_id, route.route_generation,
-                route.route_projection_json,
-                CASE WHEN assignment.data_role = 'tenant_pii' THEN 'pii-d1' ELSE 'core-d1' END
-                  AS migration_stream_id,
+                resource.provider_resource_id AS provider_database_id,
+                route.generation AS route_generation,
+                route.payload_json AS route_payload_json,
+                CASE
+                  WHEN assignment.data_role = 'tenant_pii' THEN 'pii-d1'
+                  ELSE 'core-d1'
+                END AS migration_stream_id,
                 release.release_id, release.manifest_digest,
                 NULL AS restore_confirmed_at, NULL AS migration_verified_at,
                 NULL AS lookup_reprojected_at, NULL AS binding_smoke_verified_at
            FROM control_tenant_shard_assignments assignment
-           JOIN control_tenant_placement_policies policy
+           JOIN control_tenant_shard_assignments policy
              ON policy.environment_id = assignment.environment_id
+            AND policy.record_kind = 'placement_policy'
             AND policy.tenant_id = assignment.tenant_id
-            AND policy.policy_state = 'active'
+            AND policy.state = 'active'
            JOIN control_tenant_shards shard
              ON shard.environment_id = assignment.environment_id
             AND shard.shard_id = assignment.shard_id
-            AND shard.status IN ('ready', 'active', 'degraded')
-           JOIN control_observed_resources observed
-             ON observed.environment_id = shard.environment_id
-            AND observed.desired_resource_id = shard.d1_desired_resource_id
-            AND observed.resource_kind = 'd1'
-            AND observed.observed_state = 'present'
-           JOIN control_runtime_registry_routes route
+            AND shard.status IN ('ready', 'active')
+           JOIN control_resources resource
+             ON resource.environment_id = shard.environment_id
+            AND resource.resource_id = shard.desired_resource_id
+            AND resource.resource_class = 'managed'
+            AND resource.provider_resource_id IS NOT NULL
+            AND (resource.observed_state IS NULL OR resource.observed_state = 'present')
+           JOIN control_registry_publications route
              ON route.environment_id = assignment.environment_id
-            AND route.tenant_id = assignment.tenant_id
-            AND route.route_status = 'active'
-            AND route.tenant_lifecycle_state = 'active'
+            AND route.publication_kind = 'tenant_route_state'
+            AND route.subject_key = assignment.tenant_id
+            AND route.status = 'active'
            JOIN control_migration_release_catalog release
              ON release.environment_id = assignment.environment_id
             AND release.stream_id = CASE
-              WHEN assignment.data_role = 'tenant_pii' THEN 'pii-d1' ELSE 'core-d1' END
+              WHEN assignment.data_role = 'tenant_pii' THEN 'pii-d1'
+              ELSE 'core-d1'
+            END
             AND release.state = 'active'
-          WHERE assignment.environment_id = ? AND assignment.tenant_id = ?
-            AND assignment.assignment_state = 'active'
+          WHERE assignment.environment_id = ?
+            AND assignment.record_kind = 'shard_assignment'
+            AND assignment.tenant_id = ?
+            AND assignment.state = 'active'
           ORDER BY assignment.data_role, assignment.residency_partition, assignment.shard_id`
       )
       .bind(environmentId, tenantId)
-      .all<StartTargetRow>();
+      .all<StartTargetQueryRow>();
     const targets = result.results;
     if (targets.length === 0) throw new Error('control_tenant_dr_active_route_missing');
+    if (
+      targets.some(
+        (entry) =>
+          entry.isolation_policy !== 'tenant_exclusive' ||
+          entry.isolation_mode !== 'dedicated_tenant' ||
+          entry.owner_tenant_id !== tenantId
+      )
+    ) {
+      throw new Error('control_tenant_dr_isolation_policy_unsupported');
+    }
+
     const routeGeneration = positiveInteger(
       targets[0]?.route_generation,
       'control_tenant_dr_route_generation_invalid'
@@ -410,11 +635,18 @@ export class TenantDisasterRecoveryService {
         }
       }
     }
+
     let projection: unknown;
     try {
-      projection = JSON.parse(targets[0]?.route_projection_json ?? '{}') as unknown;
+      projection = JSON.parse(targets[0]?.route_payload_json ?? '{}') as unknown;
     } catch {
       throw new Error('control_tenant_dr_route_projection_invalid');
+    }
+    if (projection && typeof projection === 'object' && !Array.isArray(projection)) {
+      const lifecycleState = (projection as Record<string, unknown>).tenantLifecycleState;
+      if (lifecycleState !== undefined && lifecycleState !== 'active') {
+        throw new Error('control_tenant_dr_active_route_missing');
+      }
     }
     const projectedShardIds = projectionShardIds(projection);
     const assignedShardIds = new Set(targets.map((entry) => entry.shard_id));
@@ -424,6 +656,56 @@ export class TenantDisasterRecoveryService {
     ) {
       throw new Error('control_tenant_dr_route_projection_mismatch');
     }
+
+    const coreTarget = targets.find((entry) => entry.migration_stream_id === 'core-d1');
+    const piiTarget = targets.find((entry) => entry.migration_stream_id === 'pii-d1');
+    let piiDigest = piiTarget?.manifest_digest ?? null;
+    let coreDigest = coreTarget?.manifest_digest ?? null;
+    if (!piiDigest || !coreDigest) {
+      const catalogRows = await this.db
+        .prepare(
+          `SELECT stream_id, manifest_digest
+             FROM control_migration_release_catalog
+            WHERE environment_id = ? AND state = 'active'
+              AND stream_id IN ('core-d1', 'pii-d1')`
+        )
+        .bind(environmentId)
+        .all<{ stream_id: string; manifest_digest: string }>();
+      for (const row of catalogRows.results) {
+        if (row.stream_id === 'core-d1' && !coreDigest) coreDigest = row.manifest_digest;
+        if (row.stream_id === 'pii-d1' && !piiDigest) piiDigest = row.manifest_digest;
+      }
+    }
+    const pinnedCoreDigest = coreDigest ?? piiDigest ?? ZERO_DIGEST;
+    const pinnedPiiDigest = piiDigest ?? coreDigest ?? ZERO_DIGEST;
+    const pinnedReleaseId = targets[0].release_id;
+
+    const storedTargets: TargetRow[] = targets.map((entry) => ({
+      shard_id: entry.shard_id,
+      data_role: entry.data_role,
+      residency_partition: entry.residency_partition,
+      assignment_generation: Number(entry.assignment_generation),
+      shard_generation: Number(entry.shard_generation),
+      binding_ref: entry.binding_ref,
+      provider_database_id: entry.provider_database_id,
+      migration_stream_id: entry.migration_stream_id,
+      release_id: entry.release_id,
+      manifest_digest: entry.manifest_digest,
+      restore_confirmed_at: null,
+      migration_verified_at: null,
+      lookup_reprojected_at: null,
+      binding_smoke_verified_at: null,
+    }));
+
+    const initialCursor: DisasterRecoveryCursorEnvelope = {
+      stage: 'cleanup',
+      targetIndex: 0,
+      afterCreatedAt: 0,
+      afterId: '',
+      afterRowId: 0,
+      verifiedRows: 0,
+      fencingToken: 0,
+    };
 
     const now = this.now();
     const steps = [
@@ -449,54 +731,44 @@ export class TenantDisasterRecoveryService {
         .bind(recoveryOperationId, environmentId, idempotencyKey, requestedById, now, now, now),
       this.db
         .prepare(
-          `INSERT INTO control_tenant_disaster_recovery_operations (
-             operation_id, environment_id, tenant_id, recovery_state, active_operation_key,
-             pinned_route_generation, idempotency_key, requested_by_id, created_at, updated_at
-           ) VALUES (?, ?, ?, 'publishing_deny', 'active', ?, ?, ?, ?, ?)`
+          `INSERT INTO control_disaster_recovery_operations (
+             operation_id, environment_id, tenant_id, isolation_policy, disaster_reason,
+             restore_reference, pinned_release_id, pinned_core_manifest_digest,
+             pinned_pii_manifest_digest, previous_route_generation, recovery_route_generation,
+             state, lookup_reprojection_stage, lookup_reprojection_cursor_json,
+             targets_json, created_at, updated_at
+           ) VALUES (?, ?, ?, 'tenant_exclusive', ?, '', ?, ?, ?, ?, ?, 'fencing',
+                     'pending', ?, ?, ?, ?)`
         )
         .bind(
           recoveryOperationId,
           environmentId,
           tenantId,
+          request.reasonCode,
+          pinnedReleaseId,
+          pinnedCoreDigest,
+          pinnedPiiDigest,
           routeGeneration,
-          idempotencyKey,
-          requestedById,
+          routeGeneration + 1,
+          JSON.stringify(initialCursor),
+          JSON.stringify(storedTargets),
           now,
           now
         ),
       ...steps.map((step, index) =>
         this.db
           .prepare(
-            `INSERT INTO control_operation_steps (
-               operation_id, step_key, display_order, status, attempt_count, updated_at
-             ) VALUES (?, ?, ?, ?, 0, ?)`
-          )
-          .bind(recoveryOperationId, step.key, step.order, index === 0 ? 'running' : 'queued', now)
-      ),
-      ...targets.map((entry) =>
-        this.db
-          .prepare(
-            `INSERT INTO control_tenant_disaster_recovery_targets (
-               operation_id, environment_id, tenant_id, shard_id, data_role,
-               residency_partition, assignment_generation, shard_generation, binding_ref,
-               provider_database_id, migration_stream_id, release_id, manifest_digest,
-               created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO control_operation_targets (
+               operation_id, target_kind, target_key, environment_id, display_order,
+               status, attempt_count, created_at, updated_at
+             ) VALUES (?, 'step', ?, ?, ?, ?, 0, ?, ?)`
           )
           .bind(
             recoveryOperationId,
+            step.key,
             environmentId,
-            tenantId,
-            entry.shard_id,
-            entry.data_role,
-            entry.residency_partition,
-            entry.assignment_generation,
-            entry.shard_generation,
-            entry.binding_ref,
-            entry.provider_database_id,
-            entry.migration_stream_id,
-            entry.release_id,
-            entry.manifest_digest,
+            step.order,
+            index === 0 ? 'running' : 'queued',
             now,
             now
           )
@@ -508,7 +780,7 @@ export class TenantDisasterRecoveryService {
         requestedById,
         tenantId,
         'succeeded',
-        { targetCount: targets.length, pinnedRouteGeneration: routeGeneration },
+        { targetCount: storedTargets.length, pinnedRouteGeneration: routeGeneration },
         now
       ),
     ]);
@@ -529,7 +801,9 @@ export class TenantDisasterRecoveryService {
       request.denyRegistryGeneration,
       'control_tenant_dr_deny_generation_invalid'
     );
-    const current = await this.required(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const current = view(raw, parseTargetsJson(raw.targets_json), this.now());
     if (current.state !== 'publishing_deny') {
       if (
         current.denyRuntimeGeneration === runtimeGeneration &&
@@ -540,25 +814,26 @@ export class TenantDisasterRecoveryService {
       throw new Error('control_tenant_dr_deny_observation_conflict');
     }
     const now = this.now();
+    const drainNotBefore = now + DRAIN_SECONDS;
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
+    const nextCursor = serializeCursor(cursor, {
+      denyRuntimeGeneration: runtimeGeneration,
+      drainNotBefore,
+    });
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = 'draining', deny_runtime_generation = ?,
-                  deny_registry_generation = ?, deny_observed_at = ?, drain_not_before = ?,
+          `UPDATE control_disaster_recovery_operations
+              SET deny_published_generation = ?,
+                  fenced_at = ?,
+                  lookup_reprojection_cursor_json = ?,
                   updated_at = ?
             WHERE environment_id = ? AND operation_id = ?
-              AND recovery_state = 'publishing_deny' AND deny_observed_at IS NULL`
+              AND state = 'fencing'
+              AND deny_published_generation IS NULL
+              AND fenced_at IS NULL`
         )
-        .bind(
-          runtimeGeneration,
-          denyRegistryGeneration,
-          now,
-          now + DRAIN_SECONDS,
-          now,
-          environmentId,
-          recoveryOperationId
-        ),
+        .bind(denyRegistryGeneration, now, nextCursor, now, environmentId, recoveryOperationId),
       this.completeStep(recoveryOperationId, 'publish_signed_deny', now),
       this.startStep(recoveryOperationId, 'drain_runtime_snapshots', now),
     ]);
@@ -582,34 +857,58 @@ export class TenantDisasterRecoveryService {
     const query = environmentId
       ? this.db
           .prepare(
-            `SELECT operation_id, environment_id FROM control_tenant_disaster_recovery_operations
-              WHERE recovery_state = 'draining' AND drain_not_before <= ? AND environment_id = ?
-              ORDER BY drain_not_before LIMIT 25`
+            `SELECT operation_id, environment_id, fenced_at, lookup_reprojection_cursor_json
+               FROM control_disaster_recovery_operations
+              WHERE state = 'fencing'
+                AND fenced_at IS NOT NULL
+                AND deny_published_generation IS NOT NULL
+                AND environment_id = ?
+              ORDER BY fenced_at, operation_id LIMIT 50`
           )
-          .bind(now, environmentId)
-      : this.db
-          .prepare(
-            `SELECT operation_id, environment_id FROM control_tenant_disaster_recovery_operations
-              WHERE recovery_state = 'draining' AND drain_not_before <= ?
-              ORDER BY drain_not_before LIMIT 25`
-          )
-          .bind(now);
-    const due = await query.all<{ operation_id: string; environment_id: string }>();
-    for (const row of due.results) {
-      await this.db.batch([
+          .bind(environmentId)
+      : this.db.prepare(
+          `SELECT operation_id, environment_id, fenced_at, lookup_reprojection_cursor_json
+               FROM control_disaster_recovery_operations
+              WHERE state = 'fencing'
+                AND fenced_at IS NOT NULL
+                AND deny_published_generation IS NOT NULL
+              ORDER BY fenced_at, operation_id LIMIT 50`
+        );
+    const candidates = await query.all<{
+      operation_id: string;
+      environment_id: string;
+      fenced_at: number;
+      lookup_reprojection_cursor_json: string;
+    }>();
+    const due = candidates.results
+      .filter((row) => {
+        const cursor = parseDisasterRecoveryCursor(row.lookup_reprojection_cursor_json);
+        const drainNotBefore = cursor.drainNotBefore ?? Number(row.fenced_at) + DRAIN_SECONDS;
+        return drainNotBefore <= now;
+      })
+      .slice(0, 25);
+
+    let advanced = 0;
+    for (const row of due) {
+      const batchRes = await this.db.batch([
         this.db
           .prepare(
-            `UPDATE control_tenant_disaster_recovery_operations
-                SET recovery_state = 'operator_restore_required', updated_at = ?
-              WHERE operation_id = ? AND environment_id = ? AND recovery_state = 'draining'
-                AND drain_not_before <= ?`
+            `UPDATE control_disaster_recovery_operations
+                SET state = 'awaiting_restore', updated_at = ?
+              WHERE operation_id = ? AND environment_id = ?
+                AND state = 'fencing'
+                AND fenced_at IS NOT NULL
+                AND deny_published_generation IS NOT NULL`
           )
-          .bind(now, row.operation_id, row.environment_id, now),
+          .bind(now, row.operation_id, row.environment_id),
         this.completeStep(row.operation_id, 'drain_runtime_snapshots', now),
         this.startStep(row.operation_id, 'operator_restore', now),
       ]);
+      if ((batchRes[0]?.meta.changes ?? 0) === 1) {
+        advanced += 1;
+      }
     }
-    return { advanced: due.results.length };
+    return { advanced };
   }
 
   async confirmRestore(
@@ -626,114 +925,92 @@ export class TenantDisasterRecoveryService {
     const restoredAt = positiveInteger(request.restoredAt, 'control_tenant_dr_restored_at_invalid');
     const now = this.now();
     if (restoredAt > now + 300) throw new Error('control_tenant_dr_restored_at_invalid');
-    const current = await this.required(environmentId, recoveryOperationId);
-    const command = await this.commandIdempotency(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const targets = parseTargetsJson(raw.targets_json);
+    const current = view(raw, targets, now);
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
     if (!current.canConfirmRestore) {
       if (
-        command.restore_idempotency_key === idempotencyKey &&
-        command.restore_reference_digest === request.restoreReferenceDigest &&
-        Number(command.restored_at) === restoredAt &&
-        command.restore_confirmed_by === requestedById
+        raw.restore_confirm_idempotency_key === idempotencyKey &&
+        raw.restore_reference === request.restoreReferenceDigest &&
+        Number(raw.restored_at) === restoredAt &&
+        cursor.restoreConfirmedBy === requestedById
       ) {
         return current;
       }
       throw new Error(
-        command.restore_idempotency_key === null
+        raw.restore_confirm_idempotency_key === null
           ? 'control_tenant_dr_restore_not_allowed'
           : 'control_tenant_dr_restore_idempotency_conflict'
       );
     }
+
+    const updatedTargets = targets.map((entry) => ({
+      ...entry,
+      restore_confirmed_at: now,
+    }));
+    const nextCursor = serializeCursor(cursor, {
+      restoreConfirmedBy: requestedById,
+    });
+
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = 'verifying_restore', restore_reference_digest = ?,
-                  restored_at = ?, restore_confirmed_by = ?, restore_idempotency_key = ?,
+          `UPDATE control_disaster_recovery_operations
+              SET state = 'verifying_migrations',
+                  restore_reference = ?,
+                  restored_at = ?,
+                  restore_confirm_idempotency_key = ?,
+                  lookup_reprojection_cursor_json = ?,
+                  targets_json = ?,
                   updated_at = ?
             WHERE environment_id = ? AND operation_id = ?
-              AND recovery_state = 'operator_restore_required' AND drain_not_before <= ?
-              AND restore_idempotency_key IS NULL`
+              AND state = 'awaiting_restore'
+              AND restore_confirm_idempotency_key IS NULL`
         )
         .bind(
           request.restoreReferenceDigest,
           restoredAt,
-          requestedById,
           idempotencyKey,
+          nextCursor,
+          JSON.stringify(updatedTargets),
           now,
           environmentId,
-          recoveryOperationId,
-          now
+          recoveryOperationId
         ),
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_targets
-              SET restore_confirmed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ?
-              AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
-                 WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.restore_idempotency_key = ?
-                   AND recovery.restore_confirmed_by = ?
-              )`
-        )
-        .bind(
-          now,
-          now,
-          recoveryOperationId,
-          environmentId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded',
                   progress_current = CASE
                     WHEN progress_total IS NULL THEN progress_current ELSE progress_total
                   END,
                   completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = 'operator_restore' AND status = 'running'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'operator_restore' AND status = 'running'
               AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
+                SELECT 1 FROM control_disaster_recovery_operations recovery
                  WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.restore_idempotency_key = ?
-                   AND recovery.restore_confirmed_by = ?
+                   AND recovery.restore_confirm_idempotency_key = ?
               )`
         )
-        .bind(
-          now,
-          now,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
+        .bind(now, now, recoveryOperationId, recoveryOperationId, environmentId, idempotencyKey),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'verify_migrations'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'verify_migrations'
               AND status IN ('queued', 'waiting_retry', 'blocked')
               AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
+                SELECT 1 FROM control_disaster_recovery_operations recovery
                  WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.restore_idempotency_key = ?
-                   AND recovery.restore_confirmed_by = ?
+                   AND recovery.restore_confirm_idempotency_key = ?
               )`
         )
-        .bind(
-          now,
-          now,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
+        .bind(now, now, recoveryOperationId, recoveryOperationId, environmentId, idempotencyKey),
       this.audit(
         recoveryOperationId,
         environmentId,
@@ -767,40 +1044,59 @@ export class TenantDisasterRecoveryService {
       throw new Error('control_tenant_dr_lookup_shard_count_invalid');
     }
     const now = this.now();
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw || raw.state !== 'reprojecting_lookup') {
+      throw new Error('control_tenant_dr_lookup_claim_conflict');
+    }
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
+    const pinnedDigest = cursor.registryDigest ?? null;
+    const pinnedShardCount = cursor.lookupShardCount ?? null;
+    const leaseOwner = cursor.leaseOwner ?? null;
+    const leaseExpiresAt = cursor.leaseExpiresAt ?? null;
+    if (
+      (pinnedDigest !== null && pinnedDigest !== request.registryDigest) ||
+      (pinnedShardCount !== null && pinnedShardCount !== lookupShardCount) ||
+      (leaseOwner !== null &&
+        leaseOwner !== ownerId &&
+        leaseExpiresAt !== null &&
+        leaseExpiresAt > now)
+    ) {
+      throw new Error('control_tenant_dr_lookup_claim_conflict');
+    }
+
+    const logicalStage = resolveLogicalLookupStage(raw, cursor);
+    const nextFencingToken = Number(cursor.fencingToken ?? 0) + 1;
+    const nextCursor = serializeCursor(cursor, {
+      stage: logicalStage,
+      targetIndex: Number(cursor.targetIndex ?? 0),
+      afterCreatedAt: Number(cursor.afterCreatedAt ?? 0),
+      afterId: cursor.afterId ?? '',
+      afterRowId: Number(cursor.afterRowId ?? 0),
+      verifiedRows: Number(cursor.verifiedRows ?? rowExpectedCount(raw)),
+      registryDigest: pinnedDigest ?? request.registryDigest,
+      lookupShardCount: pinnedShardCount ?? lookupShardCount,
+      leaseOwner: ownerId,
+      fencingToken: nextFencingToken,
+      leaseExpiresAt: now + LOOKUP_LEASE_SECONDS,
+    });
+
     const result = await this.db
       .prepare(
-        `UPDATE control_tenant_disaster_recovery_operations
-            SET lookup_reprojection_registry_digest = COALESCE(
-                  lookup_reprojection_registry_digest, ?
-                ),
-                lookup_reprojection_shard_count = COALESCE(
-                  lookup_reprojection_shard_count, ?
-                ),
-                lookup_reprojection_lease_owner = ?,
-                lookup_reprojection_fencing_token = lookup_reprojection_fencing_token + 1,
-                lookup_reprojection_lease_expires_at = ?, updated_at = ?
+        `UPDATE control_disaster_recovery_operations
+            SET lookup_reprojection_stage = ?,
+                lookup_reprojection_cursor_json = ?,
+                updated_at = ?
           WHERE environment_id = ? AND operation_id = ?
-            AND recovery_state = 'reprojecting_lookup'
-            AND (lookup_reprojection_registry_digest IS NULL OR
-                 lookup_reprojection_registry_digest = ?)
-            AND (lookup_reprojection_shard_count IS NULL OR
-                 lookup_reprojection_shard_count = ?)
-            AND (lookup_reprojection_lease_owner IS NULL OR
-                 lookup_reprojection_lease_expires_at <= ? OR
-                 lookup_reprojection_lease_owner = ?)`
+            AND state = 'reprojecting_lookup'
+            AND lookup_reprojection_cursor_json = ?`
       )
       .bind(
-        request.registryDigest,
-        lookupShardCount,
-        ownerId,
-        now + LOOKUP_LEASE_SECONDS,
+        physicalLookupStage(logicalStage),
+        nextCursor,
         now,
         environmentId,
         recoveryOperationId,
-        request.registryDigest,
-        lookupShardCount,
-        now,
-        ownerId
+        raw.lookup_reprojection_cursor_json
       )
       .run();
     if ((result.meta.changes ?? 0) !== 1) {
@@ -814,21 +1110,31 @@ export class TenantDisasterRecoveryService {
     request: ControlTenantDisasterRecoveryLookupClaimNextRequest
   ): Promise<ControlTenantDisasterRecoveryLookupWork | null> {
     const environmentId = id(environmentIdInput);
-    const row = await this.db
+    const now = this.now();
+    const rows = await this.db
       .prepare(
-        `SELECT operation_id FROM control_tenant_disaster_recovery_operations
-          WHERE environment_id = ? AND recovery_state = 'reprojecting_lookup'
-            AND (lookup_reprojection_lease_owner IS NULL OR
-                 lookup_reprojection_lease_expires_at <= ? OR
-                 lookup_reprojection_lease_owner = ?)
-          ORDER BY updated_at, operation_id LIMIT 1`
+        `SELECT operation_id, lookup_reprojection_cursor_json
+           FROM control_disaster_recovery_operations
+          WHERE environment_id = ? AND state = 'reprojecting_lookup'
+          ORDER BY updated_at, operation_id LIMIT 25`
       )
-      .bind(environmentId, this.now(), request.ownerId)
-      .first<{ operation_id: string }>();
-    if (!row) return null;
+      .bind(environmentId)
+      .all<{ operation_id: string; lookup_reprojection_cursor_json: string }>();
+    const eligible = rows.results.find((entry) => {
+      const cursor = parseDisasterRecoveryCursor(entry.lookup_reprojection_cursor_json);
+      const leaseOwner = cursor.leaseOwner ?? null;
+      const leaseExpiresAt = cursor.leaseExpiresAt ?? null;
+      return (
+        leaseOwner === null ||
+        leaseOwner === request.ownerId ||
+        leaseExpiresAt === null ||
+        leaseExpiresAt <= now
+      );
+    });
+    if (!eligible) return null;
     return this.claimLookupReprojection(environmentId, {
       ...request,
-      operationId: row.operation_id,
+      operationId: eligible.operation_id,
     });
   }
 
@@ -879,14 +1185,17 @@ export class TenantDisasterRecoveryService {
       'control_tenant_dr_lookup_count_invalid',
       250
     );
+    const now = this.now();
+    const raw = await this.readRow(environmentId, recoveryOperationId);
     const current = await this.lookupWork(environmentId, recoveryOperationId);
     if (
+      !raw ||
       current.ownerId !== ownerId ||
       current.fencingToken !== fencingToken ||
       current.registryDigest !== request.registryDigest ||
       current.lookupShardCount !== lookupShardCount ||
       current.progress.stage !== stage ||
-      current.leaseExpiresAt <= this.now()
+      current.leaseExpiresAt <= now
     ) {
       throw new Error('control_tenant_dr_lookup_stale_lease');
     }
@@ -909,45 +1218,41 @@ export class TenantDisasterRecoveryService {
         throw new Error('control_tenant_dr_lookup_cursor_invalid');
       }
     }
-    const now = this.now();
+
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
+    const nextVerifiedRows = current.progress.verifiedRows + verifiedRowsDelta;
+    const nextCursor = serializeCursor(cursor, {
+      stage: nextStage,
+      targetIndex,
+      afterCreatedAt,
+      afterId,
+      afterRowId,
+      verifiedRows: nextVerifiedRows,
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
+
     const result = await this.db
       .prepare(
-        `UPDATE control_tenant_disaster_recovery_operations
-            SET lookup_reprojection_stage = ?, lookup_reprojection_target_index = ?,
-                lookup_reprojection_after_created_at = ?, lookup_reprojection_after_id = ?,
-                lookup_reprojection_after_row_id = ?,
-                lookup_reprojection_projected_rows =
-                  lookup_reprojection_projected_rows + ?,
-                lookup_reprojection_verified_rows =
-                  lookup_reprojection_verified_rows + ?,
-                lookup_reprojection_lease_owner = NULL,
-                lookup_reprojection_lease_expires_at = NULL, updated_at = ?
+        `UPDATE control_disaster_recovery_operations
+            SET lookup_reprojection_stage = ?,
+                lookup_reprojection_cursor_json = ?,
+                lookup_projected_row_count = lookup_projected_row_count + ?,
+                lookup_expected_row_count = ?,
+                updated_at = ?
           WHERE environment_id = ? AND operation_id = ?
-            AND recovery_state = 'reprojecting_lookup'
-            AND lookup_reprojection_registry_digest = ?
-            AND lookup_reprojection_shard_count = ?
-            AND lookup_reprojection_stage = ?
-            AND lookup_reprojection_lease_owner = ?
-            AND lookup_reprojection_fencing_token = ?
-            AND lookup_reprojection_lease_expires_at > ?`
+            AND state = 'reprojecting_lookup'
+            AND lookup_reprojection_cursor_json = ?`
       )
       .bind(
-        nextStage,
-        targetIndex,
-        afterCreatedAt,
-        afterId,
-        afterRowId,
+        physicalLookupStage(nextStage),
+        nextCursor,
         projectedRowsDelta,
-        verifiedRowsDelta,
+        nextVerifiedRows,
         now,
         environmentId,
         recoveryOperationId,
-        request.registryDigest,
-        lookupShardCount,
-        stage,
-        ownerId,
-        fencingToken,
-        now
+        raw.lookup_reprojection_cursor_json
       )
       .run();
     if ((result.meta.changes ?? 0) !== 1) {
@@ -970,8 +1275,11 @@ export class TenantDisasterRecoveryService {
     if (!SHA256.test(request.registryDigest)) {
       throw new Error('control_tenant_dr_lookup_registry_digest_invalid');
     }
+    const now = this.now();
+    const raw = await this.readRow(environmentId, recoveryOperationId);
     const work = await this.lookupWork(environmentId, recoveryOperationId);
     if (
+      !raw ||
       work.ownerId !== ownerId ||
       work.fencingToken !== fencingToken ||
       work.registryDigest !== request.registryDigest ||
@@ -979,23 +1287,32 @@ export class TenantDisasterRecoveryService {
       work.progress.targetIndex !== work.lookupShardCount ||
       work.progress.afterRowId !== 0 ||
       work.progress.projectedRows !== work.progress.verifiedRows ||
-      work.leaseExpiresAt <= this.now()
+      work.leaseExpiresAt <= now
     ) {
       throw new Error('control_tenant_dr_lookup_completion_invalid');
     }
-    const now = this.now();
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
+    const nextCursor = serializeCursor(cursor, {
+      leaseOwner: null,
+      leaseExpiresAt: null,
+    });
     const released = await this.db
       .prepare(
-        `UPDATE control_tenant_disaster_recovery_operations
-            SET lookup_reprojection_lease_owner = NULL,
-                lookup_reprojection_lease_expires_at = NULL, updated_at = ?
+        `UPDATE control_disaster_recovery_operations
+            SET lookup_reprojection_stage = 'complete',
+                lookup_reprojection_cursor_json = ?,
+                updated_at = ?
           WHERE environment_id = ? AND operation_id = ?
-            AND recovery_state = 'reprojecting_lookup'
-            AND lookup_reprojection_lease_owner = ?
-            AND lookup_reprojection_fencing_token = ?
-            AND lookup_reprojection_lease_expires_at > ?`
+            AND state = 'reprojecting_lookup'
+            AND lookup_reprojection_cursor_json = ?`
       )
-      .bind(now, environmentId, recoveryOperationId, ownerId, fencingToken, now)
+      .bind(
+        nextCursor,
+        now,
+        environmentId,
+        recoveryOperationId,
+        raw.lookup_reprojection_cursor_json
+      )
       .run();
     if ((released.meta.changes ?? 0) !== 1) {
       throw new Error('control_tenant_dr_lookup_stale_lease');
@@ -1021,41 +1338,50 @@ export class TenantDisasterRecoveryService {
   ) {
     const environmentId = id(environmentIdInput);
     const recoveryOperationId = id(request.operationId);
-    const current = await this.required(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const storedTargets = parseTargetsJson(raw.targets_json);
+    const current = view(raw, storedTargets, this.now());
     if (request.pinnedRouteGeneration !== current.pinnedRouteGeneration) {
       throw new Error('control_tenant_dr_stale_route_generation');
     }
     exactTargetEvidence(request, current.targets);
     const expected = {
       migration: {
-        state: 'verifying_restore',
-        next: 'reprojecting_lookup',
+        logicalState: 'verifying_restore',
+        dbState: 'verifying_migrations',
+        nextDbState: 'reprojecting_lookup',
         column: 'migration_verified_at',
+        targetField: 'migration_verified_at' as const,
         step: 'verify_migrations',
         nextStep: 'reproject_lookup',
       },
       lookup_reprojection: {
-        state: 'reprojecting_lookup',
-        next: 'smoke_verifying',
+        logicalState: 'reprojecting_lookup',
+        dbState: 'reprojecting_lookup',
+        nextDbState: 'verifying_bindings',
         column: 'lookup_reprojected_at',
+        targetField: 'lookup_reprojected_at' as const,
         step: 'reproject_lookup',
         nextStep: 'verify_runtime_bindings',
       },
       binding_smoke: {
-        state: 'smoke_verifying',
-        next: 'ready_for_reactivation',
+        logicalState: 'smoke_verifying',
+        dbState: 'verifying_bindings',
+        nextDbState: 'ready_for_reopen',
         column: 'binding_smoke_verified_at',
+        targetField: 'binding_smoke_verified_at' as const,
         step: 'verify_runtime_bindings',
         nextStep: null,
       },
     } as const;
     const transition = expected[request.stage];
-    if (!transition || current.state !== transition.state) {
+    if (!transition || current.state !== transition.logicalState) {
       throw new Error('control_tenant_dr_verification_stage_invalid');
     }
     const expectedBindings =
       request.stage === 'lookup_reprojection' || request.stage === 'binding_smoke'
-        ? await this.expectedBindingTargets(environmentId, recoveryOperationId)
+        ? await this.expectedBindingTargets(environmentId, storedTargets)
         : [];
     if (request.stage === 'lookup_reprojection') {
       if (
@@ -1073,22 +1399,32 @@ export class TenantDisasterRecoveryService {
     if (request.stage === 'binding_smoke') {
       await this.assertBindingSmokeComplete(environmentId, recoveryOperationId, expectedBindings);
     }
+
     const now = this.now();
+    const updatedTargets = storedTargets.map((entry) => ({
+      ...entry,
+      [transition.targetField]: now,
+    }));
+
     const statements = [
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = ?, ${transition.column} = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND recovery_state = ?`
+          `UPDATE control_disaster_recovery_operations
+              SET state = ?,
+                  ${transition.column} = ?,
+                  targets_json = ?,
+                  updated_at = ?
+            WHERE environment_id = ? AND operation_id = ? AND state = ?`
         )
-        .bind(transition.next, now, now, environmentId, recoveryOperationId, transition.state),
-      this.db
-        .prepare(
-          `UPDATE control_tenant_disaster_recovery_targets
-              SET ${transition.column} = ?, updated_at = ?
-            WHERE operation_id = ? AND environment_id = ?`
-        )
-        .bind(now, now, recoveryOperationId, environmentId),
+        .bind(
+          transition.nextDbState,
+          now,
+          JSON.stringify(updatedTargets),
+          now,
+          environmentId,
+          recoveryOperationId,
+          transition.dbState
+        ),
       this.completeStep(recoveryOperationId, transition.step, now),
       ...(transition.nextStep
         ? [this.startStep(recoveryOperationId, transition.nextStep, now)]
@@ -1098,31 +1434,36 @@ export class TenantDisasterRecoveryService {
             ...expectedBindings.map((bindingTarget) =>
               this.db
                 .prepare(
-                  `INSERT OR IGNORE INTO control_worker_binding_reconciliations (
-                     operation_id, environment_id, worker_script_name, shard_id, binding_ref,
-                     data_role, residency_partition, migration_generation, provider_database_id,
-                     state, created_at, updated_at
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`
+                  `INSERT INTO control_operation_targets (
+                     operation_id, target_kind, target_key, environment_id, service_name,
+                     subject_id, binding_ref, secondary_key, observed_resource_id,
+                     status, payload_json, created_at, updated_at
+                   ) VALUES (?, 'service_binding_reconciliation', ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
+                   ON CONFLICT (operation_id, target_kind, target_key) DO NOTHING`
                 )
                 .bind(
                   recoveryOperationId,
+                  `${bindingTarget.service_name}:${bindingTarget.binding_ref}`,
                   environmentId,
-                  bindingTarget.worker_script_name,
+                  bindingTarget.service_name,
                   bindingTarget.shard_id,
                   bindingTarget.binding_ref,
                   bindingTarget.data_role,
-                  bindingTarget.residency_partition,
-                  bindingTarget.migration_generation,
                   bindingTarget.provider_database_id,
+                  JSON.stringify({
+                    residencyPartition: bindingTarget.residency_partition,
+                    migrationGeneration: bindingTarget.migration_generation,
+                  }),
                   now,
                   now
                 )
             ),
             this.db
               .prepare(
-                `UPDATE control_operation_steps
+                `UPDATE control_operation_targets
                     SET progress_total = ?, progress_current = 0, updated_at = ?
-                  WHERE operation_id = ? AND step_key = 'verify_runtime_bindings'
+                  WHERE operation_id = ? AND target_kind = 'step'
+                    AND target_key = 'verify_runtime_bindings'
                     AND status = 'running'`
               )
               .bind(expectedBindings.length, now, recoveryOperationId),
@@ -1151,25 +1492,25 @@ export class TenantDisasterRecoveryService {
     const environmentId = environmentIdInput === undefined ? null : id(environmentIdInput);
     const result = await this.db
       .prepare(
-        `SELECT recovery.operation_id, recovery.environment_id
-           FROM control_tenant_disaster_recovery_operations recovery
+        `SELECT recovery.operation_id, recovery.environment_id, recovery.targets_json
+           FROM control_disaster_recovery_operations recovery
            JOIN control_operations operation
              ON operation.operation_id = recovery.operation_id
             AND operation.environment_id = recovery.environment_id
-          WHERE recovery.recovery_state = 'smoke_verifying'
+          WHERE recovery.state = 'verifying_bindings'
             AND (? IS NULL OR recovery.environment_id = ?)
             AND operation.status IN ('running', 'waiting_retry')
           ORDER BY recovery.updated_at, recovery.operation_id
           LIMIT 20`
       )
       .bind(environmentId, environmentId)
-      .all<{ operation_id: string; environment_id: string }>();
+      .all<{ operation_id: string; environment_id: string; targets_json: string }>();
     let completed = 0;
     for (const row of result.results) {
       const current = await this.required(row.environment_id, row.operation_id);
       const expectedBindings = await this.expectedBindingTargets(
         row.environment_id,
-        row.operation_id
+        parseTargetsJson(row.targets_json)
       );
       try {
         await this.assertBindingSmokeComplete(
@@ -1210,18 +1551,19 @@ export class TenantDisasterRecoveryService {
     const candidates = await this.db
       .prepare(
         `SELECT recovery.operation_id, recovery.environment_id
-           FROM control_tenant_disaster_recovery_operations recovery
+           FROM control_disaster_recovery_operations recovery
            JOIN control_operations operation
              ON operation.operation_id = recovery.operation_id
             AND operation.environment_id = recovery.environment_id
-          WHERE recovery.recovery_state = 'smoke_verifying'
+          WHERE recovery.state = 'verifying_bindings'
             AND (? IS NULL OR recovery.environment_id = ?)
             AND operation.status IN ('running', 'waiting_retry')
             AND EXISTS (
-              SELECT 1 FROM control_worker_binding_reconciliations target
+              SELECT 1 FROM control_operation_targets target
                WHERE target.operation_id = recovery.operation_id
                  AND target.environment_id = recovery.environment_id
-                 AND target.state = 'pending'
+                 AND target.target_kind = 'service_binding_reconciliation'
+                 AND target.status = 'pending'
             )
           ORDER BY recovery.updated_at, recovery.operation_id
           LIMIT 20`
@@ -1244,23 +1586,24 @@ export class TenantDisasterRecoveryService {
           .bind(now, candidate.operation_id, candidate.environment_id),
         this.db
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = 'blocked', last_error_code = 'operator_action_required',
                     last_error_redacted = 'Continue this operation with setup.',
                     next_attempt_at = NULL, updated_at = ?
-              WHERE operation_id = ? AND step_key IN (
-                'verify_runtime_bindings', 'reconcile_worker_bindings'
-              ) AND status IN ('queued', 'running')`
+              WHERE operation_id = ? AND target_kind = 'step'
+                AND target_key IN ('verify_runtime_bindings', 'reconcile_worker_bindings')
+                AND status IN ('queued', 'running')`
           )
           .bind(now, candidate.operation_id),
         this.db
           .prepare(
-            `INSERT OR IGNORE INTO control_audit_events (
+            `INSERT INTO control_audit_events (
                event_id, environment_id, operation_id, event_type, actor_type,
                resource_kind, resource_id, outcome, redacted_payload_json, created_at
              ) VALUES (?, ?, ?, 'control.tenant_dr.operator_handoff', 'reconciler',
                        'tenant_disaster_recovery', ?, 'blocked',
-                       '{"reason_code":"operator_action_required"}', ?)`
+                       '{"reason_code":"operator_action_required"}', ?)
+             ON CONFLICT (event_id) DO NOTHING`
           )
           .bind(
             `audit:${candidate.operation_id}:binding-operator-handoff`,
@@ -1286,12 +1629,14 @@ export class TenantDisasterRecoveryService {
     if (request.reasonCode !== 'operator_reactivate_recovered_tenant') {
       throw new Error('invalid_tenant_disaster_recovery_request');
     }
-    const current = await this.required(environmentId, recoveryOperationId);
-    const command = await this.commandIdempotency(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const current = view(raw, parseTargetsJson(raw.targets_json), this.now());
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
     if (current.state === 'reactivating' || current.state === 'succeeded') {
       if (
-        command.reactivation_idempotency_key === idempotencyKey &&
-        command.reactivation_requested_by === requestedById
+        raw.reopen_idempotency_key === idempotencyKey &&
+        cursor.reactivationRequestedBy === requestedById
       ) {
         return current;
       }
@@ -1299,45 +1644,43 @@ export class TenantDisasterRecoveryService {
     }
     if (!current.canReactivate) throw new Error('control_tenant_dr_reactivation_not_allowed');
     const now = this.now();
+    const nextCursor = serializeCursor(cursor, {
+      reactivationRequestedBy: requestedById,
+    });
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = 'reactivating', reactivation_requested_by = ?,
-                  reactivation_idempotency_key = ?, updated_at = ?
+          `UPDATE control_disaster_recovery_operations
+              SET reopen_idempotency_key = ?,
+                  lookup_reprojection_cursor_json = ?,
+                  updated_at = ?
             WHERE environment_id = ? AND operation_id = ?
-              AND recovery_state = 'ready_for_reactivation'
-              AND migration_verified_at IS NOT NULL AND lookup_reprojected_at IS NOT NULL
+              AND state = 'ready_for_reopen'
+              AND migration_verified_at IS NOT NULL
+              AND lookup_reprojected_at IS NOT NULL
               AND binding_smoke_verified_at IS NOT NULL
-              AND reactivation_idempotency_key IS NULL`
+              AND reopen_idempotency_key IS NULL`
         )
-        .bind(requestedById, idempotencyKey, now, environmentId, recoveryOperationId),
+        .bind(idempotencyKey, nextCursor, now, environmentId, recoveryOperationId),
       this.db
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'running', attempt_count = attempt_count + 1,
                   started_at = COALESCE(started_at, ?), updated_at = ?
-            WHERE operation_id = ? AND step_key = 'reactivate_route'
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'reactivate_route'
               AND status IN ('queued', 'waiting_retry', 'blocked')
               AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
+                SELECT 1 FROM control_disaster_recovery_operations recovery
                  WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.reactivation_idempotency_key = ?
-                   AND recovery.reactivation_requested_by = ?
+                   AND recovery.reopen_idempotency_key = ?
               )`
         )
-        .bind(
-          now,
-          now,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
+        .bind(now, now, recoveryOperationId, recoveryOperationId, environmentId, idempotencyKey),
     ]);
-    if (result[0]?.meta.changes !== 1)
+    if (result[0]?.meta.changes !== 1) {
       throw new Error('control_tenant_dr_reactivation_not_allowed');
+    }
     return this.required(environmentId, recoveryOperationId);
   }
 
@@ -1351,7 +1694,9 @@ export class TenantDisasterRecoveryService {
       request.runtimeGeneration,
       'control_tenant_dr_reactivation_generation_invalid'
     );
-    const current = await this.required(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const current = view(raw, parseTargetsJson(raw.targets_json), this.now());
     if (
       current.state !== 'reactivating' ||
       request.pinnedRouteGeneration !== current.pinnedRouteGeneration ||
@@ -1360,19 +1705,27 @@ export class TenantDisasterRecoveryService {
       throw new Error('control_tenant_dr_reactivation_observation_invalid');
     }
     const now = this.now();
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
+    const nextCursor = serializeCursor(cursor, {
+      reactivatedRuntimeGeneration: runtimeGeneration,
+    });
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = 'succeeded', active_operation_key = NULL,
-                  reactivated_runtime_generation = ?, reactivated_at = ?, completed_at = ?,
+          `UPDATE control_disaster_recovery_operations
+              SET state = 'completed',
+                  reopened_at = ?,
+                  lookup_reprojection_cursor_json = ?,
                   updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND recovery_state = 'reactivating'`
+            WHERE environment_id = ? AND operation_id = ?
+              AND state = 'ready_for_reopen'
+              AND reopen_idempotency_key IS NOT NULL`
         )
-        .bind(runtimeGeneration, now, now, now, environmentId, recoveryOperationId),
+        .bind(now, nextCursor, now, environmentId, recoveryOperationId),
       this.db
         .prepare(
-          `UPDATE control_operations SET status = 'succeeded', completed_at = ?, updated_at = ?
+          `UPDATE control_operations
+              SET status = 'succeeded', completed_at = ?, updated_at = ?
             WHERE environment_id = ? AND operation_id = ? AND status = 'running'`
         )
         .bind(now, now, environmentId, recoveryOperationId),
@@ -1390,59 +1743,50 @@ export class TenantDisasterRecoveryService {
     if (request.reasonCode !== 'operator_cancel_before_deny') {
       throw new Error('invalid_tenant_disaster_recovery_request');
     }
-    const current = await this.required(environmentId, recoveryOperationId);
-    const command = await this.commandIdempotency(environmentId, recoveryOperationId);
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    if (!raw) throw new Error('control_tenant_dr_operation_not_found');
+    const current = view(raw, parseTargetsJson(raw.targets_json), this.now());
+    const cursor = parseDisasterRecoveryCursor(raw.lookup_reprojection_cursor_json);
     if (current.state === 'canceled') {
       if (
-        command.cancel_idempotency_key === idempotencyKey &&
-        command.cancel_requested_by === requestedById
-      )
+        raw.cancel_idempotency_key === idempotencyKey &&
+        cursor.cancelRequestedBy === requestedById
+      ) {
         return current;
+      }
       throw new Error('control_tenant_dr_cancel_idempotency_conflict');
     }
     if (!current.canCancel) throw new Error('control_tenant_dr_cancel_not_allowed');
     const now = this.now();
+    const nextCursor = serializeCursor(cursor, {
+      cancelRequestedBy: requestedById,
+    });
     const result = await this.db.batch([
       this.db
         .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET recovery_state = 'canceled', active_operation_key = NULL,
-                  cancel_idempotency_key = ?, cancel_requested_by = ?,
-                  completed_at = ?, updated_at = ?
+          `UPDATE control_disaster_recovery_operations
+              SET state = 'canceled',
+                  cancel_idempotency_key = ?,
+                  canceled_at = ?,
+                  lookup_reprojection_cursor_json = ?,
+                  updated_at = ?
             WHERE environment_id = ? AND operation_id = ?
-              AND recovery_state = 'publishing_deny' AND deny_observed_at IS NULL
+              AND state = 'fencing'
+              AND deny_published_generation IS NULL
+              AND fenced_at IS NULL
               AND cancel_idempotency_key IS NULL`
         )
-        .bind(idempotencyKey, requestedById, now, now, environmentId, recoveryOperationId),
+        .bind(idempotencyKey, now, nextCursor, now, environmentId, recoveryOperationId),
       this.db
         .prepare(
-          `UPDATE control_operations SET status = 'blocked', updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND status = 'running'
+          `UPDATE control_operations
+              SET status = 'canceled', completed_at = ?, updated_at = ?
+            WHERE environment_id = ? AND operation_id = ?
+              AND status IN ('queued', 'running', 'waiting_retry', 'blocked')
               AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
+                SELECT 1 FROM control_disaster_recovery_operations recovery
                  WHERE recovery.operation_id = ? AND recovery.environment_id = ?
                    AND recovery.cancel_idempotency_key = ?
-                   AND recovery.cancel_requested_by = ?
-              )`
-        )
-        .bind(
-          now,
-          environmentId,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operations SET status = 'canceled', completed_at = ?, updated_at = ?
-            WHERE environment_id = ? AND operation_id = ? AND status = 'blocked'
-              AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
-                 WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.cancel_idempotency_key = ?
-                   AND recovery.cancel_requested_by = ?
               )`
         )
         .bind(
@@ -1452,48 +1796,21 @@ export class TenantDisasterRecoveryService {
           recoveryOperationId,
           recoveryOperationId,
           environmentId,
-          idempotencyKey,
-          requestedById
+          idempotencyKey
         ),
       this.db
         .prepare(
-          `UPDATE control_operation_steps SET status = 'blocked', updated_at = ?
-            WHERE operation_id = ? AND status = 'running'
+          `UPDATE control_operation_targets
+              SET status = 'canceled', completed_at = ?, updated_at = ?
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND status IN ('queued', 'running', 'waiting_retry', 'blocked')
               AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
+                SELECT 1 FROM control_disaster_recovery_operations recovery
                  WHERE recovery.operation_id = ? AND recovery.environment_id = ?
                    AND recovery.cancel_idempotency_key = ?
-                   AND recovery.cancel_requested_by = ?
               )`
         )
-        .bind(
-          now,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
-      this.db
-        .prepare(
-          `UPDATE control_operation_steps SET status = 'canceled', completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND status IN ('queued', 'waiting_retry', 'blocked')
-              AND EXISTS (
-                SELECT 1 FROM control_tenant_disaster_recovery_operations recovery
-                 WHERE recovery.operation_id = ? AND recovery.environment_id = ?
-                   AND recovery.cancel_idempotency_key = ?
-                   AND recovery.cancel_requested_by = ?
-              )`
-        )
-        .bind(
-          now,
-          now,
-          recoveryOperationId,
-          recoveryOperationId,
-          environmentId,
-          idempotencyKey,
-          requestedById
-        ),
+        .bind(now, now, recoveryOperationId, recoveryOperationId, environmentId, idempotencyKey),
       this.audit(
         recoveryOperationId,
         environmentId,
@@ -1513,44 +1830,40 @@ export class TenantDisasterRecoveryService {
     environmentId: string,
     recoveryOperationId: string
   ): Promise<ControlTenantDisasterRecoveryLookupWork> {
-    const row = await this.db
-      .prepare(
-        `SELECT * FROM control_tenant_disaster_recovery_operations
-          WHERE environment_id = ? AND operation_id = ?`
-      )
-      .bind(environmentId, recoveryOperationId)
-      .first<RecoveryRow>();
+    const row = await this.readRow(environmentId, recoveryOperationId);
+    if (!row || row.state !== 'reprojecting_lookup') {
+      throw new Error('control_tenant_dr_lookup_work_unavailable');
+    }
+    const cursor = parseDisasterRecoveryCursor(row.lookup_reprojection_cursor_json);
     if (
-      !row ||
-      row.recovery_state !== 'reprojecting_lookup' ||
-      !row.lookup_reprojection_registry_digest ||
-      !SHA256.test(row.lookup_reprojection_registry_digest) ||
-      !row.lookup_reprojection_shard_count ||
-      row.lookup_reprojection_shard_count < 1 ||
-      !row.lookup_reprojection_lease_owner ||
-      !row.lookup_reprojection_lease_expires_at
+      !cursor.registryDigest ||
+      !SHA256.test(cursor.registryDigest) ||
+      !cursor.lookupShardCount ||
+      cursor.lookupShardCount < 1 ||
+      !cursor.leaseOwner ||
+      !cursor.leaseExpiresAt
     ) {
       throw new Error('control_tenant_dr_lookup_work_unavailable');
     }
-    const targets = (await this.targets(environmentId, recoveryOperationId)).map(target);
+    const targets = parseTargetsJson(row.targets_json).map(target);
     return {
       operationId: row.operation_id,
       environmentId: row.environment_id,
       tenantId: row.tenant_id,
-      pinnedRouteGeneration: Number(row.pinned_route_generation),
-      registryDigest: row.lookup_reprojection_registry_digest,
-      lookupShardCount: Number(row.lookup_reprojection_shard_count),
-      ownerId: row.lookup_reprojection_lease_owner,
-      fencingToken: Number(row.lookup_reprojection_fencing_token),
-      leaseExpiresAt: Number(row.lookup_reprojection_lease_expires_at),
+      pinnedRouteGeneration: Number(row.previous_route_generation),
+      registryDigest: cursor.registryDigest,
+      lookupShardCount: Number(cursor.lookupShardCount),
+      ownerId: cursor.leaseOwner,
+      fencingToken: Number(cursor.fencingToken ?? 0),
+      leaseExpiresAt: Number(cursor.leaseExpiresAt),
       progress: {
-        stage: row.lookup_reprojection_stage,
-        targetIndex: Number(row.lookup_reprojection_target_index),
-        afterCreatedAt: Number(row.lookup_reprojection_after_created_at),
-        afterId: row.lookup_reprojection_after_id,
-        afterRowId: Number(row.lookup_reprojection_after_row_id),
-        projectedRows: Number(row.lookup_reprojection_projected_rows),
-        verifiedRows: Number(row.lookup_reprojection_verified_rows),
+        stage: resolveLogicalLookupStage(row, cursor),
+        targetIndex: Number(cursor.targetIndex ?? 0),
+        afterCreatedAt: Number(cursor.afterCreatedAt ?? 0),
+        afterId: cursor.afterId ?? '',
+        afterRowId: Number(cursor.afterRowId ?? 0),
+        projectedRows: Number(row.lookup_projected_row_count),
+        verifiedRows: Number(cursor.verifiedRows ?? rowExpectedCount(row)),
         registryDigestPinned: true,
       },
       targets,
@@ -1563,61 +1876,46 @@ export class TenantDisasterRecoveryService {
     return result;
   }
 
-  private async commandIdempotency(environmentId: string, recoveryOperationId: string) {
-    const row = await this.db
-      .prepare(
-        `SELECT recovery_state, restore_reference_digest, restored_at, restore_confirmed_by,
-                restore_idempotency_key, reactivation_requested_by,
-                reactivation_idempotency_key, cancel_requested_by, cancel_idempotency_key
-           FROM control_tenant_disaster_recovery_operations
-          WHERE environment_id = ? AND operation_id = ?`
-      )
-      .bind(environmentId, recoveryOperationId)
-      .first<RecoveryCommandIdempotencyRow>();
-    if (!row) throw new Error('control_tenant_dr_operation_not_found');
-    return row;
-  }
-
-  private async targets(environmentId: string, recoveryOperationId: string) {
-    const result = await this.db
-      .prepare(
-        `SELECT shard_id, data_role, residency_partition, assignment_generation,
-                shard_generation, binding_ref, provider_database_id, migration_stream_id,
-                release_id, manifest_digest, restore_confirmed_at, migration_verified_at,
-                lookup_reprojected_at, binding_smoke_verified_at
-           FROM control_tenant_disaster_recovery_targets
-          WHERE environment_id = ? AND operation_id = ?
-          ORDER BY data_role, residency_partition, shard_id`
-      )
-      .bind(environmentId, recoveryOperationId)
-      .all<TargetRow>();
-    return result.results;
-  }
-
   private async expectedBindingTargets(
     environmentId: string,
-    recoveryOperationId: string
+    targets: readonly TargetRow[]
   ): Promise<RecoveryBindingTargetRow[]> {
-    const result = await this.db
+    const services = await this.db
       .prepare(
-        `SELECT inventory.worker_script_name, target.shard_id, target.binding_ref,
-                target.data_role, target.residency_partition,
-                target.shard_generation AS migration_generation,
-                target.provider_database_id
-           FROM control_tenant_disaster_recovery_targets target
-           JOIN control_worker_required_data_roles required
-             ON required.environment_id = target.environment_id
-            AND required.data_role = target.data_role
-           JOIN control_desired_worker_inventory inventory
-             ON inventory.environment_id = required.environment_id
-            AND inventory.worker_script_name = required.worker_script_name
-            AND inventory.status = 'active'
-          WHERE target.environment_id = ? AND target.operation_id = ?
-          ORDER BY inventory.worker_script_name, target.binding_ref`
+        `SELECT service_name, requires_tenant_core_default,
+                requires_tenant_core_users, requires_tenant_pii
+           FROM control_service_inventory
+          WHERE environment_id = ?
+            AND record_kind = 'service'
+            AND status = 'active'
+            AND service_name IS NOT NULL
+          ORDER BY service_name`
       )
-      .bind(environmentId, recoveryOperationId)
-      .all<RecoveryBindingTargetRow>();
-    return result.results;
+      .bind(environmentId)
+      .all<ServiceInventoryRow>();
+
+    const pairs: RecoveryBindingTargetRow[] = [];
+    for (const service of services.results) {
+      for (const recoveryTarget of targets) {
+        if (serviceRequiresDataRole(service, recoveryTarget.data_role)) {
+          pairs.push({
+            service_name: service.service_name,
+            shard_id: recoveryTarget.shard_id,
+            binding_ref: recoveryTarget.binding_ref,
+            data_role: recoveryTarget.data_role,
+            residency_partition: recoveryTarget.residency_partition,
+            migration_generation: Number(recoveryTarget.shard_generation),
+            provider_database_id: recoveryTarget.provider_database_id,
+          });
+        }
+      }
+    }
+    pairs.sort(
+      (left, right) =>
+        left.service_name.localeCompare(right.service_name) ||
+        left.binding_ref.localeCompare(right.binding_ref)
+    );
+    return pairs;
   }
 
   private async assertBindingSmokeComplete(
@@ -1628,45 +1926,59 @@ export class TenantDisasterRecoveryService {
     if (expected.length === 0) throw new Error('control_tenant_dr_binding_targets_missing');
     const actual = await this.db
       .prepare(
-        `SELECT worker_script_name, shard_id, binding_ref, data_role, residency_partition,
-                migration_generation, provider_database_id, state
-           FROM control_worker_binding_reconciliations
+        `SELECT service_name, subject_id, binding_ref, secondary_key,
+                observed_resource_id, status, payload_json
+           FROM control_operation_targets
           WHERE environment_id = ? AND operation_id = ?
-          ORDER BY worker_script_name, binding_ref`
+            AND target_kind = 'service_binding_reconciliation'
+          ORDER BY service_name, binding_ref`
       )
       .bind(environmentId, recoveryOperationId)
-      .all<RecoveryBindingTargetRow>();
+      .all<OperationBindingTargetRow>();
     if (actual.results.length !== expected.length) {
       throw new Error('control_tenant_dr_binding_smoke_incomplete');
     }
     for (let index = 0; index < expected.length; index += 1) {
       const left = actual.results[index];
       const right = expected[index];
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(left?.payload_json ?? '{}') as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch {
+        payload = {};
+      }
+      const residencyPartition = payload.residencyPartition ?? payload.residency_partition ?? null;
+      const migrationGeneration = Number(
+        payload.migrationGeneration ?? payload.migration_generation ?? -1
+      );
       if (
         !left ||
         !right ||
-        left.worker_script_name !== right.worker_script_name ||
-        left.shard_id !== right.shard_id ||
+        left.service_name !== right.service_name ||
+        left.subject_id !== right.shard_id ||
         left.binding_ref !== right.binding_ref ||
-        left.data_role !== right.data_role ||
-        left.residency_partition !== right.residency_partition ||
-        Number(left.migration_generation) !== Number(right.migration_generation) ||
-        left.provider_database_id !== right.provider_database_id
+        left.secondary_key !== right.data_role ||
+        residencyPartition !== right.residency_partition ||
+        migrationGeneration !== Number(right.migration_generation) ||
+        left.observed_resource_id !== right.provider_database_id
       ) {
         throw new Error('control_tenant_dr_binding_target_mismatch');
       }
-      if (left.state !== 'succeeded') {
+      if (left.status !== 'succeeded') {
         throw new Error('control_tenant_dr_binding_smoke_incomplete');
       }
     }
     const steps = await this.db
       .prepare(
-        `SELECT step_key, status
-           FROM control_operation_steps
-          WHERE operation_id = ? AND step_key IN (
-            'reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings'
-          )
-          ORDER BY step_key`
+        `SELECT target_key AS step_key, status
+           FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'step'
+            AND target_key IN ('reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings')
+          ORDER BY target_key`
       )
       .bind(recoveryOperationId)
       .all<{ step_key: string; status: string }>();
@@ -1678,10 +1990,11 @@ export class TenantDisasterRecoveryService {
   private startStep(recoveryOperationId: string, stepKey: string, now: number) {
     return this.db
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', attempt_count = attempt_count + 1,
                 started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ? AND step_key = ? AND status IN ('queued', 'waiting_retry', 'blocked')`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
+            AND status IN ('queued', 'waiting_retry', 'blocked')`
       )
       .bind(now, now, recoveryOperationId, stepKey);
   }
@@ -1689,13 +2002,14 @@ export class TenantDisasterRecoveryService {
   private completeStep(recoveryOperationId: string, stepKey: string, now: number) {
     return this.db
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'succeeded',
                 progress_current = CASE
                   WHEN progress_total IS NULL THEN progress_current ELSE progress_total
                 END,
                 completed_at = ?, updated_at = ?
-          WHERE operation_id = ? AND step_key = ? AND status = 'running'`
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key = ?
+            AND status = 'running'`
       )
       .bind(now, now, recoveryOperationId, stepKey);
   }
@@ -1712,10 +2026,11 @@ export class TenantDisasterRecoveryService {
   ) {
     return this.db
       .prepare(
-        `INSERT OR IGNORE INTO control_audit_events (
+        `INSERT INTO control_audit_events (
            event_id, environment_id, operation_id, event_type, actor_type, actor_id,
            resource_kind, resource_id, outcome, redacted_payload_json, created_at
-         ) VALUES (?, ?, ?, ?, 'admin', ?, 'tenant', ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, 'admin', ?, 'tenant', ?, ?, ?, ?)
+         ON CONFLICT (event_id) DO NOTHING`
       )
       .bind(
         `audit:${recoveryOperationId}:${eventType}`,
@@ -1729,4 +2044,8 @@ export class TenantDisasterRecoveryService {
         now
       );
   }
+}
+
+function rowExpectedCount(row: RecoveryRow): number {
+  return Number(row.lookup_expected_row_count ?? 0);
 }

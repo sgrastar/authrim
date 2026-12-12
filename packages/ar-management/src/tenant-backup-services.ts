@@ -145,10 +145,11 @@ export async function abortTenantBackupBoundary(
     throw new Error('backup_boundary_cleanup_clock');
   const database = requireDedicatedAdminDatabaseAdapter(env, 'tenant-backup');
   const inventory = await database.queryOne<{ chain_digest: string }>(
-    `SELECT p.chain_digest FROM tenant_backup_execution_inventories p
+    `SELECT p.digest_sha256 AS chain_digest FROM tenant_backup_operation_datasets p
     JOIN tenant_backup_operations o ON o.id=p.operation_id AND o.tenant_id=p.tenant_id
-    WHERE o.id=? AND o.tenant_id=? AND o.state='cancelling' AND o.lease_owner=?
-    AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=? AND p.state='sealed'`,
+    WHERE p.entry_kind='execution_inventory_head' AND o.id=? AND o.tenant_id=?
+    AND o.state='cancelling' AND o.lease_owner=? AND o.fencing_token=?
+    AND o.lease_expires_at>? AND o.updated_at<=? AND p.state='sealed'`,
     [
       context.lease.operationId,
       context.lease.tenantId,

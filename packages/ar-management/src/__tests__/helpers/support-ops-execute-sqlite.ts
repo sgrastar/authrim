@@ -164,7 +164,7 @@ export async function createExecuteFixture(sessionCount = 1, targetCount = 1) {
       .run(`subject-${user}`, TENANT);
     core.db
       .prepare(
-        "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,?,1,1)"
+        "INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,created_at,updated_at) VALUES(?,?,'user','active',?,?,1,1)"
       )
       .run(`account-${user}`, TENANT, user, `subject-${user}`);
     const storage = new ReceiptStorage();
@@ -180,17 +180,21 @@ export async function createExecuteFixture(sessionCount = 1, targetCount = 1) {
         Date.now() + 1000000
       );
   }
+  const cohortTargets = [...receipts.keys()]
+    .sort()
+    .map((user) => ({ target_id: user, block_reason: null }));
   core.db
     .prepare(
-      `INSERT INTO support_operation_cohorts(id,tenant_id,resource,intended_action,selector_json,selector_hash,matched_count,actionable_count,risk_json,created_by,expires_at,created_at) VALUES('cohort-1',?,'User','suspend','{}','hash',?,?,'{}','requester',?,?)`
+      `INSERT INTO support_operation_cohorts(id,tenant_id,resource,intended_action,selector_json,selector_hash,matched_count,actionable_count,targets_json,risk_json,created_by,expires_at,created_at) VALUES('cohort-1',?,'User','suspend','{}','hash',?,?,?,'{}','requester',?,?)`
     )
-    .run(TENANT, targetCount, targetCount, Date.now() + 1000000, Date.now());
-  for (const user of receipts.keys())
-    core.db
-      .prepare(
-        "INSERT INTO support_operation_cohort_targets(id,cohort_id,tenant_id,resource,target_id,created_at) VALUES(?,'cohort-1',?,'User',?,?)"
-      )
-      .run(`target-${user}`, TENANT, user, Date.now());
+    .run(
+      TENANT,
+      targetCount,
+      targetCount,
+      JSON.stringify(cohortTargets),
+      Date.now() + 1000000,
+      Date.now()
+    );
   core.db
     .prepare(
       "INSERT INTO support_operation_actions(id,tenant_id,cohort_id,resource,action,status,reason,result_summary_json,requested_by,created_at,updated_at) VALUES('action-1',?,'cohort-1','User','suspend','running','test',?,'requester',?,?)"

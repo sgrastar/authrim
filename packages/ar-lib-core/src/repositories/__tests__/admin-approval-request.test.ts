@@ -18,7 +18,6 @@ let grantRepo: ElevationGrantRepository;
 beforeEach(() => {
   adapter = new MockDatabaseAdapter();
   adapter.initTable('approval_requests');
-  adapter.initTable('approval_request_approvals');
   adapter.initTable('elevation_grants');
   requestRepo = new ApprovalRequestRepository(adapter);
   approvalRepo = new ApprovalRequestApprovalRepository(adapter);
@@ -119,14 +118,11 @@ describe('Approval / Elevation repositories', () => {
       transport_channel: 'email',
       decided_at: Date.now(),
     });
-    const updatedRequest = await requestRepo.updateApprovalRequestStatus(
-      request.id,
-      'partially_approved'
-    );
+    const recomputedRequest = await requestRepo.recomputeApprovalRequestStatus(request.id);
 
     expect(updatedStep?.status).toBe('approved');
     expect(updatedStep?.method).toBe('ciba');
-    expect(updatedRequest?.status).toBe('partially_approved');
+    expect(recomputedRequest?.status).toBe('partially_approved');
     const requestApprovals = await approvalRepo.listApprovalsForRequest(request.id);
     expect(requestApprovals).toHaveLength(2);
   });

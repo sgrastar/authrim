@@ -464,9 +464,9 @@ describe('Phase 0c Mail OTP live runner', () => {
     const source = await import('node:fs/promises').then(({ readFile }) =>
       readFile(new URL('./phase0c-mail-otp-live.ts', import.meta.url), 'utf8')
     );
-    expect(source).toContain("instr(value_json, '\"${input.runId}-') = 1");
-    expect(source).toContain("substr(value_json, -length('@test.authrim.internal\"'))");
-    expect(source).not.toContain('value_json LIKE \'"${input.runId}');
+    expect(source).toContain("instr(email, '${input.runId}-') = 1");
+    expect(source).toContain("substr(email, -length('@test.authrim.internal'))");
+    expect(source).not.toContain("email LIKE '${input.runId}");
   });
 
   it('builds a deterministic run id and an allowlisted child environment', () => {

@@ -1,5 +1,11 @@
 import type { D1Database, D1DatabaseSession, D1Result } from '@cloudflare/workers-types';
 import { derivePluginInstallationId } from '@authrim/ar-lib-core';
+import {
+  parseCredentialSlots,
+  parseJsonArray,
+  type StoredCredentialSlot,
+  type StoredRolloutResult,
+} from './schema-json';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_PLUGIN_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/u;
@@ -90,6 +96,7 @@ interface ManifestRow {
   code_object_key: string;
   state: string;
   release_state: string;
+  credential_slots_json: string;
 }
 
 interface InstallationRow {
@@ -101,15 +108,16 @@ interface InstallationRow {
   state: string;
   config_version: number | string;
   pending_activation_request_id: string | null;
+  pinned_version_digest: string | null;
+  pinned_activated_at: number | string | null;
 }
 
-interface ArtifactRow {
-  artifact_id: string;
+interface PinnedReleaseRow {
   version_digest: string;
   code_sha256: string;
   code_object_key: string;
-  state: string;
   release_state: string;
+  credential_slots_json: string;
 }
 
 interface ManifestCatalogRow {
@@ -120,9 +128,8 @@ interface ManifestCatalogRow {
   updated_at: number | string;
 }
 
-interface CredentialSlotRow {
+interface ConfigRow {
   config_key: string;
-  required: number | string;
   destination_host: string;
   injection_kind: string;
   injection_name: string;
@@ -141,6 +148,7 @@ interface RolloutOperationRow {
   lease_fence: number | string;
   lease_until: number | string | null;
   last_error_code: string | null;
+  results_json: string;
 }
 
 interface RolloutCandidateRow {
@@ -221,11 +229,6 @@ function integer(value: number | string): number {
   return parsed;
 }
 
-async function sha256(value: string): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
-}
-
 function assertBatch(results: D1Result<unknown>[], expected: number): void {
   if (
     results.length !== expected ||
@@ -267,21 +270,22 @@ export class D1DynamicPluginInstallationStore {
     try {
       await session
         .prepare(
-          `INSERT INTO plugin_runner_installations (
-             installation_id, tenant_id, plugin_id, backend_kind, script_name,
+          `INSERT INTO plugin_installations (
+             installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
              state, config_version, platform_concurrency_cap,
              platform_rate_per_minute, pending_activation_request_id, created_at, updated_at
-           ) VALUES (?, ?, ?, 'dynamic_worker', ?, 'disabled', 1, 4, 60, ?, ?, ?)
+           ) VALUES (?, 'installation', ?, ?, 'dynamic_worker', ?, 'disabled', 1, 4, 60, ?, ?, ?)
            ON CONFLICT(installation_id) DO UPDATE SET
              pending_activation_request_id = excluded.pending_activation_request_id,
              updated_at = excluded.updated_at
-           WHERE plugin_runner_installations.tenant_id = excluded.tenant_id
-             AND plugin_runner_installations.plugin_id = excluded.plugin_id
-             AND plugin_runner_installations.backend_kind = 'dynamic_worker'
-             AND plugin_runner_installations.script_name = excluded.script_name
-             AND plugin_runner_installations.state = 'disabled'
-             AND (plugin_runner_installations.pending_activation_request_id IS NULL OR
-                  plugin_runner_installations.pending_activation_request_id =
+           WHERE plugin_installations.record_kind = 'installation'
+             AND plugin_installations.tenant_id = excluded.tenant_id
+             AND plugin_installations.plugin_id = excluded.plugin_id
+             AND plugin_installations.backend_kind = 'dynamic_worker'
+             AND plugin_installations.script_name = excluded.script_name
+             AND plugin_installations.state = 'disabled'
+             AND (plugin_installations.pending_activation_request_id IS NULL OR
+                  plugin_installations.pending_activation_request_id =
                     excluded.pending_activation_request_id)`
         )
         .bind(
@@ -338,11 +342,11 @@ export class D1DynamicPluginInstallationStore {
         const now = this.timestamp();
         await session
           .prepare(
-            `INSERT INTO plugin_runner_installations (
-               installation_id, tenant_id, plugin_id, backend_kind, script_name,
+            `INSERT INTO plugin_installations (
+               installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
                state, config_version, platform_concurrency_cap,
                platform_rate_per_minute, pending_activation_request_id, created_at, updated_at
-             ) VALUES (?, ?, ?, 'dynamic_worker', ?, 'disabled', 1, 4, 60, NULL, ?, ?)`
+             ) VALUES (?, 'installation', ?, ?, 'dynamic_worker', ?, 'disabled', 1, 4, 60, NULL, ?, ?)`
           )
           .bind(installationId, input.tenantId, input.pluginId, input.pluginId, now, now)
           .run();
@@ -352,24 +356,25 @@ export class D1DynamicPluginInstallationStore {
       await session.batch([
         session
           .prepare(
-            `UPDATE plugin_runner_installations
-                  SET state = 'disabled', pending_activation_request_id = NULL, updated_at = ?
-                WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
-                  AND backend_kind = 'dynamic_worker'`
+            `UPDATE plugin_installations
+                SET state = 'disabled', pending_activation_request_id = NULL, updated_at = ?
+              WHERE installation_id = ? AND record_kind = 'installation'
+                AND tenant_id = ? AND plugin_id = ?
+                AND backend_kind = 'dynamic_worker'`
           )
           .bind(now, installationId, input.tenantId, input.pluginId),
         session
           .prepare(
-            `UPDATE plugin_runner_dynamic_worker_resources
-                  SET state = 'disabled', updated_at = ?
-                WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
-                  AND state = 'active'`
+            `UPDATE plugin_resources
+                SET state = 'disabled', updated_at = ?
+              WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
+                AND state = 'active'`
           )
           .bind(now, installationId, input.tenantId, input.pluginId),
       ]);
       const activeResources = await session
         .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_runner_dynamic_worker_resources
+          `SELECT COUNT(*) AS count FROM plugin_resources
             WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ? AND state = 'active'`
         )
         .bind(installationId, input.tenantId, input.pluginId)
@@ -394,78 +399,91 @@ export class D1DynamicPluginInstallationStore {
     if (!manifest || manifest.state !== 'active' || manifest.release_state !== 'published') {
       throw new Error('plugin_dynamic_installation_version_unavailable');
     }
-    const activeArtifact = existing ? await this.activeArtifact(session, installationId) : null;
-    if (activeArtifact && activeArtifact.release_state !== 'published') {
+    const pinnedRelease = existing ? await this.pinnedRelease(session, existing) : null;
+    if (existing?.pinned_version_digest && (!pinnedRelease || pinnedRelease.release_state !== 'published')) {
       throw new Error('plugin_dynamic_installation_pinned_version_revoked');
     }
-    if (existing) {
-      await this.assertRequiredCredentials(
-        session,
-        existing,
-        activeArtifact?.version_digest ?? manifest.active_version_digest
+    const targetSlots = parseCredentialSlots(
+      pinnedRelease ? pinnedRelease.credential_slots_json : manifest.credential_slots_json,
+      existing
+        ? 'plugin_dynamic_credential_policy_invalid'
+        : 'plugin_dynamic_installation_credential_policy_invalid'
+    );
+    if (targetSlots.length > 16) {
+      throw new Error(
+        existing
+          ? 'plugin_dynamic_credential_policy_invalid'
+          : 'plugin_dynamic_installation_credential_policy_invalid'
       );
-    } else if (
-      (await this.requiredCredentialCount(
-        session,
-        input.pluginId,
-        manifest.active_version_digest
-      )) > 0
-    ) {
+    }
+    if (existing) {
+      await this.assertRequiredCredentials(session, existing, targetSlots);
+    } else if (targetSlots.some((slot) => Number(slot.required) === 1)) {
       throw new Error('plugin_dynamic_installation_credentials_missing');
     }
 
     const now = this.timestamp();
+    const manifestGuard = pinnedRelease
+      ? `EXISTS (
+           SELECT 1 FROM plugin_releases r
+            WHERE r.plugin_id = ? AND r.version_digest = ? AND r.state = 'published'
+         )`
+      : `EXISTS (
+           SELECT 1 FROM plugin_releases r
+            WHERE r.plugin_id = ? AND r.version_digest = ?
+              AND r.state = 'published' AND r.manifest_state = 'active'
+         )`;
+    const targetDigest = pinnedRelease
+      ? pinnedRelease.version_digest
+      : manifest.active_version_digest;
     const statements = [
       session
         .prepare(
-          `INSERT INTO plugin_runner_installations (
-             installation_id, tenant_id, plugin_id, backend_kind, script_name,
+          `INSERT INTO plugin_installations (
+             installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
              state, config_version, platform_concurrency_cap,
-             platform_rate_per_minute, pending_activation_request_id, created_at, updated_at
-           ) VALUES (?, ?, ?, 'dynamic_worker', ?, 'enabled', 1, 4, 60, NULL, ?, ?)
+             platform_rate_per_minute, pending_activation_request_id,
+             pinned_version_digest, pinned_activated_at, created_at, updated_at
+           )
+           SELECT ?, 'installation', ?, ?, 'dynamic_worker', ?, 'enabled', 1, 4, 60, NULL,
+                  ?, ?, ?, ?
+            WHERE ${manifestGuard}
            ON CONFLICT(installation_id) DO UPDATE SET
-             state = 'enabled', pending_activation_request_id = NULL,
+             state = 'enabled',
+             pending_activation_request_id = NULL,
+             pinned_version_digest = COALESCE(
+               plugin_installations.pinned_version_digest,
+               excluded.pinned_version_digest
+             ),
+             pinned_activated_at = COALESCE(
+               plugin_installations.pinned_activated_at,
+               excluded.pinned_activated_at
+             ),
              updated_at = excluded.updated_at
-           WHERE plugin_runner_installations.tenant_id = excluded.tenant_id
-             AND plugin_runner_installations.plugin_id = excluded.plugin_id
-             AND plugin_runner_installations.backend_kind = 'dynamic_worker'
-             AND plugin_runner_installations.script_name = excluded.script_name
-             AND ((? IS NULL AND plugin_runner_installations.pending_activation_request_id IS NULL)
-               OR plugin_runner_installations.pending_activation_request_id = ?)`
+           WHERE plugin_installations.record_kind = 'installation'
+             AND plugin_installations.tenant_id = excluded.tenant_id
+             AND plugin_installations.plugin_id = excluded.plugin_id
+             AND plugin_installations.backend_kind = 'dynamic_worker'
+             AND plugin_installations.script_name = excluded.script_name
+             AND plugin_installations.state <> 'blocked'
+             AND ((? IS NULL AND plugin_installations.pending_activation_request_id IS NULL)
+               OR plugin_installations.pending_activation_request_id = ?)`
         )
         .bind(
           installationId,
           input.tenantId,
           input.pluginId,
           input.pluginId,
+          targetDigest,
           now,
           now,
+          now,
+          input.pluginId,
+          targetDigest,
           input.activationRequestId ?? null,
           input.activationRequestId ?? null
         ),
     ];
-    if (!activeArtifact) {
-      const artifactId = `plugin-artifact-v1-${await sha256(
-        JSON.stringify([installationId, manifest.active_version_digest])
-      )}`;
-      statements.push(
-        session
-          .prepare(
-            `INSERT INTO plugin_runner_dynamic_worker_artifacts (
-               artifact_id, installation_id, plugin_id, version_digest,
-               state, activated_at, updated_at
-             ) VALUES (?, ?, ?, ?, 'active', ?, ?)`
-          )
-          .bind(
-            artifactId,
-            installationId,
-            input.pluginId,
-            manifest.active_version_digest,
-            now,
-            now
-          )
-      );
-    }
     let batchError: unknown;
     try {
       assertBatch(await session.batch(statements), statements.length);
@@ -484,15 +502,14 @@ export class D1DynamicPluginInstallationStore {
   async listApproved(): Promise<ApprovedDynamicPlugin[]> {
     const rows = await primary(this.db)
       .prepare(
-        `SELECT manifest.plugin_id, release.capability_manifest_digest,
-                manifest.active_version_digest, release.policy_json, manifest.updated_at
-           FROM plugin_runner_dynamic_worker_manifests manifest
-           JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = manifest.plugin_id
-            AND release.version_digest = manifest.active_version_digest
-            AND release.state = 'published'
-          WHERE manifest.state = 'active'
-          ORDER BY manifest.plugin_id LIMIT 101`
+        `SELECT plugin_id,
+                capability_manifest_digest,
+                version_digest AS active_version_digest,
+                policy_json,
+                COALESCE(manifest_updated_at, updated_at) AS updated_at
+           FROM plugin_releases
+          WHERE manifest_state = 'active' AND state = 'published'
+          ORDER BY plugin_id LIMIT 101`
       )
       .bind()
       .all<ManifestCatalogRow>();
@@ -519,13 +536,13 @@ export class D1DynamicPluginInstallationStore {
     });
     const session = primary(this.db);
     const installation = await this.installation(session, tenantId, pluginId);
-    const artifact = installation ? await this.activeArtifact(session, installationId) : null;
+    const pinnedRelease = installation ? await this.pinnedRelease(session, installation) : null;
     const manifest = await this.activeManifest(session, pluginId);
-    const versionDigest =
+    const slotsRaw =
       installation?.state === 'enabled'
-        ? artifact?.version_digest
-        : manifest?.active_version_digest;
-    const slots = versionDigest ? await this.credentialSlots(session, pluginId, versionDigest) : [];
+        ? pinnedRelease?.credential_slots_json
+        : manifest?.credential_slots_json;
+    const slots = slotsRaw ? this.credentialSlots(slotsRaw) : [];
     if (
       installation &&
       !this.matches(installation, installationId, { tenantId, pluginId, enabled: false })
@@ -536,8 +553,10 @@ export class D1DynamicPluginInstallationStore {
     const configuredRows = installation
       ? await session
           .prepare(
-            `SELECT config_key FROM plugin_runner_encrypted_configs
-              WHERE installation_id = ? AND config_version = ? ORDER BY config_key LIMIT 17`
+            `SELECT config_key FROM plugin_encrypted_configs
+              WHERE installation_id = ? AND config_version = ?
+                AND record_kind = 'credential'
+              ORDER BY config_key LIMIT 17`
           )
           .bind(installationId, configVersion)
           .all<{ config_key: string }>()
@@ -561,7 +580,7 @@ export class D1DynamicPluginInstallationStore {
       missingRequiredFields: slots
         .filter((slot) => Number(slot.required) === 1 && !configured.has(slot.config_key))
         .map((slot) => slot.config_key),
-      pinnedVersionDigest: artifact?.version_digest ?? null,
+      pinnedVersionDigest: installation?.pinned_version_digest ?? null,
     };
   }
 
@@ -606,16 +625,14 @@ export class D1DynamicPluginInstallationStore {
     }
     const session = primary(this.db);
     const installation = await this.installation(session, tenantId, pluginId);
-    const artifact = installation
-      ? await this.activeArtifact(session, installation.installation_id)
-      : null;
+    const pinnedRelease = installation ? await this.pinnedRelease(session, installation) : null;
     const manifest = await this.activeManifest(session, pluginId);
-    const versionDigest =
+    const slotsRaw =
       installation?.state === 'enabled'
-        ? artifact?.version_digest
-        : manifest?.active_version_digest;
-    if (!versionDigest) throw new Error('plugin_dynamic_credentials_policy_mismatch');
-    const slots = await this.credentialSlots(session, pluginId, versionDigest);
+        ? pinnedRelease?.credential_slots_json
+        : manifest?.credential_slots_json;
+    if (!slotsRaw) throw new Error('plugin_dynamic_credentials_policy_mismatch');
+    const slots = this.credentialSlots(slotsRaw);
     const byKey = new Map(slots.map((slot) => [slot.config_key, slot]));
     const supplied = new Set(entries.map(([key]) => key));
     if (
@@ -653,11 +670,11 @@ export class D1DynamicPluginInstallationStore {
       purpose: 'dynamic-plugin',
     });
     const session = primary(this.db);
-    const [installation, manifest, active] = await Promise.all([
+    const [installation, manifest] = await Promise.all([
       this.installation(session, input.tenantId, input.pluginId),
       this.activeManifest(session, input.pluginId),
-      this.activeArtifact(session, installationId),
     ]);
+    const active = installation ? await this.pinnedRelease(session, installation) : null;
     if (
       !installation ||
       !this.matches(installation, installationId, input) ||
@@ -669,61 +686,40 @@ export class D1DynamicPluginInstallationStore {
     ) {
       throw new Error('plugin_dynamic_rollout_unavailable');
     }
-    // A rollout moves the pin only; it never changes whether the tenant has the plugin enabled.
     const keptState = installation.state === 'enabled' ? 'enabled' : 'disabled';
     if (active.version_digest === manifest.active_version_digest) {
       return this.reflectedResult(session, input, installationId, keptState);
     }
-    await this.assertRolloutCredentials(session, installation, manifest.active_version_digest);
+    const targetSlots = this.credentialSlots(manifest.credential_slots_json);
+    await this.assertRolloutCredentials(session, installation, targetSlots);
     const now = this.timestamp();
-    const artifactId = `plugin-artifact-v1-${await sha256(
-      JSON.stringify([installationId, manifest.active_version_digest])
-    )}`;
-    // The pin moves only while the installation still has the state this rollout read: a tenant
-    // that disabled (or otherwise changed) it in the meantime must keep its old pin. The same
-    // guard sits on every statement because a D1 batch commits even when one statement matches
-    // no row.
-    const stillInState = `EXISTS (
-              SELECT 1 FROM plugin_runner_installations
-               WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ? AND state = ?
-            )`;
-    const guard = [installationId, input.tenantId, input.pluginId, keptState];
     const statements = [
       session
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_artifacts
-              SET state = 'retired', activated_at = NULL, updated_at = ?
-            WHERE artifact_id = ? AND installation_id = ? AND state = 'active'
-              AND ${stillInState}`
-        )
-        .bind(now, active.artifact_id, installationId, ...guard),
-      session
-        .prepare(
-          `INSERT INTO plugin_runner_dynamic_worker_artifacts (
-             artifact_id, installation_id, plugin_id, version_digest,
-             state, activated_at, updated_at
-           ) SELECT ?, ?, ?, ?, 'active', ?, ?
-            WHERE ${stillInState}
-           ON CONFLICT(artifact_id) DO UPDATE SET
-             state = 'active', activated_at = excluded.activated_at,
-             updated_at = excluded.updated_at`
+          `UPDATE plugin_installations
+              SET pinned_version_digest = ?, pinned_activated_at = ?, updated_at = ?
+            WHERE installation_id = ? AND record_kind = 'installation'
+              AND tenant_id = ? AND plugin_id = ?
+              AND state = ?
+              AND pinned_version_digest = ?
+              AND EXISTS (
+                SELECT 1 FROM plugin_releases r
+                 WHERE r.plugin_id = ? AND r.version_digest = ?
+                   AND r.state = 'published' AND r.manifest_state = 'active'
+              )`
         )
         .bind(
-          artifactId,
-          installationId,
-          input.pluginId,
           manifest.active_version_digest,
           now,
           now,
-          ...guard
+          installationId,
+          input.tenantId,
+          input.pluginId,
+          keptState,
+          active.version_digest,
+          input.pluginId,
+          manifest.active_version_digest
         ),
-      session
-        .prepare(
-          `UPDATE plugin_runner_installations SET updated_at = ?
-            WHERE installation_id = ? AND tenant_id = ? AND plugin_id = ?
-              AND state = ?`
-        )
-        .bind(now, installationId, input.tenantId, input.pluginId, keptState),
     ];
     let batchError: unknown;
     try {
@@ -757,10 +753,11 @@ export class D1DynamicPluginInstallationStore {
       try {
         await session
           .prepare(
-            `INSERT OR IGNORE INTO plugin_runner_dynamic_worker_rollouts (
+            `INSERT INTO plugin_rollouts (
                operation_id, plugin_id, target_version_digest, state,
-               created_at, updated_at
-             ) VALUES (?, ?, ?, 'running', ?, ?)`
+               results_json, created_at, updated_at
+             ) VALUES (?, ?, ?, 'running', '[]', ?, ?)
+             ON CONFLICT(operation_id) DO NOTHING`
           )
           .bind(
             input.operationId,
@@ -791,7 +788,7 @@ export class D1DynamicPluginInstallationStore {
     ) {
       await session
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_rollouts
+          `UPDATE plugin_rollouts
               SET state = 'blocked', last_error_code = 'plugin_dynamic_rollout_target_changed',
                   lease_owner = NULL, lease_until = NULL, updated_at = ?
             WHERE operation_id = ? AND state = 'running'
@@ -806,7 +803,7 @@ export class D1DynamicPluginInstallationStore {
     const leaseOwner = `rollout-${crypto.randomUUID()}`;
     const lease = await session
       .prepare(
-        `UPDATE plugin_runner_dynamic_worker_rollouts
+        `UPDATE plugin_rollouts
             SET lease_owner = ?, lease_until = ?, lease_fence = lease_fence + 1,
                 updated_at = ?
           WHERE operation_id = ? AND state = 'running'
@@ -828,19 +825,23 @@ export class D1DynamicPluginInstallationStore {
 
     let processedThisBatch = 0;
     try {
+      const accumulatedResults = parseJsonArray<StoredRolloutResult>(
+        operation.results_json,
+        'plugin_dynamic_rollout_reflection_invalid'
+      );
+      const seenInstallations = new Set(accumulatedResults.map((entry) => entry.installation_id));
       const candidates = await session
         .prepare(
-          `SELECT installation.installation_id, installation.tenant_id
-             FROM plugin_runner_installations installation
-             JOIN plugin_runner_dynamic_worker_artifacts artifact
-               ON artifact.installation_id = installation.installation_id
-              AND artifact.plugin_id = installation.plugin_id AND artifact.state = 'active'
-            WHERE installation.plugin_id = ?
-              AND installation.backend_kind = 'dynamic_worker'
-              AND installation.state = 'enabled'
-              AND artifact.version_digest <> ?
-              AND (? IS NULL OR installation.installation_id > ?)
-            ORDER BY installation.installation_id
+          `SELECT installation_id, tenant_id
+             FROM plugin_installations
+            WHERE plugin_id = ?
+              AND record_kind = 'installation'
+              AND backend_kind = 'dynamic_worker'
+              AND state = 'enabled'
+              AND pinned_version_digest IS NOT NULL
+              AND pinned_version_digest <> ?
+              AND (? IS NULL OR installation_id > ?)
+            ORDER BY installation_id
             LIMIT ?`
         )
         .bind(
@@ -853,6 +854,9 @@ export class D1DynamicPluginInstallationStore {
         .all<RolloutCandidateRow>();
       const selected = candidates.results.slice(0, input.batchSize);
       for (const candidate of selected) {
+        if (seenInstallations.has(candidate.installation_id)) {
+          throw new Error('plugin_dynamic_installation_batch_failed');
+        }
         const currentManifest = await this.activeManifest(session, input.pluginId);
         if (
           !currentManifest ||
@@ -882,6 +886,15 @@ export class D1DynamicPluginInstallationStore {
           outcome = code === 'plugin_dynamic_rollout_credentials_required' ? 'blocked' : 'failed';
           errorCode = code;
         }
+        const resultTimestamp = this.timestamp();
+        accumulatedResults.push({
+          installation_id: candidate.installation_id,
+          tenant_id: candidate.tenant_id,
+          state: outcome,
+          error_code: errorCode,
+          updated_at: resultTimestamp,
+        });
+        seenInstallations.add(candidate.installation_id);
         const counter =
           outcome === 'succeeded'
             ? 'succeeded_count'
@@ -891,34 +904,24 @@ export class D1DynamicPluginInstallationStore {
         const results = await session.batch([
           session
             .prepare(
-              `INSERT INTO plugin_runner_dynamic_worker_rollout_results (
-                 operation_id, installation_id, tenant_id, state, error_code, updated_at
-               ) VALUES (?, ?, ?, ?, ?, ?)`
-            )
-            .bind(
-              input.operationId,
-              candidate.installation_id,
-              candidate.tenant_id,
-              outcome,
-              errorCode,
-              this.timestamp()
-            ),
-          session
-            .prepare(
-              `UPDATE plugin_runner_dynamic_worker_rollouts
-                  SET cursor_installation_id = ?, ${counter} = ${counter} + 1, updated_at = ?
+              `UPDATE plugin_rollouts
+                  SET cursor_installation_id = ?,
+                      ${counter} = ${counter} + 1,
+                      results_json = ?,
+                      updated_at = ?
                 WHERE operation_id = ? AND state = 'running'
                   AND lease_owner = ? AND lease_fence = ?`
             )
             .bind(
               candidate.installation_id,
+              JSON.stringify(accumulatedResults),
               this.timestamp(),
               input.operationId,
               leaseOwner,
               leaseFence
             ),
         ]);
-        assertBatch(results, 2);
+        assertBatch(results, 1);
         processedThisBatch += 1;
       }
       const hasMore = candidates.results.length > input.batchSize;
@@ -932,7 +935,7 @@ export class D1DynamicPluginInstallationStore {
           : 'completed';
       const finish = await session
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_rollouts
+          `UPDATE plugin_rollouts
               SET state = ?, lease_owner = NULL, lease_until = NULL, updated_at = ?
             WHERE operation_id = ? AND state = 'running'
               AND lease_owner = ? AND lease_fence = ?`
@@ -958,7 +961,7 @@ export class D1DynamicPluginInstallationStore {
           : 'plugin_dynamic_rollout_failed';
       await session
         .prepare(
-          `UPDATE plugin_runner_dynamic_worker_rollouts
+          `UPDATE plugin_rollouts
               SET state = CASE WHEN ? = 'plugin_dynamic_rollout_target_changed'
                                THEN 'blocked' ELSE state END,
                   lease_owner = NULL, lease_until = NULL, last_error_code = ?, updated_at = ?
@@ -984,8 +987,8 @@ export class D1DynamicPluginInstallationStore {
       .prepare(
         `SELECT operation_id, plugin_id, target_version_digest, state,
                 cursor_installation_id, succeeded_count, blocked_count, failed_count,
-                lease_owner, lease_fence, lease_until, last_error_code
-           FROM plugin_runner_dynamic_worker_rollouts
+                lease_owner, lease_fence, lease_until, last_error_code, results_json
+           FROM plugin_rollouts
           WHERE operation_id = ?`
       )
       .bind(operationId)
@@ -1031,9 +1034,10 @@ export class D1DynamicPluginInstallationStore {
     return session
       .prepare(
         `SELECT installation_id, tenant_id, plugin_id, backend_kind, script_name,
-                state, config_version, pending_activation_request_id
-           FROM plugin_runner_installations
-          WHERE tenant_id = ? AND plugin_id = ?`
+                state, config_version, pending_activation_request_id,
+                pinned_version_digest, pinned_activated_at
+           FROM plugin_installations
+          WHERE record_kind = 'installation' AND tenant_id = ? AND plugin_id = ?`
       )
       .bind(tenantId, pluginId)
       .first<InstallationRow>();
@@ -1042,50 +1046,41 @@ export class D1DynamicPluginInstallationStore {
   private activeManifest(session: D1DatabaseSession, pluginId: string) {
     return session
       .prepare(
-        `SELECT manifest.active_version_digest, release.code_sha256,
-                release.code_object_key, manifest.state, release.state AS release_state
-           FROM plugin_runner_dynamic_worker_manifests manifest
-           JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = manifest.plugin_id
-            AND release.version_digest = manifest.active_version_digest
-          WHERE manifest.plugin_id = ?`
+        `SELECT version_digest AS active_version_digest,
+                code_sha256,
+                code_object_key,
+                manifest_state AS state,
+                state AS release_state,
+                credential_slots_json
+           FROM plugin_releases
+          WHERE plugin_id = ? AND manifest_state IS NOT NULL`
       )
       .bind(pluginId)
       .first<ManifestRow>();
   }
 
-  private activeArtifact(session: D1DatabaseSession, installationId: string) {
+  private async pinnedRelease(
+    session: D1DatabaseSession,
+    installation: InstallationRow
+  ): Promise<PinnedReleaseRow | null> {
+    if (!installation.pinned_version_digest) return null;
     return session
       .prepare(
-        `SELECT artifact.artifact_id, artifact.version_digest, release.code_sha256,
-                release.code_object_key, artifact.state, release.state AS release_state
-           FROM plugin_runner_dynamic_worker_artifacts artifact
-           JOIN plugin_runner_dynamic_worker_releases release
-             ON release.plugin_id = artifact.plugin_id
-            AND release.version_digest = artifact.version_digest
-          WHERE artifact.installation_id = ? AND artifact.state = 'active'`
+        `SELECT version_digest, code_sha256, code_object_key,
+                state AS release_state, credential_slots_json
+           FROM plugin_releases
+          WHERE plugin_id = ? AND version_digest = ?`
       )
-      .bind(installationId)
-      .first<ArtifactRow>();
+      .bind(installation.plugin_id, installation.pinned_version_digest)
+      .first<PinnedReleaseRow>();
   }
 
-  private async credentialSlots(
-    session: D1DatabaseSession,
-    pluginId: string,
-    versionDigest: string
-  ): Promise<CredentialSlotRow[]> {
-    const rows = await session
-      .prepare(
-        `SELECT config_key, required, destination_host, injection_kind, injection_name
-           FROM plugin_runner_dynamic_worker_credential_slots
-          WHERE plugin_id = ? AND version_digest = ? ORDER BY config_key LIMIT 17`
-      )
-      .bind(pluginId, versionDigest)
-      .all<CredentialSlotRow>();
-    if (rows.results.length > 16) {
+  private credentialSlots(raw: string): StoredCredentialSlot[] {
+    const slots = parseCredentialSlots(raw, 'plugin_dynamic_credential_policy_invalid');
+    if (slots.length > 16) {
       throw new Error('plugin_dynamic_credential_policy_invalid');
     }
-    return rows.results;
+    return slots;
   }
 
   private catalogEntry(row: ManifestCatalogRow): ApprovedDynamicPlugin {
@@ -1205,31 +1200,30 @@ export class D1DynamicPluginInstallationStore {
   private async assertRequiredCredentials(
     session: D1DatabaseSession,
     installation: InstallationRow,
-    versionDigest: string
+    slots: readonly StoredCredentialSlot[]
   ): Promise<void> {
-    const row = await session
+    const requiredSlots = slots.filter((slot) => Number(slot.required) === 1);
+    if (requiredSlots.length === 0) return;
+    const rows = await session
       .prepare(
-        `SELECT COUNT(*) AS missing_count
-          FROM plugin_runner_dynamic_worker_credential_slots slot
-          WHERE slot.plugin_id = ? AND slot.version_digest = ? AND slot.required = 1
-            AND NOT EXISTS (
-              SELECT 1 FROM plugin_runner_encrypted_configs config
-               WHERE config.installation_id = ?
-                 AND config.config_key = slot.config_key
-                 AND config.config_version = ?
-                 AND config.destination_host = slot.destination_host
-                 AND config.injection_kind = slot.injection_kind
-                 AND lower(config.injection_name) = lower(slot.injection_name)
-            )`
+        `SELECT config_key, destination_host, injection_kind, injection_name
+           FROM plugin_encrypted_configs
+          WHERE installation_id = ? AND config_version = ?
+            AND record_kind = 'credential'`
       )
-      .bind(
-        installation.plugin_id,
-        versionDigest,
-        installation.installation_id,
-        integer(installation.config_version)
-      )
-      .first<{ missing_count: number | string }>();
-    if (!row || Number(row.missing_count) !== 0) {
+      .bind(installation.installation_id, integer(installation.config_version))
+      .all<ConfigRow>();
+    const byKey = new Map(rows.results.map((row) => [row.config_key, row]));
+    const missing = requiredSlots.some((slot) => {
+      const config = byKey.get(slot.config_key);
+      return (
+        !config ||
+        config.destination_host !== slot.destination_host ||
+        config.injection_kind !== slot.injection_kind ||
+        config.injection_name.toLowerCase() !== slot.injection_name.toLowerCase()
+      );
+    });
+    if (missing) {
       throw new Error('plugin_dynamic_installation_credentials_missing');
     }
   }
@@ -1237,57 +1231,31 @@ export class D1DynamicPluginInstallationStore {
   private async assertRolloutCredentials(
     session: D1DatabaseSession,
     installation: InstallationRow,
-    targetVersionDigest: string
+    slots: readonly StoredCredentialSlot[]
   ): Promise<void> {
-    const row = await session
+    if (slots.length === 0) return;
+    const rows = await session
       .prepare(
-        `SELECT COUNT(*) AS mismatch_count
-           FROM plugin_runner_dynamic_worker_credential_slots slot
-           LEFT JOIN plugin_runner_encrypted_configs config
-             ON config.installation_id = ?
-            AND config.config_version = ?
-            AND config.config_key = slot.config_key
-          WHERE slot.plugin_id = ? AND slot.version_digest = ?
-            AND (
-              (slot.required = 1 AND config.config_key IS NULL)
-              OR (config.config_key IS NOT NULL AND (
-                config.destination_host <> slot.destination_host
-                OR config.injection_kind <> slot.injection_kind
-                OR lower(config.injection_name) <> lower(slot.injection_name)
-              ))
-            )`
+        `SELECT config_key, destination_host, injection_kind, injection_name
+           FROM plugin_encrypted_configs
+          WHERE installation_id = ? AND config_version = ?
+            AND record_kind = 'credential'`
       )
-      .bind(
-        installation.installation_id,
-        integer(installation.config_version),
-        installation.plugin_id,
-        targetVersionDigest
-      )
-      .first<{ mismatch_count: number | string }>();
-    const count = Number(row?.mismatch_count);
-    if (!Number.isSafeInteger(count) || count !== 0) {
+      .bind(installation.installation_id, integer(installation.config_version))
+      .all<ConfigRow>();
+    const byKey = new Map(rows.results.map((row) => [row.config_key, row]));
+    const mismatch = slots.some((slot) => {
+      const config = byKey.get(slot.config_key);
+      if (!config) return Number(slot.required) === 1;
+      return (
+        config.destination_host !== slot.destination_host ||
+        config.injection_kind !== slot.injection_kind ||
+        config.injection_name.toLowerCase() !== slot.injection_name.toLowerCase()
+      );
+    });
+    if (mismatch) {
       throw new Error('plugin_dynamic_rollout_credentials_required');
     }
-  }
-
-  private async requiredCredentialCount(
-    session: D1DatabaseSession,
-    pluginId: string,
-    versionDigest: string
-  ): Promise<number> {
-    const row = await session
-      .prepare(
-        `SELECT COUNT(*) AS required_count
-           FROM plugin_runner_dynamic_worker_credential_slots
-          WHERE plugin_id = ? AND version_digest = ? AND required = 1`
-      )
-      .bind(pluginId, versionDigest)
-      .first<{ required_count: number | string }>();
-    const count = Number(row?.required_count);
-    if (!Number.isSafeInteger(count) || count < 0 || count > 16) {
-      throw new Error('plugin_dynamic_installation_credential_policy_invalid');
-    }
-    return count;
   }
 
   private async reflectedResult(
@@ -1296,10 +1264,8 @@ export class D1DynamicPluginInstallationStore {
     installationId: string,
     state: 'enabled' | 'disabled'
   ): Promise<DynamicPluginInstallationResult> {
-    const [installation, artifact] = await Promise.all([
-      this.installation(session, input.tenantId, input.pluginId),
-      this.activeArtifact(session, installationId),
-    ]);
+    const installation = await this.installation(session, input.tenantId, input.pluginId);
+    const pinnedRelease = installation ? await this.pinnedRelease(session, installation) : null;
     if (
       !installation ||
       !this.matches(installation, installationId, input) ||
@@ -1308,7 +1274,12 @@ export class D1DynamicPluginInstallationStore {
     ) {
       throw new Error('plugin_dynamic_installation_reflection_invalid');
     }
-    if (state === 'enabled' && (!artifact || artifact.release_state !== 'published')) {
+    if (
+      state === 'enabled' &&
+      (!installation.pinned_version_digest ||
+        !pinnedRelease ||
+        pinnedRelease.release_state !== 'published')
+    ) {
       throw new Error('plugin_dynamic_installation_reflection_invalid');
     }
     return {
@@ -1317,7 +1288,7 @@ export class D1DynamicPluginInstallationStore {
       pluginId: input.pluginId,
       state,
       configVersion: integer(installation.config_version),
-      pinnedVersionDigest: artifact?.version_digest ?? null,
+      pinnedVersionDigest: installation.pinned_version_digest ?? null,
     };
   }
 }

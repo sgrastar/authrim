@@ -151,7 +151,7 @@ describe('scheduled bridge token refresh', () => {
       cursor: 'tenant-c',
     });
     expect(mockAdminAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO admin_external_token_refresh_runs'),
+      expect.stringContaining('INSERT INTO admin_jobs'),
       expect.arrayContaining(['scheduled'])
     );
   });
@@ -269,7 +269,7 @@ describe('scheduled bridge token refresh', () => {
       })
     );
     expect(mockAdminAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('detail_object_catalog_id = ?'),
+      expect.stringContaining('object_catalog_id = ?'),
       expect.arrayContaining(['catalog-1'])
     );
   });

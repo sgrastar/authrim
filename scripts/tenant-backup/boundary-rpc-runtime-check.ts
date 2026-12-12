@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../test/helpers/migration-source.mjs';
 /** Local-only native WorkerEntrypoint RPC and D1 check; never deploys or opens a remote DB. */
 import assert from 'node:assert/strict';
 
@@ -136,11 +136,9 @@ const runtime = new Miniflare(
 );
 try {
   const database = await runtime.getD1Database('CONTROL_DB', 'control');
-  for (const file of ['001_0_5_0_control_baseline.sql']) {
-    const sql = readRenderedMigrationSql(
-      new URL('../../migrations/control/d1/', import.meta.url),
-      file
-    );
+  for (const { sql } of readCurrentStreamSql(
+    fileURLToPath(new URL('../../migrations/control/d1', import.meta.url))
+  )) {
     await database.batch(splitMigrationSql(sql).map((statement) => database.prepare(statement)));
   }
   await database
@@ -150,7 +148,7 @@ try {
     .run();
   await database
     .prepare(
-      "INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1),('env-b','tenant','shared_pool','op-b','key-b',1,1)"
+      "INSERT INTO control_tenant_shard_assignments(environment_id,record_kind,tenant_id,data_role,residency_partition,shard_id,assignment_generation,state,isolation_policy,residency_policy_id,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','builtin:residency:default','op-a','key-a',1,1),('env-b','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','builtin:residency:default','op-b','key-b',1,1)"
     )
     .run();
   const response = await runtime.dispatchFetch('http://localhost/run');
@@ -167,7 +165,9 @@ try {
   assert.equal(
     (
       await database
-        .prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts')
+        .prepare(
+          "SELECT COALESCE(SUM(receipt_count), 0) AS n FROM control_backup_boundaries WHERE boundary_kind = 'mutation_boundary'"
+        )
         .first<{ n: number }>()
     )?.n,
     3

@@ -461,7 +461,7 @@ describe('custom claim update: an attribute a policy rule depends on', () => {
     const db = setup(schemaRow({ show_on_registration: 0, registration_required: 0 }));
     db.state.rowsFor = [
       {
-        includes: 'FROM service_group_catalog',
+        includes: 'FROM dynamic_group_rules',
         rows: [
           {
             plan_json: JSON.stringify({

@@ -1,4 +1,4 @@
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
+import { consolidatedAdminLogSchemaSql } from './log-iceberg-test-fixture';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
@@ -50,13 +50,7 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
   let store: SqlLogIcebergRecordStore;
   beforeEach(() => {
     fixture = sqliteAdapter();
-    fixture.db.exec('PRAGMA foreign_keys=ON');
-    fixture.db.exec(
-      readMigrationSource(
-        new URL('../../../../../migrations/admin/d1/', import.meta.url),
-        '053_log_iceberg_storage.sql'
-      )
-    );
+    fixture.db.exec(consolidatedAdminLogSchemaSql());
     store = new SqlLogIcebergRecordStore(fixture.adapter);
   });
   afterEach(() => {
@@ -67,18 +61,20 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
     const record = await makeRecord('large', { value: '日本語'.repeat(220_000) });
     expect(record.detail_ciphertext.length).toBeGreaterThan(2_000_000);
     await store.put(scope.tenantId, record);
-    const part = fixture.db
+    const stored = fixture.db
       .prepare(
-        'SELECT MAX(length(CAST(body AS BLOB))) AS bytes,COUNT(*) AS count FROM log_iceberg_record_parts'
+        "SELECT parts_json,part_count,header_json FROM log_iceberg_records WHERE record_kind='record'"
       )
-      .get();
-    expect(Number(part?.bytes)).toBeLessThanOrEqual(65536);
-    expect(Number(part?.count)).toBeGreaterThan(30);
+      .get() as { parts_json?: string; part_count?: number; header_json?: string } | undefined;
+    const parts = JSON.parse(String(stored?.parts_json ?? '[]')) as string[];
+    const maxPartBytes = Math.max(...parts.map((p) => new TextEncoder().encode(p).byteLength));
+    expect(maxPartBytes).toBeLessThanOrEqual(65536);
+    expect(parts.length).toBeGreaterThan(30);
+    expect(stored?.part_count).toBe(parts.length);
     expect(await store.readTenant(scope)).toEqual([record]);
     expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM audit_log').get()?.n).toBe(0);
-    const header = fixture.db.prepare('SELECT header_json FROM log_iceberg_records').get();
-    expect(header?.header_json).not.toContain('日本語');
-    expect(header?.header_json).not.toContain('private@example.invalid');
+    expect(stored?.header_json).not.toContain('日本語');
+    expect(stored?.header_json).not.toContain('private@example.invalid');
   });
 
   it('counts the tenant rows in pages without reading a body', async () => {
@@ -117,7 +113,11 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
     await store.put(scope.tenantId, first);
     await store.put(scope.tenantId, retry);
     expect(await store.readTenant(scope)).toEqual([first]);
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+    expect(
+      fixture.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.n
+    ).toBe(1);
   });
 
   it('rejects the same logical event with different content without overwriting the first one', async () => {
@@ -129,16 +129,22 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
     expect(await store.readTenant(scope)).toEqual([first]);
   });
 
-  it('rolls the header back when any part fails to persist', async () => {
-    fixture.db.exec(`CREATE TRIGGER reject_second_part BEFORE INSERT ON log_iceberg_record_parts
-      WHEN NEW.part_index=1 BEGIN SELECT RAISE(ABORT,'part write failed'); END`);
+  it('rolls the record and receipt back together when multi-part record insertion fails', async () => {
+    fixture.db.exec(`CREATE TRIGGER reject_second_part BEFORE INSERT ON log_iceberg_records
+      WHEN NEW.record_kind='record' AND NEW.part_count>1 BEGIN SELECT RAISE(ABORT,'part write failed'); END`);
     await expect(
       store.put(scope.tenantId, await makeRecord('parts', { value: 'x'.repeat(100_000) }))
     ).rejects.toThrow('part write failed');
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
-    expect(fixture.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_record_parts').get()?.n).toBe(
-      0
-    );
+    expect(
+      fixture.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.n
+    ).toBe(0);
+    expect(
+      fixture.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'")
+        .get()?.n
+    ).toBe(0);
   });
 
   it('enforces tenant, dataset, original expiry and event-time windows', async () => {
@@ -179,27 +185,27 @@ describe('new-generation encrypted DB staging (real SQL)', () => {
 
   it('fails when a body is incomplete while its source still exists', async () => {
     await store.put(scope.tenantId, await makeRecord());
-    fixture.db.exec('DELETE FROM log_iceberg_record_parts');
+    fixture.db.exec("UPDATE log_iceberg_records SET parts_json='[]' WHERE record_kind='record'");
     await expect(store.readTenant(scope)).rejects.toThrow('log_iceberg_staging_parts_missing');
   });
 
   it('defers a concurrently committed source to the subsequent cold read instead of returning an incomplete body', async () => {
     await store.put(scope.tenantId, await makeRecord());
     const heads = await fixture.adapter.query<LogIcebergStagedHead>(
-      'SELECT * FROM log_iceberg_records'
+      "SELECT * FROM log_iceberg_records WHERE record_kind='record'"
     );
-    fixture.db.exec('DELETE FROM log_iceberg_records');
+    fixture.db.exec("DELETE FROM log_iceberg_records WHERE record_kind='record'");
     expect(await store.read(heads)).toEqual([]);
   });
 
   it('rejects an oversized result from small heads before loading headers or encrypted bodies', async () => {
     await store.put(scope.tenantId, await makeRecord('a'));
     await store.put(scope.tenantId, await makeRecord('b'));
-    fixture.db.exec('UPDATE log_iceberg_records SET body_bytes=3000000');
+    fixture.db.exec("UPDATE log_iceberg_records SET body_bytes=3000000 WHERE record_kind='record'");
     const queries = vi.spyOn(fixture.adapter, 'query');
     await expect(store.readTenant(scope)).rejects.toThrow('log_iceberg_staging_budget_exceeded');
     expect(queries.mock.calls).toHaveLength(1);
     expect(queries.mock.calls[0][0]).not.toContain('SELECT *');
-    expect(queries.mock.calls[0][0]).not.toContain('log_iceberg_record_parts');
+    expect(queries.mock.calls[0][0]).not.toContain('parts_json');
   });
 });

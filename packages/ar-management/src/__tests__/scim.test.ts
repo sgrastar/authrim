@@ -767,15 +767,20 @@ describe('SCIM 2.0 Endpoints', () => {
                     return holdId ? { hold_id: holdId, reason_code: 'litigation' } : null;
                   }
                   if (sql.includes('FROM identity_accounts')) {
-                    const userId = sql.includes('legacy_user_id = ?')
-                      ? args[0]
-                      : String(args[0]).replace(/^account:/, '');
+                    const userId =
+                      sql.includes('WHERE tenant_id = ? AND user_id = ?') ||
+                      (sql.includes('tenant_id = ?') && sql.indexOf('tenant_id = ?') < sql.indexOf('user_id = ?'))
+                        ? args[1]
+                        : sql.includes('user_id = ?')
+                          ? args[0]
+                          : String(args[0]).replace(/^account:/, '');
                     const user = mockUsers.get(userId);
                     if (!user) return null;
                     return {
                       id: `account:${user.id}`,
                       tenant_id: user.tenant_id || 'default',
                       account_type: 'user',
+                      registration_state: 'registered',
                       lifecycle_state: mockAccountLifecycle(
                         user as { active?: number; lifecycle_state?: string }
                       ),
@@ -783,9 +788,11 @@ describe('SCIM 2.0 Endpoints', () => {
                         user as { active?: number; lifecycle_state?: string }
                       ),
                       directory_publication_state: 'active',
-                      legacy_user_id: user.id,
+                      user_id: user.id,
                       primary_subject_id: `subject:${user.id}`,
                       display_label: null,
+                      custom_fields_json: JSON.stringify(user.custom_fields || {}),
+                      version: 1,
                       metadata_json: JSON.stringify({
                         external_id: user.external_id ?? null,
                         password_hash: user.password_hash ?? null,
@@ -833,7 +840,7 @@ describe('SCIM 2.0 Endpoints', () => {
                         lifecycle_state: mockAccountLifecycle(
                           user as { active?: number; lifecycle_state?: string }
                         ),
-                        legacy_user_id: user.id,
+                        user_id: user.id,
                         primary_subject_id: `subject:${user.id}`,
                         display_label: null,
                         metadata_json: JSON.stringify({
@@ -884,8 +891,25 @@ describe('SCIM 2.0 Endpoints', () => {
                   return { results: [] };
                 }),
                 run: vi.fn().mockImplementation(async () => {
+                  if (sql.includes('UPDATE identity_accounts') && sql.includes('SET custom_fields_json = ?')) {
+                    const userId = String(args[3] || '').replace(/^account:/, '');
+                    const user = mockUsers.get(userId);
+                    if (user) {
+                      const parsed = JSON.parse(String(args[0] || '{}')) as Record<
+                        string,
+                        { value?: string } | string
+                      >;
+                      user.custom_fields = Object.fromEntries(
+                        Object.entries(parsed).map(([k, v]) => [
+                          k,
+                          typeof v === 'string' ? v : String(v.value ?? ''),
+                        ])
+                      );
+                    }
+                    return { success: true, meta: { changes: 1 } };
+                  }
                   if (sql.includes('UPDATE identity_accounts SET')) {
-                    const userId = sql.includes('legacy_user_id IN')
+                    const userId = sql.includes('user_id IN')
                       ? args[args.length - 1]
                       : String(args[2] || '').replace(/^account:/, '');
                     const user = mockUsers.get(userId);
@@ -898,7 +922,7 @@ describe('SCIM 2.0 Endpoints', () => {
                       }
                       user.updated_at = Math.floor(Date.now() / 1000);
                     }
-                    return { success: true };
+                    return { success: true, meta: { changes: 1 } };
                   }
                   // Handle INSERT into users_core (PII/Non-PII separation)
                   if (sql.includes('INSERT INTO users_core')) {
@@ -935,24 +959,7 @@ describe('SCIM 2.0 Endpoints', () => {
                     }
                     return { success: true };
                   }
-                  if (sql.includes('INSERT INTO user_custom_fields')) {
-                    const userId = args[0];
-                    const user = mockUsers.get(userId);
-                    if (user) {
-                      user.custom_fields = user.custom_fields || {};
-                      user.custom_fields[args[1]] = args[2];
-                    }
-                    return { success: true };
-                  }
-                  if (sql.includes('DELETE FROM user_custom_fields')) {
-                    const userId = args[0];
-                    const user = mockUsers.get(userId);
-                    if (user?.custom_fields) {
-                      delete user.custom_fields[args[2]];
-                    }
-                    return { success: true };
-                  }
-                  return { success: true };
+                  return { success: true, meta: { changes: 1 } };
                 }),
               };
             }),
@@ -969,100 +976,97 @@ describe('SCIM 2.0 Endpoints', () => {
       // DB_PII mock for PII/Non-PII DB separation
       DB_PII: {
         prepare: vi.fn().mockImplementation((sql: string) => {
+          const buildAccountPiiRow = (tenantId: string, user: any) => {
+            const claims: Record<string, unknown> = {};
+            for (const key of [
+              'given_name',
+              'family_name',
+              'middle_name',
+              'nickname',
+              'profile',
+              'picture',
+              'website',
+              'gender',
+              'birthdate',
+              'zoneinfo',
+              'locale',
+              'address_formatted',
+              'address_street_address',
+              'address_locality',
+              'address_region',
+              'address_postal_code',
+              'address_country',
+              'address_json',
+            ]) {
+              if (user[key] !== undefined && user[key] !== null) {
+                claims[key] = user[key];
+              }
+            }
+            return {
+              tenant_id: tenantId || 'default',
+              account_id: `account:${user.id}`,
+              user_id: user.id,
+              subject_id: `subject:${user.id}`,
+              lifecycle_state: user.active === 0 ? 'deleted' : 'active',
+              email: user.email ?? null,
+              phone_number: user.phone_number ?? null,
+              preferred_username: user.preferred_username ?? null,
+              display_name: user.name ?? null,
+              claims_json: JSON.stringify(claims),
+              custom_attributes_json: user.custom_attributes_json || '{}',
+              webhook_snapshot_json: null,
+              version: user._piiVersion ?? 1,
+              created_at: 1,
+              updated_at: 1,
+            };
+          };
           return {
             bind: vi.fn().mockImplementation((...args: any[]) => ({
               first: vi.fn().mockImplementation(async () => {
-                if (sql.includes('FROM identity_sensitive_values')) {
-                  const valueKey = sql.includes("value_key = 'email'") ? 'email' : args[2];
-                  if (valueKey === 'email' && sql.includes('value_json = ?')) {
-                    const email = JSON.parse(args[1]);
+                if (sql.includes('FROM account_pii_records')) {
+                  if (sql.includes('AND email = ?')) {
+                    const email = String(args[1] ?? '').toLowerCase();
                     for (const user of mockUsers.values()) {
-                      if (user.email === email && user.active !== 0) {
-                        return { id: user.id };
+                      if (user.email?.toLowerCase() === email && user.active !== 0) {
+                        return { user_id: user.id };
                       }
                     }
                     return null;
                   }
-                  const ownerId = args[1];
-                  const user = mockUsers.get(ownerId);
-                  if (!user || user.active === 0) {
+                  if (sql.includes('LOWER(preferred_username) = ?')) {
+                    const username = String(args[1] ?? '').toLowerCase();
+                    for (const user of mockUsers.values()) {
+                      if (
+                        user.preferred_username?.toLowerCase() === username &&
+                        user.active !== 0
+                      ) {
+                        return { user_id: user.id };
+                      }
+                    }
                     return null;
                   }
-                  const value = user[valueKey];
-                  return { value_json: value === undefined ? null : JSON.stringify(value) };
-                }
-                // Handle SELECT queries for PII data
-                if (
-                  sql.includes(
-                    'SELECT custom_attributes_json FROM users_pii WHERE id = ? AND tenant_id = ?'
-                  )
-                ) {
-                  const user = mockUsers.get(args[0]);
+                  const userId = args[1];
+                  const user = mockUsers.get(userId);
                   if (!user) return null;
-                  return {
-                    custom_attributes_json: user.custom_attributes_json || null,
-                  };
-                }
-                if (sql.includes('SELECT') && sql.includes('FROM users_pii WHERE id = ?')) {
-                  const user = mockUsers.get(args[0]);
-                  if (!user) return null;
-                  return {
-                    id: user.id,
-                    email: user.email,
-                    name: user.name,
-                    given_name: user.given_name,
-                    family_name: user.family_name,
-                    middle_name: null,
-                    nickname: null,
-                    preferred_username: user.preferred_username,
-                    profile: null,
-                    picture: null,
-                    website: null,
-                    gender: null,
-                    birthdate: null,
-                    zoneinfo: null,
-                    locale: null,
-                    phone_number: null,
-                    address_formatted: null,
-                    address_street_address: null,
-                    address_locality: null,
-                    address_region: null,
-                    address_postal_code: null,
-                    address_country: null,
-                    custom_attributes_json: user.custom_attributes_json || null,
-                  };
-                }
-                // Handle email uniqueness check
-                if (sql.includes('SELECT id FROM users_pii WHERE') && sql.includes('email')) {
-                  const emailArg = sql.includes('tenant_id') ? args[1] : args[0];
-                  for (const user of mockUsers.values()) {
-                    if (user.email === emailArg) return { id: user.id };
+                  if (sql.includes("lifecycle_state = 'active'") && user.active === 0) {
+                    return null;
                   }
-                  return null;
+                  return buildAccountPiiRow(String(args[0] ?? 'default'), user);
                 }
                 return null;
               }),
               all: vi.fn().mockImplementation(async () => {
-                if (sql.includes('FROM identity_sensitive_values')) {
-                  return { results: [] };
-                }
-                // Handle bulk SELECT for PII data
-                if (sql.includes('SELECT') && sql.includes('FROM users_pii WHERE id IN')) {
-                  const results = args
+                if (sql.includes('FROM account_pii_records')) {
+                  const tenantId = String(args[0] ?? 'default');
+                  const ids = args.slice(1);
+                  const results = ids
                     .map((id: string) => {
                       const user = mockUsers.get(id);
                       if (!user) return null;
-                      return {
-                        id: user.id,
-                        email: user.email,
-                        name: user.name,
-                        given_name: user.given_name,
-                        family_name: user.family_name,
-                        middle_name: null,
-                        nickname: null,
-                        preferred_username: user.preferred_username,
-                        custom_attributes_json: user.custom_attributes_json || null,
-                      };
+                      if (sql.includes("lifecycle_state = 'active'") && user.active === 0) {
+                        return null;
+                      }
+                      return buildAccountPiiRow(tenantId, user);
                     })
                     .filter(Boolean);
                   return { results };
@@ -1073,81 +1077,70 @@ describe('SCIM 2.0 Endpoints', () => {
                 if (sql.includes('COALESCE(excluded.email_blind_index')) {
                   scimTombstoneInserts.push(args);
                 }
-                if (sql.includes('INSERT INTO identity_sensitive_values')) {
-                  const userId = args[3];
-                  const valueKey = args[4];
+                if (sql.includes('INSERT INTO account_pii_records')) {
+                  const userId = args[2];
                   const user = mockUsers.get(userId);
                   if (user) {
-                    user[valueKey] = JSON.parse(args[5]);
-                  }
-                  return { success: true };
-                }
-                if (sql.includes('UPDATE identity_sensitive_values SET lifecycle_state')) {
-                  const userId = args[3];
-                  if (!args[4]) {
-                    const user = mockUsers.get(userId);
-                    if (user && args[0] !== 'active') {
+                    if (sql.includes("'deleted'")) {
                       user.active = 0;
+                      user.email = null;
+                      user.name = null;
+                    } else if (args.length >= 10) {
+                      user.email = args[4];
+                      user.phone_number = args[5];
+                      user.preferred_username = args[6];
+                      user.name = args[7];
+                      const claims = JSON.parse(args[8] || '{}');
+                      Object.assign(user, claims);
+                      user.custom_attributes_json = args[9] === '{}' ? null : args[9];
+                      user._piiVersion = 1;
                     }
                   }
-                  return { success: true };
+                  return { success: true, meta: { changes: 1 } };
                 }
-                // Handle INSERT/UPDATE/DELETE for PII
-                if (sql.includes('INSERT INTO users_pii')) {
-                  // bind() order for INSERT INTO users_pii:
-                  // id, tenant_id, pii_class, email, email_blind_index, phone_number,
-                  // name, given_name, family_name, nickname, preferred_username,
-                  // picture, website, gender, birthdate, locale, zoneinfo,
-                  // address_formatted, address_street_address, address_locality,
-                  // address_region, address_postal_code, address_country,
-                  // declared_residence, created_at, updated_at
-                  const userId = args[0];
-                  const user = mockUsers.get(userId);
-                  if (user) {
-                    // Update existing user with PII data
-                    user.email = args[3];
-                    user.name = args[6];
-                    user.given_name = args[7];
-                    user.family_name = args[8];
-                    user.nickname = args[9];
-                    user.preferred_username = args[10];
-                    user.picture = args[11];
-                    user.website = args[12];
-                    user.locale = args[15];
-                    user.zoneinfo = args[16];
-                  }
-                  return { success: true };
-                }
-                if (sql.includes('UPDATE users_pii SET')) {
-                  if (sql.includes('custom_attributes_json = ?')) {
-                    const userId = args[2];
+                if (sql.includes('UPDATE account_pii_records')) {
+                  if (sql.includes('SET subject_id = ?')) {
+                    const userId = args[14];
                     const user = mockUsers.get(userId);
                     if (user) {
-                      user.custom_attributes_json = args[0];
+                      user.email = args[1];
+                      user.phone_number = args[2];
+                      user.preferred_username = args[3];
+                      user.name = args[4];
+                      const claims = JSON.parse(args[5] || '{}');
+                      for (const key of [
+                        'given_name',
+                        'family_name',
+                        'middle_name',
+                        'nickname',
+                        'profile',
+                        'picture',
+                        'website',
+                        'gender',
+                        'birthdate',
+                        'zoneinfo',
+                        'locale',
+                        'address_formatted',
+                        'address_street_address',
+                        'address_locality',
+                        'address_region',
+                        'address_postal_code',
+                        'address_country',
+                        'address_json',
+                      ]) {
+                        user[key] = claims[key] ?? null;
+                      }
+                      user.custom_attributes_json = args[6] === '{}' ? null : args[6];
+                      user._piiVersion = args[8];
                     }
-                    return { success: true };
+                  } else if (sql.includes("lifecycle_state = 'deleted'")) {
+                    const userId = args[args.length - 1];
+                    const user = mockUsers.get(userId);
+                    if (user) user.active = 0;
                   }
-                  // PII update - update mockUsers with new PII
-                  const userId = args[args.length - 1];
-                  const user = mockUsers.get(userId);
-                  if (user) {
-                    user.email = args[0];
-                    user.name = args[1];
-                    user.given_name = args[2];
-                    user.family_name = args[3];
-                    user.preferred_username = args[7];
-                  }
-                  return { success: true };
+                  return { success: true, meta: { changes: 1 } };
                 }
-                if (sql.includes('DELETE FROM users_pii')) {
-                  // PII delete
-                  return { success: true };
-                }
-                if (sql.includes('INSERT INTO users_pii_tombstone')) {
-                  // Tombstone insert for GDPR
-                  return { success: true };
-                }
-                return { success: true };
+                return { success: true, meta: { changes: 1 } };
               }),
             })),
           };
@@ -2379,10 +2372,10 @@ describe('SCIM 2.0 Endpoints', () => {
         await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
       expect(scimTombstoneInserts).toHaveLength(1);
       const [insert] = scimTombstoneInserts;
-      expect(insert[2]).toBe(
+      expect(insert[3]).toBe(
         await createTombstoneEmailIndex('john.doe@example.com', SCIM_TOMBSTONE_KEY)
       );
-      expect((insert[6] as number) - (insert[3] as number)).toBe(90 * 24 * 60 * 60 * 1000);
+      expect((insert[7] as number) - (insert[4] as number)).toBe(90 * 24 * 60 * 60 * 1000);
       const namespace = mockEnv.SESSION_REVOCATION_STORE as any;
       expect(namespace.get).toHaveBeenCalledTimes(2);
       expect(

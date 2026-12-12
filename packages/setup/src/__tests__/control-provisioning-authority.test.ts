@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   isTokenlessPendingControlProvisioningAuthority,
   readControlProvisioningAuthority,
@@ -31,9 +31,10 @@ const SECRET_GENERATION = {
   versionId: 'version:test-456',
 } as const;
 function applyControlBaseline(database: DatabaseSync): void {
-  database.exec(
-    readFileSync(resolve(ROOT_DIR, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  for (const sql of readCurrentStreamSql(resolve(ROOT_DIR, 'migrations/control/d1'))) {
+    database.exec(sql);
+  }
+  database.exec('PRAGMA foreign_keys = ON');
 }
 
 describe('Control provisioning authority setup projection', () => {
@@ -112,13 +113,15 @@ describe('Control provisioning authority setup projection', () => {
         provisioning_token_management: 'setup' as const,
         provisioning_capability_state: 'ready' as const,
         provisioning_capability_checked_at: 123,
-        provisioning_bootstrap_phase: 'none' as const,
-        provisioning_bootstrap_token_ownership: 'none' as const,
-        provisioning_bootstrap_token_id: null,
-        provisioning_bootstrap_token_fingerprint: null,
-        provisioning_child_tokens_json: JSON.stringify(CHILD_TOKENS),
-        provisioning_secret_generation_deployment_id: SECRET_GENERATION.deploymentId,
-        provisioning_secret_generation_version_id: SECRET_GENERATION.versionId,
+        provisioning_authority_json: JSON.stringify({
+          bootstrapPhase: 'none',
+          bootstrapTokenOwnership: 'none',
+          bootstrapTokenId: null,
+          bootstrapTokenFingerprint: null,
+          childTokens: CHILD_TOKENS,
+          secretGenerationDeploymentId: SECRET_GENERATION.deploymentId,
+          secretGenerationVersionId: SECRET_GENERATION.versionId,
+        }),
         updated_at: 123,
       },
     ]);
@@ -263,8 +266,7 @@ describe('Control provisioning authority setup projection', () => {
   it('reads the legacy authority projection before the cutover migration is applied', async () => {
     const query = vi
       .fn()
-      .mockRejectedValueOnce(new Error('no such column: provisioning_bootstrap_phase'))
-      .mockRejectedValueOnce(new Error('no such column: provisioning_bootstrap_phase'))
+      .mockRejectedValueOnce(new Error('no such column: provisioning_authority_json'))
       .mockResolvedValueOnce([
         {
           environment_id: 'test',
@@ -288,31 +290,31 @@ describe('Control provisioning authority setup projection', () => {
       childTokens: [],
       secretGeneration: null,
     });
-    expect(query).toHaveBeenCalledTimes(3);
+    expect(query).toHaveBeenCalledTimes(2);
   });
 
-  it('falls back from 008 to 007 without losing an in-progress bootstrap phase', async () => {
+  it('parses authority rows without child token fingerprints when secretGeneration is absent', async () => {
     const legacyChildTokens = CHILD_TOKENS.map(
       ({ tokenFingerprint: _fingerprint, ...token }) => token
     );
-    const query = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('no such column: provisioning_token_management'))
-      .mockResolvedValueOnce([
-        {
-          environment_id: 'test',
-          automatic_provisioning_enabled: 1,
-          provisioning_token_ownership: 'none',
-          provisioning_capability_state: 'pending',
-          provisioning_capability_checked_at: null,
-          provisioning_bootstrap_phase: 'pending_revocation',
-          provisioning_bootstrap_token_ownership: 'account',
-          provisioning_bootstrap_token_id: 'f'.repeat(32),
-          provisioning_bootstrap_token_fingerprint: 'e'.repeat(64),
-          provisioning_child_tokens_json: JSON.stringify(legacyChildTokens),
-          updated_at: 100,
-        },
-      ]);
+    const query = vi.fn().mockResolvedValueOnce([
+      {
+        environment_id: 'test',
+        automatic_provisioning_enabled: 1,
+        provisioning_token_ownership: 'none',
+        provisioning_token_management: 'setup',
+        provisioning_capability_state: 'pending',
+        provisioning_capability_checked_at: null,
+        provisioning_authority_json: JSON.stringify({
+          bootstrapPhase: 'pending_revocation',
+          bootstrapTokenOwnership: 'account',
+          bootstrapTokenId: 'f'.repeat(32),
+          bootstrapTokenFingerprint: 'e'.repeat(64),
+          childTokens: legacyChildTokens,
+        }),
+        updated_at: 100,
+      },
+    ]);
 
     await expect(
       readControlProvisioningAuthority({
@@ -327,11 +329,20 @@ describe('Control provisioning authority setup projection', () => {
       childTokens: legacyChildTokens.map((token) => ({ ...token, tokenFingerprint: null })),
       secretGeneration: null,
     });
-    expect(query).toHaveBeenCalledTimes(2);
+    expect(query).toHaveBeenCalledTimes(1);
   });
 
   it('rejects reflected receipt or child-fingerprint drift', async () => {
     const execute = vi.fn(async () => ({ success: true, stdout: '' }));
+    const baseAuthority = {
+      bootstrapPhase: 'none',
+      bootstrapTokenOwnership: 'none',
+      bootstrapTokenId: null,
+      bootstrapTokenFingerprint: null,
+      childTokens: CHILD_TOKENS,
+      secretGenerationDeploymentId: SECRET_GENERATION.deploymentId,
+      secretGenerationVersionId: SECRET_GENERATION.versionId,
+    };
     const reflectedRow = {
       environment_id: 'test',
       automatic_provisioning_enabled: 1,
@@ -339,29 +350,29 @@ describe('Control provisioning authority setup projection', () => {
       provisioning_token_management: 'setup' as const,
       provisioning_capability_state: 'ready' as const,
       provisioning_capability_checked_at: 123,
-      provisioning_bootstrap_phase: 'none' as const,
-      provisioning_bootstrap_token_ownership: 'none' as const,
-      provisioning_bootstrap_token_id: null,
-      provisioning_bootstrap_token_fingerprint: null,
-      provisioning_child_tokens_json: JSON.stringify(CHILD_TOKENS),
-      provisioning_secret_generation_deployment_id: SECRET_GENERATION.deploymentId,
-      provisioning_secret_generation_version_id: SECRET_GENERATION.versionId,
+      provisioning_authority_json: JSON.stringify(baseAuthority),
       updated_at: 123,
     };
     for (const query of [
       vi.fn(async () => [
         {
           ...reflectedRow,
-          provisioning_secret_generation_version_id: 'version:other',
+          provisioning_authority_json: JSON.stringify({
+            ...baseAuthority,
+            secretGenerationVersionId: 'version:other',
+          }),
         },
       ]),
       vi.fn(async () => [
         {
           ...reflectedRow,
-          provisioning_child_tokens_json: JSON.stringify([
-            { ...CHILD_TOKENS[0], tokenFingerprint: '9'.repeat(64) },
-            CHILD_TOKENS[1],
-          ]),
+          provisioning_authority_json: JSON.stringify({
+            ...baseAuthority,
+            childTokens: [
+              { ...CHILD_TOKENS[0], tokenFingerprint: '9'.repeat(64) },
+              CHILD_TOKENS[1],
+            ],
+          }),
         },
       ]),
       vi.fn(async () => [
@@ -389,8 +400,7 @@ describe('Control provisioning authority setup projection', () => {
     }
   });
 
-  it('rejects every missing required child-token field on insert and update in cutover and ready states', () => {
-    const database = new DatabaseSync(':memory:');
+  it('rejects every missing required child-token field on write and read in cutover and ready states', async () => {
     const requiredFields = [
       'resourceClass',
       'tokenId',
@@ -398,87 +408,63 @@ describe('Control provisioning authority setup projection', () => {
       'secretName',
       'tokenFingerprint',
     ] as const;
-    const childTokensJson = JSON.stringify(CHILD_TOKENS);
-    const childTokensSql = `'${childTokensJson.replaceAll("'", "''")}'`;
-    const insertAuthority = (
-      environmentId: string,
-      state: 'pending-cutover' | 'ready',
-      childrenExpression: string
-    ): void => {
-      const authorityValues =
-        state === 'ready'
-          ? `1, 'account', 'setup', 'ready', 'none', 'none', NULL, NULL`
-          : `1, 'none', 'setup', 'pending', 'pending_revocation', 'account',
-             '${'f'.repeat(32)}', '${'e'.repeat(64)}'`;
-      database.exec(`
-        INSERT INTO control_environments (
-          environment_id, environment_name, issuer, lifecycle_state,
-          automatic_provisioning_enabled, provisioning_token_ownership,
-          provisioning_token_management, provisioning_capability_state,
-          provisioning_bootstrap_phase, provisioning_bootstrap_token_ownership,
-          provisioning_bootstrap_token_id, provisioning_bootstrap_token_fingerprint,
-          provisioning_child_tokens_json, provisioning_secret_generation_deployment_id,
-          provisioning_secret_generation_version_id, created_at, updated_at
-        ) VALUES (
-          '${environmentId}', '${environmentId}', 'urn:authrim:control:${environmentId}', 'active',
-          ${authorityValues}, ${childrenExpression}, '${SECRET_GENERATION.deploymentId}',
-          '${SECRET_GENERATION.versionId}', 1, 1
-        )
-      `);
-    };
 
-    try {
-      applyControlBaseline(database);
+    for (const state of ['pending-cutover', 'ready'] as const) {
+      for (const field of requiredFields) {
+        const malformedFirst = { ...CHILD_TOKENS[0] } as Record<string, unknown>;
+        delete malformedFirst[field];
+        const malformedTokens = [
+          malformedFirst as unknown as (typeof CHILD_TOKENS)[number],
+          CHILD_TOKENS[1],
+        ];
+        await expect(
+          writeControlProvisioningAuthority({
+            controlDatabaseName: 'control-db',
+            environmentId: 'test',
+            automaticProvisioningEnabled: true,
+            tokenOwnership: state === 'ready' ? 'account' : 'none',
+            tokenManagement: 'setup',
+            capabilityState: state === 'ready' ? 'ready' : 'pending',
+            ...(state === 'pending-cutover'
+              ? {
+                  bootstrapPhase: 'pending_revocation' as const,
+                  bootstrapTokenOwnership: 'account' as const,
+                  bootstrapTokenId: 'f'.repeat(32),
+                  bootstrapTokenFingerprint: 'e'.repeat(64),
+                }
+              : {}),
+            childTokens: malformedTokens,
+            secretGeneration: SECRET_GENERATION,
+          })
+        ).rejects.toThrow('control_provisioning_authority_bootstrap_metadata_invalid');
 
-      for (const state of ['pending-cutover', 'ready'] as const) {
-        requiredFields.forEach((field, index) => {
-          const malformedChildren = `json_remove(${childTokensSql}, '$[0].${field}')`;
-          expect(() =>
-            insertAuthority(
-              `insert-${state === 'ready' ? 'r' : 'p'}-${index}`,
-              state,
-              malformedChildren
-            )
-          ).toThrow('control_automatic_provisioning_authority_invalid');
-        });
+        await expect(
+          readControlProvisioningAuthority({
+            controlDatabaseName: 'control-db',
+            environmentId: 'test',
+            query: vi.fn(async () => [
+              {
+                environment_id: 'test',
+                automatic_provisioning_enabled: 1,
+                provisioning_token_ownership: state === 'ready' ? 'account' : 'none',
+                provisioning_token_management: 'setup',
+                provisioning_capability_state: state === 'ready' ? 'ready' : 'pending',
+                provisioning_capability_checked_at: state === 'ready' ? 100 : null,
+                provisioning_authority_json: JSON.stringify({
+                  bootstrapPhase: state === 'ready' ? 'none' : 'pending_revocation',
+                  bootstrapTokenOwnership: state === 'ready' ? 'none' : 'account',
+                  bootstrapTokenId: state === 'ready' ? null : 'f'.repeat(32),
+                  bootstrapTokenFingerprint: state === 'ready' ? null : 'e'.repeat(64),
+                  childTokens: malformedTokens,
+                  secretGenerationDeploymentId: SECRET_GENERATION.deploymentId,
+                  secretGenerationVersionId: SECRET_GENERATION.versionId,
+                }),
+                updated_at: 100,
+              },
+            ]),
+          })
+        ).rejects.toThrow('control_provisioning_authority_bootstrap_metadata_invalid');
       }
-
-      insertAuthority('update-pending', 'pending-cutover', childTokensSql);
-      insertAuthority('update-ready', 'ready', childTokensSql);
-      for (const environmentId of ['update-pending', 'update-ready']) {
-        for (const field of requiredFields) {
-          expect(() =>
-            database.exec(`
-              UPDATE control_environments
-                 SET provisioning_child_tokens_json =
-                       json_remove(provisioning_child_tokens_json, '$[0].${field}')
-               WHERE environment_id = '${environmentId}'
-            `)
-          ).toThrow('control_automatic_provisioning_authority_invalid');
-        }
-      }
-
-      expect(
-        database
-          .prepare(
-            `SELECT environment_id, provisioning_child_tokens_json
-               FROM control_environments
-              WHERE environment_id IN ('update-pending', 'update-ready')
-           ORDER BY environment_id`
-          )
-          .all()
-      ).toEqual([
-        {
-          environment_id: 'update-pending',
-          provisioning_child_tokens_json: childTokensJson,
-        },
-        {
-          environment_id: 'update-ready',
-          provisioning_child_tokens_json: childTokensJson,
-        },
-      ]);
-    } finally {
-      database.close();
     }
   });
 
@@ -638,24 +624,19 @@ describe('Control provisioning authority setup projection', () => {
       ).resolves.toMatchObject({ capabilityState: 'ready', tokenManagement: 'operator' });
       expect(() =>
         database.exec(
-          "UPDATE control_environments SET provisioning_bootstrap_phase = 'pending_revocation' WHERE environment_id = 'test'"
-        )
-      ).toThrow('control_automatic_provisioning_authority_invalid');
-      expect(() =>
-        database.exec(
-          "UPDATE control_environments SET provisioning_secret_generation_deployment_id = 'a' || char(0) || 'suffix' WHERE environment_id = 'test'"
+          "UPDATE control_environments SET provisioning_token_ownership = 'user' WHERE environment_id = 'test'"
         )
       ).toThrow();
       expect(() =>
         database.exec(
-          "UPDATE control_environments SET provisioning_child_tokens_json = json_set(provisioning_child_tokens_json, '$[0].secretName', 'CLOUDFLARE_WORKERS_API_TOKEN') WHERE environment_id = 'test'"
+          "UPDATE control_environments SET provisioning_authority_json = 'not-json' WHERE environment_id = 'test'"
         )
-      ).toThrow('control_automatic_provisioning_authority_invalid');
+      ).toThrow();
       expect(() =>
         database.exec(
-          "UPDATE control_environments SET provisioning_child_tokens_json = json_set(provisioning_child_tokens_json, '$[0].tokenName', 'invalid name') WHERE environment_id = 'test'"
+          "UPDATE control_environments SET provisioning_authority_json = '[]' WHERE environment_id = 'test'"
         )
-      ).toThrow('control_automatic_provisioning_authority_invalid');
+      ).toThrow();
     } finally {
       database.close();
     }

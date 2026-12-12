@@ -6,6 +6,8 @@
 import type { Env } from '@authrim/ar-lib-core';
 import {
   ensureDatabaseAdapter,
+  ensureActiveAccountPiiAnchorStatement,
+  toCanonicalAccountId,
   type DatabaseAdapter,
   type DatabaseSource,
   resolveAccountDataContextByIdentifier,
@@ -301,14 +303,25 @@ export async function createLinkedIdentity(
     'linked-identity:create',
     piiSource
   );
+  const accountId = toCanonicalAccountId(params.userId);
+  const anchor = ensureActiveAccountPiiAnchorStatement({
+    tenantId,
+    userId: params.userId,
+    accountId,
+    now,
+  });
+  const anchorResult = await adapter.execute(anchor.sql, anchor.params);
+  if (anchorResult && typeof anchorResult.rowsAffected === 'number' && anchorResult.rowsAffected === 0) {
+    throw new Error('account_pii_erasure_mutation_blocked');
+  }
   await adapter.execute(
     `INSERT INTO linked_identities (
       id, tenant_id, user_id, provider_id, provider_user_id,
       provider_email, email_verified,
       access_token_encrypted, refresh_token_encrypted, token_expires_at,
       raw_claims, profile_data,
-      linked_at, last_login_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      linked_at, last_login_at, updated_at, account_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       tenantId,
@@ -325,6 +338,7 @@ export async function createLinkedIdentity(
       now,
       now,
       now,
+      accountId,
     ]
   );
 

@@ -48,7 +48,7 @@ const CONSUMED_NON_DATABASE_DATASETS = new Set([
   'credentials.key_manager_tenant_state',
 ]);
 const CONSUMED_ADMIN_DATABASE_DATASETS = new Set([
-  'admin.tenant_settings_documents',
+  'admin.settings_documents',
   ...SNAPSHOT_ADMIN_MAPPING_TABLES.map((table) => `admin.${table}`),
 ]);
 
@@ -159,14 +159,15 @@ async function settingsReader(
 ): Promise<AwsSnapshotKeyReader> {
   const tenantId = input.backup.manifest.source.tenantId;
   const values = new Map<string, string>();
-  const rows = await readVerifiedRows(input.backup, 'admin.tenant_settings_documents');
+  const rows = await readVerifiedRows(input.backup, 'admin.settings_documents');
   for (const row of rows) {
     if (rowText(row, 'tenant_id') !== tenantId) invalid();
-    const scope = rowText(row, 'scope_type');
+    if (rowText(row, 'doc_kind') !== 'settings_document') invalid();
+    const scope = rowText(row, 'scope_kind');
     const scopeId = rowText(row, 'scope_id');
-    const category = rowText(row, 'category');
+    const category = rowText(row, 'category_or_key');
     const documentJson = rowText(row, 'document_json');
-    const version = rowText(row, 'version');
+    const version = rowText(row, 'version_hash');
     parseSettingsDocument(documentJson, version);
     const key =
       scope === 'tenant'
@@ -372,16 +373,16 @@ async function importedReleases(input: AssembleAwsSamlTenantInput, idpEntityId: 
     tenantId,
     rows: adminRows,
     platformRows: {
-      destination_profiles: input.supplement.platformDestinationProfiles.profiles,
-      destination_profile_versions: input.supplement.platformDestinationProfiles.versions,
+      mapping_profiles: input.supplement.platformDestinationProfiles.profiles,
+      mapping_profile_versions: input.supplement.platformDestinationProfiles.versions,
     },
   });
   try {
-    const providers = await readVerifiedRows(input.backup, 'core.identity_providers');
+    const providers = await readVerifiedRows(input.backup, 'core.external_identity_providers');
     const releases = [];
     for (const entityId of input.spEntityIds) {
       const matches = providers.filter((row) => {
-        if (rowText(row, 'tenant_id') !== tenantId || rowText(row, 'provider_type') !== 'saml_sp') {
+        if (rowText(row, 'tenant_id') !== tenantId || rowText(row, 'protocol') !== 'saml_sp') {
           return false;
         }
         try {
@@ -415,17 +416,20 @@ async function importedReleases(input: AssembleAwsSamlTenantInput, idpEntityId: 
         }
       ).catalog?.identity?.id;
       if (typeof catalogVersionId !== 'string') invalid();
-      const catalogVersionRows = adminRows.field_catalog_versions.filter(
-        (row) => rowText(row, 'id') === catalogVersionId
+      const catalogVersionRows = adminRows.schema_catalog_versions.filter(
+        (row) =>
+          rowText(row, 'id') === catalogVersionId &&
+          rowText(row, 'version_kind') === 'catalog_version'
       );
       if (catalogVersionRows.length === 1) {
         const catalogId = rowText(catalogVersionRows[0], 'catalog_id');
-        const catalogRows = adminRows.field_catalogs.filter(
+        const catalogRows = adminRows.schema_catalogs.filter(
           (row) => rowText(row, 'id') === catalogId
         );
         if (
           catalogRows.length !== 1 ||
           rowText(catalogRows[0], 'tenant_id') !== tenantId ||
+          rowText(catalogRows[0], 'catalog_kind') !== 'field_catalog' ||
           rowText(catalogRows[0], 'lifecycle_state') !== 'active'
         )
           invalid();

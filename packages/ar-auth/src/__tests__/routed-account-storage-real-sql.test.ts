@@ -98,7 +98,7 @@ function accountContext(userId: string) {
 async function attachAccount(c: { set(key: string, value: unknown): void }, userId: string) {
   // Lookup routes only accounts that exist at their destination.
   const exists = await (world.accountCore as DatabaseAdapter).queryOne(
-    'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+    'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
     [TENANT, userId]
   );
   if (!exists) throw new Error('account_data_route_not_found');
@@ -435,47 +435,34 @@ async function seedAccount(databases: Databases): Promise<void> {
 }
 
 describe('real D1 adapter result fidelity', () => {
-  it('counts migration trigger effects for execute and batch while preserving zero matched rows', async () => {
+  it('counts trigger effects for execute and batch while preserving zero matched rows', async () => {
     const sqlite = migrate('core');
     const db = adapterOver(sqlite);
     try {
-      const inserted = await db.execute(
-        `INSERT INTO service_group_write_boundaries
-         (id,tenant_id,user_id,operation,status,created_at) VALUES (?,?,?,?,'writing',?)`,
-        ['boundary-delta', TENANT, USER, 'profile-write', 1]
-      );
+      sqlite.exec(`
+        CREATE TABLE _test_trigger_src (id TEXT PRIMARY KEY);
+        CREATE TABLE _test_trigger_log (cnt INTEGER NOT NULL);
+        INSERT INTO _test_trigger_log (cnt) VALUES (0);
+        CREATE TRIGGER _test_trg_ins AFTER INSERT ON _test_trigger_src
+        BEGIN UPDATE _test_trigger_log SET cnt = cnt + 1; END;
+        CREATE TRIGGER _test_trg_del AFTER DELETE ON _test_trigger_src
+        BEGIN UPDATE _test_trigger_log SET cnt = cnt + 1; END;
+      `);
+      const inserted = await db.execute('INSERT INTO _test_trigger_src (id) VALUES (?)', [
+        'row-1',
+      ]);
       expect(inserted.rowsAffected).toBe(2);
+      expect(await db.queryOne('SELECT cnt FROM _test_trigger_log')).toEqual({ cnt: 1 });
       expect(
-        await db.queryOne(
-          'SELECT revision FROM service_group_inputs WHERE tenant_id=? AND user_id=?',
-          [TENANT, USER]
-        )
-      ).toEqual({ revision: 1 });
-      expect(
-        (
-          await db.execute('DELETE FROM service_group_write_boundaries WHERE id=?', [
-            'absent-boundary',
-          ])
-        ).rowsAffected
+        (await db.execute('DELETE FROM _test_trigger_src WHERE id=?', ['absent'])).rowsAffected
       ).toBe(0);
       const deleted = await db.batch([
-        {
-          sql: 'DELETE FROM service_group_write_boundaries WHERE id=?',
-          params: ['boundary-delta'],
-        },
-        {
-          sql: 'DELETE FROM service_group_write_boundaries WHERE id=?',
-          params: ['boundary-delta'],
-        },
+        { sql: 'DELETE FROM _test_trigger_src WHERE id=?', params: ['row-1'] },
+        { sql: 'DELETE FROM _test_trigger_src WHERE id=?', params: ['row-1'] },
       ]);
       expect(deleted.map((result) => result.rowsAffected)).toEqual([2, 0]);
-      expect(
-        await db.queryOne(
-          'SELECT revision FROM service_group_inputs WHERE tenant_id=? AND user_id=?',
-          [TENANT, USER]
-        )
-      ).toEqual({ revision: 2 });
-      expect(await db.query('SELECT id FROM service_group_write_boundaries')).toEqual([]);
+      expect(await db.queryOne('SELECT cnt FROM _test_trigger_log')).toEqual({ cnt: 2 });
+      expect(await db.query('SELECT id FROM _test_trigger_src')).toEqual([]);
     } finally {
       sqlite.close();
     }
@@ -516,7 +503,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       // Lookup publication is the fixture boundary. A scoped credential already requires this
       // account to be active; only acknowledge publication before testing the email mutation.
       await databases.accountCore.execute(
-        "UPDATE identity_accounts SET directory_publication_state='active' WHERE legacy_user_id=?",
+        "UPDATE identity_accounts SET directory_publication_state='active' WHERE user_id=?",
         [id]
       );
       expect(
@@ -531,14 +518,14 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE user_id=?',
           id
         )
       ).toBe(1);
       expect(
         count(
           databases.metadata.raw,
-          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id=?',
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE user_id=?',
           id
         )
       ).toBe(0);
@@ -573,7 +560,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id = ?',
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE user_id = ?',
           NEW_USER
         )
       ).toBe(0);
@@ -583,8 +570,10 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          `SELECT COUNT(*) AS n FROM account_registration_pending
-            WHERE user_id = ? AND flow = 'passkey' AND expires_at - created_at = 259200`,
+          `SELECT COUNT(*) AS n FROM identity_accounts
+            WHERE user_id = ?
+              AND registration_pending_flow = 'passkey'
+              AND registration_pending_expires_at - registration_pending_created_at = 259200`,
           NEW_USER
         )
       ).toBe(0);
@@ -595,8 +584,11 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       // The sign-up that made the account is unfinished until its passkey is registered.
       databases.accountCore.raw
         .prepare(
-          `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
-           VALUES (?, ?, 'passkey', 1, 2)`
+          `UPDATE identity_accounts
+              SET registration_pending_flow = 'passkey',
+                  registration_pending_created_at = 1,
+                  registration_pending_expires_at = 2
+            WHERE tenant_id = ? AND user_id = ?`
         )
         .run(TENANT, USER);
       const hono = app(allocationScope, databases, (h) =>
@@ -641,7 +633,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          'SELECT COUNT(*) AS n FROM account_registration_pending WHERE user_id = ?',
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE user_id = ? AND registration_pending_expires_at IS NOT NULL',
           USER
         )
       ).toBe(0);
@@ -910,12 +902,11 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       expect(
         count(
           databases.accountCore.raw,
-          'SELECT COUNT(*) AS n FROM identity_accounts WHERE legacy_user_id = ?',
+          'SELECT COUNT(*) AS n FROM identity_accounts WHERE user_id = ?',
           NEW_USER
         )
       ).toBe(1);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM totp_credentials')).toBe(0);
-      expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM totp_backup_codes')).toBe(0);
       expect(count(databases.metadata.raw, 'SELECT COUNT(*) AS n FROM identity_accounts')).toBe(0);
     });
 
@@ -997,7 +988,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
 
       expect(verify.status).toBe(400);
       const attempts = `SELECT interaction_id, method, reason_code, subject_hash
-                          FROM flow_audit_events WHERE reason_code IS NOT NULL`;
+                          FROM core_audit_events WHERE event_category = 'flow' AND reason_code IS NOT NULL`;
       expect(
         (await logs.rows('core.flow_audit_events')).map(
           ({ interaction_id, method, reason_code, subject_hash }) => ({

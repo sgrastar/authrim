@@ -35,30 +35,26 @@ const CONFIGURATION_CHECKS = [
   ...IDENTITY_CHECKS.slice(8),
 ];
 const CONFIGURATION_DATASETS = [
-  'core.identity_providers',
+  'core.external_identity_providers',
   'core.flows',
   'core.flow_versions',
   'core.flow_assignments',
 ];
 // Fixed bounded settings trial; this is independent of the identity fixture size.
 const CONFIGURATION_SP_COUNT = 101;
-const DATASETS = ['core.users_core', 'pii.users_pii', 'core.passkeys'];
+const DATASETS = ['core.identity_accounts', 'pii.account_pii_records', 'core.passkeys'];
 const OMITTED = new Set([
-  'core.client_trust_policies',
   'core.consent_statements',
   'core.contact_points',
   'core.custom_claim_schemas',
+  'core.external_identity_providers',
   'core.flow_assignments',
   'core.flow_versions',
   'core.flows',
-  'core.identity_accounts',
-  'core.identity_providers',
   'core.identity_subjects',
   'core.oauth_clients',
-  'core.profiles',
   'core.tenants',
   'core.web_origin_registry',
-  'pii.identity_sensitive_values',
 ]);
 const fail = (code) => {
   throw new AwsSetupError(`aws_dsql_${code}`);

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -6,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { Env } from '@authrim/ar-lib-core';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { processScheduledIdentifierReplacements } from '../identifier-replacement-scheduled';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -106,14 +106,12 @@ describe('identifier replacement scheduled recovery', () => {
   beforeEach(() => {
     admin = new DatabaseSync(':memory:');
     pii = new DatabaseSync(':memory:');
-    admin.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
-    pii.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/pii/d1/001_0_4_0_pii_baseline.sql'), 'utf8')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+      admin.exec(sql);
+    }
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      pii.exec(sql);
+    }
     adminD1 = new SqliteD1(admin);
     piiD1 = new SqliteD1(pii);
     vi.clearAllMocks();
@@ -172,22 +170,26 @@ describe('identifier replacement scheduled recovery', () => {
       nextShardId: 'pii-a',
     });
     expect(second.nextShardId).toBeNull();
-    expect(
-      admin
-        .prepare(
-          `SELECT after_shard_id, lease_owner, last_error_code
-           FROM identifier_replacement_scheduler_state WHERE singleton_id = 1`
-        )
-        .get()
-    ).toEqual({ after_shard_id: null, lease_owner: null, last_error_code: null });
+    const stateRow = admin
+      .prepare(
+        `SELECT lease_owner, value_json
+         FROM admin_coordination_state
+         WHERE scope_id = '__platform__' AND namespace = 'identifier_scheduler' AND state_key = 'singleton'`
+      )
+      .get() as { lease_owner: string | null; value_json: string };
+    expect(stateRow.lease_owner).toBeNull();
+    expect(JSON.parse(stateRow.value_json)).toMatchObject({
+      afterShardId: null,
+      lastErrorCode: null,
+    });
   });
 
   it('skips a concurrent invocation while the scheduler lease is active', async () => {
     admin
       .prepare(
-        `UPDATE identifier_replacement_scheduler_state
-          SET lease_owner = 'other', lease_expires_at = 100, updated_at = 1
-        WHERE singleton_id = 1`
+        `UPDATE admin_coordination_state
+           SET lease_owner = 'other', lease_expires_at = 100, updated_at = 1
+         WHERE scope_id = '__platform__' AND namespace = 'identifier_scheduler' AND state_key = 'singleton'`
       )
       .run();
 

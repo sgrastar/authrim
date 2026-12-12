@@ -64,13 +64,31 @@ export async function runtimeAuthenticationContinuation(input: {
     )
   )
     return undefined;
-  const read = (id: string) =>
-    input.db.queryOne<Visit>(
-      `SELECT id, step_id, state, selected_handle, state_json FROM flow_interaction_steps
-      WHERE tenant_id = ? AND interaction_id = ? AND id = ?`,
-      [input.tenantId, input.interactionId, id]
-    );
-  const origin = await read(requested.visit_id);
+  const row = await input.db.queryOne<{ steps_json: string | null }>(
+    'SELECT steps_json FROM flow_interactions WHERE tenant_id = ? AND id = ?',
+    [input.tenantId, input.interactionId]
+  );
+  const visitsById = new Map<string, Visit>();
+  if (row?.steps_json) {
+    try {
+      const parsed = JSON.parse(row.steps_json);
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (
+            item &&
+            typeof item === 'object' &&
+            typeof (item as { id?: unknown }).id === 'string'
+          ) {
+            visitsById.set((item as Visit).id, item as Visit);
+          }
+        }
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  const read = (id: string) => visitsById.get(id) ?? null;
+  const origin = read(requested.visit_id);
   if (!origin || origin.step_id !== requested.step_id || origin.state !== 'completed')
     return undefined;
   const sourceState = stateOf(origin.state_json);
@@ -103,7 +121,7 @@ export async function runtimeAuthenticationContinuation(input: {
         current_step_id: input.currentStepId,
         current_visit_id: input.currentVisitId,
       };
-    const visit = await read(id);
+    const visit = read(id);
     if (
       !visit ||
       (depth === 0 && visit.step_id !== input.currentStepId) ||

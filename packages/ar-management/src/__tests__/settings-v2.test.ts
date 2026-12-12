@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 /**
  * Settings API v2 Integration Tests
  *
@@ -117,12 +117,11 @@ class SqliteStatement {
 
 function createAdminD1(): D1Database {
   const database = new DatabaseSync(':memory:');
-  database.exec(
-    readRenderedMigrationSql(
-      new URL('../../../../migrations/admin/d1/', import.meta.url),
-      '001_0_5_0_admin_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    database.exec(sql);
+  }
 
   adminDatabases.add(database);
   const session = {
@@ -352,14 +351,12 @@ describe('Settings API v2', () => {
     const TENANT_OAUTH = '/api/admin/tenants/tenant_123/settings/oauth';
 
     async function storedDocuments(env: Env): Promise<number> {
-      let total = 0;
-      for (const table of ['tenant_settings_documents', 'platform_settings_documents']) {
-        const row = await env.DB_ADMIN.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{
-          n: number;
-        }>();
-        total += row?.n ?? 0;
-      }
-      return total;
+      const row = await env.DB_ADMIN.prepare(
+        "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document'"
+      ).first<{
+        n: number;
+      }>();
+      return row?.n ?? 0;
     }
 
     const seed = () =>
@@ -544,7 +541,7 @@ describe('Settings API v2', () => {
 
         expect(res.status).toBe(503);
         const row = await mockEnv.DB_ADMIN.prepare(
-          'SELECT COUNT(*) AS n FROM tenant_settings_documents'
+          "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = 'tenant'"
         ).first<{ n: number }>();
         expect(row?.n).toBe(0);
 
@@ -2101,8 +2098,8 @@ describe('Settings API v2', () => {
         });
         const canonical = [...adminDatabases][0]
           .prepare(
-            `SELECT document_json,projection_state FROM tenant_settings_documents
-            WHERE tenant_id=? AND scope_type='tenant' AND scope_id=? AND category='self-service'`
+            `SELECT document_json,projection_state FROM settings_documents
+            WHERE doc_kind='settings_document' AND tenant_id=? AND scope_kind='tenant' AND scope_id=? AND category_or_key='self-service'`
           )
           .get('tenant_123', 'tenant_123') as
           | { document_json: string; projection_state: string }

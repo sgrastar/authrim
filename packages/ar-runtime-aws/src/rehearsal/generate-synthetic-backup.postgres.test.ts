@@ -433,7 +433,7 @@ postgresIt.each(['embedded', 'external'] as const)(
         { credential_id: secrets.softwarePasskeyCredentialId, rp_id: expectedRp },
       ]);
       const sp = await db.core.query<{ config_json: string }>(
-        "SELECT config_json FROM identity_providers WHERE id='provider-a' AND tenant_id=$1",
+        "SELECT config_json FROM external_identity_providers WHERE id='provider-a' AND tenant_id=$1",
         ['tenant-a']
       );
       expect(JSON.parse(sp.rows[0].config_json) as unknown).toMatchObject({

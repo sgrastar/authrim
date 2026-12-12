@@ -9,6 +9,7 @@
  * falls back to a default the runtime would not use.
  */
 import {
+  ensureDatabaseAdapter,
   resolveAccountTombstonePolicy,
   resolveEffectiveSettings,
   resolvePlatformSettingsWithSources,
@@ -217,14 +218,28 @@ function auditEdit(from: AuditRetentionSource): RetentionEdit {
 }
 
 async function lookupPolicy(adapter: DatabaseAdapter, tenantId: string) {
-  const row = await adapter.queryOne<{
-    retention_days: number | string;
-    policy_generation: number | string;
-  }>(
-    'SELECT retention_days, policy_generation FROM lookup_retention_policies WHERE tenant_id = ?',
-    [tenantId],
-    { consistencyClass: 'primary_required' }
-  );
+  const tenantRow = await adapter.queryOne<{
+    lookup_retention_policy_json: string | null;
+  }>('SELECT lookup_retention_policy_json FROM tenants WHERE id = ?', [tenantId], {
+    consistencyClass: 'primary_required',
+  });
+  let row: { retention_days: number; policy_generation: number } | null = null;
+  if (tenantRow?.lookup_retention_policy_json) {
+    try {
+      const parsed = JSON.parse(tenantRow.lookup_retention_policy_json) as {
+        retention_days?: unknown;
+        policy_generation?: unknown;
+      };
+      if (parsed.retention_days !== undefined) {
+        row = {
+          retention_days: Number(parsed.retention_days),
+          policy_generation: Number(parsed.policy_generation ?? 1),
+        };
+      }
+    } catch {
+      throw new Error('retention_inventory_invalid_lookup_policy');
+    }
+  }
   // A tenant without a row has the table's default (180 days), as the purge does.
   const days = row ? Number(row.retention_days) : 180;
   if (
@@ -238,8 +253,9 @@ async function lookupPolicy(adapter: DatabaseAdapter, tenantId: string) {
   // generations left pending are superseded.
   const projected = row
     ? await adapter.queryOne<{ projected: number }>(
-        `SELECT COUNT(*) AS projected FROM lookup_retention_policy_projection_outbox
-          WHERE tenant_id = ? AND policy_generation = ? AND status = 'succeeded'`,
+        `SELECT COUNT(*) AS projected FROM core_event_outbox
+          WHERE tenant_id = ? AND outbox_kind = 'lookup_retention_projection'
+            AND route_generation = ? AND status = 'succeeded'`,
         [tenantId, Number(row.policy_generation)],
         { consistencyClass: 'primary_required' }
       )
@@ -319,21 +335,26 @@ export async function buildRetentionInventory(
           piiAdapters.map((adapter) =>
             adapter.queryOne<{ total: number; expired: number }>(
               `SELECT COUNT(*) AS total, SUM(CASE WHEN retention_until < ? THEN 1 ELSE 0 END) AS expired
-                 FROM users_pii_tombstone WHERE tenant_id = ?`,
+                 FROM pii_erasure_tombstones
+                WHERE tenant_id = ? AND erasure_kind = 'tombstone'`,
               [now, tenantId]
             )
           )
         ).then(sumCounts),
         // Reports whose file is kept now (as the retention task finds them: completed, or never
         // completed with a file left), and those past their time.
-        coreAdapter
+        (env.DB_ADMIN
+          ? ensureDatabaseAdapter(env.DB_ADMIN, 'retention-inventory-admin')
+          : coreAdapter
+        )
           .queryOne<{ total: number; expired: number }>(
             `SELECT COUNT(*) AS total,
-                    SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END) AS expired
-               FROM compliance_reports
-              WHERE tenant_id = ? AND status IN ('completed', 'generating', 'failed')
-                AND (object_catalog_id IS NOT NULL OR object_key_base IS NOT NULL)`,
-            [new Date(now).toISOString(), tenantId]
+                    CAST(COALESCE(SUM(CASE WHEN expires_at <= ? THEN 1 ELSE 0 END), 0) AS BIGINT) AS expired
+               FROM admin_jobs
+              WHERE tenant_id = ? AND job_type = 'compliance_report'
+                AND status IN ('completed', 'generating', 'failed')
+                AND (object_catalog_id IS NOT NULL OR result_object_key IS NOT NULL)`,
+            [now, tenantId]
           )
           .then((row) => sumCounts([row])),
       ])

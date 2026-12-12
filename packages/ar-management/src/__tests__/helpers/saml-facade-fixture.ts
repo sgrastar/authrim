@@ -91,7 +91,7 @@ export async function setup() {
   for (const profileId of ['saml-profile', 'saml-other']) {
     t.db
       .prepare(
-        "UPDATE destination_profile_versions SET schema_json = json_set(schema_json, '$.nameId', json(?)) WHERE profile_id = ?"
+        "UPDATE mapping_profile_versions SET schema_json = json_set(schema_json, '$.nameId', json(?)) WHERE version_kind = 'destination_version' AND profile_id = ?"
       )
       .run(
         JSON.stringify({
@@ -162,17 +162,17 @@ export async function setup() {
     const sp = config(setId, `https://${id}.example.test`);
     core
       .prepare(
-        `INSERT INTO identity_providers (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-      VALUES (?, ?, ?, 'saml_sp', ?, 1, 1, 1)`
+        `INSERT INTO external_identity_providers (id, tenant_id, name, protocol, provider_type, entity_id, config_json, enabled, created_at, updated_at)
+      VALUES (?, ?, ?, 'saml_sp', 'saml_sp', ?, ?, 1, 1, 1)`
       )
-      .run(id, TENANT, id, JSON.stringify(sp));
+      .run(id, TENANT, id, sp.entityId, JSON.stringify(sp));
     return sp;
   };
   t.db
     .prepare(
-      `INSERT INTO identity_mapping_test_users
-    (tenant_id, id, label, attributes_json, position, created_at, updated_at)
-    VALUES (?, 'tu_saml', 'SAML fixture', ?, 0, 1, 1)`
+      `INSERT INTO identity_mapping_reviews
+    (tenant_id, item_kind, id, label, payload_json, position, created_at, updated_at)
+    VALUES (?, 'test_fixture', 'tu_saml', 'SAML fixture', ?, 0, 1, 1)`
     )
     .run(TENANT, JSON.stringify({ email: 'fixture@example.test', nickname: 'legacy-subject' }));
   const explain = (sp: SAMLSPConfig, consent = 'all') =>

@@ -1,7 +1,6 @@
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../../types/env';
@@ -115,6 +114,19 @@ function d1(input: {
         bind: vi.fn(),
         all: vi.fn(async () => ({ success: true, results: input.lookupRows ?? [], meta: {} })),
         first: vi.fn(async () => {
+          if (sql.includes('pii_coordination_state')) {
+            return {
+              epoch_or_version: 1,
+              value_json: JSON.stringify({
+                binding_ref:
+                  input.metadataBindingRef ??
+                  (input.role === 'tenant_pii' ? 'TDB_PII_A' : 'TDB_USERS_A'),
+                data_role: input.role,
+                residency_partition: 'default',
+              }),
+              updated_at: 1,
+            };
+          }
           if (sql.includes('authrim_control_plane_shard_metadata')) {
             return {
               binding_ref:
@@ -130,14 +142,14 @@ function d1(input: {
           if (sql.includes('FROM linked_identities')) {
             return input.probeRows?.linkedIdentity ? { id: 'link-1' } : null;
           }
-          if (sql.includes('FROM external_identifier_unlink_operations')) {
+          if (sql.includes('FROM pii_identity_operations')) {
             return input.probeRows?.rawUnlinkOperation ? { operation_id: 'op-1' } : null;
           }
           if (sql.includes('FROM identity_accounts')) {
             if (input.accountLifecycleState === null) return null;
             return {
               id: input.accountId ?? 'account:user-a',
-              legacy_user_id: input.legacyUserId ?? 'user-a',
+              user_id: input.legacyUserId ?? 'user-a',
               lifecycle_state: input.accountLifecycleState ?? 'active',
               directory_publication_state: 'active',
               account_route_generation: input.accountRouteGeneration ?? 3,
@@ -190,11 +202,10 @@ const { DatabaseSync: ProbeDatabase } = createRequire(import.meta.url)('node:sql
 /** A fresh database with a family's 0.5.0 baseline, for the probe's own SQL. */
 function probeSchema(family: 'core' | 'pii'): ProbeSqlite {
   const database = new ProbeDatabase(':memory:');
-  const file = path.resolve(
-    __dirname,
-    `../../../../../migrations/${family}/d1/001_0_5_0_${family}_baseline.sql`
-  );
-  database.exec(renderPortableMigrationSql(readFileSync(file, 'utf8'), 'sqlite'));
+  const dir = path.resolve(__dirname, `../../../../../migrations/${family}/d1`);
+  for (const sql of readCurrentStreamSql(dir)) {
+    database.exec(sql);
+  }
   return database;
 }
 
@@ -218,6 +229,17 @@ function realSqlD1(input: {
         }),
         all: vi.fn(async () => ({ success: true, results: [], meta: {} })),
         first: vi.fn(async () => {
+          if (sql.includes('pii_coordination_state')) {
+            return {
+              epoch_or_version: 1,
+              value_json: JSON.stringify({
+                binding_ref: input.role === 'tenant_pii' ? 'TDB_PII_A' : 'TDB_USERS_A',
+                data_role: input.role,
+                residency_partition: 'default',
+              }),
+              updated_at: 1,
+            };
+          }
           if (sql.includes('authrim_control_plane_shard_metadata')) {
             return {
               binding_ref: input.role === 'tenant_pii' ? 'TDB_PII_A' : 'TDB_USERS_A',
@@ -228,7 +250,7 @@ function realSqlD1(input: {
           if (sql.includes('FROM identity_accounts') && !sql.includes('legal_holds')) {
             return {
               id: 'account:user-a',
-              legacy_user_id: 'user-a',
+              user_id: 'user-a',
               lifecycle_state: input.accountLifecycleState,
               directory_publication_state: 'disabled',
               account_route_generation: 3,
@@ -840,13 +862,22 @@ describe('runtime account data context', () => {
     }
 
     function link(tenantId: string, userId: string, providerId: string, subject: string) {
+      const accountId = `account:${userId}`;
       pii
         .prepare(
-          `INSERT INTO linked_identities (id, tenant_id, user_id, provider_id, provider_user_id,
-                                          linked_at, provisioning_state)
-           VALUES (?, ?, ?, ?, ?, 1, 'pending')`
+          `INSERT INTO account_pii_records (
+             tenant_id, account_id, user_id, subject_id, lifecycle_state, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, 'active', 1, 1)
+           ON CONFLICT (tenant_id, account_id) DO NOTHING`
         )
-        .run(`${tenantId}:${userId}:${subject}`, tenantId, userId, providerId, subject);
+        .run(tenantId, accountId, userId, `subject:${userId}`);
+      pii
+        .prepare(
+          `INSERT INTO linked_identities (id, tenant_id, account_id, user_id, provider_id, provider_user_id,
+                                          linked_at, provisioning_state)
+           VALUES (?, ?, ?, ?, ?, ?, 1, 'pending')`
+        )
+        .run(`${tenantId}:${userId}:${subject}`, tenantId, accountId, userId, providerId, subject);
     }
 
     /** As the saga writes one: the operation (its link must exist then), then the link goes. */
@@ -859,34 +890,37 @@ describe('runtime account data context', () => {
     }) {
       const tenantId = input.tenantId ?? 'tenant-a';
       const subject = input.subject ?? 'subject-a';
-      link(tenantId, 'user-a', 'provider-a', subject);
+      const accountId = input.accountId ?? 'account:user-a';
+      const userId = accountId.replace(/^account:/u, '');
+      link(tenantId, userId, 'provider-a', subject);
       pii
         .prepare(
-          `INSERT INTO external_identifier_unlink_operations (
-             operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-             issuer_sha256, subject_sha256, route_projection_json, state, created_at, updated_at
-           ) VALUES (?, ?, ?, 'user-a', ?, ?, ?, ?, '{}', 'pending', 1, 1)`
+          `INSERT INTO pii_identity_operations (
+             operation_id, tenant_id, operation_kind, account_id, user_id, state,
+             issuer_sha256, subject_sha256, raw_payload_json, projections_json,
+             created_at, updated_at
+           ) VALUES (?, ?, 'external_unlink', ?, ?, 'pending', ?, ?, ?, '{}', 1, 1)`
         )
         .run(
           input.id,
           tenantId,
-          input.accountId ?? 'account:user-a',
-          JSON.stringify('provider-a'),
-          JSON.stringify(subject),
+          accountId,
+          userId,
           await digest('provider-a'),
-          await digest(subject)
+          await digest(subject),
+          JSON.stringify({ issuer: 'provider-a', subject })
         );
       pii
         .prepare(
           'DELETE FROM linked_identities WHERE tenant_id = ? AND user_id = ? AND provider_user_id = ?'
         )
-        .run(tenantId, 'user-a', subject);
+        .run(tenantId, userId, subject);
       if (input.erased) {
         // As the account's deletion leaves it (account-directory-removal-producer).
         pii
           .prepare(
-            `UPDATE external_identifier_unlink_operations
-                SET state = 'blocked', issuer_json = NULL, subject_json = NULL,
+            `UPDATE pii_identity_operations
+                SET state = 'blocked', raw_payload_json = NULL, projections_json = NULL,
                     raw_values_erased_at = 1, error_code = 'account_deleted'
               WHERE operation_id = ?`
           )
@@ -912,7 +946,7 @@ describe('runtime account data context', () => {
       pii = probeSchema('pii');
       core.exec(
         `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state,
-                                        legacy_user_id, created_at, updated_at)
+                                        user_id, created_at, updated_at)
          VALUES ('account:user-a', 'tenant-a', 'person', 'deleted', 'user-a', 1, 1),
                 ('account:user-b', 'tenant-a', 'person', 'active', 'user-b', 1, 1)`
       );

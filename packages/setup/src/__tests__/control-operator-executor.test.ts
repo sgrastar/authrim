@@ -195,7 +195,7 @@ function client(options: { createError?: unknown; staleClaim?: boolean } = {}) {
       return results;
     }
     const statements = batch as Array<{ sql?: string }>;
-    if (statements.some((statement) => statement.sql?.includes('control_d1_create_budget'))) {
+    if (statements.some((statement) => statement.sql?.includes('control_coordination_state'))) {
       return [
         { success: true, results: [], meta: { changes: 1 } },
         {
@@ -261,6 +261,8 @@ function client(options: { createError?: unknown; staleClaim?: boolean } = {}) {
               create_status: 'succeeded',
               migration_status: 'blocked',
               observed_resource_id: 'observed:desired-1',
+              observed_state: 'present',
+              migration_state: 'requested',
               provider_database_id: 'database-id',
             },
           ],
@@ -269,7 +271,23 @@ function client(options: { createError?: unknown; staleClaim?: boolean } = {}) {
   });
   const api: SetupOperatorD1Client = {
     queryD1Batch,
-    queryD1: vi.fn(async () => [{ success: true, results: [] }]),
+    queryD1: vi.fn(async (_databaseId: string, sql: string) =>
+      sql.includes('FROM control_environments')
+        ? [
+            {
+              success: true,
+              results: [
+                {
+                  resource_policy_json: JSON.stringify({
+                    maxConcurrentProvisioning: 2,
+                    dailyDbCreateBudget: 5,
+                  }),
+                },
+              ],
+            },
+          ]
+        : [{ success: true, results: [] }]
+    ),
     listD1Databases: vi.fn(async () => []),
     createD1Database: vi.fn(async ({ name }) => {
       if (options.createError) throw options.createError;
@@ -311,22 +329,19 @@ describe('setup canonical Control operator executor', () => {
     expect(claimBatch[0]?.sql).toContain("status = 'blocked'");
     expect(claimBatch[0]?.sql).toContain('fencing_token = fencing_token + 1');
     const commitBatch = mocked.queryD1Batch.mock.calls[4]?.[1] as Array<{ sql: string }>;
-    expect(commitBatch).toHaveLength(12);
+    expect(commitBatch).toHaveLength(8);
+    expect(commitBatch[0]?.sql).toContain('UPDATE control_resources');
     expect(commitBatch.some((statement) => statement.sql.includes('actor_type'))).toBe(true);
     expect(
-      commitBatch.some((statement) =>
-        statement.sql.includes('control_provider_identity_projection_assertions')
-      )
-    ).toBe(true);
-    expect(
       commitBatch
-        .slice(0, 6)
+        .slice(0, 4)
         .every(
           (statement) =>
             statement.sql.includes("provider_create_state = 'identified'") &&
             statement.sql.includes('provider_resource_id = ?')
         )
     ).toBe(true);
+    expect(commitBatch[7]?.sql).toContain("desired.provider_create_state = 'identified'");
     expect(JSON.stringify(mocked.queryD1Batch.mock.calls)).not.toMatch(/api[_-]?token|secret/iu);
   });
 
@@ -350,13 +365,10 @@ describe('setup canonical Control operator executor', () => {
     ).resolves.toMatchObject({ state: 'awaiting_migration' });
 
     const commitBatch = mocked.queryD1Batch.mock.calls[4]?.[1] as Array<{ sql: string }>;
-    expect(commitBatch[2]?.sql).toContain('UPDATE control_lookup_physical_shards');
-    expect(commitBatch[2]?.sql).toContain('WHERE lookup_shard_id = ?');
-    const assertion = commitBatch.find((statement) =>
-      statement.sql.startsWith('INSERT INTO control_provider_identity_projection_assertions')
-    );
-    expect(assertion?.sql).toContain('FROM control_lookup_physical_shards shard');
-    expect(assertion?.sql).toContain('shard.lookup_shard_id = ?');
+    expect(commitBatch[1]?.sql).toContain('UPDATE control_lookup_shards');
+    expect(commitBatch[1]?.sql).toContain('WHERE lookup_shard_id = ?');
+    expect(commitBatch[7]?.sql).toContain('JOIN control_lookup_shards shard');
+    expect(commitBatch[7]?.sql).toContain('shard.lookup_shard_id = ?');
   });
 
   it('keeps a transient failure operator-actionable without exposing the provider body', async () => {
@@ -529,23 +541,25 @@ describe('setup canonical Control operator executor', () => {
         };
         return results;
       }
-      if (
-        batch.some((statement) => statement.sql.includes('authrim_control_plane_shard_metadata'))
-      ) {
+      if (batch.some((statement) => statement.sql.includes('core_coordination_state'))) {
         return [
           { success: true, results: [] },
           {
             success: true,
             results: [
               {
-                binding_ref: migratingOperation.bindingRef,
-                data_role: migratingOperation.dataRole,
-                residency_partition: migratingOperation.residencyPartition,
-                migration_generation: 1,
-                release_id: '0.4.0',
-                manifest_digest: manifestDigest,
-                expected_file_count: 1,
-                last_filename: '001_example.sql',
+                epoch_or_version: 1,
+                value_json: JSON.stringify({
+                  binding_ref: migratingOperation.bindingRef,
+                  data_role: migratingOperation.dataRole,
+                  residency_partition: migratingOperation.residencyPartition,
+                  migration_generation: 1,
+                  release_id: '0.4.0',
+                  manifest_digest: manifestDigest,
+                  expected_file_count: 1,
+                  last_filename: '001_example.sql',
+                }),
+                updated_at: 200,
               },
             ],
           },
@@ -556,6 +570,21 @@ describe('setup canonical Control operator executor', () => {
     const api: SetupOperatorD1Client = {
       queryD1Batch,
       queryD1: vi.fn(async (_databaseId, query) => {
+        if (query.includes('FROM control_environments')) {
+          return [
+            {
+              success: true,
+              results: [
+                {
+                  resource_policy_json: JSON.stringify({
+                    maxConcurrentProvisioning: 2,
+                    dailyDbCreateBudget: 5,
+                  }),
+                },
+              ],
+            },
+          ];
+        }
         if (query.startsWith('SELECT filename')) return [{ success: true, results: [] }];
         return [
           {
@@ -600,7 +629,7 @@ describe('setup canonical Control operator executor', () => {
       | Array<{ sql: string }>
       | undefined;
     expect(claimBatch?.[0]?.sql).toContain(
-      "migration.state IN ('requested', 'applying', 'waiting_retry', 'ready')"
+      "resource.migration_state IN ('requested', 'applying', 'waiting_retry', 'ready')"
     );
     expect(claimBatch?.[0]?.sql).toContain('lock_expires_at <= ?');
     expect(queryD1Batch.mock.calls.some((call) => call[0] === 'database-id')).toBe(true);
@@ -648,7 +677,7 @@ describe('setup canonical Control operator executor', () => {
     const queryD1Batch = vi.fn(async (_databaseId: string, batch: readonly { sql: string }[]) => {
       const firstSql = batch[0]?.sql ?? '';
       const results = successfulBatch(batch.length);
-      if (firstSql.includes('INSERT OR IGNORE INTO control_worker_binding_reconciliations')) {
+      if (firstSql.includes('INSERT INTO control_operation_targets')) {
         results[2] = {
           success: true,
           results: [
@@ -660,8 +689,10 @@ describe('setup canonical Control operator executor', () => {
               shard_id: bindingOperation.shardId,
               binding_ref: bindingOperation.bindingRef,
               data_role: bindingOperation.dataRole,
-              residency_partition: bindingOperation.residencyPartition,
-              migration_generation: 1,
+              payload_json: JSON.stringify({
+                residencyPartition: bindingOperation.residencyPartition,
+                migrationGeneration: 1,
+              }),
               provider_database_id: 'database-id',
               state: 'pending',
               expected_source_version_id: null,
@@ -676,7 +707,7 @@ describe('setup canonical Control operator executor', () => {
           success: true,
           results: [{ total_count: 1, patched_count: 0 }],
         };
-      } else if (firstSql.includes('INSERT INTO control_worker_deployment_leases')) {
+      } else if (firstSql.includes('INSERT INTO control_leases')) {
         results[1] = {
           success: true,
           results: [
@@ -687,6 +718,7 @@ describe('setup canonical Control operator executor', () => {
               fencing_token: 1,
               expected_source_version_id: 'version-old',
               mutation_started: 0,
+              checkpoint_json: '{}',
               previous_deployment_id: null,
               patch_result_version_id: null,
               patch_result_deployment_id: null,
@@ -719,7 +751,7 @@ describe('setup canonical Control operator executor', () => {
       ) {
         patchRecorded = true;
         throw new Error('control_db_response_lost_after_commit');
-      } else if (firstSql.includes('SELECT state, patch_result_version_id')) {
+      } else if (firstSql.includes('SELECT status AS state, patch_result_version_id')) {
         results[0] = {
           success: true,
           results: [
@@ -776,9 +808,7 @@ describe('setup canonical Control operator executor', () => {
     );
     expect(patchRecorded).toBe(true);
     expect(
-      queryD1Batch.mock.calls.some((call) =>
-        call[1][0]?.sql.includes('DELETE FROM control_worker_deployment_leases')
-      )
+      queryD1Batch.mock.calls.some((call) => call[1][0]?.sql.includes('DELETE FROM control_leases'))
     ).toBe(false);
     expect(JSON.stringify(queryD1Batch.mock.calls)).not.toMatch(/api[_-]?token|secret/iu);
   });
@@ -828,7 +858,7 @@ describe('setup canonical Control operator executor', () => {
     const queryD1Batch = vi.fn(async (_databaseId: string, batch: readonly { sql: string }[]) => {
       const firstSql = batch[0]?.sql ?? '';
       const results = successfulBatch(batch.length);
-      if (firstSql.includes('INSERT OR IGNORE INTO control_worker_binding_reconciliations')) {
+      if (firstSql.includes('INSERT INTO control_operation_targets')) {
         results[2] = {
           success: true,
           results: bindingOperation.bindingTargets.map((target) => ({
@@ -839,8 +869,10 @@ describe('setup canonical Control operator executor', () => {
             shard_id: target.shardId,
             binding_ref: target.bindingRef,
             data_role: target.dataRole,
-            residency_partition: target.residencyPartition,
-            migration_generation: target.migrationGeneration,
+            payload_json: JSON.stringify({
+              residencyPartition: target.residencyPartition,
+              migrationGeneration: target.migrationGeneration,
+            }),
             provider_database_id: target.databaseId,
             state: 'pending',
             expected_source_version_id: null,
@@ -851,7 +883,7 @@ describe('setup canonical Control operator executor', () => {
           })),
         };
         results[3] = { success: true, results: [{ total_count: 2, patched_count: 0 }] };
-      } else if (firstSql.includes('INSERT INTO control_worker_deployment_leases')) {
+      } else if (firstSql.includes('INSERT INTO control_leases')) {
         results[1] = {
           success: true,
           results: [
@@ -862,6 +894,7 @@ describe('setup canonical Control operator executor', () => {
               fencing_token: 1,
               expected_source_version_id: 'version-old',
               mutation_started: 0,
+              checkpoint_json: '{}',
               previous_deployment_id: null,
               patch_result_version_id: null,
               patch_result_deployment_id: null,
@@ -995,7 +1028,7 @@ describe('setup canonical Control operator executor', () => {
       ) => {
         const firstSql = batch[0]?.sql ?? '';
         const results = successfulBatch(batch.length);
-        if (firstSql.includes('INSERT OR IGNORE INTO control_worker_binding_reconciliations')) {
+        if (firstSql.includes('INSERT INTO control_operation_targets')) {
           results[2] = {
             success: true,
             results: bindingOperation.bindingTargets.map((target) => ({
@@ -1006,8 +1039,10 @@ describe('setup canonical Control operator executor', () => {
               shard_id: target.shardId,
               binding_ref: target.bindingRef,
               data_role: target.dataRole,
-              residency_partition: target.residencyPartition,
-              migration_generation: target.migrationGeneration,
+              payload_json: JSON.stringify({
+                residencyPartition: target.residencyPartition,
+                migrationGeneration: target.migrationGeneration,
+              }),
               provider_database_id: target.databaseId,
               state: 'pending',
               expected_source_version_id: null,
@@ -1018,7 +1053,7 @@ describe('setup canonical Control operator executor', () => {
             })),
           };
           results[3] = { success: true, results: [{ total_count: 2, patched_count: 0 }] };
-        } else if (firstSql.includes('INSERT INTO control_worker_deployment_leases')) {
+        } else if (firstSql.includes('INSERT INTO control_leases')) {
           leaseAcquisitions += 1;
           results[1] = {
             success: true,
@@ -1028,9 +1063,9 @@ describe('setup canonical Control operator executor', () => {
                 worker_script_name: 'test-ar-auth',
                 owner_operation_id: bindingOperation.operationId,
                 fencing_token: 1,
-                expected_source_version_id: batch[0]?.params?.[4],
+                expected_source_version_id: batch[0]?.params?.[5],
                 mutation_started: 0,
-                mutation_started_at: null,
+                checkpoint_json: '{}',
                 previous_deployment_id: null,
                 patch_result_version_id: null,
                 patch_result_deployment_id: null,
@@ -1040,7 +1075,7 @@ describe('setup canonical Control operator executor', () => {
           };
         } else if (firstSql.includes('SELECT 1 AS valid')) {
           results[0] = { success: true, results: [{ valid: 1 }] };
-        } else if (firstSql.includes('DELETE FROM control_worker_deployment_leases')) {
+        } else if (firstSql.includes('DELETE FROM control_leases')) {
           results[1] = { success: true, results: [] };
         } else if (firstSql.includes('UPDATE control_operations') && batch.length === 5) {
           results[4] = {
@@ -1127,12 +1162,12 @@ describe('setup canonical Control operator executor', () => {
     expect(leaseAcquisitions).toBe(2);
     expect(
       queryD1Batch.mock.calls.some((call) =>
-        call[1].some((statement) => statement.sql.includes('mutation_started_at = COALESCE'))
+        call[1].some((statement) => statement.sql.includes('checkpoint_json = CASE'))
       )
     ).toBe(true);
     expect(
       queryD1Batch.mock.calls.filter((call) =>
-        call[1][0]?.sql.includes('DELETE FROM control_worker_deployment_leases')
+        call[1][0]?.sql.includes('DELETE FROM control_leases')
       )
     ).toHaveLength(1);
   });

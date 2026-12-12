@@ -1,4 +1,15 @@
-import type { DatabaseAdapter } from '../../db';
+import type { DatabaseAdapter, PreparedStatement } from '../../db';
+
+export interface StoredCustomFieldEntry {
+  value: string;
+  type: string;
+}
+
+export interface StoredUserCustomFieldRow {
+  field_name: string;
+  field_value: string;
+  field_type: string;
+}
 
 export interface UpsertUserCustomFieldValueParams {
   adapter: DatabaseAdapter;
@@ -9,20 +20,14 @@ export interface UpsertUserCustomFieldValueParams {
   fieldType: string;
 }
 
-const UPDATE_USER_CUSTOM_FIELD_SQL =
-  'UPDATE user_custom_fields SET field_value = ?, field_type = ? WHERE tenant_id = ? AND user_id = ? AND field_name = ?';
-
-/** The account of the attribute, when it is being deleted (or deleted). */
-const REMOVED_ACCOUNT_SQL = `SELECT 1 FROM identity_accounts removed
-  WHERE removed.tenant_id = ? AND removed.legacy_user_id = ?
-    AND removed.lifecycle_state IN ('deleting', 'deleted')`;
-/** The update, refused (no row) for an account being deleted. */
-const GUARDED_UPDATE_USER_CUSTOM_FIELD_SQL = `${UPDATE_USER_CUSTOM_FIELD_SQL}
-  AND NOT EXISTS (${REMOVED_ACCOUNT_SQL})`;
-/** The insert, refused (no row) for an account being deleted. */
-const GUARDED_INSERT_USER_CUSTOM_FIELD_SQL = `INSERT INTO user_custom_fields
-  (tenant_id, user_id, field_name, field_value, field_type)
-  SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (${REMOVED_ACCOUNT_SQL})`;
+export interface MutateUserCustomFieldsParams {
+  adapter: DatabaseAdapter;
+  userId: string;
+  tenantId: string;
+  set?: Record<string, StoredCustomFieldEntry>;
+  remove?: readonly string[];
+  clearAll?: boolean;
+}
 
 /** Raised instead of writing a custom attribute of an account being deleted, or deleted. */
 export class CustomFieldAccountRemovedError extends Error {
@@ -32,92 +37,269 @@ export class CustomFieldAccountRemovedError extends Error {
   }
 }
 
-type Writer = Pick<DatabaseAdapter, 'execute' | 'queryOne'>;
+interface AccountCustomFieldsStateRow {
+  id: string;
+  account_type: string;
+  lifecycle_state: string;
+  registration_state: string;
+  directory_publication_state: string;
+  custom_fields_json: string | null;
+  version: number | string | null;
+}
 
-async function accountRemoved(writer: Writer, tenantId: string, userId: string) {
-  const account = await writer.queryOne<{ lifecycle_state?: string | null }>(
-    'SELECT lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
-    [tenantId, userId]
+const MAX_CAS_ATTEMPTS = 5;
+
+export function parseStoredCustomFieldsJson(
+  raw: string | unknown | null | undefined
+): Record<string, StoredCustomFieldEntry> {
+  if (!raw) return {};
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+  const result: Record<string, StoredCustomFieldEntry> = {};
+  for (const [key, entry] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof entry === 'string') {
+      result[key] = { value: entry, type: 'string' };
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      const record = entry as Record<string, unknown>;
+      if (typeof record.value === 'string') {
+        result[key] = {
+          value: record.value,
+          type: typeof record.type === 'string' && record.type ? record.type : 'string',
+        };
+      }
+    }
+  }
+  return result;
+}
+
+export function serializeStoredCustomFieldsJson(
+  entries: Record<string, StoredCustomFieldEntry>
+): string {
+  const keys = Object.keys(entries).sort();
+  if (keys.length === 0) return '{}';
+  const sorted: Record<string, StoredCustomFieldEntry> = {};
+  for (const key of keys) {
+    sorted[key] = entries[key];
+  }
+  return JSON.stringify(sorted);
+}
+
+export function toStoredUserCustomFieldRows(
+  raw: string | unknown | null | undefined
+): StoredUserCustomFieldRow[] {
+  const entries = parseStoredCustomFieldsJson(raw);
+  return Object.entries(entries).map(([field_name, entry]) => ({
+    field_name,
+    field_value: entry.value,
+    field_type: entry.type,
+  }));
+}
+
+export async function readUserCustomFields(
+  adapter: Pick<DatabaseAdapter, 'queryOne'>,
+  tenantId: string,
+  userId: string,
+  options?: { consistencyClass?: 'primary_required' }
+): Promise<Record<string, StoredCustomFieldEntry>> {
+  const row = await adapter.queryOne<{ custom_fields_json: string | null }>(
+    'SELECT custom_fields_json FROM identity_accounts WHERE tenant_id = ? AND user_id = ? LIMIT 1',
+    [tenantId, userId],
+    options?.consistencyClass ? { consistencyClass: options.consistencyClass } : undefined
   );
-  return account?.lifecycle_state === 'deleting' || account?.lifecycle_state === 'deleted';
+  return parseStoredCustomFieldsJson(row?.custom_fields_json);
 }
 
 /**
- * Portable write path for user_custom_fields.
+ * CAS-guarded mutation of `identity_accounts.custom_fields_json`.
  *
- * We intentionally avoid dialect-specific UPSERT syntax here so the custom-claims
- * slice can run unchanged across D1/SQLite, PostgreSQL, and MySQL adapters.
- * The table's canonical key is `(tenant_id, user_id, field_name)`, so duplicated
- * user IDs across tenants do not collide.
- *
- * An account being deleted (or deleted) gets no attribute again (a concurrent update that read
- * the user before the deletion): the deletion removes its rows, and a write that comes after
- * would bring them back (CustomFieldAccountRemovedError). On D1 each statement carries the check
- * (D1 runs one statement at a time). On PostgreSQL the account row is locked for the write first,
- * so a deletion that moves the account to `deleting` waits for it, and one already moved is seen.
+ * Refuses writes for accounts in `deleting` or `deleted` (`CustomFieldAccountRemovedError`),
+ * serialises concurrent writers with `version = ?` optimistic CAS (DSQL-portable, no `FOR SHARE`),
+ * and emits an `account_webhook_outbox` `custom_profile` notification when a published user
+ * account's stored custom fields change.
  */
+export async function mutateUserCustomFields(
+  params: MutateUserCustomFieldsParams
+): Promise<boolean> {
+  const { adapter, tenantId, userId } = params;
+  for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
+    const account = await adapter.queryOne<AccountCustomFieldsStateRow>(
+      `SELECT id, account_type, lifecycle_state, registration_state,
+              directory_publication_state, custom_fields_json, version
+         FROM identity_accounts
+        WHERE tenant_id = ? AND user_id = ?
+        LIMIT 1`,
+      [tenantId, userId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!account) {
+      if (params.clearAll || (params.remove?.length && !Object.keys(params.set ?? {}).length)) {
+        return false;
+      }
+      throw new Error('custom_field_account_not_found');
+    }
+    if (account.lifecycle_state === 'deleting' || account.lifecycle_state === 'deleted') {
+      if (params.clearAll) {
+        // Erasure / directory removal cleanup may clear custom_fields_json after marking deleted.
+        const currentRaw = serializeStoredCustomFieldsJson(
+          parseStoredCustomFieldsJson(account.custom_fields_json)
+        );
+        if (currentRaw === '{}') return false;
+        const result = await adapter.execute(
+          `UPDATE identity_accounts
+              SET custom_fields_json = '{}', version = ?
+            WHERE tenant_id = ? AND id = ?`,
+          [Number(account.version ?? 1) + 1, tenantId, account.id]
+        );
+        return result.rowsAffected > 0;
+      }
+      throw new CustomFieldAccountRemovedError();
+    }
+
+    const previousEntries = parseStoredCustomFieldsJson(account.custom_fields_json);
+    const previousSerialized = serializeStoredCustomFieldsJson(previousEntries);
+    const nextEntries: Record<string, StoredCustomFieldEntry> = params.clearAll
+      ? {}
+      : { ...previousEntries };
+    if (!params.clearAll) {
+      for (const key of params.remove ?? []) {
+        delete nextEntries[key];
+      }
+      for (const [key, entry] of Object.entries(params.set ?? {})) {
+        nextEntries[key] = { value: entry.value, type: entry.type || 'string' };
+      }
+    }
+    const nextSerialized = serializeStoredCustomFieldsJson(nextEntries);
+    const changed = nextSerialized !== previousSerialized;
+    const currentVersion = Number(account.version ?? 1);
+    const now = Date.now();
+
+    const hasExplicitVersion = account.version !== null && account.version !== undefined;
+    const updateStatement: PreparedStatement = hasExplicitVersion
+      ? {
+          sql: `UPDATE identity_accounts
+                   SET custom_fields_json = ?,
+                       version = ?
+                 WHERE tenant_id = ?
+                   AND id = ?
+                   AND version = ?
+                   AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+          params: [nextSerialized, currentVersion + 1, tenantId, account.id, currentVersion],
+          expectedRowsAffected: 1,
+        }
+      : {
+          sql: `UPDATE identity_accounts
+                   SET custom_fields_json = ?,
+                       version = ?
+                 WHERE tenant_id = ?
+                   AND id = ?
+                   AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+          params: [nextSerialized, currentVersion + 1, tenantId, account.id],
+          expectedRowsAffected: 1,
+        };
+
+    const shouldEmitWebhook =
+      changed &&
+      account.account_type === 'user' &&
+      account.directory_publication_state === 'active';
+
+    const webhookStatement: PreparedStatement | null = shouldEmitWebhook
+      ? {
+          sql: `INSERT INTO core_event_outbox (
+                  id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+                  status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+                ) VALUES (?, ?, 'account_webhook', 'account.webhook', 'account.updated', 'user', ?, 'pending', 0, 0, ?, ?, ?)
+                ON CONFLICT (id) DO NOTHING`,
+          params: [
+            `evt_${crypto.randomUUID().replace(/-/g, '')}`,
+            tenantId,
+            userId,
+            JSON.stringify({
+              user_id: userId,
+              event_type: 'account.updated',
+              registration_state: account.registration_state,
+              previous_registration_state: null,
+              changed_field: 'custom_profile',
+              occurred_at: now,
+            }),
+            now,
+            now,
+          ],
+        }
+      : null;
+
+    try {
+      if (webhookStatement && typeof adapter.batch === 'function') {
+        const results = await adapter.batch([updateStatement, webhookStatement], { retry: false });
+        if ((results[0]?.rowsAffected ?? 0) === 1) {
+          return changed;
+        }
+      } else {
+        const result = await adapter.execute(updateStatement.sql, updateStatement.params);
+        if (result.rowsAffected === 1) {
+          if (webhookStatement) {
+            await adapter.execute(webhookStatement.sql, webhookStatement.params);
+          }
+          return changed;
+        }
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('CAS mismatch')) {
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new Error('custom_field_cas_conflict');
+}
+
 export async function upsertUserCustomFieldValue(
   params: UpsertUserCustomFieldValueParams
 ): Promise<void> {
-  const { adapter, userId, tenantId } = params;
-  if (adapter.getType?.() === 'postgres') {
-    await adapter.transaction(async (tx) => {
-      const account = await tx.queryOne<{ lifecycle_state: string }>(
-        `SELECT lifecycle_state FROM identity_accounts
-          WHERE tenant_id = ? AND legacy_user_id = ? FOR SHARE`,
-        [tenantId, userId]
-      );
-      if (account?.lifecycle_state === 'deleting' || account?.lifecycle_state === 'deleted') {
-        throw new CustomFieldAccountRemovedError();
-      }
-      // One statement: a duplicate key would leave the transaction failed (no retry inside it).
-      await tx.execute(
-        `INSERT INTO user_custom_fields (tenant_id, user_id, field_name, field_value, field_type)
-         VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT (tenant_id, user_id, field_name)
-         DO UPDATE SET field_value = EXCLUDED.field_value, field_type = EXCLUDED.field_type`,
-        [tenantId, userId, params.fieldName, params.fieldValue, params.fieldType]
-      );
-    });
-    return;
-  }
-  await writeUserCustomFieldValue(adapter, params);
+  await mutateUserCustomFields({
+    adapter: params.adapter,
+    tenantId: params.tenantId,
+    userId: params.userId,
+    set: {
+      [params.fieldName]: {
+        value: params.fieldValue,
+        type: params.fieldType,
+      },
+    },
+  });
 }
 
-async function writeUserCustomFieldValue(
-  writer: Writer,
-  params: UpsertUserCustomFieldValueParams
-): Promise<void> {
-  const { userId, tenantId, fieldName, fieldValue, fieldType } = params;
-  const removedParams = [tenantId, userId];
-  const updateSql = GUARDED_UPDATE_USER_CUSTOM_FIELD_SQL;
-  const updateParams = [fieldValue, fieldType, tenantId, userId, fieldName, ...removedParams];
-  const updateResult = await writer.execute(updateSql, updateParams);
+export async function deleteUserCustomFieldValue(params: {
+  adapter: DatabaseAdapter;
+  tenantId: string;
+  userId: string;
+  fieldName: string;
+}): Promise<boolean> {
+  return mutateUserCustomFields({
+    adapter: params.adapter,
+    tenantId: params.tenantId,
+    userId: params.userId,
+    remove: [params.fieldName],
+  });
+}
 
-  if (updateResult.rowsAffected > 0) {
-    return;
-  }
-
-  try {
-    const inserted = await writer.execute(GUARDED_INSERT_USER_CUSTOM_FIELD_SQL, [
-      tenantId,
-      userId,
-      fieldName,
-      fieldValue,
-      fieldType,
-      ...removedParams,
-    ]);
-    // The guarded insert writes nothing for an account being deleted.
-    if (inserted.rowsAffected === 0 && (await accountRemoved(writer, tenantId, userId))) {
-      throw new CustomFieldAccountRemovedError();
-    }
-  } catch (error) {
-    if (error instanceof CustomFieldAccountRemovedError) throw error;
-    const retryUpdateResult = await writer.execute(updateSql, updateParams);
-    if (retryUpdateResult.rowsAffected > 0) {
-      return;
-    }
-
-    throw error;
-  }
+export async function clearUserCustomFields(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  userId: string
+): Promise<boolean> {
+  return mutateUserCustomFields({
+    adapter,
+    tenantId,
+    userId,
+    clearAll: true,
+  });
 }

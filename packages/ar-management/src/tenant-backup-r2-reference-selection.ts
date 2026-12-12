@@ -46,7 +46,7 @@ function addSummary(
   if (summary.kind === 'hold') {
     if (
       keys !== 'databaseId,family,holdDatasetId,kind,rowId' ||
-      !['admin.logging_dlq_items', 'admin.logging_message_jobs'].includes(
+      !['admin.logging_delivery_events.admin', 'admin.logging_message_jobs'].includes(
         String(summary.holdDatasetId)
       )
     )

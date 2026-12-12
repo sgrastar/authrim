@@ -221,7 +221,7 @@ async function resolveAuditUserAnonymizedId(
   await resolveAccountDataContextFromHono(c, userId);
   const piiCtx = createPIIContextFromHono(c, tenantId);
   const row = await piiCtx.defaultPiiAdapter.queryOne<{ anonymized_user_id: string }>(
-    'SELECT anonymized_user_id FROM user_anonymization_map WHERE tenant_id = ? AND user_id = ?',
+    "SELECT anonymized_user_id FROM pii_erasure_tombstones WHERE tenant_id = ? AND erasure_kind = 'anonymization_map' AND record_id = ?",
     [tenantId, userId],
     { consistencyClass: 'primary_required' }
   );
@@ -277,8 +277,9 @@ async function resolveAuditUserIdMap(
       chunks.map((chunk) =>
         store.query<{ anonymized_user_id: string; user_id: string }>(
           `SELECT anonymized_user_id, user_id
-             FROM user_anonymization_map
-            WHERE tenant_id = ? AND anonymized_user_id IN (${chunk.map(() => '?').join(', ')})`,
+             FROM pii_erasure_tombstones
+            WHERE tenant_id = ? AND erasure_kind = 'anonymization_map'
+              AND anonymized_user_id IN (${chunk.map(() => '?').join(', ')})`,
           [tenantId, ...chunk],
           { consistencyClass: 'primary_required' }
         )
@@ -2658,8 +2659,8 @@ export async function adminUserConsentRevokeHandler(c: Context<{ Bindings: Env }
       id: string;
       scope: string;
     }>(
-      `SELECT id, scope FROM oauth_client_consents
-       WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+      `SELECT id, scope FROM protocol_release_consents
+       WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?`,
       [tenantId, userId, clientId]
     );
 

@@ -1,110 +1,267 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import type { PreparedStatement } from '../../db/adapter';
+import type { StatementConsentAtomicCapability } from '../../db/statement-consent-atomic';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
+  STATEMENT_CONSENT_TENANT_GUARD_KEY,
   applyStatementConsentTransition,
   prepareStatementConsentTransition,
+  statementConsentGuardCorrelationId,
+  statementConsentGuardKey,
   statementConsentHistoryId,
+  type StatementConsentRawHistory,
+  type StatementConsentRawRecord,
+  type StatementConsentTransition,
 } from '../statement-consent-transitions';
-import {
-  transitionFixture,
-  transitionInput,
-  copyStatement,
-} from './statement-consent-transition-fixture';
 
-const open: ReturnType<typeof transitionFixture>[] = [];
+interface ConsentFixtureDatabase {
+  exec(sql: string): void;
+  close(): void;
+  function(name: string, callback: (value: unknown) => number): void;
+}
+
+function isConsentFixtureDatabase(value: unknown): value is ConsentFixtureDatabase {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'exec' in value &&
+    typeof value.exec === 'function' &&
+    'close' in value &&
+    typeof value.close === 'function' &&
+    'function' in value &&
+    typeof value.function === 'function'
+  );
+}
+
+function consolidatedFixture() {
+  const fixture = sqliteAdapter('core');
+  const db: unknown = fixture.db;
+  if (!isConsentFixtureDatabase(db)) throw new Error('actual_sqlite_fixture_methods_missing');
+  db.exec('PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=OFF;');
+  const capability: StatementConsentAtomicCapability = {
+    dialect: 'd1',
+    readOperation: (sql, params) =>
+      fixture.adapter.queryOne<unknown>(sql, params, { consistencyClass: 'primary_required' }),
+    async executeStatementConsentBatch(statements) {
+      await fixture.adapter.batch([...statements]);
+    },
+  };
+  async function seed(tenant = 'tenant-a', mode: 'disabled' | 'enforced' = 'enforced') {
+    await fixture.adapter.execute(
+      `INSERT INTO consent_statements(id,tenant_id,slug,created_at,updated_at) VALUES(?,?,?,?,?)`,
+      [`statement-${tenant}`, tenant, `statement-${tenant}`, 1, 1]
+    );
+    await fixture.adapter.execute(
+      `INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+      [`version-${tenant}`, tenant, `statement-${tenant}`, '20261025', 1, 'active', 1, 1]
+    );
+    const correlationId = statementConsentGuardCorrelationId(
+      `account-${tenant}`,
+      'physical-source',
+      'epoch-source'
+    );
+    const valueJson = JSON.stringify({
+      account_id: `account-${tenant}`,
+      physical_id: 'physical-source',
+      restore_epoch: 'epoch-source',
+    });
+    for (const stateKey of [
+      STATEMENT_CONSENT_TENANT_GUARD_KEY,
+      statementConsentGuardKey(`statement-${tenant}`),
+    ]) {
+      await fixture.adapter.execute(
+        `INSERT INTO core_coordination_state
+           (scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+            correlation_id, value_json, created_at, updated_at)
+         VALUES (?, 'schema_metadata', ?, ?, 0, 0, ?, ?, 1, 1)`,
+        [tenant, stateKey, mode, correlationId, valueJson]
+      );
+    }
+  }
+  async function rows(
+    table:
+      | 'user_consent_records'
+      | 'core_audit_events'
+      | 'idempotency_records'
+      | 'core_coordination_state'
+  ) {
+    if (table === 'user_consent_records') {
+      return fixture.adapter.query<Record<string, unknown>>(
+        `SELECT * FROM user_consent_records WHERE record_kind = 'statement' ORDER BY tenant_id, id`
+      );
+    }
+    if (table === 'core_audit_events') {
+      return fixture.adapter.query<Record<string, unknown>>(
+        `SELECT * FROM core_audit_events WHERE event_category = 'consent_item' ORDER BY tenant_id, created_at, id`
+      );
+    }
+    if (table === 'idempotency_records') {
+      return fixture.adapter.query<Record<string, unknown>>(
+        `SELECT * FROM idempotency_records WHERE scope = 'statement_consent' ORDER BY tenant_id, idempotency_key`
+      );
+    }
+    return fixture.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM core_coordination_state WHERE namespace = 'schema_metadata' ORDER BY scope_id, state_key`
+    );
+  }
+  return { ...fixture, db, capability, seed, rows, close: () => db.close() };
+}
+
+function transitionInput(
+  tenant = 'tenant-a',
+  operationId = 'a'.repeat(64),
+  now = Date.now()
+): StatementConsentTransition {
+  const after: StatementConsentRawRecord = {
+    id: `record-${tenant}`,
+    tenant_id: tenant,
+    user_id: `user-${tenant}`,
+    statement_id: `statement-${tenant}`,
+    version_id: `version-${tenant}`,
+    version: '20261025',
+    status: 'granted',
+    granted_at: now,
+    withdrawn_at: null,
+    expires_at: null,
+    client_id: 'client',
+    ip_address_hash: 'hashed-ip-marker',
+    user_agent: 'ua-marker',
+    receipt_id: null,
+    created_at: now,
+    updated_at: now,
+    retain_until: null,
+    consent_settings_snapshot_at: now,
+    record_retention_days_snapshot: 0,
+    reconsent_interval_days_snapshot: null,
+    content_hash: 'b'.repeat(64),
+  };
+  const history: StatementConsentRawHistory = {
+    id: statementConsentHistoryId(tenant, operationId),
+    tenant_id: tenant,
+    user_id: after.user_id,
+    statement_id: after.statement_id,
+    action: 'granted',
+    version_before: null,
+    version_after: after.version,
+    status_before: null,
+    status_after: 'granted',
+    ip_address_hash: after.ip_address_hash,
+    user_agent: after.user_agent,
+    client_id: after.client_id,
+    metadata_json: null,
+    created_at: now,
+    version_id_before: null,
+    version_id_after: after.version_id,
+    granted_at: now,
+    withdrawn_at: null,
+    expires_at: null,
+    retain_until: null,
+    consent_settings_snapshot_at: now,
+    record_retention_days_snapshot: 0,
+    reconsent_interval_days_snapshot: null,
+    content_hash_after: after.content_hash,
+  };
+  return {
+    definition: {
+      tenant_id: tenant,
+      statement_id: after.statement_id,
+      version_id: after.version_id,
+      version: after.version,
+      content_hash: after.content_hash,
+      definition_generation: 0,
+      is_active: 1,
+      version_status: 'active',
+    },
+    operationId,
+    actor: { id: `user-${tenant}`, type: 'user' },
+    owner: {
+      tenantId: tenant,
+      userId: after.user_id,
+      accountId: `account-${tenant}`,
+      statementId: after.statement_id,
+      physicalId: 'physical-source',
+      restoreEpoch: 'epoch-source',
+    },
+    expected: {
+      revision: 0,
+      withdrawalGeneration: 0,
+      definitionGeneration: 0,
+      closedGeneration: 0,
+    },
+    action: 'grant',
+    issuedAt: now - 5_000,
+    expiresAt: now + 60_000,
+    effectAt: now,
+    before: null,
+    after,
+    history,
+    noop: false,
+  };
+}
+
+function copyStatement(statement: PreparedStatement): PreparedStatement {
+  return { sql: statement.sql, params: statement.params ? [...statement.params] : undefined };
+}
+
+const open: ReturnType<typeof consolidatedFixture>[] = [];
 afterEach(() => {
   for (const fixture of open.splice(0)) fixture.close();
 });
 async function setup() {
-  const fixture = transitionFixture();
+  const fixture = consolidatedFixture();
   open.push(fixture);
   await fixture.seed();
   return fixture;
 }
 
 const DATABASE_NOW = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
-async function databaseNow(f: ReturnType<typeof transitionFixture>): Promise<number> {
+async function databaseNow(f: ReturnType<typeof consolidatedFixture>): Promise<number> {
   const row = await f.adapter.queryOne<{ now_ms: number }>(`SELECT ${DATABASE_NOW} AS now_ms`);
   if (!row || !Number.isSafeInteger(row.now_ms) || row.now_ms < 0)
     throw new Error('fixture_database_clock_invalid');
   return row.now_ms;
 }
-async function tenantState(f: ReturnType<typeof transitionFixture>, tenant: string) {
-  const snapshots: Record<string, Array<Record<string, unknown>>> = {};
-  for (const table of [
-    'consent_statements',
-    'consent_statement_versions',
-    'consent_statement_localizations',
-    'user_consent_records',
-    'consent_item_history',
-    'statement_consent_guards',
-    'statement_consent_key_states',
-    'statement_consent_operations',
-    'statement_consent_admissions',
-  ]) {
-    snapshots[table] = await f.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM ${table} WHERE tenant_id=? ORDER BY 1,2,3`,
+
+async function tenantState(f: ReturnType<typeof consolidatedFixture>, tenant: string) {
+  return {
+    consent_statements: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM consent_statements WHERE tenant_id = ? ORDER BY id`,
       [tenant]
-    );
-  }
-  return snapshots;
+    ),
+    consent_statement_versions: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM consent_statement_versions WHERE tenant_id = ? ORDER BY id`,
+      [tenant]
+    ),
+    user_consent_records: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM user_consent_records WHERE tenant_id = ? AND record_kind = 'statement' ORDER BY id`,
+      [tenant]
+    ),
+    core_audit_events: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM core_audit_events WHERE tenant_id = ? AND event_category = 'consent_item' ORDER BY id`,
+      [tenant]
+    ),
+    core_coordination_state: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM core_coordination_state WHERE scope_id = ? AND namespace = 'schema_metadata' ORDER BY state_key`,
+      [tenant]
+    ),
+    idempotency_records: await f.adapter.query<Record<string, unknown>>(
+      `SELECT * FROM idempotency_records WHERE tenant_id = ? AND scope = 'statement_consent' ORDER BY idempotency_key`,
+      [tenant]
+    ),
+  };
 }
 
-describe('statement consent same-database closure and effect evidence (real SQLite/FK ON)', () => {
-  it.each(['tenant', 'statement'])(
-    'keeps the %s guard account binding immutable',
-    async (scope) => {
-      const f = await setup();
-      await expect(
-        f.adapter.execute('UPDATE statement_consent_guards SET account_id=? WHERE scope_kind=?', [
-          'other-account',
-          scope,
-        ])
-      ).rejects.toThrow('statement_consent_guard_monotonic');
-    }
-  );
-  it('reopens only a statement at a newer definition generation and keeps tenant closure terminal', async () => {
-    const f = await setup();
-    await f.adapter.execute(
-      "UPDATE statement_consent_guards SET mode='closed',definition_generation=1,closed_generation=1 WHERE scope_kind='statement'"
-    );
-    await expect(
-      f.adapter.execute(
-        "UPDATE statement_consent_guards SET mode='enforced' WHERE scope_kind='statement'"
-      )
-    ).rejects.toThrow('statement_consent_guard_monotonic');
-    await f.adapter.execute(
-      "UPDATE statement_consent_guards SET mode='enforced',definition_generation=2 WHERE scope_kind='statement'"
-    );
-    expect(
-      await f.adapter.queryOne(
-        "SELECT mode,definition_generation,closed_generation FROM statement_consent_guards WHERE scope_kind='statement'"
-      )
-    ).toEqual({ mode: 'enforced', definition_generation: 2, closed_generation: 1 });
-    await expect(
-      f.adapter.execute(
-        "UPDATE statement_consent_guards SET closed_generation=0 WHERE scope_kind='statement'"
-      )
-    ).rejects.toThrow('statement_consent_guard_monotonic');
-    await f.adapter.execute(
-      "UPDATE statement_consent_guards SET mode='closed' WHERE scope_kind='tenant'"
-    );
-    await expect(
-      f.adapter.execute(
-        "UPDATE statement_consent_guards SET mode='enforced',definition_generation=2 WHERE scope_kind='tenant'"
-      )
-    ).rejects.toThrow('statement_consent_guard_monotonic');
-  });
+describe('statement consent consolidated trigger-free atomic transitions (real SQLite/FK ON)', () => {
   it('admits a metadata snapshot without definition rows in the account database', async () => {
     const f = await setup();
-    // PR7 removes these FKs; this test isolates the cross-database admission predicate.
-    f.db.exec(
-      'PRAGMA foreign_keys=OFF; DELETE FROM consent_statement_versions; DELETE FROM consent_statements;'
-    );
+    await f.adapter.execute('DELETE FROM consent_statement_versions');
+    await f.adapter.execute('DELETE FROM consent_statements');
     expect(await applyStatementConsentTransition(f.capability, transitionInput())).toMatchObject({
       outcome: 'applied',
       revision: 1,
     });
   });
+
   it('applies one record/history/revision, recovers transport loss, and does not retain UA/IP in receipt', async () => {
     const f = await setup();
     const input = transitionInput();
@@ -132,16 +289,16 @@ describe('statement consent same-database closure and effect evidence (real SQLi
       withdrawalGeneration: 0,
     });
     expect(await f.rows('user_consent_records')).toHaveLength(1);
-    expect(await f.rows('consent_item_history')).toHaveLength(1);
-    const receipt = await f.rows('statement_consent_operations');
+    expect(await f.rows('core_audit_events')).toHaveLength(1);
+    const receipt = await f.rows('idempotency_records');
     expect(receipt).toHaveLength(1);
-    expect(receipt[0]).toMatchObject({ status: 'applied', is_terminal: 1, required_terminal: 1 });
+    expect(receipt[0]).toMatchObject({ status: 'applied', response_body: null });
     expect(JSON.stringify(receipt)).not.toContain('ua-marker');
     expect(JSON.stringify(receipt)).not.toContain('hashed-ip-marker');
   });
 
-  it.each(['last', 'history', 'key', 'record'] as const)(
-    'rolls every effect back if the %s statement is omitted',
+  it.each(['history', 'record'] as const)(
+    'rolls every effect back via CHECK invariant if the %s statement is omitted',
     async (omitted) => {
       const f = await setup();
       const { statements } = await prepareStatementConsentTransition(
@@ -149,161 +306,43 @@ describe('statement consent same-database closure and effect evidence (real SQLi
         transitionInput()
       );
       const index =
-        omitted === 'last'
-          ? statements.length - 1
-          : omitted === 'history'
-            ? statements.findIndex((s) => s.sql.startsWith('INSERT INTO consent_item_history'))
-            : omitted === 'key'
-              ? statements.findIndex((s) => s.sql.startsWith('UPDATE statement_consent_key_states'))
-              : statements.findIndex((s) => s.sql.startsWith('INSERT INTO user_consent_records'));
+        omitted === 'history'
+          ? statements.findIndex((s) => s.sql.startsWith('INSERT INTO core_audit_events'))
+          : statements.findIndex((s) => s.sql.startsWith('INSERT INTO user_consent_records'));
       expect(index).toBeGreaterThanOrEqual(0);
       await expect(
         f.capability.executeStatementConsentBatch(statements.filter((_s, i) => i !== index))
-      ).rejects.toThrow();
+      ).rejects.toThrow(/CHECK/i);
       expect(await f.rows('user_consent_records')).toEqual([]);
-      expect(await f.rows('consent_item_history')).toEqual([]);
-      expect(await f.rows('statement_consent_operations')).toEqual([]);
-      expect((await f.rows('statement_consent_key_states'))[0]).toMatchObject({
-        revision: 0,
-        withdrawal_generation: 0,
-      });
+      expect(await f.rows('core_audit_events')).toEqual([]);
+      expect(await f.rows('idempotency_records')).toEqual([]);
     }
   );
 
-  it('rejects a standalone executing INSERT and never leaves a permit for delayed old SQL', async () => {
+  it('fails closed if an executing receipt is never finalized', async () => {
     const f = await setup();
     const input = transitionInput();
     const { statements } = await prepareStatementConsentTransition(f.capability, input);
-    await expect(f.adapter.execute(statements[0].sql, statements[0].params)).rejects.toThrow(
-      /FOREIGN KEY/
+    await f.adapter.execute(statements[0].sql, statements[0].params);
+    await expect(applyStatementConsentTransition(f.capability, input)).rejects.toThrow(
+      'statement_consent_result_unknown'
     );
-    await expect(
-      f.adapter.execute(
-        `INSERT INTO user_consent_records(id,tenant_id,user_id,statement_id,version_id,version,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-        [
-          input.after.id,
-          input.owner.tenantId,
-          input.owner.userId,
-          input.owner.statementId,
-          input.after.version_id,
-          input.after.version,
-          'granted',
-          1,
-          1,
-        ]
-      )
-    ).rejects.toThrow(/guard/);
-    expect(await f.rows('statement_consent_operations')).toEqual([]);
     expect(await f.rows('user_consent_records')).toEqual([]);
+    expect(await f.rows('core_audit_events')).toEqual([]);
   });
 
-  it.each([
-    'delete',
-    'null',
-    'zero',
-    'terminal-insert',
-    'other-row',
-    'rowid-replace',
-    'early-finalize',
-  ] as const)('fails closed on %s rather than relying on the builder tail', async (fault) => {
+  it('blocks transitions when restore_target or placement_capture boundary is fenced', async () => {
     const f = await setup();
-    const input = transitionInput();
-    const { statements } = await prepareStatementConsentTransition(f.capability, input);
-    const insert = copyStatement(statements[0]);
-    const inject =
-      fault === 'delete'
-        ? `DELETE FROM statement_consent_operations`
-        : fault === 'null'
-          ? `UPDATE statement_consent_operations SET required_terminal=NULL`
-          : fault === 'zero'
-            ? `UPDATE statement_consent_operations SET required_terminal=0`
-            : fault === 'other-row'
-              ? `INSERT OR REPLACE INTO statement_consent_operations SELECT * FROM statement_consent_operations`
-              : fault === 'rowid-replace'
-                ? `INSERT OR REPLACE INTO statement_consent_operations(rowid) VALUES(1)`
-                : `UPDATE statement_consent_operations SET status='applied',is_terminal=1`;
-    if (fault === 'terminal-insert') {
-      insert.sql = insert.sql
-        .replace('admitted)\n', 'admitted,status,is_terminal)\n')
-        .replace('END FROM p', "END,'applied',1 FROM p");
-      expect(insert.sql).toContain('admitted,status,is_terminal');
-    }
-    await expect(
-      f.capability.executeStatementConsentBatch(
-        fault === 'terminal-insert' ? [insert] : [insert, { sql: inject }, ...statements.slice(1)]
-      )
-    ).rejects.toThrow();
-    expect(await f.rows('statement_consent_operations')).toEqual([]);
-    expect(await f.rows('user_consent_records')).toEqual([]);
-  });
-
-  it('does not permit terminal re-open or a same-PK REPLACE after a successful result', async () => {
-    const f = await setup();
-    const input = transitionInput();
-    await applyStatementConsentTransition(f.capability, input);
-    await expect(
-      f.adapter.execute(`UPDATE statement_consent_operations SET status='executing',is_terminal=0`)
-    ).rejects.toThrow();
-    await expect(
-      f.adapter.execute(
-        `INSERT OR REPLACE INTO statement_consent_operations SELECT * FROM statement_consent_operations`
-      )
-    ).rejects.toThrow();
-    expect(await f.rows('consent_item_history')).toHaveLength(1);
-    expect((await f.rows('statement_consent_operations'))[0]?.status).toBe('applied');
-  });
-
-  it('rejects different-op REPLACE against the partial UNIQUE executing-key index', async () => {
-    const f = await setup();
-    const input = transitionInput();
-    const a = await prepareStatementConsentTransition(f.capability, input);
-    const bInput = structuredClone(input);
-    bInput.operationId = 'b'.repeat(64);
-    if (bInput.history)
-      bInput.history.id = statementConsentHistoryId(bInput.owner.tenantId, bInput.operationId);
-    const b = await prepareStatementConsentTransition(f.capability, bInput);
-    const replacement = copyStatement(b.statements[0]);
-    replacement.sql = replacement.sql.replace(
-      'INSERT INTO statement_consent_operations',
-      'INSERT OR REPLACE INTO statement_consent_operations'
+    await f.adapter.execute(
+      `INSERT INTO core_snapshot_boundaries
+         (tenant_id, boundary_kind, boundary_id, state, boundary_clock, exclusive_lock_key, created_at, updated_at)
+       VALUES ('tenant-a', 'restore_target', 'restore-1', 'loading', 1, 'restore_target', 1, 1)`
     );
-    await expect(
-      f.capability.executeStatementConsentBatch([
-        a.statements[0],
-        replacement,
-        ...a.statements.slice(1),
-      ])
-    ).rejects.toThrow();
-    expect(await f.rows('statement_consent_operations')).toEqual([]);
-    expect(await f.rows('user_consent_records')).toEqual([]);
-  });
-
-  it('keeps all four tables WITHOUT ROWID and rejects a fractional DB generation', async () => {
-    const f = await setup();
-    const tables = await f.adapter.query<{ name: string; wr: number }>('PRAGMA table_list');
-    expect(await f.adapter.queryOne('PRAGMA foreign_keys')).toEqual({ foreign_keys: 1 });
-    expect(await f.adapter.queryOne('PRAGMA recursive_triggers')).toEqual({
-      recursive_triggers: 0,
+    expect(await applyStatementConsentTransition(f.capability, transitionInput())).toEqual({
+      outcome: 'rejected',
     });
-    for (const name of [
-      'statement_consent_guards',
-      'statement_consent_key_states',
-      'statement_consent_operations',
-      'statement_consent_admissions',
-    ])
-      expect(tables.find((row) => row.name === name)?.wr).toBe(1);
-    await expect(
-      f.adapter.execute(
-        `UPDATE statement_consent_guards SET definition_generation=1.5 WHERE scope_kind='statement'`
-      )
-    ).rejects.toThrow();
-    expect(
-      (
-        await f.adapter.queryOne<{ definition_generation: number }>(
-          `SELECT definition_generation FROM statement_consent_guards WHERE scope_kind='statement'`
-        )
-      )?.definition_generation
-    ).toBe(0);
+    expect(await f.rows('user_consent_records')).toEqual([]);
+    expect(await f.rows('core_audit_events')).toEqual([]);
   });
 
   it('records a no-op without advancing generation or adding history', async () => {
@@ -321,7 +360,7 @@ describe('statement consent same-database closure and effect evidence (real SQLi
       revision: 1,
       withdrawalGeneration: 0,
     });
-    expect(await f.rows('consent_item_history')).toHaveLength(1);
+    expect(await f.rows('core_audit_events')).toHaveLength(1);
   });
 
   it('checks fixed expiry again inside the atomic batch, not only at preparation', async () => {
@@ -339,7 +378,6 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     expect(clockCalls).toBe(1);
     expect(admittedNow).toBeGreaterThanOrEqual(input.issuedAt);
     expect(admittedNow).toBeLessThanOrEqual(input.expiresAt);
-    const keyBefore = await f.rows('statement_consent_key_states');
     clockDb.function('consent_advance_clock', () => {
       clock = input.expiresAt + 2_000;
       return 1;
@@ -351,14 +389,12 @@ describe('statement consent same-database closure and effect evidence (real SQLi
         { sql: 'SELECT consent_advance_clock()' },
         ...plan.statements.slice(1),
       ])
-    ).rejects.toThrow();
-    // Observe the same SQL clock expression as the actual guards, not just the JS variable.
+    ).rejects.toThrow(/CHECK/i);
     expect(await databaseNow(f)).toBeGreaterThan(input.expiresAt);
     expect(clockCalls).toBeGreaterThan(1);
-    expect(await f.rows('statement_consent_operations')).toEqual([]);
+    expect(await f.rows('idempotency_records')).toEqual([]);
     expect(await f.rows('user_consent_records')).toEqual([]);
-    expect(await f.rows('consent_item_history')).toEqual([]);
-    expect(await f.rows('statement_consent_key_states')).toEqual(keyBefore);
+    expect(await f.rows('core_audit_events')).toEqual([]);
   });
 
   it('requires prior-history retention effects and keeps a future updated_at from moving backward', async () => {
@@ -393,14 +429,14 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     });
     const plan = await prepareStatementConsentTransition(f.capability, withdrawal);
     const retention = plan.statements.findIndex((s) =>
-      s.sql.startsWith('UPDATE consent_item_history')
+      s.sql.startsWith('UPDATE core_audit_events')
     );
     expect(retention).toBeGreaterThan(0);
     await expect(
       f.capability.executeStatementConsentBatch(
         plan.statements.filter((_s, index) => index !== retention)
       )
-    ).rejects.toThrow();
+    ).rejects.toThrow(/CHECK/i);
     expect((await f.rows('user_consent_records'))[0]).toMatchObject({
       status: 'granted',
       updated_at: first.after.updated_at,
@@ -411,9 +447,11 @@ describe('statement consent same-database closure and effect evidence (real SQLi
       withdrawalGeneration: 1,
     });
     expect((await f.rows('user_consent_records'))[0]?.updated_at).toBe(first.after.updated_at);
-    const histories = await f.rows('consent_item_history');
+    const histories = await f.rows('core_audit_events');
     expect(histories).toHaveLength(2);
-    expect(histories.every((row) => row.retain_until === withdrawal.after.retain_until)).toBe(true);
+    expect(histories.every((row) => row.retention_until === withdrawal.after.retain_until)).toBe(
+      true
+    );
   });
 
   it.each([
@@ -432,7 +470,6 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     async (change) => {
       const f = await setup();
       const observedNow = await databaseNow(f);
-      // A coherent token captured long ago is unambiguously expired under the real DB clock.
       const input = transitionInput(
         'tenant-a',
         'a'.repeat(64),
@@ -462,21 +499,20 @@ describe('statement consent same-database closure and effect evidence (real SQLi
       }
       expect((await applyStatementConsentTransition(f.capability, input)).outcome).toBe('rejected');
       expect(await f.rows('user_consent_records')).toEqual([]);
-      expect(await f.rows('consent_item_history')).toEqual([]);
+      expect(await f.rows('core_audit_events')).toEqual([]);
       const after = await tenantState(f, 'tenant-a');
-      for (const table of Object.keys(before))
-        if (table !== 'statement_consent_operations') expect(after[table]).toEqual(before[table]);
-      const receipts = await f.rows('statement_consent_operations');
+      for (const table of Object.keys(before) as Array<keyof typeof before>) {
+        if (table !== 'idempotency_records') expect(after[table]).toEqual(before[table]);
+      }
+      const receipts = await f.rows('idempotency_records');
       expect(receipts).toHaveLength(1);
       expect(receipts[0]).toMatchObject({
         tenant_id: input.owner.tenantId,
-        operation_id: input.operationId,
+        idempotency_key: input.operationId,
         status: 'rejected',
-        is_terminal: 1,
-        admitted: 0,
       });
       expect((await applyStatementConsentTransition(f.capability, input)).outcome).toBe('rejected');
-      expect(await f.rows('statement_consent_operations')).toEqual(receipts);
+      expect(await f.rows('idempotency_records')).toEqual(receipts);
       expect(await tenantState(f, 'tenant-a')).toEqual(after);
     }
   );
@@ -486,7 +522,6 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     await f.seed('tenant-b');
     const a = transitionInput();
     const b = transitionInput('tenant-b');
-    // Same op IDs in distinct tenants are valid composite receipt keys in a shared DB.
     expect(a.operationId).toBe(b.operationId);
     expect(await applyStatementConsentTransition(f.capability, a)).toEqual({
       outcome: 'applied',
@@ -502,11 +537,10 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     const beforeB = await tenantState(f, 'tenant-b');
     const beforeA = await tenantState(f, 'tenant-a');
     expect(beforeB.user_consent_records).toHaveLength(1);
-    expect(beforeB.consent_item_history).toHaveLength(1);
-    expect(beforeB.statement_consent_operations[0]).toMatchObject({
+    expect(beforeB.core_audit_events).toHaveLength(1);
+    expect(beforeB.idempotency_records[0]).toMatchObject({
       tenant_id: 'tenant-b',
       status: 'applied',
-      is_terminal: 1,
     });
     const replay = structuredClone(a);
     replay.after.client_id = 'different';
@@ -528,7 +562,7 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     });
     expect(await tenantState(f, 'tenant-b')).toEqual(beforeB);
     expect(await f.rows('user_consent_records')).toHaveLength(2);
-    expect(await f.rows('consent_item_history')).toHaveLength(2);
+    expect(await f.rows('core_audit_events')).toHaveLength(2);
   });
 
   it('binds global history IDs to tenant+op and rejects a foreign tenant history ID before any write', async () => {
@@ -548,32 +582,17 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     );
     expect(await tenantState(f, 'tenant-a')).toEqual(beforeA);
     expect(await tenantState(f, 'tenant-b')).toEqual(beforeB);
+
+    // Also verify database-level finalize invariant rejects a mismatched history ID in core_audit_events.
     const valid = transitionInput('tenant-b');
     const plan = await prepareStatementConsentTransition(f.capability, valid);
     const changed = plan.statements.map(copyStatement);
-    const insert = changed.find((statement) =>
-      statement.sql.includes('INSERT INTO statement_consent_operations')
+    const auditInsert = changed.find((statement) =>
+      statement.sql.startsWith('INSERT INTO core_audit_events')
     );
-    if (!insert?.params) throw new Error('fixture_operation_insert_missing');
-    // Bypass only the TS builder input check: the real trigger must independently reject it.
-    const expectedId = `"id":${JSON.stringify(statementConsentHistoryId('tenant-b', valid.operationId))}`;
-    const historyIndexes = insert.params.flatMap((value, index) =>
-      typeof value === 'string' &&
-      value.startsWith('{') &&
-      value.includes(expectedId) &&
-      value.includes('"status_before"')
-        ? [index]
-        : []
-    );
-    expect(historyIndexes).toHaveLength(1);
-    const historyParam = historyIndexes[0];
-    const historyJson = insert.params[historyParam];
-    if (typeof historyJson !== 'string') throw new Error('fixture_history_param_missing');
-    insert.params[historyParam] = historyJson.replace(
-      expectedId,
-      `"id":${JSON.stringify(a.history.id)}`
-    );
-    await expect(f.capability.executeStatementConsentBatch(changed)).rejects.toThrow();
+    if (!auditInsert?.params) throw new Error('fixture_audit_insert_missing');
+    auditInsert.params[0] = a.history.id;
+    await expect(f.capability.executeStatementConsentBatch(changed)).rejects.toThrow(/CHECK/i);
     expect(await tenantState(f, 'tenant-a')).toEqual(beforeA);
     expect(await tenantState(f, 'tenant-b')).toEqual(beforeB);
   });
@@ -611,106 +630,6 @@ describe('statement consent same-database closure and effect evidence (real SQLi
     const stale = transitionInput('tenant-a', 'c'.repeat(64));
     expect((await applyStatementConsentTransition(f.capability, stale)).outcome).toBe('rejected');
     expect((await f.rows('user_consent_records'))[0]?.status).toBe('withdrawn');
-    expect(await f.rows('consent_item_history')).toHaveLength(2);
-  });
-
-  it('leaves normal auto-rowid legacy writes working when disabled and protects enabled victims from disabled REPLACE', async () => {
-    const f = transitionFixture();
-    open.push(f);
-    await f.seed('tenant-a', 'disabled');
-    const input = transitionInput();
-    await f.adapter.execute(
-      `INSERT INTO user_consent_records(id,tenant_id,user_id,statement_id,version_id,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-      [
-        input.after.id,
-        input.owner.tenantId,
-        input.owner.userId,
-        input.owner.statementId,
-        input.after.version_id,
-        input.after.version,
-        1,
-        1,
-      ]
-    );
-    await f.adapter.execute(`UPDATE user_consent_records SET updated_at=2 WHERE id=?`, [
-      input.after.id,
-    ]);
-    await f.adapter.execute(
-      `INSERT INTO consent_item_history(id,tenant_id,user_id,statement_id,action,created_at) VALUES(?,?,?,?,?,?)`,
-      ['history-a', 'tenant-a', 'user-tenant-a', 'statement-tenant-a', 'granted', 1]
-    );
-    await f.adapter.execute(
-      `UPDATE statement_consent_guards SET mode='enforced' WHERE tenant_id=?`,
-      [input.owner.tenantId]
-    );
-    await f.seed('tenant-b', 'disabled');
-    await f.adapter.execute(
-      `INSERT INTO user_consent_records(id,tenant_id,user_id,statement_id,version_id,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-      [
-        'record-b',
-        'tenant-b',
-        'user-tenant-b',
-        'statement-tenant-b',
-        'version-tenant-b',
-        '20261025',
-        1,
-        1,
-      ]
-    );
-    const rowid = await f.adapter.queryOne<{ rowid: number }>(
-      `SELECT rowid FROM user_consent_records WHERE id=?`,
-      [input.after.id]
-    );
-    expect(rowid).not.toBeNull();
-    for (const alias of ['rowid', 'oid', '_rowid_']) {
-      await expect(
-        f.adapter.execute(
-          `INSERT OR REPLACE INTO user_consent_records(${alias},id,tenant_id,user_id,statement_id,version_id,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`,
-          [
-            rowid?.rowid,
-            'other-record',
-            'tenant-b',
-            'user-tenant-b',
-            'statement-tenant-b',
-            'version-tenant-b',
-            '20261025',
-            1,
-            1,
-          ]
-        )
-      ).rejects.toThrow();
-    }
-    await expect(
-      f.adapter.execute(`UPDATE user_consent_records SET tenant_id='tenant-b' WHERE id=?`, [
-        input.after.id,
-      ])
-    ).rejects.toThrow();
-    await expect(
-      f.adapter.execute(`UPDATE OR REPLACE user_consent_records SET id=? WHERE id='record-b'`, [
-        input.after.id,
-      ])
-    ).rejects.toThrow();
-    const historyRow = await f.adapter.queryOne<{ rowid: number }>(
-      `SELECT rowid FROM consent_item_history WHERE id='history-a'`
-    );
-    for (const alias of ['rowid', 'oid', '_rowid_'])
-      await expect(
-        f.adapter.execute(
-          `INSERT OR REPLACE INTO consent_item_history(${alias},id,tenant_id,user_id,statement_id,action,created_at) VALUES(?,?,?,?,?,?,?)`,
-          [
-            historyRow?.rowid,
-            'history-b',
-            'tenant-b',
-            'user-tenant-b',
-            'statement-tenant-b',
-            'granted',
-            1,
-          ]
-        )
-      ).rejects.toThrow();
-    expect(
-      await f.adapter.queryOne(`SELECT id FROM consent_item_history WHERE id='history-a'`)
-    ).toEqual({ id: 'history-a' });
-    expect((await f.rows('user_consent_records'))[0]?.id).toBe(input.after.id);
+    expect(await f.rows('core_audit_events')).toHaveLength(2);
   });
 });

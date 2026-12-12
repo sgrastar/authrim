@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { createLookupBlindIndex, type LookupBlindIndex } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 /**
  * The statements of docs/operations/lookup-directory-known-limits.md, taken from the document
@@ -42,11 +43,9 @@ describe('lookup directory runbook SQL', () => {
 
   beforeEach(() => {
     lookup = new DatabaseSync(':memory:');
-    lookup.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
   });
 
   afterEach(() => lookup.close());
@@ -76,11 +75,11 @@ describe('lookup directory runbook SQL', () => {
       indexes.push(index);
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id, reservation_state,
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id, claim_state,
              operation_id, committed_at, released_at, created_at, updated_at
-           ) VALUES (?, 'tenant-a', ?, 1, ?, ?, ?, ?, ?, 100, ?, 100, ?)`
+           ) VALUES ('reservation', ?, 'tenant-a', ?, 1, ?, ?, '', ?, ?, ?, 100, ?, 100, ?)`
         )
         .run(
           index.virtualBucket,
@@ -113,6 +112,15 @@ describe('lookup directory runbook SQL', () => {
           input.route === 'disabled' ? 'disabled' : 'active',
           input.route ?? 'active'
         );
+      if ((input.route ?? 'active') === 'active') {
+        lookup
+          .prepare(
+            `UPDATE lookup_bucket_counters
+                SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+              WHERE virtual_bucket = ?`
+          )
+          .run(index.virtualBucket);
+      }
     }
     return indexes;
   }
@@ -166,7 +174,7 @@ describe('lookup directory runbook SQL', () => {
       });
       const rows = all(runbook('stuck-rows'));
       expect(rows).toHaveLength(4);
-      expect(new Set(rows.map((row) => `${row.index_kind}:${row.reservation_state}`))).toEqual(
+      expect(new Set(rows.map((row) => `${row.index_kind}:${row.claim_state}`))).toEqual(
         new Set(['external_subject:releasing', 'email_exact:repair_required'])
       );
     });
@@ -248,7 +256,7 @@ describe('lookup directory runbook SQL', () => {
         generation: Number(row.hmac_key_generation),
         digest: String(row.identifier_blind_digest),
         account: String(row.account_id),
-        observed_state: String(row.reservation_state),
+        observed_state: String(row.claim_state),
         observed_operation: String(row.operation_id),
         observed_created_at: Number(row.created_at),
         observed_updated_at: Number(row.updated_at),
@@ -264,19 +272,21 @@ describe('lookup directory runbook SQL', () => {
       )[0];
     const reservation = (params: Params) =>
       all(runbook('verify'), params)[0] as {
-        reservation_state: string;
+        claim_state: string;
         released_at: number | null;
       };
 
-    it('releases the reservation and disables the route of the diagnosed row, and nothing else', async () => {
+    it('releases the reservation, disables the route, reconciles the bucket counter, and changes nothing else', async () => {
       const { params } = await stuck();
       const others = all(
-        `SELECT * FROM lookup_identifier_reservations WHERE hmac_key_generation <> :generation`,
+        `SELECT * FROM lookup_identifier_claims
+          WHERE claim_kind = 'reservation' AND hmac_key_generation <> :generation`,
         params
       );
       expect(run(runbook('repair-reservation'), params)).toBe(1);
       expect(run(runbook('repair-route'), params)).toBe(1);
-      expect(reservation(params)).toMatchObject({ reservation_state: 'released' });
+      expect(run(runbook('repair-counter'), params)).toBe(1);
+      expect(reservation(params)).toMatchObject({ claim_state: 'released' });
       expect(reservation(params).released_at).toBeGreaterThan(0);
       expect(route(params)).toEqual({
         lifecycle_state: 'disabled',
@@ -284,7 +294,18 @@ describe('lookup directory runbook SQL', () => {
       });
       expect(
         all(
-          `SELECT * FROM lookup_identifier_reservations WHERE hmac_key_generation <> :generation`,
+          `SELECT estimated_active_identifier_count, reconciliation_cursor
+             FROM lookup_bucket_counters WHERE virtual_bucket = :bucket`,
+          params
+        )[0]
+      ).toEqual({
+        estimated_active_identifier_count: 0,
+        reconciliation_cursor: 'manual-repair',
+      });
+      expect(
+        all(
+          `SELECT * FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND hmac_key_generation <> :generation`,
           params
         )
       ).toEqual(others);
@@ -293,33 +314,35 @@ describe('lookup directory runbook SQL', () => {
     });
 
     it.each([
-      ['the operation changed', `UPDATE lookup_identifier_reservations SET operation_id = 'add-2'`],
+      ['the operation changed', `UPDATE lookup_identifier_claims SET operation_id = 'add-2'`],
       [
         'the row was re-added and committed by the same account',
-        `UPDATE lookup_identifier_reservations
-            SET operation_id = 'add-2', reservation_state = 'committed', created_at = created_at + 5,
+        `UPDATE lookup_identifier_claims
+            SET operation_id = 'add-2', claim_state = 'committed', created_at = created_at + 5,
                 updated_at = updated_at + 5`,
       ],
       [
         'only its updated_at moved',
-        `UPDATE lookup_identifier_reservations SET updated_at = updated_at + 1`,
+        `UPDATE lookup_identifier_claims SET updated_at = updated_at + 1`,
       ],
       [
         'only its created_at moved',
-        `UPDATE lookup_identifier_reservations SET created_at = created_at + 1`,
+        `UPDATE lookup_identifier_claims SET created_at = created_at + 1`,
       ],
       [
         'the row is held by another account',
-        `UPDATE lookup_identifier_reservations SET account_id = 'account:b', reservation_state = 'reserved'`,
+        `UPDATE lookup_identifier_claims SET account_id = 'account:b', claim_state = 'reserved'`,
       ],
     ])('changes nothing when %s after the diagnosis', async (_name, change) => {
       const { params } = await stuck();
       lookup
-        .prepare(`${change} WHERE hmac_key_generation = ? AND identifier_blind_digest = ?`)
+        .prepare(
+          `${change} WHERE claim_kind = 'reservation' AND hmac_key_generation = ? AND identifier_blind_digest = ?`
+        )
         .run(params.generation, params.digest);
-      const before = all(`SELECT * FROM lookup_identifier_reservations`);
+      const before = all(`SELECT * FROM lookup_identifier_claims`);
       expect(run(runbook('repair-reservation'), params)).toBe(0);
-      expect(all(`SELECT * FROM lookup_identifier_reservations`)).toEqual(before);
+      expect(all(`SELECT * FROM lookup_identifier_claims`)).toEqual(before);
     });
 
     it('leaves the route alone when the same account links the identifier again between the two statements', async () => {
@@ -327,10 +350,11 @@ describe('lookup directory runbook SQL', () => {
       expect(run(runbook('repair-reservation'), params)).toBe(1);
       lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET reservation_state = 'reserved', operation_id = 'add-new',
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'reserved', operation_id = 'add-new',
                   released_at = NULL, lease_expires_at = ?
-            WHERE hmac_key_generation = ? AND identifier_blind_digest = ?`
+            WHERE claim_kind = 'reservation' AND hmac_key_generation = ?
+              AND identifier_blind_digest = ?`
         )
         .run(NOW + 7200, params.generation, params.digest);
       expect(run(runbook('repair-route'), params)).toBe(0);
@@ -343,10 +367,11 @@ describe('lookup directory runbook SQL', () => {
       // Account b links the identifier (takes the released row) and publishes its own route.
       lookup
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET account_id = 'account:b', reservation_state = 'committed',
+          `UPDATE lookup_identifier_claims
+              SET account_id = 'account:b', claim_state = 'committed',
                   operation_id = 'add-b', released_at = NULL, lease_expires_at = NULL
-            WHERE hmac_key_generation = ? AND identifier_blind_digest = ?`
+            WHERE claim_kind = 'reservation' AND hmac_key_generation = ?
+              AND identifier_blind_digest = ?`
         )
         .run(params.generation, params.digest);
       lookup
@@ -390,46 +415,51 @@ describe('lookup directory runbook SQL', () => {
   });
 });
 
-describe('lookup directory runbook outbox check and row restore', () => {
+describe('lookup directory runbook outbox check, PII authority checks, and row restore', () => {
   let core: DatabaseSync;
   let lookup: DatabaseSync;
+  let pii: DatabaseSync;
 
   beforeEach(() => {
-    const placeholders = (sql: string) =>
-      sql
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
     core = new DatabaseSync(':memory:');
-    core.exec(
-      placeholders(
-        readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      core.exec(sql);
+    }
     lookup = new DatabaseSync(':memory:');
-    lookup.exec(
-      placeholders(
-        readFileSync(
-          resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'),
-          'utf8'
-        )
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
+    pii = new DatabaseSync(':memory:');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/pii/d1'))) {
+      pii.exec(sql);
+    }
   });
 
   afterEach(() => {
     core.close();
     lookup.close();
+    pii.close();
   });
 
   function outbox(accountId: string, operation: string, status: string) {
+    const userId = accountId.replace(/^account:/u, '');
     core
       .prepare(
-        `INSERT OR IGNORE INTO identity_accounts (
-           id, tenant_id, account_type, lifecycle_state, directory_publication_state,
-           created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'person', 'active', 'active', 1, 1)`
+        `INSERT INTO identity_subjects (
+           id, tenant_id, subject_type, lifecycle_state, created_at, updated_at
+         ) VALUES (?, 'tenant-a', 'person', 'active', 1, 1)
+         ON CONFLICT (id) DO NOTHING`
       )
-      .run(accountId);
+      .run(`subject:${userId}`);
+    core
+      .prepare(
+        `INSERT INTO identity_accounts (
+           id, tenant_id, user_id, primary_subject_id, account_type, registration_state,
+           lifecycle_state, directory_publication_state, created_at, updated_at
+         ) VALUES (?, 'tenant-a', ?, ?, 'user', 'registered', 'active', 'active', 1, 1)
+         ON CONFLICT (id) DO NOTHING`
+      )
+      .run(accountId, userId, `subject:${userId}`);
     core
       .prepare(
         `INSERT INTO account_routing_outbox (
@@ -474,6 +504,35 @@ describe('lookup directory runbook outbox check and row restore', () => {
     expect(pending('account:user-c')).toHaveLength(1);
   });
 
+  it('finds unfinished identifier replacements in consolidated pii_identity_operations', () => {
+    pii.exec(
+      `INSERT INTO pii_identity_operations (
+         operation_id, tenant_id, operation_kind, account_id, user_id, state,
+         identifier_kind, authority, created_at, updated_at
+       ) VALUES
+         ('rep-active', 'tenant-a', 'identifier_replacement', 'account:user-a', 'user-a',
+          'authoritative_switched', 'email_exact', 'self', 10, 20),
+         ('rep-done', 'tenant-a', 'identifier_replacement', 'user-a', 'user-a',
+          'completed', 'email_exact', 'self', 10, 30),
+         ('challenge-only', 'tenant-a', 'identifier_challenge', 'user-a', 'user-a',
+          'pending', 'email_exact', 'self', 10, 25);`
+    );
+    expect(
+      pii.prepare(runbook('unfinished-replacements')).all({
+        tenant: 'tenant-a',
+        account: 'account:user-a',
+        user_id: 'user-a',
+      })
+    ).toEqual([
+      {
+        operation_id: 'rep-active',
+        identifier_kind: 'email_exact',
+        state: 'authoritative_switched',
+        updated_at: 20,
+      },
+    ]);
+  });
+
   describe('restore-reservation-row', () => {
     const key = {
       bucket: 7,
@@ -501,20 +560,17 @@ describe('lookup directory runbook outbox check and row restore', () => {
       now_updated_at: 500,
     };
     const row = () =>
-      lookup.prepare(`SELECT * FROM lookup_identifier_reservations`).get() as Record<
-        string,
-        unknown
-      >;
+      lookup.prepare(`SELECT * FROM lookup_identifier_claims`).get() as Record<string, unknown>;
 
     beforeEach(() => {
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id, reservation_state,
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id, claim_state,
              operation_id, committed_at, released_at, created_at, updated_at
-           ) VALUES (7, 'tenant-a', 'external_subject', 1, 2, ?, 'account:a', 'released',
-                     'add-1', 100, 500, 100, 500)`
+           ) VALUES ('reservation', 7, 'tenant-a', 'external_subject', 1, 2, ?, '',
+                     'account:a', 'released', 'add-1', 100, 500, 100, 500)`
         )
         .run(key.digest);
     });
@@ -525,7 +581,7 @@ describe('lookup directory runbook outbox check and row restore', () => {
         .run({ ...key, ...old, ...now });
       expect(Number(result.changes)).toBe(1);
       expect(row()).toMatchObject({
-        reservation_state: 'committed',
+        claim_state: 'committed',
         released_at: null,
         committed_at: 100,
         updated_at: 100,
@@ -553,11 +609,9 @@ describe('lookup directory runbook reindex diagnostics', () => {
 
   beforeEach(() => {
     lookup = new DatabaseSync(':memory:');
-    lookup.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
   });
 
   afterEach(() => lookup.close());
@@ -565,10 +619,11 @@ describe('lookup directory runbook reindex diagnostics', () => {
   it('shows the error code the failed reindex job left', () => {
     lookup
       .prepare(
-        `UPDATE lookup_directory_job_cursors
+        `UPDATE lookup_coordination_state
             SET last_error_code = 'lookup_hmac_reindex_reservation_not_committed',
                 last_started_at = 10, updated_at = 11
-          WHERE job_class = 'hmac_reindex'`
+          WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+            AND state_key = 'hmac_reindex'`
       )
       .run();
     expect(lookup.prepare(runbook('reindex-job-error')).all()).toEqual([
@@ -597,11 +652,12 @@ describe('lookup directory runbook reindex diagnostics', () => {
     const insert = (generation: number, digest: string, account: string, state: string) =>
       lookup
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-             identifier_blind_digest, account_id, reservation_state, operation_id,
-             lease_expires_at, released_at, created_at, updated_at
-           ) VALUES (1, 'tenant-a', 'external_subject', 1, ?, ?, ?, ?, 'op', ?, ?, 1, 50)`
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id, claim_state,
+             operation_id, lease_expires_at, released_at, created_at, updated_at
+           ) VALUES ('reservation', 1, 'tenant-a', 'external_subject', 1, ?, ?, '', ?, ?, 'op',
+                     ?, ?, 1, 50)`
         )
         .run(
           generation,

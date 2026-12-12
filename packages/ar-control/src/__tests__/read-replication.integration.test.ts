@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CloudflareD1Database } from '@authrim/ar-lib-core/control-plane';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { ReadReplicationService } from '../read-replication';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -17,6 +17,14 @@ class BoundStatement {
 
   async first<T>(): Promise<T | null> {
     return (this.statement.get(...this.values) as T | undefined) ?? null;
+  }
+
+  async all<T>() {
+    return {
+      success: true,
+      results: this.statement.all(...this.values) as T[],
+      meta: { changes: 0 },
+    };
   }
 
   async run() {
@@ -67,19 +75,26 @@ function d1(database: DatabaseSync): D1Database {
 }
 
 function seedEnvironment(database: DatabaseSync, environmentId = 'test'): void {
+  const resourcePolicyJson = JSON.stringify({
+    maxConcurrentProvisioning: 2,
+    maxReadySpares: 2,
+    maxDbResources: 1000,
+    dailyDbCreateBudget: 20,
+    targetAccountCount: 100000,
+  });
   database.exec(
     `INSERT INTO control_environments (
-       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-     ) VALUES ('${environmentId}', '${environmentId}', 'urn:authrim:control:${environmentId}', 'active', 1, 1);
+       environment_id, environment_name, issuer, lifecycle_state,
+       resource_policy_json, created_at, updated_at
+     ) VALUES (
+       '${environmentId}', '${environmentId}', 'urn:authrim:control:${environmentId}', 'active',
+       '${resourcePolicyJson}', 1, 1
+     );
      INSERT INTO control_operations (
        operation_id, environment_id, operation_kind, idempotency_key, status,
        requested_by_type, attempt_count, created_at, started_at, completed_at, updated_at
      ) VALUES ('bootstrap-${environmentId}', '${environmentId}', 'bootstrap', 'bootstrap',
        'succeeded', 'setup', 1, 1, 1, 1, 1);
-     INSERT INTO control_environment_resource_policies (
-       environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-       daily_d1_create_budget, target_account_count, created_at, updated_at
-     ) VALUES ('${environmentId}', 2, 2, 1000, 20, 100000, 1, 1);
      INSERT INTO control_residency_partitions (
        environment_id, residency_policy_id, residency_partition, status, created_at, updated_at
      ) VALUES ('${environmentId}', 'builtin:residency:default', 'default', 'active', 1, 1);`
@@ -100,39 +115,54 @@ function addResource(
   const desiredId = `desired-${environmentId}-${input.id}`;
   const observedId = `observed-${environmentId}-${input.id}`;
   database.exec(
-    `INSERT INTO control_desired_resources (
-       desired_resource_id, environment_id, resource_kind, logical_shard_id,
+    `INSERT INTO control_resources (
+       resource_id, environment_id, resource_class, resource_kind, logical_id,
        deterministic_name, ownership_fingerprint, provisioning_state,
-       origin_operation_id, provider_create_state, provider_resource_id,
-       provider_identity_checkpointed_at, created_at, updated_at
-     ) VALUES ('${desiredId}', '${environmentId}', 'd1', '${input.id}',
+       origin_operation_id, observed_resource_id, provider_create_state,
+       provider_resource_id, provider_name, provider_identity_checkpointed_at,
+       observed_state, observed_at, created_at, updated_at
+     ) VALUES (
+       '${desiredId}', '${environmentId}', 'managed', 'd1', '${input.id}',
        '${environmentId}-${input.id}', 'owner-${input.id}', 'active',
-       'bootstrap-${environmentId}', 'identified', 'db-${environmentId}-${input.id}', 1, 1, 1);
-     INSERT INTO control_observed_resources (
-       observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-       provider_name, resource_kind, observed_state, observed_at
-     ) VALUES ('${observedId}', '${environmentId}', '${desiredId}', 'db-${environmentId}-${input.id}',
-       'cloudflare', 'd1', 'present', 1);
-     UPDATE control_desired_resources SET observed_resource_id = '${observedId}'
-      WHERE desired_resource_id = '${desiredId}';`
+       'bootstrap-${environmentId}', '${observedId}', 'identified',
+       'db-${environmentId}-${input.id}', 'cloudflare', 1,
+       'present', 1, 1, 1
+     );`
   );
   if (input.role === 'lookup') {
     database.exec(
-      `INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('${input.id}', '${environmentId}', '${residencyPartition}', 'LOOKUP_${input.id.toUpperCase()}',
-         '${desiredId}', 'active', 1, 1)`
+      `INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         '${input.id}', '${environmentId}', 'builtin:residency:${residencyPartition}',
+         '${residencyPartition}', 'lookup:builtin:residency:${residencyPartition}:${residencyPartition}',
+         'LOOKUP_${input.id.toUpperCase()}', '${desiredId}', 'active', 1, 1
+       )`
     );
     return;
   }
+  const generation =
+    (
+      database
+        .prepare(
+          `SELECT COALESCE(MAX(generation), 0) + 1 AS next_gen
+             FROM control_tenant_shards
+            WHERE environment_id = ? AND data_role = ? AND residency_partition = ?`
+        )
+        .get(environmentId, input.role, residencyPartition) as { next_gen: number }
+    ).next_gen ?? 1;
   database.exec(
     `INSERT INTO control_tenant_shards (
        shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-       generation, logical_shard_id, binding_ref, d1_desired_resource_id,
+       generation, logical_shard_id, binding_ref, desired_resource_id,
        status, created_at, updated_at
-     ) VALUES ('${input.id}', '${environmentId}', '${input.role}', 'builtin:residency:${residencyPartition}',
-       '${residencyPartition}', 1, '${input.id}', 'TDB_${input.id.toUpperCase()}', '${desiredId}', 'active', 1, 1)`
+     ) VALUES (
+       '${input.id}', '${environmentId}', '${input.role}', 'builtin:residency:${residencyPartition}',
+       '${residencyPartition}', ${generation}, '${input.id}', 'TDB_${input.id.toUpperCase()}',
+       '${desiredId}', 'active', 1, 1
+     )`
   );
 }
 
@@ -169,12 +199,10 @@ describe('ReadReplicationService', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
     seedEnvironment(database);
     addResource(database, { id: 'lookup-1', role: 'lookup' });
     addResource(database, { id: 'default-1', role: 'tenant_core/default' });
@@ -331,8 +359,8 @@ describe('ReadReplicationService', () => {
     });
     const stored = database
       .prepare(
-        `SELECT last_error_code FROM control_read_replication_rollout_targets
-          WHERE status = 'blocked'`
+        `SELECT last_error_code FROM control_operation_targets
+          WHERE target_kind = 'read_replication_target' AND status = 'blocked'`
       )
       .get() as { last_error_code: string };
     expect(stored.last_error_code).toBe('read_replication_provider_request_failed');
@@ -478,16 +506,23 @@ describe('ReadReplicationService', () => {
 
     const target = database
       .prepare(
-        `SELECT status, fencing_token, last_error_code
-           FROM control_read_replication_rollout_targets
-          WHERE operation_id = ? AND desired_resource_id = 'desired-test-default-1'`
+        `SELECT status, payload_json, last_error_code
+           FROM control_operation_targets
+          WHERE operation_id = ?
+            AND target_kind = 'read_replication_target'
+            AND target_key = 'tenant:default-1'`
       )
       .get(started.operationId) as {
       status: string;
-      fencing_token: number;
+      payload_json: string;
       last_error_code: string | null;
     };
-    expect(target).toEqual({ status: 'succeeded', fencing_token: 2, last_error_code: null });
+    const parsedTarget = JSON.parse(target.payload_json) as { fencingToken: number };
+    expect({
+      status: target.status,
+      fencing_token: parsedTarget.fencingToken,
+      last_error_code: target.last_error_code,
+    }).toEqual({ status: 'succeeded', fencing_token: 2, last_error_code: null });
   });
 
   it('rejects unknown environments instead of returning a misleading off state', async () => {
@@ -591,7 +626,7 @@ describe('ReadReplicationService', () => {
     const failed = database
       .prepare(
         `SELECT replication_error_code
-           FROM control_lookup_physical_shards
+           FROM control_lookup_shards
           WHERE lookup_shard_id = 'lookup-1'`
       )
       .get() as { replication_error_code: string };
@@ -622,7 +657,7 @@ describe('ReadReplicationService', () => {
     });
     await service.reconcile(10, started.operationId ?? undefined);
     database.exec(`
-      UPDATE control_lookup_physical_shards SET replication_checked_at = ${now};
+      UPDATE control_lookup_shards SET replication_checked_at = ${now};
       UPDATE control_tenant_shards SET replication_checked_at = ${now};
       UPDATE control_tenant_shards
          SET replication_checked_at = NULL

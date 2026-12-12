@@ -34,6 +34,7 @@ import {
 } from './saml-destination-policy';
 import { platformSetViolation } from './identity-mapping-set-reference';
 import type { MappingSetReference } from './identity-mapping-set-references';
+import { parseStoredAuthoringGraph } from './mapping-graph-snapshot';
 
 export type MappingVersionSwapViolationCode =
   | 'destination_profile_invalid'
@@ -223,15 +224,22 @@ export async function findMappingVersionSwapViolation(
 
   const needs = swapRequirementsOf(references);
   if (needs.exactlyOneProfile) {
-    const edges = await adapter.query<{ target_ref_json: string }>(
-      `SELECT r.target_ref_json FROM mapping_rules r
-        WHERE r.tenant_id = ? AND r.field_mapping_version_id = ? AND r.target_ref_json IS NOT NULL
-        UNION ALL SELECT e.target_ref_json FROM mapping_rules r
-        JOIN mapping_rule_edges e ON e.tenant_id=r.tenant_id AND e.rule_id=r.id
-        WHERE r.tenant_id=? AND r.field_mapping_version_id=?`,
-      [ownerTenantId, versionId, ownerTenantId, versionId]
+    const versionRow = await adapter.queryOne<{ authoring_graph_json: string }>(
+      `SELECT authoring_graph_json
+         FROM field_mapping_versions
+        WHERE tenant_id = ? AND id = ?
+        LIMIT 1`,
+      [ownerTenantId, versionId]
     );
-    const targetRefs = edges.map((edge) => parseObject(edge.target_ref_json));
+    const authoringGraph = parseStoredAuthoringGraph(versionRow?.authoring_graph_json);
+    const targetRefs = [
+      ...authoringGraph.rules.flatMap((rule) =>
+        rule.target_ref_json ? [parseObject(rule.target_ref_json)] : []
+      ),
+      ...authoringGraph.rules.flatMap((rule) =>
+        (rule.edges ?? []).map((edge) => parseObject(edge.target_ref_json))
+      ),
+    ];
     // The set the runtime counts: the profiles the edges name and the one the scope names.
     const profileIds = runtimeDestinationProfileIds(targetRefs, scope);
     if (profileIds.length !== 1) {

@@ -85,6 +85,8 @@ import {
   isSAMLAuthorizationChallenge,
   flowProfileRefsOfRuntime,
   layerTenantSettingsDocument,
+  ensureActiveAccountPiiAnchorStatement,
+  toCanonicalAccountId,
 } from '@authrim/ar-lib-core';
 import { resolveRuntimeScreenRow } from '@authrim/ar-lib-core/services/runtime-screen-resolution';
 import { applyRuntimeScreenOptions, runtimeAttributeKey } from './runtime-screen-options';
@@ -202,10 +204,69 @@ interface FlowInteractionRow extends LoginUiFlowAvailability {
   state: string;
   current_node_id: string | null;
   current_step_id: string | null;
+  steps_json?: string | null;
+  current_step_index?: number;
   context_json: string | null;
   contract_hash: string;
   signature: string;
   expires_at: number;
+}
+
+interface StoredFlowInteractionStep {
+  id: string;
+  node_id: string;
+  step_id: string;
+  state: string;
+  selected_handle: string | null;
+  state_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+const ACTIVE_STEP_STATES = new Set(['pending', 'waiting_input', 'processing']);
+
+function parseFlowInteractionSteps(raw: string | null | undefined): StoredFlowInteractionStep[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (entry): entry is Record<string, unknown> =>
+          Boolean(entry) &&
+          typeof entry === 'object' &&
+          typeof (entry as { id?: unknown }).id === 'string'
+      )
+      .map((entry) => ({
+        id: String(entry.id),
+        node_id: typeof entry.node_id === 'string' ? entry.node_id : '',
+        step_id: typeof entry.step_id === 'string' ? entry.step_id : '',
+        state: typeof entry.state === 'string' ? entry.state : 'pending',
+        selected_handle: typeof entry.selected_handle === 'string' ? entry.selected_handle : null,
+        state_json: typeof entry.state_json === 'string' ? entry.state_json : null,
+        created_at: typeof entry.created_at === 'number' ? entry.created_at : 0,
+        updated_at: typeof entry.updated_at === 'number' ? entry.updated_at : 0,
+      }));
+  } catch {
+    return [];
+  }
+}
+
+async function loadFlowInteractionSteps(
+  db: DatabaseAdapter,
+  tenantId: string,
+  interactionId: string
+): Promise<StoredFlowInteractionStep[]> {
+  const row = await db.queryOne<{ steps_json: string | null }>(
+    'SELECT steps_json FROM flow_interactions WHERE tenant_id = ? AND id = ?',
+    [tenantId, interactionId]
+  );
+  return parseFlowInteractionSteps(row?.steps_json);
+}
+
+function compareStepsDesc(a: StoredFlowInteractionStep, b: StoredFlowInteractionStep): number {
+  if (b.created_at !== a.created_at) return b.created_at - a.created_at;
+  return b.id < a.id ? -1 : b.id > a.id ? 1 : 0;
 }
 
 interface FlowInteractionStepRow {
@@ -1160,9 +1221,9 @@ async function resolveAssignment(
          AND a.target_type = ?
          AND a.target_id = ?
          AND a.flow_kind = ?
-         AND a.enabled = TRUE
+         AND a.enabled = 1
          AND f.kind = a.flow_kind
-       AND f.is_active = TRUE
+       AND f.is_active = 1
        AND f.status = 'published'
          AND f.deleted_at IS NULL`,
       [tenantId, target.targetType, target.targetId, flowKind]
@@ -1181,9 +1242,9 @@ async function resolveAssignment(
        AND a.target_type = 'tenant'
        AND a.target_id IS NULL
        AND a.flow_kind = ?
-       AND a.enabled = TRUE
+       AND a.enabled = 1
        AND f.kind = a.flow_kind
-       AND f.is_active = TRUE
+       AND f.is_active = 1
        AND f.status = 'published'
        AND f.deleted_at IS NULL`,
     [...(target.samlSpId ? [target.samlSpId, target.samlSpId] : []), tenantId, flowKind]
@@ -1731,19 +1792,37 @@ async function getConsentLocalizationForRuntime(
   document_url: string | null;
   inline_content: string | null;
 } | null> {
-  const rows = await db.query<{
-    language: string;
-    title: string;
-    description: string;
-    document_url: string | null;
-    inline_content: string | null;
-  }>(
-    `SELECT language, title, description, document_url, inline_content
-       FROM consent_statement_localizations
-      WHERE tenant_id = ? AND version_id = ?
-      ORDER BY language ASC`,
+  const versionRow = await db.queryOne<{ localizations_json: string | null }>(
+    `SELECT localizations_json
+       FROM consent_statement_versions
+      WHERE tenant_id = ? AND id = ?
+      LIMIT 1`,
     [tenantId, versionId]
   );
+  let parsed: Record<string, unknown> = {};
+  if (typeof versionRow?.localizations_json === 'string' && versionRow.localizations_json.trim()) {
+    try {
+      const candidate = JSON.parse(versionRow.localizations_json) as unknown;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        parsed = candidate as Record<string, unknown>;
+      }
+    } catch {
+      parsed = {};
+    }
+  }
+  const rows = Object.entries(parsed)
+    .filter(([, value]) => value && typeof value === 'object' && !Array.isArray(value))
+    .map(([lang, value]) => {
+      const entry = value as Record<string, unknown>;
+      return {
+        language: lang,
+        title: typeof entry.title === 'string' ? entry.title : '',
+        description: typeof entry.description === 'string' ? entry.description : '',
+        document_url: typeof entry.document_url === 'string' ? entry.document_url : null,
+        inline_content: typeof entry.inline_content === 'string' ? entry.inline_content : null,
+      };
+    })
+    .sort((a, b) => a.language.localeCompare(b.language));
   return (
     rows.find((row) => row.language === language) ??
     rows.find((row) => row.language === defaultLanguage) ??
@@ -1885,7 +1964,7 @@ export async function resolveSignUpScreen(
   const db = createAuthContextFromHono(c, tenantId).coreAdapter;
   const interaction = await db.queryOne<FlowInteractionRow>(
     `SELECT id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state, current_node_id,
-            current_step_id, context_json, contract_hash, signature, expires_at
+            current_step_id, steps_json, context_json, contract_hash, signature, expires_at
        FROM flow_interactions
       WHERE tenant_id = ? AND id = ?`,
     [tenantId, interactionId]
@@ -1906,25 +1985,13 @@ export async function resolveSignUpScreen(
   const runtime = version ? parseRuntimeSnapshot(version.runtime_snapshot_json) : null;
   if (!runtime) return { kind: 'invalid', reason: 'not_a_sign_up_step' };
 
-  type Visit = { step_id: string; created_at: number; state_json: string | null };
-  let visits = await db.query<Visit>(
-    `SELECT step_id, created_at, state_json FROM flow_interaction_steps
-      WHERE tenant_id = ? AND interaction_id = ? AND state <> 'skipped'
-      ORDER BY created_at DESC, id DESC
-      LIMIT ${SIGN_UP_STEP_LOOKBACK}`,
-    [tenantId, interaction.id]
-  );
-  // The visits of the oldest second listed may go on past the limit: all of that second are read
-  // instead, so the order below never misses a later one of it.
+  const allNonSkipped = parseFlowInteractionSteps(interaction.steps_json)
+    .filter((step) => step.state !== 'skipped')
+    .sort(compareStepsDesc);
+  let visits = allNonSkipped.slice(0, SIGN_UP_STEP_LOOKBACK);
   if (visits.length === SIGN_UP_STEP_LOOKBACK) {
     const boundary = visits[visits.length - 1].created_at;
-    const sameSecond = await db.query<Visit>(
-      `SELECT step_id, created_at, state_json FROM flow_interaction_steps
-        WHERE tenant_id = ? AND interaction_id = ? AND state <> 'skipped' AND created_at = ?
-        LIMIT ${SIGN_UP_SAME_SECOND_LIMIT + 1}`,
-      [tenantId, interaction.id, boundary]
-    );
-    // More than that in one second is no order to tell the step a sign-up started on by.
+    const sameSecond = allNonSkipped.filter((step) => step.created_at === boundary);
     if (sameSecond.length > SIGN_UP_SAME_SECOND_LIMIT) {
       return { kind: 'invalid', reason: 'not_a_sign_up_step' };
     }
@@ -2555,18 +2622,12 @@ async function hasCompletedMethodSelection(
     ...new Set(runtime.ui.steps.filter(isMethodSelectorStep).map((step) => step.id)),
   ];
   if (stepIds.length === 0) return false;
-  const row = await db.queryOne<{ found: number }>(
-    `SELECT 1 AS found
-     FROM flow_interaction_steps
-     WHERE tenant_id = ?
-       AND interaction_id = ?
-       AND state = 'completed'
-       AND selected_handle IS NOT NULL
-       AND step_id IN (${stepIds.map(() => '?').join(', ')})
-     LIMIT 1`,
-    [tenantId, interactionId, ...stepIds]
+  const stepIdSet = new Set(stepIds);
+  const steps = await loadFlowInteractionSteps(db, tenantId, interactionId);
+  return steps.some(
+    (step) =>
+      step.state === 'completed' && step.selected_handle !== null && stepIdSet.has(step.step_id)
   );
-  return row !== null && row !== undefined;
 }
 
 async function getLatestCompletedAuthenticationMethod(
@@ -2586,17 +2647,11 @@ async function getLatestCompletedAuthenticationMethod(
   );
   if (authenticationStepIds.size === 0) return undefined;
 
-  const rows = await db.query<{ step_id: string; selected_handle: string | null }>(
-    `SELECT step_id, selected_handle
-     FROM flow_interaction_steps
-     WHERE tenant_id = ?
-       AND interaction_id = ?
-       AND state = 'completed'
-       AND selected_handle IS NOT NULL
-     ORDER BY updated_at DESC
-     LIMIT 20`,
-    [tenantId, interactionId]
-  );
+  const steps = await loadFlowInteractionSteps(db, tenantId, interactionId);
+  const rows = steps
+    .filter((step) => step.state === 'completed' && step.selected_handle !== null)
+    .sort((a, b) => b.updated_at - a.updated_at)
+    .slice(0, 20);
   for (const row of rows) {
     if (authenticationStepIds.has(row.step_id)) {
       const selectedHandle = readOptionalString(row.selected_handle, 200);
@@ -3020,16 +3075,18 @@ async function signedInUserHasNoEmail(
       [tenantId, user.account_id, user.subject_id]
     );
     if (contact) return false;
-    const attribute = await authCtx.coreAdapter.queryOne<{ present: number }>(
-      `SELECT 1 AS present FROM profiles p
-        JOIN profile_attribute_values v ON v.profile_id = p.id AND v.tenant_id = p.tenant_id
-       WHERE p.tenant_id = ? AND p.subject_id = ? AND p.lifecycle_state = 'active'
-         AND v.lifecycle_state = 'active'
-         AND v.catalog_entry_id IN ('email', 'field.canonical.email')
-       LIMIT 1`,
+    const subjectRow = await authCtx.coreAdapter.queryOne<{ profile_json: string | null }>(
+      `SELECT profile_json FROM identity_subjects
+        WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'active'
+        LIMIT 1`,
       [tenantId, user.subject_id]
     );
-    return !attribute;
+    if (!subjectRow?.profile_json) return true;
+    const parsed = JSON.parse(subjectRow.profile_json) as Record<string, unknown>;
+    const hasEmailAttribute =
+      (parsed.email !== undefined && parsed.email !== null) ||
+      (parsed['field.canonical.email'] !== undefined && parsed['field.canonical.email'] !== null);
+    return !hasEmailAttribute;
   } catch {
     return false;
   }
@@ -3928,71 +3985,67 @@ async function persistInitialAutoAdvancedSteps(input: {
 
   // The visit of the step the person is shown (the interaction's current visit).
   let visitId = input.initialStepRowId;
-  await writeAtomically(input.db, (write) => {
-    for (let index = 0; index < input.autoAdvancedSteps.length; index += 1) {
-      const advanced = input.autoAdvancedSteps[index];
-      const stateJson = JSON.stringify({
-        selected_handle: advanced.selectedHandle,
-        submitted_handle: advanced.selectedHandle,
-        completed_at: input.now,
-        auto_advanced: true,
-      });
+  const steps =
+    input.interaction.steps_json !== undefined
+      ? parseFlowInteractionSteps(input.interaction.steps_json)
+      : await loadFlowInteractionSteps(input.db, input.tenantId, input.interaction.id);
+  for (let index = 0; index < input.autoAdvancedSteps.length; index += 1) {
+    const advanced = input.autoAdvancedSteps[index];
+    const stateJson = JSON.stringify({
+      selected_handle: advanced.selectedHandle,
+      submitted_handle: advanced.selectedHandle,
+      completed_at: input.now,
+      auto_advanced: true,
+    });
 
-      if (index === 0) {
-        write(
-          `UPDATE flow_interaction_steps
-             SET state = 'completed', selected_handle = ?, state_json = ?, updated_at = ?
-           WHERE tenant_id = ? AND id = ? AND state IN ('pending', 'waiting_input', 'processing')`,
-          [advanced.selectedHandle, stateJson, input.now, input.tenantId, input.initialStepRowId]
-        );
-      } else {
-        write(
-          `INSERT INTO flow_interaction_steps (
-            id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?)`,
-          [
-            generateId(),
-            input.tenantId,
-            input.interaction.id,
-            advanced.step.source_node_id,
-            advanced.step.id,
-            advanced.selectedHandle,
-            stateJson,
-            input.now,
-            input.now,
-          ]
-        );
+    if (index === 0) {
+      const existingStep = steps.find(
+        (step) => step.id === input.initialStepRowId && ACTIVE_STEP_STATES.has(step.state)
+      );
+      if (existingStep) {
+        existingStep.state = 'completed';
+        existingStep.selected_handle = advanced.selectedHandle;
+        existingStep.state_json = stateJson;
+        existingStep.updated_at = input.now;
       }
+    } else {
+      steps.push({
+        id: generateId(),
+        node_id: advanced.step.source_node_id,
+        step_id: advanced.step.id,
+        state: 'completed',
+        selected_handle: advanced.selectedHandle,
+        state_json: stateJson,
+        created_at: input.now,
+        updated_at: input.now,
+      });
     }
+  }
 
-    visitId = generateId();
-    write(
-      `INSERT INTO flow_interaction_steps (
-        id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-      [
-        visitId,
-        input.tenantId,
-        input.interaction.id,
-        input.nextStep.source_node_id,
-        input.nextStep.id,
-        getStepStateForRuntimeStep(input.nextStep),
-        input.now,
-        input.now,
-      ]
-    );
+  visitId = generateId();
+  steps.push({
+    id: visitId,
+    node_id: input.nextStep.source_node_id,
+    step_id: input.nextStep.id,
+    state: getStepStateForRuntimeStep(input.nextStep),
+    selected_handle: null,
+    state_json: null,
+    created_at: input.now,
+    updated_at: input.now,
+  });
 
+  await writeAtomically(input.db, (write) => {
     write(
       `UPDATE flow_interactions
-         SET user_id = COALESCE(user_id, ?), current_node_id = ?, current_step_id = ?,
-             updated_at = ?, completed_at = NULL
-       WHERE tenant_id = ? AND id = ?`,
+          SET user_id = COALESCE(user_id, ?), current_node_id = ?, current_step_id = ?,
+              steps_json = ?, current_step_index = ?, updated_at = ?, completed_at = NULL
+        WHERE tenant_id = ? AND id = ?`,
       [
         input.userId,
         input.nextStep.source_node_id,
         input.nextStep.id,
+        JSON.stringify(steps),
+        steps.length - 1,
         input.now,
         input.tenantId,
         input.interaction.id,
@@ -4302,22 +4355,36 @@ async function writeRuntimeScreenResponse(input: {
   answers: Record<string, ScreenAnswerValue>;
 }): Promise<void> {
   const { c, tenantId, userId } = input;
-  await resolveAccountDataContextFromHono(c, userId);
+  const routed = await resolveAccountDataContextFromHono(c, userId);
+  const accountId =
+    (routed && typeof routed.accountId === 'string' && routed.accountId) ||
+    toCanonicalAccountId(userId);
   const pii = createPIIContextFromHono(c, tenantId).defaultPiiAdapter;
   const now = Date.now();
-  // Not for an account being deleted: its tombstone is written before its PII is erased, so a
-  // record written first is erased with the rest, and none is written after. Nor for a guest
-  // being erased (the handler keeps no guest record; the database refuses one under erasure).
+  const anchor = ensureActiveAccountPiiAnchorStatement({
+    tenantId,
+    userId,
+    accountId,
+    now,
+  });
+  await pii.execute(anchor.sql, anchor.params);
+  // Not for an account being deleted: its tombstone / anchor transition is written before its PII
+  // is erased, so a record written first is erased with the rest, and none is written after.
   await pii.execute(
     `INSERT INTO screen_responses (
        id, tenant_id, user_id, screen_id, screen_key, flow_id, flow_version_id, interaction_id,
-       step_id, answers_json, created_at, updated_at
+       step_id, answers_json, created_at, updated_at, account_id
      )
-     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+     FROM (SELECT 1) AS guard
       WHERE NOT EXISTS (
-        SELECT 1 FROM users_pii_tombstone WHERE tenant_id = ? AND id = ?
+        SELECT 1 FROM pii_erasure_tombstones
+         WHERE tenant_id = ?
+           AND erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
+           AND (user_id = ? OR account_id = ?)
       ) AND NOT EXISTS (
-        SELECT 1 FROM guest_pii_erasure_markers WHERE tenant_id = ? AND user_id = ?
+        SELECT 1 FROM account_pii_records
+         WHERE tenant_id = ? AND account_id = ? AND lifecycle_state <> 'active'
       )
      ON CONFLICT (id) DO UPDATE SET answers_json = excluded.answers_json,
        updated_at = excluded.updated_at
@@ -4336,10 +4403,12 @@ async function writeRuntimeScreenResponse(input: {
       JSON.stringify(input.answers),
       now,
       now,
+      accountId,
       tenantId,
       userId,
+      accountId,
       tenantId,
-      userId,
+      accountId,
     ]
   );
 }
@@ -4762,13 +4831,12 @@ async function recordHeldRuntimeConsent(input: {
   session: Session;
   /** The submit's claim on the interaction (claimRuntimeSubmit). */
   claimId: string;
+  steps?: StoredFlowInteractionStep[];
 }): Promise<{ response?: Response }> {
-  const rows = await input.db.query<{ id: string; step_id: string; state_json: string | null }>(
-    `SELECT id, step_id, state_json
-       FROM flow_interaction_steps
-      WHERE tenant_id = ? AND interaction_id = ? AND state = 'completed'
-        AND state_json LIKE '%"held_consent"%'`,
-    [input.tenantId, input.interaction.id]
+  const allSteps =
+    input.steps ?? (await loadFlowInteractionSteps(input.db, input.tenantId, input.interaction.id));
+  const rows = allSteps.filter(
+    (step) => step.state === 'completed' && Boolean(step.state_json?.includes('"held_consent"'))
   );
   // The latest held answer first: an earlier one for the same statement then finds it recorded
   // after it was given and leaves it (the last answer stands).
@@ -4827,34 +4895,26 @@ async function recordHeldRuntimeConsent(input: {
       // The consent is asked for again: the interaction goes back to the step that took it (the
       // signed-in browser resumes there), with nothing held. Only under the submit's claim, as
       // its step is saved: the interaction first, the step row only if it was moved.
+      const rewindNow = nowSeconds();
+      const targetStepEntry = allSteps.find((s) => s.id === row.id);
+      if (targetStepEntry) {
+        targetStepEntry.state = 'waiting_input';
+        targetStepEntry.selected_handle = null;
+        targetStepEntry.state_json = null;
+        targetStepEntry.updated_at = rewindNow;
+      }
       const rewound = await writeAtomically(input.db, (write) => {
         write(
           `UPDATE flow_interactions
-              SET state = 'active', current_node_id = ?, current_step_id = ?, updated_at = ?,
-                  completed_at = NULL
+              SET state = 'active', current_node_id = ?, current_step_id = ?, steps_json = ?,
+                  updated_at = ?, completed_at = NULL
             WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
               AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL`,
           [
             step.source_node_id,
             step.id,
-            nowSeconds(),
-            input.tenantId,
-            input.interaction.id,
-            input.claimId,
-          ]
-        );
-        write(
-          `UPDATE flow_interaction_steps
-              SET state = 'waiting_input', selected_handle = NULL, state_json = NULL, updated_at = ?
-            WHERE tenant_id = ? AND id = ?
-              AND EXISTS (
-                SELECT 1 FROM flow_interactions
-                 WHERE tenant_id = ? AND id = ? AND submit_claim_id = ?
-                   AND submit_claim_expires_at IS NOT NULL)`,
-          [
-            nowSeconds(),
-            input.tenantId,
-            row.id,
+            JSON.stringify(allSteps),
+            rewindNow,
             input.tenantId,
             input.interaction.id,
             input.claimId,
@@ -4892,22 +4952,17 @@ async function recordHeldRuntimeConsent(input: {
     });
     if (!recorded.ok) return { response: recorded.response };
     // Over the state read, only under the submit's claim (nothing else writes the row then).
+    const markNow = nowSeconds();
+    const recordedStepEntry = allSteps.find((s) => s.id === row.id);
+    if (recordedStepEntry) {
+      recordedStepEntry.state_json = JSON.stringify({ ...state, held_consent_recorded: true });
+      recordedStepEntry.updated_at = markNow;
+    }
     const marked = await input.db.execute(
-      `UPDATE flow_interaction_steps SET state_json = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?
-          AND EXISTS (
-            SELECT 1 FROM flow_interactions
-             WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
-               AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL)`,
-      [
-        JSON.stringify({ ...state, held_consent_recorded: true }),
-        nowSeconds(),
-        input.tenantId,
-        row.id,
-        input.tenantId,
-        input.interaction.id,
-        input.claimId,
-      ]
+      `UPDATE flow_interactions SET steps_json = ?, updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
+          AND submit_claim_id = ? AND submit_claim_expires_at IS NOT NULL`,
+      [JSON.stringify(allSteps), markNow, input.tenantId, input.interaction.id, input.claimId]
     );
     if ((marked.rowsAffected ?? 0) === 0) {
       return { response: stepConflictError(input.c, input.interaction.id) };
@@ -4927,16 +4982,13 @@ export async function cleanupExpiredFlowInteractions(
   // Expired with their screen answers removed, as the scheduled maintenance does.
   const expired = await expireFlowInteractions(db, tenantId, now);
   const deletedStepsResult = await db.execute(
-    `DELETE FROM flow_interaction_steps
+    `UPDATE flow_interactions
+     SET steps_json = '[]'
      WHERE tenant_id = ?
-       AND interaction_id IN (
-         SELECT id
-         FROM flow_interactions
-         WHERE tenant_id = ?
-           AND state IN ('completed', 'expired', 'failed')
-           AND updated_at <= ?
-       )`,
-    [tenantId, tenantId, cutoff]
+       AND state IN ('completed', 'expired', 'failed')
+       AND updated_at <= ?
+       AND steps_json <> '[]'`,
+    [tenantId, cutoff]
   );
 
   return {
@@ -5206,15 +5258,14 @@ async function resumeInteractionOnce(
   if ((written.rowsAffected ?? 0) === 0) return 'busy';
   // The visit of the current step: a page drawn for an earlier visit of the same step (before
   // going back and on again) is told apart by it.
+  const interactionSteps = await loadFlowInteractionSteps(db, tenantId, interaction.id);
   const currentVisit = interaction.current_step_id
-    ? await db.queryOne<{ id: string }>(
-        `SELECT id FROM flow_interaction_steps
-          WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
-            AND state IN ('pending', 'waiting_input', 'processing')
-          ORDER BY created_at DESC, id DESC
-          LIMIT 1`,
-        [tenantId, interaction.id, interaction.current_step_id]
-      )
+    ? (interactionSteps
+        .filter(
+          (step) =>
+            step.step_id === interaction.current_step_id && ACTIVE_STEP_STATES.has(step.state)
+        )
+        .sort(compareStepsDesc)[0] ?? null)
     : null;
   // A submit took the step between the write above and this read: read the interaction again
   // rather than answer a step without its visit.
@@ -5246,15 +5297,25 @@ async function resumeInteractionOnce(
   if (authenticationContinuation) {
     // A submit or back that raced the ancestry read makes this frame stale. Retry instead of
     // confirming a credential against a visit that is no longer current.
-    const stillCurrent = await db.queryOne<{ id: string }>(
-      `SELECT s.id FROM flow_interaction_steps s JOIN flow_interactions i
-          ON i.tenant_id = s.tenant_id AND i.id = s.interaction_id
-        WHERE s.tenant_id = ? AND s.interaction_id = ? AND s.id = ?
-          AND s.step_id = i.current_step_id AND s.state IN ('pending', 'waiting_input', 'processing')
-          AND i.state IN ('created', 'active')
-          AND (i.submit_claim_expires_at IS NULL OR i.submit_claim_expires_at <= ?)`,
-      [tenantId, interaction.id, authenticationContinuation.current_visit_id, now]
+    const liveRow = await db.queryOne<{
+      current_step_id: string | null;
+      steps_json: string | null;
+    }>(
+      `SELECT current_step_id, steps_json FROM flow_interactions
+        WHERE tenant_id = ? AND id = ?
+          AND state IN ('created', 'active')
+          AND (submit_claim_expires_at IS NULL OR submit_claim_expires_at <= ?)`,
+      [tenantId, interaction.id, now]
     );
+    const liveSteps = parseFlowInteractionSteps(liveRow?.steps_json);
+    const stillCurrent = liveRow
+      ? liveSteps.find(
+          (step) =>
+            step.id === authenticationContinuation.current_visit_id &&
+            step.step_id === liveRow.current_step_id &&
+            ACTIVE_STEP_STATES.has(step.state)
+        )
+      : null;
     if (!stillCurrent) return 'busy';
   }
 
@@ -5474,14 +5535,26 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
     })
   );
 
+  const initialStepsJson = JSON.stringify([
+    {
+      id: stepRowId,
+      node_id: firstStep.source_node_id,
+      step_id: firstStep.id,
+      state: firstStep.render === false ? 'pending' : 'waiting_input',
+      selected_handle: null,
+      state_json: null,
+      created_at: now,
+      updated_at: now,
+    } satisfies StoredFlowInteractionStep,
+  ]);
   await timeRuntimeStartSpan(timing, 'initial_tx', () =>
     writeAtomically(db, (write) => {
       write(
         `INSERT INTO flow_interactions (
-        id, tenant_id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state,
-        current_node_id, current_step_id, context_json, contract_hash, signature, expires_at, created_at,
-        updated_at, completed_at
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?, 'active', ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+          id, tenant_id, flow_id, flow_version_id, user_id, client_id, saml_sp_id, state,
+          current_node_id, current_step_id, current_step_index, steps_json, context_json, contract_hash, signature, expires_at, created_at,
+          updated_at, completed_at
+        ) VALUES (?, ?, ?, ?, NULL, ?, ?, 'active', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         [
           interactionId,
           tenantId,
@@ -5491,26 +5564,11 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
           target.samlSpId,
           firstStep.source_node_id,
           firstStep.id,
+          initialStepsJson,
           storedContextJson,
           contractHash,
           signature,
           expiresAt,
-          now,
-          now,
-        ]
-      );
-      write(
-        `INSERT INTO flow_interaction_steps (
-        id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)`,
-        [
-          stepRowId,
-          tenantId,
-          interactionId,
-          firstStep.source_node_id,
-          firstStep.id,
-          firstStep.render === false ? 'pending' : 'waiting_input',
           now,
           now,
         ]
@@ -5528,6 +5586,8 @@ export async function loginRuntimeInteractionStartHandler(c: AuthContext) {
     state: 'active',
     current_node_id: firstStep.source_node_id,
     current_step_id: firstStep.id,
+    steps_json: initialStepsJson,
+    current_step_index: 0,
     context_json: storedContextJson,
     contract_hash: contractHash,
     signature,
@@ -6314,13 +6374,18 @@ async function runtimeBackTargets(
   const steps = backStepsOf(runtime);
   const current = currentStepId ? steps.get(currentStepId) : undefined;
   if (!current || current.component !== 'screen') return [];
-  const visits = await db.query<BackVisit>(
-    `SELECT id, step_id, selected_handle, created_at, state_json FROM flow_interaction_steps
-      WHERE tenant_id = ? AND interaction_id = ? AND state = 'completed'
-      ORDER BY created_at DESC, id DESC
-      LIMIT ${BACK_LOOKBACK}`,
-    [tenantId, interactionId]
-  );
+  const allSteps = await loadFlowInteractionSteps(db, tenantId, interactionId);
+  const visits: BackVisit[] = allSteps
+    .filter((step) => step.state === 'completed')
+    .sort(compareStepsDesc)
+    .slice(0, BACK_LOOKBACK)
+    .map((step) => ({
+      id: step.id,
+      step_id: step.step_id,
+      selected_handle: step.selected_handle,
+      created_at: step.created_at,
+      state_json: step.state_json,
+    }));
   // A full page may have cut the oldest second short: its visits are left out (the way back
   // stops before them rather than pass one it did not read).
   const oldestSecond =
@@ -6469,16 +6534,12 @@ export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
   if (claimed === 'conflict') return stepConflictError(c, interactionId);
   try {
     // Made on an earlier visit of this screen (another tab, before going back and on): not this one.
+    const currentSteps = await loadFlowInteractionSteps(db, tenantId, interactionId);
     const submittedVisitId = readOptionalString(body.visit_id, 200);
     if (submittedVisitId) {
-      const visit = await db.queryOne<{ id: string }>(
-        `SELECT id FROM flow_interaction_steps
-          WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
-            AND state IN ('pending', 'waiting_input', 'processing')
-          ORDER BY created_at DESC, id DESC
-          LIMIT 1`,
-        [tenantId, interactionId, current.step.id]
-      );
+      const visit = currentSteps
+        .filter((step) => step.step_id === current.step.id && ACTIVE_STEP_STATES.has(step.state))
+        .sort(compareStepsDesc)[0];
       if (visit?.id !== submittedVisitId) return stepConflictError(c, interactionId);
     }
     // Read under the claim: no submit can move the interaction on while the way back is chosen.
@@ -6494,72 +6555,52 @@ export async function loginRuntimeInteractionBackHandler(c: AuthContext) {
       ? runtime.ui.steps.find((step) => step.id === target.stepId)
       : undefined;
     if (!target || !targetStep) return notAllowed();
-    const heldByThisClaim = `EXISTS (
-         SELECT 1 FROM flow_interactions
-          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
     if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
     const undone = JSON.stringify({
       returned_to_step_id: target.stepId,
       returned_at_ms: Date.now(),
     });
     const targetVisitId = generateId();
+    const undoneVisitSet = new Set(target.undoneVisitIds);
+    for (const step of currentSteps) {
+      if (step.step_id === current.step.id && ACTIVE_STEP_STATES.has(step.state)) {
+        step.state = 'skipped';
+        step.state_json = undone;
+        step.updated_at = now;
+      } else if (undoneVisitSet.has(step.id) && step.state === 'completed') {
+        step.state = 'skipped';
+        step.updated_at = now;
+      }
+    }
+    currentSteps.push({
+      id: targetVisitId,
+      node_id: targetStep.source_node_id,
+      step_id: targetStep.id,
+      state: getStepStateForRuntimeStep(targetStep),
+      selected_handle: null,
+      state_json: null,
+      created_at: now,
+      updated_at: now,
+    });
     let saved: ExecuteResult[];
     try {
       saved = await writeAtomically(db, (write) => {
-        // The interaction first, under the claim and still at the step it was read at.
         write(
           `UPDATE flow_interactions
-              SET current_node_id = ?, current_step_id = ?, updated_at = ?,
-                  submit_claim_expires_at = NULL
+              SET current_node_id = ?, current_step_id = ?, steps_json = ?, current_step_index = ?,
+                  updated_at = ?, submit_claim_expires_at = NULL
             WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
               AND current_step_id = ? AND submit_claim_id = ?
               AND submit_claim_expires_at IS NOT NULL`,
           [
             targetStep.source_node_id,
             targetStep.id,
+            JSON.stringify(currentSteps),
+            currentSteps.length - 1,
             now,
             tenantId,
             interactionId,
             current.step.id,
-            claim.id,
-          ]
-        );
-        // The step left (not completed) and the screens passed since the target are undone: they
-        // are no longer behind the person.
-        write(
-          `UPDATE flow_interaction_steps
-              SET state = 'skipped', state_json = ?, updated_at = ?
-            WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
-              AND state IN ('pending', 'waiting_input', 'processing')
-              AND ${heldByThisClaim}`,
-          [undone, now, tenantId, interactionId, current.step.id, tenantId, interactionId, claim.id]
-        );
-        for (const visitId of target.undoneVisitIds) {
-          write(
-            `UPDATE flow_interaction_steps
-                SET state = 'skipped', updated_at = ?
-              WHERE tenant_id = ? AND id = ? AND interaction_id = ? AND state = 'completed'
-                AND ${heldByThisClaim}`,
-            [now, tenantId, visitId, interactionId, tenantId, interactionId, claim.id]
-          );
-        }
-        write(
-          `INSERT INTO flow_interaction_steps (
-            id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-            created_at, updated_at
-          ) SELECT ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?
-             WHERE ${heldByThisClaim}`,
-          [
-            targetVisitId,
-            tenantId,
-            interactionId,
-            targetStep.source_node_id,
-            targetStep.id,
-            getStepStateForRuntimeStep(targetStep),
-            now,
-            now,
-            tenantId,
-            interactionId,
             claim.id,
           ]
         );
@@ -6759,35 +6800,35 @@ export async function loginRuntimeInteractionCancelHandler(c: AuthContext) {
       ...(samlHandoff ? { login_cancel: samlHandoff.context } : {}),
       ...(answerBody ? { [CANCEL_ANSWER_CONTEXT_KEY]: answerBody } : {}),
     });
-    const heldByThisClaim = `EXISTS (
-         SELECT 1 FROM flow_interactions
-          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
+    const cancelSteps = await loadFlowInteractionSteps(db, tenantId, interactionId);
+    const cancelledStateJson = JSON.stringify({
+      cancelled_by_user: true,
+      cancelled_at_ms: Date.now(),
+    });
+    for (const step of cancelSteps) {
+      if (step.step_id === interaction.current_step_id && ACTIVE_STEP_STATES.has(step.state)) {
+        step.state = 'failed';
+        step.state_json = cancelledStateJson;
+        step.updated_at = now;
+      }
+    }
     let saved: ExecuteResult[];
     try {
       saved = await writeAtomically(db, (write) => {
         write(
           `UPDATE flow_interactions
-              SET state = 'failed', updated_at = ?, context_json = ?,
+              SET state = 'failed', steps_json = ?, updated_at = ?, context_json = ?,
                   submit_claim_expires_at = NULL
             WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
               AND current_step_id = ? AND submit_claim_id = ?
               AND submit_claim_expires_at IS NOT NULL`,
-          [now, endedContext, tenantId, interactionId, interaction.current_step_id, claim.id]
-        );
-        write(
-          `UPDATE flow_interaction_steps
-              SET state = 'failed', state_json = ?, updated_at = ?
-            WHERE tenant_id = ? AND interaction_id = ? AND step_id = ?
-              AND state IN ('pending', 'waiting_input', 'processing')
-              AND ${heldByThisClaim}`,
           [
-            JSON.stringify({ cancelled_by_user: true, cancelled_at_ms: Date.now() }),
+            JSON.stringify(cancelSteps),
             now,
+            endedContext,
             tenantId,
             interactionId,
             interaction.current_step_id,
-            tenantId,
-            interactionId,
             claim.id,
           ]
         );
@@ -6851,15 +6892,29 @@ async function submitClaimedRuntimeStep(input: {
   claim: RuntimeSubmitClaim;
 }): Promise<Response> {
   const { c, db, tenantId, interactionId, interaction, body, selectedHandle, now, claim } = input;
-  const stepState = await db.queryOne<FlowInteractionStepRow>(
-    `SELECT id, interaction_id, node_id, step_id, state, selected_handle, state_json
-     FROM flow_interaction_steps
-     WHERE tenant_id = ? AND interaction_id = ? AND node_id = ? AND step_id = ?
-     ORDER BY CASE WHEN state IN ('pending', 'waiting_input', 'processing') THEN 0 ELSE 1 END,
-              created_at DESC
-     LIMIT 1`,
-    [tenantId, interactionId, interaction.current_node_id, interaction.current_step_id]
-  );
+  const loadedSteps = await loadFlowInteractionSteps(db, tenantId, interactionId);
+  const matchedStep = loadedSteps
+    .filter(
+      (step) =>
+        step.node_id === interaction.current_node_id && step.step_id === interaction.current_step_id
+    )
+    .sort((a, b) => {
+      const aActive = ACTIVE_STEP_STATES.has(a.state) ? 0 : 1;
+      const bActive = ACTIVE_STEP_STATES.has(b.state) ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      return b.created_at - a.created_at;
+    })[0];
+  const stepState: FlowInteractionStepRow | null = matchedStep
+    ? {
+        id: matchedStep.id,
+        interaction_id: interactionId,
+        node_id: matchedStep.node_id,
+        step_id: matchedStep.step_id,
+        state: matchedStep.state,
+        selected_handle: matchedStep.selected_handle,
+        state_json: matchedStep.state_json,
+      }
+    : null;
   // Made on an earlier visit of this step (another tab, before going back and on): not this one.
   const submittedVisitId = readOptionalString(body.visit_id, 200);
   if (stepState && submittedVisitId && submittedVisitId !== stepState.id) {
@@ -7468,6 +7523,7 @@ async function submitClaimedRuntimeStep(input: {
         requestContext,
         session: challengeSession,
         claimId: claim.id,
+        steps: loadedSteps,
       });
       if (heldConsent.response) return heldConsent.response;
     }
@@ -7521,20 +7577,48 @@ async function submitClaimedRuntimeStep(input: {
       ? JSON.stringify(completed ? withoutRuntimeScreenAnswers(keptContext) : keptContext)
       : null;
 
-  // Saved only under this submit's claim, still at its step: the interaction first (the claim's
-  // expiry cleared, its id kept), then the step rows, each written only if the interaction was.
-  // A claim lost meanwhile (held past its expiry and taken by another submit) saves nothing.
-  const heldByThisSubmit = `EXISTS (
-         SELECT 1 FROM flow_interactions
-          WHERE tenant_id = ? AND id = ? AND submit_claim_id = ? AND submit_claim_expires_at IS NULL)`;
   if (runtimeSubmitClaimLapsed(claim)) return stepConflictError(c, interactionId);
   const nextVisitId = nextStep ? generateId() : null;
+  const latestSteps = loadedSteps;
+  const currentStepEntry = latestSteps.find(
+    (step) => step.id === stepState.id && ACTIVE_STEP_STATES.has(step.state)
+  );
+  if (currentStepEntry) {
+    currentStepEntry.state = 'completed';
+    currentStepEntry.selected_handle = effectiveSelectedHandle;
+    currentStepEntry.state_json = JSON.stringify({
+      ...(typeof parseJsonObject(stepState.state_json).previous_visit_id === 'string'
+        ? { previous_visit_id: parseJsonObject(stepState.state_json).previous_visit_id }
+        : {}),
+      selected_handle: effectiveSelectedHandle,
+      submitted_handle: selectedHandle,
+      completed_at: now,
+      // The order of the visits within a second (`created_at` counts seconds): a sign-up
+      // resent from a later step finds the step it started on by it (resolveSignUpScreen).
+      completed_at_ms: Date.now(),
+      ...(consentResult.held ? { held_consent: consentResult.held } : {}),
+    });
+    currentStepEntry.updated_at = now;
+  }
+  if (nextStep && nextVisitId) {
+    latestSteps.push({
+      id: nextVisitId,
+      node_id: nextStep.source_node_id,
+      step_id: nextStep.id,
+      state: getStepStateForRuntimeStep(nextStep),
+      selected_handle: null,
+      state_json: JSON.stringify({ previous_visit_id: stepState.id }),
+      created_at: now,
+      updated_at: now,
+    });
+  }
   let saved: ExecuteResult[];
   try {
     saved = await writeAtomically(db, (write) => {
       write(
         `UPDATE flow_interactions
-            SET state = ?, current_node_id = ?, current_step_id = ?, updated_at = ?,
+            SET state = ?, current_node_id = ?, current_step_id = ?, steps_json = ?,
+                current_step_index = ?, updated_at = ?,
                 completed_at = ?, context_json = COALESCE(?, context_json),
                 submit_claim_expires_at = NULL
           WHERE tenant_id = ? AND id = ? AND state IN ('created', 'active')
@@ -7544,11 +7628,10 @@ async function submitClaimedRuntimeStep(input: {
           nextState,
           nextStep?.source_node_id ?? null,
           nextStep?.id ?? null,
+          JSON.stringify(latestSteps),
+          Math.max(0, latestSteps.length - 1),
           now,
           completedAt,
-          // The choices a screen sends to the Flow: kept only while the interaction is still at
-          // this step (the condition above), so a late copy of a submit already taken does not
-          // undo what later steps keep.
           nextContextJson,
           tenantId,
           interactionId,
@@ -7556,57 +7639,6 @@ async function submitClaimedRuntimeStep(input: {
           claim.id,
         ]
       );
-      write(
-        `UPDATE flow_interaction_steps
-         SET state = 'completed', selected_handle = ?, state_json = ?, updated_at = ?
-         WHERE tenant_id = ? AND id = ? AND state IN ('pending', 'waiting_input', 'processing')
-           AND ${heldByThisSubmit}`,
-        [
-          effectiveSelectedHandle,
-          JSON.stringify({
-            ...(typeof parseJsonObject(stepState.state_json).previous_visit_id === 'string'
-              ? { previous_visit_id: parseJsonObject(stepState.state_json).previous_visit_id }
-              : {}),
-            selected_handle: effectiveSelectedHandle,
-            submitted_handle: selectedHandle,
-            completed_at: now,
-            // The order of the visits within a second (`created_at` counts seconds): a sign-up
-            // resent from a later step finds the step it started on by it (resolveSignUpScreen).
-            completed_at_ms: Date.now(),
-            ...(consentResult.held ? { held_consent: consentResult.held } : {}),
-          }),
-          now,
-          tenantId,
-          stepState.id,
-          tenantId,
-          interactionId,
-          claim.id,
-        ]
-      );
-
-      if (nextStep) {
-        write(
-          `INSERT INTO flow_interaction_steps (
-          id, tenant_id, interaction_id, node_id, step_id, state, selected_handle, state_json,
-          created_at, updated_at
-        ) SELECT ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?
-           WHERE ${heldByThisSubmit}`,
-          [
-            nextVisitId,
-            tenantId,
-            interactionId,
-            nextStep.source_node_id,
-            nextStep.id,
-            getStepStateForRuntimeStep(nextStep),
-            JSON.stringify({ previous_visit_id: stepState.id }),
-            now,
-            now,
-            tenantId,
-            interactionId,
-            claim.id,
-          ]
-        );
-      }
     });
   } catch (error) {
     // Aurora DSQL: a concurrent write to the interaction refused this one at its commit.

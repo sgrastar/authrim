@@ -163,8 +163,8 @@ export async function getActingAsUserInfo(
 
   const coreAdapter = ensureDatabaseAdapter(db, 'consent-rbac-acting-as-core');
   if (!dbPII) {
-    const account = await coreAdapter.queryOne<{ legacy_user_id: string }>(
-      "SELECT legacy_user_id FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'",
+    const account = await coreAdapter.queryOne<{ user_id: string }>(
+      "SELECT user_id FROM identity_accounts WHERE user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'",
       [targetId, tenantId]
     );
     if (!account) return null;
@@ -215,8 +215,8 @@ export async function getConsentUserInfo(
 ): Promise<ConsentUserInfo | null> {
   const coreAdapter = ensureDatabaseAdapter(db, 'consent-user-core');
   if (!dbPII) {
-    const account = await coreAdapter.queryOne<{ legacy_user_id: string }>(
-      "SELECT legacy_user_id FROM identity_accounts WHERE legacy_user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'",
+    const account = await coreAdapter.queryOne<{ user_id: string }>(
+      "SELECT user_id FROM identity_accounts WHERE user_id = ? AND tenant_id = ? AND lifecycle_state = 'active'",
       [subjectId, tenantId]
     );
     return account

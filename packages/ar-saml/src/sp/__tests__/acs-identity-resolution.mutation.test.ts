@@ -391,6 +391,7 @@ describe('linking by email', () => {
       expect.any(String),
       NOW,
       NOW,
+      'account:user-001',
     ]);
     const raw = JSON.parse(String((insert?.[1] as unknown[])[7])) as Record<string, unknown>;
     expect(raw).toMatchObject({

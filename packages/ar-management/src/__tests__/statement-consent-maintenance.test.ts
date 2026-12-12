@@ -72,9 +72,14 @@ function history(
 ) {
   store.db
     .prepare(
-      `INSERT INTO consent_item_history(id,tenant_id,user_id,statement_id,action,consent_settings_snapshot_at,retain_until,created_at) VALUES(?,'tenant-a',?,?,'denied',?,?,1)`
+      `INSERT INTO core_audit_events
+         (id, tenant_id, event_category, event_type, actor_type, actor_id,
+          subject_id, subject_type, resource_type, resource_id,
+          payload_json, event_at, retention_until, created_at)
+       VALUES (?, 'tenant-a', 'consent_item', 'denied', 'user', ?, ?, 'user',
+               'consent_statement', ?, '{}', ?, ?, 1)`
     )
-    .run(id, userId, statement, snapshot, until);
+    .run(id, userId, userId, statement, snapshot, until);
 }
 const auditOptions = { rowPageSize: 2, shardPageSize: 2, sampleLimit: 1 };
 const retentionOptions = { rowPageSize: 2, shardPageSize: 4 };
@@ -242,16 +247,19 @@ describe('bounded reference audit and retention across real account shards', () 
       { id: 'c' },
       { id: 'd' },
     ]);
-    expect(await f.first.adapter.query('SELECT id FROM consent_item_history ORDER BY id')).toEqual([
-      { id: 'c' },
-      { id: 'd' },
-    ]);
+    expect(
+      await f.first.adapter.query(
+        "SELECT id FROM core_audit_events WHERE event_category = 'consent_item' ORDER BY id"
+      )
+    ).toEqual([{ id: 'c' }, { id: 'd' }]);
     expect(await f.second.adapter.query('SELECT id FROM user_consent_records ORDER BY id')).toEqual(
       [{ id: 'e' }, { id: 'f' }, { id: 'g' }]
     );
-    expect(await f.second.adapter.query('SELECT id FROM consent_item_history')).toEqual([
-      { id: 'g' },
-    ]);
+    expect(
+      await f.second.adapter.query(
+        "SELECT id FROM core_audit_events WHERE event_category = 'consent_item' ORDER BY id"
+      )
+    ).toEqual([{ id: 'g' }]);
   });
   it('retains a durable cleanup cursor when a delete fails and retries only unfinished work', async () => {
     const f = fixture();
@@ -260,7 +268,7 @@ describe('bounded reference audit and retention across real account shards', () 
     record(f.second, 'b');
     history(f.second, 'b');
     f.second.db.exec(
-      "CREATE TRIGGER injected_failure BEFORE DELETE ON consent_item_history BEGIN SELECT RAISE(ABORT,'delete_failure'); END"
+      "CREATE TRIGGER injected_failure BEFORE DELETE ON core_audit_events BEGIN SELECT RAISE(ABORT,'delete_failure'); END"
     );
     await expect(
       retainStatementConsentPage(
@@ -277,6 +285,10 @@ describe('bounded reference audit and retention across real account shards', () 
     f.second.db.exec('DROP TRIGGER injected_failure');
     await finishRetention(f);
     expect(await f.second.adapter.query('SELECT id FROM user_consent_records')).toEqual([]);
-    expect(await f.second.adapter.query('SELECT id FROM consent_item_history')).toEqual([]);
+    expect(
+      await f.second.adapter.query(
+        "SELECT id FROM core_audit_events WHERE event_category = 'consent_item'"
+      )
+    ).toEqual([]);
   });
 });

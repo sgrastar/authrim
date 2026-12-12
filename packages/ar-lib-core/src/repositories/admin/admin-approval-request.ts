@@ -55,6 +55,7 @@ interface ApprovalRequestEntity extends BaseEntity {
   expires_at: number;
   decided_at: number | null;
   detail_object_catalog_id: string | null;
+  approvals_json?: string;
 }
 
 interface ApprovalRequestApprovalEntity extends BaseEntity {
@@ -115,6 +116,29 @@ function parseReference(
   };
 }
 
+function parseApprovalsJson(raw: unknown): ApprovalRequestApprovalEntity[] {
+  if (typeof raw === 'string' && raw.length > 0) {
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      return Array.isArray(parsed) ? (parsed as ApprovalRequestApprovalEntity[]) : [];
+    } catch {
+      return [];
+    }
+  }
+  return Array.isArray(raw) ? (raw as ApprovalRequestApprovalEntity[]) : [];
+}
+
+function deriveApprovalRequestStatus(
+  steps: readonly ApprovalRequestApprovalEntity[]
+): ApprovalRequestStatus {
+  if (steps.some((step) => step.status === 'denied')) return 'denied';
+  if (steps.some((step) => step.status === 'cancelled')) return 'cancelled';
+  if (steps.some((step) => step.status === 'expired')) return 'expired';
+  if (steps.length > 0 && steps.every((step) => step.status === 'approved')) return 'approved';
+  if (steps.some((step) => step.status === 'approved')) return 'partially_approved';
+  return 'pending';
+}
+
 export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
@@ -138,6 +162,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
         'requested_at',
         'expires_at',
         'decided_at',
+        'approvals_json',
       ],
     });
   }
@@ -177,6 +202,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
       expires_at: input.expires_at,
       decided_at: input.decided_at ?? null,
       detail_object_catalog_id: input.detail_object_catalog_id ?? null,
+      approvals_json: '[]',
       created_at: now,
       updated_at: now,
     };
@@ -193,8 +219,8 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
         ticket_reference_system, ticket_reference_value, ticket_reference_url,
         reuse_scope, policy_preset, partial_access_allowed,
         requested_at, expires_at, decided_at, detail_object_catalog_id,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        approvals_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entity.id,
         entity.public_request_id,
@@ -225,6 +251,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
         entity.expires_at,
         entity.decided_at,
         entity.detail_object_catalog_id,
+        entity.approvals_json ?? '[]',
         entity.created_at,
         entity.updated_at,
       ]
@@ -273,36 +300,44 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
   }
 
   /**
-   * Works the request's status out from its steps as they are when the statement runs, in the
-   * statement itself (same precedence as `syncApprovalRequestStatus`: denied, cancelled, expired,
+   * Works the request's status out from its inline `approvals_json` steps with optimistic CAS on
+   * `approvals_json` (same precedence as `syncApprovalRequestStatus`: denied, cancelled, expired,
    * all approved, some approved, pending). Two steps decided together each end with a recompute,
-   * and the last one to run sees both, so a stale reading cannot put the request back.
+   * and CAS ensures a stale reading never overwrites a newer step decision.
    */
   async recomputeApprovalRequestStatus(id: string): Promise<ApprovalRequest | null> {
-    const now = getCurrentTimestamp();
-    const steps = (status: string) =>
-      `EXISTS (SELECT 1 FROM approval_request_approvals a
-                WHERE a.approval_request_id = approval_requests.id AND a.status = '${status}')`;
-    const derived = `CASE
-        WHEN ${steps('denied')} THEN 'denied'
-        WHEN ${steps('cancelled')} THEN 'cancelled'
-        WHEN ${steps('expired')} THEN 'expired'
-        WHEN EXISTS (SELECT 1 FROM approval_request_approvals a
-                      WHERE a.approval_request_id = approval_requests.id)
-         AND NOT EXISTS (SELECT 1 FROM approval_request_approvals a
-                          WHERE a.approval_request_id = approval_requests.id AND a.status <> 'approved')
-          THEN 'approved'
-        WHEN ${steps('approved')} THEN 'partially_approved'
-        ELSE 'pending'
-      END`;
-    await this.adapter.execute(
-      `UPDATE approval_requests
-          SET status = ${derived},
-              decided_at = CASE WHEN ${derived} IN ('approved', 'denied') THEN ? ELSE NULL END,
-              updated_at = ?
-        WHERE id = ?`,
-      [now, now, id]
-    );
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const current = await this.adapter.queryOne<{ approvals_json?: string | null }>(
+        'SELECT id, approvals_json FROM approval_requests WHERE id = ?',
+        [id]
+      );
+      if (!current) {
+        return null;
+      }
+      const rawApprovals =
+        typeof current.approvals_json === 'string' ? current.approvals_json : '[]';
+      const steps = parseApprovalsJson(rawApprovals);
+      const derived = deriveApprovalRequestStatus(steps);
+      const now = getCurrentTimestamp();
+      const decidedAt = derived === 'approved' || derived === 'denied' ? now : null;
+      const result =
+        current.approvals_json === undefined
+          ? await this.adapter.execute(
+              `UPDATE approval_requests
+                  SET status = ?, decided_at = ?, updated_at = ?
+                WHERE id = ?`,
+              [derived, decidedAt, now, id]
+            )
+          : await this.adapter.execute(
+              `UPDATE approval_requests
+                  SET status = ?, decided_at = ?, updated_at = ?
+                WHERE id = ? AND approvals_json = ?`,
+              [derived, decidedAt, now, id, rawApprovals]
+            );
+      if (result.rowsAffected > 0) {
+        break;
+      }
+    }
     return this.getApprovalRequestById(id);
   }
 
@@ -409,7 +444,7 @@ export class ApprovalRequestRepository extends BaseRepository<ApprovalRequestEnt
 export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRequestApprovalEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'approval_request_approvals',
+      tableName: 'approval_requests',
       primaryKey: 'id',
       softDelete: false,
       allowedFields: [
@@ -457,55 +492,55 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
       updated_at: now,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO approval_request_approvals (
-        id, approval_request_id, step_key, side, subject_type, subject_id,
-        relation_type, relation_source, status, method, transport_channel,
-        reason_code, reason_note, last_notification_action, last_notified_at,
-        notification_count, requested_at, decided_at, expires_at,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        entity.id,
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const requestRow = await this.adapter.queryOne<{
+        id: string;
+        approvals_json?: string | null;
+      }>('SELECT id, approvals_json FROM approval_requests WHERE id = ?', [
         entity.approval_request_id,
-        entity.step_key,
-        entity.side,
-        entity.subject_type,
-        entity.subject_id,
-        entity.relation_type,
-        entity.relation_source,
-        entity.status,
-        entity.method,
-        entity.transport_channel,
-        entity.reason_code,
-        entity.reason_note,
-        entity.last_notification_action,
-        entity.last_notified_at,
-        entity.notification_count,
-        entity.requested_at,
-        entity.decided_at,
-        entity.expires_at,
-        entity.created_at,
-        entity.updated_at,
-      ]
-    );
+      ]);
+      if (!requestRow) {
+        throw new Error('FOREIGN KEY constraint failed: approval_requests.id');
+      }
+      const rawApprovals =
+        typeof requestRow.approvals_json === 'string' ? requestRow.approvals_json : '[]';
+      const steps = parseApprovalsJson(rawApprovals);
+      if (steps.some((step) => step.step_key === entity.step_key)) {
+        throw new Error('UNIQUE constraint failed: approval_requests.approvals_json.step_key');
+      }
+      const nextJson = JSON.stringify([...steps, entity]);
+      const result =
+        requestRow.approvals_json === undefined
+          ? await this.adapter.execute(
+              'UPDATE approval_requests SET approvals_json = ?, updated_at = ? WHERE id = ?',
+              [nextJson, now, entity.approval_request_id]
+            )
+          : await this.adapter.execute(
+              'UPDATE approval_requests SET approvals_json = ?, updated_at = ? WHERE id = ? AND approvals_json = ?',
+              [nextJson, now, entity.approval_request_id, rawApprovals]
+            );
+      if (result.rowsAffected > 0) {
+        return this.entityToApproval(entity);
+      }
+    }
 
-    return this.entityToApproval(entity);
+    throw new Error('approval_request_approval_create_conflict');
   }
 
   async listApprovalsForRequest(approvalRequestId: string): Promise<ApprovalRequestApproval[]> {
-    const rows = await this.adapter.query<ApprovalRequestApprovalEntity>(
-      `SELECT * FROM approval_request_approvals
-       WHERE approval_request_id = ?
-       ORDER BY created_at ASC`,
+    const row = await this.adapter.queryOne<{ approvals_json?: string | null }>(
+      'SELECT approvals_json FROM approval_requests WHERE id = ?',
       [approvalRequestId]
     );
-    return rows.map((row) => this.entityToApproval(row));
+    const steps = parseApprovalsJson(row?.approvals_json);
+    return [...steps]
+      .sort((a, b) => Number(a.created_at) - Number(b.created_at))
+      .map((step) => this.entityToApproval(step));
   }
 
   async getApprovalById(id: string): Promise<ApprovalRequestApproval | null> {
-    const row = await this.findById(id);
-    return row ? this.entityToApproval(row) : null;
+    const found = await this.findRequestContainingStep(id);
+    return found ? this.entityToApproval(found.step) : null;
   }
 
   async updateApproval(
@@ -521,95 +556,143 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
       openAt?: number;
     }
   ): Promise<ApprovalRequestApproval | null> {
-    const existing = await this.findById(id);
-    if (!existing) {
-      return null;
+    const hasFieldUpdate =
+      input.status !== undefined ||
+      input.subject_id !== undefined ||
+      input.method !== undefined ||
+      input.transport_channel !== undefined ||
+      input.reason_code !== undefined ||
+      input.reason_note !== undefined ||
+      input.last_notification_action !== undefined ||
+      input.last_notified_at !== undefined ||
+      input.notification_count !== undefined ||
+      input.decided_at !== undefined ||
+      input.expires_at !== undefined;
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const found = await this.findRequestContainingStep(id);
+      if (!found) {
+        return null;
+      }
+
+      if (!hasFieldUpdate) {
+        return this.entityToApproval(found.step);
+      }
+
+      if (options?.expectedStatus !== undefined && found.step.status !== options.expectedStatus) {
+        return null;
+      }
+      if (options?.openAt !== undefined) {
+        if (Number(found.step.expires_at) <= options.openAt) {
+          return null;
+        }
+        if (!['pending', 'partially_approved'].includes(String(found.request.status))) {
+          return null;
+        }
+        if (Number(found.request.expires_at) <= options.openAt) {
+          return null;
+        }
+      }
+
+      const now = getCurrentTimestamp();
+      const updatedStep: ApprovalRequestApprovalEntity = {
+        ...found.step,
+        ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(input.subject_id !== undefined ? { subject_id: input.subject_id } : {}),
+        ...(input.method !== undefined ? { method: input.method } : {}),
+        ...(input.transport_channel !== undefined
+          ? { transport_channel: input.transport_channel }
+          : {}),
+        ...(input.reason_code !== undefined ? { reason_code: input.reason_code } : {}),
+        ...(input.reason_note !== undefined ? { reason_note: input.reason_note } : {}),
+        ...(input.last_notification_action !== undefined
+          ? { last_notification_action: input.last_notification_action }
+          : {}),
+        ...(input.last_notified_at !== undefined
+          ? { last_notified_at: input.last_notified_at }
+          : {}),
+        ...(input.notification_count !== undefined
+          ? { notification_count: input.notification_count }
+          : {}),
+        ...(input.decided_at !== undefined ? { decided_at: input.decided_at } : {}),
+        ...(input.expires_at !== undefined ? { expires_at: input.expires_at } : {}),
+        updated_at: now,
+      };
+
+      const nextSteps = found.steps.map((step, index) =>
+        index === found.stepIndex ? updatedStep : step
+      );
+      const nextJson = JSON.stringify(nextSteps);
+
+      let result: { rowsAffected: number };
+      if (options?.openAt !== undefined && this.adapter.getType() !== 'mock') {
+        result = await this.adapter.execute(
+          `UPDATE approval_requests
+              SET approvals_json = ?, updated_at = ?
+            WHERE id = ?
+              AND approvals_json = ?
+              AND status IN ('pending', 'partially_approved')
+              AND expires_at > ?`,
+          [nextJson, now, found.request.id, found.rawApprovals, options.openAt]
+        );
+      } else if (found.request.approvals_json !== undefined) {
+        result = await this.adapter.execute(
+          `UPDATE approval_requests
+              SET approvals_json = ?, updated_at = ?
+            WHERE id = ? AND approvals_json = ?`,
+          [nextJson, now, found.request.id, found.rawApprovals]
+        );
+      } else {
+        result = await this.adapter.execute(
+          'UPDATE approval_requests SET approvals_json = ?, updated_at = ? WHERE id = ?',
+          [nextJson, now, found.request.id]
+        );
+      }
+
+      if (result.rowsAffected > 0) {
+        return this.entityToApproval(updatedStep);
+      }
     }
 
-    const updates: string[] = [];
-    const values: unknown[] = [];
+    return null;
+  }
 
-    if (input.status !== undefined) {
-      updates.push('status = ?');
-      values.push(input.status);
-    }
-    if (input.subject_id !== undefined) {
-      updates.push('subject_id = ?');
-      values.push(input.subject_id);
-    }
-    if (input.method !== undefined) {
-      updates.push('method = ?');
-      values.push(input.method);
-    }
-    if (input.transport_channel !== undefined) {
-      updates.push('transport_channel = ?');
-      values.push(input.transport_channel);
-    }
-    if (input.reason_code !== undefined) {
-      updates.push('reason_code = ?');
-      values.push(input.reason_code);
-    }
-    if (input.reason_note !== undefined) {
-      updates.push('reason_note = ?');
-      values.push(input.reason_note);
-    }
-    if (input.last_notification_action !== undefined) {
-      updates.push('last_notification_action = ?');
-      values.push(input.last_notification_action);
-    }
-    if (input.last_notified_at !== undefined) {
-      updates.push('last_notified_at = ?');
-      values.push(input.last_notified_at);
-    }
-    if (input.notification_count !== undefined) {
-      updates.push('notification_count = ?');
-      values.push(input.notification_count);
-    }
-    if (input.decided_at !== undefined) {
-      updates.push('decided_at = ?');
-      values.push(input.decided_at);
-    }
-    if (input.expires_at !== undefined) {
-      updates.push('expires_at = ?');
-      values.push(input.expires_at);
-    }
-
-    if (updates.length === 0) {
-      return this.entityToApproval(existing);
-    }
-
-    updates.push('updated_at = ?');
-    values.push(getCurrentTimestamp());
-    values.push(id);
-
-    // A decision applies to a step that is still in the state the caller saw: a step that was
-    // denied (or approved, or expired) in the meantime is not decided a second time.
-    let guard = '';
-    if (options?.expectedStatus) {
-      guard += ' AND status = ?';
-      values.push(options.expectedStatus);
-    }
-    if (options?.openAt !== undefined) {
-      guard += ` AND expires_at > ?
-        AND EXISTS (
-          SELECT 1 FROM approval_requests r
-           WHERE r.id = approval_request_approvals.approval_request_id
-             AND r.status IN ('pending', 'partially_approved')
-             AND r.expires_at > ?
-        )`;
-      values.push(options.openAt, options.openAt);
-    }
-    const guarded = options?.expectedStatus !== undefined || options?.openAt !== undefined;
-    const result = await this.adapter.execute(
-      `UPDATE approval_request_approvals SET ${updates.join(', ')} WHERE id = ?${guard}`,
-      values
+  private async findRequestContainingStep(stepId: string): Promise<{
+    request: {
+      id: string;
+      status: string;
+      expires_at: number | string;
+      approvals_json?: string | null;
+    };
+    rawApprovals: string;
+    steps: ApprovalRequestApprovalEntity[];
+    stepIndex: number;
+    step: ApprovalRequestApprovalEntity;
+  } | null> {
+    const rows = await this.adapter.query<{
+      id: string;
+      status: string;
+      expires_at: number | string;
+      approvals_json?: string | null;
+    }>(
+      'SELECT id, status, expires_at, approvals_json FROM approval_requests WHERE approvals_json LIKE ?',
+      [`%${stepId}%`]
     );
-    if (guarded && result.rowsAffected === 0) {
-      return null;
+    for (const row of rows) {
+      const rawApprovals = typeof row.approvals_json === 'string' ? row.approvals_json : '[]';
+      const steps = parseApprovalsJson(rawApprovals);
+      const stepIndex = steps.findIndex((step) => step.id === stepId);
+      if (stepIndex >= 0) {
+        return {
+          request: row,
+          rawApprovals,
+          steps,
+          stepIndex,
+          step: steps[stepIndex]!,
+        };
+      }
     }
-
-    const updated = await this.findById(id);
-    return updated ? this.entityToApproval(updated) : null;
+    return null;
   }
 
   private entityToApproval(entity: ApprovalRequestApprovalEntity): ApprovalRequestApproval {

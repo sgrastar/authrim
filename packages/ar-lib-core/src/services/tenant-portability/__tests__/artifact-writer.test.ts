@@ -1,5 +1,5 @@
 import { sqliteAdapter as controlFixture } from '../../../repositories/__tests__/sqlite-core-schema';
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import {
   saveTenantBackupExportManifest,
   loadTenantBackupExportManifest,
@@ -50,13 +50,10 @@ const objects = new Map<
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-        file
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
@@ -175,7 +172,9 @@ it('writes product ciphertext in bounded parts and decodes the saved artifact', 
   expect(saved.parts).toBe(2);
   expect([...objects.values()].every((value) => value.size <= 4 * 1024 * 1024)).toBe(true);
   const rows = db
-    .prepare('SELECT object_key FROM tenant_backup_artifact_parts ORDER BY ordinal')
+    .prepare(
+      "SELECT object_key FROM tenant_backup_artifacts WHERE artifact_kind='export_part' ORDER BY ordinal"
+    )
     .all() as { object_key: string }[];
   async function* source() {
     for (const row of rows) yield objects.get(row.object_key)!.body;
@@ -194,7 +193,13 @@ it('writes product ciphertext in bounded parts and decodes the saved artifact', 
   }
   expect(decoded).toBe(6);
   expect(completed).toBe(true);
-  expect(db.prepare('SELECT state,part_count FROM tenant_backup_artifact_attempts').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT state,part_count FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt'"
+      )
+      .get()
+  ).toEqual({
     state: 'sealed',
     part_count: 2,
   });
@@ -207,7 +212,13 @@ it('recovers an uncertain put using the reserved object and rejects changed retr
   };
   await expect(writer.writePart(0, new Uint8Array([1, 2]))).rejects.toThrow();
   expect(objects.size).toBe(1);
-  expect(db.prepare('SELECT uploaded FROM tenant_backup_artifact_parts').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT secondary_ordinal AS uploaded FROM tenant_backup_artifacts WHERE artifact_kind='export_part'"
+      )
+      .get()
+  ).toEqual({
     uploaded: 0,
   });
   await writer.writePart(0, new Uint8Array([1, 2]));
@@ -222,7 +233,13 @@ it('retains the object reservation when cancellation races the receipt and canno
   };
   await expect(writer.writePart(0, new Uint8Array([1]))).rejects.toThrow();
   expect(objects.size).toBe(1);
-  expect(db.prepare('SELECT uploaded FROM tenant_backup_artifact_parts').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT secondary_ordinal AS uploaded FROM tenant_backup_artifacts WHERE artifact_kind='export_part'"
+      )
+      .get()
+  ).toEqual({
     uploaded: 0,
   });
   await expect(writer.seal(1, 1)).rejects.toThrow();
@@ -245,18 +262,20 @@ it('connects a real SQL snapshot through encrypted storage and typed restoration
     primaryKey: ['tenant_id', 'id'],
     uniqueKeys: [],
   };
+  const sourceDb = new DatabaseSync(':memory:');
+  controlDatabases.push(sourceDb);
   const ddl =
     'CREATE TABLE accounts(tenant_id TEXT NOT NULL,id TEXT NOT NULL,value TEXT,amount INTEGER,blob BLOB,PRIMARY KEY(tenant_id,id));';
-  db.exec(ddl + SQLITE_SNAPSHOT_SCHEMA + sqliteSnapshotTriggers(schema));
-  db.exec(
+  sourceDb.exec(ddl + SQLITE_SNAPSHOT_SCHEMA + sqliteSnapshotTriggers(schema));
+  sourceDb.exec(
     "INSERT INTO accounts VALUES ('tenant-a','account','before',9007199254740993,X'00ff'); INSERT INTO accounts VALUES ('other','account','foreign',0,NULL); INSERT INTO tenant_backup_snapshots (id, tenant_id, state) VALUES ('snapshot','tenant-a','capturing'); UPDATE accounts SET value='after' WHERE tenant_id='tenant-a';"
   );
   const database = {
     async query<T>(sql: string, params: unknown[] = []) {
-      return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+      return sourceDb.prepare(sql).all(...(params as SQLInputValue[])) as T[];
     },
     async queryOne<T>(sql: string, params: unknown[] = []) {
-      return (db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
+      return (sourceDb.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
     },
   };
   const session = await createTenantBundleKeyEnvelope('fixture SQL artifact backup password');
@@ -311,7 +330,9 @@ it('connects a real SQL snapshot through encrypted storage and typed restoration
   let loseCheckpoint = true;
   const schedulerDatabase = {
     ...adapter,
-    query: database.query,
+    async query<T>(sql: string, params: unknown[] = []) {
+      return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+    },
     async queryOne<T>(sql: string, params: unknown[] = []) {
       const result = await adapter.queryOne<T>(sql, params);
       if (loseCheckpoint && sql.includes('SET phase=?')) {
@@ -598,7 +619,9 @@ it('resumes the same cipher stream under a new lease and decodes with the v1 rea
   await resumed.finish(2, '{"complete":true}');
   await resumed.finish(2, '{"complete":true}');
   const rows = db
-    .prepare('SELECT object_key FROM tenant_backup_artifact_parts ORDER BY ordinal')
+    .prepare(
+      "SELECT object_key FROM tenant_backup_artifacts WHERE artifact_kind='export_part' ORDER BY ordinal"
+    )
     .all() as { object_key: string }[];
   async function* source() {
     for (const row of rows) yield objects.get(row.object_key)!.body;
@@ -637,9 +660,24 @@ it('pins plaintext and checkpoint before encryption even when upload acknowledgm
   await expect(journal.write(0, new Uint8Array([1, 2]), '{"cursor":9}')).rejects.toThrow(
     'journal_failed'
   );
-  expect(() =>
-    db.exec("UPDATE tenant_backup_cipher_frames SET plain_sha256='" + 'a'.repeat(64) + "'")
-  ).toThrow('immutable');
+  const savedFrameSha = (
+    db
+      .prepare(
+        "SELECT checksum_sha256 FROM tenant_backup_artifacts WHERE artifact_kind='cipher_frame' AND ordinal=0"
+      )
+      .get() as { checksum_sha256: string }
+  ).checksum_sha256;
+  db.exec(
+    "UPDATE tenant_backup_artifacts SET checksum_sha256='" +
+      'a'.repeat(64) +
+      "' WHERE artifact_kind='cipher_frame' AND ordinal=0"
+  );
+  await expect(journal.write(0, new Uint8Array([1, 2]), '{"cursor":1}')).rejects.toThrow(
+    'journal_failed'
+  );
+  db.prepare(
+    "UPDATE tenant_backup_artifacts SET checksum_sha256=? WHERE artifact_kind='cipher_frame' AND ordinal=0"
+  ).run(savedFrameSha);
   putHook = undefined;
   const reopened = await TenantBackupCipherJournal.open(adapter, writer, lease, () => 102, session);
   await reopened.write(0, new Uint8Array([1, 2]), '{"cursor":1}');
@@ -741,7 +779,9 @@ it('connects content checkpoints to cipher receipts and emits a complete restora
   await finishTenantBackupContent(input);
   await finishTenantBackupContent(input);
   const rows = db
-    .prepare('SELECT object_key FROM tenant_backup_artifact_parts ORDER BY ordinal')
+    .prepare(
+      "SELECT object_key FROM tenant_backup_artifacts WHERE artifact_kind='export_part' ORDER BY ordinal"
+    )
     .all() as { object_key: string }[];
   async function* bytes() {
     for (const row of rows) yield objects.get(row.object_key)!.body;
@@ -782,7 +822,9 @@ it('connects content checkpoints to cipher receipts and emits a complete restora
     new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(part.body))),
     (b) => b.toString(16).padStart(2, '0')
   ).join('');
-  db.prepare('UPDATE tenant_backup_artifact_parts SET sha256=? WHERE ordinal=1').run(digest);
+  db.prepare(
+    "UPDATE tenant_backup_artifacts SET checksum_sha256=? WHERE artifact_kind='export_part' AND ordinal=1"
+  ).run(digest);
   await expect(verifyTenantBackupArtifactPart({ ...verifyInput, ordinal: 1 })).rejects.toThrow(
     'verification_failed'
   );
@@ -817,10 +859,10 @@ it('readback rejects missing receipts and declared total mismatch', async () => 
   await writer.writePart(0, new Uint8Array([1]));
   await writer.writePart(1, new Uint8Array([2]));
   await writer.seal(2, 2);
-  db.exec('UPDATE tenant_backup_artifact_attempts SET byte_count=3');
+  db.exec("UPDATE tenant_backup_artifacts SET byte_count=3 WHERE artifact_kind='export_attempt'");
   await expect(readSavedArtifact()).rejects.toThrow('read_failed');
   db.exec(
-    'UPDATE tenant_backup_artifact_attempts SET byte_count=2; DELETE FROM tenant_backup_artifact_parts WHERE ordinal=1'
+    "UPDATE tenant_backup_artifacts SET byte_count=2 WHERE artifact_kind='export_attempt'; DELETE FROM tenant_backup_artifacts WHERE artifact_kind='export_part' AND ordinal=1"
   );
   await expect(readSavedArtifact()).rejects.toThrow('read_failed');
 });
@@ -995,7 +1037,13 @@ it('prepares one encrypted manifest after a released boundary and recovers witho
     participants,
     resources: 'slice-1',
   });
-  expect(db.prepare('SELECT count(*) n FROM tenant_backup_artifact_attempts').get()?.n).toBe(1);
+  expect(
+    db
+      .prepare(
+        "SELECT count(*) n FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt'"
+      )
+      .get()?.n
+  ).toBe(1);
   const resumed = {
     ...args,
     context: {
@@ -1034,7 +1082,13 @@ it('prepares one encrypted manifest after a released boundary and recovers witho
   const objectCount = objects.size;
   expect(await runPrepareTenantBackupArtifactStep(args)).toEqual(first);
   expect(objects.size).toBe(objectCount);
-  expect(db.prepare('SELECT count(*) n FROM tenant_backup_artifact_attempts').get()?.n).toBe(2); // initial unrelated fixture attempt + one prepared attempt
+  expect(
+    db
+      .prepare(
+        "SELECT count(*) n FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt'"
+      )
+      .get()?.n
+  ).toBe(2); // initial unrelated fixture attempt + one prepared attempt
   const changedExpected = {
     ...expected,
     datasets: [{ ...expected.datasets[0], schemaVersion: 2 }],
@@ -1066,15 +1120,24 @@ it('prepares one encrypted manifest after a released boundary and recovers witho
       now: () => 110,
     })
   ).rejects.toThrow();
-  expect(() =>
-    db
-      .prepare("UPDATE tenant_backup_export_manifests SET manifest_json='{}' WHERE attempt_id=?")
-      .run(attemptId)
-  ).toThrow(/immutable/);
+  db.prepare(
+    "UPDATE tenant_backup_artifacts SET payload_text='{}' WHERE artifact_kind='export_attempt' AND id=?"
+  ).run(attemptId);
+  await expect(
+    loadTenantBackupExportManifest({
+      database: adapter,
+      lease,
+      attemptId,
+      expected,
+      now: () => 110,
+    })
+  ).rejects.toThrow('backup_export_manifest_integrity');
 
   expect(
     db
-      .prepare('SELECT count(*) AS n FROM tenant_backup_cipher_streams WHERE attempt_id=?')
+      .prepare(
+        "SELECT count(*) AS n FROM tenant_backup_artifacts WHERE artifact_kind='cipher_stream' AND parent_artifact_id=?"
+      )
       .get(attemptId)?.n
   ).toBe(0);
 });
@@ -1093,7 +1156,11 @@ it('recovers an uncertain attempt allocation and refuses another tenant or unsaf
     ...adapter,
     async queryOne<T>(sql: string, params: unknown[] = []) {
       const result = await adapter.queryOne<T>(sql, params);
-      if (lose && sql.includes('INSERT INTO tenant_backup_artifact_attempts')) {
+      if (
+        lose &&
+        sql.includes('INSERT INTO tenant_backup_artifacts') &&
+        sql.includes("'export_attempt'")
+      ) {
         lose = false;
         throw new Error('lost allocation');
       }
@@ -1120,6 +1187,10 @@ it('recovers an uncertain attempt allocation and refuses another tenant or unsaf
     TenantBackupArtifactWriter.createOrResume(adapter, bucket, '../escape', lease, () => 104)
   ).rejects.toThrow('backup_artifact_write_failed');
   expect(
-    db.prepare('SELECT count(*) n FROM tenant_backup_artifact_attempts WHERE id=?').get(id)?.n
+    db
+      .prepare(
+        "SELECT count(*) n FROM tenant_backup_artifacts WHERE artifact_kind='export_attempt' AND id=?"
+      )
+      .get(id)?.n
   ).toBe(1);
 });

@@ -47,8 +47,8 @@ interface TenantVanityDomainRow {
   is_active: number;
   is_primary: number;
   status: DomainStatus;
-  cloudflare_zone_id: string | null;
-  cloudflare_custom_hostname_id: string | null;
+  provider_zone_id: string | null;
+  provider_hostname_id: string | null;
   ssl_status: string | null;
   ownership_status: string | null;
   validation_method: string | null;
@@ -233,8 +233,8 @@ function formatDomain(row: TenantVanityDomainRow) {
     is_active: row.is_active === 1,
     is_primary: row.is_primary === 1,
     status: row.status,
-    cloudflare_zone_id: row.cloudflare_zone_id,
-    cloudflare_custom_hostname_id: row.cloudflare_custom_hostname_id,
+    cloudflare_zone_id: row.provider_zone_id,
+    cloudflare_custom_hostname_id: row.provider_hostname_id,
     ssl_status: row.ssl_status,
     ownership_status: row.ownership_status,
     validation_method: row.validation_method,
@@ -366,7 +366,7 @@ async function getDomainById(
   const tenantClause = tenantId ? ' AND tenant_id = ?' : '';
   const params = tenantId ? [id, tenantId] : [id];
   return adapter.queryOne<TenantVanityDomainRow>(
-    `SELECT * FROM tenant_vanity_domains WHERE id = ?${tenantClause}`,
+    `SELECT * FROM tenant_domains WHERE domain_kind = 'vanity_domain' AND id = ?${tenantClause}`,
     params
   );
 }
@@ -381,13 +381,13 @@ async function setPrimary(
   const now = Math.floor(Date.now() / 1000);
   await adapter.transaction(async (tx) => {
     await tx.execute(
-      'UPDATE tenant_vanity_domains SET is_primary = 0, primary_active_tenant_key = NULL, updated_at = ? WHERE tenant_id = ?',
+      "UPDATE tenant_domains SET is_primary = 0, primary_active_tenant_key = NULL, updated_at = ? WHERE domain_kind = 'vanity_domain' AND tenant_id = ?",
       [now, tenantId]
     );
     await tx.execute(
-      `UPDATE tenant_vanity_domains
+      `UPDATE tenant_domains
        SET is_primary = 1, primary_active_tenant_key = ?, updated_at = ?
-       WHERE id = ? AND tenant_id = ? AND is_active = 1 AND status = 'active'`,
+       WHERE domain_kind = 'vanity_domain' AND id = ? AND tenant_id = ? AND is_active = 1 AND status = 'active'`,
       [getPrimaryActiveTenantKey(tenantId, true, true), now, id, tenantId]
     );
   });
@@ -421,7 +421,7 @@ async function createDomain(
   }
 
   const existing = await adapter.queryOne<{ id: string }>(
-    'SELECT id FROM tenant_vanity_domains WHERE active_hostname = ?',
+    "SELECT id FROM tenant_domains WHERE domain_kind = 'vanity_domain' AND active_hostname = ?",
     [hostname]
   );
   if (existing) {
@@ -452,11 +452,11 @@ async function createDomain(
     status === 'active' ? await prepareDomainAlias(c.env, tenantId, hostname) : null;
 
   await adapter.execute(
-    `INSERT INTO tenant_vanity_domains (
-       id, tenant_id, hostname, is_active, active_hostname, is_primary, primary_active_tenant_key, status, cloudflare_zone_id,
-       cloudflare_custom_hostname_id, ssl_status, ownership_status, validation_method,
+    `INSERT INTO tenant_domains (
+       id, tenant_id, domain_kind, hostname, is_active, active_hostname, is_primary, primary_active_tenant_key, status, provider_zone_id,
+       provider_hostname_id, ssl_status, ownership_status, validation_method,
        validation_records_json, last_sync_at, created_by, created_at, updated_at
-     ) VALUES (?, ?, ?, 1, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     ) VALUES (?, ?, 'vanity_domain', ?, 1, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       tenantId,
@@ -512,7 +512,7 @@ export async function listTenantVanityDomainsHandler(c: Context<{ Bindings: Env 
 
   const tenantId = getTenantIdFromContext(c);
   const rows = await getCoreAdapter(c).query<TenantVanityDomainRow>(
-    'SELECT * FROM tenant_vanity_domains WHERE tenant_id = ? ORDER BY is_primary DESC, created_at DESC',
+    "SELECT * FROM tenant_domains WHERE domain_kind = 'vanity_domain' AND tenant_id = ? ORDER BY is_primary DESC, created_at DESC",
     [tenantId]
   );
   return c.json({
@@ -558,8 +558,8 @@ export async function listPlatformTenantVanityDomainsHandler(c: Context<{ Bindin
   const rows = (
     await mapBounded(await resolvePlatformTenantCoreSources(c.env, tenantId), (store) =>
       ensureDatabaseAdapter(store.source, 'tenant-vanity-domains').query<TenantVanityDomainRow>(
-        `SELECT * FROM tenant_vanity_domains
-          ${tenantId ? 'WHERE tenant_id = ?' : ''}
+        `SELECT * FROM tenant_domains
+          WHERE domain_kind = 'vanity_domain'${tenantId ? ' AND tenant_id = ?' : ''}
           ORDER BY tenant_id ASC, is_primary DESC, created_at DESC`,
         tenantId ? [tenantId] : []
       )
@@ -624,7 +624,7 @@ async function updateTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
   if (parsed.data.is_active !== undefined) {
     if (parsed.data.is_active && existing.is_active === 0) {
       const collision = await adapter.queryOne<{ id: string }>(
-        'SELECT id FROM tenant_vanity_domains WHERE active_hostname = ? AND id != ?',
+        "SELECT id FROM tenant_domains WHERE domain_kind = 'vanity_domain' AND active_hostname = ? AND id != ?",
         [existing.hostname, id]
       );
       if (collision) {
@@ -642,13 +642,13 @@ async function updateTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
     }
     const now = Math.floor(Date.now() / 1000);
     await adapter.execute(
-      `UPDATE tenant_vanity_domains
+      `UPDATE tenant_domains
        SET is_active = ?,
            active_hostname = ?,
            is_primary = CASE WHEN ? = 0 THEN 0 ELSE is_primary END,
            primary_active_tenant_key = CASE WHEN ? = 1 AND is_primary = 1 THEN ? ELSE NULL END,
            updated_at = ?
-       WHERE id = ? AND tenant_id = ?`,
+       WHERE domain_kind = 'vanity_domain' AND id = ? AND tenant_id = ?`,
       [
         parsed.data.is_active ? 1 : 0,
         getActiveHostname(existing.hostname, parsed.data.is_active),
@@ -702,15 +702,15 @@ async function syncTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: Env
   const adapter = getCoreAdapter(c);
   const existing = await getDomainById(adapter, id, tenantId);
   if (!existing) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-  if (!existing.cloudflare_zone_id || !existing.cloudflare_custom_hostname_id) {
+  if (!existing.provider_zone_id || !existing.provider_hostname_id) {
     return c.json({ domain: formatDomain(existing), cloudflare_configured: false });
   }
 
   try {
     const result = await getCloudflareHostname(
       c.env,
-      existing.cloudflare_zone_id,
-      existing.cloudflare_custom_hostname_id
+      existing.provider_zone_id,
+      existing.provider_hostname_id
     );
     const now = Math.floor(Date.now() / 1000);
     const status = cloudflareStatus(result);
@@ -722,10 +722,10 @@ async function syncTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: Env
       await disableDomainAlias(c.env, tenantId, existing.hostname);
     }
     await adapter.execute(
-      `UPDATE tenant_vanity_domains
+      `UPDATE tenant_domains
        SET status = ?, ssl_status = ?, ownership_status = ?, validation_method = ?,
            validation_records_json = ?, last_sync_at = ?, updated_at = ?
-       WHERE id = ? AND tenant_id = ?`,
+       WHERE domain_kind = 'vanity_domain' AND id = ? AND tenant_id = ?`,
       [
         status,
         result.ssl?.status ?? null,
@@ -763,7 +763,7 @@ async function verifyTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
   const existing = await getDomainById(adapter, id, tenantId);
   if (!existing) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
 
-  if (existing.cloudflare_zone_id && existing.cloudflare_custom_hostname_id) {
+  if (existing.provider_zone_id && existing.provider_hostname_id) {
     return syncTenantVanityDomainHandler(c);
   }
 
@@ -773,10 +773,10 @@ async function verifyTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
       ? await prepareDomainAlias(c.env, tenantId, existing.hostname)
       : null;
   await adapter.execute(
-    `UPDATE tenant_vanity_domains
+    `UPDATE tenant_domains
      SET status = 'active', ssl_status = 'active', ownership_status = 'active',
          validation_method = 'manual', last_sync_at = ?, updated_at = ?
-     WHERE id = ? AND tenant_id = ?`,
+     WHERE domain_kind = 'vanity_domain' AND id = ? AND tenant_id = ?`,
     [now, now, id, tenantId]
   );
   if (aliasInput) {
@@ -799,15 +799,11 @@ async function deleteTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
   const existing = await getDomainById(adapter, id, tenantId);
   if (!existing) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
 
-  if (
-    existing.cloudflare_zone_id &&
-    existing.cloudflare_custom_hostname_id &&
-    c.env.CLOUDFLARE_API_TOKEN
-  ) {
+  if (existing.provider_zone_id && existing.provider_hostname_id && c.env.CLOUDFLARE_API_TOKEN) {
     await deleteCloudflareHostname(
       c.env,
-      existing.cloudflare_zone_id,
-      existing.cloudflare_custom_hostname_id
+      existing.provider_zone_id,
+      existing.provider_hostname_id
     ).catch(() => {});
   }
 
@@ -816,7 +812,7 @@ async function deleteTenantVanityDomainHandlerUnguarded(c: Context<{ Bindings: E
     await disableDomainAlias(c.env, tenantId, existing.hostname);
   }
   await adapter.execute(
-    "UPDATE tenant_vanity_domains SET is_active = 0, active_hostname = NULL, is_primary = 0, primary_active_tenant_key = NULL, status = 'deleted', updated_at = ? WHERE id = ? AND tenant_id = ?",
+    "UPDATE tenant_domains SET is_active = 0, active_hostname = NULL, is_primary = 0, primary_active_tenant_key = NULL, status = 'deleted', updated_at = ? WHERE domain_kind = 'vanity_domain' AND id = ? AND tenant_id = ?",
     [now, id, tenantId]
   );
   await invalidateTenantVanityDomainCache(c.env.AUTHRIM_CONFIG, {
@@ -856,15 +852,15 @@ async function syncPlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bindi
   if (!match) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
   const adapter = ensureDatabaseAdapter(match.store.source, 'tenant-vanity-domains');
   const existing = match.row;
-  if (!existing.cloudflare_zone_id || !existing.cloudflare_custom_hostname_id) {
+  if (!existing.provider_zone_id || !existing.provider_hostname_id) {
     return c.json({ domain: formatDomain(existing), cloudflare_configured: false });
   }
 
   try {
     const result = await getCloudflareHostname(
       c.env,
-      existing.cloudflare_zone_id,
-      existing.cloudflare_custom_hostname_id
+      existing.provider_zone_id,
+      existing.provider_hostname_id
     );
     const now = Math.floor(Date.now() / 1000);
     const status = cloudflareStatus(result);
@@ -876,10 +872,10 @@ async function syncPlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bindi
       await disableDomainAlias(c.env, existing.tenant_id, existing.hostname);
     }
     await adapter.execute(
-      `UPDATE tenant_vanity_domains
+      `UPDATE tenant_domains
        SET status = ?, ssl_status = ?, ownership_status = ?, validation_method = ?,
            validation_records_json = ?, last_sync_at = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE domain_kind = 'vanity_domain' AND id = ?`,
       [
         status,
         result.ssl?.status ?? null,
@@ -916,7 +912,7 @@ async function verifyPlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bin
   const adapter = ensureDatabaseAdapter(match.store.source, 'tenant-vanity-domains');
   const existing = match.row;
 
-  if (existing.cloudflare_zone_id && existing.cloudflare_custom_hostname_id) {
+  if (existing.provider_zone_id && existing.provider_hostname_id) {
     return syncPlatformTenantVanityDomainHandler(c);
   }
 
@@ -926,10 +922,10 @@ async function verifyPlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bin
       ? await prepareDomainAlias(c.env, existing.tenant_id, existing.hostname)
       : null;
   await adapter.execute(
-    `UPDATE tenant_vanity_domains
+    `UPDATE tenant_domains
      SET status = 'active', ssl_status = 'active', ownership_status = 'active',
          validation_method = 'manual', last_sync_at = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE domain_kind = 'vanity_domain' AND id = ?`,
     [now, now, id]
   );
   if (aliasInput) {
@@ -952,15 +948,11 @@ async function deletePlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bin
   const adapter = ensureDatabaseAdapter(match.store.source, 'tenant-vanity-domains');
   const existing = match.row;
 
-  if (
-    existing.cloudflare_zone_id &&
-    existing.cloudflare_custom_hostname_id &&
-    c.env.CLOUDFLARE_API_TOKEN
-  ) {
+  if (existing.provider_zone_id && existing.provider_hostname_id && c.env.CLOUDFLARE_API_TOKEN) {
     await deleteCloudflareHostname(
       c.env,
-      existing.cloudflare_zone_id,
-      existing.cloudflare_custom_hostname_id
+      existing.provider_zone_id,
+      existing.provider_hostname_id
     ).catch(() => {});
   }
 
@@ -969,7 +961,7 @@ async function deletePlatformTenantVanityDomainHandlerUnguarded(c: Context<{ Bin
     await disableDomainAlias(c.env, existing.tenant_id, existing.hostname);
   }
   await adapter.execute(
-    "UPDATE tenant_vanity_domains SET is_active = 0, active_hostname = NULL, is_primary = 0, primary_active_tenant_key = NULL, status = 'deleted', updated_at = ? WHERE id = ?",
+    "UPDATE tenant_domains SET is_active = 0, active_hostname = NULL, is_primary = 0, primary_active_tenant_key = NULL, status = 'deleted', updated_at = ? WHERE domain_kind = 'vanity_domain' AND id = ?",
     [now, id]
   );
   await invalidateTenantVanityDomainCache(c.env.AUTHRIM_CONFIG, {

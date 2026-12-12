@@ -41,7 +41,7 @@ import {
   archiveColdSqlSource,
   createLogIcebergReadPort,
 } from '../log-iceberg-read';
-import { DAY_MS, runsVersion } from '../log-iceberg-cold-read';
+import { DAY_MS, encodeColdDayMarkerKey, runsVersion } from '../log-iceberg-cold-read';
 
 const TENANT_KEY = `t_${'A'.repeat(32)}`;
 const D0 = 1_792_972_800_000; // a UTC midnight
@@ -117,8 +117,8 @@ function setup(
         ...(verify ? { verify } : {}),
       },
       admin: {
-        query: async () => completeDays.map((day) => ({ day_start_ms: day })),
-        queryOne: async (sql: string) => (sql.includes('watermarks') ? null : { count: 0 }),
+        query: async () => completeDays.map((day) => ({ state_key: encodeColdDayMarkerKey(day) })),
+        queryOne: async (sql: string) => (sql.includes('iceberg_watermark') ? null : { count: 0 }),
       } as never,
     }
   );

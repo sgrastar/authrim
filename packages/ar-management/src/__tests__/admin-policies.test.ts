@@ -228,7 +228,8 @@ describe('admin policies APIs', () => {
     expect((await adminPolicyUpdateHandler(context({ body: { enabled: false } }))).status).toBe(
       200
     );
-    expect(mocks.adapter.execute.mock.calls.at(-1)?.[0]).not.toContain('service_group_catalog');
+    expect(mocks.adapter.execute.mock.calls.at(-2)?.[0]).not.toContain('dynamic_group_rules');
+    expect(mocks.adapter.execute.mock.calls.at(-1)?.[0]).not.toContain('dynamic_group_rules');
   });
 
   it('refuses a same_group rule while any enabled service group is decided by a self-writable field', async () => {
@@ -273,9 +274,11 @@ describe('admin policies APIs', () => {
     expect(remove[0].sql).toContain('DELETE FROM policy_rules');
     for (const [statements] of batches) {
       expect(statements).toHaveLength(2);
-      expect(statements[1].sql).toContain('INSERT INTO policy_rules_version');
-      expect(statements[1].sql).toContain('version = policy_rules_version.version + 1');
-      expect(statements[1].params).toEqual(['tenant-a']);
+      expect(statements[1].sql).toContain('INSERT INTO core_coordination_state');
+      expect(statements[1].sql).toContain(
+        'epoch_or_version = COALESCE(core_coordination_state.epoch_or_version, 0) + 1'
+      );
+      expect(statements[1].params).toEqual(['tenant-a', expect.any(Number), expect.any(Number)]);
     }
   });
 
@@ -439,7 +442,7 @@ describe('admin policies APIs', () => {
   it('writes a rule with group conditions only at the service-group revision it checked', async () => {
     tenantGroups(['grp-ok']);
     mocks.adapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('service_group_catalog') ? { revision: 7 } : null
+      sql.includes('dynamic_group_rules') ? { revision: 7 } : null
     );
     const conditions = [{ type: 'in_group', params: { group_id: 'grp-ok' } }];
     const created = await adminPolicyCreateHandler(
@@ -448,7 +451,7 @@ describe('admin policies APIs', () => {
     expect(created.status).toBe(201);
     const [sql, params] = mocks.adapter.execute.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain('INSERT INTO policy_rules');
-    expect(sql).toContain('FROM service_group_catalog WHERE tenant_id = ? AND revision = ?');
+    expect(sql).toContain('FROM dynamic_group_rules WHERE tenant_id = ? AND revision = ?');
     expect(params.slice(-2)).toEqual(['tenant-a', 7]);
 
     // A service-group rule saved in between: the write does not apply.
@@ -460,7 +463,7 @@ describe('admin policies APIs', () => {
     await expect(conflict.json()).resolves.toMatchObject({ error: 'group_version_conflict' });
 
     mocks.adapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('service_group_catalog') ? { revision: 7 } : rule()
+      sql.includes('dynamic_group_rules') ? { revision: 7 } : rule()
     );
     mocks.adapter.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
     const updated = await adminPolicyUpdateHandler(context({ body: { conditions } }));
@@ -868,11 +871,13 @@ describe('admin policies APIs', () => {
       context({ body: { context: checkContext(), save_history: true } })
     );
     const binds = mocks.adapter.execute.mock.calls[0][1] as unknown[];
-    // Not allowed (no rule), no administrator (stored as null); the details always say how the
-    // subject's groups were known.
-    expect(binds[3]).toBe(0);
-    expect(binds[8]).toBeNull();
-    expect(JSON.parse(binds[6] as string)).toMatchObject({ subject_groups: 'resolved' });
+    // Stored as an admin_jobs record (job_type = 'policy_simulation'): result JSON records not
+    // allowed (no rule), no administrator (null), and how the subject's groups were known.
+    const storedResult = JSON.parse(binds[3] as string) as Record<string, unknown>;
+    expect(storedResult.allowed).toBe(false);
+    expect(storedResult.simulated_by).toBeNull();
+    expect(binds[4]).toBe('system');
+    expect(storedResult.details).toMatchObject({ subject_groups: 'resolved' });
   });
 
   it("uses the subject's groups as given, resolved for the user, or unknown", async () => {
@@ -1010,24 +1015,33 @@ describe('admin policies APIs', () => {
       {
         id: 'sim-1',
         tenant_id: 'tenant-a',
-        context: '{"subject":{"id":"user-1"}}',
-        allowed: 1,
-        reason: 'matched',
-        decided_by: 'rule-1',
-        details: '{"priority":100}',
-        matched_rules: '["rule-1"]',
-        simulated_by: null,
-        simulated_at: 100,
+        config: '{"subject":{"id":"user-1"}}',
+        result: JSON.stringify({
+          allowed: true,
+          reason: 'matched',
+          decided_by: 'rule-1',
+          details: { priority: 100 },
+          matched_rules: ['rule-1'],
+          simulated_by: null,
+        }),
+        created_by: 'system',
+        created_at: 100,
+        completed_at: 100,
       },
       {
         id: 'sim-2',
-        context: '{}',
-        allowed: 0,
-        reason: 'deny',
-        decided_by: null,
-        details: null,
-        simulated_by: null,
-        simulated_at: 101,
+        tenant_id: 'tenant-a',
+        config: '{}',
+        result: JSON.stringify({
+          allowed: false,
+          reason: 'deny',
+          decided_by: null,
+          details: null,
+          simulated_by: null,
+        }),
+        created_by: 'system',
+        created_at: 101,
+        completed_at: 101,
       },
     ]);
     const body = (await (
@@ -1044,7 +1058,7 @@ describe('admin policies APIs', () => {
     await expect((await adminPolicySimulationsHandler(context())).json()).resolves.toMatchObject({
       pagination: { total: 0 },
     });
-    mocks.adapter.query.mockResolvedValueOnce([{ context: '{' }]);
+    mocks.adapter.query.mockResolvedValueOnce([{ config: '{' }]);
     expect((await adminPolicySimulationsHandler(context())).status).toBe(500);
   });
 

@@ -2672,58 +2672,132 @@ async function writeSensitiveDetailChunk(input: {
     },
   });
 
+  const existingRepresentations = new Map<string, Array<Record<string, unknown>>>();
+  for (const record of input.records) {
+    const existing = await input.adapter.queryOne<{ representations_json?: string | null }>(
+      `SELECT representations_json
+       FROM object_catalog
+       WHERE id = ?
+         AND tenant_id = ?
+         AND deleted_at IS NULL
+       LIMIT 1`,
+      [record.catalog_id, record.tenant_id]
+    );
+    if (existing?.representations_json) {
+      try {
+        const parsed = JSON.parse(existing.representations_json) as unknown;
+        if (Array.isArray(parsed)) {
+          existingRepresentations.set(
+            record.catalog_id,
+            parsed.filter(
+              (item): item is Record<string, unknown> =>
+                Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+            )
+          );
+        }
+      } catch {
+        // Ignore malformed legacy JSON and replace cleanly.
+      }
+    }
+  }
+
   await input.adapter.batch(
-    input.records.flatMap((record, lineNumber) => [
-      {
-        sql: `INSERT INTO object_catalog_objects (
-          id, catalog_id, representation, object_kind, object_index, bucket_binding, object_key,
-          key_version, checksum_sha256, total_bytes, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          crypto.randomUUID(),
-          record.catalog_id,
-          'canonical_json',
-          'chunk',
-          0,
-          'SENSITIVE_DETAILS',
-          objectKey,
-          record.key_version,
-          checksumSha256,
-          encoded.body.byteLength,
-          input.now,
-        ],
-      },
-      {
-        sql: `UPDATE object_catalog
-          SET updated_at = ?
-          WHERE id = ?
-            AND tenant_id = ?
-            AND deleted_at IS NULL`,
-        params: [input.now, record.catalog_id, record.tenant_id],
-      },
-      {
-        sql: `INSERT INTO sensitive_detail_chunk_index (
-          catalog_id, tenant_id, object_class, bucket_binding, object_key,
-          content_encoding, line_number, byte_offset, byte_length, key_version, checksum_sha256,
-          created_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          record.catalog_id,
-          record.tenant_id,
-          record.object_class,
-          'SENSITIVE_DETAILS',
-          objectKey,
-          encoded.encoding,
-          lineNumber,
-          recordBytes.slice(0, lineNumber).reduce((sum, byteCount) => sum + byteCount + 1, 0),
-          recordBytes[lineNumber] ?? null,
-          record.key_version,
-          checksumSha256,
-          record.event_at,
-          null,
-        ],
-      },
-    ])
+    input.records.flatMap((record, lineNumber) => {
+      const prior = (existingRepresentations.get(record.catalog_id) ?? []).filter(
+        (entry) =>
+          !(
+            entry.deleted_at === null &&
+            entry.representation === 'canonical_json' &&
+            entry.object_index === 0
+          )
+      );
+      const representations = [
+        ...prior,
+        {
+          id: crypto.randomUUID(),
+          representation: 'canonical_json',
+          object_kind: 'chunk',
+          object_index: 0,
+          bucket_binding: 'SENSITIVE_DETAILS',
+          object_key: objectKey,
+          key_version: record.key_version,
+          checksum_sha256: checksumSha256,
+          total_bytes: encoded.body.byteLength,
+          created_at: input.now,
+          deleted_at: null,
+        },
+      ];
+      return [
+        {
+          sql: `UPDATE object_catalog
+            SET primary_bucket_binding = ?,
+                primary_object_key = ?,
+                representations_json = ?,
+                updated_at = ?
+            WHERE id = ?
+              AND tenant_id = ?
+              AND deleted_at IS NULL`,
+          params: [
+            'SENSITIVE_DETAILS',
+            objectKey,
+            JSON.stringify(representations),
+            input.now,
+            record.catalog_id,
+            record.tenant_id,
+          ],
+        },
+        {
+          sql: `INSERT INTO log_chunk_record_index (
+            index_kind, tenant_key, log_type, plane, record_id,
+            object_catalog_id, tenant_id, object_class, surface, bucket_binding, object_key,
+            content_encoding, line_number, record_offset, record_length, key_version,
+            checksum_sha256, event_at, status, created_at, deleted_at
+          ) VALUES (
+            'sensitive_detail', ?, ?, 'sensitive_detail', ?,
+            ?, ?, ?, ?, 'SENSITIVE_DETAILS', ?,
+            ?, ?, ?, ?, ?,
+            ?, ?, 'committed', ?, NULL
+          )
+          ON CONFLICT (record_id) WHERE index_kind = 'sensitive_detail' DO UPDATE SET
+            tenant_key = excluded.tenant_key,
+            log_type = excluded.log_type,
+            object_catalog_id = excluded.object_catalog_id,
+            tenant_id = excluded.tenant_id,
+            object_class = excluded.object_class,
+            surface = excluded.surface,
+            bucket_binding = excluded.bucket_binding,
+            object_key = excluded.object_key,
+            content_encoding = excluded.content_encoding,
+            line_number = excluded.line_number,
+            record_offset = excluded.record_offset,
+            record_length = excluded.record_length,
+            key_version = excluded.key_version,
+            checksum_sha256 = excluded.checksum_sha256,
+            event_at = excluded.event_at,
+            status = 'committed',
+            created_at = excluded.created_at,
+            deleted_at = NULL`,
+          params: [
+            input.tenantKey,
+            input.logType,
+            record.catalog_id,
+            record.catalog_id,
+            record.tenant_id,
+            record.object_class,
+            input.surface,
+            objectKey,
+            encoded.encoding,
+            lineNumber,
+            recordBytes.slice(0, lineNumber).reduce((sum, byteCount) => sum + byteCount + 1, 0),
+            recordBytes[lineNumber] ?? null,
+            record.key_version,
+            checksumSha256,
+            record.event_at,
+            record.event_at,
+          ],
+        },
+      ];
+    })
   );
 
   return { objectKey, checksumSha256, byteCount: encoded.body.byteLength, recordBytes };
@@ -3394,8 +3468,8 @@ async function processDlqReplayDeliveryPayload(input: {
   }>(
     `SELECT id, tenant_key, payload_type, schema_version, lane, destination_id,
             payload_object_ref, status
-     FROM logging_dlq_items
-     WHERE id = ?`,
+     FROM logging_delivery_events
+     WHERE id = ? AND record_kind = 'dlq_item'`,
     [payload.dlq_item_id]
   );
   if (!item) {
@@ -3451,9 +3525,9 @@ async function processDlqReplayDeliveryPayload(input: {
     }
     const now = Date.now();
     await adapter.execute(
-      `UPDATE logging_dlq_items
+      `UPDATE logging_delivery_events
        SET status = 'replayed', updated_at = ?
-       WHERE id = ? AND status = 'open'`,
+       WHERE id = ? AND record_kind = 'dlq_item' AND status = 'open'`,
       [now, item.id]
     );
     await deleteLoggingDeliveryPayloadObject({
@@ -3709,7 +3783,14 @@ export async function cleanupExpiredTenantEventLogs(
   }
 
   const result = await adapter.execute(
-    'DELETE FROM event_log WHERE retention_until < ? AND tenant_id = ? LIMIT ?',
+    `DELETE FROM core_audit_events
+     WHERE id IN (
+       SELECT id
+       FROM core_audit_events
+       WHERE retention_until IS NOT NULL AND retention_until < ? AND tenant_id = ?
+       ORDER BY retention_until ASC, created_at ASC, id ASC
+       LIMIT ?
+     )`,
     [now, normalizedTenantId, batchSize]
   );
   return result.rowsAffected;
@@ -3727,10 +3808,17 @@ export async function cleanupExpiredGlobalEventLogs(
   const now = Date.now();
   const adapter = ensureDatabaseAdapter(db, 'audit-cleanup-event-global');
 
-  const result = await adapter.execute('DELETE FROM event_log WHERE retention_until < ? LIMIT ?', [
-    now,
-    batchSize,
-  ]);
+  const result = await adapter.execute(
+    `DELETE FROM core_audit_events
+     WHERE id IN (
+       SELECT id
+       FROM core_audit_events
+       WHERE retention_until IS NOT NULL AND retention_until < ?
+       ORDER BY retention_until ASC, created_at ASC, id ASC
+       LIMIT ?
+     )`,
+    [now, batchSize]
+  );
   return result.rowsAffected;
 }
 
@@ -3750,7 +3838,13 @@ export async function cleanupExpiredTenantPIILogs(
   }
 
   const result = await adapter.execute(
-    'DELETE FROM pii_log WHERE retention_until < ? AND tenant_id = ? LIMIT ?',
+    `DELETE FROM pii_audit_events
+      WHERE id IN (
+        SELECT id FROM pii_audit_events
+         WHERE event_kind = 'pii_change' AND retention_until < ? AND tenant_id = ?
+         ORDER BY retention_until ASC, created_at ASC, id ASC
+         LIMIT ?
+      )`,
     [now, normalizedTenantId, batchSize]
   );
   return result.rowsAffected;
@@ -3768,9 +3862,15 @@ export async function cleanupExpiredGlobalPIILogs(
   const now = Date.now();
   const adapter = ensureDatabaseAdapter(db, 'audit-cleanup-pii-global');
 
-  const result = await adapter.execute('DELETE FROM pii_log WHERE retention_until < ? LIMIT ?', [
-    now,
-    batchSize,
-  ]);
+  const result = await adapter.execute(
+    `DELETE FROM pii_audit_events
+      WHERE id IN (
+        SELECT id FROM pii_audit_events
+         WHERE event_kind = 'pii_change' AND retention_until < ?
+         ORDER BY retention_until ASC, created_at ASC, id ASC
+         LIMIT ?
+      )`,
+    [now, batchSize]
+  );
   return result.rowsAffected;
 }

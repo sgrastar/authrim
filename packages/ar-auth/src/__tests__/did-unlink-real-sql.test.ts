@@ -10,9 +10,9 @@
  */
 
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { createLookupBlindIndex } from '@authrim/ar-lib-core';
 import type { Context } from 'hono';
@@ -78,9 +78,10 @@ import { didUnlinkHandler } from '../did-link';
 
 function migrate(folder: string): SqliteDatabase {
   const db = new DatabaseSync(':memory:');
+  db.exec('PRAGMA foreign_keys = ON;');
   const directory = path.resolve(__dirname, '../../../../migrations', folder, 'd1');
-  for (const file of [`001_0_5_0_${folder}_baseline.sql`]) {
-    db.exec(renderPortableMigrationSql(readFileSync(path.join(directory, file), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(directory)) {
+    db.exec(sql);
   }
   return db;
 }
@@ -167,11 +168,12 @@ describe('DID unlink (real SQL)', () => {
       .run(ACCOUNT);
     coreDb
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
-           attempt_count, created_at, updated_at
-         ) VALUES ('account-routing:create', 'default', ?, 'account_created', 1, 1, 1, ?,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           operation_id, route_generation, route_schema_version, hmac_key_generation,
+           payload_json, status, attempt_count, created_at, updated_at
+         ) VALUES ('account-routing:create', 'default', 'account_routing', 'account.routing',
+                   'account_created', 'account', ?, 'create', 1, 1, 1, ?,
                    'succeeded', 0, 1, 1)`
       )
       .run(
@@ -197,13 +199,23 @@ describe('DID unlink (real SQL)', () => {
 
   function link(userId = USER): string {
     const id = `link-${++world.linkSequence}`;
+    const accountId = `account:${userId}`;
+    const subjectId = `subject:${userId}`;
+    pii.raw
+      .prepare(
+        `INSERT INTO account_pii_records (
+           tenant_id, account_id, user_id, subject_id, lifecycle_state, version, created_at, updated_at
+         ) VALUES ('default', ?, ?, ?, 'active', 1, 1, 1)
+         ON CONFLICT (tenant_id, account_id) DO NOTHING`
+      )
+      .run(accountId, userId, subjectId);
     pii.raw
       .prepare(
         `INSERT INTO linked_identities (
-           id, tenant_id, user_id, provider_id, provider_user_id, linked_at
-         ) VALUES (?, 'default', ?, 'did', ?, 1)`
+           id, tenant_id, account_id, user_id, provider_id, provider_user_id, linked_at
+         ) VALUES (?, 'default', ?, ?, 'did', ?, 1)`
       )
-      .run(id, userId, DID);
+      .run(id, accountId, userId, DID);
     return id;
   }
 
@@ -212,8 +224,10 @@ describe('DID unlink (real SQL)', () => {
   const operations = () =>
     pii.raw
       .prepare(
-        `SELECT operation_id, state, issuer_json, raw_values_erased_at
-           FROM external_identifier_unlink_operations ORDER BY created_at, operation_id`
+        `SELECT operation_id, state, raw_payload_json, raw_values_erased_at
+           FROM pii_identity_operations
+          WHERE operation_kind = 'external_unlink'
+          ORDER BY created_at, fencing_token, operation_id`
       )
       .all() as Array<{ operation_id: string; state: string }>;
 
@@ -221,10 +235,10 @@ describe('DID unlink (real SQL)', () => {
   function complete(operationId: string) {
     pii.raw
       .prepare(
-        `UPDATE external_identifier_unlink_operations
-            SET state = 'completed', issuer_json = NULL, subject_json = NULL,
+        `UPDATE pii_identity_operations
+            SET state = 'completed', raw_payload_json = NULL,
                 raw_values_erased_at = 5, completed_at = 5
-          WHERE operation_id = ?`
+          WHERE operation_id = ? AND operation_kind = 'external_unlink'`
       )
       .run(operationId);
   }
@@ -292,7 +306,9 @@ describe('DID unlink (real SQL)', () => {
     expect(operations()).toHaveLength(1);
 
     pii.raw
-      .prepare(`UPDATE external_identifier_unlink_operations SET state = 'directory_pending'`)
+      .prepare(
+        `UPDATE pii_identity_operations SET state = 'directory_pending' WHERE operation_kind = 'external_unlink'`
+      )
       .run();
     const again = await unlink();
     expect(again.body).toMatchObject({
@@ -352,7 +368,7 @@ describe('DID unlink (real SQL)', () => {
     const first = await unlink();
     pii.raw
       .prepare(
-        `UPDATE external_identifier_unlink_operations SET state = 'blocked' WHERE operation_id = ?`
+        `UPDATE pii_identity_operations SET state = 'blocked' WHERE operation_id = ? AND operation_kind = 'external_unlink'`
       )
       .run(first.body.operation_id);
 
@@ -396,8 +412,8 @@ describe('DID unlink (real SQL)', () => {
     const first = await unlink();
     pii.raw
       .prepare(
-        `UPDATE external_identifier_unlink_operations
-            SET state = 'blocked' WHERE operation_id = ?`
+        `UPDATE pii_identity_operations
+            SET state = 'blocked' WHERE operation_id = ? AND operation_kind = 'external_unlink'`
       )
       .run(String(first.body.operation_id));
     link();
@@ -406,7 +422,9 @@ describe('DID unlink (real SQL)', () => {
     complete(String(second.body.operation_id));
     // Both operations were created in the same second.
     pii.raw
-      .prepare(`UPDATE external_identifier_unlink_operations SET created_at = 7, updated_at = 7`)
+      .prepare(
+        `UPDATE pii_identity_operations SET created_at = 7, updated_at = 7 WHERE operation_kind = 'external_unlink'`
+      )
       .run();
 
     const retry = await unlink();
@@ -421,16 +439,25 @@ describe('DID unlink (real SQL)', () => {
   it('picks the operation created last when several share the same second, whatever their ids', async () => {
     const sha = (value: string) => createHash('sha256').update(value).digest('hex');
     link();
+    let fencingSequence = 0;
     const insert = (operationId: string) =>
       pii.raw
         .prepare(
-          `INSERT INTO external_identifier_unlink_operations (
-             operation_id, tenant_id, account_id, user_id, issuer_json, subject_json,
-             issuer_sha256, subject_sha256, route_projection_json, state,
-             attempt_count, created_at, updated_at
-           ) VALUES (?, 'default', ?, ?, '"did"', ?, ?, ?, '{}', 'pending', 0, 7, 7)`
+          `INSERT INTO pii_identity_operations (
+             operation_id, tenant_id, operation_kind, account_id, user_id, state,
+             issuer_sha256, subject_sha256, raw_payload_json, projections_json,
+             attempt_count, fencing_token, created_at, updated_at
+           ) VALUES (?, 'default', 'external_unlink', ?, ?, 'pending', ?, ?, ?, '{}', 0, ?, 7, 7)`
         )
-        .run(operationId, ACCOUNT, USER, JSON.stringify(DID), sha('did'), sha(DID));
+        .run(
+          operationId,
+          ACCOUNT,
+          USER,
+          sha('did'),
+          sha(DID),
+          JSON.stringify({ issuer: 'did', subject: DID }),
+          ++fencingSequence
+        );
     // The first operation has the id that sorts last; it is completed. The second one is newer.
     insert('external-unlink:zzzz');
     complete('external-unlink:zzzz');
@@ -438,7 +465,9 @@ describe('DID unlink (real SQL)', () => {
     pii.raw.prepare(`DELETE FROM linked_identities`).run();
     expect(
       pii.raw
-        .prepare(`SELECT created_at, updated_at FROM external_identifier_unlink_operations`)
+        .prepare(
+          `SELECT created_at, updated_at FROM pii_identity_operations WHERE operation_kind = 'external_unlink'`
+        )
         .all()
     ).toEqual([
       { created_at: 7, updated_at: 7 },

@@ -2627,8 +2627,11 @@ async function findDirectoryIdentityLink(
 ): Promise<string | null> {
   const row = await adapter.queryOne<DirectoryIdentityLinkRow>(
     `SELECT user_id
-       FROM directory_identity_links
-      WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ?`,
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'identity_link'
+        AND connector_id = ?
+        AND directory_subject = ?`,
     [tenantId, connectorId, directorySubject]
   );
   return row?.user_id ?? null;
@@ -2644,8 +2647,11 @@ async function hasDirectoryIdentityLinkForUser(
 ): Promise<boolean> {
   const row = await adapter.queryOne<{ id: string }>(
     `SELECT id
-       FROM directory_identity_links
-      WHERE tenant_id = ? AND connector_id = ? AND user_id = ?
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'identity_link'
+        AND connector_id = ?
+        AND user_id = ?
       LIMIT 1`,
     [input.tenantId, input.connectorId, input.userId]
   );
@@ -2665,11 +2671,15 @@ async function upsertDirectoryIdentityLink(
   const now = Date.now();
   const factsJson = encodeDirectoryFacts(input.facts);
   const result = await adapter.execute(
-    `INSERT INTO directory_identity_links (
-       id, tenant_id, connector_id, directory_subject, user_id,
-       latest_facts_json, created_at, updated_at, last_login_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id, connector_id, directory_subject) DO NOTHING`,
+    `INSERT INTO directory_migration_user_states (
+       id, record_kind, tenant_id, connector_id, directory_subject, user_id,
+       state, facts_json, created_at, updated_at, last_login_at
+     ) VALUES (?, 'identity_link', ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+     ON CONFLICT (tenant_id, record_kind, connector_id, directory_subject)
+       WHERE record_kind IN ('identity_link', 'jit_pending')
+         AND connector_id IS NOT NULL
+         AND directory_subject IS NOT NULL
+     DO NOTHING`,
     [
       createDirectoryRecordId('dirlink'),
       input.tenantId,
@@ -2703,8 +2713,12 @@ async function deleteDirectoryIdentityLink(
   input: { tenantId: string; connectorId: string; directorySubject: string; userId: string }
 ): Promise<void> {
   await adapter.execute(
-    `DELETE FROM directory_identity_links
-      WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ? AND user_id = ?`,
+    `DELETE FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'identity_link'
+        AND connector_id = ?
+        AND directory_subject = ?
+        AND user_id = ?`,
     [input.tenantId, input.connectorId, input.directorySubject, input.userId]
   );
 }
@@ -2716,9 +2730,12 @@ async function findDirectoryPendingStatus(
   directorySubject: string
 ): Promise<DirectoryPendingStatusRow['status'] | null> {
   const row = await adapter.queryOne<DirectoryPendingStatusRow>(
-    `SELECT status
-       FROM directory_jit_pending_users
-      WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ?`,
+    `SELECT state AS status
+       FROM directory_migration_user_states
+      WHERE tenant_id = ?
+        AND record_kind = 'jit_pending'
+        AND connector_id = ?
+        AND directory_subject = ?`,
     [tenantId, connectorId, directorySubject]
   );
   return row?.status ?? null;
@@ -2735,9 +2752,12 @@ async function recordDirectoryIdentityLogin(
 ): Promise<void> {
   const now = Date.now();
   await adapter.execute(
-    `UPDATE directory_identity_links
-        SET latest_facts_json = ?, updated_at = ?, last_login_at = ?
-      WHERE tenant_id = ? AND connector_id = ? AND directory_subject = ?`,
+    `UPDATE directory_migration_user_states
+        SET facts_json = ?, updated_at = ?, last_login_at = ?
+      WHERE tenant_id = ?
+        AND record_kind = 'identity_link'
+        AND connector_id = ?
+        AND directory_subject = ?`,
     [
       encodeDirectoryFacts(input.facts),
       now,
@@ -2761,15 +2781,19 @@ async function upsertDirectoryPendingUser(
 ): Promise<boolean> {
   const now = Date.now();
   const result = await adapter.execute(
-    `INSERT INTO directory_jit_pending_users (
-       id, tenant_id, connector_id, directory_subject, login_identifier,
-       status, directory_facts_json, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-     ON CONFLICT(tenant_id, connector_id, directory_subject) DO UPDATE SET
+    `INSERT INTO directory_migration_user_states (
+       id, record_kind, tenant_id, connector_id, directory_subject, login_identifier,
+       state, facts_json, created_at, updated_at
+     ) VALUES (?, 'jit_pending', ?, ?, ?, ?, 'pending', ?, ?, ?)
+     ON CONFLICT (tenant_id, record_kind, connector_id, directory_subject)
+       WHERE record_kind IN ('identity_link', 'jit_pending')
+         AND connector_id IS NOT NULL
+         AND directory_subject IS NOT NULL
+     DO UPDATE SET
        login_identifier = excluded.login_identifier,
-       directory_facts_json = excluded.directory_facts_json,
+       facts_json = excluded.facts_json,
        updated_at = excluded.updated_at
-     WHERE directory_jit_pending_users.status = 'pending'`,
+     WHERE directory_migration_user_states.state = 'pending'`,
     [
       createDirectoryRecordId('dirpending'),
       input.tenantId,

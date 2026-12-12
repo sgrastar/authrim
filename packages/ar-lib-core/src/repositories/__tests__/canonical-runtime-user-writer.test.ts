@@ -9,19 +9,17 @@ import {
 } from '../identity';
 import { MockDatabaseAdapter } from './mock-adapter';
 
-const CANONICAL_TABLES = [
-  'identity_subjects',
-  'identity_accounts',
-  'subject_account_links',
-  'profiles',
-  'profile_attribute_values',
-  'structured_attribute_values',
-  'contact_points',
-  'contact_verifications',
-  'identity_bindings',
-  'identity_resolution_events',
-  'identity_resolution_candidates',
-  'assurance_evidence',
+const CANONICAL_TABLES: Array<[string, string]> = [
+  ['identity_subjects', 'id'],
+  ['identity_accounts', 'id'],
+  ['subject_account_links', 'id'],
+  ['contact_points', 'id'],
+  ['identity_bindings', 'id'],
+  ['core_audit_events', 'id'],
+  ['identity_onboarding_operations', 'operation_id'],
+  ['subject_verifications', 'id'],
+  ['core_event_outbox', 'id'],
+  ['legal_holds', 'id'],
 ];
 
 describe('CanonicalRuntimeUserWriter', () => {
@@ -57,11 +55,12 @@ describe('CanonicalRuntimeUserWriter', () => {
       },
     };
     Object.assign(adapter, { accountGovernanceMutations: governance });
-    for (const tableName of CANONICAL_TABLES) {
-      adapter.initTable(tableName, 'id');
+    for (const [tableName, primaryKey] of CANONICAL_TABLES) {
+      adapter.initTable(tableName, primaryKey);
     }
     piiAdapter = new MockDatabaseAdapter();
-    piiAdapter.initTable('identity_sensitive_values', 'id');
+    piiAdapter.initTable('account_pii_records', 'account_id');
+    piiAdapter.initTable('pii_erasure_tombstones', 'record_id');
     identityRepository = new CanonicalIdentityRepository(adapter, 'tenant-a');
     writer = new CanonicalRuntimeUserWriter(identityRepository, piiAdapter);
   });
@@ -107,7 +106,7 @@ describe('CanonicalRuntimeUserWriter', () => {
     expect(graph.account).toMatchObject({
       id: 'account:user-1',
       account_type: 'user',
-      legacy_user_id: 'user-1',
+      user_id: 'user-1',
       primary_subject_id: 'subject:user-1',
     });
     expect(result.profileAttributeCount).toBe(4);
@@ -118,19 +117,21 @@ describe('CanonicalRuntimeUserWriter', () => {
       verification_state: 'verified',
     });
     expect(
-      adapter.getById('profile_attribute_values', 'profile-attribute:user-1:name')
+      JSON.parse(
+        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
+      )
     ).toMatchObject({
-      value_storage_ref: 'canonical-sensitive://tenant-a/user-1/name',
-      classification: 'sensitive',
+      'field.canonical.name': {
+        $ref: 'canonical-sensitive://tenant-a/user-1/name',
+      },
     });
-    expect(
-      piiAdapter.getById('identity_sensitive_values', 'sensitive-value:user-1:email')
-    ).toMatchObject({
+    expect(piiAdapter.getById('account_pii_records', 'account:user-1')).toMatchObject({
       tenant_id: 'tenant-a',
-      owner_type: 'runtime_user',
-      owner_id: 'user-1',
-      value_key: 'email',
-      value_json: JSON.stringify('person@example.test'),
+      account_id: 'account:user-1',
+      user_id: 'user-1',
+      email: 'person@example.test',
+      phone_number: '+819012345678',
+      display_name: 'Example Person',
       lifecycle_state: 'active',
     });
   });
@@ -244,9 +245,6 @@ describe('CanonicalRuntimeUserWriter', () => {
     expect(adapter.getById('identity_subjects', 'subject:user-1')).toMatchObject({
       lifecycle_state: 'deprovisioned',
       display_label: null,
-    });
-    expect(adapter.getById('profiles', 'profile:user-1')).toMatchObject({
-      lifecycle_state: 'deprovisioned',
       locale: null,
       zoneinfo: null,
     });
@@ -257,24 +255,17 @@ describe('CanonicalRuntimeUserWriter', () => {
       verification_state: 'verified',
     });
     expect(
-      adapter.getById(
-        'profile_attribute_values',
-        'profile-attribute:user-1:field.custom.employee_number'
+      JSON.parse(
+        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
       )
     ).toMatchObject({
-      value_json: JSON.stringify('E-002'),
-    });
-    expect(
-      adapter.getById('profile_attribute_values', 'profile-attribute:user-1:custom_attributes')
-    ).toMatchObject({
-      value_storage_ref: 'canonical-sensitive://tenant-a/user-1/custom_attributes_json',
-      classification: 'sensitive',
-    });
-    expect(
-      adapter.getById('profile_attribute_values', 'profile-attribute:user-1:address')
-    ).toMatchObject({
-      value_storage_ref: 'canonical-sensitive://tenant-a/user-1/address_json',
-      classification: 'sensitive',
+      'field.custom.employee_number': 'E-002',
+      'field.canonical.custom_attributes': {
+        $ref: 'canonical-sensitive://tenant-a/user-1/custom_attributes_json',
+      },
+      'field.canonical.address': {
+        $ref: 'canonical-sensitive://tenant-a/user-1/address_json',
+      },
     });
 
     await writer.syncFromRuntimeUser({
@@ -290,20 +281,15 @@ describe('CanonicalRuntimeUserWriter', () => {
       customAttributesJson: null,
     });
 
-    expect(
-      adapter.getById('profile_attribute_values', 'profile-attribute:user-1:custom_attributes')
-    ).toMatchObject({
-      lifecycle_state: 'deleted',
-    });
-    expect(
-      adapter.getById('profile_attribute_values', 'profile-attribute:user-1:address')
-    ).toMatchObject({
-      lifecycle_state: 'deleted',
-    });
-    expect(
-      piiAdapter.getById('identity_sensitive_values', 'sensitive-value:user-1:email')
-    ).toMatchObject({
-      lifecycle_state: 'deleted',
+    const syncedProfile = JSON.parse(
+      String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
+    );
+    expect(syncedProfile['field.canonical.custom_attributes']).toBeUndefined();
+    expect(syncedProfile['field.canonical.address']).toBeUndefined();
+    expect(piiAdapter.getById('account_pii_records', 'account:user-1')).toMatchObject({
+      email: null,
+      phone_number: '+14155550123',
+      lifecycle_state: 'active',
     });
   });
 
@@ -332,23 +318,20 @@ describe('CanonicalRuntimeUserWriter', () => {
       })
     ).resolves.toBe(true);
 
-    const sensitive = (field: string) =>
-      piiAdapter.getById('identity_sensitive_values', `sensitive-value:user-1:${field}`);
-    expect(sensitive('given_name')).toMatchObject({ value_json: JSON.stringify('Updated') });
-    expect(sensitive('locale')).toMatchObject({ value_json: JSON.stringify('en-US') });
+    const piiRow = piiAdapter.getById('account_pii_records', 'account:user-1')!;
+    const piiClaims = JSON.parse(String(piiRow.claims_json ?? '{}')) as Record<string, unknown>;
+    expect(piiClaims.given_name).toBe('Updated');
+    expect(piiClaims.locale).toBe('en-US');
     // Fields the update does not name stay as they were.
-    expect(sensitive('zoneinfo')).toMatchObject({
-      value_json: JSON.stringify('Asia/Tokyo'),
-      lifecycle_state: 'active',
-    });
-    expect(sensitive('name')).toMatchObject({ value_json: JSON.stringify('Example Person') });
-    expect(sensitive('email')).toMatchObject({ value_json: JSON.stringify('person@example.test') });
+    expect(piiClaims.zoneinfo).toBe('Asia/Tokyo');
+    expect(piiRow.display_name).toBe('Example Person');
+    expect(piiRow.email).toBe('person@example.test');
+    expect(piiRow.lifecycle_state).toBe('active');
     expect(
-      adapter.getById(
-        'profile_attribute_values',
-        'profile-attribute:user-1:field.custom.employee_number'
+      JSON.parse(
+        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
       )
-    ).toMatchObject({ value_json: JSON.stringify('E-001') });
+    ).toMatchObject({ 'field.custom.employee_number': 'E-001' });
     expect(adapter.getById('identity_accounts', 'account:user-1')).toEqual(account);
 
     await expect(
@@ -380,9 +363,8 @@ describe('CanonicalRuntimeUserWriter', () => {
     expect(adapter.getById('identity_subjects', 'subject:user-1')).toMatchObject({
       lifecycle_state: 'deleted',
     });
-    expect(
-      piiAdapter.getById('identity_sensitive_values', 'sensitive-value:user-1:email')
-    ).toMatchObject({
+    expect(piiAdapter.getById('account_pii_records', 'account:user-1')).toMatchObject({
+      email: null,
       lifecycle_state: 'deleted',
     });
   });
@@ -398,8 +380,7 @@ describe('CanonicalRuntimeUserWriter', () => {
         piiFields: { email: true },
         sensitiveValues: { email: 'person@example.test' },
       });
-    const emailValue = () =>
-      piiAdapter.getById('identity_sensitive_values', 'sensitive-value:user-1:email');
+    const emailValue = () => piiAdapter.getById('account_pii_records', 'account:user-1');
 
     it('is not brought back to life, nor given PII again, by a later write', async () => {
       await create();

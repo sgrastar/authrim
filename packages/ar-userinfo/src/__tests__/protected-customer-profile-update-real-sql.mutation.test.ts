@@ -145,7 +145,7 @@ describe('customer profile update, as persisted (real SQL)', () => {
     accountCore.raw
       .prepare(
         `UPDATE identity_accounts SET directory_publication_state = 'active'
-          WHERE tenant_id = ? AND legacy_user_id = ?`
+          WHERE tenant_id = ? AND user_id = ?`
       )
       .run(TENANT, USER);
   });

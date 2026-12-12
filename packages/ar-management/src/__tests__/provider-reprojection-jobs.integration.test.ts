@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   listProviderReprojectionStatus,
   markGlobalProviderDesiredRevision,
@@ -126,11 +126,9 @@ describe('provider reprojection jobs', () => {
          ('tenant-a', 'active'), ('tenant-b', 'active');`
     );
     admin = new DatabaseSync(':memory:');
-    admin.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+      admin.exec(sql);
+    }
     configureHumanVerificationInstallation = vi.fn(async (input) => ({
       installationId: input.installationId,
       tenantId: input.tenantId,
@@ -380,14 +378,31 @@ describe('provider reprojection jobs', () => {
     ).resolves.toMatchObject({
       retried: 1,
     });
-    expect(
-      admin
+    const readReprojectionRow = () => {
+      const row = admin
         .prepare(
-          `SELECT cursor_tenant_id, status, failed_tenants, last_error_code
-             FROM provider_reprojection_jobs`
+          `SELECT cursor_json, status, progress, error_code
+             FROM admin_jobs
+            WHERE job_type = 'provider_reprojection'`
         )
-        .get()
-    ).toEqual({
+        .get() as {
+        cursor_json: string | null;
+        status: string;
+        progress: string;
+        error_code: string | null;
+      };
+      const progress = JSON.parse(row.progress) as { failedTenants: number };
+      const cursor = row.cursor_json
+        ? (JSON.parse(row.cursor_json) as { cursorTenantId: string | null }).cursorTenantId
+        : null;
+      return {
+        cursor_tenant_id: cursor,
+        status: row.status,
+        failed_tenants: progress.failedTenants,
+        last_error_code: row.error_code,
+      };
+    };
+    expect(readReprojectionRow()).toEqual({
       cursor_tenant_id: null,
       status: 'pending',
       failed_tenants: 1,
@@ -395,14 +410,7 @@ describe('provider reprojection jobs', () => {
     });
 
     await processProviderReprojectionJobs(env, logger, { now: 3_004 });
-    expect(
-      admin
-        .prepare(
-          `SELECT cursor_tenant_id, status, failed_tenants, last_error_code
-             FROM provider_reprojection_jobs`
-        )
-        .get()
-    ).toEqual({
+    expect(readReprojectionRow()).toEqual({
       cursor_tenant_id: null,
       status: 'pending',
       failed_tenants: 1,
@@ -418,23 +426,42 @@ describe('provider reprojection jobs', () => {
     ]);
   });
 
-  it('selects the latest same-second job by insertion order', async () => {
+  it('selects the latest same-second job when an older job was superseded', async () => {
+    const prog = JSON.stringify({
+      totalTenants: 2,
+      processedTenants: 0,
+      succeededTenants: 0,
+      skippedTenants: 0,
+      failedTenants: 0,
+    });
     admin
       .prepare(
-        `INSERT INTO provider_reprojection_jobs (
-           job_id, plugin_id, desired_revision, status, total_tenants,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, 'superseded', 2, 4000, 4000)`
+        `INSERT INTO admin_jobs (
+           id, tenant_id, tenant_key, job_type, status, scope_key, control_operation_id,
+           progress, created_by, created_at, updated_at
+         ) VALUES (?, 'platform', ?, 'provider_reprojection', 'superseded', ?, ?, ?, 'system', 4000, 4000)`
       )
-      .run('job-z-older', 'notifier-resend', 'revision-older');
+      .run(
+        'job-z-older',
+        'notifier-resend',
+        'notifier-resend:revision-older',
+        'revision-older',
+        prog
+      );
     admin
       .prepare(
-        `INSERT INTO provider_reprojection_jobs (
-           job_id, plugin_id, desired_revision, status, total_tenants,
-           created_at, updated_at
-         ) VALUES (?, ?, ?, 'pending', 2, 4000, 4000)`
+        `INSERT INTO admin_jobs (
+           id, tenant_id, tenant_key, job_type, status, scope_key, control_operation_id,
+           progress, created_by, created_at, updated_at
+         ) VALUES (?, 'platform', ?, 'provider_reprojection', 'pending', ?, ?, ?, 'system', 4000, 4000)`
       )
-      .run('job-a-newer', 'notifier-resend', 'revision-newer');
+      .run(
+        'job-a-newer',
+        'notifier-resend',
+        'notifier-resend:revision-newer',
+        'revision-newer',
+        prog
+      );
 
     await expect(listProviderReprojectionStatus(env)).resolves.toEqual([
       expect.objectContaining({

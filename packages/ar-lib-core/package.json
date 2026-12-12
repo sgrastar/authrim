@@ -55,6 +55,16 @@
       "types": "./dist/db/adapter.d.ts",
       "default": "./src/db/adapter.ts"
     },
+    "./db/postgres-types": {
+      "import": "./dist/db/adapters/postgres-types.js",
+      "types": "./dist/db/adapters/postgres-types.d.ts",
+      "default": "./src/db/adapters/postgres-types.ts"
+    },
+    "./db/runtime-role-permissions": {
+      "import": "./dist/db/runtime-role-permissions.js",
+      "types": "./dist/db/runtime-role-permissions.d.ts",
+      "default": "./src/db/runtime-role-permissions.ts"
+    },
     "./repositories/admin/internal-notification-event": {
       "import": "./dist/repositories/admin/internal-notification-event.js",
       "types": "./src/repositories/admin/internal-notification-event.ts",

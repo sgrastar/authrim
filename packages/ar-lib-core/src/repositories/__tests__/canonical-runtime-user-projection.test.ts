@@ -9,14 +9,7 @@ import {
 } from '../identity';
 import { MockDatabaseAdapter } from './mock-adapter';
 
-const CANONICAL_TABLES = [
-  'identity_subjects',
-  'identity_accounts',
-  'profiles',
-  'profile_attribute_values',
-  'structured_attribute_values',
-  'contact_points',
-];
+const CANONICAL_TABLES = ['identity_subjects', 'identity_accounts', 'contact_points'];
 
 class ConcurrencyTrackingAdapter extends MockDatabaseAdapter {
   coreReadsInFlight = 0;
@@ -27,7 +20,7 @@ class ConcurrencyTrackingAdapter extends MockDatabaseAdapter {
   }
 
   private async trackCoreRead<T>(sql: string, read: () => Promise<T>): Promise<T> {
-    if (!/FROM\s+(identity_subjects|profiles|contact_points)\b/i.test(sql)) {
+    if (!/FROM\s+(identity_subjects|contact_points)\b/i.test(sql)) {
       return read();
     }
     this.coreReadsInFlight += 1;
@@ -126,25 +119,26 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
     };
     repository = new CanonicalRuntimeUserProjectionRepository(adapter, 'tenant-a', valueResolver);
     seedActiveCanonicalUser();
-    adapter.seed(
-      'profile_attribute_values',
-      Array.from({ length: 8 }, (_, index) => ({
-        id: `profile-attribute-bounded-${index}`,
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: `field.custom.bounded_${index}`,
-        value_type: 'reference',
-        value_json: null,
-        value_storage_ref: `pii://tenant-a/bounded-${index}/user-1`,
-        lifecycle_state: 'active',
-        display_order: 10 + index,
-        created_at: 1_700_000_010 + index,
-      }))
+    const existingSubject = adapter.getById('identity_subjects', 'subject-1')!;
+    const extraProfileEntries = Object.fromEntries(
+      Array.from({ length: 8 }, (_, index) => [
+        `field.custom.bounded_${index}`,
+        { $ref: `pii://tenant-a/bounded-${index}/user-1` },
+      ])
     );
+    adapter.seed('identity_subjects', [
+      {
+        ...existingSubject,
+        profile_json: JSON.stringify({
+          ...JSON.parse(String(existingSubject.profile_json)),
+          ...extraProfileEntries,
+        }),
+      },
+    ]);
 
     const projection = await repository.findByLegacyUserId('user-1');
 
-    expect(trackingAdapter.maxCoreReadsInFlight).toBe(3);
+    expect(trackingAdapter.maxCoreReadsInFlight).toBe(2);
     expect(maxSensitiveReadsInFlight).toBe(4);
     expect(projection).toMatchObject({
       name: 'Example Person',
@@ -409,7 +403,18 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
         seedActiveCanonicalUser();
         adapter.initTable('contact_points', 'id');
         adapter.seed('contact_points', fixture.contacts);
-        if (fixture.withProfileEmail) adapter.seed('profile_attribute_values', [profileEmail]);
+        if (fixture.withProfileEmail) {
+          const subjectRow = adapter.getById('identity_subjects', 'subject-1')!;
+          adapter.seed('identity_subjects', [
+            {
+              ...subjectRow,
+              profile_json: JSON.stringify({
+                ...JSON.parse(String(subjectRow.profile_json)),
+                'field.canonical.email': 'profile@example.test',
+              }),
+            },
+          ]);
+        }
 
         const full = await repository.findByLegacyUserId('user-1');
         expect(full).toMatchObject(fixture.full);
@@ -522,11 +527,28 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
     );
   });
 
-  it.each(['person@example.test', { formatted: 'Tokyo' }])(
-    'preserves PostgreSQL JSONB value %j',
-    async (value) => {
-      const queryOne = vi.fn(async (sql: string) => ({
-        value_json: sql.includes('value_json::text AS value_json') ? JSON.stringify(value) : value,
+  it.each([
+    ['email', 'person@example.test'],
+    ['address_json', { formatted: 'Tokyo' }],
+  ] as const)(
+    'resolves consolidated account_pii_records field %s on PostgreSQL',
+    async (field, value) => {
+      const queryOne = vi.fn(async () => ({
+        tenant_id: 'tenant-a',
+        account_id: 'account:user-1',
+        user_id: 'user-1',
+        subject_id: 'subject:user-1',
+        lifecycle_state: 'active',
+        email: field === 'email' ? String(value) : null,
+        phone_number: null,
+        preferred_username: null,
+        display_name: null,
+        claims_json: field === 'address_json' ? JSON.stringify({ address_json: value }) : '{}',
+        custom_attributes_json: '{}',
+        webhook_snapshot_json: null,
+        version: 1,
+        created_at: 1,
+        updated_at: 1,
       }));
       const resolver = new CanonicalSensitiveValueResolver({
         getType: () => 'postgres',
@@ -535,28 +557,37 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
       const ref = encodeCanonicalSensitiveValueRef({
         tenantId: 'tenant-a',
         userId: 'user-1',
-        field: 'email',
+        field,
       });
       await expect(resolver.resolveValue(ref, { tenantId: 'tenant-a' })).resolves.toEqual(value);
       expect(queryOne).toHaveBeenCalledWith(
-        expect.stringContaining('value_json::text AS value_json'),
-        ['tenant-a', 'user-1', 'email']
+        expect.stringContaining('FROM account_pii_records'),
+        ['tenant-a', 'user-1'],
+        undefined
       );
     }
   );
 
   it('encodes and resolves canonical sensitive value storage refs through an explicit resolver', async () => {
     const piiAdapter = new MockDatabaseAdapter();
-    piiAdapter.initTable('identity_sensitive_values', 'id');
-    piiAdapter.seed('identity_sensitive_values', [
+    piiAdapter.initTable('account_pii_records', 'account_id');
+    piiAdapter.seed('account_pii_records', [
       {
-        id: 'sensitive-value:user-1:email',
         tenant_id: 'tenant-a',
-        owner_type: 'runtime_user',
-        owner_id: 'user-1',
-        value_key: 'email',
-        value_json: JSON.stringify('resolved@example.test'),
+        account_id: 'account:user-1',
+        user_id: 'user-1',
+        subject_id: 'subject:user-1',
         lifecycle_state: 'active',
+        email: 'resolved@example.test',
+        phone_number: null,
+        preferred_username: null,
+        display_name: null,
+        claims_json: '{}',
+        custom_attributes_json: '{}',
+        webhook_snapshot_json: null,
+        version: 1,
+        created_at: 1,
+        updated_at: 1,
       },
     ]);
     const ref = encodeCanonicalSensitiveValueRef({
@@ -608,6 +639,17 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
         risk_tier: null,
         assurance_level: null,
         metadata_json: null,
+        locale: 'ja-JP',
+        zoneinfo: 'Asia/Tokyo',
+        profile_json: JSON.stringify({
+          'field.canonical.name': { $ref: 'pii://tenant-a/name/user-1' },
+          'field.canonical.given_name': 'Example',
+          'field.canonical.family_name': 'Person',
+          'field.custom.employee_number': 'E-001',
+          'field.canonical.address': { $ref: 'pii://tenant-a/address/user-1' },
+        }),
+        provenance_json: '{}',
+        version: 1,
         created_at: 1_700_000_000,
         updated_at: 1_700_000_010,
         deleted_at: null,
@@ -619,7 +661,7 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
         tenant_id: 'tenant-a',
         account_type: 'user',
         lifecycle_state: options.accountLifecycleState ?? 'active',
-        legacy_user_id: 'user-1',
+        user_id: 'user-1',
         primary_subject_id: 'subject-1',
         display_label: null,
         metadata_json: options.accountMetadata ? JSON.stringify(options.accountMetadata) : null,
@@ -627,114 +669,6 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
         account_route_generation: 1,
         created_at: accountTimestamp,
         updated_at: accountTimestamp + 20,
-        deleted_at: null,
-      },
-    ]);
-    adapter.seed('profiles', [
-      {
-        id: 'profile-1',
-        tenant_id: 'tenant-a',
-        subject_id: 'subject-1',
-        profile_type: 'person',
-        lifecycle_state: 'active',
-        locale: 'ja-JP',
-        zoneinfo: 'Asia/Tokyo',
-        display_name_ref: null,
-        metadata_json: null,
-        created_at: 1_700_000_000,
-        updated_at: 1_700_000_000,
-        deleted_at: null,
-      },
-    ]);
-    adapter.seed('profile_attribute_values', [
-      {
-        id: 'profile-attribute-name',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.canonical.name',
-        value_type: 'reference',
-        value_json: null,
-        value_storage_ref: 'pii://tenant-a/name/user-1',
-        value_hash: 'hash-name',
-        classification: 'sensitive',
-        purpose: 'profile',
-        is_primary: 1,
-        display_order: 0,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_000,
-        updated_at: 1_700_000_000,
-        deleted_at: null,
-      },
-      {
-        id: 'profile-attribute-given-name',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.canonical.given_name',
-        value_type: 'string',
-        value_json: JSON.stringify('Example'),
-        value_storage_ref: null,
-        value_hash: null,
-        classification: 'internal',
-        purpose: 'profile',
-        is_primary: 0,
-        display_order: 1,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_001,
-        updated_at: 1_700_000_001,
-        deleted_at: null,
-      },
-      {
-        id: 'profile-attribute-family-name',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.canonical.family_name',
-        value_type: 'string',
-        value_json: JSON.stringify('Person'),
-        value_storage_ref: null,
-        value_hash: null,
-        classification: 'internal',
-        purpose: 'profile',
-        is_primary: 0,
-        display_order: 2,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_002,
-        updated_at: 1_700_000_002,
-        deleted_at: null,
-      },
-      {
-        id: 'profile-attribute-custom',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.custom.employee_number',
-        value_type: 'string',
-        value_json: JSON.stringify('E-001'),
-        value_storage_ref: null,
-        value_hash: null,
-        classification: 'internal',
-        purpose: 'profile',
-        is_primary: 0,
-        display_order: 3,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_003,
-        updated_at: 1_700_000_003,
-        deleted_at: null,
-      },
-      {
-        id: 'profile-attribute-address',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.canonical.address',
-        value_type: 'reference',
-        value_json: null,
-        value_storage_ref: 'pii://tenant-a/address/user-1',
-        value_hash: 'hash-address',
-        classification: 'sensitive',
-        purpose: 'profile',
-        is_primary: 0,
-        display_order: 4,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_004,
-        updated_at: 1_700_000_004,
         deleted_at: null,
       },
     ]);

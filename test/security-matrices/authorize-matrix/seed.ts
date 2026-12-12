@@ -430,7 +430,7 @@ export function seedConsent(kit: SecurityMatrixEnvKit, options: SeedConsentOptio
   } = options;
   kit.coreAdapter.addBehavior({
     match: (sql, params) =>
-      sql.includes('FROM oauth_client_consents') &&
+      sql.includes('FROM protocol_release_consents') &&
       sql.includes('client_id') &&
       params[params.length - 1] === clientId,
     result: () => {

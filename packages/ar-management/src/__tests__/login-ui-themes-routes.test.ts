@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
@@ -135,7 +135,9 @@ const ADMIN_MIGRATIONS = new URL('../../../../migrations/admin/d1/', import.meta
 
 function database(): { db: Database; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
-  db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, '009_login_ui_themes.sql'));
+  for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS)) {
+    db.exec(sql);
+  }
   const run = (sql: string) => db.prepare(sql);
   const adapter = {
     query: async (sql: string, params: unknown[] = []) => run(sql).all(...params),
@@ -400,7 +402,11 @@ describe('login UI theme routes', () => {
 
     expect((await call('POST', '/', { name: 'x', values: [] })).status).toBe(400);
     expect((await call('POST', '/', { name: 'x' })).status).toBe(400);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM login_ui_themes').get()).toEqual({ n: 0 });
+    expect(
+      db
+        .prepare("SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'login_ui_theme'")
+        .get()
+    ).toEqual({ n: 0 });
   });
 
   it('checks the name: length, case-insensitive uniqueness, and the per-tenant limit', async () => {

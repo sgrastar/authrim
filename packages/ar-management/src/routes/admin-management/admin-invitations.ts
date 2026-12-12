@@ -57,6 +57,44 @@ function readGroupIds(value: unknown): string[] | null {
   return [...ids];
 }
 
+interface AdminInvitationGroupJsonEntry {
+  id: string;
+  admin_group_id: string;
+  group_display_name: string;
+  group_revision: number;
+  created_at?: number;
+}
+
+function parseInvitationGroupsJson(
+  raw: string | null | undefined
+): AdminInvitationGroupJsonEntry[] {
+  if (typeof raw !== 'string' || raw.length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is Record<string, unknown> =>
+          item !== null &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).admin_group_id === 'string'
+      )
+      .map((item) => ({
+        id: typeof item.id === 'string' ? item.id : String(item.admin_group_id),
+        admin_group_id: String(item.admin_group_id),
+        group_display_name:
+          typeof item.group_display_name === 'string'
+            ? item.group_display_name
+            : String(item.admin_group_id),
+        group_revision: Number(item.group_revision ?? 1),
+        ...(item.created_at !== undefined ? { created_at: Number(item.created_at) } : {}),
+      }))
+      .sort((a, b) => a.admin_group_id.localeCompare(b.admin_group_id));
+  } catch {
+    return [];
+  }
+}
+
 interface AdminInvitationRow {
   id: string;
   tenant_id: string;
@@ -72,6 +110,7 @@ interface AdminInvitationRow {
   role_expires_at: number | null;
   ip_restriction_enabled: number;
   allowed_ip_ranges_json: string;
+  groups_json?: string | null;
   expires_at: number;
   last_sent_at: number;
   last_delivery_status: 'pending' | 'sent' | 'failed';
@@ -508,19 +547,28 @@ adminInvitationsRouter.post('/', async (c) => {
   const adminUserId = generateId();
 
   try {
-    const invitationInsert = {
-      sql: `INSERT INTO admin_invitations (
+    const groupsJson = JSON.stringify(
+      groupRevisions.map((group) => ({
+        id: generateId(),
+        admin_group_id: group.id,
+        group_display_name: group.name,
+        group_revision: group.revision,
+        created_at: now,
+      }))
+    );
+    await adapter.execute(
+      `INSERT INTO admin_invitations (
          id, tenant_id, admin_user_id, email, name, code_hash, status, admin_role_id,
          scope_type, scope_id, role_expires_at, ip_restriction_enabled,
          allowed_ip_ranges_json, expires_at, last_sent_at,
          last_delivery_status, created_by, created_at, updated_at, pending_email_key,
-         admin_role_name, admin_role_display_name${handoff ? ', code_delivery' : ''}
+         admin_role_name, admin_role_display_name, groups_json${handoff ? ', code_delivery' : ''}
        ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ${
          // Constants, never request input. An e-mailed invitation leaves the column to its
          // default, so it also works against a database the migration has not reached yet.
          handoff ? "'sent'" : "'pending'"
-       }, ?, ?, ?, ?, ?, ?${handoff ? ", 'response'" : ''})`,
-      params: [
+       }, ?, ?, ?, ?, ?, ?, ?${handoff ? ", 'response'" : ''})`,
+      [
         invitationId,
         tenantId,
         adminUserId,
@@ -541,23 +589,9 @@ adminInvitationsRouter.post('/', async (c) => {
         email,
         role.name,
         role.display_name,
-      ],
-    };
-    if (groupRevisions.length === 0) {
-      await adapter.execute(invitationInsert.sql, invitationInsert.params);
-    } else {
-      // The invitation and the groups it names go in together.
-      await adapter.batch([
-        invitationInsert,
-        ...groupRevisions.map((group) => ({
-          sql: `INSERT INTO admin_invitation_groups
-                  (id, tenant_id, invitation_id, admin_group_id, group_display_name, group_revision,
-                   created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          params: [generateId(), tenantId, invitationId, group.id, group.name, group.revision, now],
-        })),
-      ]);
-    }
+        groupsJson,
+      ]
+    );
   } catch (error) {
     if (isUniqueConstraintError(error)) {
       return c.json(
@@ -727,12 +761,7 @@ adminInvitationsRouter.post('/:id/resend', async (c) => {
   // The groups the invitation names hand out their roles on enrolment, as long as each is still
   // the version it was made with: bringing it back is giving those roles again, so the caller must
   // outrank them, as when adding a member. A group that changed since will not be joined anyway.
-  const invitationGroups = await adapter.query<{ admin_group_id: string; group_revision: number }>(
-    `SELECT admin_group_id, group_revision FROM admin_invitation_groups
-      WHERE invitation_id = ? AND tenant_id = ?
-      ORDER BY admin_group_id`,
-    [invitation.id, tenantId]
-  );
+  const invitationGroups = parseInvitationGroupsJson(invitation.groups_json);
   const groups = new AdminGroupRepository(adapter, tenantId);
   for (const named of invitationGroups) {
     const snapshot = await groups.grantSnapshot(named.admin_group_id);
@@ -770,27 +799,24 @@ adminInvitationsRouter.post('/:id/resend', async (c) => {
   const code = generateAdminInvitationCode();
   const now = Date.now();
   const expiresAt = now + DEFAULT_INVITATION_TTL_MS;
-  const [updated] = await adapter.batch([
-    {
-      sql: `UPDATE admin_invitations
-               SET code_hash = ?, expires_at = ?, last_sent_at = ?,
-                   last_delivery_status = 'pending', last_delivery_error = NULL, updated_at = ?
-             WHERE id = ? AND tenant_id = ? AND status = 'pending' AND code_hash = ?`,
-      params: [
-        await hashAdminInvitationCode(code),
-        expiresAt,
-        now,
-        now,
-        invitation.id,
-        tenantId,
-        invitation.code_hash,
-      ],
-    },
-    {
-      sql: 'DELETE FROM admin_invitation_enrollments WHERE invitation_id = ?',
-      params: [invitation.id],
-    },
-  ]);
+  const updated = await adapter.execute(
+    `UPDATE admin_invitations
+        SET code_hash = ?, expires_at = ?, last_sent_at = ?,
+            last_delivery_status = 'pending', last_delivery_error = NULL,
+            enrollment_token_hash = NULL, enrollment_phase = NULL,
+            enrollment_expires_at = NULL, enrollment_json = NULL,
+            updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND status = 'pending' AND code_hash = ?`,
+    [
+      await hashAdminInvitationCode(code),
+      expiresAt,
+      now,
+      now,
+      invitation.id,
+      tenantId,
+      invitation.code_hash,
+    ]
+  );
   if (!updated || updated.rowsAffected !== 1) {
     return c.json({ error: 'invitation_resend_conflict' }, 409);
   }
@@ -874,7 +900,12 @@ adminInvitationsRouter.delete('/:id', async (c) => {
   if (!allowed) return c.json({ error: 'insufficient_permissions' }, 403);
 
   const result = await adapter.execute(
-    "UPDATE admin_invitations SET status = 'revoked', pending_email_key = NULL, updated_at = ? WHERE id = ? AND tenant_id = ? AND status = 'pending'",
+    `UPDATE admin_invitations
+        SET status = 'revoked', pending_email_key = NULL,
+            enrollment_token_hash = NULL, enrollment_phase = NULL,
+            enrollment_expires_at = NULL, enrollment_json = NULL,
+            updated_at = ?
+      WHERE id = ? AND tenant_id = ? AND status = 'pending'`,
     [Date.now(), c.req.param('id'), tenantId]
   );
   if (result.rowsAffected === 0) return c.json({ error: 'invitation_not_found' }, 404);

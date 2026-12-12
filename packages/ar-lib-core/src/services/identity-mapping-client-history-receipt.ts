@@ -84,11 +84,12 @@ export async function identityMappingClientHistoryReceiptStatement(
   };
   validate(receipt);
   const body = JSON.stringify(receipt);
+  const createdAtSeconds = Math.floor(input.createdAt / 1000);
   return {
-    sql: `INSERT INTO idempotency_keys
-      (id, tenant_id, actor_id, method, path, resource_id, idempotency_key, body_hash,
-       response_status, response_body, created_at, expires_at)
-      SELECT ?, ?, ?, ?, ?, ?, ?, ?, 200, ?, ?, ? FROM oauth_clients
+    sql: `INSERT INTO idempotency_records
+      (id, tenant_id, scope, actor_id, method, path, resource_id, idempotency_key, body_hash,
+       status, response_status, response_body, created_at, updated_at, expires_at)
+      SELECT ?, ?, 'client_history', ?, ?, ?, ?, ?, ?, 'completed', 200, ?, ?, ?, ? FROM oauth_clients
         WHERE tenant_id = ? AND client_id = ? AND updated_at = ?`,
     params: [
       receiptId(input.historyId),
@@ -100,7 +101,8 @@ export async function identityMappingClientHistoryReceiptStatement(
       input.historyId,
       await digest(body),
       body,
-      Math.floor(input.createdAt / 1000),
+      createdAtSeconds,
+      createdAtSeconds,
       UNACKNOWLEDGED_EXPIRES_AT,
       input.tenantId,
       input.clientId,
@@ -150,7 +152,7 @@ export async function readIdentityMappingClientHistoryReceipt(
   historyId: string
 ): Promise<IdentityMappingClientHistoryReceipt | null> {
   const row = await core.queryOne<ReceiptRow>(
-    'SELECT * FROM idempotency_keys WHERE tenant_id = ? AND id = ?',
+    "SELECT * FROM idempotency_records WHERE tenant_id = ? AND scope = 'client_history' AND id = ?",
     [tenantId, receiptId(historyId)],
     { consistencyClass: 'primary_required' }
   );
@@ -167,11 +169,13 @@ export async function ackIdentityMappingClientHistoryReceipt(
   if (!(await readIdentityMappingClientHistoryReceipt(core, tenantId, historyId))) {
     throw new Error('history_receipt_missing');
   }
+  const nowSeconds = Math.floor(nowMs / 1000);
   await core.execute(
-    `UPDATE idempotency_keys SET expires_at = ?
-      WHERE tenant_id = ? AND id = ? AND method = ? AND expires_at = ?`,
+    `UPDATE idempotency_records SET expires_at = ?, updated_at = ?
+      WHERE tenant_id = ? AND scope = 'client_history' AND id = ? AND method = ? AND expires_at = ?`,
     [
-      Math.floor(nowMs / 1000) + ACK_TTL_SECONDS,
+      nowSeconds + ACK_TTL_SECONDS,
+      nowSeconds,
       tenantId,
       receiptId(historyId),
       IDENTITY_MAPPING_CLIENT_HISTORY_RECEIPT_METHOD,
@@ -189,7 +193,7 @@ export async function listIdentityMappingClientHistoryReceipts(
   if (!Number.isInteger(limit) || limit < 1 || limit > 200)
     throw new Error('history_receipt_limit');
   const rows = await core.query<ReceiptRow>(
-    `SELECT * FROM idempotency_keys WHERE tenant_id = ? AND method = ? AND expires_at = ?
+    `SELECT * FROM idempotency_records WHERE tenant_id = ? AND scope = 'client_history' AND method = ? AND expires_at = ?
       AND id >= ? AND id < ? AND id > ? ORDER BY id LIMIT ?`,
     [
       tenantId,

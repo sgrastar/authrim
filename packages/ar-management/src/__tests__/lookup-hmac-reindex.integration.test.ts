@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   buildLookupHmacKeyStateGenerationKey,
   buildLookupHmacKeyStateSnapshotKey,
@@ -71,16 +71,26 @@ class PreparedStatement {
 }
 
 function d1(database: DatabaseSync): D1Database {
+  const batch = async (statements: BoundStatement[]) => {
+    database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const item of statements) results.push(await item.run());
+      database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      database.exec('ROLLBACK');
+      throw error;
+    }
+  };
   const session = {
     prepare: (sql: string) => new PreparedStatement(database.prepare(sql)),
-    batch: async (statements: BoundStatement[]) =>
-      Promise.all(statements.map((item) => item.run())),
+    batch,
     getBookmark: () => 'test-bookmark',
   } as unknown as D1DatabaseSession;
   return {
     prepare: (sql: string) => new PreparedStatement(database.prepare(sql)),
-    batch: async (statements: BoundStatement[]) =>
-      Promise.all(statements.map((item) => item.run())),
+    batch,
     withSession: () => session,
   } as unknown as D1Database;
 }
@@ -132,11 +142,11 @@ describe('Lookup HMAC reindex processor', () => {
     resetLookupHmacRuntimeKeyCacheForTest();
     core = new DatabaseSync(':memory:');
     lookup = new DatabaseSync(':memory:');
-    lookup.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
+    lookup.exec('PRAGMA foreign_keys = ON;');
+    core.exec('PRAGMA foreign_keys = ON;');
     publication = {
       operationId: 'account-create-operation-1',
       tenantId: 'tenant-a',
@@ -163,37 +173,29 @@ describe('Lookup HMAC reindex processor', () => {
         }),
       ],
     };
-    core.exec(
-      `CREATE TABLE identity_accounts (
-         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, legacy_user_id TEXT NOT NULL,
-         lifecycle_state TEXT NOT NULL, directory_publication_state TEXT NOT NULL,
-         account_route_generation INTEGER NOT NULL, created_at INTEGER NOT NULL
-       );
-       CREATE TABLE account_routing_outbox (
-         outbox_id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, account_id TEXT NOT NULL,
-         event_kind TEXT NOT NULL, route_generation INTEGER NOT NULL, status TEXT NOT NULL,
-         payload_json TEXT NOT NULL
-       );
-       CREATE TABLE passkeys (
-         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-         credential_id TEXT NOT NULL, rp_id TEXT, created_at INTEGER NOT NULL
-       );
-       CREATE TABLE guest_devices (
-         id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, user_id TEXT NOT NULL,
-         resume_credential_hash TEXT NOT NULL, created_at INTEGER NOT NULL, is_active INTEGER NOT NULL
-       );`
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      core.exec(sql);
+    }
+    core.exec('PRAGMA foreign_keys = ON;');
     core
       .prepare(
-        `INSERT INTO identity_accounts VALUES (
-           'account:user-a', 'tenant-a', 'user-a', 'active', 'active', 1, ?
+        `INSERT INTO identity_accounts (
+           id, tenant_id, account_type, user_id, lifecycle_state,
+           directory_publication_state, account_route_generation, created_at, updated_at
+         ) VALUES (
+           'account:user-a', 'tenant-a', 'user', 'user-a', 'active', 'active', 1, ?, ?
          )`
       )
-      .run(NOW_MS - 10_000);
+      .run(NOW_MS - 10_000, NOW_MS - 10_000);
     core
       .prepare(
-        `INSERT INTO account_routing_outbox VALUES (
-           'outbox-a', 'tenant-a', 'account:user-a', 'account_created', 1, 'succeeded', ?
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, status, payload_json,
+           created_at, updated_at
+         ) VALUES (
+           'outbox-a', 'tenant-a', 'account_routing', 'account.routing', 'account_created',
+           'account', 'account:user-a', 1, 1, 1, 'succeeded', ?, 1, 1
          )`
       )
       .run(JSON.stringify(publication));
@@ -383,12 +385,20 @@ describe('Lookup HMAC reindex processor', () => {
       NOW_SECONDS,
       NOW_SECONDS
     );
+    const incrementCounter = lookup.prepare(
+      `UPDATE lookup_bucket_counters
+          SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+        WHERE virtual_bucket = ?`
+    );
+    incrementCounter.run(sourceAccountIndex.virtualBucket);
+    incrementCounter.run(sourcePasskeyIndex.virtualBucket);
+    incrementCounter.run(sourceAnonymousIndex.virtualBucket);
     const insertReservation = lookup.prepare(
-      `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version,
-           hmac_key_generation, identifier_blind_digest, account_id,
-           reservation_state, operation_id, committed_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'external_subject', 1, 1, ?, 'account:user-a',
+      `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+           hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+           claim_state, operation_id, committed_at, created_at, updated_at
+         ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, 1, ?, '', 'account:user-a',
            'committed', ?, ?, ?, ?)`
     );
     insertReservation.run(
@@ -409,18 +419,36 @@ describe('Lookup HMAC reindex processor', () => {
     );
     core
       .prepare(
-        `INSERT INTO passkeys (id, tenant_id, user_id, credential_id, rp_id, created_at)
-         VALUES ('passkey-a', 'tenant-a', 'user-a', 'credential-a',
+        `INSERT INTO passkeys (id, tenant_id, user_id, credential_id, public_key, rp_id, created_at)
+         VALUES ('passkey-a', 'tenant-a', 'user-a', 'credential-a', 'public-key-a',
                  'login.example.com', ?)`
       )
       .run(NOW_MS - 5_000);
     core
       .prepare(
-        `INSERT INTO guest_devices (
-           id, tenant_id, user_id, resume_credential_hash, created_at, is_active
-         ) VALUES ('anonymous-a', 'tenant-a', 'user-a', ?, ?, 1)`
+        `INSERT INTO guest_accounts (
+           tenant_id, user_id, account_id, client_id, phase, policy_version,
+           primary_device_id, primary_resume_credential_hash, devices_json, created_at, updated_at
+         ) VALUES (
+           'tenant-a', 'user-a', 'account:user-a', 'client-a', 'active', 'v1',
+           'anonymous-a', ?, ?, ?, ?
+         )`
       )
-      .run('d'.repeat(64), NOW_MS - 4_000);
+      .run(
+        'd'.repeat(64),
+        JSON.stringify([
+          {
+            id: 'anonymous-a',
+            resume_credential_hash: 'd'.repeat(64),
+            created_at: NOW_MS - 4_000,
+            last_used_at: NOW_MS - 4_000,
+            expires_at: null,
+            is_active: 1,
+          },
+        ]),
+        NOW_MS - 4_000,
+        NOW_MS - 4_000
+      );
 
     const checkpoint = vi.fn(async (input) => ({ ...input }));
     const control = {

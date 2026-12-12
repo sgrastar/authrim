@@ -5,7 +5,8 @@
  * What the creation reserved is released and its pending routes disabled, so the address can be
  * reserved again by the person's next sign-up.
  */
-import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { D1Database } from '@cloudflare/workers-types';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -16,7 +17,7 @@ import {
   type Env,
   type LookupBlindIndex,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
@@ -31,6 +32,7 @@ const { prepareUnpublishedAccountDirectoryRemoval } =
   await import('../account-directory-removal-producer');
 const { AccountDirectoryRemovalCoordinator } = await import('../account-directory-removal');
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const TENANT = 'tenant-a';
 const USER = 'user-unpublished';
 const ACCOUNT = `account:${USER}`;
@@ -51,8 +53,22 @@ function d1(db: SQLiteDatabase): D1Database {
       }),
     }),
   });
-  const session = { prepare, getBookmark: () => 'bookmark' };
-  return { prepare, withSession: () => session, batch: async () => [] } as unknown as D1Database;
+  const batch = async (statements: Array<{ run: () => Promise<unknown> }>) => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const statement of statements) {
+        results.push(await statement.run());
+      }
+      db.exec('COMMIT');
+      return results;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  };
+  const session = { prepare, batch, getBookmark: () => 'bookmark' };
+  return { prepare, withSession: () => session, batch } as unknown as D1Database;
 }
 
 let core: ReturnType<typeof openCoreStore>;
@@ -116,22 +132,18 @@ function lookupRoute(index: LookupBlindIndex) {
 
 beforeEach(async () => {
   core = openCoreStore(TENANT);
+  core.db.exec('PRAGMA foreign_keys = ON');
   lookup = new DatabaseSync(':memory:');
-  lookup.exec(
-    renderPortableMigrationSql(
-      readFileSync(
-        new URL('../../../../migrations/lookup/d1/001_0_5_0_lookup_baseline.sql', import.meta.url),
-        'utf8'
-      ),
-      'sqlite'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+    lookup.exec(sql);
+  }
+  lookup.exec('PRAGMA foreign_keys = ON');
   accountIndex = await createLookupBlindIndex('account_id', ACCOUNT, KEY);
   email = await createLookupBlindIndex('email_exact', 'person@example.com', KEY);
   // Written, never published: its account row pending, its creation's publication pending.
   core.db
     .prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          created_at, updated_at, directory_publication_state)
        VALUES (?, ?, 'user', 'active', ?, 1, 1, 'pending')`
     )
@@ -147,10 +159,10 @@ beforeEach(async () => {
   // What the creation reserved and routed in Lookup, never activated.
   lookup
     .prepare(
-      `INSERT INTO lookup_identifier_reservations (virtual_bucket, tenant_id, index_kind,
-         normalization_version, hmac_key_generation, identifier_blind_digest, account_id,
-         reservation_state, operation_id, lease_expires_at, created_at, updated_at)
-       VALUES (?, ?, 'email_exact', ?, ?, ?, ?, 'reserved', 'operation-unpublished', ?, ?, ?)`
+      `INSERT INTO lookup_identifier_claims (claim_kind, virtual_bucket, tenant_id, index_kind,
+         normalization_version, hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, lease_expires_at, created_at, updated_at)
+       VALUES ('reservation', ?, ?, 'email_exact', ?, ?, ?, '', ?, 'reserved', 'operation-unpublished', ?, ?, ?)`
     )
     .run(
       email.virtualBucket,
@@ -193,11 +205,11 @@ describe("an unpublished account's directory removal", () => {
     expect(
       lookup
         .prepare(
-          `SELECT account_id, reservation_state FROM lookup_identifier_reservations
-            WHERE index_kind = 'email_exact'`
+          `SELECT account_id, claim_state FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND index_kind = 'email_exact'`
         )
         .all()
-    ).toEqual([{ account_id: ACCOUNT, reservation_state: 'released' }]);
+    ).toEqual([{ account_id: ACCOUNT, claim_state: 'released' }]);
     expect(
       lookup
         .prepare('SELECT index_kind, lifecycle_state FROM lookup_identifiers ORDER BY index_kind')

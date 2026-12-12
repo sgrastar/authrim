@@ -127,11 +127,19 @@ it('resumes a partial activation only for this operation and plan with a positiv
       "CREATE TABLE tenants(id TEXT PRIMARY KEY,lifecycle_state TEXT);INSERT INTO tenants VALUES('tenant-a','active')"
     );
     coreDb.exec(
-      "CREATE TABLE tenants(id TEXT PRIMARY KEY,lifecycle_state TEXT);INSERT INTO tenants VALUES('tenant-a','provisioning');CREATE TABLE tenant_backup_restore_targets(id TEXT PRIMARY KEY,tenant_id TEXT,operation_id TEXT,resource_id TEXT,plan_digest TEXT,state TEXT)"
+      "CREATE TABLE tenants(id TEXT PRIMARY KEY,lifecycle_state TEXT);INSERT INTO tenants VALUES('tenant-a','provisioning');CREATE TABLE core_snapshot_boundaries(boundary_id TEXT PRIMARY KEY,tenant_id TEXT,boundary_kind TEXT,state TEXT,operation_id TEXT,resource_id TEXT,metadata_json TEXT)"
     );
     coreDb
-      .prepare('INSERT INTO tenant_backup_restore_targets VALUES(?,?,?,?,?,?)')
-      .run('operation-a:core-db', 'tenant-a', 'operation-a', 'core-db', 'a'.repeat(64), 'loading');
+      .prepare('INSERT INTO core_snapshot_boundaries VALUES(?,?,?,?,?,?,?)')
+      .run(
+        'operation-a:core-db',
+        'tenant-a',
+        'restore_target',
+        'loading',
+        'operation-a',
+        'core-db',
+        JSON.stringify({ plan_digest: 'a'.repeat(64) })
+      );
     mocks.resources.mockResolvedValue([
       {
         databaseId: 'core-db',
@@ -154,17 +162,17 @@ it('resumes a partial activation only for this operation and plan with a positiv
     await expect(provider.assertActivationReady(value, 'a'.repeat(64))).rejects.toThrow(
       'restore_target_invalid'
     );
-    coreDb.exec("UPDATE tenant_backup_restore_targets SET state='sealed'");
+    coreDb.exec("UPDATE core_snapshot_boundaries SET state='sealed'");
     await expect(provider.assertActivationReady(value, 'a'.repeat(64))).resolves.toBeUndefined();
     await expect(provider.assertActivationReady(value, 'b'.repeat(64))).rejects.toThrow(
       'restore_target_invalid'
     );
-    coreDb.exec("UPDATE tenant_backup_restore_targets SET operation_id='different'");
+    coreDb.exec("UPDATE core_snapshot_boundaries SET operation_id='different'");
     await expect(provider.assertActivationReady(value, 'a'.repeat(64))).rejects.toThrow(
       'restore_target_invalid'
     );
     coreDb.exec(
-      "UPDATE tenant_backup_restore_targets SET operation_id='operation-a';UPDATE tenants SET lifecycle_state='active'"
+      "UPDATE core_snapshot_boundaries SET operation_id='operation-a';UPDATE tenants SET lifecycle_state='active'"
     );
     await expect(provider.assertActivationReady(value, 'a'.repeat(64))).resolves.toBeUndefined();
     platformDb.exec("UPDATE tenants SET lifecycle_state='provisioning'");
@@ -270,7 +278,7 @@ it.each([
   const target = await provider.resolveTarget(context, resourceId, provisioningId);
   await expect(target.readSeedFingerprint?.(async () => {})).resolves.toBe('c'.repeat(64));
   expect(query).toHaveBeenCalledWith(
-    expect.stringContaining('tenant_backup_restore_plan_inventory_items'),
+    expect.stringContaining('tenant_backup_operation_datasets'),
     ['operation-a', 'tenant-a', `restore-target:operation-a:${resourceId}`]
   );
 });

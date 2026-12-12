@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -10,6 +9,7 @@ import {
   type AccountDirectoryRemovalPublication,
 } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -41,6 +41,10 @@ class BoundStatement {
   }
 
   async run() {
+    return this.executeRun();
+  }
+
+  executeRun() {
     const result = this.statement.run(...this.values);
     return { success: true, results: [], meta: { changes: Number(result.changes) } };
   }
@@ -64,13 +68,31 @@ class SqliteD1 {
     if (constraint !== 'first-primary') throw new Error('primary_session_required');
     return {
       prepare: (sql: string) => new UnboundStatement(sql, this.database),
+      batch: async (statements: unknown[]) => this.batch(statements),
       getBookmark: () => null,
     } as unknown as D1DatabaseSession;
   }
 
   readonly binding = {
+    prepare: (sql: string) => new UnboundStatement(sql, this.database),
+    batch: async (statements: unknown[]) => this.batch(statements),
     withSession: (constraint: string) => this.session(constraint),
   } as unknown as D1Database;
+
+  private async batch(statements: unknown[]) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = statements.map((statement) => {
+        if (!(statement instanceof BoundStatement)) throw new Error('invalid_test_statement');
+        return statement.executeRun();
+      });
+      this.database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 async function removal(scope: 'account' | 'identifier' = 'account') {
@@ -117,21 +139,19 @@ describe('AccountDirectoryRemovalCoordinator', () => {
   beforeEach(() => {
     tenantDatabase = new DatabaseSync(':memory:');
     lookupDatabase = new DatabaseSync(':memory:');
-    tenantDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
+    tenantDatabase.exec('PRAGMA foreign_keys = ON');
     tenantDatabase.exec(
       `INSERT INTO identity_accounts (
          id, tenant_id, account_type, lifecycle_state, created_at, updated_at
        ) VALUES ('account-a', 'tenant-a', 'person', 'active', 1, 1);`
     );
-    lookupDatabase.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookupDatabase.exec(sql);
+    }
+    lookupDatabase.exec('PRAGMA foreign_keys = ON');
     tenant = new SqliteD1(tenantDatabase);
     lookup = new SqliteD1(lookupDatabase);
   });
@@ -153,11 +173,11 @@ describe('AccountDirectoryRemovalCoordinator', () => {
       );
     tenantDatabase
       .prepare(
-        `INSERT INTO account_routing_outbox (
-           outbox_id, tenant_id, account_id, event_kind, route_generation,
-           route_schema_version, hmac_key_generation, payload_json, status,
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
            attempt_count, lease_owner, lease_expires_at, created_at, updated_at
-         ) VALUES (?, 'tenant-a', 'account-a', ?, 1, 1, 1, ?, ?, 1, ?, ?, 1, 1)`
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', ?, 'account', 'account-a', 1, 1, 1, ?, ?, 1, ?, ?, 1, 1)`
       )
       .run(
         accountDirectoryRemovalOutboxId(input.publication.operationId),
@@ -187,14 +207,21 @@ describe('AccountDirectoryRemovalCoordinator', () => {
           index.digest,
           JSON.stringify(input.publication.routeProjection)
         );
+      lookupDatabase
+        .prepare(
+          `UPDATE lookup_bucket_counters
+              SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+            WHERE virtual_bucket = ?`
+        )
+        .run(index.virtualBucket);
       if (index.indexKind !== 'account_id') {
         lookupDatabase
           .prepare(
-            `INSERT INTO lookup_identifier_reservations (
-               virtual_bucket, tenant_id, index_kind, normalization_version,
-               hmac_key_generation, identifier_blind_digest, account_id,
-               reservation_state, operation_id, committed_at, created_at, updated_at
-             ) VALUES (?, 'tenant-a', ?, ?, ?, ?, 'account-a', 'committed',
+            `INSERT INTO lookup_identifier_claims (
+               claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+               hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+               claim_state, operation_id, committed_at, created_at, updated_at
+             ) VALUES ('reservation', ?, 'tenant-a', ?, ?, ?, ?, '', 'account-a', 'committed',
                        'create-a', 1, 1, 1)`
           )
           .run(
@@ -227,9 +254,17 @@ describe('AccountDirectoryRemovalCoordinator', () => {
         .all()
     ).toEqual([{ lifecycle_state: 'disabled', runtime_route_status: 'disabled' }]);
     expect(
-      lookupDatabase.prepare(`SELECT reservation_state FROM lookup_identifier_reservations`).get()
-    ).toEqual({ reservation_state: 'released' });
-    expect(tenantDatabase.prepare(`SELECT status FROM account_routing_outbox`).get()).toEqual({
+      lookupDatabase
+        .prepare(
+          `SELECT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+        )
+        .get()
+    ).toEqual({ claim_state: 'released' });
+    expect(
+      tenantDatabase
+        .prepare(`SELECT status FROM core_event_outbox WHERE outbox_kind = 'account_routing'`)
+        .get()
+    ).toEqual({
       status: 'succeeded',
     });
   });

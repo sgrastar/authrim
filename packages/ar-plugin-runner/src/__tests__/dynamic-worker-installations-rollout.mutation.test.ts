@@ -2,7 +2,6 @@ import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { D1DynamicPluginInstallationStore } from '../dynamic-worker-installations';
 import {
-  artifactIdFor,
   rows,
   seedArtifact,
   seedConfig,
@@ -36,10 +35,10 @@ beforeEach(() => {
 describe('rollout', () => {
   const run = (input: unknown, options: D1Options = {}) => store(options).store.rollout(input);
   const enable = { ...target, enabled: true };
-  const artifactRows = () =>
+  const pinRows = () =>
     rows<Record<string, unknown>>(
       database,
-      'SELECT artifact_id, version_digest, state, activated_at, updated_at FROM plugin_runner_dynamic_worker_artifacts ORDER BY version_digest'
+      "SELECT installation_id, state, pinned_version_digest, pinned_activated_at, updated_at FROM plugin_installations WHERE record_kind = 'installation'"
     );
 
   it('validates its input like configure and refuses a disable', async () => {
@@ -51,7 +50,7 @@ describe('rollout', () => {
     );
   });
 
-  it('moves an enabled installation to the new release, retiring the old artifact', async () => {
+  it('moves an enabled installation to the new release, updating its pin', async () => {
     const id = await enabledTenant('tenant-a');
     seedPlugin(database, { version: VERSION_2 });
     await expect(run(enable)).resolves.toEqual({
@@ -62,68 +61,54 @@ describe('rollout', () => {
       configVersion: 1,
       pinnedVersionDigest: VERSION_2,
     });
-    expect(artifactRows()).toEqual([
+    expect(pinRows()).toEqual([
       {
-        artifact_id: artifactIdFor(id, VERSION_1),
-        version_digest: VERSION_1,
-        state: 'retired',
-        activated_at: null,
+        installation_id: id,
+        state: 'enabled',
+        pinned_version_digest: VERSION_2,
+        pinned_activated_at: NOW,
         updated_at: NOW,
       },
-      {
-        artifact_id: artifactIdFor(id, VERSION_2),
-        version_digest: VERSION_2,
-        state: 'active',
-        activated_at: NOW,
-        updated_at: NOW,
-      },
-    ]);
-    expect(rows(database, 'SELECT state, updated_at FROM plugin_runner_installations')).toEqual([
-      { state: 'enabled', updated_at: NOW },
     ]);
   });
 
-  it('commits the three statements in one batch with ordered binds', async () => {
+  it('commits the pin update in one single-statement batch with ordered binds', async () => {
     const id = await enabledTenant('tenant-a');
     seedPlugin(database, { version: VERSION_2 });
     const { store: s, calls } = store();
     await s.rollout(enable);
     const batch = calls.filter((c) => c.kind === 'batch');
     expect(batch).toHaveLength(1);
-    const guard = [id, 'tenant-a', 'plugin-a', 'enabled'];
     expect(batch[0]?.values).toEqual([
-      NOW,
-      artifactIdFor(id, VERSION_1),
-      id,
-      ...guard,
-      artifactIdFor(id, VERSION_2),
-      id,
-      'plugin-a',
       VERSION_2,
       NOW,
-      NOW,
-      ...guard,
       NOW,
       id,
       'tenant-a',
       'plugin-a',
       'enabled',
+      VERSION_1,
+      'plugin-a',
+      VERSION_2,
     ]);
   });
 
-  it('re-activates a previously retired artifact when the manifest returns to it', async () => {
+  it('re-activates a previous release when the manifest returns to it', async () => {
     await enabledTenant('tenant-a');
     seedPlugin(database, { version: VERSION_2 });
     await run(enable);
     database.exec(
-      `UPDATE plugin_runner_dynamic_worker_manifests SET active_version_digest = '${VERSION_1}'`
+      `UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL;
+       UPDATE plugin_releases
+          SET manifest_state = 'active', manifest_updated_at = 2
+        WHERE plugin_id = 'plugin-a' AND version_digest = '${VERSION_1}';`
     );
     await expect(run(enable)).resolves.toMatchObject({ pinnedVersionDigest: VERSION_1 });
-    expect(artifactRows().map((row) => [row.version_digest, row.state])).toEqual([
-      [VERSION_1, 'active'],
-      [VERSION_2, 'retired'],
+    expect(pinRows()).toMatchObject([
+      { pinned_version_digest: VERSION_1, pinned_activated_at: NOW },
     ]);
-    expect(artifactRows()).toHaveLength(2);
   });
 
   it('is a no-op that reports the pin when the installation is already current', async () => {
@@ -139,14 +124,18 @@ describe('rollout', () => {
       'a blocked installation',
       async () => {
         await enabledTenant('tenant-a');
-        database.exec("UPDATE plugin_runner_installations SET state = 'blocked'");
+        database.exec(
+          "UPDATE plugin_installations SET state = 'blocked' WHERE record_kind = 'installation'"
+        );
       },
     ],
     [
       'another script name',
       async () => {
         await enabledTenant('tenant-a');
-        database.exec("UPDATE plugin_runner_installations SET script_name = 'other'");
+        database.exec(
+          "UPDATE plugin_installations SET script_name = 'other' WHERE record_kind = 'installation'"
+        );
       },
     ],
     [
@@ -160,13 +149,17 @@ describe('rollout', () => {
   });
 
   it.each([
-    ['a staging manifest', "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'"],
-    ['a revoked manifest', "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'"],
+    [
+      'a staging manifest',
+      "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL",
+    ],
+    [
+      'a revoked manifest',
+      "UPDATE plugin_releases SET manifest_state = 'revoked', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL",
+    ],
     [
       'a revoked release',
-      "UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked' WHERE version_digest = '" +
-        VERSION_2 +
-        "'",
+      "UPDATE plugin_releases SET state = 'revoked' WHERE version_digest = '" + VERSION_2 + "'",
     ],
   ])('is unavailable with %s', async (_label, sql) => {
     await enabledTenant('tenant-a');
@@ -177,7 +170,7 @@ describe('rollout', () => {
 
   it('is unavailable when the plugin has no manifest', async () => {
     await enabledTenant('tenant-a');
-    database.exec('DELETE FROM plugin_runner_dynamic_worker_manifests');
+    database.exec('UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL');
     await expect(run(enable)).rejects.toThrow(/^plugin_dynamic_rollout_unavailable$/u);
   });
 
@@ -205,7 +198,7 @@ describe('rollout', () => {
     it('requires the required credential to be configured', async () => {
       await tenant();
       await expect(run(enable)).rejects.toThrow(CREDENTIALS);
-      expect(artifactRows()).toHaveLength(1);
+      expect(pinRows()).toMatchObject([{ pinned_version_digest: VERSION_1 }]);
     });
     it.each([
       ['another host', { host: 'evil.example.com' }],
@@ -224,7 +217,9 @@ describe('rollout', () => {
     });
     it('ignores credentials stored at an older config version', async () => {
       const id = await tenant();
-      database.exec(`UPDATE plugin_runner_installations SET config_version = 2`);
+      database.exec(
+        "UPDATE plugin_installations SET config_version = 2 WHERE record_kind = 'installation'"
+      );
       seedConfig(database, id, 'apiKey', { version: 1 });
       await expect(run(enable)).rejects.toThrow(CREDENTIALS);
     });
@@ -234,24 +229,36 @@ describe('rollout', () => {
       seedConfig(database, id, 'opt', { kind: 'header', name: 'x-opt', host: 'opt.example.com' });
       await expect(run(enable)).resolves.toMatchObject({ pinnedVersionDigest: VERSION_2 });
     });
-    it.each([
-      ['a missing answer', null],
-      ['an unreadable count', { mismatch_count: 'x' }],
-      ['a fractional count', { mismatch_count: 0.5 }],
-    ])('fails closed on %s', async (_label, value) => {
-      await tenant();
-      await expect(
-        run(enable, {
-          intercept: (call) => (call.sql.includes('AS mismatch_count') ? { value } : undefined),
-        })
-      ).rejects.toThrow(CREDENTIALS);
-    });
-    it('reads the mismatch count delivered as a string zero', async () => {
+    it('fails closed when stored encrypted-config rows are empty and succeeds when required slots match', async () => {
       await tenant();
       await expect(
         run(enable, {
           intercept: (call) =>
-            call.sql.includes('AS mismatch_count') ? { value: { mismatch_count: '0' } } : undefined,
+            call.kind === 'all' && call.sql.includes('FROM plugin_encrypted_configs')
+              ? { value: { success: true, results: [], meta: {} } }
+              : undefined,
+        })
+      ).rejects.toThrow(CREDENTIALS);
+
+      await expect(
+        run(enable, {
+          intercept: (call) =>
+            call.kind === 'all' && call.sql.includes('FROM plugin_encrypted_configs')
+              ? {
+                  value: {
+                    success: true,
+                    results: [
+                      {
+                        config_key: 'apiKey',
+                        destination_host: 'api.example.com',
+                        injection_kind: 'bearer',
+                        injection_name: 'Authorization',
+                      },
+                    ],
+                    meta: {},
+                  },
+                }
+              : undefined,
         })
       ).resolves.toMatchObject({ pinnedVersionDigest: VERSION_2 });
     });
@@ -274,9 +281,10 @@ describe('rollout', () => {
       ).resolves.toMatchObject({ pinnedVersionDigest: VERSION_2 });
     });
     it.each([
-      ['a short batch', [ok, ok]],
-      ['a failed statement', [ok, { ...ok, success: false }, ok]],
-      ['an unchanged row', [ok, ok, { ...ok, meta: { changes: 0 } }]],
+      ['an empty batch', []],
+      ['a long batch', [ok, ok]],
+      ['a failed statement', [{ ...ok, success: false }]],
+      ['an unchanged row', [{ ...ok, meta: { changes: 0 } }]],
     ])('reports %s when the pin did not move', async (_label, results) => {
       await arrange();
       await expect(
@@ -311,7 +319,7 @@ describe('rollout', () => {
       await arrange();
       await expect(
         run(enable, {
-          intercept: (call) => (call.kind === 'batch' ? { value: [ok, ok, ok] } : undefined),
+          intercept: (call) => (call.kind === 'batch' ? { value: [ok] } : undefined),
         })
       ).rejects.toThrow(/^plugin_dynamic_rollout_reflection_invalid$/u);
     });
@@ -332,9 +340,12 @@ describe('rollout keeps the tenant choice', () => {
       configVersion: 1,
       pinnedVersionDigest: VERSION_2,
     });
-    expect(rows(database, 'SELECT state, updated_at FROM plugin_runner_installations')).toEqual([
-      { state: 'disabled', updated_at: NOW },
-    ]);
+    expect(
+      rows(
+        database,
+        "SELECT state, updated_at FROM plugin_installations WHERE record_kind = 'installation'"
+      )
+    ).toEqual([{ state: 'disabled', updated_at: NOW }]);
   });
   it('reports a disabled installation that is already current as disabled', async () => {
     const id = await seedInstallation(database, { state: 'disabled' });
@@ -360,7 +371,9 @@ describe('rollout racing a disable', () => {
       store({
         intercept: (call) => {
           if (call.kind === 'batch') {
-            database.exec("UPDATE plugin_runner_installations SET state = 'disabled'");
+            database.exec(
+              "UPDATE plugin_installations SET state = 'disabled' WHERE record_kind = 'installation'"
+            );
           }
           return undefined;
         },
@@ -369,18 +382,15 @@ describe('rollout racing a disable', () => {
     expect(
       rows(
         database,
-        'SELECT artifact_id, version_digest, state, activated_at FROM plugin_runner_dynamic_worker_artifacts'
+        "SELECT installation_id, state, pinned_version_digest, pinned_activated_at FROM plugin_installations WHERE record_kind = 'installation'"
       )
     ).toEqual([
       {
-        artifact_id: artifactIdFor(id, VERSION_1),
-        version_digest: VERSION_1,
-        state: 'active',
-        activated_at: 1,
+        installation_id: id,
+        state: 'disabled',
+        pinned_version_digest: VERSION_1,
+        pinned_activated_at: 1,
       },
-    ]);
-    expect(rows(database, 'SELECT state FROM plugin_runner_installations')).toEqual([
-      { state: 'disabled' },
     ]);
   });
   it('keeps the old pin when a disabled installation is enabled after it was read', async () => {
@@ -391,17 +401,19 @@ describe('rollout racing a disable', () => {
       store({
         intercept: (call) => {
           if (call.kind === 'batch') {
-            database.exec("UPDATE plugin_runner_installations SET state = 'enabled'");
+            database.exec(
+              "UPDATE plugin_installations SET state = 'enabled' WHERE record_kind = 'installation'"
+            );
           }
           return undefined;
         },
       }).store.rollout(enable)
     ).rejects.toThrow();
     expect(
-      rows<{ version_digest: string }>(
+      rows<{ pinned_version_digest: string }>(
         database,
-        "SELECT version_digest FROM plugin_runner_dynamic_worker_artifacts WHERE state = 'active'"
+        "SELECT pinned_version_digest FROM plugin_installations WHERE record_kind = 'installation'"
       )
-    ).toEqual([{ version_digest: VERSION_1 }]);
+    ).toEqual([{ pinned_version_digest: VERSION_1 }]);
   });
 });

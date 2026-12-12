@@ -106,7 +106,7 @@ export async function setUserLifecycleState(
        LEFT JOIN identity_subjects subject
          ON subject.id = account.primary_subject_id
         AND subject.tenant_id = account.tenant_id
-      WHERE account.legacy_user_id = ? AND account.tenant_id = ?`,
+      WHERE account.user_id = ? AND account.tenant_id = ?`,
     [userId, tenantId]
   );
 

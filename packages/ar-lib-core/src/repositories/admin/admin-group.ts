@@ -79,7 +79,9 @@ export interface AdminGroupGrantSnapshot {
 export type AdminGroupAddResult = 'added' | 'exists' | 'changed';
 
 function isUniqueViolation(error: unknown): boolean {
-  return /UNIQUE constraint failed/iu.test(error instanceof Error ? error.message : String(error));
+  return /UNIQUE constraint failed|duplicate key value violates unique constraint/iu.test(
+    error instanceof Error ? error.message : String(error)
+  );
 }
 
 function toGroup(row: Record<string, unknown>): AdminGroup {
@@ -115,69 +117,128 @@ function toGrant(row: Record<string, unknown>): AdminGroupRoleGrant {
   };
 }
 
+export interface AdminInvitationGroupEntry {
+  id: string;
+  admin_group_id: string;
+  group_display_name?: string;
+  group_revision: number;
+  created_at?: number;
+}
+
 /**
- * Raises a group's revision when the statement just before it in the same batch changed a row:
- * its grants changed. `changes()` is that statement's row count (statements of a batch run in
- * order on one connection), so a refused or superseded change leaves the revision, and the
- * invitations and checks bound to it, as it was.
+ * Parses `admin_invitations.groups_json` safely into normalized group entries.
  */
-function bumpRevisionIfChanged(tenantId: string, groupId: string, now: number): PreparedStatement {
-  return {
-    sql: `UPDATE admin_groups SET revision = revision + 1, updated_at = ?
-           WHERE id = ? AND tenant_id = ? AND changes() > 0`,
-    params: [now, groupId, tenantId],
-  };
+export function parseAdminInvitationGroupsJson(raw: unknown): AdminInvitationGroupEntry[] {
+  if (typeof raw !== 'string' || raw.length === 0) {
+    return [];
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is Record<string, unknown> =>
+          item !== null &&
+          typeof item === 'object' &&
+          typeof (item as Record<string, unknown>).id === 'string' &&
+          typeof (item as Record<string, unknown>).admin_group_id === 'string'
+      )
+      .map((item) => ({
+        id: String(item.id),
+        admin_group_id: String(item.admin_group_id),
+        ...(typeof item.group_display_name === 'string'
+          ? { group_display_name: item.group_display_name }
+          : {}),
+        group_revision: Number(item.group_revision ?? 1),
+        ...(item.created_at !== undefined ? { created_at: Number(item.created_at) } : {}),
+      }));
+  } catch {
+    return [];
+  }
 }
 
 /**
  * On an invitation's enrolment, the statement that adds the new admin to the groups the invitation
- * names, each only while its grants are still the version the inviter was judged against (a group
- * changed since, or gone, is left out). For the enrolment batch, after the admin's row is written
- * and while the invitation is still pending.
+ * names (`groups_json` entries), each only while its grants are still the version the inviter was
+ * judged against (a group changed since, or gone, is left out). Uses an ANSI inline `UNION ALL`
+ * derived table (no `json_each`) so D1/SQLite and PostgreSQL execute identically.
  */
-export function adminInvitationGroupJoin(invitationId: string, now: number): PreparedStatement {
+export function adminInvitationGroupJoin(
+  invitationId: string,
+  now: number,
+  groups: readonly AdminInvitationGroupEntry[] = []
+): PreparedStatement {
+  if (groups.length === 0) {
+    return {
+      sql: `INSERT INTO admin_group_members (
+              id, tenant_id, admin_group_id, member_type, admin_user_id, added_by, created_at
+            )
+            SELECT 'invitation:none', tenant_id, id, 'admin_user', admin_user_id, created_by, ?
+              FROM admin_invitations
+             WHERE id = ? AND 1 = 0`,
+      params: [now, invitationId],
+    };
+  }
+  const inlineRows = groups
+    .map(
+      () =>
+        'SELECT CAST(? AS TEXT) AS id, CAST(? AS TEXT) AS admin_group_id, CAST(? AS BIGINT) AS group_revision'
+    )
+    .join(' UNION ALL ');
+  const inlineParams = groups.flatMap((group) => [
+    group.id,
+    group.admin_group_id,
+    Number(group.group_revision),
+  ]);
   return {
     sql: `INSERT INTO admin_group_members (
             id, tenant_id, admin_group_id, member_type, admin_user_id, added_by, created_at
           )
-          SELECT 'invitation:' || ig.id, ig.tenant_id, ig.admin_group_id, 'admin_user',
+          SELECT 'invitation:' || ig.id, i.tenant_id, ig.admin_group_id, 'admin_user',
                  i.admin_user_id, i.created_by, ?
-            FROM admin_invitation_groups ig
-            JOIN admin_invitations i
-              ON i.id = ig.invitation_id AND i.tenant_id = ig.tenant_id
+            FROM (${inlineRows}) ig
+            JOIN admin_invitations i ON i.id = ?
             JOIN admin_groups grp
-              ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
+              ON grp.id = ig.admin_group_id AND grp.tenant_id = i.tenant_id
              AND grp.revision = ig.group_revision
-           WHERE ig.invitation_id = ? AND i.status = 'pending'`,
-    params: [now, invitationId],
+           WHERE i.status = 'pending'`,
+    params: [now, ...inlineParams, invitationId],
   };
 }
 
 /**
  * For the enrolment batch, before `adminInvitationGroupJoin`: fails the whole batch (a NOT NULL
- * violation, so D1 rolls it back) when one of `expectedJoined` no longer has the version the
- * invitation was judged against, or is gone. The enrolment's audit says which groups are joined;
- * this keeps it true when a group changes between that read and the write (the enrolment is then
- * refused and can be retried). Null when no group is expected to be joined.
+ * violation, so D1/PostgreSQL roll it back) when one of `expectedJoined` no longer has the version
+ * the invitation was judged against, or is gone. Null when no group is expected to be joined.
  */
 export function adminInvitationGroupJoinCheck(
   invitationId: string,
-  expectedJoined: readonly string[]
+  expectedJoined: readonly AdminInvitationGroupEntry[]
 ): PreparedStatement | null {
   if (expectedJoined.length === 0) return null;
+  const inlineRows = expectedJoined
+    .map(
+      () =>
+        'SELECT CAST(? AS TEXT) AS id, CAST(? AS TEXT) AS admin_group_id, CAST(? AS BIGINT) AS group_revision'
+    )
+    .join(' UNION ALL ');
+  const inlineParams = expectedJoined.flatMap((group) => [
+    group.id,
+    group.admin_group_id,
+    Number(group.group_revision),
+  ]);
   return {
     sql: `INSERT INTO admin_group_members (
             id, tenant_id, admin_group_id, member_type, admin_user_id, added_by, created_at
           )
-          SELECT 'invitation-conflict:' || ig.id, ig.tenant_id, ig.admin_group_id, 'admin_user',
+          SELECT 'invitation-conflict:' || ig.id, i.tenant_id, ig.admin_group_id, 'admin_user',
                  NULL, NULL, 0
-            FROM admin_invitation_groups ig
+            FROM (${inlineRows}) ig
+            JOIN admin_invitations i ON i.id = ?
             LEFT JOIN admin_groups grp
-              ON grp.id = ig.admin_group_id AND grp.tenant_id = ig.tenant_id
-           WHERE ig.invitation_id = ?
-             AND ig.admin_group_id IN (${expectedJoined.map(() => '?').join(', ')})
-             AND (grp.id IS NULL OR grp.revision <> ig.group_revision)`,
-    params: [invitationId, ...expectedJoined],
+              ON grp.id = ig.admin_group_id AND grp.tenant_id = i.tenant_id
+           WHERE (grp.id IS NULL OR grp.revision <> ig.group_revision)`,
+    params: [...inlineParams, invitationId],
   };
 }
 
@@ -539,19 +600,30 @@ export class AdminGroupRepository {
     const condition = guardClause(guard);
     // Only from the expiry the change was judged against (longer or shorter is decided from
     // it); a concurrent change makes this one ask again.
+    const expiryMatch =
+      previousExpiresAt === null ? 'AND expires_at IS NULL' : 'AND expires_at = ?';
     const target = `FROM admin_group_role_grants
-               WHERE id = ? AND admin_group_id = ? AND tenant_id = ? AND expires_at IS ?${condition.sql}`;
-    const targetParams = [grantId, groupId, this.tenantId, previousExpiresAt, ...condition.params];
-    const [updated] = await this.adapter.batch([
+               WHERE id = ? AND admin_group_id = ? AND tenant_id = ? ${expiryMatch}${condition.sql}`;
+    const targetParams = [
+      grantId,
+      groupId,
+      this.tenantId,
+      ...(previousExpiresAt === null ? [] : [previousExpiresAt]),
+      ...condition.params,
+    ];
+    const [, updated] = await this.adapter.batch([
+      {
+        // Bump revision first while the guarded target grant still matches; the WriteGuard
+        // queries effective role assignments (never `admin_groups.revision`), avoiding SQLite `changes()`.
+        sql: `UPDATE admin_groups SET revision = revision + 1, updated_at = ?
+               WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 ${target})`,
+        params: [now, groupId, this.tenantId, ...targetParams],
+      },
       {
         sql: `UPDATE admin_group_role_grants SET expires_at = ?, updated_at = ?
                WHERE id IN (SELECT id ${target})`,
         params: [expiresAt, now, ...targetParams],
       },
-      // The revision goes up only when the change just before it went in (`changes()` is the
-      // row count of the previous statement of this batch), so a refused or superseded change
-      // leaves it as it was.
-      bumpRevisionIfChanged(this.tenantId, groupId, now),
     ]);
     return (updated?.rowsAffected ?? 0) > 0;
   }
@@ -563,12 +635,16 @@ export class AdminGroupRepository {
     const target = `FROM admin_group_role_grants
                WHERE id = ? AND admin_group_id = ? AND tenant_id = ?${condition.sql}`;
     const targetParams = [grantId, groupId, this.tenantId, ...condition.params];
-    const [removed] = await this.adapter.batch([
+    const [, removed] = await this.adapter.batch([
+      {
+        sql: `UPDATE admin_groups SET revision = revision + 1, updated_at = ?
+               WHERE id = ? AND tenant_id = ? AND EXISTS (SELECT 1 ${target})`,
+        params: [now, groupId, this.tenantId, ...targetParams],
+      },
       {
         sql: `DELETE FROM admin_group_role_grants WHERE id IN (SELECT id ${target})`,
         params: targetParams,
       },
-      bumpRevisionIfChanged(this.tenantId, groupId, now),
     ]);
     return (removed?.rowsAffected ?? 0) > 0;
   }

@@ -13,14 +13,13 @@ beforeEach(() => {
 });
 afterEach(() => database.close());
 
-const count = (table: string) =>
-  (database.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+const count = (sql: string) => (database.prepare(sql).get() as { n: number }).n;
 
 describe('prepare without resources', () => {
   it('reports not_required without creating any operation', async () => {
     const result = await service.prepare('test', INPUT);
     expect(result).toMatchObject({ operationId: null, readiness: 'not_required', enabled: true });
-    expect(count('control_operations')).toBe(1);
+    expect(count('SELECT COUNT(*) AS n FROM control_operations')).toBe(1);
   });
 
   it('refuses to prepare a disabled installation', async () => {
@@ -39,7 +38,8 @@ describe('prepare with a managed d1 resource', () => {
     expect(prepared.operationId).toMatch(/^op_plugin_resources_[a-f0-9]{32}$/u);
     const operation = database
       .prepare(
-        `SELECT status, requested_by_type, requested_by_id, attempt_count, created_at, updated_at, idempotency_key
+        `SELECT status, requested_by_type, requested_by_id, attempt_count, created_at, updated_at,
+                idempotency_key, release_pins_json
            FROM control_operations WHERE operation_id = ?`
       )
       .get(prepared.operationId) as Record<string, unknown>;
@@ -54,8 +54,10 @@ describe('prepare with a managed d1 resource', () => {
     expect(String(operation.idempotency_key)).toMatch(/^plugin-resources:[a-f0-9]{64}$/u);
     const steps = database
       .prepare(
-        `SELECT step_key, display_order, status FROM control_operation_steps
-          WHERE operation_id = ? ORDER BY display_order`
+        `SELECT target_key AS step_key, display_order, status
+           FROM control_operation_targets
+          WHERE operation_id = ? AND target_kind = 'step'
+          ORDER BY display_order`
       )
       .all(prepared.operationId) as { step_key: string; display_order: number; status: string }[];
     expect(steps.map((step) => [step.display_order, step.status])).toEqual([
@@ -66,20 +68,21 @@ describe('prepare with a managed d1 resource', () => {
     expect(
       steps.map((step) => step.step_key.replace(/plugin_resource_[a-f0-9]{20}/u, 'P'))
     ).toEqual(['P_provider', 'P_migration', 'P_binding']);
-    expect(
-      database
-        .prepare(
-          `SELECT stream_id, release_id, manifest_digest FROM control_operation_release_pins`
-        )
-        .all()
-    ).toEqual([
-      { stream_id: 'plugin/plugin-a/state', release_id: '0.4.0', manifest_digest: 'f'.repeat(64) },
+    expect(JSON.parse(String(operation.release_pins_json))).toEqual([
+      {
+        streamId: 'plugin/plugin-a/state',
+        releaseId: '0.4.0',
+        manifestDigest: 'f'.repeat(64),
+        pinnedAt: 1_800_000_000,
+      },
     ]);
     expect(
       database
         .prepare(
-          `SELECT status, lifecycle_mode, lifecycle_generation, resource_kind, binding_name, resource_scope
-             FROM control_plugin_desired_resources`
+          `SELECT provisioning_state AS status, lifecycle_mode, lifecycle_generation,
+                  resource_kind, binding_name, resource_scope
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
         )
         .all()
     ).toEqual([
@@ -94,7 +97,11 @@ describe('prepare with a managed d1 resource', () => {
     ]);
     expect(
       database
-        .prepare(`SELECT state, updated_at FROM control_plugin_resource_migration_state`)
+        .prepare(
+          `SELECT migration_state AS state, updated_at
+             FROM control_resources
+            WHERE resource_class = 'plugin'`
+        )
         .all()
     ).toEqual([{ state: 'requested', updated_at: 1_800_000_000 }]);
   });
@@ -103,11 +110,13 @@ describe('prepare with a managed d1 resource', () => {
     const first = await service.prepare('test', INPUT);
     const again = await service.prepare('test', INPUT);
     expect(again).toEqual(first);
-    expect(count('control_operations')).toBe(3);
+    expect(count('SELECT COUNT(*) AS n FROM control_operations')).toBe(3);
     const setStatus = (status: string) =>
       database
         .prepare(
-          `UPDATE control_plugin_desired_resources SET status = ?, provider_resource_id = 'db-1', provider_name = 'name-1'`
+          `UPDATE control_resources
+              SET provisioning_state = ?, provider_resource_id = 'db-1', provider_name = 'name-1'
+            WHERE resource_class = 'plugin'`
         )
         .run(status);
     for (const [status, readiness] of [
@@ -135,20 +144,33 @@ describe('prepare with a managed d1 resource', () => {
     const installation = (await service.plan('test', INPUT)).installationId;
     database
       .prepare(
-        `INSERT INTO control_plugin_resource_cleanup_operations (
-           operation_id, environment_id, plugin_installation_id, tenant_id, plugin_id,
-           source_operation_id, lifecycle_generation, reason, state, created_at, updated_at
-         ) VALUES ('cleanup-op', 'test', ?, 'tenant-a', 'plugin-a', 'manifest-op', 1, 'uninstall',
-           'requested', 1, 1)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, subject_id,
+           status, payload_json, created_at, updated_at
+         ) VALUES ('cleanup-op', 'plugin_cleanup', 'plugin_cleanup', 'test', ?, 'requested', ?, 1, 1)`
       )
-      .run(installation);
+      .run(
+        installation,
+        JSON.stringify({
+          tenantId: 'tenant-a',
+          pluginId: 'plugin-a',
+          sourceOperationId: 'manifest-op',
+          cleanupGeneration: 1,
+          reason: 'uninstall',
+          deleteManagedResources: true,
+        })
+      );
     await expect(service.prepare('test', INPUT)).resolves.toMatchObject({
       operationId: 'cleanup-op',
       readiness: 'blocked',
     });
-    expect(count('control_plugin_desired_resources')).toBe(0);
+    expect(
+      count("SELECT COUNT(*) AS n FROM control_resources WHERE resource_class = 'plugin'")
+    ).toBe(0);
     database
-      .prepare(`UPDATE control_plugin_resource_cleanup_operations SET state = 'blocked'`)
+      .prepare(
+        `UPDATE control_operation_targets SET status = 'blocked' WHERE target_kind = 'plugin_cleanup'`
+      )
       .run();
     await expect(service.prepare('test', INPUT)).resolves.toMatchObject({ readiness: 'blocked' });
   });
@@ -163,17 +185,29 @@ describe('prepare with a managed d1 resource', () => {
     `);
     database
       .prepare(
-        `INSERT INTO control_plugin_resource_cleanup_operations (
-           operation_id, environment_id, plugin_installation_id, tenant_id, plugin_id,
-           source_operation_id, lifecycle_generation, reason, state, drain_not_before,
-           created_at, updated_at, completed_at
-         ) VALUES ('cleanup-op', 'test', ?, 'tenant-a', 'plugin-a', 'manifest-op', 4, 'uninstall',
-           'succeeded', 1, 1, 1, 1)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, subject_id,
+           status, not_before_at, payload_json, created_at, updated_at, completed_at
+         ) VALUES ('cleanup-op', 'plugin_cleanup', 'plugin_cleanup', 'test', ?, 'completed', 1, ?, 1, 1, 1)`
       )
-      .run(installation);
+      .run(
+        installation,
+        JSON.stringify({
+          tenantId: 'tenant-a',
+          pluginId: 'plugin-a',
+          sourceOperationId: 'manifest-op',
+          cleanupGeneration: 4,
+          reason: 'uninstall',
+          deleteManagedResources: true,
+        })
+      );
     await service.prepare('test', INPUT);
     expect(
-      database.prepare(`SELECT lifecycle_generation FROM control_plugin_desired_resources`).all()
+      database
+        .prepare(
+          `SELECT lifecycle_generation FROM control_resources WHERE resource_class = 'plugin'`
+        )
+        .all()
     ).toEqual([{ lifecycle_generation: 5 }]);
   });
 
@@ -182,18 +216,20 @@ describe('prepare with a managed d1 resource', () => {
     await expect(service.prepare('test', INPUT)).rejects.toThrow(
       /^control_plugin_migration_release_unavailable$/u
     );
-    expect(count('control_plugin_desired_resources')).toBe(0);
+    expect(
+      count("SELECT COUNT(*) AS n FROM control_resources WHERE resource_class = 'plugin'")
+    ).toBe(0);
   });
 
   it.each([
     [
       'a changed desired spec',
-      `UPDATE control_plugin_desired_resources SET desired_spec_json = '{}'`,
+      `UPDATE control_resources SET desired_spec_json = '{}' WHERE resource_class = 'plugin'`,
       'control_plugin_resource_immutable',
     ],
     [
       'a changed lifecycle mode',
-      `UPDATE control_plugin_desired_resources SET lifecycle_mode = 'existing', provider_resource_id = 'x', provider_name = 'y'`,
+      `UPDATE control_resources SET lifecycle_mode = 'existing', provider_resource_id = 'x', provider_name = 'y' WHERE resource_class = 'plugin'`,
       'control_plugin_resource_immutable',
     ],
   ])('refuses to re-prepare after %s', async (_name, sql, code) => {
@@ -206,15 +242,21 @@ describe('prepare with a managed d1 resource', () => {
     await service.prepare('test', INPUT);
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id, tenant_id,
-           resource_scope, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status,
-           updated_at, lifecycle_generation)
-         SELECT 'extra-id', environment_id, operation_id, plugin_installation_id, tenant_id,
-           resource_scope, resource_kind, 'other-resource', 'OTHER_BINDING', lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status,
-           updated_at, lifecycle_generation FROM control_plugin_desired_resources LIMIT 1`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_resource_id, provider_name, created_at, updated_at
+         )
+         SELECT 'extra-id', environment_id, 'plugin', resource_kind, resource_scope,
+           'other-resource', tenant_id, plugin_installation_id, 'OTHER_BINDING', 'other-det-name',
+           ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_resource_id, provider_name, created_at, updated_at
+          FROM control_resources
+         WHERE resource_class = 'plugin'
+         LIMIT 1`
       )
       .run();
     await expect(service.prepare('test', INPUT)).rejects.toThrow(
@@ -226,15 +268,21 @@ describe('prepare with a managed d1 resource', () => {
     await service.prepare('test', INPUT);
     database
       .prepare(
-        `INSERT INTO control_plugin_desired_resources (
-           plugin_resource_id, environment_id, operation_id, plugin_installation_id, tenant_id,
-           resource_scope, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status,
-           updated_at, lifecycle_generation)
-         SELECT 'extra-id', environment_id, operation_id, plugin_installation_id, tenant_id,
-           resource_scope, resource_kind, 'other-resource', 'OTHER_BINDING', lifecycle_mode,
-           provider_resource_id, provider_name, injection_policy_json, desired_spec_json, status,
-           updated_at, 7 FROM control_plugin_desired_resources LIMIT 1`
+        `INSERT INTO control_resources (
+           resource_id, environment_id, resource_class, resource_kind, resource_scope,
+           logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+           ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_resource_id, provider_name, created_at, updated_at
+         )
+         SELECT 'extra-id', environment_id, 'plugin', resource_kind, resource_scope,
+           'other-resource', tenant_id, plugin_installation_id, 'OTHER_BINDING', 'other-det-name',
+           ownership_fingerprint, lifecycle_mode, 7, desired_state,
+           provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+           provider_resource_id, provider_name, created_at, updated_at
+          FROM control_resources
+         WHERE resource_class = 'plugin'
+         LIMIT 1`
       )
       .run();
     await expect(service.prepare('test', INPUT)).rejects.toThrow(
@@ -250,7 +298,11 @@ describe('prepare with a managed d1 resource', () => {
         requested_by_type, attempt_count, created_at, updated_at
       ) VALUES ('other-op', 'test', 'provision_plugin_resources', 'other-key', 'queued', 'admin', 0, 1, 1);
     `);
-    database.prepare(`UPDATE control_plugin_desired_resources SET operation_id = 'other-op'`).run();
+    database
+      .prepare(
+        `UPDATE control_resources SET origin_operation_id = 'other-op' WHERE resource_class = 'plugin'`
+      )
+      .run();
     await expect(service.prepare('test', INPUT)).resolves.toMatchObject({
       operationId: 'other-op',
     });

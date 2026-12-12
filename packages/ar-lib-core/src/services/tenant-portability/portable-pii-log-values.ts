@@ -25,6 +25,11 @@ interface PortableValues {
 
 export type PortablePiiLogValues =
   | {
+      mode: 'not_applicable';
+      tenantId: string;
+      logId: string;
+    }
+  | {
       mode: 'external';
       tenantId: string;
       logId: string;
@@ -63,8 +68,11 @@ function text(row: PortableSqliteRow, column: string, nullable = false): string 
 
 function affectedFields(row: PortableSqliteRow): string[] {
   let parsed: unknown;
+  const fieldColumn = Object.prototype.hasOwnProperty.call(row, 'affected_fields_json')
+    ? 'affected_fields_json'
+    : 'affected_fields';
   try {
-    parsed = JSON.parse(text(row, 'affected_fields') ?? invalid());
+    parsed = JSON.parse(text(row, fieldColumn) ?? invalid());
   } catch {
     return invalid();
   }
@@ -76,6 +84,12 @@ function affectedFields(row: PortableSqliteRow): string[] {
   )
     invalid();
   return parsed as string[];
+}
+
+function catalogRefColumnName(row: PortableSqliteRow): 'values_catalog_ref' | 'values_r2_key' {
+  return Object.prototype.hasOwnProperty.call(row, 'values_catalog_ref')
+    ? 'values_catalog_ref'
+    : 'values_r2_key';
 }
 
 function checkedPlaintext(value: string): string {
@@ -130,9 +144,16 @@ async function targetIv(
 export function portablePiiLogValues(row: PortableSqliteRow): PortablePiiLogValues {
   const tenantId = text(row, 'tenant_id') ?? invalid();
   const logId = text(row, 'id') ?? invalid();
+  if (Object.prototype.hasOwnProperty.call(row, 'event_kind')) {
+    const eventKind = text(row, 'event_kind');
+    if (eventKind === 'identifier_replacement') {
+      return { mode: 'not_applicable', tenantId, logId };
+    }
+    if (eventKind !== 'pii_change') invalid();
+  }
   const fields = affectedFields(row);
   const values = text(row, VALUES_FIELD, true);
-  const catalogReference = text(row, 'values_r2_key', true);
+  const catalogReference = text(row, catalogRefColumnName(row), true);
   const sourceKeyId = text(row, KEY_ID_FIELD) ?? invalid();
   text(row, IV_FIELD);
   if ((values === null) === (catalogReference === null)) invalid();
@@ -182,9 +203,17 @@ export async function exportPortablePiiLogValuesRow(
   const row = { ...parseRow(rowJson) } as Record<string, readonly [string, string | null]>;
   const tenantId = text(row, 'tenant_id') ?? invalid();
   text(row, 'id');
+  if (Object.prototype.hasOwnProperty.call(row, 'event_kind')) {
+    const eventKind = text(row, 'event_kind');
+    if (eventKind === 'identifier_replacement') {
+      return JSON.stringify(row);
+    }
+    if (eventKind !== 'pii_change') invalid();
+  }
   const fields = affectedFields(row);
   const values = text(row, VALUES_FIELD, true);
-  const catalogReference = text(row, 'values_r2_key', true);
+  const refColumn = catalogRefColumnName(row);
+  const catalogReference = text(row, refColumn, true);
   const keyId = text(row, KEY_ID_FIELD) ?? invalid();
   const iv = text(row, IV_FIELD) ?? invalid();
   if ((values === null) === (catalogReference === null)) invalid();
@@ -228,7 +257,7 @@ export async function exportPortablePiiLogValuesRow(
         value: plaintext,
       } satisfies PortableValues),
     ];
-    row.values_r2_key = ['null', null];
+    row[refColumn] = ['null', null];
     return JSON.stringify(row);
   } catch {
     return invalid();
@@ -292,6 +321,7 @@ async function apply(input: {
   targetKeyVersion: number;
 }): Promise<'external' | 'inline'> {
   const portable = portablePiiLogValues(parseRow(input.rowJson));
+  if (portable.mode === 'not_applicable') return 'external';
   if (portable.mode === 'external') return 'external';
   if (!input.targetKey) invalid();
   const targetKey = input.targetKey;

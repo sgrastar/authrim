@@ -234,23 +234,24 @@ postgresIt(
         const objects = await admin.query<{ table_name: string }>(
           `SELECT table_name FROM information_schema.tables WHERE table_schema='public'
             AND table_name=ANY($1::text[]) ORDER BY table_name`,
-          [['admin_users', 'admin_sessions', 'admin_passkeys', 'users_core']]
+          [['admin_users', 'admin_sessions', 'admin_credentials', 'users_core']]
         );
         expect(objects.rows.map((row) => row.table_name)).toEqual([
-          'admin_passkeys',
+          'admin_credentials',
           'admin_sessions',
           'admin_users',
         ]);
         expect(
           (await admin.query('SELECT family FROM authrim_aws_schema_initialization')).rows
         ).toEqual([{ family: 'admin' }]);
-        // Seed one admin and passkey as the owner, as the data carry step would.
+        // Seed one admin and primary passkey credential as the owner, as the data carry step would.
         await admin.query(
           `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u1', 'a@example.test', 1, 1)`
         );
         await admin.query(
-          `INSERT INTO admin_passkeys (id, admin_user_id, credential_id, public_key, created_at)
-           VALUES ('p1', 'u1', 'cred-1', 'key', 1)`
+          `INSERT INTO admin_credentials (
+             id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+           ) VALUES ('p1', 'u1', 'primary_passkey', 'active', 'cred-1', 'key', 1, 1)`
         );
       } finally {
         await admin.end();
@@ -278,8 +279,11 @@ postgresIt(
         );
         await runtime.query(`UPDATE admin_sessions SET last_activity_at = 2 WHERE id = 's1'`);
         await runtime.query(
-          `UPDATE admin_passkeys SET counter = 5, last_used_at = 2 WHERE id = 'p1' AND counter < 5`
+          `UPDATE admin_credentials SET counter = 5, last_used_at = 2 WHERE id = 'p1' AND counter < 5`
         );
+        await expect(
+          runtime.query(`UPDATE admin_credentials SET updated_at = 2 WHERE id = 'p1'`)
+        ).rejects.toThrow(refused);
         await expect(
           runtime.query(`UPDATE admin_sessions SET expires_at = 1 WHERE id = 's1'`)
         ).rejects.toThrow(refused);
@@ -289,9 +293,9 @@ postgresIt(
             `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u2', 'b@example.test', 1, 1)`
           )
         ).rejects.toThrow(refused);
-        await expect(runtime.query(`DELETE FROM admin_passkeys WHERE id = 'p1'`)).rejects.toThrow(
-          refused
-        );
+        await expect(
+          runtime.query(`DELETE FROM admin_credentials WHERE id = 'p1'`)
+        ).rejects.toThrow(refused);
         await expect(runtime.query('CREATE TABLE runtime_probe (id text)')).rejects.toThrow(
           refused
         );

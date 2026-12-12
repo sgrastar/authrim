@@ -33,9 +33,7 @@ beforeEach(async () => {
 describe('D1 resource authorization', () => {
   it('authorizes against exactly the active row of this installation', async () => {
     await expect(d1().all('SELECT 1 AS one')).resolves.toEqual({ results: [{ one: 1 }] });
-    const query = world.calls.find((call) =>
-      call.sql.includes('FROM plugin_runner_dynamic_worker_resources')
-    );
+    const query = world.calls.find((call) => call.sql.includes('FROM plugin_resources'));
     expect(query?.values).toEqual([
       props.installationId,
       props.tenantId,
@@ -75,9 +73,10 @@ describe('D1 resource authorization', () => {
     ['access', { access_mode: 'read_only' }],
     ['fingerprint', { ownership_fingerprint: 'f'.repeat(64) }],
   ])('denies a stored row that disagrees about the %s', async (_label, patch) => {
-    const real = world.runner
-      .prepare('SELECT * FROM plugin_runner_dynamic_worker_resources')
-      .get() as Record<string, unknown>;
+    const real = world.runner.prepare('SELECT * FROM plugin_resources').get() as Record<
+      string,
+      unknown
+    >;
     world = createResourceWorld({
       intercept: (call) => (call.kind === 'first' ? { value: { ...real, ...patch } } : undefined),
     });
@@ -85,7 +84,7 @@ describe('D1 resource authorization', () => {
   });
 
   it('denies a disabled resource', async () => {
-    world.runner.exec("UPDATE plugin_runner_dynamic_worker_resources SET state = 'disabled'");
+    world.runner.exec("UPDATE plugin_resources SET state = 'disabled'");
     await expect(d1().all('SELECT 1')).rejects.toThrow(DENIED);
   });
 

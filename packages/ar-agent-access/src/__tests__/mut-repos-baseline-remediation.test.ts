@@ -29,7 +29,7 @@ async function expectCas(
 
 const ASSIGNMENT_GUARD = {
   from: 'agent_baseline_assignments',
-  where: 'id = ? AND last_transition_id = ?',
+  where: "record_kind = 'baseline_assignment' AND id = ? AND last_transition_id = ?",
   params: ['as-1', 'audit-1'],
 };
 
@@ -55,7 +55,7 @@ describe('AgentBaselineRepository managed evaluation', () => {
       ]);
       const [sql, params] = query.mock.calls[0];
       expect(flat(sql)).toContain(
-        "WHERE b.status = 'active' AND b.mode = 'managed' AND (a.last_evaluated_at IS NULL OR a.last_evaluated_at <= ?) ORDER BY COALESCE(a.last_evaluated_at, 0), a.id LIMIT ?"
+        "WHERE a.record_kind = 'baseline_assignment' AND b.status = 'active' AND b.origin_kind IN ('managed:report_only', 'managed:standard_auto_remediation') AND (a.last_evaluated_at IS NULL OR a.last_evaluated_at <= ?) ORDER BY COALESCE(a.last_evaluated_at, 0), a.id LIMIT ?"
       );
       expect(params).toEqual([cutoff, limit]);
     }
@@ -75,13 +75,14 @@ describe('AgentBaselineRepository managed evaluation', () => {
     await expectCas(batch, () => repo.evaluateManagedAssignment(managedInput));
     const [update, audit] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_baseline_assignments SET last_evaluated_at = ?, drift_status = ?, drift_digest = ?, last_transition_id = ? WHERE id = ? AND last_evaluated_at IS NULL AND EXISTS (SELECT 1 FROM agent_baselines b WHERE b.id = agent_baseline_assignments.baseline_id AND b.version = agent_baseline_assignments.baseline_version AND b.control_tenant_id = ? AND b.status = 'active' AND b.mode = 'managed')"
+      "UPDATE agent_baseline_assignments SET last_evaluated_at = ?, drift_status = ?, drift_digest = ?, last_transition_id = ?, updated_at = ? WHERE record_kind = 'baseline_assignment' AND id = ? AND last_evaluated_at IS NULL AND EXISTS (SELECT 1 FROM agent_policy_definitions b WHERE b.policy_kind = 'baseline' AND b.id = agent_baseline_assignments.baseline_id AND b.version = agent_baseline_assignments.baseline_version AND b.tenant_id = ? AND b.status = 'active' AND b.origin_kind IN ('managed:report_only', 'managed:standard_auto_remediation'))"
     );
     expect(update.params).toEqual([
       50,
       'drifted',
       'dd-3',
       managedInput.audit.id,
+      50,
       'as-1',
       'control',
     ]);
@@ -93,12 +94,15 @@ describe('AgentBaselineRepository managed evaluation', () => {
     const { repo, batch } = setup();
     await repo.evaluateManagedAssignment({ ...managedInput, expectedLastEvaluatedAt: 0 });
     const [update] = batchStatements(batch);
-    expect(flat(update.sql)).toContain('WHERE id = ? AND last_evaluated_at = ? AND EXISTS');
+    expect(flat(update.sql)).toContain(
+      "WHERE record_kind = 'baseline_assignment' AND id = ? AND last_evaluated_at = ? AND EXISTS"
+    );
     expect(update.params).toEqual([
       50,
       'drifted',
       'dd-3',
       managedInput.audit.id,
+      50,
       'as-1',
       0,
       'control',
@@ -124,14 +128,16 @@ describe('AgentBaselineRepository auto remediation', () => {
     const [update, auditStatement] = batchStatements(batch);
     const sql = flat(update.sql);
     expect(sql).toContain(
-      'SET remediation_bulk_plan_id = ?, remediation_bulk_plan_version = ?, remediation_drift_digest = ?, remediation_requested_at = ?, last_transition_id = ?'
-    );
-    expect(sql).toContain("WHERE id = ? AND drift_status = 'drifted' AND drift_digest = ?");
-    expect(sql).toContain(
-      "AND (remediation_bulk_plan_id IS NULL OR ( remediation_drift_digest <> ? AND EXISTS ( SELECT 1 FROM agent_bulk_plans previous WHERE previous.id = remediation_bulk_plan_id AND previous.version = remediation_bulk_plan_version AND previous.status = 'completed' ) ))"
+      'SET remediation_bulk_plan_id = ?, remediation_bulk_plan_version = ?, remediation_drift_digest = ?, remediation_requested_at = ?, last_transition_id = ?, updated_at = ?'
     );
     expect(sql).toContain(
-      "AND b.control_tenant_id = ? AND b.status = 'active' AND b.mode = 'managed' AND b.enforcement = 'standard_auto_remediation')"
+      "WHERE record_kind = 'baseline_assignment' AND id = ? AND drift_status = 'drifted' AND drift_digest = ?"
+    );
+    expect(sql).toContain(
+      "AND (remediation_bulk_plan_id IS NULL OR ( remediation_drift_digest <> ? AND EXISTS ( SELECT 1 FROM agent_execution_plans previous WHERE previous.plan_kind = 'bulk' AND previous.id = remediation_bulk_plan_id AND previous.version = remediation_bulk_plan_version AND previous.status = 'completed' ) ))"
+    );
+    expect(sql).toContain(
+      "AND b.tenant_id = ? AND b.status = 'active' AND b.origin_kind = 'managed:standard_auto_remediation')"
     );
     expect(update.params).toEqual([
       'bulk-5',
@@ -139,6 +145,7 @@ describe('AgentBaselineRepository auto remediation', () => {
       'dd-4',
       60,
       'audit-1',
+      60,
       'as-1',
       'dd-4',
       'dd-4',
@@ -161,10 +168,10 @@ describe('AgentBaselineRepository auto remediation', () => {
     const [sql, params] = query.mock.calls[0];
     const text = flat(sql);
     expect(text).toContain(
-      'SELECT b.control_tenant_id AS controlTenantId, a.id AS assignmentId FROM agent_baseline_assignments a'
+      'SELECT b.tenant_id AS controlTenantId, a.id AS assignmentId FROM agent_baseline_assignments a'
     );
     expect(text).toContain(
-      "WHERE b.status = 'active' AND b.mode = 'managed' AND b.enforcement = 'standard_auto_remediation' AND a.remediation_drift_digest IS NOT NULL AND a.remediation_bulk_plan_id IS NOT NULL AND (p.id IS NULL OR p.status IN ('draft', 'ready')) ORDER BY a.remediation_requested_at, a.id LIMIT ?"
+      "WHERE a.record_kind = 'baseline_assignment' AND b.status = 'active' AND b.origin_kind = 'managed:standard_auto_remediation' AND a.remediation_drift_digest IS NOT NULL AND a.remediation_bulk_plan_id IS NOT NULL AND (p.id IS NULL OR p.status IN ('draft', 'ready')) ORDER BY a.remediation_requested_at, a.id LIMIT ?"
     );
     expect(params).toEqual([bound]);
   });
@@ -172,7 +179,8 @@ describe('AgentBaselineRepository auto remediation', () => {
 
 describe('AgentBaselineRepository exceptions', () => {
   it('createException only attaches to managed assignments without an open remediation', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
+    queryOne.mockResolvedValue({ exceptions_json: '[]' });
     const audit = auditWrite();
     const run = () =>
       repo.createException({
@@ -187,53 +195,85 @@ describe('AgentBaselineRepository exceptions', () => {
         audit,
       });
     await expectCas(batch, run);
-    const [insert, auditStatement] = batchStatements(batch);
-    const sql = flat(insert.sql);
-    expect(sql).toContain('INSERT INTO agent_baseline_exceptions');
-    expect(sql).toContain("WHERE a.id = ? AND b.control_tenant_id = ? AND b.mode = 'managed'");
+    const [update, auditStatement] = batchStatements(batch);
+    const sql = flat(update.sql);
     expect(sql).toContain(
-      "AND (a.remediation_bulk_plan_id IS NULL OR EXISTS ( SELECT 1 FROM agent_bulk_plans p WHERE p.id = a.remediation_bulk_plan_id AND p.version = a.remediation_bulk_plan_version AND p.status = 'completed' ))"
+      'UPDATE agent_baseline_assignments SET exceptions_json = ?, last_transition_id = ?, updated_at = ?'
     );
-    expect(insert.params).toEqual([
-      'ex-1',
-      '["mfa","scopes"]',
-      'pilot',
-      'admin-1',
+    expect(sql).toContain(
+      "WHERE record_kind = 'baseline_assignment' AND id = ? AND exceptions_json = ?"
+    );
+    expect(sql).toContain(
+      "AND b.tenant_id = ? AND b.origin_kind IN ('managed:report_only', 'managed:standard_auto_remediation'))"
+    );
+    expect(sql).toContain(
+      "AND (remediation_bulk_plan_id IS NULL OR EXISTS ( SELECT 1 FROM agent_execution_plans p WHERE p.plan_kind = 'bulk' AND p.id = agent_baseline_assignments.remediation_bulk_plan_id AND p.version = agent_baseline_assignments.remediation_bulk_plan_version AND p.status = 'completed' ))"
+    );
+    expect(update.params).toEqual([
+      JSON.stringify([
+        {
+          id: 'ex-1',
+          fields: ['mfa', 'scopes'],
+          reason: 'pilot',
+          approved_by: 'admin-1',
+          approved_at: 70,
+          expires_at: 700,
+          revoked_at: null,
+        },
+      ]),
+      'audit-1',
       70,
-      700,
       'as-1',
+      '[]',
       'control',
     ]);
     expect(auditStatement).toBe(AUDIT_STATEMENT);
-    expect(writer).toHaveBeenCalledWith(adapter, audit, {
-      from: 'agent_baseline_exceptions',
-      where: 'id = ? AND assignment_id = ?',
-      params: ['ex-1', 'as-1'],
-    });
+    expect(writer).toHaveBeenCalledWith(adapter, audit, ASSIGNMENT_GUARD);
   });
 
-  it('listExceptions returns only unrevoked, unexpired exceptions for the tenant', async () => {
+  it('listExceptions returns only unrevoked, unexpired exceptions ordered by approved_at DESC', async () => {
     const { repo, query } = setup();
     query.mockResolvedValueOnce([
       {
-        id: 'ex-1',
         assignment_id: 'as-1',
-        fields_json: '["mfa"]',
-        reason: 'pilot',
-        approved_by: 'admin-1',
-        approved_at: 70,
-        expires_at: 700,
-        revoked_at: null,
-      },
-      {
-        id: 'ex-2',
-        assignment_id: 'as-1',
-        fields_json: '[]',
-        reason: 'r',
-        approved_by: 'admin-1',
-        approved_at: 60,
-        expires_at: 700,
-        revoked_at: 65,
+        exceptions_json: JSON.stringify([
+          {
+            id: 'ex-older',
+            fields: ['scopes'],
+            reason: 'old',
+            approved_by: 'admin-1',
+            approved_at: 50,
+            expires_at: 700,
+            revoked_at: null,
+          },
+          {
+            id: 'ex-1',
+            fields: ['mfa'],
+            reason: 'pilot',
+            approved_by: 'admin-1',
+            approved_at: 70,
+            expires_at: 700,
+            revoked_at: null,
+          },
+          {
+            id: 'ex-revoked',
+            fields: [],
+            reason: 'r',
+            approved_by: 'admin-1',
+            approved_at: 60,
+            expires_at: 700,
+            revoked_at: 65,
+          },
+          {
+            id: 'ex-expired',
+            fields: [],
+            reason: 'e',
+            approved_by: 'admin-1',
+            approved_at: 80,
+            expires_at: 100,
+            revoked_at: null,
+          },
+        ]),
       },
     ]);
     await expect(repo.listExceptions('control', 'as-1', 100)).resolves.toEqual([
@@ -247,12 +287,21 @@ describe('AgentBaselineRepository exceptions', () => {
         expiresAt: 700,
         revokedAt: undefined,
       },
-      expect.objectContaining({ id: 'ex-2', fields: [], revokedAt: 65 }),
+      {
+        id: 'ex-older',
+        assignmentId: 'as-1',
+        fields: ['scopes'],
+        reason: 'old',
+        approvedBy: 'admin-1',
+        approvedAt: 50,
+        expiresAt: 700,
+        revokedAt: undefined,
+      },
     ]);
     const [sql, params] = query.mock.calls[0];
     expect(flat(sql)).toContain(
-      'WHERE b.control_tenant_id = ? AND x.assignment_id = ? AND x.revoked_at IS NULL AND x.expires_at > ? ORDER BY x.approved_at DESC'
+      "WHERE a.record_kind = 'baseline_assignment' AND b.tenant_id = ? AND a.id = ?"
     );
-    expect(params).toEqual(['control', 'as-1', 100]);
+    expect(params).toEqual(['control', 'as-1']);
   });
 });

@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 import type { DatabaseAdapter, TransactionContext } from '../../db/adapter';
 import type { IdentityMappingFailureRow } from '../identity-mapping-failures';
@@ -7,17 +7,10 @@ import { DatabaseSync, type SQLInputValue } from './sqlite-history-fixture';
 /** Real dedicated Admin schema for failure accounting and protocol integration fixtures. */
 export function issuanceFailureDatabase() {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '021_mapping_transform_step_target.sql',
-    '023_mapping_rule_graph.sql',
-  ]) {
-    db.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../migrations/admin/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../migrations/admin/d1/', import.meta.url)
+  )) {
+    db.exec(sql);
   }
   const values = (params: unknown[] = []) =>
     params.map((value) => (value ?? null) as SQLInputValue);
@@ -54,7 +47,13 @@ export function issuanceFailureDatabase() {
     adapter,
     rows: () =>
       db
-        .prepare('SELECT * FROM identity_mapping_failures ORDER BY tenant_id,client_id,code')
+        .prepare(
+          `SELECT id, tenant_id, client_id, failure_code AS code, mapping_tier AS tier,
+                  mapping_set_id AS set_id, first_at, last_at, occurrence_count AS count
+             FROM identity_mapping_reviews
+            WHERE item_kind = 'failure_aggregate'
+            ORDER BY tenant_id, client_id, failure_code`
+        )
         .all() as IdentityMappingFailureRow[],
   };
 }

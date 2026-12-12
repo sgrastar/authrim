@@ -43,83 +43,93 @@ describe('object-catalog helpers', () => {
   it('creates and resolves logical and physical object catalog records', async () => {
     const state = {
       logical: [] as Array<Record<string, unknown>>,
-      physical: [] as Array<Record<string, unknown>>,
     };
     const adapter = {
       execute: async (sql: string, params: unknown[]) => {
-        if (sql.includes('INSERT INTO object_catalog_objects')) {
-          state.physical.push({
-            id: params[0],
-            catalog_id: params[1],
-            representation: params[2],
-            object_kind: params[3],
-            object_index: params[4],
-            bucket_binding: params[5],
-            object_key: params[6],
-            key_version: params[7],
-            checksum_sha256: params[8],
-            total_bytes: params[9],
-            created_at: params[10],
-            deleted_at: null,
-          });
-        } else if (sql.includes('INSERT INTO object_catalog')) {
+        if (sql.includes('INSERT INTO object_catalog')) {
           state.logical.push({
             id: params[0],
             public_artifact_id: params[1],
             tenant_id: params[2],
             object_class: params[3],
-            created_at: params[4],
-            updated_at: params[5],
+            primary_bucket_binding: params[4],
+            primary_object_key: params[5],
+            representations_json: params[6],
+            created_at: params[7],
+            updated_at: params[8],
             deleted_at: null,
           });
-        } else if (sql.includes('UPDATE object_catalog_objects')) {
-          const deletedAt = params[0] as number;
-          const catalogId = params[1];
-          state.physical = state.physical.map((row) =>
-            row.catalog_id === catalogId ? { ...row, deleted_at: row.deleted_at ?? deletedAt } : row
-          );
+        } else if (sql.includes('UPDATE object_catalog') && sql.includes('deleted_at = COALESCE')) {
+          if (sql.includes('representations_json = ?')) {
+            const deletedAt = params[0] as number;
+            const representationsJson = params[1] as string;
+            const updatedAt = params[2] as number;
+            const catalogId = params[3];
+            const tenantId = params[4];
+            state.logical = state.logical.map((row) =>
+              row.id === catalogId && row.tenant_id === tenantId
+                ? {
+                    ...row,
+                    deleted_at: row.deleted_at ?? deletedAt,
+                    representations_json: representationsJson,
+                    updated_at: updatedAt,
+                  }
+                : row
+            );
+          } else {
+            const deletedAt = params[0] as number;
+            const updatedAt = params[1] as number;
+            const catalogId = params[2];
+            const tenantId = params[3];
+            state.logical = state.logical.map((row) =>
+              row.id === catalogId && row.tenant_id === tenantId
+                ? { ...row, deleted_at: row.deleted_at ?? deletedAt, updated_at: updatedAt }
+                : row
+            );
+          }
         } else if (sql.includes('UPDATE object_catalog')) {
-          const deletedAt = params[0] as number;
-          const updatedAt = params[1] as number;
-          const catalogId = params[2];
+          const primaryBucket = params[0];
+          const primaryKey = params[1];
+          const representationsJson = params[2];
+          const catalogId = params[params.length - 1];
           state.logical = state.logical.map((row) =>
             row.id === catalogId
-              ? { ...row, deleted_at: row.deleted_at ?? deletedAt, updated_at: updatedAt }
+              ? {
+                  ...row,
+                  primary_bucket_binding: primaryBucket,
+                  primary_object_key: primaryKey,
+                  representations_json: representationsJson,
+                }
               : row
           );
-        } else if (sql.includes('DELETE FROM object_catalog_objects')) {
-          const physicalId = params[0];
-          state.physical = state.physical.filter((row) => row.id !== physicalId);
         } else if (sql.includes('DELETE FROM object_catalog')) {
-          state.logical = state.logical.filter((logical) =>
-            state.physical.some((physical) => physical.catalog_id === logical.id)
-          );
+          const catalogId = params[0];
+          state.logical = state.logical.filter((row) => row.id !== catalogId);
         }
         return { rowsAffected: 1 };
       },
-      queryOne: async (_sql: string, params: unknown[]) => {
+      queryOne: async (sql: string, params: unknown[]) => {
+        if (sql.includes('SELECT representations_json')) {
+          const catalogId = params[0];
+          const tenantId = params[1];
+          const row = state.logical.find(
+            (item) => item.id === catalogId && item.tenant_id === tenantId
+          );
+          return row ? { representations_json: row.representations_json } : null;
+        }
         const tenantId = params[0];
         const identifier = params[1];
-        const representation = params[2];
-        const objectIndex = params[3];
         const logical =
           state.logical.find(
-            (row) => row.id === identifier && (tenantId === undefined || row.tenant_id === tenantId)
+            (row) => row.id === identifier && row.tenant_id === tenantId && row.deleted_at === null
           ) ??
           state.logical.find(
             (row) =>
               row.public_artifact_id === identifier &&
-              (tenantId === undefined || row.tenant_id === tenantId)
+              row.tenant_id === tenantId &&
+              row.deleted_at === null
           );
-        const physical = logical
-          ? state.physical.find(
-              (row) =>
-                row.catalog_id === logical.id &&
-                row.representation === representation &&
-                row.object_index === objectIndex
-            )
-          : null;
-        if (!logical || !physical) {
+        if (!logical) {
           return null;
         }
         return {
@@ -127,88 +137,46 @@ describe('object-catalog helpers', () => {
           public_artifact_id: logical.public_artifact_id,
           tenant_id: logical.tenant_id,
           object_class: logical.object_class,
+          primary_bucket_binding: logical.primary_bucket_binding,
+          primary_object_key: logical.primary_object_key,
+          representations_json: logical.representations_json,
           catalog_created_at: logical.created_at,
           catalog_updated_at: logical.updated_at,
           catalog_deleted_at: logical.deleted_at,
-          physical_id: physical.id,
-          representation: physical.representation,
-          object_kind: physical.object_kind,
-          object_index: physical.object_index,
-          bucket_binding: physical.bucket_binding,
-          object_key: physical.object_key,
-          key_version: physical.key_version,
-          checksum_sha256: physical.checksum_sha256,
-          total_bytes: physical.total_bytes,
-          physical_created_at: physical.created_at,
-          physical_deleted_at: physical.deleted_at,
         };
       },
-      query: async (_sql: string, params?: unknown[]) => {
-        if (
-          _sql.includes('FROM object_catalog_objects oco') &&
-          _sql.includes('oco.deleted_at IS NOT NULL')
-        ) {
-          const hasBucketBindingFilter = _sql.includes('AND oco.bucket_binding = ?');
-          const bucketBinding = hasBucketBindingFilter ? params?.[0] : undefined;
-          return state.physical
-            .filter(
-              (row) =>
-                row.deleted_at !== null &&
-                (bucketBinding === undefined || row.bucket_binding === bucketBinding)
-            )
-            .map((physical) => {
-              const logical = state.logical.find((row) => row.id === physical.catalog_id)!;
-              return {
-                physical_id: physical.id,
-                catalog_id: logical.id,
-                public_artifact_id: logical.public_artifact_id,
-                tenant_id: logical.tenant_id,
-                object_class: logical.object_class,
-                bucket_binding: physical.bucket_binding,
-                object_key: physical.object_key,
-                representation: physical.representation,
-                object_kind: physical.object_kind,
-                object_index: physical.object_index,
-                deleted_at: physical.deleted_at,
-              };
-            });
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes('WHERE deleted_at IS NOT NULL')) {
+          return state.logical
+            .filter((row) => row.deleted_at !== null)
+            .map((row) => ({
+              id: row.id,
+              catalog_id: row.id,
+              public_artifact_id: row.public_artifact_id,
+              tenant_id: row.tenant_id,
+              object_class: row.object_class,
+              representations_json: row.representations_json,
+              deleted_at: row.deleted_at,
+            }));
         }
 
         const tenantId = params?.[0];
         const catalogId = params?.[1];
-        const representation = params?.[2];
-        const logical = state.logical.find(
-          (row) => row.id === catalogId && row.tenant_id === tenantId
-        );
-        if (!logical) {
-          return [];
-        }
-
-        return state.physical
+        return state.logical
           .filter(
-            (row) =>
-              row.catalog_id === catalogId &&
-              (representation === undefined || row.representation === representation)
+            (row) => row.id === catalogId && row.tenant_id === tenantId && row.deleted_at === null
           )
-          .map((physical) => ({
+          .map((logical) => ({
             catalog_id: logical.id,
             public_artifact_id: logical.public_artifact_id,
             tenant_id: logical.tenant_id,
             object_class: logical.object_class,
+            primary_bucket_binding: logical.primary_bucket_binding,
+            primary_object_key: logical.primary_object_key,
+            representations_json: logical.representations_json,
             catalog_created_at: logical.created_at,
             catalog_updated_at: logical.updated_at,
             catalog_deleted_at: logical.deleted_at,
-            physical_id: physical.id,
-            representation: physical.representation,
-            object_kind: physical.object_kind,
-            object_index: physical.object_index,
-            bucket_binding: physical.bucket_binding,
-            object_key: physical.object_key,
-            key_version: physical.key_version,
-            checksum_sha256: physical.checksum_sha256,
-            total_bytes: physical.total_bytes,
-            physical_created_at: physical.created_at,
-            physical_deleted_at: physical.deleted_at,
           }));
       },
     } as Parameters<typeof createObjectCatalogEntry>[0];

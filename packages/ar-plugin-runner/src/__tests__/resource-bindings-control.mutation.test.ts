@@ -54,7 +54,7 @@ const reflect = (over: Record<string, unknown> = {}, props: unknown = CONTROL) =
 const rowsOf = () =>
   world.runner
     .prepare(
-      'SELECT logical_resource_id, control_operation_id, state, updated_at FROM plugin_runner_dynamic_worker_resources ORDER BY logical_resource_id'
+      'SELECT logical_resource_id, control_operation_id, state, updated_at FROM plugin_resources ORDER BY logical_resource_id'
     )
     .all();
 
@@ -192,12 +192,17 @@ describe('manifest agreement', () => {
     (typeof RESOURCES)[number],
   ];
   it('refuses a plugin without an approved release', async () => {
-    world.runner.exec('DELETE FROM plugin_runner_dynamic_worker_manifests');
+    world.runner.exec(
+      'UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL'
+    );
     await expect(reflect()).rejects.toThrow(/^plugin_dynamic_resource_manifest_unavailable$/u);
   });
   it.each([
-    ['a staging manifest', "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'"],
-    ['a revoked release', "UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'"],
+    [
+      'a staging manifest',
+      "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL",
+    ],
+    ['a revoked release', "UPDATE plugin_releases SET state = 'revoked'"],
   ])('refuses %s', async (_label, sql) => {
     world.runner.exec(sql);
     await expect(reflect()).rejects.toThrow(/^plugin_dynamic_resource_manifest_unavailable$/u);
@@ -240,7 +245,7 @@ describe('manifest agreement', () => {
     await expect(reflect({ resources: [d1Resource, kvResource] })).rejects.toThrow(MISMATCH);
   });
   it('refuses a manifest whose policy cannot be read', async () => {
-    world.runner.exec("UPDATE plugin_runner_dynamic_worker_releases SET policy_json = '[]'");
+    world.runner.exec("UPDATE plugin_releases SET policy_json = '{}'");
     await expect(reflect()).rejects.toThrow(/^plugin_dynamic_resource_manifest_invalid$/u);
   });
 });
@@ -336,7 +341,7 @@ describe('smoke and reflection', () => {
   });
   it('re-owns disabled resources for a later operation', async () => {
     await reflect();
-    world.runner.exec("UPDATE plugin_runner_dynamic_worker_resources SET state = 'disabled'");
+    world.runner.exec("UPDATE plugin_resources SET state = 'disabled'");
     await reflect({ operationId: 'operation-2' });
     expect(rowsOf()).toEqual([
       {
@@ -361,7 +366,7 @@ describe('smoke and reflection', () => {
   });
   it('refuses to adopt a resource with another fingerprint', async () => {
     await reflect();
-    world.runner.exec("UPDATE plugin_runner_dynamic_worker_resources SET state = 'disabled'");
+    world.runner.exec("UPDATE plugin_resources SET state = 'disabled'");
     const altered = { ...RESOURCES[1], ownershipFingerprint: 'f'.repeat(64) };
     await expect(
       reflect({ operationId: 'operation-2', resources: [altered, RESOURCES[0], RESOURCES[2]] })
@@ -399,7 +404,7 @@ describe('smoke and reflection', () => {
   });
   it('detects resources that are active beyond the reflected map', async () => {
     world.runner.exec(
-      `INSERT INTO plugin_runner_dynamic_worker_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES ('${await installationId()}', 'tenant-a', 'plugin-a', 'zzz', 'ZZZ', 'PRES_KV_${'D'.repeat(24)}', 'kv_namespace', 'read_only', '${'d'.repeat(64)}', 'old', 'active', 1)`
+      `INSERT INTO plugin_resources (installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name, host_binding_ref, resource_kind, access_mode, ownership_fingerprint, control_operation_id, state, updated_at) VALUES ('${await installationId()}', 'tenant-a', 'plugin-a', 'zzz', 'ZZZ', 'PRES_KV_${'D'.repeat(24)}', 'kv_namespace', 'read_only', '${'d'.repeat(64)}', 'old', 'active', 1)`
     );
     await expect(reflect()).rejects.toThrow(/^plugin_dynamic_resource_reflection_mismatch$/u);
   });
@@ -424,9 +429,7 @@ describe('smoke and reflection', () => {
       intercept: (call) => {
         if (call.kind !== 'all' || !call.sql.includes('LIMIT 17')) return undefined;
         const rows = (holder.current?.runner
-          .prepare(
-            'SELECT * FROM plugin_runner_dynamic_worker_resources ORDER BY logical_resource_id'
-          )
+          .prepare('SELECT * FROM plugin_resources ORDER BY logical_resource_id')
           .all() ?? []) as Array<Record<string, unknown>>;
         rows[1] = { ...must(rows[1]), ...over };
         return { value: { success: true, results: rows, meta: {} } };
@@ -443,9 +446,7 @@ describe('smoke and reflection', () => {
       intercept: (call) => {
         if (call.kind !== 'all' || !call.sql.includes('LIMIT 17')) return undefined;
         const rows = (holder.current?.runner
-          .prepare(
-            'SELECT * FROM plugin_runner_dynamic_worker_resources ORDER BY logical_resource_id'
-          )
+          .prepare('SELECT * FROM plugin_resources ORDER BY logical_resource_id')
           .all() ?? []) as Array<Record<string, unknown>>;
         return { value: { success: true, results: rows.slice(0, 2), meta: {} } };
       },

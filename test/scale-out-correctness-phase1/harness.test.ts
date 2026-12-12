@@ -544,23 +544,26 @@ describe('Phase 1 evidence contracts', () => {
   });
 
   it('prepares account and Lookup policies atomically and verifies exact readback', async () => {
+    const previousPolicyJson = JSON.stringify({
+      targetAccountCount: 100_000,
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 1,
+      maxDbResources: 1_000,
+      dailyDbCreateBudget: 20,
+      lookupTargetActiveRouteCount: 100_000,
+      lookupForecastHorizonSeconds: 86_400,
+      lookupRegistrationEwmaAlphaBps: 2_500,
+      lookupScaleOutHeadroomBps: 2_000,
+      lookupScaleOutPolicyGeneration: 1,
+      accountForecastHorizonSeconds: 900,
+      accountRegistrationEwmaAlphaBps: 5_000,
+      accountScaleOutHeadroomBps: 2_000,
+      accountScaleOutPolicyGeneration: 1,
+    });
     const previousPolicy = {
       environment_id: 'phase1-test',
       lifecycle_state: 'active',
-      target_account_count: 100_000,
-      max_concurrent_provisioning: 2,
-      max_ready_spares: 1,
-      max_d1_resources: 1_000,
-      daily_d1_create_budget: 20,
-      lookup_target_active_route_count: 100_000,
-      lookup_forecast_horizon_seconds: 86_400,
-      lookup_registration_ewma_alpha_bps: 2_500,
-      lookup_scale_out_headroom_bps: 2_000,
-      lookup_scale_out_policy_generation: 1,
-      account_forecast_horizon_seconds: 900,
-      account_registration_ewma_alpha_bps: 5_000,
-      account_scale_out_headroom_bps: 2_000,
-      account_scale_out_policy_generation: 1,
+      resource_policy_json: previousPolicyJson,
     };
     const previousCapacities = [
       {
@@ -571,16 +574,24 @@ describe('Phase 1 evidence contracts', () => {
       { shard_id: 'pii-1', data_role: 'tenant_pii', target_account_count: 100_000 },
     ];
     const desiredPolicy = {
-      ...previousPolicy,
-      target_account_count: 100,
-      max_concurrent_provisioning: 8,
-      max_d1_resources: 100,
-      daily_d1_create_budget: 50,
-      lookup_target_active_route_count: 250,
-      lookup_forecast_horizon_seconds: 300,
-      lookup_scale_out_policy_generation: 2,
-      account_forecast_horizon_seconds: 900,
-      account_scale_out_policy_generation: 2,
+      environment_id: 'phase1-test',
+      lifecycle_state: 'active',
+      resource_policy_json: JSON.stringify({
+        targetAccountCount: 100,
+        maxConcurrentProvisioning: 8,
+        maxReadySpares: 1,
+        maxDbResources: 100,
+        dailyDbCreateBudget: 50,
+        lookupTargetActiveRouteCount: 250,
+        lookupForecastHorizonSeconds: 300,
+        lookupRegistrationEwmaAlphaBps: 2_500,
+        lookupScaleOutHeadroomBps: 2_000,
+        lookupScaleOutPolicyGeneration: 2,
+        accountForecastHorizonSeconds: 900,
+        accountRegistrationEwmaAlphaBps: 5_000,
+        accountScaleOutHeadroomBps: 2_000,
+        accountScaleOutPolicyGeneration: 2,
+      }),
     };
     const desiredCapacities = previousCapacities.map((row) => ({
       ...row,
@@ -630,13 +641,16 @@ describe('Phase 1 evidence contracts', () => {
       'tenant-test',
     ]);
     expect(batches[1]).toHaveLength(3);
-    expect(batches[1]?.[0]?.params?.[1]).toBe(8);
-    expect(batches[1]?.[0]?.sql).toContain(
-      'lookup_scale_out_policy_generation = ?, account_forecast_horizon_seconds = ?'
+    expect(JSON.parse(String(batches[1]?.[0]?.params?.[0]))).toMatchObject({
+      maxConcurrentProvisioning: 8,
+      lookupScaleOutPolicyGeneration: 2,
+      accountScaleOutPolicyGeneration: 2,
+    });
+    expect(batches[1]?.[0]?.sql).toContain('UPDATE control_environments');
+    expect(batches[1]?.[0]?.sql).toContain('WHERE environment_id = ? AND resource_policy_json = ?');
+    expect(batches[1]?.slice(1).every((query) => query.sql.includes('control_tenant_shards'))).toBe(
+      true
     );
-    expect(
-      batches[1]?.slice(1).every((query) => query.sql.includes('control_shard_capacity'))
-    ).toBe(true);
   });
 
   it('rejects policy preparation when the requested generation skips ahead', async () => {
@@ -1045,7 +1059,7 @@ describe('Phase 1 evidence contracts', () => {
               }))
           );
         }
-        if (sql.includes("MAX(CASE WHEN value_key = 'email'")) {
+        if (sql.includes('FROM account_pii_records') && sql.includes('preferred_username')) {
           const expected = databaseId === 'pii-db' ? 1 : 2;
           const emailById = new Map([...createdUsers.entries()].map(([email, id]) => [id, email]));
           return queryResult(
@@ -1056,8 +1070,8 @@ describe('Phase 1 evidence contracts', () => {
                 if (!email) throw new Error('fixture_email_missing');
                 return {
                   ...row,
-                  email_json: JSON.stringify(email),
-                  preferred_username_json: JSON.stringify(`phase1-${sha256(email).slice(0, 24)}`),
+                  email,
+                  preferred_username: `phase1-${sha256(email).slice(0, 24)}`,
                 };
               })
           );
@@ -1077,7 +1091,7 @@ describe('Phase 1 evidence contracts', () => {
         }
         if (
           sql.includes('COUNT(*) AS row_count FROM identity_accounts') ||
-          sql.includes('COUNT(DISTINCT owner_id) AS row_count')
+          sql.includes('COUNT(DISTINCT user_id) AS row_count')
         ) {
           if (params.length !== 0 || sql.includes('WHERE tenant_id')) {
             throw new Error(`shared_shard_count_must_be_global:${databaseId}`);
@@ -1092,7 +1106,7 @@ describe('Phase 1 evidence contracts', () => {
             (params as string[]).map((id) => ({ account_id: `account-${id}`, status: 'succeeded' }))
           );
         }
-        if (sql.includes('FROM account_routing_outbox')) {
+        if (sql.includes('FROM core_event_outbox') || sql.includes('FROM account_routing_outbox')) {
           if (databaseId === 'default-core-db') {
             throw new Error(`routing_outbox_wrong_role:${databaseId}`);
           }

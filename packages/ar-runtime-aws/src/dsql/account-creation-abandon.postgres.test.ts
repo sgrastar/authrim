@@ -122,7 +122,7 @@ async function creation(): Promise<AccountDirectoryPublication> {
       [TENANT]
     );
     await pool.query(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          created_at, updated_at, directory_publication_state, registration_state)
        VALUES ($1, $2, 'user', 'active', $3, 1, 1, 'pending', 'registered')`,
       [ACCOUNT, TENANT, USER]

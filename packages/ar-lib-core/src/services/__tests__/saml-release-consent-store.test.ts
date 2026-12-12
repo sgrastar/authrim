@@ -3,11 +3,9 @@
  * schema: written only under the current withdrawal generation, with a revision every decision
  * moves on, its history in the same batch, and a withdrawal that ends it.
  */
-import { DatabaseSync } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
+import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   findSamlSpReleaseConsent,
   findSamlSpReleaseConsentGeneration,
@@ -18,46 +16,9 @@ import {
   type SamlSpReleaseDecision,
 } from '../saml-release-consent-store';
 
-const MIGRATIONS = new URL('../../../../../migrations/core/d1/', import.meta.url);
-type SqlValue = string | number | null;
-
 function createDatabase() {
-  const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_core_baseline.sql',
-    '011_saml_sp_release_consent.sql',
-    '022_canonical_consent_history.sql',
-    '024_saml_sp_release_consent_labels.sql',
-  ]) {
-    db.exec(renderPortableMigrationSql(readMigrationSource(MIGRATIONS, file), 'sqlite'));
-  }
+  const { db, adapter } = sqliteAdapter('core');
   db.exec('PRAGMA foreign_keys = ON');
-  const values = (params: unknown[] = []) => params as SqlValue[];
-  const adapter = {
-    async query(sql: string, params?: unknown[]) {
-      return db.prepare(sql).all(...values(params));
-    },
-    async queryOne(sql: string, params?: unknown[]) {
-      return db.prepare(sql).get(...values(params)) ?? null;
-    },
-    async execute(sql: string, params?: unknown[]) {
-      const result = db.prepare(sql).run(...values(params));
-      return { rowsAffected: Number(result.changes) };
-    },
-    async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
-      db.exec('BEGIN');
-      try {
-        const results = statements.map((statement) => ({
-          rowsAffected: Number(db.prepare(statement.sql).run(...values(statement.params)).changes),
-        }));
-        db.exec('COMMIT');
-        return results;
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as DatabaseAdapter;
   return { db, adapter };
 }
 
@@ -154,11 +115,15 @@ describe('SAML SP information release decisions', () => {
       history: { userAgent: 'test-agent' },
     });
     const rows = db
-      .prepare('SELECT client_id, action, user_agent, metadata_json FROM consent_history')
-      .all() as Array<{ client_id: string; action: string; metadata_json: string }>;
+      .prepare(
+        `SELECT client_id, event_type AS action, user_agent, payload_json
+           FROM core_audit_events
+          WHERE event_category = 'consent'`
+      )
+      .all() as Array<{ client_id: string; action: string; payload_json: string }>;
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ client_id: KEY.spEntityId, action: 'denied' });
-    expect(JSON.parse(rows[0].metadata_json)).toMatchObject({
+    expect((JSON.parse(rows[0].payload_json) as { metadata?: unknown }).metadata).toMatchObject({
       protocol: 'saml',
       release: { refused: true, approved: [] },
     });
@@ -176,12 +141,26 @@ describe('SAML SP information release decisions', () => {
       now: 1000,
     });
     await expect(stale).rejects.toSatisfy(isSamlSpReleaseConsentChanged);
-    expect(db.prepare('SELECT COUNT(*) AS n FROM saml_sp_release_consents').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n
+             FROM protocol_release_consents
+            WHERE protocol = 'saml' AND status IN ('active', 'refused')`
+        )
+        .get()
+    ).toEqual({
       n: 0,
     });
     // Only the withdrawal's own history entry.
     expect(
-      db.prepare("SELECT COUNT(*) AS n FROM consent_history WHERE action <> 'revoked'").get()
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n
+             FROM core_audit_events
+            WHERE event_category = 'consent' AND event_type <> 'revoked'`
+        )
+        .get()
     ).toEqual({ n: 0 });
   });
 
@@ -222,6 +201,7 @@ describe('SAML SP information release decisions', () => {
 
   it('does not read a record it cannot parse as an approval', async () => {
     const { adapter, db } = createDatabase();
+    db.exec('PRAGMA ignore_check_constraints = ON');
     await recordSamlSpReleaseDecision(adapter, {
       ...KEY,
       consentGeneration: 0,
@@ -229,7 +209,9 @@ describe('SAML SP information release decisions', () => {
       operationId: 'op-1',
       now: 1000,
     });
-    db.prepare("UPDATE saml_sp_release_consents SET approved_json = 'not json'").run();
+    db.prepare(
+      "UPDATE protocol_release_consents SET approved_json = 'not json' WHERE protocol = 'saml'"
+    ).run();
     await expect(
       findSamlSpReleaseConsent(adapter, { ...KEY, consentGeneration: 0 })
     ).resolves.toBeNull();
@@ -245,8 +227,9 @@ describe('SAML SP information release decisions', () => {
       now: 1000,
     });
     db.prepare(
-      `INSERT INTO identity_providers (id, name, provider_type, config_json, created_at, updated_at,
-         tenant_id) VALUES ('sp-1', 'Library', 'saml_sp', ?, 1, 1, 'tenant-a')`
+      `INSERT INTO external_identity_providers
+         (id, name, provider_type, config_json, created_at, updated_at, tenant_id)
+       VALUES ('sp-1', 'Library', 'saml_sp', ?, 1, 1, 'tenant-a')`
     ).run(JSON.stringify({ entityId: KEY.spEntityId }));
     const listed = await listSamlSpReleaseConsentsWithProviders({
       accountCore: adapter,
@@ -275,7 +258,9 @@ describe('SAML SP information release decisions', () => {
     const storedLabels = () =>
       JSON.parse(
         (
-          db.prepare('SELECT labels_json FROM saml_sp_release_consents').get() as {
+          db
+            .prepare("SELECT labels_json FROM protocol_release_consents WHERE protocol = 'saml'")
+            .get() as {
             labels_json: string;
           }
         ).labels_json
@@ -365,12 +350,17 @@ describe('SAML SP information release decisions', () => {
     });
     expect(
       (
-        db.prepare('SELECT labels_json FROM saml_sp_release_consents').get() as {
+        db
+          .prepare("SELECT labels_json FROM protocol_release_consents WHERE protocol = 'saml'")
+          .get() as {
           labels_json: string | null;
         }
       ).labels_json
     ).toBeNull();
-    db.prepare("UPDATE saml_sp_release_consents SET labels_json = '[1,2]'").run();
+    db.exec('PRAGMA ignore_check_constraints = ON');
+    db.prepare(
+      "UPDATE protocol_release_consents SET labels_json = '[1,2]' WHERE protocol = 'saml'"
+    ).run();
     const relisted = await listSamlSpReleaseConsentsWithProviders({
       accountCore: adapter,
       tenantMetadata: adapter,

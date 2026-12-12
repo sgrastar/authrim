@@ -37,28 +37,84 @@ describe('consent statement list summary', () => {
     statement.run('st-draft', 'tenant-a', 'news', 1);
     statement.run('st-empty', 'tenant-a', 'empty', 2);
     statement.run('st-other', 'tenant-b', 'other', 0);
+    const loc = (entries: Array<[string, string, string]>) =>
+      JSON.stringify(
+        Object.fromEntries(
+          entries.map(([id, lang, title]) => [
+            lang,
+            {
+              id,
+              title,
+              description: '',
+              document_url: null,
+              inline_content: null,
+              processing_purpose: null,
+              withdrawal_impact: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          ])
+        )
+      );
     const version = db.prepare(
       `INSERT INTO consent_statement_versions (id, tenant_id, statement_id, version, effective_at,
-         is_current, status, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 1, ?, ?, ?, 1)`
+         is_current, status, localizations_json, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 1)`
     );
-    version.run('v-old', 'tenant-a', 'st-published', '20260101', 0, 'archived', 1);
-    version.run('v-cur', 'tenant-a', 'st-published', '20260201', 1, 'active', 2);
-    version.run('v-next', 'tenant-a', 'st-published', '20260301', 0, 'draft', 3);
-    version.run('v-d1', 'tenant-a', 'st-draft', '20260101', 0, 'draft', 1);
-    version.run('v-d2', 'tenant-a', 'st-draft', '20260102', 0, 'draft', 2);
-    version.run('v-other', 'tenant-b', 'st-other', '20260101', 1, 'active', 1);
-    const localization = db.prepare(
-      `INSERT INTO consent_statement_localizations (id, tenant_id, version_id, language, title,
-         description, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, '', 1, 1)`
+    version.run('v-old', 'tenant-a', 'st-published', '20260101', 0, 'archived', '{}', 1);
+    version.run(
+      'v-cur',
+      'tenant-a',
+      'st-published',
+      '20260201',
+      1,
+      'active',
+      loc([
+        ['l1', 'ja', '利用規約'],
+        ['l2', 'en', 'Terms'],
+      ]),
+      2
     );
-    localization.run('l1', 'tenant-a', 'v-cur', 'ja', '利用規約');
-    localization.run('l2', 'tenant-a', 'v-cur', 'en', 'Terms');
-    localization.run('l3', 'tenant-a', 'v-next', 'en', 'Terms (next)');
-    localization.run('l4', 'tenant-a', 'v-d1', 'en', 'Old draft');
-    localization.run('l5', 'tenant-a', 'v-d2', 'en', 'News');
-    localization.run('l6', 'tenant-b', 'v-other', 'en', 'Other tenant');
+    version.run(
+      'v-next',
+      'tenant-a',
+      'st-published',
+      '20260301',
+      0,
+      'draft',
+      loc([['l3', 'en', 'Terms (next)']]),
+      3
+    );
+    version.run(
+      'v-d1',
+      'tenant-a',
+      'st-draft',
+      '20260101',
+      0,
+      'draft',
+      loc([['l4', 'en', 'Old draft']]),
+      1
+    );
+    version.run(
+      'v-d2',
+      'tenant-a',
+      'st-draft',
+      '20260102',
+      0,
+      'draft',
+      loc([['l5', 'en', 'News']]),
+      2
+    );
+    version.run(
+      'v-other',
+      'tenant-b',
+      'st-other',
+      '20260101',
+      1,
+      'active',
+      loc([['l6', 'en', 'Other tenant']]),
+      1
+    );
 
     const response = await adminConsentStatementsListHandler(context());
     const body = await response.json<{

@@ -612,16 +612,23 @@ async function assertGroupsCountedOnce(
   // No more than a cohort the request snapshots is read; a larger read is not made.
   if (counted > resource.maxSnapshotCount) throw new SupportOpsCountUnverifiedError();
   const groupKey = `json_array(${selectColumns.join(', ')})`;
-  const read = await mapAccountStores(stores.accounts, ({ adapter }) =>
-    adapter.query<{ id: string; group_key: string }>(
-      `SELECT ${resource.idColumn} AS id, ${groupKey} AS group_key
-         FROM ${resource.table}
-        WHERE tenant_id = ? AND ${resource.activeWhereSql} AND ${compiled.whereSql}
-          AND ${groupKey} IN (SELECT value FROM json_each(?))
-        LIMIT ?`,
-      [tenantId, ...compiled.params, `[${checked.join(',')}]`, counted + 1]
-    )
-  );
+  const read = await mapAccountStores(stores.accounts, async ({ adapter }) => {
+    const out: Array<{ id: string; group_key: string }> = [];
+    for (let offset = 0; offset < checked.length; offset += 50) {
+      const part = checked.slice(offset, offset + 50);
+      const rows = await adapter.query<{ id: string; group_key: string }>(
+        `SELECT ${resource.idColumn} AS id, ${groupKey} AS group_key
+           FROM ${resource.table}
+          WHERE tenant_id = ? AND ${resource.activeWhereSql} AND ${compiled.whereSql}
+            AND ${groupKey} IN (${part.map(() => '?').join(', ')})
+          LIMIT ?`,
+        [tenantId, ...compiled.params, ...part, counted + 1]
+      );
+      out.push(...rows);
+      if (out.length > counted) break;
+    }
+    return out;
+  });
   read.forEach((rows, index) => {
     const found = new Map<string, number>();
     for (const row of rows) {
@@ -689,34 +696,57 @@ function buildSnapshotCutoffExpression(resource: {
   return `${resource.table}.${createdAt} <= ? AND ${resource.table}.${updatedAt} <= ?`;
 }
 
+interface StoredCohortTarget {
+  target_id: string;
+  block_reason: string | null;
+}
+
+function parseCohortTargetsJson(raw: string | null | undefined): StoredCohortTarget[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (entry): entry is { target_id: string; block_reason?: string | null } =>
+          Boolean(entry) &&
+          typeof entry === 'object' &&
+          typeof (entry as { target_id?: unknown }).target_id === 'string'
+      )
+      .map((entry) => ({
+        target_id: entry.target_id,
+        block_reason: typeof entry.block_reason === 'string' ? entry.block_reason : null,
+      }));
+  } catch {
+    return [];
+  }
+}
+
 async function getCohortCounts(
   coreAdapter: ReturnType<typeof createAuthContextFromHono>['coreAdapter'],
   cohortId: string,
   tenantId: string
 ): Promise<{ actionable: number; blocked: number; blockedReasons: string[] }> {
-  const actionable = await coreAdapter.queryOne<{ count: number }>(
-    `SELECT COUNT(*) as count
-       FROM support_operation_cohort_targets
-      WHERE tenant_id = ? AND cohort_id = ? AND block_reason IS NULL`,
+  const row = await coreAdapter.queryOne<{ targets_json: string | null }>(
+    'SELECT targets_json FROM support_operation_cohorts WHERE tenant_id = ? AND id = ?',
     [tenantId, cohortId]
   );
-  const blocked = await coreAdapter.queryOne<{ count: number }>(
-    `SELECT COUNT(*) as count
-       FROM support_operation_cohort_targets
-      WHERE tenant_id = ? AND cohort_id = ? AND block_reason IS NOT NULL`,
-    [tenantId, cohortId]
-  );
-  const reasons = await coreAdapter.query<{ block_reason: string }>(
-    `SELECT DISTINCT block_reason
-       FROM support_operation_cohort_targets
-      WHERE tenant_id = ? AND cohort_id = ? AND block_reason IS NOT NULL
-      ORDER BY block_reason`,
-    [tenantId, cohortId]
-  );
+  const targets = parseCohortTargetsJson(row?.targets_json);
+  let actionable = 0;
+  let blocked = 0;
+  const reasonsSet = new Set<string>();
+  for (const target of targets) {
+    if (target.block_reason === null) {
+      actionable += 1;
+    } else {
+      blocked += 1;
+      reasonsSet.add(target.block_reason);
+    }
+  }
   return {
-    actionable: actionable?.count ?? 0,
-    blocked: blocked?.count ?? 0,
-    blockedReasons: reasons.map((row) => row.block_reason),
+    actionable,
+    blocked,
+    blockedReasons: [...reasonsSet].sort(),
   };
 }
 
@@ -725,10 +755,6 @@ async function cleanupCohort(
   cohortId: string,
   tenantId: string
 ): Promise<void> {
-  await coreAdapter.execute(
-    'DELETE FROM support_operation_cohort_targets WHERE tenant_id = ? AND cohort_id = ?',
-    [tenantId, cohortId]
-  );
   await coreAdapter.execute(
     'DELETE FROM support_operation_cohorts WHERE tenant_id = ? AND id = ?',
     [tenantId, cohortId]
@@ -920,7 +946,7 @@ async function processSupportOpsSnapshotJob(
     let storeIndex = resumeSnapshotStore(accounts, progress);
     const failAmbiguous = async () => {
       await metadata.execute(
-        'DELETE FROM support_operation_cohort_targets WHERE tenant_id = ? AND cohort_id = ?',
+        "UPDATE support_operation_cohorts SET targets_json = '[]' WHERE tenant_id = ? AND id = ?",
         [job.tenant_id, config.cohort_id]
       );
       await updateSnapshotJobFailure(
@@ -975,38 +1001,37 @@ async function processSupportOpsSnapshotJob(
           return;
         }
       }
-      const inserted =
-        rows.length === 0
-          ? []
-          : await metadata.batch(
-              rows.map((target) => ({
-                sql: `INSERT INTO support_operation_cohort_targets (
-                        id, cohort_id, tenant_id, resource, target_id, target_hash, block_reason,
-                        created_at
-                      ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)
-                      ON CONFLICT (cohort_id, target_id) DO NOTHING`,
-                params: [
-                  `sct_${crypto.randomUUID().replace(/-/g, '')}`,
-                  config.cohort_id,
-                  job.tenant_id,
-                  resource.resource,
-                  target.target_id,
-                  target.block_reason ?? null,
-                  Date.now(),
-                ],
-              }))
-            );
-      budget.remaining -= rows.length === 0 ? 0 : 1;
-      rows.forEach((target, index) => {
-        if ((inserted[index]?.rowsAffected ?? 0) === 0) return;
-        progress.processed += 1;
-        progress.succeeded += 1;
-        if (target.block_reason) {
-          progress.blocked += 1;
-        } else {
-          progress.actionable += 1;
+      if (rows.length > 0) {
+        const existingRow = await metadata.queryOne<{ targets_json: string | null }>(
+          'SELECT targets_json FROM support_operation_cohorts WHERE tenant_id = ? AND id = ?',
+          [job.tenant_id, config.cohort_id]
+        );
+        const existingTargets = parseCohortTargetsJson(existingRow?.targets_json);
+        const existingById = new Map(existingTargets.map((t) => [t.target_id, t]));
+        for (const target of rows) {
+          if (existingById.has(target.target_id)) continue;
+          const entry: StoredCohortTarget = {
+            target_id: target.target_id,
+            block_reason: target.block_reason ?? null,
+          };
+          existingById.set(target.target_id, entry);
+          progress.processed += 1;
+          progress.succeeded += 1;
+          if (entry.block_reason) {
+            progress.blocked += 1;
+          } else {
+            progress.actionable += 1;
+          }
         }
-      });
+        const merged = [...existingById.values()].sort((a, b) =>
+          a.target_id < b.target_id ? -1 : a.target_id > b.target_id ? 1 : 0
+        );
+        await metadata.execute(
+          'UPDATE support_operation_cohorts SET targets_json = ? WHERE tenant_id = ? AND id = ?',
+          [JSON.stringify(merged), job.tenant_id, config.cohort_id]
+        );
+        budget.remaining -= 1;
+      }
       processedThisRun += rows.length;
       if (rows.length < limit) {
         // This database is done: the next one, from its start.
@@ -1042,7 +1067,7 @@ async function processSupportOpsSnapshotJob(
     const counts = await getCohortCounts(metadata, config.cohort_id, job.tenant_id);
     if (!hasActionableMinimum(counts.actionable, resource.minCount)) {
       await metadata.execute(
-        'DELETE FROM support_operation_cohort_targets WHERE tenant_id = ? AND cohort_id = ?',
+        "UPDATE support_operation_cohorts SET targets_json = '[]' WHERE tenant_id = ? AND id = ?",
         [job.tenant_id, config.cohort_id]
       );
       await updateSnapshotJobFailure(
@@ -1649,22 +1674,22 @@ supportOpsRouter.post('/cohorts', async (c) => {
       tenantId,
       targetRows.map((target) => target.target_id)
     );
+    const dedupedTargets = new Map<string, StoredCohortTarget>();
     for (const target of targetRows) {
-      await stores.metadata.execute(
-        `INSERT INTO support_operation_cohort_targets (
-          id, cohort_id, tenant_id, resource, target_id, target_hash, block_reason, created_at
-        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?)`,
-        [
-          `sct_${crypto.randomUUID().replace(/-/g, '')}`,
-          cohortId,
-          tenantId,
-          resource.resource,
-          target.target_id,
-          target.block_reason ?? null,
-          now,
-        ]
-      );
+      if (!dedupedTargets.has(target.target_id)) {
+        dedupedTargets.set(target.target_id, {
+          target_id: target.target_id,
+          block_reason: target.block_reason ?? null,
+        });
+      }
     }
+    const sortedTargets = [...dedupedTargets.values()].sort((a, b) =>
+      a.target_id < b.target_id ? -1 : a.target_id > b.target_id ? 1 : 0
+    );
+    await stores.metadata.execute(
+      'UPDATE support_operation_cohorts SET targets_json = ? WHERE tenant_id = ? AND id = ?',
+      [JSON.stringify(sortedTargets), tenantId, cohortId]
+    );
 
     const counts = await getCohortCounts(stores.metadata, cohortId, tenantId);
     if (!hasActionableMinimum(counts.actionable, resource.minCount)) {

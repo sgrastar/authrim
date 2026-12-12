@@ -13,7 +13,7 @@ interface JobRow {
   topology_type: string;
   database_binding_ref: string | null;
   connection_ref: string | null;
-  topology_snapshot_version: string | null;
+  topology_snapshot_version: number | null;
   topology_resolved_at: number | null;
   scope_type: string;
   scope_id: string | null;
@@ -22,6 +22,7 @@ interface JobRow {
   source_id: string;
   root_job_id: string | null;
   parent_job_id: string | null;
+  export_job_id: string | null;
   depth: number;
   payload_object_ref: string;
   payload_sha256: string;
@@ -29,6 +30,7 @@ interface JobRow {
   payload_schema_version: number;
   redacted_summary_json: string | null;
   validation_summary_json: string | null;
+  repair_findings_json: string;
   idempotency_key: string | null;
   dedupe_until: number | null;
   not_before: number;
@@ -53,45 +55,23 @@ interface JobRow {
 }
 
 interface IdempotencyRow {
+  tenant_id: string;
   scope_key: string;
   idempotency_key: string;
   message_job_id: string;
   status: string;
-  dedupe_until: number;
+  expires_at: number;
 }
 
 class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
   readonly jobs = new Map<string, JobRow>();
   readonly idempotency = new Map<string, IdempotencyRow>();
-  readonly findings: unknown[][] = [];
   readonly queries: Array<{ sql: string; params: unknown[] }> = [];
 
   async query<T>(sql: string, params: unknown[] = []): Promise<T[]> {
     this.queries.push({ sql, params });
-    if (sql.includes('FROM logging_message_repair_findings')) {
-      return this.findings
-        .filter((finding) => (params.includes('open') ? finding[4] === 'open' : true))
-        .map((finding) => {
-          const job = this.jobs.get(String(finding[1]));
-          return {
-            id: finding[0],
-            message_job_id: finding[1],
-            finding_type: finding[2],
-            severity: finding[3],
-            status: finding[4],
-            safe_action: finding[5],
-            dangerous_action: finding[6],
-            impact_json: finding[7],
-            detected_at: finding[8],
-            updated_at: finding[9],
-            resolved_at: null,
-            applied_at: null,
-            applied_by: null,
-            tenant_key: job?.tenant_key ?? null,
-            job_kind: job?.kind ?? null,
-            job_status: job?.status ?? null,
-          };
-        }) as T[];
+    if (sql.includes("repair_findings_json <> '[]'")) {
+      return [...this.jobs.values()].filter((row) => row.repair_findings_json !== '[]') as T[];
     }
     if (sql.includes('FROM logging_message_jobs') && sql.includes('claimed_until IS NOT NULL')) {
       const now = Number(params[2] ?? 0);
@@ -131,36 +111,11 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
   }
 
   async queryOne<T>(sql: string, params: unknown[] = []): Promise<T | null> {
-    if (sql.includes('FROM logging_message_repair_findings')) {
-      const finding = this.findings.find((item) => item[0] === params[0]);
-      if (!finding) {
-        return null;
-      }
-      const job = this.jobs.get(String(finding[1]));
-      return {
-        id: finding[0],
-        message_job_id: finding[1],
-        finding_type: finding[2],
-        severity: finding[3],
-        status: finding[4],
-        safe_action: finding[5],
-        dangerous_action: finding[6],
-        impact_json: finding[7],
-        detected_at: finding[8],
-        updated_at: finding[9],
-        resolved_at: null,
-        applied_at: null,
-        applied_by: null,
-        tenant_key: job?.tenant_key ?? null,
-        job_kind: job?.kind ?? null,
-        job_status: job?.status ?? null,
-      } as T;
-    }
     if (sql.includes('FROM logging_message_jobs')) {
       return (this.jobs.get(String(params[0])) ?? null) as T | null;
     }
-    if (sql.includes('FROM logging_message_idempotency_keys')) {
-      const key = `${params[0]}\u001f${params[1]}`;
+    if (sql.includes('FROM admin_idempotency_records')) {
+      const key = `${params[0]}\u001f${params[1]}\u001f${params[2]}`;
       return (this.idempotency.get(key) ?? null) as T | null;
     }
     return null;
@@ -183,7 +138,7 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
         topology_type: String(params[8]),
         database_binding_ref: params[9] as string | null,
         connection_ref: params[10] as string | null,
-        topology_snapshot_version: params[11] as string | null,
+        topology_snapshot_version: params[11] as number | null,
         topology_resolved_at: params[12] as number | null,
         scope_type: String(params[13]),
         scope_id: params[14] as string | null,
@@ -192,47 +147,62 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
         source_id: String(params[17]),
         root_job_id: params[18] as string | null,
         parent_job_id: params[19] as string | null,
-        depth: Number(params[20]),
-        payload_object_ref: String(params[21]),
-        payload_sha256: String(params[22]),
-        payload_type: String(params[23]),
-        payload_schema_version: Number(params[24]),
-        redacted_summary_json: params[25] as string | null,
-        validation_summary_json: params[26] as string | null,
-        idempotency_key: params[27] as string | null,
-        dedupe_until: params[28] as number | null,
-        not_before: Number(params[29]),
-        attempt_count: Number(params[30]),
-        max_attempts: Number(params[31]),
-        attempt_policy_json: params[32] as string | null,
-        claim_token: params[33] as string | null,
-        claimed_at: params[34] as number | null,
-        claimed_until: params[35] as number | null,
-        requested_by: params[36] as string | null,
-        reason: params[37] as string | null,
-        error_class: params[38] as string | null,
-        last_error: params[39] as string | null,
-        blocked_reason: params[40] as string | null,
-        cancel_requested_at: params[41] as number | null,
-        cancelled_by: params[42] as string | null,
-        created_at: Number(params[43]),
-        updated_at: Number(params[44]),
-        started_at: params[45] as number | null,
-        completed_at: params[46] as number | null,
-        expires_at: params[47] as number | null,
+        export_job_id: params[20] as string | null,
+        depth: Number(params[21]),
+        payload_object_ref: String(params[22]),
+        payload_sha256: String(params[23]),
+        payload_type: String(params[24]),
+        payload_schema_version: Number(params[25]),
+        redacted_summary_json: params[26] as string | null,
+        validation_summary_json: params[27] as string | null,
+        repair_findings_json: '[]',
+        idempotency_key: params[28] as string | null,
+        dedupe_until: params[29] as number | null,
+        not_before: Number(params[30]),
+        attempt_count: Number(params[31]),
+        max_attempts: Number(params[32]),
+        attempt_policy_json: params[33] as string | null,
+        claim_token: params[34] as string | null,
+        claimed_at: params[35] as number | null,
+        claimed_until: params[36] as number | null,
+        requested_by: params[37] as string | null,
+        reason: params[38] as string | null,
+        error_class: params[39] as string | null,
+        last_error: params[40] as string | null,
+        blocked_reason: params[41] as string | null,
+        cancel_requested_at: params[42] as number | null,
+        cancelled_by: params[43] as string | null,
+        created_at: Number(params[44]),
+        updated_at: Number(params[45]),
+        started_at: params[46] as number | null,
+        completed_at: params[47] as number | null,
+        expires_at: params[48] as number | null,
       };
       this.jobs.set(row.id, row);
       return { rowsAffected: 1, success: true };
     }
-    if (sql.includes('INSERT INTO logging_message_idempotency_keys')) {
+    if (sql.includes('INSERT INTO admin_idempotency_records')) {
       const row: IdempotencyRow = {
-        scope_key: String(params[0]),
-        idempotency_key: String(params[1]),
-        message_job_id: String(params[2]),
-        status: String(params[7]),
-        dedupe_until: Number(params[8]),
+        tenant_id: String(params[1]),
+        scope_key: String(params[2]),
+        idempotency_key: String(params[3]),
+        message_job_id: String(params[5]),
+        status: String(params[9]),
+        expires_at: Number(params[10]),
       };
-      this.idempotency.set(`${row.scope_key}\u001f${row.idempotency_key}`, row);
+      this.idempotency.set(
+        `${row.tenant_id}\u001f${row.scope_key}\u001f${row.idempotency_key}`,
+        row
+      );
+      return { rowsAffected: 1, success: true };
+    }
+    if (sql.includes('SET repair_findings_json = ?')) {
+      const row = this.jobs.get(String(params[2]));
+      if (!row) {
+        return { rowsAffected: 0, success: true };
+      }
+      row.repair_findings_json = String(params[0]);
+      row.updated_at = Number(params[1]);
       return { rowsAffected: 1, success: true };
     }
     if (
@@ -251,15 +221,6 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
       row.attempt_count += 1;
       row.started_at ??= Number(params[4]);
       row.updated_at = Number(params[5]);
-      return { rowsAffected: 1, success: true };
-    }
-    if (sql.includes('UPDATE logging_message_repair_findings')) {
-      const finding = this.findings.find((item) => item[0] === params[5]);
-      if (!finding || finding[4] !== params[6]) {
-        return { rowsAffected: 0, success: true };
-      }
-      finding[4] = params[0];
-      finding[9] = params[1];
       return { rowsAffected: 1, success: true };
     }
     if (sql.includes('SET status = ?, updated_at = ?')) {
@@ -282,10 +243,6 @@ class InMemoryMessageExecutor implements LoggingMessageSqlExecutor {
       row.claim_token = null;
       row.claimed_at = null;
       row.claimed_until = null;
-      return { rowsAffected: 1, success: true };
-    }
-    if (sql.includes('INSERT INTO logging_message_repair_findings')) {
-      this.findings.push(params);
       return { rowsAffected: 1, success: true };
     }
     if (sql.includes('SET status = ?, last_error = ?, completed_at = ?')) {
@@ -412,6 +369,7 @@ describe('SqlLoggingMessageJobStore', () => {
   it('records repair findings for blocked or inconsistent jobs', async () => {
     const executor = new InMemoryMessageExecutor();
     const store = new SqlLoggingMessageJobStore(executor);
+    await store.createJob({ ...baseInput(), id: 'lmj_missing' });
 
     const id = await store.recordRepairFinding({
       messageJobId: 'lmj_missing',
@@ -423,7 +381,9 @@ describe('SqlLoggingMessageJobStore', () => {
     });
 
     expect(id).toMatch(/^rw_/);
-    expect(executor.findings).toHaveLength(1);
+    expect(JSON.parse(executor.jobs.get('lmj_missing')?.repair_findings_json ?? '[]')).toHaveLength(
+      1
+    );
 
     await expect(store.listRepairFindings({ status: 'open' })).resolves.toMatchObject([
       {

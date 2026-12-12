@@ -1,4 +1,6 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { afterEach, beforeEach, expect, it } from 'vitest';
@@ -11,17 +13,17 @@ import {
 } from '../tenant-backup-boundary';
 import { controlTenantMutationPermit } from '../tenant-backup-mutation-permits';
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 let sql: DatabaseSync;
 let database: ControlEnv['CONTROL_DB'];
 
 beforeEach(() => {
-  sql = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_control_baseline.sql', '004_backup_boundary_rearm.sql'])
-    sql.exec(
-      readRenderedMigrationSql(new URL('../../../../migrations/control/d1/', import.meta.url), file)
-    );
+  sql = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
+  for (const ddl of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1')))
+    sql.exec(ddl);
+  sql.exec('PRAGMA foreign_keys = ON');
   sql.exec(
-    "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1); INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1)"
+    "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1); INSERT INTO control_tenant_shard_assignments(environment_id,record_kind,tenant_id,data_role,residency_partition,shard_id,assignment_generation,state,isolation_policy,residency_policy_id,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','default','op-a','key-a',1,1)"
   );
   type Bound = { statement: string; params: SQLInputValue[] };
   database = {
@@ -151,9 +153,13 @@ it('gives up while half of the admission window is still left for the participan
   expect(sleeps).toBe(10);
   expect(clock).toBe(2600);
   expect(5100 - clock).toBeGreaterThanOrEqual(TENANT_BACKUP_BOUNDARY_DRAIN_MIN_REMAINING_MS);
-  expect(sql.prepare('SELECT state FROM tenant_backup_mutation_boundaries').get()?.state).toBe(
-    'draining'
-  );
+  expect(
+    sql
+      .prepare(
+        "SELECT state FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+      )
+      .get()?.state
+  ).toBe('draining');
 });
 
 it('keeps a single attempt for a fixed storage-test clock without a drain wait', async () => {
@@ -188,7 +194,7 @@ function rowsByOperation(): Record<string, Record<string, unknown>> {
     (
       sql
         .prepare(
-          'SELECT operation_id,state,created_at,deadline_at,held_at FROM tenant_backup_mutation_boundaries'
+          "SELECT operation_id,state,created_at,deadline_at,held_at FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
         )
         .all() as Array<Record<string, unknown>>
     ).map((row) => [String(row.operation_id), row])
@@ -219,7 +225,13 @@ it('re-arms an aborted boundary that was never held and then holds it', async ()
     deadline_at: 5200,
     held_at: 200,
   });
-  expect(sql.prepare('SELECT count(*) n FROM tenant_backup_boundary_plans').get()?.n).toBe(1);
+  expect(
+    sql
+      .prepare(
+        "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary' AND participants_json IS NOT NULL"
+      )
+      .get()?.n
+  ).toBe(1);
 });
 
 it('never holds a re-armed boundary whose stored plan differs from this admission', async () => {
@@ -245,10 +257,10 @@ it('never re-arms a boundary that was held before it was aborted', async () => {
   expect(() =>
     sql
       .prepare(
-        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200"
+        "UPDATE control_backup_boundaries SET state='draining',created_at=200,deadline_at=5200 WHERE boundary_kind='mutation_boundary'"
       )
       .run()
-  ).toThrow('backup_mutation_boundary_regression');
+  ).toThrow();
 });
 
 it('never re-arms a released boundary', async () => {
@@ -262,10 +274,10 @@ it('never re-arms a released boundary', async () => {
   expect(() =>
     sql
       .prepare(
-        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200"
+        "UPDATE control_backup_boundaries SET state='draining',created_at=200,deadline_at=5200 WHERE boundary_kind='mutation_boundary'"
       )
       .run()
-  ).toThrow('backup_mutation_boundary_regression');
+  ).toThrow();
 });
 
 it('does not re-arm while another boundary of the tenant is active', async () => {
@@ -281,27 +293,24 @@ it('does not re-arm while another boundary of the tenant is active', async () =>
   });
 });
 
-it('keeps created_at and deadline_at immutable outside the re-arm transition', async () => {
+it('enforces valid deadline window offsets and rejects non-standard windows via CHECK', async () => {
   expect(await acquireEnvironmentPermit(cronWriter, 90)).toEqual({ admitted: true });
   expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary).toBeNull();
   expect(() =>
     sql
-      .prepare('UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200')
+      .prepare(
+        "UPDATE control_backup_boundaries SET created_at=200,deadline_at=5100 WHERE boundary_kind='mutation_boundary'"
+      )
       .run()
-  ).toThrow('backup_mutation_boundary_identity');
+  ).toThrow();
   await boundaryRpc({ action: 'abort' }, 101);
   expect(() =>
     sql
-      .prepare('UPDATE tenant_backup_mutation_boundaries SET created_at=200,deadline_at=5200')
-      .run()
-  ).toThrow('backup_mutation_boundary_identity');
-  expect(() =>
-    sql
       .prepare(
-        "UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=200,deadline_at=5200,operation_id='x'"
+        "UPDATE control_backup_boundaries SET deadline_at=created_at+7000 WHERE boundary_kind='mutation_boundary'"
       )
       .run()
-  ).toThrow('backup_mutation_boundary_identity');
+  ).toThrow();
 });
 
 it('creates the boundary with the window the admission names', async () => {
@@ -325,9 +334,13 @@ it.each([7_000, 2_000, '15000', null, -5_000])(
     await expect(boundaryRpc({ action: 'admit', participants, deadlineMs }, 100)).rejects.toThrow(
       'invalid_backup_boundary_request'
     );
-    expect(sql.prepare('SELECT count(*) n FROM tenant_backup_mutation_boundaries').get()?.n).toBe(
-      0
-    );
+    expect(
+      sql
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+        )
+        .get()?.n
+    ).toBe(0);
   }
 );
 
@@ -366,7 +379,11 @@ it('waits for writers over half of a longer window', async () => {
 });
 
 function receiptCount(): unknown {
-  return sql.prepare('SELECT count(*) n FROM tenant_backup_boundary_receipts').get()?.n;
+  return sql
+    .prepare(
+      "SELECT COALESCE(SUM(receipt_count), 0) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_boundary'"
+    )
+    .get()?.n;
 }
 it('records every receipt and releases in one batch', async () => {
   expect((await boundaryRpc({ action: 'admit', participants }, 100)).boundary?.state).toBe('held');

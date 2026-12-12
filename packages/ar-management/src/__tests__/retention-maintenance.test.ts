@@ -128,7 +128,7 @@ describe('retention maintenance', () => {
     await runRetentionMaintenance(env(), targets(), log);
     expect(mockCleanupResolvedAuditPrimaries).not.toHaveBeenCalled();
     expect(accessLogAdapter.execute).not.toHaveBeenCalled();
-    expect(piiAdapter.execute.mock.calls[0][0]).toContain('DELETE FROM users_pii_tombstone');
+    expect(piiAdapter.execute.mock.calls[0][0]).toContain('DELETE FROM pii_erasure_tombstones');
     expect(piiAdapter.execute.mock.calls[0][1][0]).toBe('tenant-a');
   });
   it('keeps deleting in batches while full ones come back, up to the per-run limit', async () => {
@@ -238,14 +238,14 @@ describe('retention maintenance', () => {
 
   it('expires reports past their download period: their file first, then the report', async () => {
     mockTombstone.mockResolvedValue(undefined);
-    coreAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM compliance_reports')
+    leaseAdapter.query.mockImplementation(async (sql: string) =>
+      sql.includes('FROM admin_jobs')
         ? [{ id: 'report-1', object_catalog_id: 'catalog-1', object_key_base: 'key' }]
         : []
     );
     await runRetentionMaintenance(env(), targets(), log);
-    const [selectSql, selectParams] = coreAdapter.query.mock.calls.find(([sql]) =>
-      String(sql).includes('FROM compliance_reports')
+    const [selectSql, selectParams] = leaseAdapter.query.mock.calls.find(([sql]) =>
+      String(sql).includes('FROM admin_jobs')
     )!;
     // Completed ones past their download period, and files of ones that never completed.
     expect(selectSql).toContain("status IN ('completed', 'generating', 'failed')");
@@ -257,12 +257,12 @@ describe('retention maintenance', () => {
       'catalog-1',
       expect.any(Number)
     );
-    const update = coreAdapter.execute.mock.calls.find(([sql]) =>
+    const update = leaseAdapter.execute.mock.calls.find(([sql]) =>
       String(sql).includes("ELSE 'expired' END")
     )!;
-    expect(update[1]).toEqual(['tenant-a', 'report-1']);
+    expect(update[1]).toEqual([expect.any(Number), 'tenant-a', 'report-1']);
     expect(mockTombstone.mock.invocationCallOrder[0]).toBeLessThan(
-      coreAdapter.execute.mock.invocationCallOrder[coreAdapter.execute.mock.calls.indexOf(update)]
+      leaseAdapter.execute.mock.invocationCallOrder[leaseAdapter.execute.mock.calls.indexOf(update)]
     );
     expect(
       (await readTenantRetentionRuns(env(), 'tenant-a')).compliance_report_retention?.outcome
@@ -270,10 +270,10 @@ describe('retention maintenance', () => {
 
     // A report whose file cannot be deleted stays as it is, and the tenant's run failed.
     mockTombstone.mockRejectedValueOnce(new Error('admin_unavailable'));
-    coreAdapter.execute.mockClear();
+    leaseAdapter.execute.mockClear();
     await runRetentionMaintenance(env(), targets(), log);
     expect(
-      coreAdapter.execute.mock.calls.some(([sql]) => String(sql).includes("ELSE 'expired' END"))
+      leaseAdapter.execute.mock.calls.some(([sql]) => String(sql).includes("ELSE 'expired' END"))
     ).toBe(false);
     expect(
       (await readTenantRetentionRuns(env(), 'tenant-a')).compliance_report_retention?.outcome
@@ -288,8 +288,8 @@ describe('retention maintenance', () => {
       })),
       delete: vi.fn(async () => undefined),
     };
-    coreAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('FROM compliance_reports')
+    leaseAdapter.query.mockImplementation(async (sql: string) =>
+      sql.includes('FROM admin_jobs')
         ? [
             {
               id: 'r-1',

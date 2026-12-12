@@ -10,6 +10,16 @@ vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original)
     piiLogRows.push(...structuredClone(rows));
   },
 }));
+vi.mock('../../../ar-lib-core/src/repositories/pii/audit-log', async (original) => ({
+  ...(await original<Record<string, unknown>>()),
+  writePiiAccessAuditRows: async (
+    _env: unknown,
+    _tenantId: string,
+    rows: import('@authrim/ar-lib-core').PIIAuditLog[]
+  ) => {
+    piiLogRows.push(...structuredClone(rows));
+  },
+}));
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { clearTenantDatabaseResolverMemoryCache, generateUserId } from '@authrim/ar-lib-core';
 const errors = vi.hoisted(() => [] as unknown[]);
@@ -63,7 +73,11 @@ async function sessions(response: Response) {
   }>;
 }
 const n = (db: Fixture['metadata']['db'], table: string) =>
-  (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+  (
+    db
+      .prepare(`SELECT COUNT(*) AS n FROM ${table === 'audit_log_pii' ? 'pii_audit_events' : table}`)
+      .get() as { n: number }
+  ).n;
 
 describe('bounded admin session contacts with actual signed inventory', () => {
   it.for([100, 500])(
@@ -147,15 +161,17 @@ describe('bounded admin session contacts with actual signed inventory', () => {
     const f = await fixture({ scope: 'tenant_exclusive' });
     f.core[0].db
       .prepare(
-        `INSERT INTO profile_attribute_values(
-      id,tenant_id,profile_id,catalog_entry_id,value_type,value_storage_ref,created_at,updated_at
-    ) SELECT 'profile-email-precedence',tenant_id,id,'field.canonical.email','string',
-      'canonical-sensitive://tenant-a/user-0/email',1,1 FROM profiles`
+        `UPDATE identity_subjects
+            SET profile_json = json_set(
+                  COALESCE(NULLIF(profile_json, ''), '{}'),
+                  '$."field.canonical.email"',
+                  json_object('$ref', 'canonical-sensitive://tenant-a/user-0/email')
+                )`
       )
       .run();
     for (const [index, state] of ['suspended', 'locked'].entries()) {
       f.core[index].db
-        .prepare('UPDATE identity_accounts SET lifecycle_state=? WHERE legacy_user_id=?')
+        .prepare('UPDATE identity_accounts SET lifecycle_state=? WHERE user_id=?')
         .run(state, `user-${index}`);
       f.core[index].db.prepare('UPDATE identity_subjects SET lifecycle_state=?').run(state);
     }
@@ -178,7 +194,7 @@ describe('bounded admin session contacts with actual signed inventory', () => {
 
   it('PII missing only removes that contact; another owner and its audit are retained', async () => {
     const f = await fixture();
-    f.pii[0].db.exec('DELETE FROM identity_sensitive_values');
+    f.pii[0].db.exec('DELETE FROM account_pii_records');
     const response = await f.fetch();
     expect(
       response.status,
@@ -213,9 +229,6 @@ describe('bounded admin session contacts with actual signed inventory', () => {
   it('foreign-tenant rows and contacts never establish an owner', async () => {
     const f = await fixture({ users: 0 });
     await f.seed('user-0', 0, 'tenant-b');
-    f.metadata.db
-      .prepare('INSERT INTO users_core(id,tenant_id,created_at,updated_at) VALUES(?,?,1,1)')
-      .run('user-0', TENANT);
     f.metadata.db
       .prepare(
         'INSERT INTO sessions(id,tenant_id,user_id,created_at,expires_at) VALUES(?,?,?,1,2000000000)'
@@ -297,7 +310,7 @@ describe('bounded admin session contacts with actual signed inventory', () => {
 
   it('a legacy ID mismatch cannot disclose a different account matching its synthetic account ID', async () => {
     const f = await fixture({ users: 1 });
-    f.core[0].db.prepare("UPDATE identity_accounts SET legacy_user_id='someone-else'").run();
+    f.core[0].db.prepare("UPDATE identity_accounts SET user_id='someone-else'").run();
     const response = await f.fetch();
     expect(response.status).toBe(200);
     expect(await sessions(response)).toEqual([
@@ -312,9 +325,6 @@ describe('bounded admin session contacts with actual signed inventory', () => {
       const f = await fixture({ users: 0 });
       const id = generateUserId(format);
       await f.seed(id, 0);
-      f.metadata.db
-        .prepare('INSERT INTO users_core(id,tenant_id,created_at,updated_at) VALUES(?,?,1,1)')
-        .run(id, TENANT);
       f.metadata.db
         .prepare(
           'INSERT INTO sessions(id,tenant_id,user_id,created_at,expires_at) VALUES(?,?,?,1,2000000000)'

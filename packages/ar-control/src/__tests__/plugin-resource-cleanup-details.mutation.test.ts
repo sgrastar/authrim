@@ -57,7 +57,9 @@ describe('cleanup identifiers and evidence', () => {
   });
 
   async function drained(enabled = true) {
-    world.database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+    world.database.exec(
+      "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+    );
     const service = world.service(enabled);
     await service.request('test', REQUEST);
     await service.reconcile();
@@ -72,7 +74,9 @@ describe('cleanup identifiers and evidence', () => {
     world.now.value = 1900;
     await service.reconcile();
     const operationId = (
-      row('SELECT operation_id FROM control_plugin_resource_cleanup_operations') as {
+      row(
+        "SELECT operation_id FROM control_operation_targets WHERE target_kind = 'plugin_cleanup'"
+      ) as {
         operation_id: string;
       }
     ).operation_id;

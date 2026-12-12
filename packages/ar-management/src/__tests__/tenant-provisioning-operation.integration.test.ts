@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -12,6 +11,7 @@ import type {
   TransactionContext,
 } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { TenantProvisioningOperationRepository } from '../tenant-provisioning-operation';
 
 type SqliteValue = string | number | bigint | null | Uint8Array;
@@ -85,11 +85,9 @@ describe('tenant provisioning operation repository', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/admin/d1/001_0_4_0_admin_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1'))) {
+      database.exec(sql);
+    }
     repository = new TenantProvisioningOperationRepository(new SqliteAdapter(database));
   });
 
@@ -113,38 +111,38 @@ describe('tenant provisioning operation repository', () => {
     });
   }
 
-  it('defaults an omitted placement policy to tenant-exclusive', () => {
+  it('defaults an omitted placement policy to tenant-exclusive', async () => {
     database
       .prepare(
-        `INSERT INTO tenant_provisioning_operations (
-           operation_id, environment_id, tenant_id, tenant_code, tenant_name,
-           operation_kind, residency_policy_id, residency_partition, request_hash,
-           idempotency_key, status, current_step, retry_budget_started_at,
+        `INSERT INTO admin_jobs (
+           id, tenant_id, tenant_key, environment_id, job_type, status, current_step,
+           request_hash, idempotency_key, config, result, steps_json,
            created_by, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, 'create', 'builtin:residency:default', 'default', ?, ?,
-                   'queued', 'request_accepted', ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, 'test', 'tenant_provisioning', 'queued', 'request_accepted', ?, ?, ?, '{}', '[]', ?, ?, ?)`
       )
       .run(
         'tenant-default-policy',
-        'test',
         'tenant-default-policy',
         'tenant-default-policy',
-        'Default Policy',
         'b'.repeat(64),
         'tenant-default-policy',
-        100,
+        JSON.stringify({
+          tenantCode: 'tenant-default-policy',
+          tenantName: 'Default Policy',
+          tenantDescription: null,
+          operationKind: 'create',
+          residencyPolicyId: 'builtin:residency:default',
+          residencyPartition: 'default',
+          retryBudgetStartedAt: 100,
+        }),
         'admin-a',
         100,
         100
       );
 
-    expect(
-      database
-        .prepare(
-          'SELECT isolation_policy FROM tenant_provisioning_operations WHERE operation_id = ?'
-        )
-        .get('tenant-default-policy')
-    ).toEqual({ isolation_policy: 'tenant_exclusive' });
+    await expect(repository.get('tenant-default-policy', 'test')).resolves.toMatchObject({
+      isolationPolicy: 'tenant_exclusive',
+    });
   });
 
   it('completes the current step and advances the operation to the next step', async () => {
@@ -168,7 +166,7 @@ describe('tenant provisioning operation repository', () => {
       'queued'
     );
     const leaseRow = database
-      .prepare('SELECT lease_expires_at FROM tenant_provisioning_operations WHERE operation_id = ?')
+      .prepare('SELECT lease_expires_at FROM admin_jobs WHERE id = ?')
       .get('tenant-create-a') as { lease_expires_at: number };
     expect(leaseRow.lease_expires_at).toBe(162);
   });
@@ -178,9 +176,7 @@ describe('tenant provisioning operation repository', () => {
     const first = await repository.claimNext('test', 'worker-a', 101);
     expect(first).not.toBeNull();
     database
-      .prepare(
-        'UPDATE tenant_provisioning_operations SET lease_expires_at = ? WHERE operation_id = ?'
-      )
+      .prepare('UPDATE admin_jobs SET lease_expires_at = ? WHERE id = ?')
       .run(101, 'tenant-create-a');
     const second = await repository.claimNext('test', 'worker-b', 102);
     expect(second?.fencingToken).toBe(2);
@@ -229,9 +225,7 @@ describe('tenant provisioning operation repository', () => {
       repository.cancel('tenant-create-a', 'test', 102, 'request_accepted')
     ).resolves.toBeNull();
     database
-      .prepare(
-        'UPDATE tenant_provisioning_operations SET status = ?, lease_owner = NULL WHERE operation_id = ?'
-      )
+      .prepare('UPDATE admin_jobs SET status = ?, lease_owner = NULL WHERE id = ?')
       .run('waiting_retry', 'tenant-create-a');
     const canceled = await repository.cancel('tenant-create-a', 'test', 103, 'request_accepted');
     expect(canceled).toMatchObject({ status: 'canceled', completedAt: 103 });
@@ -244,7 +238,7 @@ describe('tenant provisioning operation repository', () => {
     const adapter = new SqliteAdapter(database);
     for (const step of ['lookup_activate', 'tenant_active']) {
       await adapter.execute(
-        'UPDATE tenant_provisioning_operations SET status = ?, current_step = ?, lease_owner = NULL WHERE operation_id = ?',
+        'UPDATE admin_jobs SET status = ?, current_step = ?, lease_owner = NULL WHERE id = ?',
         ['waiting_retry', step, 'tenant-create-a']
       );
       // Even when the caller's read already named this step.
@@ -256,9 +250,7 @@ describe('tenant provisioning operation repository', () => {
       ).resolves.toBeNull();
     }
     await expect(
-      adapter.queryOne('SELECT status FROM tenant_provisioning_operations WHERE operation_id = ?', [
-        'tenant-create-a',
-      ])
+      adapter.queryOne('SELECT status FROM admin_jobs WHERE id = ?', ['tenant-create-a'])
     ).resolves.toMatchObject({ status: 'waiting_retry' });
   });
 });

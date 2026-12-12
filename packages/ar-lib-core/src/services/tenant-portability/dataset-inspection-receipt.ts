@@ -7,10 +7,16 @@ import {
   type SqliteDatasetInspectionPolicy,
 } from './sqlite-dataset-inspector';
 import { TenantBackupContainerInputStore } from './container-input-store';
-import { DatabaseTenantBundleReferenceIndex } from './validation-index';
+import {
+  DatabaseTenantBundleReferenceIndex,
+  parseValidationSummaryDocument,
+} from './validation-index';
 
 function fail(): never {
   throw new Error('backup_dataset_inspection_receipt_invalid');
+}
+function inspectionRowId(sessionId: string, bundleId: string, datasetId: string): string {
+  return `inspect:${sessionId}:${bundleId}:${datasetId}`;
 }
 async function hash(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes)))]
@@ -18,10 +24,44 @@ async function hash(bytes: Uint8Array): Promise<string> {
     .join('');
 }
 
-/**
- * Record SQL dataset completion only from its persisted EOF phase. This proves one dataset,
- * not the complete input set or its references. Preparation must pin the installed policy.
- */
+async function assertOpenValidationSessionUnderCursor(
+  database: Pick<DatabaseAdapter, 'queryOne'>,
+  input: {
+    operationId: string;
+    tenantId: string;
+    sessionId: string;
+    phase: string;
+    operationCursorGuard: string;
+    owner: string;
+    fencingToken: number;
+    timestamp: number;
+  }
+): Promise<string> {
+  const op = await database.queryOne<{ validation_summary_json: string | null }>(
+    `SELECT validation_summary_json FROM tenant_backup_operations
+     WHERE id=? AND tenant_id=? AND kind='import' AND state='running' AND phase=?
+       AND cursor_json=? AND lease_owner=? AND fencing_token=?
+       AND lease_expires_at>? AND updated_at<=?`,
+    [
+      input.operationId,
+      input.tenantId,
+      input.phase,
+      input.operationCursorGuard,
+      input.owner,
+      input.fencingToken,
+      input.timestamp,
+      input.timestamp,
+    ]
+  );
+  if (!op?.validation_summary_json) fail();
+  const summary = parseValidationSummaryDocument(op.validation_summary_json);
+  const session = Object.hasOwn(summary.sessions, input.sessionId)
+    ? summary.sessions[input.sessionId]
+    : undefined;
+  if (!session || session.state !== 'open' || session.fencing_token !== input.fencingToken) fail();
+  return op.validation_summary_json;
+}
+
 export async function finalizeSqliteDatasetInspection(
   context: TenantBackupStepContext,
   input: {
@@ -98,48 +138,88 @@ export async function finalizeSqliteDatasetInspection(
   );
   if (decoded.manifest_sha256 !== manifestSha256) fail();
   const timestamp = input.now();
-  if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
-  const params = [
-    cursor.sessionId,
-    lease.tenantId,
-    cursor.bundleId,
-    cursor.datasetId,
-    manifestSha256,
-    policySha256,
-    cursor.rows,
-  ];
-  const live = `EXISTS (SELECT 1 FROM tenant_backup_operations o WHERE o.id=s.operation_id AND o.tenant_id=s.tenant_id AND o.kind='import' AND o.state='running' AND o.phase='advance_validation_dataset' AND o.cursor_json=? AND o.lease_owner=? AND o.fencing_token=? AND s.fencing_token=o.fencing_token AND o.lease_expires_at>? AND o.updated_at<=?)`;
-  if (!input.operationCursorGuard) fail();
-  const guard = [input.operationCursorGuard, lease.owner, lease.fencingToken, timestamp, timestamp];
+  if (!Number.isSafeInteger(timestamp) || timestamp < 0 || !input.operationCursorGuard) fail();
+  const rawSummary = await assertOpenValidationSessionUnderCursor(input.database, {
+    operationId: lease.operationId,
+    tenantId: lease.tenantId,
+    sessionId: cursor.sessionId,
+    phase: 'advance_validation_dataset',
+    operationCursorGuard: input.operationCursorGuard,
+    owner: lease.owner,
+    fencingToken: lease.fencingToken,
+    timestamp,
+  });
   await input.database.queryOne(
-    `INSERT INTO tenant_backup_dataset_inspections(session_id,tenant_id,bundle_id,dataset_id,manifest_sha256,policy_sha256,record_count)
-    SELECT ?,?,?,?,?,?,? FROM tenant_backup_validation_sessions s WHERE s.id=? AND s.tenant_id=? AND s.operation_id=? AND s.state='open' AND ${live}
-    AND (SELECT count(*) FROM tenant_backup_validation_records r WHERE r.session_id=s.id AND r.tenant_id=s.tenant_id AND r.bundle_id=? AND r.collection=? AND r.source_id IS NOT NULL AND instr(r.source_id, ':alias:')=0)=?
-    ON CONFLICT(session_id,bundle_id,dataset_id) DO NOTHING RETURNING dataset_id`,
+    `INSERT INTO tenant_backup_operation_datasets
+      (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,dataset_id,
+       digest_sha256,secondary_digest_sha256,ordinal,created_at)
+    SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?
+    WHERE EXISTS (
+      SELECT 1 FROM tenant_backup_operations o
+      WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
+        AND o.phase='advance_validation_dataset' AND o.cursor_json=?
+        AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+        AND o.validation_summary_json=?
+    ) AND (
+      SELECT count(*) FROM tenant_backup_operation_datasets r
+      WHERE r.entry_kind='validation_record' AND r.session_or_attempt_id=? AND r.tenant_id=?
+        AND r.bundle_id=? AND r.dataset_id=? AND r.source_id IS NOT NULL
+        AND r.source_id NOT LIKE '%:alias:%'
+    )=?
+    ON CONFLICT(id) DO NOTHING RETURNING dataset_id`,
     [
-      ...params,
-      cursor.sessionId,
+      inspectionRowId(cursor.sessionId, cursor.bundleId, cursor.datasetId),
       lease.tenantId,
       lease.operationId,
-      ...guard,
+      cursor.sessionId,
+      cursor.bundleId,
+      cursor.datasetId,
+      manifestSha256,
+      policySha256,
+      cursor.rows,
+      timestamp,
+      lease.operationId,
+      lease.tenantId,
+      input.operationCursorGuard,
+      lease.owner,
+      lease.fencingToken,
+      timestamp,
+      timestamp,
+      rawSummary,
+      cursor.sessionId,
+      lease.tenantId,
       cursor.bundleId,
       cursor.datasetId,
       cursor.rows,
     ]
   );
+  await assertOpenValidationSessionUnderCursor(input.database, {
+    operationId: lease.operationId,
+    tenantId: lease.tenantId,
+    sessionId: cursor.sessionId,
+    phase: 'advance_validation_dataset',
+    operationCursorGuard: input.operationCursorGuard,
+    owner: lease.owner,
+    fencingToken: lease.fencingToken,
+    timestamp: input.now(),
+  });
   const saved = await input.database.queryOne<{
     manifest_sha256: string;
     policy_sha256: string;
     record_count: number;
   }>(
-    `SELECT d.* FROM tenant_backup_dataset_inspections d JOIN tenant_backup_validation_sessions s ON s.id=d.session_id AND s.tenant_id=d.tenant_id WHERE d.session_id=? AND d.tenant_id=? AND d.bundle_id=? AND d.dataset_id=? AND ${live}`,
-    [cursor.sessionId, lease.tenantId, cursor.bundleId, cursor.datasetId, ...guard]
+    `SELECT digest_sha256 AS manifest_sha256,secondary_digest_sha256 AS policy_sha256,
+            ordinal AS record_count
+     FROM tenant_backup_operation_datasets
+     WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=?
+       AND bundle_id=? AND dataset_id=?`,
+    [cursor.sessionId, lease.tenantId, cursor.bundleId, cursor.datasetId]
   );
   if (
     !saved ||
     saved.manifest_sha256 !== manifestSha256 ||
     saved.policy_sha256 !== policySha256 ||
-    saved.record_count !== cursor.rows
+    Number(saved.record_count) !== cursor.rows
   )
     fail();
   await input.assertPinnedInput();
@@ -147,7 +227,7 @@ export async function finalizeSqliteDatasetInspection(
   return { manifestSha256, policySha256, recordCount: cursor.rows };
 }
 
-/** Record consecutive authenticated datasets in one D1 batch and one operation slice. */
+/** Record consecutive authenticated datasets in one batch and one operation slice. */
 export async function finalizeSqliteDatasetBatchInspections(
   context: TenantBackupStepContext,
   input: {
@@ -211,26 +291,56 @@ export async function finalizeSqliteDatasetBatchInspections(
   if (decoded.manifest_sha256 !== manifestSha256) fail();
   const timestamp = input.now();
   if (!Number.isSafeInteger(timestamp) || timestamp < 0) fail();
-  const live = `EXISTS (SELECT 1 FROM tenant_backup_operations o WHERE o.id=s.operation_id AND o.tenant_id=s.tenant_id AND o.kind='import' AND o.state='running' AND o.phase='validate_input_modules' AND o.cursor_json=? AND o.lease_owner=? AND o.fencing_token=? AND s.fencing_token=o.fencing_token AND o.lease_expires_at>? AND o.updated_at<=?)`;
-  const guard = [input.operationCursorGuard, lease.owner, lease.fencingToken, timestamp, timestamp];
+  const rawSummary = await assertOpenValidationSessionUnderCursor(input.database, {
+    operationId: lease.operationId,
+    tenantId: lease.tenantId,
+    sessionId: input.sessionId,
+    phase: 'validate_input_modules',
+    operationCursorGuard: input.operationCursorGuard,
+    owner: lease.owner,
+    fencingToken: lease.fencingToken,
+    timestamp,
+  });
   const results = await input.database.batch(
     entries.map(({ datasetId, policySha256, recordCount }) => ({
-      sql: `INSERT INTO tenant_backup_dataset_inspections(session_id,tenant_id,bundle_id,dataset_id,manifest_sha256,policy_sha256,record_count)
-        SELECT ?,?,?,?,?,?,? FROM tenant_backup_validation_sessions s WHERE s.id=? AND s.tenant_id=? AND s.operation_id=? AND s.state='open' AND ${live}
-        AND (SELECT count(*) FROM tenant_backup_validation_records r WHERE r.session_id=s.id AND r.tenant_id=s.tenant_id AND r.bundle_id=? AND r.collection=? AND r.source_id IS NOT NULL AND instr(r.source_id, ':alias:')=0)=?
-        ON CONFLICT(session_id,bundle_id,dataset_id) DO NOTHING`,
+      sql: `INSERT INTO tenant_backup_operation_datasets
+        (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,dataset_id,
+         digest_sha256,secondary_digest_sha256,ordinal,created_at)
+        SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?
+        WHERE EXISTS (
+          SELECT 1 FROM tenant_backup_operations o
+          WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
+            AND o.phase='validate_input_modules' AND o.cursor_json=?
+            AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+            AND o.validation_summary_json=?
+        ) AND (
+          SELECT count(*) FROM tenant_backup_operation_datasets r
+          WHERE r.entry_kind='validation_record' AND r.session_or_attempt_id=? AND r.tenant_id=?
+            AND r.bundle_id=? AND r.dataset_id=? AND r.source_id IS NOT NULL
+            AND r.source_id NOT LIKE '%:alias:%'
+        )=?
+        ON CONFLICT(id) DO NOTHING`,
       params: [
-        input.sessionId,
+        inspectionRowId(input.sessionId, input.manifest.bundleId, datasetId),
         lease.tenantId,
+        lease.operationId,
+        input.sessionId,
         input.manifest.bundleId,
         datasetId,
         manifestSha256,
         policySha256,
         recordCount,
+        timestamp,
+        lease.operationId,
+        lease.tenantId,
+        input.operationCursorGuard,
+        lease.owner,
+        lease.fencingToken,
+        timestamp,
+        timestamp,
+        rawSummary,
         input.sessionId,
         lease.tenantId,
-        lease.operationId,
-        ...guard,
         input.manifest.bundleId,
         datasetId,
         recordCount,
@@ -238,20 +348,33 @@ export async function finalizeSqliteDatasetBatchInspections(
     }))
   );
   if (results.length !== entries.length || results.some((result) => !result.success)) fail();
+  await assertOpenValidationSessionUnderCursor(input.database, {
+    operationId: lease.operationId,
+    tenantId: lease.tenantId,
+    sessionId: input.sessionId,
+    phase: 'validate_input_modules',
+    operationCursorGuard: input.operationCursorGuard,
+    owner: lease.owner,
+    fencingToken: lease.fencingToken,
+    timestamp: input.now(),
+  });
   const saved = await input.database.query<{
     dataset_id: string;
     policy_sha256: string;
     record_count: number;
   }>(
-    `SELECT dataset_id,policy_sha256,record_count FROM tenant_backup_dataset_inspections
-     WHERE session_id=? AND tenant_id=? AND bundle_id=?`,
+    `SELECT dataset_id,secondary_digest_sha256 AS policy_sha256,ordinal AS record_count
+     FROM tenant_backup_operation_datasets
+     WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=? AND bundle_id=?`,
     [input.sessionId, lease.tenantId, input.manifest.bundleId]
   );
   const byId = new Map(saved.map((row) => [row.dataset_id, row]));
   if (
     entries.some((entry) => {
       const row = byId.get(entry.datasetId);
-      return row?.policy_sha256 !== entry.policySha256 || row.record_count !== entry.recordCount;
+      return (
+        row?.policy_sha256 !== entry.policySha256 || Number(row.record_count) !== entry.recordCount
+      );
     })
   )
     fail();

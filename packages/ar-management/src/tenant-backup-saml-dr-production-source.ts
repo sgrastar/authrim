@@ -284,11 +284,15 @@ export function createProductionSamlDrSnapshotSources(input: {
     createSamlDrAccountSnapshotSource(env, accounts);
     const admin = adminDatabase(context);
     await assertHeld();
-    const legacy = await admin.queryOne<{ state_json: string }>(
-      'SELECT state_json FROM settings_legacy_import_state WHERE id=1'
+    const legacy = await admin.queryOne<{ status: string | null; value_json: string | null }>(
+      "SELECT status,value_json FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='settings_legacy_import' AND state_key='singleton'"
     );
-    const migration = legacy ? (JSON.parse(legacy.state_json) as Record<string, unknown>) : null;
+    const migration =
+      legacy?.value_json !== null && legacy?.value_json !== undefined
+        ? (JSON.parse(legacy.value_json) as Record<string, unknown>)
+        : null;
     if (
+      legacy?.status !== 'completed' ||
       migration?.status !== 'completed' ||
       migration.contract !== LEGACY_IMPORT_CONTRACT ||
       migration.rejectedCount !== 0
@@ -300,7 +304,7 @@ export function createProductionSamlDrSnapshotSources(input: {
       version: string;
       projection_state: string;
     }>(
-      'SELECT category,document_json,version,projection_state FROM platform_settings_documents ORDER BY category LIMIT 129'
+      "SELECT category_or_key AS category,document_json,version_hash AS version,projection_state FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform' AND tenant_id='platform' AND scope_id='platform' ORDER BY category_or_key LIMIT 129"
     );
     if (
       settings.length > 128 ||
@@ -311,22 +315,22 @@ export function createProductionSamlDrSnapshotSources(input: {
       )
     )
       invalid();
-    const platformRows = async (table: 'destination_profiles' | 'destination_profile_versions') => {
+    const platformRows = async (table: 'mapping_profiles' | 'mapping_profile_versions') => {
       const entry = installed.find((item) => item.dataset.id === `admin.${table}`);
       if (!entry) invalid();
       return readBoundedSamlDrSqlRows(
         admin,
         table,
         entry.capture.columns,
-        table === 'destination_profiles'
-          ? "owner_scope_type='platform' AND destination_type='saml'"
-          : "profile_id IN (SELECT id FROM destination_profiles WHERE owner_scope_type='platform' AND destination_type='saml')",
+        table === 'mapping_profiles'
+          ? "profile_kind='destination' AND owner_scope_type='platform' AND profile_type='saml'"
+          : "version_kind='destination_version' AND profile_id IN (SELECT id FROM mapping_profiles WHERE profile_kind='destination' AND owner_scope_type='platform' AND profile_type='saml')",
         [],
         256
       );
     };
-    const profiles = await platformRows('destination_profiles');
-    const versions = await platformRows('destination_profile_versions');
+    const profiles = await platformRows('mapping_profiles');
+    const versions = await platformRows('mapping_profile_versions');
     await assertHeld();
     const runtime = await readSamlDrRuntimeSettings(env, context.context.lease.tenantId);
     const accountRoutes: Collections['accountRoutes'] = [];

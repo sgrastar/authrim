@@ -37,7 +37,10 @@ export async function listUserStatementConsentRecords(
     receipt_id: string | null;
     created_at: number;
     updated_at: number;
-  }>(`SELECT * FROM user_consent_records WHERE tenant_id = ? AND user_id = ?`, [tenantId, userId]);
+  }>(
+    `SELECT * FROM user_consent_records WHERE tenant_id = ? AND user_id = ? AND record_kind = 'statement'`,
+    [tenantId, userId]
+  );
 
   // node-postgres returns BIGINT as a string; the expiry and re-consent checks add to these.
   const optionalNumber = (value: number | null): number | undefined =>

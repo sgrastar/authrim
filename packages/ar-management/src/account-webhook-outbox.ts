@@ -2,6 +2,7 @@ import { materializeAccountWebhookPayload } from './account-webhook-payload';
 import {
   createEventDispatcherFromEnv,
   ensureDatabaseAdapter,
+  pruneExpiredAccountWebhookSnapshots,
   resolveTenantDatabaseSourceFromRegistry,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
   getSessionRevocationStore,
@@ -14,6 +15,19 @@ import {
   type EventPublishPayload,
 } from '@authrim/ar-lib-core';
 import type { GuestMaintenanceTarget } from './guest-lifecycle-scheduled';
+
+export type AccountWebhookOutboxKind = 'core' | 'pii';
+
+export interface AccountWebhookMaintenanceStore {
+  adapter: DatabaseAdapter;
+  bindingRef: string;
+  outboxKind?: AccountWebhookOutboxKind;
+}
+
+export interface AccountWebhookMaintenanceTarget {
+  tenantId: string;
+  adapters: AccountWebhookMaintenanceStore[];
+}
 
 export interface AccountWebhookRow {
   id: string;
@@ -38,6 +52,85 @@ interface DroppedRow {
   id: string;
   event_type: string;
   occurred_at: number | string;
+}
+
+interface CoreEventOutboxRawRow {
+  id: string;
+  tenant_id: string;
+  event_type: string;
+  subject_id: string | null;
+  payload_json: string;
+  attempt_count: number;
+  created_at: number;
+}
+
+interface PiiEventOutboxRawRow {
+  id: string;
+  tenant_id: string;
+  partition_key: string;
+  payload_json: string;
+  attempt_count: number;
+  created_at: number;
+}
+
+function parseWebhookPayload(
+  payloadJson: string,
+  fallbackUserId: string,
+  fallbackCreatedAt: number,
+  fallbackEventType = 'account.updated'
+): Omit<AccountWebhookRow, 'id' | 'tenant_id' | 'attempts'> {
+  let parsed: Record<string, unknown> = {};
+  try {
+    const raw = JSON.parse(payloadJson) as unknown;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    // Fallback below
+  }
+  const registrationState =
+    parsed.registration_state === 'guest' || parsed.registration_state === 'registered'
+      ? parsed.registration_state
+      : 'registered';
+  const previousRegistrationState =
+    parsed.previous_registration_state === 'guest' ||
+    parsed.previous_registration_state === 'registered'
+      ? parsed.previous_registration_state
+      : null;
+  return {
+    user_id: typeof parsed.user_id === 'string' && parsed.user_id ? parsed.user_id : fallbackUserId,
+    event_type:
+      typeof parsed.event_type === 'string' && parsed.event_type
+        ? parsed.event_type
+        : fallbackEventType,
+    registration_state: registrationState,
+    previous_registration_state: previousRegistrationState,
+    changed_field: typeof parsed.changed_field === 'string' ? parsed.changed_field : null,
+    occurred_at: Number(parsed.occurred_at ?? fallbackCreatedAt),
+  };
+}
+
+function toAccountWebhookRowFromCore(raw: CoreEventOutboxRawRow): AccountWebhookRow {
+  return {
+    id: raw.id,
+    tenant_id: raw.tenant_id,
+    attempts: Number(raw.attempt_count ?? 0),
+    ...parseWebhookPayload(
+      raw.payload_json,
+      raw.subject_id ?? '',
+      raw.created_at,
+      raw.event_type || 'account.updated'
+    ),
+  };
+}
+
+function toAccountWebhookRowFromPii(raw: PiiEventOutboxRawRow): AccountWebhookRow {
+  return {
+    id: raw.id,
+    tenant_id: raw.tenant_id,
+    attempts: Number(raw.attempt_count ?? 0),
+    ...parseWebhookPayload(raw.payload_json, raw.partition_key, raw.created_at),
+  };
 }
 
 /**
@@ -91,7 +184,7 @@ type Publish = (payload: EventPublishPayload, options: EventPublishOptions) => P
 /** Bounded, lease-fenced, at-least-once delivery. No PII or current user lookup in the payload. */
 export async function processAccountWebhookOutbox(
   env: Env,
-  targets: GuestMaintenanceTarget[],
+  targets: AccountWebhookMaintenanceTarget[],
   log: { warn(message: string, context?: Record<string, unknown>): void },
   options: {
     now?: () => number;
@@ -150,17 +243,60 @@ export async function processAccountWebhookOutbox(
     const audit = options.auditDropped ?? ((entry) => logSystemEvent(env, entry));
     for (const target of targets) {
       // 1. Find what is due, on every shard of the tenant.
-      const due: Array<{ adapter: DatabaseAdapter; rows: DroppedRow[] }> = [];
-      for (const { adapter, bindingRef } of target.adapters) {
+      const due: Array<{
+        adapter: DatabaseAdapter;
+        outboxKind: AccountWebhookOutboxKind;
+        rows: DroppedRow[];
+      }> = [];
+      for (const { adapter, bindingRef, outboxKind = 'core' } of target.adapters) {
         try {
-          const rows = await adapter.query<DroppedRow>(
-            `SELECT id, event_type, occurred_at FROM account_webhook_outbox
-             WHERE tenant_id = ? AND delivered_at IS NULL
-             AND next_attempt_at <= ? AND lease_until <= ? ORDER BY occurred_at, id LIMIT ${DROP_BATCH_PER_SHARD}`,
-            [target.tenantId, now(), now()],
-            { consistencyClass: 'primary_required' }
-          );
-          if (rows.length > 0) due.push({ adapter, rows });
+          const rows =
+            outboxKind === 'pii'
+              ? (
+                  await adapter.query<PiiEventOutboxRawRow>(
+                    `SELECT id, tenant_id, partition_key, payload_json, attempt_count, created_at
+                       FROM pii_event_outbox
+                      WHERE tenant_id = ? AND topic = 'account.webhook' AND delivered_at IS NULL
+                        AND status IN ('pending', 'processing', 'retry')
+                        AND next_attempt_at <= ? AND (lock_expires_at IS NULL OR lock_expires_at <= ?)
+                      ORDER BY created_at, id LIMIT ${DROP_BATCH_PER_SHARD}`,
+                    [target.tenantId, now(), now()],
+                    { consistencyClass: 'primary_required' }
+                  )
+                ).map((raw) => {
+                  const decoded = parseWebhookPayload(
+                    raw.payload_json,
+                    raw.partition_key,
+                    raw.created_at
+                  );
+                  return {
+                    id: raw.id,
+                    event_type: decoded.event_type,
+                    occurred_at: decoded.occurred_at,
+                  };
+                })
+              : (
+                  await adapter.query<CoreEventOutboxRawRow>(
+                    `SELECT id, tenant_id, event_type, subject_id, payload_json, attempt_count, created_at
+                       FROM core_event_outbox
+                      WHERE tenant_id = ? AND outbox_kind = 'account_webhook'
+                        AND completed_at IS NULL
+                        AND status IN ('pending', 'processing', 'retry')
+                        AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                        AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                      ORDER BY created_at, id LIMIT ${DROP_BATCH_PER_SHARD}`,
+                    [target.tenantId, now(), now()],
+                    { consistencyClass: 'primary_required' }
+                  )
+                ).map((raw) => {
+                  const decoded = toAccountWebhookRowFromCore(raw);
+                  return {
+                    id: raw.id,
+                    event_type: decoded.event_type,
+                    occurred_at: decoded.occurred_at,
+                  };
+                });
+          if (rows.length > 0) due.push({ adapter, outboxKind, rows });
         } catch {
           log.warn('Account webhook reconciliation deferred', {
             tenantId: target.tenantId,
@@ -185,25 +321,49 @@ export async function processAccountWebhookOutbox(
           continue;
         }
         // 3. Remove them.
-        for (const { adapter, rows: shardRows } of due) {
+        for (const { adapter, outboxKind, rows: shardRows } of due) {
           try {
-            const removed = await adapter.execute(
-              `DELETE FROM account_webhook_outbox WHERE tenant_id = ? AND delivered_at IS NULL
-               AND lease_until <= ? AND id IN (${shardRows.map(() => '?').join(', ')})`,
-              [target.tenantId, now(), ...shardRows.map((row) => row.id)]
-            );
+            const removed =
+              outboxKind === 'pii'
+                ? await adapter.execute(
+                    `DELETE FROM pii_event_outbox
+                      WHERE tenant_id = ? AND topic = 'account.webhook' AND delivered_at IS NULL
+                        AND (lock_expires_at IS NULL OR lock_expires_at <= ?)
+                        AND id IN (${shardRows.map(() => '?').join(', ')})`,
+                    [target.tenantId, now(), ...shardRows.map((row) => row.id)]
+                  )
+                : await adapter.execute(
+                    `DELETE FROM core_event_outbox
+                      WHERE tenant_id = ? AND outbox_kind = 'account_webhook'
+                        AND completed_at IS NULL
+                        AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                        AND id IN (${shardRows.map(() => '?').join(', ')})`,
+                    [target.tenantId, now(), ...shardRows.map((row) => row.id)]
+                  );
             dropped += removed.rowsAffected ?? 0;
           } catch {
             log.warn('Account webhook reconciliation deferred', { tenantId: target.tenantId });
           }
         }
       }
-      for (const { adapter } of target.adapters) {
+      for (const { adapter, outboxKind = 'core' } of target.adapters) {
         try {
-          await adapter.execute(
-            'DELETE FROM account_webhook_outbox WHERE tenant_id = ? AND delivered_at < ?',
-            [target.tenantId, now() - 30 * 86400_000]
-          );
+          if (outboxKind === 'pii') {
+            await adapter.execute(
+              `DELETE FROM pii_event_outbox
+                WHERE tenant_id = ?
+                  AND topic IN ('account.webhook', 'account.webhook.delivery_pin')
+                  AND delivered_at < ?`,
+              [target.tenantId, now() - 30 * 86400_000]
+            );
+          } else {
+            await adapter.execute(
+              `DELETE FROM core_event_outbox
+                WHERE tenant_id = ? AND outbox_kind = 'account_webhook'
+                  AND completed_at IS NOT NULL AND completed_at < ?`,
+              [target.tenantId, now() - 30 * 86400_000]
+            );
+          }
         } catch {
           log.warn('Account webhook cleanup deferred', { tenantId: target.tenantId });
         }
@@ -218,31 +378,82 @@ export async function processAccountWebhookOutbox(
   }
   for (const target of targets) {
     let publish: Publish | undefined;
-    for (const { adapter, bindingRef } of target.adapters) {
+    for (const { adapter, bindingRef, outboxKind = 'core' } of target.adapters) {
       try {
-        const rows = await adapter.query<AccountWebhookRow>(
-          `SELECT * FROM account_webhook_outbox WHERE tenant_id = ? AND delivered_at IS NULL
-           AND next_attempt_at <= ? AND lease_until <= ? ORDER BY occurred_at, id LIMIT 20`,
-          [target.tenantId, now(), now()],
-          { consistencyClass: 'primary_required' }
-        );
+        const rows =
+          outboxKind === 'pii'
+            ? (
+                await adapter.query<PiiEventOutboxRawRow>(
+                  `SELECT id, tenant_id, partition_key, payload_json, attempt_count, created_at
+                     FROM pii_event_outbox
+                    WHERE tenant_id = ? AND topic = 'account.webhook' AND delivered_at IS NULL
+                      AND status IN ('pending', 'processing', 'retry')
+                      AND next_attempt_at <= ? AND (lock_expires_at IS NULL OR lock_expires_at <= ?)
+                    ORDER BY created_at, id LIMIT 20`,
+                  [target.tenantId, now(), now()],
+                  { consistencyClass: 'primary_required' }
+                )
+              ).map(toAccountWebhookRowFromPii)
+            : (
+                await adapter.query<CoreEventOutboxRawRow>(
+                  `SELECT id, tenant_id, event_type, subject_id, payload_json, attempt_count, created_at
+                     FROM core_event_outbox
+                    WHERE tenant_id = ? AND outbox_kind = 'account_webhook'
+                      AND completed_at IS NULL
+                      AND status IN ('pending', 'processing', 'retry')
+                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                    ORDER BY created_at, id LIMIT 20`,
+                  [target.tenantId, now(), now()],
+                  { consistencyClass: 'primary_required' }
+                )
+              ).map(toAccountWebhookRowFromCore);
         for (const row of rows) {
           const lease = crypto.randomUUID();
-          const claimed = await adapter.execute(
-            `UPDATE account_webhook_outbox SET lease_token = ?, lease_until = ?, attempts = attempts + 1
-             WHERE tenant_id = ? AND id = ? AND delivered_at IS NULL AND lease_until <= ? AND next_attempt_at <= ?`,
-            [lease, now() + 15 * 60_000, target.tenantId, row.id, now(), now()]
-          );
+          const claimed =
+            outboxKind === 'pii'
+              ? await adapter.execute(
+                  `UPDATE pii_event_outbox
+                      SET status = 'processing',
+                          lock_owner = ?,
+                          lock_expires_at = ?,
+                          attempt_count = attempt_count + 1,
+                          updated_at = ?
+                    WHERE tenant_id = ? AND topic = 'account.webhook' AND id = ?
+                      AND delivered_at IS NULL
+                      AND status IN ('pending', 'processing', 'retry')
+                      AND (lock_expires_at IS NULL OR lock_expires_at <= ?)
+                      AND next_attempt_at <= ?`,
+                  [lease, now() + 15 * 60_000, now(), target.tenantId, row.id, now(), now()]
+                )
+              : await adapter.execute(
+                  `UPDATE core_event_outbox
+                      SET status = 'processing',
+                          claim_token = ?,
+                          lease_owner = ?,
+                          lease_expires_at = ?,
+                          attempt_count = attempt_count + 1,
+                          updated_at = ?
+                    WHERE tenant_id = ? AND outbox_kind = 'account_webhook' AND id = ?
+                      AND completed_at IS NULL
+                      AND status IN ('pending', 'processing', 'retry')
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
+                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?)`,
+                  [lease, lease, now() + 15 * 60_000, now(), target.tenantId, row.id, now(), now()]
+                );
           if (claimed.rowsAffected !== 1) continue;
           try {
             if (row.tenant_id !== target.tenantId)
               throw new Error('account_webhook_tenant_mismatch');
             if (row.event_type.endsWith('.deleted')) {
-              const guest = await adapter.queryOne<{ phase: string }>(
-                'SELECT phase FROM guest_account_lifecycle WHERE tenant_id = ? AND user_id = ?',
-                [target.tenantId, row.user_id],
-                { consistencyClass: 'primary_required' }
-              );
+              const guest =
+                outboxKind === 'core'
+                  ? await adapter.queryOne<{ phase: string }>(
+                      'SELECT phase FROM guest_accounts WHERE tenant_id = ? AND user_id = ?',
+                      [target.tenantId, row.user_id],
+                      { consistencyClass: 'primary_required' }
+                    )
+                  : null;
               if (
                 guest?.phase === 'deleting' ||
                 !(await deletionReady(target.tenantId, row.user_id))
@@ -291,21 +502,54 @@ export async function processAccountWebhookOutbox(
               }
             );
             if (!success) throw new Error('account_webhook_delivery_failed');
-            await adapter.execute(
-              `UPDATE account_webhook_outbox SET delivered_at = ?, lease_token = NULL, lease_until = 0
-               WHERE tenant_id = ? AND id = ? AND lease_token = ?`,
-              [now(), target.tenantId, row.id, lease]
-            );
+            if (outboxKind === 'pii') {
+              await adapter.execute(
+                `UPDATE pii_event_outbox
+                    SET status = 'delivered',
+                        delivered_at = ?,
+                        lock_owner = NULL,
+                        lock_expires_at = NULL,
+                        last_error = NULL,
+                        updated_at = ?
+                  WHERE tenant_id = ? AND topic = 'account.webhook' AND id = ? AND lock_owner = ?`,
+                [now(), now(), target.tenantId, row.id, lease]
+              );
+            } else {
+              await adapter.execute(
+                `UPDATE core_event_outbox
+                    SET status = 'delivered',
+                        completed_at = ?,
+                        claim_token = NULL,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        last_error_code = NULL,
+                        updated_at = ?
+                  WHERE tenant_id = ? AND outbox_kind = 'account_webhook' AND id = ? AND claim_token = ?`,
+                [now(), now(), target.tenantId, row.id, lease]
+              );
+            }
             delivered += 1;
           } catch {
-            await releaseForRetry(adapter, target.tenantId, row, lease, now());
+            await releaseForRetry(adapter, outboxKind, target.tenantId, row, lease, now());
             deferred += 1;
           }
         }
-        await adapter.execute(
-          'DELETE FROM account_webhook_outbox WHERE tenant_id = ? AND delivered_at < ?',
-          [target.tenantId, now() - 30 * 86400_000]
-        );
+        if (outboxKind === 'pii') {
+          await adapter.execute(
+            `DELETE FROM pii_event_outbox
+              WHERE tenant_id = ?
+                AND topic IN ('account.webhook', 'account.webhook.delivery_pin')
+                AND delivered_at < ?`,
+            [target.tenantId, now() - 30 * 86400_000]
+          );
+        } else {
+          await adapter.execute(
+            `DELETE FROM core_event_outbox
+              WHERE tenant_id = ? AND outbox_kind = 'account_webhook'
+                AND completed_at IS NOT NULL AND completed_at < ?`,
+            [target.tenantId, now() - 30 * 86400_000]
+          );
+        }
       } catch {
         log.warn('Account webhook reconciliation deferred', {
           tenantId: target.tenantId,
@@ -319,15 +563,36 @@ export async function processAccountWebhookOutbox(
 
 async function releaseForRetry(
   adapter: DatabaseAdapter,
+  outboxKind: AccountWebhookOutboxKind,
   tenantId: string,
   row: AccountWebhookRow,
   lease: string,
   now: number
 ) {
+  const nextAttemptAt = now + Math.min(3600_000, 30_000 * 2 ** Math.min(row.attempts, 7));
+  if (outboxKind === 'pii') {
+    await adapter.execute(
+      `UPDATE pii_event_outbox
+          SET status = 'retry',
+              next_attempt_at = ?,
+              lock_owner = NULL,
+              lock_expires_at = NULL,
+              updated_at = ?
+        WHERE tenant_id = ? AND topic = 'account.webhook' AND id = ? AND lock_owner = ?`,
+      [nextAttemptAt, now, tenantId, row.id, lease]
+    );
+    return;
+  }
   await adapter.execute(
-    `UPDATE account_webhook_outbox SET next_attempt_at = ?, lease_token = NULL, lease_until = 0
-     WHERE tenant_id = ? AND id = ? AND lease_token = ?`,
-    [now + Math.min(3600_000, 30_000 * 2 ** Math.min(row.attempts, 7)), tenantId, row.id, lease]
+    `UPDATE core_event_outbox
+        SET status = 'retry',
+            next_attempt_at = ?,
+            claim_token = NULL,
+            lease_owner = NULL,
+            lease_expires_at = NULL,
+            updated_at = ?
+      WHERE tenant_id = ? AND outbox_kind = 'account_webhook' AND id = ? AND claim_token = ?`,
+    [nextAttemptAt, now, tenantId, row.id, lease]
   );
 }
 
@@ -356,23 +621,25 @@ export async function processScheduledAccountWebhookOutbox(
     });
   const result = { delivered: 0, deferred: 0 };
   for (const target of targets) {
-    const adapters = [...target.adapters];
+    const adapters: AccountWebhookMaintenanceStore[] = target.adapters.map((store) => ({
+      ...store,
+      outboxKind: 'core',
+    }));
     let piiAdapters: DatabaseAdapter[] | undefined;
     try {
-      const known = new Set(adapters.map((store) => store.bindingRef));
+      const knownPii = new Set<string>();
       const piiStores = await resolvePii(target.tenantId);
       piiAdapters = piiStores.map((store) => store.adapter);
       for (const store of piiStores) {
-        if (!known.has(store.bindingRef)) {
-          adapters.push(store);
-          known.add(store.bindingRef);
+        if (!knownPii.has(store.bindingRef)) {
+          adapters.push({ ...store, outboxKind: 'pii' });
+          knownPii.add(store.bindingRef);
         }
         try {
-          await store.adapter.execute(
-            `UPDATE account_webhook_snapshots SET email_before_json = NULL, email_after_json = NULL
-           WHERE tenant_id = ? AND expires_at <= ? AND
-           (email_before_json IS NOT NULL OR email_after_json IS NOT NULL)`,
-            [target.tenantId, (options.now ?? Date.now)()]
+          await pruneExpiredAccountWebhookSnapshots(
+            store.adapter,
+            target.tenantId,
+            (options.now ?? Date.now)()
           );
         } catch {
           // Payload materialization independently enforces expiry. A cleanup failure must not

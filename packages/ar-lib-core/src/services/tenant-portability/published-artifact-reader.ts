@@ -2,6 +2,7 @@ import { TENANT_BACKUP_CONTAINER_V2_MAX_DATA_FRAMES } from './backup-container-v
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { readTenantBackupArtifact } from './artifact-reader';
 import { TENANT_BACKUP_ARTIFACT_PART_MAX_BYTES } from './artifact-writer';
+import type { StoredPublication } from './publish-artifact-step';
 
 type Bucket = Parameters<typeof readTenantBackupArtifact>[0]['bucket'];
 interface Publication {
@@ -27,16 +28,36 @@ export async function openTenantBackupDownload(input: {
     input.signal.throwIfAborted();
     const now = input.now();
     if (!Number.isSafeInteger(now) || now < 0) fail();
-    const row = await input.database.queryOne<Publication>(
-      `SELECT v.attempt_id,v.expires_at,a.part_count,a.byte_count FROM tenant_backup_publications v
-      JOIN tenant_backup_operations o ON o.id=v.operation_id AND o.tenant_id=v.tenant_id
-      JOIN tenant_backup_artifact_attempts a ON a.id=v.attempt_id AND a.tenant_id=v.tenant_id
-      WHERE v.operation_id=? AND v.tenant_id=? AND o.kind='export' AND o.state='ready' AND o.phase='export_complete'
-      AND a.state='sealed' AND v.published_at<=? AND v.expires_at>?`,
-      [input.operationId, input.tenantId, now, now]
+    const row = await input.database.queryOne<{
+      published_attempt_id: string | null;
+      publication_expires_at: number | null;
+      publication_json: string | null;
+      part_count: number;
+      byte_count: number;
+    }>(
+      `SELECT o.published_attempt_id,o.publication_expires_at,o.publication_json,
+              a.part_count,a.byte_count
+      FROM tenant_backup_operations o
+      JOIN tenant_backup_artifacts a
+        ON a.artifact_kind='export_attempt' AND a.id=o.published_attempt_id AND a.tenant_id=o.tenant_id
+      WHERE o.id=? AND o.tenant_id=? AND o.kind='export' AND o.state='ready' AND o.phase='export_complete'
+        AND a.state='sealed' AND o.publication_expires_at>?`,
+      [input.operationId, input.tenantId, now]
     );
+    if (!row?.published_attempt_id || !row.publication_json) fail();
+    let parsed: StoredPublication;
+    try {
+      parsed = JSON.parse(row.publication_json) as StoredPublication;
+    } catch {
+      return fail();
+    }
     if (
-      !row ||
+      parsed.attempt_id !== row.published_attempt_id ||
+      parsed.expires_at !== row.publication_expires_at ||
+      !Number.isSafeInteger(parsed.published_at) ||
+      !Number.isSafeInteger(parsed.expires_at) ||
+      parsed.published_at > now ||
+      parsed.expires_at <= now ||
       !Number.isSafeInteger(row.part_count) ||
       row.part_count < 1 ||
       row.part_count > TENANT_BACKUP_CONTAINER_V2_MAX_DATA_FRAMES + 1 ||
@@ -44,7 +65,12 @@ export async function openTenantBackupDownload(input: {
       row.byte_count < 1
     )
       fail();
-    return row;
+    return {
+      attempt_id: row.published_attempt_id,
+      part_count: row.part_count,
+      byte_count: row.byte_count,
+      expires_at: parsed.expires_at,
+    };
   }
   const pinned = await head();
   async function check(): Promise<void> {
@@ -67,7 +93,9 @@ export async function openTenantBackupDownload(input: {
         sha256: string;
         uploaded: number;
       }>(
-        'SELECT object_key,byte_count,sha256,uploaded FROM tenant_backup_artifact_parts WHERE attempt_id=? AND tenant_id=? AND ordinal=?',
+        `SELECT object_key,byte_count,checksum_sha256 AS sha256,secondary_ordinal AS uploaded
+         FROM tenant_backup_artifacts
+         WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal=?`,
         [pinned.attempt_id, input.tenantId, ordinal]
       );
       if (
@@ -75,8 +103,6 @@ export async function openTenantBackupDownload(input: {
         part.uploaded !== 1 ||
         !Number.isSafeInteger(part.byte_count) ||
         part.byte_count < 1 ||
-        // Same bound as the writer: v2 frames are 4 MiB of plaintext plus framing, one-shot v2
-        // capacity parts up to 16 MiB; legacy v1 parts stay at 4 MiB and fit as well.
         part.byte_count > TENANT_BACKUP_ARTIFACT_PART_MAX_BYTES ||
         part.byte_count > pinned.byte_count - total ||
         !/^[a-f0-9]{64}$/.test(part.sha256) ||
@@ -120,7 +146,8 @@ export async function openTenantBackupDownload(input: {
     if (
       total !== pinned.byte_count ||
       (await input.database.queryOne(
-        'SELECT ordinal FROM tenant_backup_artifact_parts WHERE attempt_id=? AND tenant_id=? AND ordinal>=? LIMIT 1',
+        `SELECT ordinal FROM tenant_backup_artifacts
+         WHERE artifact_kind='export_part' AND parent_artifact_id=? AND tenant_id=? AND ordinal>=? LIMIT 1`,
         [pinned.attempt_id, input.tenantId, pinned.part_count]
       ))
     )

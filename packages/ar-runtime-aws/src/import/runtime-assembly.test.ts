@@ -54,7 +54,7 @@ describe('AWS SAML backup assembly coverage', () => {
         rows: 1,
       },
       {
-        id: 'admin.field_mapping_activations',
+        id: 'admin.field_mapping_sets',
         module: 'mapping',
         kind: 'settings',
         store: 'database',

@@ -66,10 +66,11 @@ export async function hmacScopedValues(
   let create = false;
   if (options.forErasure !== true) {
     const used = await adapter.queryOne<{ n: number }>(
-      `SELECT (SELECT COUNT(*) FROM retired_identifier_values WHERE tenant_id = ?)
-            + (SELECT COUNT(*) FROM mapped_identifier_values WHERE tenant_id = ?)
-            + (SELECT COUNT(*) FROM identifier_source_values WHERE tenant_id = ?) AS n`,
-      [tenantId, tenantId, tenantId]
+      `SELECT COUNT(*) AS n
+         FROM mapped_identifiers
+        WHERE tenant_id = ?
+          AND record_kind IN ('retired_hmac', 'stored_value', 'source_value')`,
+      [tenantId]
     );
     create = Number(used?.n ?? 0) === 0;
   }
@@ -96,7 +97,12 @@ export async function hmacScopedValues(
   }
   if (!options.forErasure) {
     const other = await adapter.queryOne<{ key_id: string }>(
-      `SELECT key_id FROM retired_identifier_values WHERE tenant_id = ? AND key_id <> ? LIMIT 1`,
+      `SELECT key_id
+         FROM mapped_identifiers
+        WHERE tenant_id = ?
+          AND record_kind = 'retired_hmac'
+          AND key_id <> ?
+        LIMIT 1`,
       [tenantId, keyId]
     );
     if (other) throw new RetiredValuesUnavailableError('key_mismatch');
@@ -135,16 +141,18 @@ export function retireStatement(
   keyId: string,
   now: number
 ): { sql: string; params: unknown[] } {
+  const id = `retired:${tenantId}:${kind}:${scope}:${hmac}:${accountHmac}`;
   return {
-    sql: `INSERT OR IGNORE INTO retired_identifier_values
-            (tenant_id, kind, scope, value_hmac, account_hmac, key_id, retired_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    params: [tenantId, kind, scope, hmac, accountHmac, keyId, now],
+    sql: `INSERT INTO mapped_identifiers
+            (id, tenant_id, record_kind, scope_name, retired_kind, value_hmac, account_hmac, key_id, created_at, updated_at)
+          VALUES (?, ?, 'retired_hmac', ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT DO NOTHING`,
+    params: [id, tenantId, scope, kind, hmac, accountHmac, keyId, now, now],
   };
 }
 
-const FAIL_COLUMNS = `(tenant_id, kind, scope, value_hmac, account_hmac, key_id, retired_at)
-            SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL`;
+const FAIL_COLUMNS = `(id, tenant_id, record_kind, scope_name, created_at, updated_at)
+            SELECT NULL, NULL, NULL, NULL, NULL, NULL`;
 
 /**
  * A guard for a batch: fails the whole batch (a NOT NULL violation, so every statement of it rolls
@@ -157,7 +165,7 @@ export function guardRowExists(
   params: unknown[]
 ): { sql: string; params: unknown[] } {
   return {
-    sql: `INSERT INTO retired_identifier_values ${FAIL_COLUMNS}
+    sql: `INSERT INTO mapped_identifiers ${FAIL_COLUMNS}
            WHERE NOT EXISTS (SELECT 1 FROM ${table} WHERE ${where})`,
     params,
   };
@@ -170,7 +178,7 @@ export function guardRowAbsent(
   params: unknown[]
 ): { sql: string; params: unknown[] } {
   return {
-    sql: `INSERT INTO retired_identifier_values ${FAIL_COLUMNS}
+    sql: `INSERT INTO mapped_identifiers ${FAIL_COLUMNS}
            WHERE EXISTS (SELECT 1 FROM ${table} WHERE ${where})`,
     params,
   };
@@ -194,9 +202,9 @@ export async function findRetired(
       value_hmac: string;
       account_hmac: string;
     }>(
-      `SELECT scope, value_hmac, account_hmac FROM retired_identifier_values
-        WHERE tenant_id = ? AND kind = ?
-          AND (${chunk.map(() => '(scope = ? AND value_hmac = ?)').join(' OR ')})`,
+      `SELECT scope_name AS scope, value_hmac, account_hmac FROM mapped_identifiers
+        WHERE tenant_id = ? AND record_kind = 'retired_hmac' AND retired_kind = ?
+          AND (${chunk.map(() => '(scope_name = ? AND value_hmac = ?)').join(' OR ')})`,
       [tenantId, kind, ...chunk.flatMap((entry) => [entry.scope, entry.hmac])]
     );
     for (const row of rows) {

@@ -61,9 +61,10 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(body).toContain('receiver.example');
       for (const secret of ['must-not-log', 'decrypted-secret', 'token=secret', 'encrypted-secret'])
         expect(body).not.toContain(secret);
-      expect(f.db.prepare('SELECT COUNT(*) n FROM log_iceberg_records').get()?.n).toBe(
-        mode === 'scheduled' ? 1 : 0
-      );
+      expect(
+        f.db.prepare("SELECT COUNT(*) n FROM log_iceberg_records WHERE record_kind='record'").get()
+          ?.n
+      ).toBe(mode === 'scheduled' ? 1 : 0);
       if (mode === 'pipeline')
         expect(f.queueMessages).toMatchObject([
           { payload_type: 'iceberg_ingest', source_dataset: 'runtime.webhook_delivery_events' },

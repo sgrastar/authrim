@@ -69,7 +69,7 @@ describe('delivery-events (mutation coverage, part B)', () => {
     expect(res.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'WHERE tenant_key = ? AND lane = ? AND status = ? AND created_at >= ? AND created_at <= ?'
+      "WHERE record_kind = 'delivery_event' AND tenant_key = ? AND lane = ? AND status = ? AND created_at >= ? AND created_at <= ?"
     );
     expect(sql).toContain('ORDER BY created_at DESC, id DESC');
     expect(params).toEqual(['tk_1', 'critical', 'failed', 100, 900, 8]);
@@ -101,7 +101,7 @@ describe('delivery-events (mutation coverage, part B)', () => {
     );
     expect(bare.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).not.toContain('WHERE');
+    expect(sql).toContain("WHERE record_kind = 'delivery_event'");
     expect(params).toEqual([51]);
   });
 
@@ -260,7 +260,7 @@ describe('delivery-summary (mutation coverage, part B)', () => {
     expect(res.status).toBe(200);
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
     expect(sql).toContain(
-      'WHERE bucket_start_at >= ? AND bucket_start_at <= ? AND tenant_key = ? AND lane = ? AND status = ?'
+      "WHERE aggregate_kind = 'delivery_bucket' AND window_start_at >= ? AND window_start_at <= ? AND tenant_key = ? AND lane = ? AND status = ?"
     );
     expect(params).toEqual([100, 900, 'tk_1', 'critical', 'sent', 9]);
     expect(res.body.item).toEqual({
@@ -279,7 +279,7 @@ describe('delivery-summary (mutation coverage, part B)', () => {
     );
     const after = Date.now();
     const [sql, params] = mockAdapter.query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('WHERE bucket_start_at >= ?\n');
+    expect(sql).toContain("WHERE aggregate_kind = 'delivery_bucket' AND window_start_at >= ?\n");
     expect(params).toHaveLength(2);
     expect(params[0] as number).toBeGreaterThanOrEqual(before - 24 * 3600 * 1000);
     expect(params[0] as number).toBeLessThanOrEqual(after - 24 * 3600 * 1000);

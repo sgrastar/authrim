@@ -38,7 +38,11 @@ async function credential(
   );
   database
     .prepare(
-      `INSERT INTO plugin_runner_encrypted_configs (installation_id, config_key, config_version, injection_kind, injection_name, destination_host, encryption_key_id, encrypted_value, nonce_fingerprint, created_at, updated_at) VALUES ('installation-a', ?, 1, ?, ?, ?, 'v1', ?, ?, 1, 1)`
+      `INSERT INTO plugin_encrypted_configs (
+         installation_id, config_key, config_version, record_kind, tenant_id,
+         injection_kind, injection_name, destination_host, encryption_key_id,
+         encrypted_value, nonce_fingerprint, reencrypt_state, created_at, updated_at
+       ) VALUES ('installation-a', ?, 1, 'credential', 'tenant-a', ?, ?, ?, 'v1', ?, ?, 'current', 1, 1)`
     )
     .run(
       key,
@@ -83,16 +87,48 @@ const send = (g: ReturnType<typeof gateway>, init: RequestInit & { url?: string 
     })
   );
 const audit = () =>
-  database.prepare('SELECT * FROM plugin_runner_egress_audit').all() as Array<
-    Record<string, unknown>
-  >;
+  database.prepare('SELECT * FROM plugin_egress_audit').all() as Array<Record<string, unknown>>;
 const AUDIT_ID = /^egress-[0-9a-f-]{36}$/u;
 
-async function builtin() {
+function openTenantGate() {
   database.exec(
-    `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, platform_rate_per_minute, created_at, updated_at) VALUES ('installation-a', 'tenant-a', 'notifier-plugin', 'in_process', NULL, 'enabled', 1, 60, 1, 1);
-     INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('notifier-plugin', 'rule-1', 'exact', '${HOST}', 1);`
+    `INSERT INTO plugin_installations (
+       installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+       state, config_version, external_gate_json, created_at, updated_at
+     ) VALUES (
+       'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+       'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+     )`
   );
+}
+
+async function builtin() {
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, platform_rate_per_minute, created_at, updated_at
+       ) VALUES (
+         'installation-a', 'installation', 'tenant-a', 'notifier-plugin', 'in_process',
+         NULL, 'enabled', 1, 60, 1, 1
+       )`
+    )
+    .run();
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, egress_allowed_hosts_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:notifier-plugin', 'plugin_policy', '__platform__', 'notifier-plugin',
+         'in_process', NULL, 'enabled', 1, ?, 1, 1
+       )`
+    )
+    .run(
+      JSON.stringify([
+        { rule_id: 'rule-1', match_kind: 'exact', host_pattern: HOST, created_at: 1 },
+      ])
+    );
 }
 async function dynamic(gate = true) {
   seedPlugin(database, {
@@ -106,11 +142,10 @@ async function dynamic(gate = true) {
     state: 'enabled',
   });
   seedArtifact(database, id, VERSION_1, 'active', 'plugin-a');
-  database.exec('UPDATE plugin_runner_installations SET platform_rate_per_minute = 60');
-  if (gate)
-    database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
-    );
+  database.exec(
+    "UPDATE plugin_installations SET platform_rate_per_minute = 60 WHERE installation_id = 'installation-a'"
+  );
+  if (gate) openTenantGate();
 }
 
 beforeEach(() => {
@@ -138,14 +173,16 @@ describe('audit trail', () => {
     expect(new Set(rows.map((row) => row.audit_id)).size).toBe(3);
   });
   it('records the rate-limit outcomes without a credential flag and with fresh ids', async () => {
-    database.exec('UPDATE plugin_runner_installations SET platform_rate_per_minute = 1');
+    database.exec(
+      "UPDATE plugin_installations SET platform_rate_per_minute = 1 WHERE installation_id = 'installation-a'"
+    );
     await send(gateway());
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_rate_limited$/u);
     await expect(
       send(
         gateway({
           intercept: (call) => {
-            if (call.kind === 'run' && call.sql.includes('rate_limit_buckets'))
+            if (call.kind === 'run' && call.sql.includes('plugin_runtime_limits'))
               throw new Error('down');
             return undefined;
           },
@@ -158,9 +195,22 @@ describe('audit trail', () => {
     }
   });
   it('records a wildcard-only approval without a credential flag', async () => {
-    database.exec(
-      "DELETE FROM plugin_runner_egress_allowed_hosts; INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('notifier-plugin', 'rule-1', 'suffix_wildcard', '*.example.com', 1)"
-    );
+    database
+      .prepare(
+        `UPDATE plugin_installations
+            SET egress_allowed_hosts_json = ?
+          WHERE installation_id = 'plugin-policy:notifier-plugin'`
+      )
+      .run(
+        JSON.stringify([
+          {
+            rule_id: 'rule-1',
+            match_kind: 'suffix_wildcard',
+            host_pattern: '*.example.com',
+            created_at: 1,
+          },
+        ])
+      );
     await expect(send(gateway())).rejects.toThrow(/wildcard/u);
     expect(audit()[0]).toMatchObject({ credential_injected: 0, result_code: 'host_denied' });
     expect(audit()[0]?.audit_id).toMatch(AUDIT_ID);
@@ -190,7 +240,7 @@ describe('audit trail', () => {
       send(
         gateway({
           intercept: (call) =>
-            call.kind === 'run' && call.sql.includes('INSERT INTO plugin_runner_egress_audit')
+            call.kind === 'run' && call.sql.includes('INSERT INTO plugin_egress_audit')
               ? { value: { success: true, results: [], meta: { changes: 0 } } }
               : undefined,
         })
@@ -329,19 +379,14 @@ describe('Dynamic Worker installations', () => {
     const g = gateway();
     await send(g);
     expect(must(g.fetcher.mock.calls[0])[0].headers.get('Authorization')).toBe('Bearer dyn-secret');
-    const rules = must(
-      g.calls.find(
-        (c) =>
-          c.kind === 'all' && c.sql.includes('plugin_runner_dynamic_worker_egress_allowed_hosts')
-      )
+    const releaseQuery = must(
+      g.calls.find((c) => c.kind === 'first' && c.sql.includes('FROM plugin_releases release'))
     );
-    expect(rules.values).toEqual(['plugin-a', VERSION_1, 101]);
+    expect(releaseQuery.values).toEqual(['plugin-a', VERSION_1]);
     const credentials = must(
-      g.calls.find(
-        (c) => c.kind === 'all' && c.sql.includes('plugin_runner_dynamic_worker_credential_slots')
-      )
+      g.calls.find((c) => c.kind === 'all' && c.sql.includes('FROM plugin_encrypted_configs'))
     );
-    expect(credentials.values).toEqual(['plugin-a', VERSION_1, 'installation-a', 1, HOST, 17]);
+    expect(credentials.values).toEqual(['installation-a', 1, HOST, 17]);
     expect(audit()).toMatchObject([{ result_code: 'http_200', credential_injected: 1 }]);
   });
   it('ignores a credential that no longer matches the release slot', async () => {
@@ -354,18 +399,14 @@ describe('Dynamic Worker installations', () => {
   it('refuses while the tenant gate is closed, without a pin or with a revoked release', async () => {
     await dynamic(false);
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
-    database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
-    );
+    openTenantGate();
     await expect(send(gateway())).resolves.toBeInstanceOf(Response);
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
+    await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
+    database.exec("UPDATE plugin_releases SET state = 'published', manifest_state = 'revoked'");
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
     database.exec(
-      "UPDATE plugin_runner_dynamic_worker_releases SET state = 'published'; UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'"
-    );
-    await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
-    database.exec(
-      "UPDATE plugin_runner_dynamic_worker_manifests SET state = 'active'; UPDATE plugin_runner_dynamic_worker_artifacts SET state = 'retired', activated_at = NULL"
+      "UPDATE plugin_releases SET manifest_state = 'active'; UPDATE plugin_installations SET pinned_version_digest = NULL, pinned_activated_at = NULL WHERE installation_id = 'installation-a'"
     );
     await expect(send(gateway())).rejects.toThrow(/^plugin_egress_installation_unavailable$/u);
   });
@@ -374,10 +415,42 @@ describe('Dynamic Worker installations', () => {
     await expect(
       send(
         gateway({
-          rewrite: (call, value) =>
-            call.kind === 'all' && call.sql.includes('credential_slots')
-              ? { ...(value as object), results: Array.from({ length: 17 }, () => ({})) }
-              : value,
+          rewrite: (call, value) => {
+            if (
+              call.kind === 'first' &&
+              call.sql.includes('FROM plugin_releases release') &&
+              value
+            ) {
+              return {
+                ...(value as object),
+                credential_slots_json: JSON.stringify(
+                  Array.from({ length: 17 }, (_, i) => ({
+                    config_key: `k${i}`,
+                    required: 0,
+                    destination_host: HOST,
+                    injection_kind: 'header',
+                    injection_name: `X-Key-${i}`,
+                    updated_at: 1,
+                  }))
+                ),
+              };
+            }
+            if (call.kind === 'all' && call.sql.includes('FROM plugin_encrypted_configs')) {
+              return {
+                ...(value as object),
+                results: Array.from({ length: 17 }, (_, i) => ({
+                  config_key: `k${i}`,
+                  config_version: 1,
+                  destination_host: HOST,
+                  injection_kind: 'header',
+                  injection_name: `X-Key-${i}`,
+                  encryption_key_id: 'v1',
+                  encrypted_value: 'enc:v1:a:b',
+                })),
+              };
+            }
+            return value;
+          },
         })
       )
     ).rejects.toThrow(/^plugin_egress_credential_limit_exceeded$/u);
@@ -388,22 +461,32 @@ describe('rule and credential limits', () => {
   beforeEach(async () => {
     await builtin();
   });
-  it('asks for at most 101 rules and reads from the primary', async () => {
+  it('reads installation and policy rules from the primary', async () => {
     const g = gateway();
     await send(g);
     expect(
-      must(
-        g.calls.find(
-          (c) => c.kind === 'all' && c.sql.includes('plugin_runner_egress_allowed_hosts')
-        )
-      ).values
-    ).toEqual(['notifier-plugin', 101]);
+      must(g.calls.find((c) => c.kind === 'first' && c.sql.includes('plugin_egress_json'))).values
+    ).toEqual(['installation-a', 'tenant-a']);
     expect(g.calls.find((c) => c.kind === 'session')?.sql).toBe('first-primary');
   });
   it('does not treat a wildcard approval as an exact one because another exact rule exists', async () => {
-    database.exec(
-      "DELETE FROM plugin_runner_egress_allowed_hosts; INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('notifier-plugin', 'r1', 'exact', 'other.example.com', 1), ('notifier-plugin', 'r2', 'suffix_wildcard', '*.example.com', 1)"
-    );
+    database
+      .prepare(
+        `UPDATE plugin_installations
+            SET egress_allowed_hosts_json = ?
+          WHERE installation_id = 'plugin-policy:notifier-plugin'`
+      )
+      .run(
+        JSON.stringify([
+          { rule_id: 'r1', match_kind: 'exact', host_pattern: 'other.example.com', created_at: 1 },
+          {
+            rule_id: 'r2',
+            match_kind: 'suffix_wildcard',
+            host_pattern: '*.example.com',
+            created_at: 1,
+          },
+        ])
+      );
     const g = gateway();
     await expect(send(g)).rejects.toThrow(/^plugin_egress_wildcard_requires_controlled_proxy$/u);
     expect(g.fetcher).not.toHaveBeenCalled();

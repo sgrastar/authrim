@@ -23,7 +23,9 @@ describe.each(['scheduled', 'pipeline'] as const)(
       });
       expect(
         f.db
-          .prepare('SELECT state,token_hash FROM directory_auth_migration_transactions WHERE id=?')
+          .prepare(
+            "SELECT state,token_hash FROM directory_migration_user_states WHERE id=? AND record_kind='transaction'"
+          )
           .get(transaction.id)
       ).toMatchObject({ state: 'active', token_hash: 'sha256:opaque' });
       expect(
@@ -36,10 +38,12 @@ describe.each(['scheduled', 'pipeline'] as const)(
       ).toBe(true);
       expect(
         f.db
-          .prepare('SELECT state,token_hash FROM directory_auth_migration_transactions WHERE id=?')
+          .prepare(
+            "SELECT state,token_hash FROM directory_migration_user_states WHERE id=? AND record_kind='transaction'"
+          )
           .get(transaction.id)
       ).toMatchObject({ state: 'completed', token_hash: `completed:${transaction.id}` });
-      const rows = await f.rows('core.directory_auth_migration_transaction_events');
+      const rows = await f.rows('core.core_audit_events');
       expect(rows).toHaveLength(2);
       expect(rows.map((row) => row.event_type).sort()).toEqual([
         'created',
@@ -47,8 +51,11 @@ describe.each(['scheduled', 'pipeline'] as const)(
       ]);
       expect(rows.every((row) => row.transaction_id === transaction.id)).toBe(true);
       expect(
-        f.db.prepare('SELECT COUNT(*) AS n FROM directory_auth_migration_transaction_events').get()
-          ?.n
+        f.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM core_audit_events WHERE event_category = 'directory_migration'"
+          )
+          .get()?.n
       ).toBe(0);
       expect(
         await completeDirectoryAuthEmailCodeFallback(f.env, f.adapter, {
@@ -58,7 +65,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
           now: f.now + 2000,
         })
       ).toBe(false);
-      expect(await f.rows('core.directory_auth_migration_transaction_events')).toHaveLength(2);
+      expect(await f.rows('core.core_audit_events')).toHaveLength(2);
     });
   }
 );

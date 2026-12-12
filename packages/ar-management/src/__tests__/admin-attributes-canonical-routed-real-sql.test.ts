@@ -4,7 +4,7 @@
  * Lookup transport are explicit seams; their signed routing verification is covered separately.
  * No request begins with an AccountDataContext. Audit delivery alone is recorded as a seam.
  */
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -114,10 +114,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function openStore(family: 'core' | 'pii', binding: string): Store {
   const db = new DatabaseSync(':memory:');
   const migrations = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  for (const filename of [`001_0_5_0_${family}_baseline.sql`]) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(filename, migrations), 'utf8'), 'sqlite')
-    );
+  for (const sql of readCurrentStreamSql(migrations)) {
+    db.exec(sql);
   }
   db.exec('PRAGMA foreign_keys=ON');
   const values = (params: unknown[] = []) => {
@@ -205,7 +203,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
       });
       core.db
         .prepare(
-          "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND legacy_user_id=?"
+          "UPDATE identity_accounts SET directory_publication_state='active' WHERE tenant_id=? AND user_id=?"
         )
         .run(tenantId, userId);
     }
@@ -222,32 +220,34 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
     function attribute(core: Store, userId = USER, name = 'department', tenantId = TENANT) {
       core.db
         .prepare(
-          `INSERT INTO user_verified_attributes
-          (id,tenant_id,user_id,attribute_name,attribute_value,source_type,verified_at,created_at,updated_at)
-         VALUES(?,?,?,?,?,'manual',1,1,1)`
+          `INSERT INTO subject_verifications
+          (id,record_kind,tenant_id,user_id,attribute_name,attribute_value,source_type,verified_at,created_at,updated_at)
+         VALUES(?,'verified_attribute',?,?,?,?,'manual','1',1,1)`
         )
         .run(`attr:${tenantId}:${userId}:${name}`, tenantId, userId, name, 'engineering');
     }
     function ledger(core: Store) {
-      return core.db.prepare('SELECT * FROM user_verified_attributes ORDER BY id').all();
+      return core.db
+        .prepare(
+          "SELECT * FROM subject_verifications WHERE record_kind = 'verified_attribute' ORDER BY id"
+        )
+        .all();
     }
     function identity(core: Store) {
       return core.db.prepare('SELECT * FROM identity_accounts ORDER BY id').all();
     }
     function personal(pii: Store) {
-      return pii.db.prepare('SELECT * FROM identity_sensitive_values ORDER BY id').all();
+      return pii.db.prepare('SELECT * FROM account_pii_records ORDER BY account_id').all();
     }
     function restrict(status: string, userId = USER, subjectOnly = false) {
       if (!subjectOnly)
         accountA.db
-          .prepare(
-            'UPDATE identity_accounts SET lifecycle_state=? WHERE tenant_id=? AND legacy_user_id=?'
-          )
+          .prepare('UPDATE identity_accounts SET lifecycle_state=? WHERE tenant_id=? AND user_id=?')
           .run(status, TENANT, userId);
       accountA.db
         .prepare(
           `UPDATE identity_subjects SET lifecycle_state=? WHERE tenant_id=? AND id=(
-           SELECT primary_subject_id FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?)`
+           SELECT primary_subject_id FROM identity_accounts WHERE tenant_id=? AND user_id=?)`
         )
         .run(status, TENANT, TENANT, userId);
     }
@@ -334,7 +334,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
                 lifecycle_state: string;
                 directory_publication_state: string;
               }>(
-                'SELECT lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND legacy_user_id=?',
+                'SELECT lifecycle_state,directory_publication_state FROM identity_accounts WHERE tenant_id=? AND user_id=?',
                 [input.tenantId, input.identifier]
               );
               if (
@@ -344,7 +344,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
               )
                 return [];
               const owner = await pii.adapter.queryOne<{ owner_id: string }>(
-                "SELECT owner_id FROM identity_sensitive_values WHERE tenant_id=? AND owner_type='runtime_user' AND owner_id=? LIMIT 1",
+                'SELECT user_id AS owner_id FROM account_pii_records WHERE tenant_id=? AND user_id=? LIMIT 1',
                 [input.tenantId, input.identifier]
               );
               if (!owner) throw new Error('cross_shard_account_pii_owner_invalid');
@@ -462,7 +462,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
       restrict('active');
       accountA.db
         .prepare(
-          "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND legacy_user_id=?"
+          "UPDATE identity_accounts SET directory_publication_state='pending' WHERE tenant_id=? AND user_id=?"
         )
         .run(TENANT, USER);
       expect((await assign()).status).toBe(404);
@@ -487,13 +487,17 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
       });
       expect(
         metadata.db
-          .prepare('SELECT user_id,attribute_name FROM user_verified_attributes WHERE id=?')
+          .prepare(
+            "SELECT user_id,attribute_name FROM subject_verifications WHERE id=? AND record_kind='verified_attribute'"
+          )
           .get('attribute-created')
       ).toEqual({ user_id: USER, attribute_name: 'assigned' });
       if (topology !== 'single')
         expect(
           accountA.db
-            .prepare('SELECT id FROM user_verified_attributes WHERE id=?')
+            .prepare(
+              "SELECT id FROM subject_verifications WHERE id=? AND record_kind='verified_attribute'"
+            )
             .get('attribute-created')
         ).toBeUndefined();
       expect([ledger(accountB), personal(piiA), personal(piiB), identity(accountA)]).toEqual(
@@ -515,7 +519,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
       // Nonrouted topology still has the explicit local PII owner: make contact values absent there.
       if (topology === 'single')
         piiA.db
-          .prepare('DELETE FROM identity_sensitive_values WHERE tenant_id=? AND owner_id=?')
+          .prepare('DELETE FROM account_pii_records WHERE tenant_id=? AND user_id=?')
           .run(TENANT, USER);
       const known = await request(`/attributes/users/${USER}`);
       expect(known.status).toBe(200);
@@ -530,7 +534,7 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
 
     it('keeps Core identity distinct from absent PII rows without reading a default-store decoy', async () => {
       piiA.db
-        .prepare('DELETE FROM identity_sensitive_values WHERE tenant_id=? AND owner_id=?')
+        .prepare('DELETE FROM account_pii_records WHERE tenant_id=? AND user_id=?')
         .run(TENANT, USER);
       const before = [ledger(metadata), identity(accountA), personal(defaultPii)];
       state.reads = [];
@@ -615,7 +619,9 @@ for (const topology of ['single', 'shared_pool', 'tenant_exclusive'] as const) {
       });
 
       it('resolves 100 distinct contacts across both owners without an oversized bind or context reuse', async () => {
-        metadata.db.exec('DELETE FROM user_verified_attributes');
+        metadata.db.exec(
+          "DELETE FROM subject_verifications WHERE record_kind = 'verified_attribute'"
+        );
         for (let index = 0; index < 100; index += 1) {
           const user = `page-user-${String(index).padStart(3, '0')}`;
           const core = index % 2 ? accountB : accountA;

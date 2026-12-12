@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { resolve } from 'node:path';
 import { DatabaseSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
@@ -29,20 +29,11 @@ function runbook(name: string): string {
   return match[1];
 }
 
-function baseline(...paths: string[]): InstanceType<typeof DatabaseSync> {
+function openStreamDatabase(streamRelativeDir: string): InstanceType<typeof DatabaseSync> {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    paths
-      .map((path) =>
-        readMigrationSource(
-          resolve(REPO_ROOT, path.slice(0, path.lastIndexOf('/'))),
-          path.slice(path.lastIndexOf('/') + 1)
-        )
-      )
-      .join('\n')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, streamRelativeDir))) {
+    db.exec(sql);
+  }
   return db;
 }
 
@@ -88,13 +79,8 @@ describe('identity mapping implicit-application runbook SQL', () => {
   let core: InstanceType<typeof DatabaseSync>;
 
   beforeEach(() => {
-    // With the step's own output target, which the resolver reads.
-    admin = baseline(
-      'migrations/admin/d1/001_0_4_0_admin_baseline.sql',
-      'migrations/admin/d1/021_mapping_transform_step_target.sql',
-      'migrations/admin/d1/023_mapping_rule_graph.sql'
-    );
-    core = baseline('migrations/core/d1/001_0_4_0_core_baseline.sql');
+    admin = openStreamDatabase('migrations/admin/d1');
+    core = openStreamDatabase('migrations/core/d1');
   });
 
   afterEach(() => {
@@ -113,12 +99,14 @@ describe('identity mapping implicit-application runbook SQL', () => {
     schema: unknown;
     state?: string;
   }): void {
+    const rawSchema =
+      typeof input.schema === 'string' ? input.schema : JSON.stringify(input.schema);
     admin
       .prepare(
-        `INSERT INTO destination_profiles
-           (id, tenant_id, destination_type, profile_key, display_name, lifecycle_state,
-            active_version_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1)`
+        `INSERT INTO mapping_profiles
+           (id, tenant_id, profile_kind, profile_type, profile_key, display_name, owner_scope_type,
+            lifecycle_state, active_version_id, created_at, updated_at)
+         VALUES (?, ?, 'destination', ?, ?, ?, ?, ?, ?, 1, 1)`
       )
       .run(
         input.id,
@@ -126,85 +114,111 @@ describe('identity mapping implicit-application runbook SQL', () => {
         input.type,
         `key-${input.id}`,
         input.id,
+        input.tenant === 'platform' ? 'platform' : 'tenant',
         input.state ?? 'active',
         `ver-${input.id}`
       );
-    admin
-      .prepare(
-        `INSERT INTO destination_profile_versions
-           (id, tenant_id, profile_id, version_label, lifecycle_state, schema_hash, schema_json,
-            validation_summary_json, warning_summary_json, release_impact_json, created_at, updated_at)
-         VALUES (?, ?, ?, 'v1', 'active', 'hash', ?, '{}', '{}', '{}', 1, 1)`
-      )
-      .run(
-        `ver-${input.id}`,
-        input.tenant,
-        input.id,
-        typeof input.schema === 'string' ? input.schema : JSON.stringify(input.schema)
-      );
+    let invalidJson = false;
+    try {
+      JSON.parse(rawSchema);
+    } catch {
+      invalidJson = true;
+    }
+    if (invalidJson) admin.exec('PRAGMA ignore_check_constraints = ON');
+    try {
+      admin
+        .prepare(
+          `INSERT INTO mapping_profile_versions
+             (id, tenant_id, version_kind, profile_id, version_label, lifecycle_state, schema_hash,
+              schema_json, details_json, created_at, updated_at)
+           VALUES (?, ?, 'destination_version', ?, 'v1', 'active', 'hash', ?, '{}', 1, 1)`
+        )
+        .run(`ver-${input.id}`, input.tenant, input.id, rawSchema);
+    } finally {
+      if (invalidJson) admin.exec('PRAGMA ignore_check_constraints = OFF');
+    }
   }
 
   /** A Mapping Set with one version, one rule and one edge, activated under `scope`. */
   function addMapping(input: MappingInput): void {
     const tenant = input.tenant ?? 'tenant-a';
     const id = input.id;
-    admin
-      .prepare(
-        `INSERT INTO field_mapping_sets
-           (id, tenant_id, field_mapping_key, display_name, lifecycle_state, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'active', 1, 1)`
-      )
-      .run(`set-${id}`, tenant, `key-${id}`, `Set ${id}`);
-    admin
-      .prepare(
-        `INSERT INTO field_mapping_versions
-           (id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
-            created_at, updated_at)
-         VALUES (?, ?, ?, 'v1', 'active', 'hash', 1, 1)`
-      )
-      .run(`ver-${id}`, tenant, `set-${id}`);
-    admin
-      .prepare(
-        `INSERT INTO field_mapping_activations
-           (id, tenant_id, field_mapping_set_id, field_mapping_version_id, activation_scope_json,
-            lifecycle_state, activated_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        `act-${id}`,
-        tenant,
-        `set-${id}`,
-        `ver-${id}`,
-        typeof input.scope === 'string'
-          ? input.scope
-          : JSON.stringify(input.scope ?? { kind: 'tenant' }),
-        input.activationState ?? 'active',
-        input.activatedAt ?? 100,
-        input.activatedAt ?? 100,
-        input.activatedAt ?? 100
-      );
+    const activationState = input.activationState ?? 'active';
+    const activatedAt = input.activatedAt ?? 100;
+    const scopeJson =
+      typeof input.scope === 'string'
+        ? input.scope
+        : JSON.stringify(input.scope ?? { kind: 'tenant' });
+    const activationsJson = JSON.stringify([
+      {
+        id: `act-${id}`,
+        field_mapping_version_id: `ver-${id}`,
+        activation_scope_json: scopeJson,
+        lifecycle_state: activationState,
+        active_from: activatedAt,
+        active_until: null,
+        activated_at: activatedAt,
+        created_at: activatedAt,
+        updated_at: activatedAt,
+      },
+    ]);
+
     const snapshot = input.snapshot ?? 'active';
-    if (snapshot !== 'none') {
+    const catalogVersionId =
+      snapshot === 'none' || snapshot === 'no_catalog' ? null : `catalog-1-${tenant}`;
+    const snapshotState =
+      snapshot === 'none' ? null : snapshot === 'draft' ? 'draft' : 'active';
+    const compiledSnapshotsJson =
+      snapshot === 'none'
+        ? '[]'
+        : JSON.stringify([
+            {
+              id: `snap-${id}`,
+              catalog_version_id: catalogVersionId,
+              snapshot_hash: 'snapshot-hash',
+              compatibility_range: null,
+              artifact_ref: null,
+              lifecycle_state: snapshotState,
+              compiled_at: 1,
+              activated_at: snapshotState === 'active' ? activatedAt : null,
+              expires_at: null,
+              metadata_json: null,
+            },
+          ]);
+
+    if (
+      catalogVersionId &&
+      !admin
+        .prepare(
+          "SELECT 1 FROM schema_catalog_versions WHERE tenant_id = ? AND id = ? AND version_kind = 'catalog_version'"
+        )
+        .get(tenant, catalogVersionId)
+    ) {
+      const catalogDefId = `catalog-def-${tenant}`;
       admin
         .prepare(
-          `INSERT INTO compiled_mapping_snapshots
-             (id, tenant_id, field_mapping_version_id, catalog_version_id, snapshot_hash,
-              lifecycle_state, compiled_at)
-           VALUES (?, ?, ?, ?, 'snapshot-hash', ?, 1)`
+          `INSERT OR IGNORE INTO schema_catalogs
+             (id, tenant_id, catalog_kind, catalog_key, display_name, lifecycle_state, created_at, updated_at)
+           VALUES (?, ?, 'field_catalog', 'runbook-catalog', 'Runbook Catalog', 'active', 1, 1)`
         )
-        .run(
-          `snap-${id}`,
-          tenant,
-          `ver-${id}`,
-          snapshot === 'no_catalog' ? null : 'catalog-1',
-          snapshot === 'draft' ? 'draft' : 'active'
-        );
+        .run(catalogDefId, tenant);
+      admin
+        .prepare(
+          `INSERT INTO schema_catalog_versions
+             (id, tenant_id, version_kind, catalog_id, version_label, bundle_hash, entries_json, lifecycle_state, created_at, updated_at)
+           VALUES (?, ?, 'catalog_version', ?, 'v1', 'bundle-hash', '[]', 'active', 1, 1)`
+        )
+        .run(catalogVersionId, tenant, catalogDefId);
     }
+
     const profile = input.profile === undefined ? { id: `profile-${id}` } : input.profile;
+    let authoringGraphJson = JSON.stringify({ rules: [] });
     if (profile) {
       if (
         !profile.missing &&
-        !admin.prepare('SELECT 1 FROM destination_profiles WHERE id = ?').get(profile.id)
+        !admin
+          .prepare("SELECT 1 FROM mapping_profiles WHERE profile_kind = 'destination' AND id = ?")
+          .get(profile.id)
       ) {
         addProfile({
           id: profile.id,
@@ -213,42 +227,83 @@ describe('identity mapping implicit-application runbook SQL', () => {
           schema: profile.schema ?? { claims: STANDARD_OPTIONAL_USERINFO_ONLY },
         });
       }
-      admin
-        .prepare(
-          `INSERT INTO mapping_rules
-             (id, tenant_id, field_mapping_version_id, rule_key, rule_kind, action, priority,
-              created_at, updated_at)
-           VALUES (?, ?, ?, 'rule', 'direct', 'allow', 0, 1, 1)`
-        )
-        .run(`rule-${id}`, tenant, `ver-${id}`);
-      admin
-        .prepare(
-          `INSERT INTO mapping_rule_edges
-             (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order,
-              created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'direct', 0, 1, 1)`
-        )
-        .run(
-          `edge-${id}`,
-          tenant,
-          `rule-${id}`,
-          JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'email' }),
-          JSON.stringify({
-            side: 'destination',
-            profileId: profile.ref ?? profile.id,
-            namespace: 'oidc.claim',
-            path: 'email',
-          })
-        );
-      admin
-        .prepare(
-          `UPDATE mapping_rules SET output_edge_id =
-      (SELECT id FROM mapping_rule_edges WHERE rule_id=mapping_rules.id AND tenant_id=mapping_rules.tenant_id LIMIT 1),
-      target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE rule_id=mapping_rules.id AND tenant_id=mapping_rules.tenant_id LIMIT 1)
-      WHERE tenant_id=? AND field_mapping_version_id=?`
-        )
-        .run(tenant, `ver-${id}`);
+      const targetRefJson = JSON.stringify({
+        side: 'destination',
+        profileId: profile.ref ?? profile.id,
+        namespace: 'oidc.claim',
+        path: 'email',
+      });
+      authoringGraphJson = JSON.stringify({
+        rules: [
+          {
+            id: `rule-${id}`,
+            rule_key: 'rule',
+            rule_kind: 'direct',
+            action: 'allow',
+            priority: 0,
+            scope_json: null,
+            condition_json: null,
+            metadata_json: null,
+            output_edge_id: `edge-${id}`,
+            output_step_id: null,
+            target_ref_json: targetRefJson,
+            created_at: 1,
+            updated_at: 1,
+            edges: [
+              {
+                id: `edge-${id}`,
+                source_ref_json: JSON.stringify({
+                  side: 'source',
+                  namespace: 'authrim.profile',
+                  path: 'email',
+                }),
+                target_ref_json: targetRefJson,
+                edge_kind: 'direct',
+                display_order: 0,
+                created_at: 1,
+                updated_at: 1,
+              },
+            ],
+            steps: [],
+          },
+        ],
+      });
     }
+
+    admin
+      .prepare(
+        `INSERT INTO field_mapping_sets
+           (id, tenant_id, is_template, field_mapping_key, display_name, active_version_id,
+            activations_json, lifecycle_state, created_at, updated_at)
+         VALUES (?, ?, 0, ?, ?, ?, ?, 'active', 1, 1)`
+      )
+      .run(
+        `set-${id}`,
+        tenant,
+        `key-${id}`,
+        `Set ${id}`,
+        activationState === 'active' ? `ver-${id}` : null,
+        activationsJson
+      );
+    admin
+      .prepare(
+        `INSERT INTO field_mapping_versions
+           (id, tenant_id, field_mapping_set_id, version_label, lifecycle_state, field_mapping_hash,
+            authoring_graph_json, compiled_snapshots_json, active_snapshot_id, catalog_version_id,
+            compiled_snapshot_hash, compiled_snapshot_state, created_at, updated_at)
+         VALUES (?, ?, ?, 'v1', 'active', 'hash', ?, ?, ?, ?, ?, ?, 1, 1)`
+      )
+      .run(
+        `ver-${id}`,
+        tenant,
+        `set-${id}`,
+        authoringGraphJson,
+        compiledSnapshotsJson,
+        snapshotState === 'active' ? `snap-${id}` : null,
+        catalogVersionId,
+        snapshot === 'none' ? null : 'snapshot-hash',
+        snapshotState
+      );
   }
 
   /** The real resolver, on the same database: which activation does an app with no choice get? */

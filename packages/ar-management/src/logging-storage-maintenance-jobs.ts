@@ -112,6 +112,7 @@ interface ScheduledDestinationRow {
   lifecycle_status: string;
   health_status: DestinationHealthStatus;
   provider_config: string;
+  health_events_json?: string | null;
   last_health_check_at: number | string | null;
 }
 
@@ -536,7 +537,8 @@ async function runScheduledDestinationHealthChecks(
   const staleBefore = now - 6 * 60 * 60 * 1000;
   const destinations = await adapter.query<ScheduledDestinationRow>(
     `SELECT id, scope_type, scope_id, destination_kind, provider, name,
-            lifecycle_status, health_status, provider_config, last_health_check_at
+            lifecycle_status, health_status, provider_config, health_events_json,
+            last_health_check_at
      FROM admin_destinations
      WHERE deleted_at IS NULL
        AND lifecycle_status = 'active'
@@ -552,29 +554,46 @@ async function runScheduledDestinationHealthChecks(
     if (result.result !== 'success') {
       failed += 1;
     }
-    await adapter.execute(
-      `INSERT INTO admin_destination_health_events (
-        id, destination_id, check_type, previous_health_status, next_health_status,
-        result, error_class, latency_ms, checked_at, metadata
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        createLoggingId('dhe', now),
-        destination.id,
-        result.check_type,
-        result.previous_health_status,
-        result.next_health_status,
-        result.result,
-        result.error_class,
-        result.latency_ms,
-        now,
-        JSON.stringify(result.metadata),
-      ]
-    );
+    const eventEntry = {
+      id: createLoggingId('dhe', now),
+      destination_id: destination.id,
+      check_type: result.check_type,
+      previous_health_status: result.previous_health_status,
+      next_health_status: result.next_health_status,
+      result: result.result,
+      error_class: result.error_class,
+      latency_ms: result.latency_ms,
+      checked_at: now,
+      metadata: result.metadata,
+    };
+    let existingEvents: unknown[] = [];
+    if (typeof destination.health_events_json === 'string' && destination.health_events_json) {
+      try {
+        const parsed = JSON.parse(destination.health_events_json) as unknown;
+        if (Array.isArray(parsed)) {
+          existingEvents = parsed;
+        }
+      } catch {
+        existingEvents = [];
+      }
+    }
+    const boundedEvents = [...existingEvents.slice(-49), eventEntry];
     await adapter.execute(
       `UPDATE admin_destinations
-       SET health_status = ?, last_health_check_at = ?, updated_at = ?
+       SET health_status = ?,
+           latest_health_json = ?,
+           health_events_json = ?,
+           last_health_check_at = ?,
+           updated_at = ?
        WHERE id = ? AND deleted_at IS NULL`,
-      [result.next_health_status, now, now, destination.id]
+      [
+        result.next_health_status,
+        JSON.stringify(eventEntry),
+        JSON.stringify(boundedEvents),
+        now,
+        now,
+        destination.id,
+      ]
     );
     try {
       await enqueueHealthNotification(adapter, destination, result, now);
@@ -767,7 +786,7 @@ async function upsertScheduledUsageAggregate(
 ): Promise<void> {
   const id = buildScheduledUsageAggregateId(row);
   const existing = await adapter.queryOne<{ id: string }>(
-    'SELECT id FROM logging_usage_aggregates WHERE id = ?',
+    "SELECT id FROM logging_usage_aggregates WHERE id = ? AND aggregate_kind = 'usage'",
     [id]
   );
   if (existing) {
@@ -778,18 +797,25 @@ async function upsertScheduledUsageAggregate(
            metadata_json = ?,
            refreshed_at = ?,
            updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND aggregate_kind = 'usage'`,
       [row.value, row.sourceTable, JSON.stringify(row.metadata ?? {}), row.now, row.now, id]
     );
     return;
   }
   await adapter.execute(
     `INSERT INTO logging_usage_aggregates (
-      id, tenant_id, tenant_key, log_type, plane, lane, metric_name, window_kind,
-      window_start_at, window_end_at, value, source_table, metadata_json,
-      refreshed_at, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id, aggregate_kind, scope_uniqueness_key, tenant_id, tenant_key, log_type, plane, lane,
+      metric_name, window_kind, window_start_at, window_end_at, value, source_table,
+      metadata_json, refreshed_at, created_at, updated_at
+    ) VALUES (?, 'usage', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (id) DO UPDATE SET
+      value = excluded.value,
+      source_table = excluded.source_table,
+      metadata_json = excluded.metadata_json,
+      refreshed_at = excluded.refreshed_at,
+      updated_at = excluded.updated_at`,
     [
+      id,
       id,
       row.tenantId ?? null,
       row.tenantKey ?? null,
@@ -823,11 +849,12 @@ async function refreshScheduledUsageAggregatesForWindow(
 
   const deliveryRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, log_type, plane, lane,
-            SUM(record_count) AS record_count,
-            SUM(byte_count) AS byte_count,
-            SUM(batch_count) AS batch_count
-     FROM logging_delivery_event_aggregates
-     WHERE bucket_start_at >= ? AND bucket_start_at < ?
+            CAST(COALESCE(SUM(record_count), 0) AS BIGINT) AS record_count,
+            CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count,
+            CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS batch_count
+     FROM logging_usage_aggregates
+     WHERE aggregate_kind = 'delivery_bucket'
+       AND window_start_at >= ? AND window_start_at < ?
      GROUP BY tenant_key, log_type, plane, lane`,
     [input.windowStartAt, windowEndAt]
   );
@@ -849,7 +876,7 @@ async function refreshScheduledUsageAggregatesForWindow(
               ? row.byte_count
               : row.batch_count
         ),
-        sourceTable: 'logging_delivery_event_aggregates',
+        sourceTable: 'logging_usage_aggregates',
         now: input.now,
       });
       refreshed += 1;
@@ -859,9 +886,10 @@ async function refreshScheduledUsageAggregatesForWindow(
   const catalogRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, log_type, plane,
             COUNT(*) AS object_count,
-            SUM(byte_count) AS byte_count
+            CAST(COALESCE(SUM(byte_count), 0) AS BIGINT) AS byte_count
      FROM log_object_catalog
-     WHERE created_at >= ? AND created_at < ?
+     WHERE object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')
+       AND created_at >= ? AND created_at < ?
      GROUP BY tenant_key, log_type, plane`,
     [input.windowStartAt, windowEndAt]
   );
@@ -887,8 +915,9 @@ async function refreshScheduledUsageAggregatesForWindow(
 
   const dlqRows = await adapter.query<Record<string, unknown>>(
     `SELECT tenant_key, lane, COUNT(*) AS item_count
-     FROM logging_dlq_items
-     WHERE created_at >= ? AND created_at < ?
+     FROM logging_delivery_events
+     WHERE record_kind = 'dlq_item'
+       AND created_at >= ? AND created_at < ?
      GROUP BY tenant_key, lane`,
     [input.windowStartAt, windowEndAt]
   );
@@ -901,16 +930,18 @@ async function refreshScheduledUsageAggregatesForWindow(
       windowStartAt: input.windowStartAt,
       windowEndAt,
       value: unknownToInteger(row.item_count),
-      sourceTable: 'logging_dlq_items',
+      sourceTable: 'logging_delivery_events',
       now: input.now,
     });
     refreshed += 1;
   }
 
   const sensitiveRows = await adapter.query<Record<string, unknown>>(
-    `SELECT tenant_id, object_class, SUM(byte_length) AS byte_count
-     FROM sensitive_detail_chunk_index
-     WHERE created_at >= ? AND created_at < ?
+    `SELECT tenant_id, object_class,
+            CAST(COALESCE(SUM(record_length), 0) AS BIGINT) AS byte_count
+     FROM log_chunk_record_index
+     WHERE index_kind = 'sensitive_detail'
+       AND created_at >= ? AND created_at < ?
      GROUP BY tenant_id, object_class`,
     [input.windowStartAt, windowEndAt]
   );
@@ -923,7 +954,7 @@ async function refreshScheduledUsageAggregatesForWindow(
       windowStartAt: input.windowStartAt,
       windowEndAt,
       value: unknownToInteger(row.byte_count),
-      sourceTable: 'sensitive_detail_chunk_index',
+      sourceTable: 'log_chunk_record_index',
       metadata: { object_class: row.object_class },
       now: input.now,
     });
@@ -956,6 +987,66 @@ async function refreshScheduledUsageAggregatesForWindow(
   return refreshed;
 }
 
+function decodeQuotaPolicyFromSettingsDoc(
+  raw: Record<string, unknown>
+): LoggingQuotaPolicyRow | null {
+  let doc: Record<string, unknown> = raw;
+  if (typeof raw.document_json === 'string') {
+    doc = parseProviderConfig(raw.document_json);
+  }
+  const id = typeof raw.id === 'string' ? raw.id : null;
+  const scopeKind =
+    raw.scope_kind === 'tenant' || raw.scope_type === 'tenant' ? 'tenant' : 'platform';
+  const scopeId =
+    typeof raw.scope_id === 'string' && raw.scope_id
+      ? raw.scope_id
+      : scopeKind === 'platform'
+        ? 'global'
+        : null;
+  const metricName = doc.metric_name ?? raw.metric_name;
+  if (
+    !id ||
+    !scopeId ||
+    typeof metricName !== 'string' ||
+    !(LOGGING_QUOTA_METRICS as readonly string[]).includes(metricName)
+  ) {
+    return null;
+  }
+  const windowKindRaw = doc.window_kind ?? raw.window_kind;
+  const windowKind: LoggingUsageWindowKind = windowKindRaw === 'hour' ? 'hour' : 'day';
+  const enforcementRaw = doc.enforcement_mode ?? raw.enforcement_mode;
+  const enforcementMode: LoggingQuotaEnforcementMode =
+    enforcementRaw === 'disabled' ||
+    enforcementRaw === 'warn_only' ||
+    enforcementRaw === 'soft_limit' ||
+    enforcementRaw === 'hard_non_critical'
+      ? enforcementRaw
+      : 'observe';
+  const logTypeRaw = doc.log_type ?? raw.log_type;
+  const planeRaw = doc.plane ?? raw.plane;
+  const laneRaw = doc.lane ?? raw.lane;
+  return {
+    id,
+    scope_type: scopeKind,
+    scope_id: scopeId,
+    log_type:
+      typeof logTypeRaw === 'string' && (LOG_TYPES as readonly string[]).includes(logTypeRaw)
+        ? (logTypeRaw as LogType)
+        : null,
+    plane:
+      typeof planeRaw === 'string' && (LOG_PLANES as readonly string[]).includes(planeRaw)
+        ? (planeRaw as LogPlane)
+        : null,
+    lane: laneRaw === 'critical' || laneRaw === 'default' || laneRaw === 'bulk' ? laneRaw : null,
+    metric_name: metricName as LoggingQuotaMetric,
+    window_kind: windowKind,
+    soft_limit: (doc.soft_limit ?? raw.soft_limit ?? null) as number | string | null,
+    hard_limit: (doc.hard_limit ?? raw.hard_limit ?? null) as number | string | null,
+    warning_ratio: (doc.warning_ratio ?? raw.warning_ratio ?? null) as number | string | null,
+    enforcement_mode: enforcementMode,
+  };
+}
+
 async function evaluateScheduledQuotaPolicies(
   adapter: DatabaseAdapter,
   now: number
@@ -964,14 +1055,24 @@ async function evaluateScheduledQuotaPolicies(
   quotaWarnings: number;
   quotaActions: number;
 }> {
-  const policies = await adapter.query<LoggingQuotaPolicyRow>(
-    `SELECT id, scope_type, scope_id, log_type, plane, lane, metric_name, window_kind,
-            soft_limit, hard_limit, warning_ratio, enforcement_mode
-     FROM logging_quota_policies
-     WHERE status = 'active' AND deleted_at IS NULL
-     ORDER BY scope_type ASC, scope_id ASC, metric_name ASC
+  const rawPolicies = await adapter.query<Record<string, unknown>>(
+    `SELECT id, scope_kind, scope_id, document_json
+     FROM settings_documents
+     WHERE doc_kind = 'logging_quota_policy'
+       AND status = 'active'
+       AND deleted_at IS NULL
+     ORDER BY scope_kind ASC, scope_id ASC, id ASC
      LIMIT 500`
   );
+  const policies = rawPolicies
+    .map(decodeQuotaPolicyFromSettingsDoc)
+    .filter((row): row is LoggingQuotaPolicyRow => row !== null)
+    .sort(
+      (left, right) =>
+        left.scope_type.localeCompare(right.scope_type) ||
+        left.scope_id.localeCompare(right.scope_id) ||
+        left.metric_name.localeCompare(right.metric_name)
+    );
   const tenantKeyResolver = createLoggingTenantKeyResolver(adapter);
   const notificationRepo = new InternalNotificationEventRepository(adapter);
   let quotaWarnings = 0;
@@ -980,7 +1081,12 @@ async function evaluateScheduledQuotaPolicies(
   for (const policy of policies) {
     const windowKind = policy.window_kind ?? 'day';
     const windowStartAt = floorUsageWindow(now, windowKind);
-    const conditions = ['metric_name = ?', 'window_kind = ?', 'window_start_at = ?'];
+    const conditions = [
+      "aggregate_kind = 'usage'",
+      'metric_name = ?',
+      'window_kind = ?',
+      'window_start_at = ?',
+    ];
     const params: unknown[] = [policy.metric_name, windowKind, windowStartAt];
     let tenantKey: string | null = null;
 
@@ -1003,7 +1109,7 @@ async function evaluateScheduledQuotaPolicies(
     }
 
     const usage = await adapter.queryOne<{ value: number | string | null }>(
-      `SELECT SUM(value) AS value
+      `SELECT CAST(COALESCE(SUM(value), 0) AS BIGINT) AS value
        FROM logging_usage_aggregates
        WHERE ${conditions.join(' AND ')}`,
       params
@@ -1065,12 +1171,12 @@ async function evaluateScheduledQuotaPolicies(
     }
 
     await adapter.execute(
-      `INSERT INTO logging_quota_evaluations (
-        id, quota_policy_id, tenant_id, tenant_key, log_type, plane, lane,
+      `INSERT INTO logging_usage_aggregates (
+        id, aggregate_kind, quota_policy_id, tenant_id, tenant_key, log_type, plane, lane,
         metric_name, window_kind, window_start_at, window_end_at, value,
-        soft_limit, hard_limit, state, enforcement_action, evaluated_at,
-        notification_event_id, metadata_json
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        soft_limit, hard_limit, quota_state, enforcement_action, refreshed_at,
+        notification_event_id, metadata_json, created_at, updated_at
+      ) VALUES (?, 'quota_evaluation', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         createLoggingId('lqe', now),
         policy.id,
@@ -1091,6 +1197,8 @@ async function evaluateScheduledQuotaPolicies(
         now,
         notificationEventId,
         JSON.stringify({ critical_scope: critical, enforcement_mode: policy.enforcement_mode }),
+        now,
+        now,
       ]
     );
   }
@@ -1160,22 +1268,21 @@ async function upsertManifestRow(
   row: LogChunkManifestRow
 ): Promise<void> {
   const update = await adapter.execute(
-    `UPDATE log_chunk_manifests
-     SET id = ?,
-         bucket_end_at = ?,
-         manifest_object_key = ?,
+    `UPDATE log_object_catalog
+     SET bucket_end_at = ?,
+         object_key = ?,
          chunk_count = ?,
          record_count = ?,
          checksum_sha256 = ?,
          status = ?,
          updated_at = ?
-     WHERE tenant_key = ?
+     WHERE object_kind = 'chunk_manifest'
+       AND tenant_key = ?
        AND log_type = ?
        AND plane = ?
        AND bucket_start_at = ?
        AND shard = ?`,
     [
-      row.id,
       row.bucketEndAt,
       row.manifestObjectKey,
       row.chunkCount,
@@ -1195,11 +1302,21 @@ async function upsertManifestRow(
   }
 
   await adapter.execute(
-    `INSERT INTO log_chunk_manifests (
-      id, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
-      manifest_object_key, chunk_count, record_count, checksum_sha256, status,
+    `INSERT INTO log_object_catalog (
+      id, object_kind, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
+      object_key, chunk_count, record_count, byte_count, checksum_sha256, status,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, 'chunk_manifest', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+    ON CONFLICT (tenant_key, log_type, plane, bucket_start_at, shard)
+    WHERE object_kind = 'chunk_manifest'
+    DO UPDATE SET
+      bucket_end_at = excluded.bucket_end_at,
+      object_key = excluded.object_key,
+      chunk_count = excluded.chunk_count,
+      record_count = excluded.record_count,
+      checksum_sha256 = excluded.checksum_sha256,
+      status = excluded.status,
+      updated_at = excluded.updated_at`,
     [
       row.id,
       row.tenantKey,
@@ -1305,8 +1422,9 @@ async function runScheduledManifestPublish(
   for (const group of groups.values()) {
     const existing = await adapter.queryOne<{ id: string }>(
       `SELECT id
-       FROM log_chunk_manifests
-       WHERE tenant_key = ?
+       FROM log_object_catalog
+       WHERE object_kind = 'chunk_manifest'
+         AND tenant_key = ?
          AND log_type = ?
          AND plane = ?
          AND bucket_start_at = ?
@@ -2046,6 +2164,8 @@ async function queryExportBuildRows(input: {
       return [];
     }
     const conditions = [
+      "sdci.index_kind = 'sensitive_detail'",
+      "sdci.status <> 'deleted'",
       'sdci.deleted_at IS NULL',
       'oc.deleted_at IS NULL',
       'sdci.created_at <= ?',
@@ -2067,8 +2187,8 @@ async function queryExportBuildRows(input: {
     const rows = await adapter.query<Record<string, unknown>>(
       `SELECT oc.public_artifact_id AS record_id,
               sdci.tenant_id,
-              t.tenant_key AS tenant_key,
-              sdci.catalog_id AS object_catalog_id,
+              COALESCE(t.tenant_key, sdci.tenant_key) AS tenant_key,
+              sdci.object_catalog_id AS object_catalog_id,
               sdci.object_class,
               sdci.object_key,
               'chunk' AS object_kind,
@@ -2078,14 +2198,14 @@ async function queryExportBuildRows(input: {
               sdci.key_version,
               sdci.checksum_sha256,
               sdci.created_at
-       FROM sensitive_detail_chunk_index sdci
+       FROM log_chunk_record_index sdci
        INNER JOIN object_catalog oc
-         ON oc.id = sdci.catalog_id
+         ON oc.id = sdci.object_catalog_id
         AND oc.tenant_id = sdci.tenant_id
         AND oc.object_class = sdci.object_class
        LEFT JOIN tenants t ON t.id = sdci.tenant_id
        WHERE ${conditions.join(' AND ')}
-       ORDER BY sdci.created_at ASC, sdci.catalog_id ASC
+       ORDER BY sdci.created_at ASC, sdci.object_catalog_id ASC
        LIMIT ? OFFSET ?`,
       [...params, filters.limit, offset]
     );
@@ -2161,7 +2281,8 @@ async function queryExportBuildRows(input: {
               idx.indexed_fields, idx.status, idx.created_at
        FROM log_chunk_record_index idx
        LEFT JOIN log_object_catalog catalog ON catalog.id = idx.object_catalog_id
-       WHERE ${conditions.map((condition) => `idx.${condition}`).join(' AND ')}
+       WHERE idx.index_kind = 'log_record'
+         AND ${conditions.map((condition) => `idx.${condition}`).join(' AND ')}
        ORDER BY idx.event_at ASC, idx.record_id ASC
        LIMIT ? OFFSET ?`,
       [...params, filters.limit, offset]
@@ -2173,7 +2294,8 @@ async function queryExportBuildRows(input: {
     `SELECT id, tenant_key, log_type, plane, surface, object_key, object_kind, status,
             record_count, byte_count, checksum_sha256, created_at, committed_at
      FROM log_object_catalog
-     WHERE ${conditions.join(' AND ')}
+     WHERE object_kind IN ('chunk', 'manifest', 'dlq_payload', 'export_artifact')
+       AND ${conditions.join(' AND ')}
      ORDER BY created_at ASC, id ASC
      LIMIT ? OFFSET ?`,
     [...params, filters.limit, offset]
@@ -2345,6 +2467,226 @@ async function writeExportBuildPartition(input: {
   };
 }
 
+interface LoggingMessageExportBuildEntry {
+  id: string;
+  message_job_id: string;
+  export_job_id: string;
+  phase: string;
+  partition_strategy: string | null;
+  partition_key: string | null;
+  partition_index: number | null;
+  partition_count: number | null;
+  snapshot_cutoff_at: number | null;
+  part_object_ref: string | null;
+  part_checksum_sha256: string | null;
+  part_record_count: number;
+  part_byte_count: number;
+  manifest_object_ref: string | null;
+  final_checksum_sha256: string | null;
+  final_record_count: number;
+  final_byte_count: number;
+  skipped_count: number;
+  pending_count: number;
+  late_arriving_count: number;
+  cleanup_status: string | null;
+  metadata_json: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+function parseJsonRecord(raw: unknown): Record<string, unknown> {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function parseExportBuildsJson(raw: unknown): LoggingMessageExportBuildEntry[] {
+  if (Array.isArray(raw)) {
+    return raw.filter(
+      (item): item is LoggingMessageExportBuildEntry => Boolean(item) && typeof item === 'object'
+    );
+  }
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return [];
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter(
+          (item): item is LoggingMessageExportBuildEntry =>
+            Boolean(item) && typeof item === 'object'
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+function serializeAdminExportJobResult(input: {
+  artifactObjectRef: string | null;
+  manifestObjectRef: string | null;
+  checksumSha256: string | null;
+  recordCount: number;
+  byteCount: number;
+}): string {
+  return JSON.stringify({
+    artifact_object_ref: input.artifactObjectRef,
+    manifest_object_ref: input.manifestObjectRef,
+    checksum_sha256: input.checksumSha256,
+    record_count: input.recordCount,
+    byte_count: input.byteCount,
+  });
+}
+
+function parseAdminExportJobRow(
+  raw: Record<string, unknown> | null | undefined
+): LoggingExportBuildJobRow | null {
+  if (!raw || typeof raw.id !== 'string') {
+    return null;
+  }
+  const config = parseJsonRecord(raw.config);
+  const result = parseJsonRecord(raw.result);
+  const rawFormat = config.format ?? raw.format;
+  const format: 'jsonl' | 'csv' | 'zip' =
+    rawFormat === 'csv' || rawFormat === 'zip' ? rawFormat : 'jsonl';
+  return {
+    id: raw.id,
+    format,
+    status: typeof raw.status === 'string' ? raw.status : 'queued',
+    artifact_object_ref:
+      stringOrNull(result.artifact_object_ref) ??
+      stringOrNull(raw.result_object_key) ??
+      stringOrNull(raw.artifact_object_ref),
+    manifest_object_ref:
+      stringOrNull(result.manifest_object_ref) ?? stringOrNull(raw.manifest_object_ref),
+    checksum_sha256: stringOrNull(result.checksum_sha256) ?? stringOrNull(raw.checksum_sha256),
+    record_count:
+      result.record_count !== undefined && result.record_count !== null
+        ? (integerOrNull(result.record_count) ?? 0)
+        : (integerOrNull(raw.record_count) ?? 0),
+    byte_count:
+      result.byte_count !== undefined && result.byte_count !== null
+        ? (integerOrNull(result.byte_count) ?? 0)
+        : (integerOrNull(raw.byte_count) ?? 0),
+    expires_at: integerOrNull(raw.expires_at),
+  };
+}
+
+async function loadLoggingExportBuildJob(
+  adapter: DatabaseAdapter,
+  exportJobId: string
+): Promise<LoggingExportBuildJobRow | null> {
+  const row = await adapter.queryOne<Record<string, unknown>>(
+    `SELECT id, status, config, result, result_object_key, expires_at
+     FROM admin_jobs
+     WHERE id = ? AND job_type = 'logging_export'`,
+    [exportJobId]
+  );
+  return parseAdminExportJobRow(row);
+}
+
+async function clearAdminExportJobObjectRefs(
+  adapter: DatabaseAdapter,
+  exportJobId: string,
+  now: number
+): Promise<void> {
+  const existing = await adapter.queryOne<{ result: string | null }>(
+    `SELECT result FROM admin_jobs WHERE id = ? AND job_type = 'logging_export'`,
+    [exportJobId]
+  );
+  const prevResult = parseJsonRecord(existing?.result);
+  const nextResult = serializeAdminExportJobResult({
+    artifactObjectRef: null,
+    manifestObjectRef: null,
+    checksumSha256: stringOrNull(prevResult.checksum_sha256),
+    recordCount: integerOrNull(prevResult.record_count) ?? 0,
+    byteCount: integerOrNull(prevResult.byte_count) ?? 0,
+  });
+  await adapter.execute(
+    `UPDATE admin_jobs
+     SET result_object_key = NULL, result = ?, updated_at = ?
+     WHERE id = ? AND job_type = 'logging_export'`,
+    [nextResult, now, exportJobId]
+  );
+}
+
+async function upsertExportBuildOnMessageJob(
+  adapter: DatabaseAdapter,
+  input: {
+    messageJobId: string;
+    exportJobId: string;
+    patch: Partial<LoggingMessageExportBuildEntry>;
+    now: number;
+  }
+): Promise<void> {
+  const row = await adapter.queryOne<{ export_builds_json: string | null }>(
+    `SELECT export_builds_json FROM logging_message_jobs WHERE id = ?`,
+    [input.messageJobId]
+  );
+  const builds = parseExportBuildsJson(row?.export_builds_json);
+  const index = builds.findIndex(
+    (entry) =>
+      entry.export_job_id === input.exportJobId &&
+      (entry.message_job_id === input.messageJobId || !entry.message_job_id)
+  );
+  const base: LoggingMessageExportBuildEntry =
+    index >= 0
+      ? builds[index]!
+      : {
+          id: input.patch.id ?? createLoggingId('lexp', input.now),
+          message_job_id: input.messageJobId,
+          export_job_id: input.exportJobId,
+          phase: input.patch.phase ?? 'plan',
+          partition_strategy: input.patch.partition_strategy ?? null,
+          partition_key: input.patch.partition_key ?? null,
+          partition_index: input.patch.partition_index ?? null,
+          partition_count: input.patch.partition_count ?? null,
+          snapshot_cutoff_at: input.patch.snapshot_cutoff_at ?? null,
+          part_object_ref: null,
+          part_checksum_sha256: null,
+          part_record_count: 0,
+          part_byte_count: 0,
+          manifest_object_ref: null,
+          final_checksum_sha256: null,
+          final_record_count: 0,
+          final_byte_count: 0,
+          skipped_count: 0,
+          pending_count: 0,
+          late_arriving_count: 0,
+          cleanup_status: 'not_required',
+          metadata_json: null,
+          created_at: input.patch.created_at ?? input.now,
+          updated_at: input.now,
+        };
+  const updated: LoggingMessageExportBuildEntry = {
+    ...base,
+    ...input.patch,
+    message_job_id: input.messageJobId,
+    export_job_id: input.exportJobId,
+    updated_at: input.now,
+  };
+  const nextBuilds =
+    index >= 0
+      ? builds.map((entry, idx) => (idx === index ? updated : entry))
+      : [...builds, updated];
+  await adapter.execute(
+    `UPDATE logging_message_jobs
+     SET export_job_id = ?, export_builds_json = ?, updated_at = ?
+     WHERE id = ?`,
+    [input.exportJobId, JSON.stringify(nextBuilds), input.now, input.messageJobId]
+  );
+}
+
 async function runSinglePartExportBuild(input: {
   env: Env;
   adapter: DatabaseAdapter;
@@ -2398,51 +2740,46 @@ async function runSinglePartExportBuild(input: {
     httpMetadata: { contentType: 'application/json' },
   });
   await adapter.execute(
-    `UPDATE logging_export_jobs
-     SET status = ?, artifact_object_ref = ?, manifest_object_ref = ?,
-         checksum_sha256 = ?, record_count = ?, byte_count = ?,
+    `UPDATE admin_jobs
+     SET status = ?, result_object_key = ?, result = ?,
          updated_at = ?, completed_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND job_type = 'logging_export'`,
     [
       'completed',
       part.objectRef,
-      manifestObjectRef,
-      part.checksumSha256,
-      part.recordCount,
-      part.byteCount,
+      serializeAdminExportJobResult({
+        artifactObjectRef: part.objectRef,
+        manifestObjectRef,
+        checksumSha256: part.checksumSha256,
+        recordCount: part.recordCount,
+        byteCount: part.byteCount,
+      }),
       now,
       now,
       payload.export_job_id,
     ]
   );
-  await adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET phase = ?, partition_count = ?, part_object_ref = ?, part_checksum_sha256 = ?,
-         part_record_count = ?, part_byte_count = ?, manifest_object_ref = ?,
-         final_checksum_sha256 = ?, final_record_count = ?, final_byte_count = ?,
-         skipped_count = ?, pending_count = ?, late_arriving_count = ?,
-         metadata_json = ?, updated_at = ?
-     WHERE message_job_id = ? AND export_job_id = ?`,
-    [
-      'verify_manifest',
-      1,
-      part.objectRef,
-      part.checksumSha256,
-      part.recordCount,
-      part.byteCount,
-      manifestObjectRef,
-      part.checksumSha256,
-      part.recordCount,
-      part.byteCount,
-      0,
-      0,
-      0,
-      JSON.stringify({ manifest }),
-      now,
-      job.id,
-      payload.export_job_id,
-    ]
-  );
+  await upsertExportBuildOnMessageJob(adapter, {
+    messageJobId: job.id,
+    exportJobId: payload.export_job_id,
+    now,
+    patch: {
+      phase: 'verify_manifest',
+      partition_count: 1,
+      part_object_ref: part.objectRef,
+      part_checksum_sha256: part.checksumSha256,
+      part_record_count: part.recordCount,
+      part_byte_count: part.byteCount,
+      manifest_object_ref: manifestObjectRef,
+      final_checksum_sha256: part.checksumSha256,
+      final_record_count: part.recordCount,
+      final_byte_count: part.byteCount,
+      skipped_count: 0,
+      pending_count: 0,
+      late_arriving_count: 0,
+      metadata_json: JSON.stringify({ manifest }),
+    },
+  });
   await recordExportBuildDeliveryEvent(adapter, {
     exportId: payload.export_job_id,
     filters,
@@ -2526,6 +2863,7 @@ async function createExportBuildChildJob(input: {
     sourceId: input.parentPayload.export_job_id,
     rootJobId: input.parentJob.rootJobId ?? input.parentJob.id,
     parentJobId: input.parentJob.id,
+    exportJobId: input.parentPayload.export_job_id,
     depth: input.parentJob.depth + 1,
     payloadObjectRef: payloadWrite.objectRef,
     payloadSha256: payloadWrite.sha256,
@@ -2550,42 +2888,37 @@ async function createExportBuildChildJob(input: {
     now: input.now,
     expiresAt: input.exportExpiresAt,
   });
-  await input.adapter.execute(
-    `INSERT INTO logging_message_export_builds (
-      id, message_job_id, export_job_id, phase, partition_strategy, partition_key,
-      partition_index, partition_count, snapshot_cutoff_at,
-      part_object_ref, part_checksum_sha256, part_record_count, part_byte_count,
-      manifest_object_ref, final_checksum_sha256, final_record_count, final_byte_count,
-      skipped_count, pending_count, late_arriving_count, cleanup_status,
-      metadata_json, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      createLoggingId('lexp', input.now + input.partitionIndex + 1),
-      child.id,
-      input.parentPayload.export_job_id,
-      input.phase,
-      input.parentPayload.partition_strategy ?? 'query_page',
-      payload.partition_key ?? null,
-      input.partitionIndex,
-      input.partitionCount,
-      input.parentPayload.snapshot_cutoff_at,
-      null,
-      null,
-      0,
-      0,
-      null,
-      null,
-      0,
-      0,
-      0,
-      0,
-      0,
-      'not_required',
-      JSON.stringify({ filters: input.filters, parent_message_job_id: input.parentJob.id }),
-      input.now,
-      input.now,
-    ]
-  );
+  await upsertExportBuildOnMessageJob(input.adapter, {
+    messageJobId: child.id,
+    exportJobId: input.parentPayload.export_job_id,
+    now: input.now,
+    patch: {
+      id: createLoggingId('lexp', input.now + input.partitionIndex + 1),
+      phase: input.phase,
+      partition_strategy: input.parentPayload.partition_strategy ?? 'query_page',
+      partition_key: payload.partition_key ?? null,
+      partition_index: input.partitionIndex,
+      partition_count: input.partitionCount,
+      snapshot_cutoff_at: input.parentPayload.snapshot_cutoff_at,
+      part_object_ref: null,
+      part_checksum_sha256: null,
+      part_record_count: 0,
+      part_byte_count: 0,
+      manifest_object_ref: null,
+      final_checksum_sha256: null,
+      final_record_count: 0,
+      final_byte_count: 0,
+      skipped_count: 0,
+      pending_count: 0,
+      late_arriving_count: 0,
+      cleanup_status: 'not_required',
+      metadata_json: JSON.stringify({
+        filters: input.filters,
+        parent_message_job_id: input.parentJob.id,
+      }),
+      created_at: input.now,
+    },
+  });
   await enqueueLoggingMessagePayload(payload, input.env as unknown as Record<string, unknown>);
 }
 
@@ -2628,22 +2961,19 @@ async function runPartitionedExportBuildPlan(input: {
     now: input.now,
     exportExpiresAt: input.exportJob.expires_at,
   });
-  await input.adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET partition_count = ?, metadata_json = ?, updated_at = ?
-     WHERE message_job_id = ? AND export_job_id = ?`,
-    [
-      partitionCount,
-      JSON.stringify({
+  await upsertExportBuildOnMessageJob(input.adapter, {
+    messageJobId: input.job.id,
+    exportJobId: input.payload.export_job_id,
+    now: input.now,
+    patch: {
+      partition_count: partitionCount,
+      metadata_json: JSON.stringify({
         filters: input.filters,
         part_size: partSize,
         child_jobs_created: partitionCount + 1,
       }),
-      input.now,
-      input.job.id,
-      input.payload.export_job_id,
-    ]
-  );
+    },
+  });
 }
 
 async function runExportBuildPartition(input: {
@@ -2670,27 +3000,25 @@ async function runExportBuildPartition(input: {
     partitionIndex,
     partSize,
   });
-  await input.adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET partition_count = ?, part_object_ref = ?, part_checksum_sha256 = ?,
-         part_record_count = ?, part_byte_count = ?, metadata_json = ?, updated_at = ?
-     WHERE message_job_id = ? AND export_job_id = ?`,
-    [
-      partitionCount,
-      part.objectRef,
-      part.checksumSha256,
-      part.recordCount,
-      part.byteCount,
-      JSON.stringify({
+  await upsertExportBuildOnMessageJob(input.adapter, {
+    messageJobId: input.job.id,
+    exportJobId: input.payload.export_job_id,
+    now: input.now,
+    patch: {
+      phase: 'build_partition',
+      partition_index: partitionIndex,
+      partition_count: partitionCount,
+      part_object_ref: part.objectRef,
+      part_checksum_sha256: part.checksumSha256,
+      part_record_count: part.recordCount,
+      part_byte_count: part.byteCount,
+      metadata_json: JSON.stringify({
         filters: input.filters,
         partition_index: partitionIndex,
         part_size: partSize,
       }),
-      input.now,
-      input.job.id,
-      input.payload.export_job_id,
-    ]
-  );
+    },
+  });
 }
 
 async function runFinalizeExportBuild(input: {
@@ -2704,16 +3032,33 @@ async function runFinalizeExportBuild(input: {
   now: number;
 }): Promise<void> {
   const expectedPartitions = input.payload.partition_count ?? 1;
-  const parts = await input.adapter.query<LoggingExportBuildPartRow>(
-    `SELECT partition_index, part_object_ref, part_checksum_sha256,
-            part_record_count, part_byte_count
-     FROM logging_message_export_builds
-     WHERE export_job_id = ?
-       AND phase = ?
-       AND part_object_ref IS NOT NULL
-     ORDER BY partition_index ASC`,
-    [input.payload.export_job_id, 'build_partition']
+  const jobRows = await input.adapter.query<{
+    id: string;
+    export_builds_json: string | null;
+  }>(
+    `SELECT id, export_builds_json
+     FROM logging_message_jobs
+     WHERE export_job_id = ?`,
+    [input.payload.export_job_id]
   );
+  const parts: LoggingExportBuildPartRow[] = jobRows
+    .flatMap((row) => parseExportBuildsJson(row.export_builds_json))
+    .filter(
+      (entry) =>
+        entry.export_job_id === input.payload.export_job_id &&
+        entry.phase === 'build_partition' &&
+        typeof entry.part_object_ref === 'string' &&
+        entry.part_object_ref.length > 0 &&
+        typeof entry.part_checksum_sha256 === 'string'
+    )
+    .map((entry) => ({
+      partition_index: entry.partition_index ?? 0,
+      part_object_ref: entry.part_object_ref as string,
+      part_checksum_sha256: entry.part_checksum_sha256 as string,
+      part_record_count: entry.part_record_count ?? 0,
+      part_byte_count: entry.part_byte_count ?? 0,
+    }))
+    .sort((left, right) => toInteger(left.partition_index) - toInteger(right.partition_index));
   if (parts.length < expectedPartitions) {
     throw new Error(`export_build_parts_pending:${parts.length}/${expectedPartitions}`);
   }
@@ -2759,46 +3104,42 @@ async function runFinalizeExportBuild(input: {
     httpMetadata: { contentType: 'application/json' },
   });
   await input.adapter.execute(
-    `UPDATE logging_export_jobs
-     SET status = ?, artifact_object_ref = ?, manifest_object_ref = ?,
-         checksum_sha256 = ?, record_count = ?, byte_count = ?,
+    `UPDATE admin_jobs
+     SET status = ?, result_object_key = ?, result = ?,
          updated_at = ?, completed_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND job_type = 'logging_export'`,
     [
       'running',
       null,
-      manifestObjectRef,
-      checksum,
-      recordCount,
-      byteCount,
+      serializeAdminExportJobResult({
+        artifactObjectRef: null,
+        manifestObjectRef,
+        checksumSha256: checksum,
+        recordCount,
+        byteCount,
+      }),
       input.now,
       null,
       input.payload.export_job_id,
     ]
   );
-  await input.adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET phase = ?, partition_count = ?, manifest_object_ref = ?,
-         final_checksum_sha256 = ?, final_record_count = ?, final_byte_count = ?,
-         skipped_count = ?, pending_count = ?, late_arriving_count = ?,
-         metadata_json = ?, updated_at = ?
-     WHERE message_job_id = ? AND export_job_id = ?`,
-    [
-      'finalize',
-      expectedPartitions,
-      manifestObjectRef,
-      checksum,
-      recordCount,
-      byteCount,
-      0,
-      0,
-      0,
-      JSON.stringify({ manifest }),
-      input.now,
-      input.job.id,
-      input.payload.export_job_id,
-    ]
-  );
+  await upsertExportBuildOnMessageJob(input.adapter, {
+    messageJobId: input.job.id,
+    exportJobId: input.payload.export_job_id,
+    now: input.now,
+    patch: {
+      phase: 'finalize',
+      partition_count: expectedPartitions,
+      manifest_object_ref: manifestObjectRef,
+      final_checksum_sha256: checksum,
+      final_record_count: recordCount,
+      final_byte_count: byteCount,
+      skipped_count: 0,
+      pending_count: 0,
+      late_arriving_count: 0,
+      metadata_json: JSON.stringify({ manifest }),
+    },
+  });
   await createExportBuildChildJob({
     env: input.env,
     adapter: input.adapter,
@@ -2893,39 +3234,37 @@ async function runVerifyExportManifest(input: {
       : toInteger(input.exportJob.byte_count);
 
   await input.adapter.execute(
-    `UPDATE logging_export_jobs
-     SET status = ?, checksum_sha256 = ?, record_count = ?, byte_count = ?,
-         updated_at = ?, completed_at = ?
-     WHERE id = ?`,
+    `UPDATE admin_jobs
+     SET status = ?, result = ?, updated_at = ?, completed_at = ?
+     WHERE id = ? AND job_type = 'logging_export'`,
     [
       'completed',
-      checksum,
-      recordCount,
-      byteCount,
+      serializeAdminExportJobResult({
+        artifactObjectRef: input.exportJob.artifact_object_ref,
+        manifestObjectRef: input.exportJob.manifest_object_ref,
+        checksumSha256: checksum,
+        recordCount,
+        byteCount,
+      }),
       input.now,
       input.now,
       input.payload.export_job_id,
     ]
   );
-  await input.adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET phase = ?, manifest_object_ref = ?, final_checksum_sha256 = ?,
-         final_record_count = ?, final_byte_count = ?, pending_count = ?,
-         metadata_json = ?, updated_at = ?
-     WHERE message_job_id = ? AND export_job_id = ?`,
-    [
-      'verify_manifest',
-      input.exportJob.manifest_object_ref,
-      checksum,
-      recordCount,
-      byteCount,
-      0,
-      JSON.stringify({ verified_parts: partRefs.length }),
-      input.now,
-      input.job.id,
-      input.payload.export_job_id,
-    ]
-  );
+  await upsertExportBuildOnMessageJob(input.adapter, {
+    messageJobId: input.job.id,
+    exportJobId: input.payload.export_job_id,
+    now: input.now,
+    patch: {
+      phase: 'verify_manifest',
+      manifest_object_ref: input.exportJob.manifest_object_ref,
+      final_checksum_sha256: checksum,
+      final_record_count: recordCount,
+      final_byte_count: byteCount,
+      pending_count: 0,
+      metadata_json: JSON.stringify({ verified_parts: partRefs.length }),
+    },
+  });
   await recordExportBuildDeliveryEvent(input.adapter, {
     exportId: input.payload.export_job_id,
     filters: input.filters,
@@ -2952,35 +3291,67 @@ async function collectExportCleanupObjectRefs(
   explicitRefs: string[]
 ): Promise<string[]> {
   const refs = new Set(explicitRefs);
-  const rows = await adapter.query<{
-    part_object_ref: string | null;
-    manifest_object_ref: string | null;
-    export_artifact_object_ref: string | null;
-    export_manifest_object_ref: string | null;
-  }>(
-    `SELECT eb.part_object_ref, eb.manifest_object_ref,
-            ej.artifact_object_ref AS export_artifact_object_ref,
-            ej.manifest_object_ref AS export_manifest_object_ref
-     FROM logging_message_export_builds eb
-     LEFT JOIN logging_export_jobs ej ON ej.id = eb.export_job_id
-     WHERE eb.export_job_id = ?`,
+  const messageRows = await adapter.query<{ export_builds_json: string | null }>(
+    `SELECT export_builds_json
+     FROM logging_message_jobs
+     WHERE export_job_id = ?`,
+    [exportJobId]
+  );
+  for (const row of messageRows) {
+    for (const build of parseExportBuildsJson(row.export_builds_json)) {
+      if (build.part_object_ref) {
+        refs.add(build.part_object_ref);
+      }
+      if (build.manifest_object_ref) {
+        refs.add(build.manifest_object_ref);
+      }
+    }
+  }
+  const exportJob = await loadLoggingExportBuildJob(adapter, exportJobId);
+  if (exportJob?.artifact_object_ref) {
+    refs.add(exportJob.artifact_object_ref);
+  }
+  if (exportJob?.manifest_object_ref) {
+    refs.add(exportJob.manifest_object_ref);
+  }
+  return Array.from(refs);
+}
+
+async function updateExportBuildsForExportJob(
+  adapter: DatabaseAdapter,
+  exportJobId: string,
+  updater: (entry: LoggingMessageExportBuildEntry) => LoggingMessageExportBuildEntry | null,
+  now: number
+): Promise<void> {
+  const rows = await adapter.query<{ id: string; export_builds_json: string | null }>(
+    `SELECT id, export_builds_json
+     FROM logging_message_jobs
+     WHERE export_job_id = ?`,
     [exportJobId]
   );
   for (const row of rows) {
-    if (row.part_object_ref) {
-      refs.add(row.part_object_ref);
-    }
-    if (row.manifest_object_ref) {
-      refs.add(row.manifest_object_ref);
-    }
-    if (row.export_artifact_object_ref) {
-      refs.add(row.export_artifact_object_ref);
-    }
-    if (row.export_manifest_object_ref) {
-      refs.add(row.export_manifest_object_ref);
+    const builds = parseExportBuildsJson(row.export_builds_json);
+    let changed = false;
+    const nextBuilds = builds.map((entry) => {
+      if (entry.export_job_id !== exportJobId) {
+        return entry;
+      }
+      const next = updater(entry);
+      if (!next) {
+        return entry;
+      }
+      changed = true;
+      return { ...next, updated_at: now };
+    });
+    if (changed) {
+      await adapter.execute(
+        `UPDATE logging_message_jobs
+         SET export_builds_json = ?, updated_at = ?
+         WHERE id = ?`,
+        [JSON.stringify(nextBuilds), now, row.id]
+      );
     }
   }
-  return Array.from(refs);
 }
 
 async function runCleanupExportBuild(input: {
@@ -2998,26 +3369,21 @@ async function runCleanupExportBuild(input: {
   for (const ref of refs) {
     await input.bucket.delete(ref);
   }
-  await input.adapter.execute(
-    `UPDATE logging_message_export_builds
-     SET cleanup_status = ?, metadata_json = ?, updated_at = ?
-     WHERE export_job_id = ?`,
-    [
-      'completed',
-      JSON.stringify({
-        cleanup_reason: input.payload.cleanup_reason ?? 'manual',
-        cleanup_object_count: refs.length,
-      }),
-      input.now,
-      input.payload.export_job_id,
-    ]
+  const metadataJson = JSON.stringify({
+    cleanup_reason: input.payload.cleanup_reason ?? 'manual',
+    cleanup_object_count: refs.length,
+  });
+  await updateExportBuildsForExportJob(
+    input.adapter,
+    input.payload.export_job_id,
+    (entry) => ({
+      ...entry,
+      cleanup_status: 'completed',
+      metadata_json: metadataJson,
+    }),
+    input.now
   );
-  await input.adapter.execute(
-    `UPDATE logging_export_jobs
-     SET artifact_object_ref = NULL, manifest_object_ref = NULL, updated_at = ?
-     WHERE id = ?`,
-    [input.now, input.payload.export_job_id]
-  );
+  await clearAdminExportJobObjectRefs(input.adapter, input.payload.export_job_id, input.now);
 }
 
 async function runExportBuildMessageJob(input: {
@@ -3034,13 +3400,7 @@ async function runExportBuildMessageJob(input: {
     throw new Error('export_artifact_bucket_unavailable');
   }
   const filters = readExportBuildFilters(rawPayload.filters);
-  const exportJob = await adapter.queryOne<LoggingExportBuildJobRow>(
-    `SELECT id, format, status, artifact_object_ref, manifest_object_ref,
-            checksum_sha256, record_count, byte_count, expires_at
-     FROM logging_export_jobs
-     WHERE id = ?`,
-    [payload.export_job_id]
-  );
+  const exportJob = await loadLoggingExportBuildJob(adapter, payload.export_job_id);
   if (!exportJob) {
     throw new Error('export_job_not_found');
   }
@@ -3050,17 +3410,17 @@ async function runExportBuildMessageJob(input: {
   }
   if (job.cancelRequestedAt !== null || exportJob.status === 'cancelled') {
     await adapter.execute(
-      `UPDATE logging_export_jobs
+      `UPDATE admin_jobs
        SET status = ?, updated_at = ?, completed_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND job_type = 'logging_export'`,
       ['cancelled', now, now, payload.export_job_id]
     );
     return;
   }
   await adapter.execute(
-    `UPDATE logging_export_jobs
+    `UPDATE admin_jobs
      SET status = ?, updated_at = ?
-     WHERE id = ? AND status IN (?, ?)`,
+     WHERE id = ? AND job_type = 'logging_export' AND status IN (?, ?)`,
     ['running', now, payload.export_job_id, 'queued', 'retrying']
   );
 
@@ -3181,19 +3541,52 @@ async function detectMissingExportParts(
   if (!bucket || typeof bucket.head !== 'function') {
     return;
   }
-  const rows = await adapter.query<LoggingExportPartRepairCandidateRow>(
-    `SELECT eb.message_job_id, eb.export_job_id, eb.part_object_ref, eb.phase,
-            mj.tenant_key, mj.kind, mj.status, mj.criticality, mj.lane
-     FROM logging_message_export_builds eb
-     LEFT JOIN logging_message_jobs mj ON mj.id = eb.message_job_id
-     WHERE eb.part_object_ref IS NOT NULL
-       AND eb.phase IN (?, ?, ?)
-     ORDER BY eb.updated_at DESC
+  const messageRows = await adapter.query<{
+    id: string | null;
+    export_job_id: string | null;
+    tenant_key: string | null;
+    kind: string | null;
+    status: string | null;
+    criticality: 'standard' | 'critical' | null;
+    lane: 'critical' | 'default' | 'bulk' | null;
+    export_builds_json: string | null;
+    updated_at: number | string | null;
+  }>(
+    `SELECT id, export_job_id, tenant_key, kind, status, criticality, lane,
+            export_builds_json, updated_at
+     FROM logging_message_jobs
+     WHERE kind = 'export_build'
+       AND export_builds_json <> '[]'
+     ORDER BY updated_at DESC
      LIMIT ?`,
-    ['build_partition', 'finalize', 'verify_manifest', 50]
+    [50]
   );
+  const validPhases = new Set(['build_partition', 'finalize', 'verify_manifest']);
+  const rows: Array<LoggingExportPartRepairCandidateRow & { updated_at: number }> = [];
+  for (const mj of messageRows) {
+    for (const eb of parseExportBuildsJson(mj.export_builds_json)) {
+      const partObjectRef = stringOrNull(eb.part_object_ref);
+      const exportJobId = stringOrNull(eb.export_job_id) ?? stringOrNull(mj.export_job_id);
+      if (!partObjectRef || !exportJobId || !validPhases.has(eb.phase)) {
+        continue;
+      }
+      rows.push({
+        message_job_id: stringOrNull(eb.message_job_id) ?? mj.id,
+        export_job_id: exportJobId,
+        part_object_ref: partObjectRef,
+        phase: eb.phase,
+        tenant_key: mj.tenant_key,
+        kind: mj.kind,
+        status: mj.status,
+        criticality: mj.criticality,
+        lane: mj.lane,
+        updated_at: toInteger(eb.updated_at ?? mj.updated_at),
+      });
+    }
+  }
+  rows.sort((left, right) => right.updated_at - left.updated_at);
 
-  for (const row of rows) {
+  for (const row of rows.slice(0, 50)) {
     if (!row.part_object_ref || !row.message_job_id) {
       continue;
     }
@@ -3215,9 +3608,9 @@ async function detectMissingExportParts(
       now,
     });
     await adapter.execute(
-      `UPDATE logging_export_jobs
-       SET status = ?, error_class = ?, updated_at = ?
-       WHERE id = ? AND status IN (?, ?, ?)`,
+      `UPDATE admin_jobs
+       SET status = ?, error_code = ?, updated_at = ?
+       WHERE id = ? AND job_type = 'logging_export' AND status IN (?, ?, ?)`,
       ['retrying', 'missing_export_part', now, row.export_job_id, 'queued', 'running', 'completed']
     );
     result.repairFindings += 1;
@@ -3235,35 +3628,71 @@ async function runExportArtifactCleanup(
   if (!bucket || typeof bucket.delete !== 'function') {
     return;
   }
-  const rows = await adapter.query<LoggingExportCleanupCandidateRow>(
-    `SELECT eb.message_job_id, eb.export_job_id, eb.part_object_ref,
-            COALESCE(eb.manifest_object_ref, ej.manifest_object_ref) AS manifest_object_ref
-     FROM logging_message_export_builds eb
-     LEFT JOIN logging_export_jobs ej ON ej.id = eb.export_job_id
-     WHERE eb.cleanup_status = ?
-     ORDER BY eb.updated_at ASC
+  const messageRows = await adapter.query<{
+    id: string;
+    export_job_id: string | null;
+    export_builds_json: string | null;
+    updated_at: number | string | null;
+    export_result: string | null;
+  }>(
+    `SELECT mj.id, mj.export_job_id, mj.export_builds_json, mj.updated_at,
+            aj.result AS export_result
+     FROM logging_message_jobs mj
+     LEFT JOIN admin_jobs aj
+       ON aj.id = mj.export_job_id
+      AND aj.job_type = 'logging_export'
+     WHERE mj.kind = 'export_build'
+       AND mj.export_builds_json <> '[]'
+     ORDER BY mj.updated_at ASC
      LIMIT ?`,
-    ['queued', 50]
+    [50]
   );
-  for (const row of rows) {
+  const candidates: Array<
+    LoggingExportCleanupCandidateRow & { updated_at: number; row_message_job_id: string }
+  > = [];
+  for (const mj of messageRows) {
+    const exportResult = parseJsonRecord(mj.export_result);
+    const fallbackManifestRef = stringOrNull(exportResult.manifest_object_ref);
+    for (const eb of parseExportBuildsJson(mj.export_builds_json)) {
+      if (eb.cleanup_status !== 'queued') {
+        continue;
+      }
+      const exportJobId = stringOrNull(eb.export_job_id) ?? stringOrNull(mj.export_job_id);
+      if (!exportJobId) {
+        continue;
+      }
+      candidates.push({
+        row_message_job_id: mj.id,
+        message_job_id: stringOrNull(eb.message_job_id) ?? mj.id,
+        export_job_id: exportJobId,
+        part_object_ref: stringOrNull(eb.part_object_ref),
+        manifest_object_ref: stringOrNull(eb.manifest_object_ref) ?? fallbackManifestRef,
+        updated_at: toInteger(eb.updated_at ?? mj.updated_at),
+      });
+    }
+  }
+  candidates.sort((left, right) => left.updated_at - right.updated_at);
+
+  for (const row of candidates.slice(0, 50)) {
     if (row.part_object_ref) {
       await bucket.delete(row.part_object_ref);
     }
     if (row.manifest_object_ref) {
       await bucket.delete(row.manifest_object_ref);
     }
-    await adapter.execute(
-      `UPDATE logging_message_export_builds
-       SET cleanup_status = ?, updated_at = ?
-       WHERE export_job_id = ? AND cleanup_status = ?`,
-      ['completed', now, row.export_job_id, 'queued']
+    await updateExportBuildsForExportJob(
+      adapter,
+      row.export_job_id,
+      (entry) =>
+        entry.cleanup_status === 'queued'
+          ? {
+              ...entry,
+              cleanup_status: 'completed',
+            }
+          : null,
+      now
     );
-    await adapter.execute(
-      `UPDATE logging_export_jobs
-       SET artifact_object_ref = NULL, manifest_object_ref = NULL, updated_at = ?
-       WHERE id = ?`,
-      [now, row.export_job_id]
-    );
+    await clearAdminExportJobObjectRefs(adapter, row.export_job_id, now);
     result.repaired += 1;
   }
 }
@@ -3622,9 +4051,9 @@ async function runScheduledLoggingMessageJobs(
             })
           ) {
             await adapter.execute(
-              `UPDATE logging_export_jobs
-               SET status = ?, error_class = ?, updated_at = ?, completed_at = ?
-               WHERE id = ?`,
+              `UPDATE admin_jobs
+               SET status = ?, error_code = ?, updated_at = ?, completed_at = ?
+               WHERE id = ? AND job_type = 'logging_export'`,
               ['failed', errorMessage, now, now, parsed.payload.export_job_id]
             );
             result.dlq += 1;
@@ -3643,9 +4072,9 @@ async function runScheduledLoggingMessageJobs(
           })
         ) {
           await adapter.execute(
-            `UPDATE logging_export_jobs
-             SET status = ?, error_class = ?, updated_at = ?
-             WHERE id = ?`,
+            `UPDATE admin_jobs
+             SET status = ?, error_code = ?, updated_at = ?
+             WHERE id = ? AND job_type = 'logging_export'`,
             ['retrying', errorMessage, now, parsed.payload.export_job_id]
           );
           result.retrying += 1;
@@ -3738,13 +4167,14 @@ async function runScheduledDeliveryEventRetention(
   const deliveryEvents = await adapter.query<{ id: string }>(
     `SELECT id
      FROM logging_delivery_events
-     WHERE (
-       (lane = 'bulk' AND status = 'delivered' AND created_at < ?)
-       OR (lane <> 'bulk' AND status = 'delivered' AND created_at < ?)
-       OR (lane = 'critical' AND status IN ('retrying', 'failed', 'dlq') AND created_at < ?)
-       OR (lane <> 'critical' AND status IN ('retrying', 'failed', 'dlq') AND created_at < ?)
-       OR (status = 'queued' AND created_at < ?)
-     )
+     WHERE record_kind = 'delivery_event'
+       AND (
+         (lane = 'bulk' AND status = 'delivered' AND created_at < ?)
+         OR (lane <> 'bulk' AND status = 'delivered' AND created_at < ?)
+         OR (lane = 'critical' AND status IN ('retrying', 'failed', 'dlq') AND created_at < ?)
+         OR (lane <> 'critical' AND status IN ('retrying', 'failed', 'dlq') AND created_at < ?)
+         OR (status = 'queued' AND created_at < ?)
+       )
      ORDER BY created_at ASC
      LIMIT ?`,
     [
@@ -3763,22 +4193,24 @@ async function runScheduledDeliveryEventRetention(
   );
 
   const aggregateResult = await adapter.execute(
-    `DELETE FROM logging_delivery_event_aggregates
-     WHERE (
-       (lane = 'bulk' AND status = 'delivered' AND bucket_end_at < ?)
-       OR (lane <> 'bulk' AND status = 'delivered' AND bucket_end_at < ?)
-       OR (lane = 'critical' AND status IN ('retrying', 'failed', 'dlq') AND bucket_end_at < ?)
-       OR (lane <> 'critical' AND status IN ('retrying', 'failed', 'dlq') AND bucket_end_at < ?)
-       OR (status = 'queued' AND bucket_end_at < ?)
-     )`,
+    `DELETE FROM logging_usage_aggregates
+     WHERE aggregate_kind = 'delivery_bucket'
+       AND (
+         (lane = 'bulk' AND status = 'delivered' AND window_end_at < ?)
+         OR (lane <> 'bulk' AND status = 'delivered' AND window_end_at < ?)
+         OR (lane = 'critical' AND status IN ('retrying', 'failed', 'dlq') AND window_end_at < ?)
+         OR (lane <> 'critical' AND status IN ('retrying', 'failed', 'dlq') AND window_end_at < ?)
+         OR (status = 'queued' AND window_end_at < ?)
+       )`,
     [bulkSuccessCutoff, defaultCutoff, criticalFailureCutoff, retryDlqCutoff, defaultCutoff]
   );
   const dlqRows = (await hasCapturingTenantBackupSnapshot(adapter))
     ? []
-    : await adapter.query<{ id: string; payload_object_ref: string }>(
+    : await adapter.query<{ id: string; payload_object_ref: string | null }>(
         `SELECT id, payload_object_ref
-         FROM logging_dlq_items
-         WHERE status IN ('deleted', 'purged', 'replayed')
+         FROM logging_delivery_events
+         WHERE record_kind = 'dlq_item'
+           AND status IN ('deleted', 'purged', 'replayed')
            AND (
              (lane = 'critical' AND updated_at < ?)
              OR (lane <> 'critical' AND updated_at < ?)
@@ -3791,11 +4223,16 @@ async function runScheduledDeliveryEventRetention(
     if (!env.AUDIT_ARCHIVE) {
       throw new Error('logging_dlq_payload_bucket_unavailable');
     }
-    await env.AUDIT_ARCHIVE.delete(dlqRows.map((row) => row.payload_object_ref));
+    const payloadRefs = dlqRows
+      .map((row) => row.payload_object_ref)
+      .filter((ref): ref is string => typeof ref === 'string' && ref.length > 0);
+    if (payloadRefs.length > 0) {
+      await env.AUDIT_ARCHIVE.delete(payloadRefs);
+    }
   }
   const dlqItemsPurged = await deleteRowsById(
     adapter,
-    'logging_dlq_items',
+    'logging_delivery_events',
     dlqRows.map((row) => row.id)
   );
   const result = {

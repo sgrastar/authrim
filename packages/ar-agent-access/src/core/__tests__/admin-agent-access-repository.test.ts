@@ -96,6 +96,7 @@ describe('AdminAgentAccessRepository', () => {
         },
       ],
       accessSnapshotHash: 'a'.repeat(43),
+      expiresAt: 3_600_100,
       createdAt: 100,
     });
 
@@ -204,7 +205,7 @@ describe('AdminAgentAccessRepository', () => {
         user_id: 'admin-1',
         client_id: 'client-1',
         consent_version: 2,
-        scopes: '["agent:read"]',
+        scopes_json: '["agent:read"]',
         granted_at: 100,
         revoked_at: null,
         revoked_reason: null,
@@ -217,7 +218,7 @@ describe('AdminAgentAccessRepository', () => {
         user_id: 'admin-1',
         client_id: 'client-1',
         consent_version: 1,
-        scopes: '["agent:read"]',
+        scopes_json: '["agent:read"]',
         granted_at: 100,
         revoked_at: null,
         revoked_reason: null,
@@ -263,9 +264,9 @@ describe('AdminAgentAccessRepository', () => {
 
     const writes = adapter.calls.filter((call) => call.kind === 'execute');
     expect(writes).toHaveLength(3);
-    expect(writes[0].sql).toContain('INSERT INTO agent_consents');
+    expect(writes[0].sql).toContain('INSERT INTO agent_baseline_assignments');
     expect(writes[0].params).toContain('delegation');
-    expect(writes[1].sql).toContain('INSERT INTO agent_consents');
+    expect(writes[1].sql).toContain('INSERT INTO agent_baseline_assignments');
     expect(writes[1].params).toContain('oauth_client');
     expect(writes[2].sql).toContain('INSERT INTO admin_audit_log');
     expect(writes[2].params).toContain('agent.consent.granted');
@@ -299,6 +300,14 @@ describe('AdminAgentAccessRepository', () => {
 
   it('rejects stale elevation completion fences', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    adapter.queryOneResults.push({
+      payload_json: JSON.stringify({
+        tool_schema_version: '1',
+        args_envelope: 'env',
+        confirm_summary_redacted: 'summary',
+        payload_key_version: 'k1',
+      }),
+    });
     adapter.executeResults.push({ rowsAffected: 0, success: true });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -316,6 +325,17 @@ describe('AdminAgentAccessRepository', () => {
 
   it('reconciles stale elevation only for the observed attempt and fence', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    const initialPayloadJson = JSON.stringify({
+      tool_schema_version: '1',
+      args_envelope: 'env',
+      confirm_summary_redacted: 'summary',
+      payload_key_version: 'k1',
+    });
+    adapter.queryOneResults.push({
+      payload_json: initialPayloadJson,
+      status: 'executing',
+      last_transition_id: null,
+    });
     adapter.executeResults.push({ rowsAffected: 0, success: true });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -343,26 +363,44 @@ describe('AdminAgentAccessRepository', () => {
         },
       })
     ).resolves.toBe(false);
-    expect(adapter.calls[0].sql).toContain("status = 'executing'");
-    expect(adapter.calls[0].sql).toContain('execution_lease_expires_at < ?');
-    expect(adapter.calls[0].params).toEqual([
+    expect(adapter.calls[1].sql).toContain("status = 'executing'");
+    expect(adapter.calls[1].sql).toContain('execution_lease_expires_at < ?');
+    expect(adapter.calls[1].params).toEqual([
       'indeterminate',
-      null,
-      null,
+      JSON.stringify({
+        tool_schema_version: '1',
+        args_envelope: 'env',
+        confirm_summary_redacted: 'summary',
+        payload_key_version: 'k1',
+        execution_result_envelope: null,
+        execution_result_digest: null,
+      }),
       'indeterminate',
       201,
       201,
       'audit-1',
+      201,
       'tenant-1',
       'challenge-1',
       200,
       2,
       4,
+      initialPayloadJson,
     ]);
   });
 
   it('writes the machine recovery audit only when the stale transition CAS succeeds', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    adapter.queryOneResults.push({
+      payload_json: JSON.stringify({
+        tool_schema_version: '1',
+        args_envelope: 'env',
+        confirm_summary_redacted: 'summary',
+        payload_key_version: 'k1',
+      }),
+      status: 'executing',
+      last_transition_id: null,
+    });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
       repository.reconcileStaleElevation({
@@ -391,10 +429,10 @@ describe('AdminAgentAccessRepository', () => {
       })
     ).resolves.toBe(true);
 
-    expect(adapter.calls).toHaveLength(2);
-    expect(adapter.calls[0].sql).toContain('UPDATE agent_elevation_challenges');
-    expect(adapter.calls[1].sql).toContain('INSERT INTO admin_audit_log');
-    expect(adapter.calls[1].params).toContain('agent.elevation.recovered');
+    expect(adapter.calls).toHaveLength(3);
+    expect(adapter.calls[1].sql).toContain('UPDATE agent_auth_sessions');
+    expect(adapter.calls[2].sql).toContain('INSERT INTO admin_audit_log');
+    expect(adapter.calls[2].params).toContain('agent.elevation.recovered');
   });
 
   it('permits only the first reviewed idempotent retry claim', async () => {
@@ -431,11 +469,13 @@ describe('AdminAgentAccessRepository', () => {
     const adapter = new RecordingDatabaseAdapter();
     adapter.queryOneResults.push({
       operation: 'users.delete',
-      request_digest: 'request-digest',
       status: 'succeeded',
       lease_expires_at: 160,
-      result_envelope: '{"status":204}',
-      result_digest: 'result-digest',
+      execution_result_json: '{"status":204}',
+      metadata_json: JSON.stringify({
+        request_digest: 'request-digest',
+        result_digest: 'result-digest',
+      }),
     });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
 
@@ -466,12 +506,22 @@ describe('AdminAgentAccessRepository', () => {
       resultDigest: 'result-digest',
     });
 
-    expect(adapter.calls[0].sql).toContain('INSERT OR IGNORE INTO agent_management_executions');
+    expect(adapter.calls[0].sql).toContain('INSERT INTO agent_execution_plans');
+    expect(adapter.calls[0].sql).toContain("WHERE plan_kind = 'management_execution' DO NOTHING");
     expect(adapter.calls[1].params).toEqual(['tenant-1', 'challenge-1', 2, 4]);
   });
 
   it('commits human reconciliation evidence and audit through one guarded batch', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    adapter.queryOneResults.push({
+      payload_json: JSON.stringify({
+        tool_schema_version: '1',
+        args_envelope: 'env',
+        confirm_summary_redacted: 'summary',
+        payload_key_version: 'k1',
+        reconciled_outcome: 'unresolved',
+      }),
+    });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
       repository.reconcileIndeterminateElevation({
@@ -499,10 +549,9 @@ describe('AdminAgentAccessRepository', () => {
         },
       })
     ).resolves.toBe(true);
-    expect(adapter.calls[0].sql).toContain("status = 'indeterminate'");
-    expect(adapter.calls[0].sql).toContain("reconciled_outcome = 'unresolved'");
-    expect(adapter.calls[1].sql).toContain('INSERT INTO admin_audit_log');
-    expect(adapter.calls[1].sql).toContain('reconciled_outcome = ?');
+    expect(adapter.calls[1].sql).toContain("status = 'indeterminate'");
+    expect(adapter.calls[2].sql).toContain('INSERT INTO admin_audit_log');
+    expect(adapter.calls[2].sql).toContain('last_transition_id = ?');
   });
 
   it('treats a missing Management execution fence as unknown, never not executed', async () => {
@@ -520,16 +569,42 @@ describe('AdminAgentAccessRepository', () => {
 
   it('crypto-erases expired terminal payloads without deleting hashes or audit identity', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    adapter.queryResults.push([
+      {
+        id: 'challenge-1',
+        tenant_id: 'tenant-1',
+        payload_json: JSON.stringify({
+          tool_schema_version: '1',
+          args_envelope: 'enc-args',
+          confirm_summary_redacted: 'summary',
+          payload_key_version: 'k1',
+          execution_result_envelope: 'enc-res',
+          execution_result_digest: 'dig-res',
+          reconciliation_evidence_envelope: 'enc-ev',
+          reconciliation_evidence_digest: 'dig-ev',
+        }),
+      },
+    ]);
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(repository.purgeExpiredElevationPayloads(500)).resolves.toBe(1);
-    expect(adapter.calls[0].sql).toContain('args_envelope = NULL');
-    expect(adapter.calls[0].sql).toContain('reconciliation_evidence_envelope = NULL');
-    expect(adapter.calls[0].sql).not.toContain('args_hash = NULL');
-    expect(adapter.calls[0].params).toEqual([500, 500]);
+    expect(adapter.calls[1].sql).toContain('UPDATE agent_auth_sessions');
+    expect(adapter.calls[1].sql).not.toContain('args_hash = NULL');
+    const updatedPayload = JSON.parse(String(adapter.calls[1].params?.[0]));
+    expect(updatedPayload).toMatchObject({
+      tool_schema_version: '1',
+      args_envelope: null,
+      execution_result_envelope: null,
+      execution_result_digest: 'dig-res',
+      reconciliation_evidence_envelope: null,
+      reconciliation_evidence_digest: 'dig-ev',
+    });
   });
 
   it('rejects completion from an obsolete Management execution fence', async () => {
     const adapter = new RecordingDatabaseAdapter();
+    adapter.queryOneResults.push({
+      metadata_json: JSON.stringify({ request_digest: 'rd', result_digest: null }),
+    });
     adapter.executeResults.push({ rowsAffected: 0, success: true });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -543,7 +618,7 @@ describe('AdminAgentAccessRepository', () => {
         completedAt: 200,
       })
     ).resolves.toBe(false);
-    expect(adapter.calls[0].sql).toContain("status = 'in_progress'");
+    expect(adapter.calls[1].sql).toContain("status = 'in_progress'");
   });
 
   it('finalizes a token family only through the Grant and both consent fences', async () => {
@@ -568,7 +643,7 @@ describe('AdminAgentAccessRepository', () => {
     expect(adapter.calls[0].sql).toContain("c.consent_type = 'oauth_client'");
   });
 
-  it('consumes a Mode B delegation JWT identifier only through INSERT OR IGNORE', async () => {
+  it('consumes a Mode B delegation JWT identifier only through ON CONFLICT DO NOTHING', async () => {
     const adapter = new RecordingDatabaseAdapter();
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -581,7 +656,8 @@ describe('AdminAgentAccessRepository', () => {
         consumedAt: 100,
       })
     ).resolves.toBe(true);
-    expect(adapter.calls[0].sql).toContain('INSERT OR IGNORE INTO admin_agent_delegation_jtis');
+    expect(adapter.calls[0].sql).toContain('INSERT INTO agent_auth_sessions');
+    expect(adapter.calls[0].sql).toContain('ON CONFLICT(id) DO NOTHING');
 
     adapter.executeResults.push({ rowsAffected: 0, success: true });
     await expect(
@@ -620,16 +696,17 @@ describe('AdminAgentAccessRepository', () => {
     adapter.queryOneResults.push({
       id: 'outbox-1',
       tenant_id: 'tenant-1',
+      partition_key: 'grant-1',
       grant_id: 'grant-1',
       grant_generation: 2,
-      client_id: 'client-1',
       event_type: 'revoke_grant_families',
-      payload: '{"family_ids":["family-1"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
+      payload_json:
+        '{"client_id":"client-1","family_ids":["family-1"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
       status: 'processing',
       attempt_count: 2,
-      processing_fence: 5,
-      processing_owner_id: 'worker-2',
-      processing_lease_expires_at: 260,
+      fencing_token: 5,
+      lock_owner: 'worker-2',
+      lock_expires_at: 260,
     });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -646,8 +723,8 @@ describe('AdminAgentAccessRepository', () => {
       familyIds: ['family-1'],
       familyJtis: ['jti-1'],
     });
-    expect(adapter.calls[0].sql).toContain('processing_fence = processing_fence + 1');
-    expect(adapter.calls[0].sql).toContain('processing_lease_expires_at < ?');
+    expect(adapter.calls[0].sql).toContain('fencing_token = fencing_token + 1');
+    expect(adapter.calls[0].sql).toContain('lock_expires_at < ?');
   });
 
   it('fails closed on a stored outbox payload whose family IDs and locators diverge', async () => {
@@ -655,17 +732,17 @@ describe('AdminAgentAccessRepository', () => {
     adapter.queryOneResults.push({
       id: 'outbox-1',
       tenant_id: 'tenant-1',
+      partition_key: 'grant-1',
       grant_id: 'grant-1',
       grant_generation: 2,
-      client_id: 'client-1',
       event_type: 'revoke_grant_families',
-      payload:
-        '{"family_ids":["family-1","family-2"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
+      payload_json:
+        '{"client_id":"client-1","family_ids":["family-1","family-2"],"family_jtis":["jti-1"],"reason":"grant_revoked"}',
       status: 'processing',
       attempt_count: 1,
-      processing_fence: 1,
-      processing_owner_id: 'worker-1',
-      processing_lease_expires_at: 260,
+      fencing_token: 1,
+      lock_owner: 'worker-1',
+      lock_expires_at: 260,
     });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -719,7 +796,7 @@ describe('AdminAgentAccessRepository', () => {
           id: 'audit-1',
           tenantId: 'tenant-1',
           action: 'agent.token.revocation.dead_letter',
-          resourceType: 'admin_agent_token_revocation_outbox',
+          resourceType: 'admin_event_outbox',
           resourceId: 'outbox-1',
           severity: 'critical',
           actorType: 'system',
@@ -744,8 +821,8 @@ describe('AdminAgentAccessRepository', () => {
       { rowsAffected: 1, success: true }
     );
     adapter.queryOneResults.push({
-      payload:
-        '{"family_ids":["family-1","family-2"],"family_jtis":["jti-1","jti-2"],"reason":"grant_revoked"}',
+      payload_json:
+        '{"client_id":"client-1","family_ids":["family-1","family-2"],"family_jtis":["jti-1","jti-2"],"reason":"grant_revoked"}',
     });
     const repository = new AdminAgentAccessRepository(adapter, recordingAdminAgentAuditWriter);
     await expect(
@@ -786,7 +863,7 @@ describe('AdminAgentAccessRepository', () => {
     expect(adapter.calls[0].sql).toContain('generation = generation + 1');
     expect(adapter.calls[0].sql).toContain('last_mutation_id = ?');
     expect(adapter.calls[2].sql).toContain('revocation_outbox_id = ?');
-    expect(adapter.calls[3].sql).toContain('json_group_array(family_id)');
+    expect(adapter.calls[3].sql).toContain('INSERT INTO admin_event_outbox');
     expect(adapter.calls[4].sql).toContain('INSERT INTO admin_audit_log');
     expect(adapter.calls[4].sql).toContain('last_mutation_id = ?');
   });

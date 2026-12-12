@@ -9,6 +9,7 @@
  */
 
 import type { DatabaseAdapter } from '../db';
+import { parseConsentVersionLocalizationsMap } from '../utils/consent-statements';
 
 /** Bound parameters per statement stay well under the D1 limit of 100. */
 const IN_LIST_CHUNK = 40;
@@ -64,21 +65,20 @@ export async function lookupStatementDefinitions(
 
   for (const ids of chunks(versionIds)) {
     const rows = await metadata.query<{
-      version_id: string;
-      language: string;
-      title: string | null;
-      description: string | null;
+      id: string;
+      localizations_json: string | null;
     }>(
-      `SELECT version_id, language, title, description FROM consent_statement_localizations
-        WHERE tenant_id = ? AND language IN (?, 'en') AND version_id IN (${placeholders(ids.length)})`,
-      [tenantId, language, ...ids]
+      `SELECT id, localizations_json FROM consent_statement_versions
+        WHERE tenant_id = ? AND id IN (${placeholders(ids.length)})`,
+      [tenantId, ...ids]
     );
-    for (const id of ids) {
-      const preferred = rows.find((row) => row.version_id === id && row.language === language);
-      const english = rows.find((row) => row.version_id === id && row.language === 'en');
+    for (const row of rows) {
+      const map = parseConsentVersionLocalizationsMap(row.localizations_json);
+      const preferred = map[language];
+      const english = map.en;
       const chosen = preferred ?? english;
       if (chosen) {
-        localizations.set(id, {
+        localizations.set(row.id, {
           // Title and description fall back to English independently, as the screen does.
           title: preferred?.title ?? english?.title ?? null,
           description: preferred?.description ?? english?.description ?? null,

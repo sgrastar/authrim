@@ -1,4 +1,5 @@
 import {
+  SELECT_MUTATION_BOUNDARY_COLUMNS_SQL,
   TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
   TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS,
   TenantBackupMutationAdmission,
@@ -117,20 +118,33 @@ async function admitBoundaryBatch(input: {
   const holdStatement = (now: number) =>
     input.database
       .prepare(
-        `UPDATE tenant_backup_mutation_boundaries SET state='held',
-         held_at=CASE WHEN state='draining' THEN ${clock} ELSE held_at END
-         WHERE id=? AND tenant_id=? AND environment_id=?
-         AND state IN ('draining','held') AND (state='draining' OR held_at IS NOT NULL)
-         AND created_at<=${clock} AND deadline_at>${clock}
-         AND EXISTS (SELECT 1 FROM tenant_backup_boundary_plans
-           WHERE boundary_id=? AND participants_json=?)
-         AND NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_permits
-           WHERE ((environment_id=? AND (tenant_id=? OR scope='environment'))
-             OR (?!='legacy' AND environment_id='legacy')) AND completed_at IS NULL
-             ${input.strictIncompletePermits ? '' : `AND created_at>${clock}-${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}`})
-         RETURNING *`
+        `UPDATE control_backup_boundaries
+            SET state = 'held',
+                held_at = CASE WHEN state = 'draining' THEN ${clock} ELSE held_at END,
+                updated_at = ?
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND tenant_id = ?
+            AND environment_id = ?
+            AND state IN ('draining', 'held')
+            AND (state = 'draining' OR held_at IS NOT NULL)
+            AND created_at <= ${clock}
+            AND deadline_at > ${clock}
+            AND participants_json = ?
+            AND NOT EXISTS (
+              SELECT 1 FROM control_backup_boundaries
+               WHERE boundary_kind = 'mutation_permit'
+                 AND (
+                   (environment_id = ? AND (tenant_id = ? OR scope = 'environment'))
+                   OR (? <> 'legacy' AND environment_id = 'legacy')
+                 )
+                 AND completed_at IS NULL
+                 ${input.strictIncompletePermits ? '' : `AND created_at > ${clock} - ${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}`}
+            )
+         RETURNING ${SELECT_MUTATION_BOUNDARY_COLUMNS_SQL}`
       )
       .bind(
+        now,
         now,
         input.boundaryId,
         input.tenantId,
@@ -138,7 +152,6 @@ async function admitBoundaryBatch(input: {
         now,
         now,
         // A re-armed boundary keeps the plan of its first attempt: hold only on the same plan.
-        input.boundaryId,
         participantsJson,
         input.environmentId,
         input.tenantId,
@@ -148,27 +161,49 @@ async function admitBoundaryBatch(input: {
   const results = await input.database.batch([
     input.database
       .prepare(
-        `UPDATE tenant_backup_mutation_boundaries SET state='aborted'
-         WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held')
-         AND deadline_at<=${clock}`
+        `UPDATE control_backup_boundaries
+            SET state = 'aborted', updated_at = ?
+          WHERE boundary_kind = 'mutation_boundary'
+            AND tenant_id = ?
+            AND environment_id = ?
+            AND state IN ('draining', 'held')
+            AND deadline_at <= ${clock}`
       )
-      .bind(input.tenantId, input.environmentId, input.now),
+      .bind(input.now, input.tenantId, input.environmentId, input.now),
     // The boundary id is deterministic, so a retry after a failed admission meets its own aborted
     // row. Re-arm it only if it was never held (no participant can have started a snapshot under
     // it) and the tenant has no other active boundary.
     input.database
       .prepare(
-        `UPDATE tenant_backup_mutation_boundaries
-         SET state='draining',created_at=${clock},deadline_at=${clock}+?
-         WHERE id=? AND tenant_id=? AND environment_id=? AND operation_id=? AND inventory_digest=?
-         AND state='aborted' AND held_at IS NULL AND released_at IS NULL
-         AND NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
-           WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held'))`
+        `UPDATE control_backup_boundaries
+            SET state = 'draining',
+                boundary_clock = ${clock},
+                created_at = ${clock},
+                deadline_at = ${clock} + ?,
+                updated_at = ?
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND tenant_id = ?
+            AND environment_id = ?
+            AND operation_id = ?
+            AND inventory_digest = ?
+            AND state = 'aborted'
+            AND held_at IS NULL
+            AND released_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM control_backup_boundaries
+               WHERE boundary_kind = 'mutation_boundary'
+                 AND tenant_id = ?
+                 AND environment_id = ?
+                 AND state IN ('draining', 'held')
+            )`
       )
       .bind(
         input.now,
         input.now,
+        input.now,
         input.deadlineMs,
+        input.now,
         input.boundaryId,
         input.tenantId,
         input.environmentId,
@@ -180,44 +215,62 @@ async function admitBoundaryBatch(input: {
     input.database
       .prepare(
         `WITH boundary_clock(now_ms) AS (SELECT ${clock})
-         INSERT INTO tenant_backup_mutation_boundaries
-         (id,tenant_id,operation_id,inventory_digest,state,created_at,deadline_at,environment_id)
-         SELECT ?,?,?,?,'draining',now_ms,now_ms+?,? FROM boundary_clock WHERE NOT EXISTS (
-           SELECT 1 FROM tenant_backup_mutation_boundaries
-           WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held')
-         ) ON CONFLICT(id) DO NOTHING RETURNING id`
+         INSERT INTO control_backup_boundaries (
+           boundary_id, environment_id, tenant_id, boundary_kind, state,
+           boundary_clock, operation_id, inventory_digest, created_at, deadline_at, updated_at
+         )
+         SELECT ?, ?, ?, 'mutation_boundary', 'draining', now_ms, ?, ?, now_ms, now_ms + ?, now_ms
+           FROM boundary_clock
+          WHERE NOT EXISTS (
+            SELECT 1 FROM control_backup_boundaries
+             WHERE boundary_kind = 'mutation_boundary'
+               AND tenant_id = ?
+               AND environment_id = ?
+               AND state IN ('draining', 'held')
+          )
+         ON CONFLICT(boundary_id) DO NOTHING
+         RETURNING boundary_id AS id`
       )
       .bind(
         input.now,
         input.boundaryId,
+        input.environmentId,
         input.tenantId,
         input.operationId,
         input.inventoryDigest,
         input.deadlineMs,
-        input.environmentId,
         input.tenantId,
         input.environmentId
       ),
     input.database
       .prepare(
-        `INSERT INTO tenant_backup_boundary_plans(boundary_id,participants_json,participant_count)
-         SELECT id,?,? FROM tenant_backup_mutation_boundaries
-         WHERE id=? AND environment_id=? AND tenant_id=? AND operation_id=? AND inventory_digest=?
-         AND state='draining' AND created_at<=${clock} AND deadline_at>${clock}
-         AND NOT EXISTS (SELECT 1 FROM tenant_backup_boundary_plans WHERE boundary_id=?)
+        `UPDATE control_backup_boundaries
+            SET participants_json = ?,
+                participant_count = ?,
+                updated_at = ?
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND environment_id = ?
+            AND tenant_id = ?
+            AND operation_id = ?
+            AND inventory_digest = ?
+            AND state = 'draining'
+            AND created_at <= ${clock}
+            AND deadline_at > ${clock}
+            AND participants_json IS NULL
          RETURNING boundary_id`
       )
       .bind(
         participantsJson,
         input.participants.length,
+        input.now,
         input.boundaryId,
         input.environmentId,
         input.tenantId,
         input.operationId,
         input.inventoryDigest,
         input.now,
-        input.now,
-        input.boundaryId
+        input.now
       ),
     holdStatement(input.now),
   ]);
@@ -227,9 +280,14 @@ async function admitBoundaryBatch(input: {
   // retries contention indefinitely, so a terminal attempt must fail with its own code.
   const own = await input.database
     .prepare(
-      `SELECT b.state,b.held_at,p.participants_json FROM tenant_backup_mutation_boundaries b
-       LEFT JOIN tenant_backup_boundary_plans p ON p.boundary_id=b.id
-       WHERE b.id=? AND b.tenant_id=? AND b.environment_id=? AND b.operation_id=? AND b.inventory_digest=?`
+      `SELECT state, held_at, participants_json
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?`
     )
     .bind(
       input.boundaryId,
@@ -253,9 +311,15 @@ async function admitBoundaryBatch(input: {
   // participants to start their snapshots after the hold.
   const draining = await input.database
     .prepare(
-      `SELECT created_at,deadline_at FROM tenant_backup_mutation_boundaries
-       WHERE id=? AND tenant_id=? AND environment_id=? AND operation_id=? AND inventory_digest=?
-       AND state='draining'`
+      `SELECT created_at, deadline_at
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND state = 'draining'`
     )
     .bind(
       input.boundaryId,
@@ -350,7 +414,9 @@ export async function controlTenantBackupBoundary(input: {
     case 'admit': {
       const registered = await input.database
         .prepare(
-          'SELECT tenant_id FROM control_tenant_placement_policies WHERE environment_id=? AND tenant_id=?'
+          `SELECT tenant_id
+             FROM control_tenant_shard_assignments
+            WHERE environment_id = ? AND record_kind = 'placement_policy' AND tenant_id = ?`
         )
         .bind(input.environmentId, parsed.tenantId)
         .first();
@@ -384,7 +450,9 @@ export async function controlTenantBackupBoundary(input: {
     case 'begin': {
       const registered = await input.database
         .prepare(
-          'SELECT tenant_id FROM control_tenant_placement_policies WHERE environment_id=? AND tenant_id=?'
+          `SELECT tenant_id
+             FROM control_tenant_shard_assignments
+            WHERE environment_id = ? AND record_kind = 'placement_policy' AND tenant_id = ?`
         )
         .bind(input.environmentId, parsed.tenantId)
         .first();
@@ -404,7 +472,14 @@ export async function controlTenantBackupBoundary(input: {
     case 'hold': {
       // Do not let a different operation/digest hold an existing caller-scoped boundary.
       const matching = await database.queryOne(
-        'SELECT id FROM tenant_backup_mutation_boundaries WHERE id=? AND tenant_id=? AND environment_id=? AND operation_id=? AND inventory_digest=?',
+        `SELECT boundary_id AS id
+           FROM control_backup_boundaries
+          WHERE boundary_id = ?
+            AND boundary_kind = 'mutation_boundary'
+            AND tenant_id = ?
+            AND environment_id = ?
+            AND operation_id = ?
+            AND inventory_digest = ?`,
         [boundaryId, tenant, input.environmentId, parsed.operationId, parsed.inventoryDigest]
       );
       if (matching) boundary = await admission.hold(tenant, boundaryId, now);

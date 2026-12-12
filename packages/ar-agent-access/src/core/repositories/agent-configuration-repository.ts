@@ -153,12 +153,12 @@ interface TaskSetRow {
   tenant_id: string;
   name: string;
   description: string | null;
-  kind: AgentTaskSetRecord['kind'];
+  origin_kind: AgentTaskSetRecord['kind'] | null;
   management_mode: AgentTaskSetRecord['managementMode'];
   status: AgentTaskSetRecord['status'];
   current_version: number;
-  tool_entries_json: string;
-  resolved_permissions_json: string;
+  definition_json: string;
+  resolved_permissions_json: string | null;
   definition_digest: string;
   catalog_version: string;
   created_at: number;
@@ -170,13 +170,13 @@ interface ScopePolicyRow {
   tenant_id: string;
   name: string;
   description: string | null;
-  kind: AgentScopePolicyRecord['kind'];
+  origin_kind: AgentScopePolicyRecord['kind'] | null;
   management_mode: AgentScopePolicyRecord['managementMode'];
   status: AgentScopePolicyRecord['status'];
   current_version: number;
   definition_json: string;
   definition_digest: string;
-  selector_catalog_version: string;
+  catalog_version: string;
   created_at: number;
   updated_at: number;
 }
@@ -191,17 +191,13 @@ interface PlanRow {
   actor_sub: string;
   client_id: string;
   definition_json: string | null;
-  snapshot_json: string | null;
-  diff_json: string | null;
-  validation_json: string | null;
-  result_json: string | null;
+  execution_result_json: string | null;
+  confirmation_json: string | null;
+  metadata_json: string;
   definition_digest: string;
   status: AgentPlanStatus;
   stage: AgentPlanStage;
   applied_step_count: number;
-  failed_step_id: string | null;
-  failure_kind: string | null;
-  confirmation_id: string | null;
   expires_at: number;
   cancelled_at: number | null;
   cancelled_by: string | null;
@@ -212,13 +208,69 @@ interface PlanRow {
   updated_at: number;
 }
 
-function jsonObject(value: string | null): JsonObject | undefined {
-  if (value === null) return undefined;
-  const parsed: unknown = JSON.parse(value);
+interface StoredPlanConfirmation {
+  id: string;
+  plan_digest: string;
+  grant_id: string;
+  actor_sub: string;
+  confirmed_by: string | null;
+  confirmed_at: number | null;
+  consumed_at: number | null;
+  status: AgentPlanConfirmationRecord['status'];
+  created_at: number;
+  expires_at: number;
+  last_transition_id: string;
+}
+
+function assertJsonObject(parsed: unknown): JsonObject {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new TypeError('Stored Agent configuration JSON is invalid');
   }
   return parsed as JsonObject;
+}
+
+function jsonObject(value: string | null | undefined): JsonObject | undefined {
+  if (value === null || value === undefined) return undefined;
+  return assertJsonObject(JSON.parse(value));
+}
+
+function nestedJsonObject(value: unknown): JsonObject | undefined {
+  if (value === undefined || value === null) return undefined;
+  return assertJsonObject(value);
+}
+
+function parseStoredConfirmation(value: string | null | undefined): StoredPlanConfirmation | null {
+  const obj = jsonObject(value);
+  if (!obj) return null;
+  if (
+    typeof obj.id !== 'string' ||
+    typeof obj.plan_digest !== 'string' ||
+    typeof obj.grant_id !== 'string' ||
+    typeof obj.actor_sub !== 'string' ||
+    (obj.confirmed_by !== null &&
+      obj.confirmed_by !== undefined &&
+      typeof obj.confirmed_by !== 'string') ||
+    (obj.status !== 'pending' &&
+      obj.status !== 'confirmed' &&
+      obj.status !== 'consumed' &&
+      obj.status !== 'denied') ||
+    typeof obj.expires_at !== 'number'
+  ) {
+    throw new TypeError('Stored Agent configuration JSON is invalid');
+  }
+  return {
+    id: obj.id,
+    plan_digest: obj.plan_digest,
+    grant_id: obj.grant_id,
+    actor_sub: obj.actor_sub,
+    confirmed_by: typeof obj.confirmed_by === 'string' ? obj.confirmed_by : null,
+    confirmed_at: typeof obj.confirmed_at === 'number' ? obj.confirmed_at : null,
+    consumed_at: typeof obj.consumed_at === 'number' ? obj.consumed_at : null,
+    status: obj.status,
+    created_at: typeof obj.created_at === 'number' ? obj.created_at : 0,
+    expires_at: obj.expires_at,
+    last_transition_id: typeof obj.last_transition_id === 'string' ? obj.last_transition_id : '',
+  };
 }
 
 function taskSet(row: TaskSetRow): AgentTaskSetRecord {
@@ -227,14 +279,14 @@ function taskSet(row: TaskSetRow): AgentTaskSetRecord {
     tenantId: row.tenant_id,
     name: row.name,
     description: row.description ?? undefined,
-    kind: row.kind,
+    kind: row.origin_kind ?? 'custom',
     managementMode: row.management_mode,
     status: row.status,
     currentVersion: row.current_version,
     version: {
-      tools: JSON.parse(row.tool_entries_json) as ResolvedAgentTaskSetVersion['tools'],
+      tools: JSON.parse(row.definition_json) as ResolvedAgentTaskSetVersion['tools'],
       permissions: JSON.parse(
-        row.resolved_permissions_json
+        row.resolved_permissions_json ?? '[]'
       ) as ResolvedAgentTaskSetVersion['permissions'],
       digest: row.definition_digest,
       catalogVersion: row.catalog_version,
@@ -250,13 +302,13 @@ function scopePolicy(row: ScopePolicyRow): AgentScopePolicyRecord {
     tenantId: row.tenant_id,
     name: row.name,
     description: row.description ?? undefined,
-    kind: row.kind,
+    kind: row.origin_kind ?? 'custom',
     managementMode: row.management_mode,
     status: row.status,
     currentVersion: row.current_version,
     definition: JSON.parse(row.definition_json) as AgentScopePolicyDefinition,
     definitionDigest: row.definition_digest,
-    selectorCatalogVersion: row.selector_catalog_version,
+    selectorCatalogVersion: row.catalog_version,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -264,6 +316,9 @@ function scopePolicy(row: ScopePolicyRow): AgentScopePolicyRecord {
 
 function plan(row: PlanRow): AgentConfigurationPlanRecord {
   const definition = jsonObject(row.definition_json);
+  const executionResult = jsonObject(row.execution_result_json);
+  const metadata = jsonObject(row.metadata_json ?? '{}');
+  const confirmation = parseStoredConfirmation(row.confirmation_json);
   return {
     id: row.id,
     version: row.version,
@@ -275,16 +330,17 @@ function plan(row: PlanRow): AgentConfigurationPlanRecord {
     clientId: row.client_id,
     definition: definition as unknown as AgentConfigurationPlanDefinition | undefined,
     definitionDigest: row.definition_digest,
-    snapshot: jsonObject(row.snapshot_json),
-    diff: jsonObject(row.diff_json),
-    validation: jsonObject(row.validation_json),
-    result: jsonObject(row.result_json),
+    snapshot: nestedJsonObject(executionResult?.snapshot),
+    diff: nestedJsonObject(executionResult?.diff),
+    validation: nestedJsonObject(executionResult?.validation),
+    result: nestedJsonObject(executionResult?.result),
     status: row.status,
     stage: row.stage,
     appliedStepCount: row.applied_step_count,
-    failedStepId: row.failed_step_id ?? undefined,
-    failureKind: row.failure_kind ?? undefined,
-    confirmationId: row.confirmation_id ?? undefined,
+    failedStepId:
+      typeof metadata?.failed_step_id === 'string' ? metadata.failed_step_id : undefined,
+    failureKind: typeof metadata?.failure_kind === 'string' ? metadata.failure_kind : undefined,
+    confirmationId: confirmation?.id,
     expiresAt: row.expires_at,
     cancelledAt: row.cancelled_at ?? undefined,
     cancelledBy: row.cancelled_by ?? undefined,
@@ -319,10 +375,10 @@ export class AgentConfigurationRepository {
   async createTaskSet(input: CreateAgentTaskSetInput): Promise<void> {
     await this.adapter.batch([
       {
-        sql: `INSERT INTO agent_task_sets (
-          id, tenant_id, name, description, kind, status, current_version,
-          created_by, last_transition_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, created_by, last_transition_id, created_at, updated_at
+        ) VALUES (?, 1, 'task_set', ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
         params: [
           input.id,
           input.tenantId,
@@ -336,12 +392,14 @@ export class AgentConfigurationRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_task_set_versions (
-          task_set_id, version, tool_entries_json, resolved_permissions_json,
-          definition_digest, catalog_version, status, created_by, created_at
-        ) VALUES (?, 1, ?, ?, ?, ?, 'active', ?, ?)`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json,
+          resolved_permissions_json, definition_digest, catalog_version, status,
+          created_by, created_at
+        ) VALUES ('task_set', ?, 1, ?, ?, ?, ?, ?, 'active', ?, ?)`,
         params: [
           input.id,
+          input.tenantId,
           JSON.stringify(input.resolved.tools),
           JSON.stringify(input.resolved.permissions),
           input.resolved.digest,
@@ -359,12 +417,12 @@ export class AgentConfigurationRepository {
     options: { includeSystemManaged?: boolean } = {}
   ): Promise<AgentTaskSetRecord[]> {
     const rows = await this.adapter.query<TaskSetRow>(
-      `SELECT s.id, s.tenant_id, s.name, s.description, s.kind, s.management_mode, s.status,
-        s.current_version, v.tool_entries_json, v.resolved_permissions_json,
+      `SELECT s.id, s.tenant_id, s.name, s.description, s.origin_kind, s.management_mode,
+        s.status, s.current_version, v.definition_json, v.resolved_permissions_json,
         v.definition_digest, v.catalog_version, s.created_at, s.updated_at
-       FROM agent_task_sets s JOIN agent_task_set_versions v
-        ON v.task_set_id = s.id AND v.version = s.current_version
-       WHERE s.tenant_id = ?${options.includeSystemManaged ? '' : " AND s.management_mode = 'managed'"}
+       FROM agent_policy_definitions s JOIN agent_policy_versions v
+        ON v.policy_kind = 'task_set' AND v.policy_id = s.id AND v.version = s.current_version
+       WHERE s.policy_kind = 'task_set' AND s.version = 1 AND s.tenant_id = ?${options.includeSystemManaged ? '' : " AND s.management_mode = 'managed'"}
        ORDER BY s.name, s.id`,
       [tenantId]
     );
@@ -382,11 +440,13 @@ export class AgentConfigurationRepository {
     version: number
   ): Promise<AgentTaskSetRecord | null> {
     const row = await this.adapter.queryOne<TaskSetRow>(
-      `SELECT s.id, s.tenant_id, s.name, s.description, s.kind, s.management_mode, s.status,
-        s.current_version, v.tool_entries_json, v.resolved_permissions_json,
+      `SELECT s.id, s.tenant_id, s.name, s.description, s.origin_kind, s.management_mode,
+        s.status, s.current_version, v.definition_json, v.resolved_permissions_json,
         v.definition_digest, v.catalog_version, s.created_at, s.updated_at
-       FROM agent_task_sets s JOIN agent_task_set_versions v ON v.task_set_id = s.id
-       WHERE s.tenant_id = ? AND s.id = ? AND v.version = ? AND v.status = 'active'`,
+       FROM agent_policy_definitions s JOIN agent_policy_versions v
+        ON v.policy_kind = 'task_set' AND v.policy_id = s.id
+       WHERE s.policy_kind = 'task_set' AND s.version = 1
+         AND s.tenant_id = ? AND s.id = ? AND v.version = ? AND v.status = 'active'`,
       [tenantId, id, version]
     );
     return row ? { ...taskSet(row), currentVersion: version } : null;
@@ -395,10 +455,10 @@ export class AgentConfigurationRepository {
   async createScopePolicy(input: CreateAgentScopePolicyInput): Promise<void> {
     await this.adapter.batch([
       {
-        sql: `INSERT INTO agent_scope_policies (
-          id, tenant_id, name, description, kind, status, current_version,
-          created_by, last_transition_id, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
+        sql: `INSERT INTO agent_policy_definitions (
+          id, version, policy_kind, tenant_id, name, description, origin_kind, status,
+          current_version, created_by, last_transition_id, created_at, updated_at
+        ) VALUES (?, 1, 'scope_policy', ?, ?, ?, ?, 'active', 1, ?, ?, ?, ?)`,
         params: [
           input.id,
           input.tenantId,
@@ -412,12 +472,13 @@ export class AgentConfigurationRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policy_versions (
-          scope_policy_id, version, definition_json, definition_digest,
-          selector_catalog_version, status, created_by, created_at
-        ) VALUES (?, 1, ?, ?, ?, 'active', ?, ?)`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json,
+          definition_digest, catalog_version, status, created_by, created_at
+        ) VALUES ('scope_policy', ?, 1, ?, ?, ?, ?, 'active', ?, ?)`,
         params: [
           input.id,
+          input.tenantId,
           JSON.stringify(input.definition),
           input.definitionDigest,
           input.selectorCatalogVersion,
@@ -434,12 +495,12 @@ export class AgentConfigurationRepository {
     options: { includeSystemManaged?: boolean } = {}
   ): Promise<AgentScopePolicyRecord[]> {
     const rows = await this.adapter.query<ScopePolicyRow>(
-      `SELECT p.id, p.tenant_id, p.name, p.description, p.kind, p.management_mode, p.status,
-        p.current_version, v.definition_json, v.definition_digest,
-        v.selector_catalog_version, p.created_at, p.updated_at
-       FROM agent_scope_policies p JOIN agent_scope_policy_versions v
-        ON v.scope_policy_id = p.id AND v.version = p.current_version
-       WHERE p.tenant_id = ?${options.includeSystemManaged ? '' : " AND p.management_mode = 'managed'"}
+      `SELECT p.id, p.tenant_id, p.name, p.description, p.origin_kind, p.management_mode,
+        p.status, p.current_version, v.definition_json, v.definition_digest,
+        v.catalog_version, p.created_at, p.updated_at
+       FROM agent_policy_definitions p JOIN agent_policy_versions v
+        ON v.policy_kind = 'scope_policy' AND v.policy_id = p.id AND v.version = p.current_version
+       WHERE p.policy_kind = 'scope_policy' AND p.version = 1 AND p.tenant_id = ?${options.includeSystemManaged ? '' : " AND p.management_mode = 'managed'"}
        ORDER BY p.name, p.id`,
       [tenantId]
     );
@@ -458,8 +519,9 @@ export class AgentConfigurationRepository {
     const version = input.expectedVersion + 1;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_task_sets SET current_version = ?, last_transition_id = ?, updated_at = ?
-         WHERE tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?`,
+        sql: `UPDATE agent_policy_definitions SET current_version = ?, last_transition_id = ?, updated_at = ?
+         WHERE policy_kind = 'task_set' AND version = 1
+           AND tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?`,
         params: [
           version,
           input.audit.id,
@@ -470,11 +532,14 @@ export class AgentConfigurationRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_task_set_versions (
-          task_set_id, version, tool_entries_json, resolved_permissions_json,
-          definition_digest, catalog_version, status, created_by, created_at
-        ) SELECT id, ?, ?, ?, ?, ?, 'active', ?, ? FROM agent_task_sets
-          WHERE tenant_id = ? AND id = ? AND last_transition_id = ?`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json,
+          resolved_permissions_json, definition_digest, catalog_version, status,
+          created_by, created_at
+        ) SELECT 'task_set', id, ?, tenant_id, ?, ?, ?, ?, 'active', ?, ?
+          FROM agent_policy_definitions
+          WHERE policy_kind = 'task_set' AND version = 1
+            AND tenant_id = ? AND id = ? AND last_transition_id = ?`,
         params: [
           version,
           JSON.stringify(input.resolved.tools),
@@ -489,8 +554,9 @@ export class AgentConfigurationRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_task_sets',
-        where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
+        from: 'agent_policy_definitions',
+        where:
+          "policy_kind = 'task_set' AND version = 1 AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.audit.id],
       })),
     ]);
@@ -505,16 +571,17 @@ export class AgentConfigurationRepository {
   }): Promise<boolean> {
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_task_set_versions SET status = 'suspended', last_transition_id = ?
-         WHERE task_set_id = ? AND version = ? AND status = 'active'
-           AND EXISTS (SELECT 1 FROM agent_task_sets
-             WHERE id = agent_task_set_versions.task_set_id AND tenant_id = ?)`,
+        sql: `UPDATE agent_policy_versions SET status = 'suspended', last_transition_id = ?
+         WHERE policy_kind = 'task_set' AND policy_id = ? AND version = ? AND status = 'active'
+           AND EXISTS (SELECT 1 FROM agent_policy_definitions s
+             WHERE s.policy_kind = 'task_set' AND s.version = 1
+               AND s.id = agent_policy_versions.policy_id AND s.tenant_id = ?)`,
         params: [input.audit.id, input.id, input.version, input.tenantId],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_task_set_versions v JOIN agent_task_sets s ON s.id = v.task_set_id',
+        from: "agent_policy_versions v JOIN agent_policy_definitions s ON s.policy_kind = 'task_set' AND s.version = 1 AND s.id = v.policy_id",
         where:
-          's.tenant_id = ? AND v.task_set_id = ? AND v.version = ? AND v.last_transition_id = ?',
+          "v.policy_kind = 'task_set' AND s.tenant_id = ? AND v.policy_id = ? AND v.version = ? AND v.last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -535,8 +602,9 @@ export class AgentConfigurationRepository {
     const version = input.expectedVersion + 1;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_scope_policies SET current_version = ?, last_transition_id = ?, updated_at = ?
-         WHERE tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?`,
+        sql: `UPDATE agent_policy_definitions SET current_version = ?, last_transition_id = ?, updated_at = ?
+         WHERE policy_kind = 'scope_policy' AND version = 1
+           AND tenant_id = ? AND id = ? AND status = 'active' AND current_version = ?`,
         params: [
           version,
           input.audit.id,
@@ -547,11 +615,13 @@ export class AgentConfigurationRepository {
         ],
       },
       {
-        sql: `INSERT INTO agent_scope_policy_versions (
-          scope_policy_id, version, definition_json, definition_digest,
-          selector_catalog_version, status, created_by, created_at
-        ) SELECT id, ?, ?, ?, ?, 'active', ?, ? FROM agent_scope_policies
-          WHERE tenant_id = ? AND id = ? AND last_transition_id = ?`,
+        sql: `INSERT INTO agent_policy_versions (
+          policy_kind, policy_id, version, tenant_id, definition_json,
+          definition_digest, catalog_version, status, created_by, created_at
+        ) SELECT 'scope_policy', id, ?, tenant_id, ?, ?, ?, 'active', ?, ?
+          FROM agent_policy_definitions
+          WHERE policy_kind = 'scope_policy' AND version = 1
+            AND tenant_id = ? AND id = ? AND last_transition_id = ?`,
         params: [
           version,
           JSON.stringify(input.definition),
@@ -565,8 +635,9 @@ export class AgentConfigurationRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_scope_policies',
-        where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
+        from: 'agent_policy_definitions',
+        where:
+          "policy_kind = 'scope_policy' AND version = 1 AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.audit.id],
       })),
     ]);
@@ -581,16 +652,17 @@ export class AgentConfigurationRepository {
   }): Promise<boolean> {
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_scope_policy_versions SET status = 'suspended', last_transition_id = ?
-         WHERE scope_policy_id = ? AND version = ? AND status = 'active'
-           AND EXISTS (SELECT 1 FROM agent_scope_policies
-             WHERE id = agent_scope_policy_versions.scope_policy_id AND tenant_id = ?)`,
+        sql: `UPDATE agent_policy_versions SET status = 'suspended', last_transition_id = ?
+         WHERE policy_kind = 'scope_policy' AND policy_id = ? AND version = ? AND status = 'active'
+           AND EXISTS (SELECT 1 FROM agent_policy_definitions p
+             WHERE p.policy_kind = 'scope_policy' AND p.version = 1
+               AND p.id = agent_policy_versions.policy_id AND p.tenant_id = ?)`,
         params: [input.audit.id, input.id, input.version, input.tenantId],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_scope_policy_versions v JOIN agent_scope_policies p ON p.id = v.scope_policy_id',
+        from: "agent_policy_versions v JOIN agent_policy_definitions p ON p.policy_kind = 'scope_policy' AND p.version = 1 AND p.id = v.policy_id",
         where:
-          'p.tenant_id = ? AND v.scope_policy_id = ? AND v.version = ? AND v.last_transition_id = ?',
+          "v.policy_kind = 'scope_policy' AND p.tenant_id = ? AND v.policy_id = ? AND v.version = ? AND v.last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -608,25 +680,39 @@ export class AgentConfigurationRepository {
     version: number
   ): Promise<AgentScopePolicyRecord | null> {
     const row = await this.adapter.queryOne<ScopePolicyRow>(
-      `SELECT p.id, p.tenant_id, p.name, p.description, p.kind, p.management_mode, p.status,
-        p.current_version, v.definition_json, v.definition_digest,
-        v.selector_catalog_version, p.created_at, p.updated_at
-       FROM agent_scope_policies p JOIN agent_scope_policy_versions v
-        ON v.scope_policy_id = p.id
-       WHERE p.tenant_id = ? AND p.id = ? AND v.version = ? AND v.status = 'active'`,
+      `SELECT p.id, p.tenant_id, p.name, p.description, p.origin_kind, p.management_mode,
+        p.status, p.current_version, v.definition_json, v.definition_digest,
+        v.catalog_version, p.created_at, p.updated_at
+       FROM agent_policy_definitions p JOIN agent_policy_versions v
+        ON v.policy_kind = 'scope_policy' AND v.policy_id = p.id
+       WHERE p.policy_kind = 'scope_policy' AND p.version = 1
+         AND p.tenant_id = ? AND p.id = ? AND v.version = ? AND v.status = 'active'`,
       [tenantId, id, version]
     );
     return row ? { ...scopePolicy(row), currentVersion: version } : null;
   }
 
   async createPlan(input: CreateAgentConfigurationPlanInput): Promise<void> {
+    const stepsJson = JSON.stringify(
+      input.definition.steps.map((step, sequence) => ({
+        step_id: step.id,
+        sequence,
+        operation: step.operation,
+        tool_contract_version: step.toolContractVersion,
+        input_json: step.input,
+        input_digest: input.definitionDigest,
+        resource_precondition: step.resourcePrecondition ?? null,
+        risk_level: input.risks[sequence],
+        status: 'pending',
+      }))
+    );
     const planStatement: PreparedStatement = {
-      sql: `INSERT INTO agent_configuration_plans (
-        id, version, tenant_id, grant_id, grant_generation, consent_version,
-        actor_sub, client_id, definition_json,
-        definition_digest, status, stage, last_transition_id, expires_at, payload_purge_at,
+      sql: `INSERT INTO agent_execution_plans (
+        id, version, plan_kind, tenant_id, grant_id, grant_generation, consent_version,
+        actor_sub, client_id, definition_json, definition_digest, steps_json,
+        status, stage, last_transition_id, expires_at, payload_purge_at,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'configuration', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', 'validate', ?, ?, ?, ?, ?)`,
       params: [
         input.id,
         input.version,
@@ -638,6 +724,7 @@ export class AgentConfigurationRepository {
         input.clientId,
         JSON.stringify(input.definition),
         input.definitionDigest,
+        stepsJson,
         input.audit.id,
         input.expiresAt,
         input.payloadPurgeAt,
@@ -645,27 +732,8 @@ export class AgentConfigurationRepository {
         input.now,
       ],
     };
-    const steps: PreparedStatement[] = input.definition.steps.map((step, sequence) => ({
-      sql: `INSERT INTO agent_configuration_plan_steps (
-        plan_id, plan_version, step_id, sequence, operation, tool_contract_version,
-        input_json, input_digest, resource_precondition, risk_level, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-      params: [
-        input.id,
-        input.version,
-        step.id,
-        sequence,
-        step.operation,
-        step.toolContractVersion,
-        JSON.stringify(step.input),
-        input.definitionDigest,
-        step.resourcePrecondition ?? null,
-        input.risks[sequence],
-      ],
-    }));
     await this.adapter.batch([
       planStatement,
-      ...steps,
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit)),
     ]);
   }
@@ -676,8 +744,8 @@ export class AgentConfigurationRepository {
     version: number
   ): Promise<AgentConfigurationPlanRecord | null> {
     const row = await this.adapter.queryOne<PlanRow>(
-      `SELECT * FROM agent_configuration_plans
-       WHERE tenant_id = ? AND id = ? AND version = ?`,
+      `SELECT * FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?`,
       [tenantId, id, version]
     );
     return row ? plan(row) : null;
@@ -685,8 +753,9 @@ export class AgentConfigurationRepository {
 
   async getLatestPlan(tenantId: string, id: string): Promise<AgentConfigurationPlanRecord | null> {
     const row = await this.adapter.queryOne<PlanRow>(
-      `SELECT * FROM agent_configuration_plans
-       WHERE tenant_id = ? AND id = ? ORDER BY version DESC LIMIT 1`,
+      `SELECT * FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ?
+       ORDER BY version DESC LIMIT 1`,
       [tenantId, id]
     );
     return row ? plan(row) : null;
@@ -694,7 +763,8 @@ export class AgentConfigurationRepository {
 
   async listPlans(tenantId: string, limit = 100): Promise<AgentConfigurationPlanRecord[]> {
     const rows = await this.adapter.query<PlanRow>(
-      `SELECT * FROM agent_configuration_plans WHERE tenant_id = ?
+      `SELECT * FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ?
        ORDER BY created_at DESC, id DESC, version DESC LIMIT ?`,
       [tenantId, Math.min(Math.max(limit, 1), 200)]
     );
@@ -714,15 +784,18 @@ export class AgentConfigurationRepository {
   }): Promise<boolean> {
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_configuration_plans SET
-          status = 'ready', stage = 'apply', snapshot_json = ?, diff_json = ?,
-          validation_json = ?, last_transition_id = ?, updated_at = ?
-       WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'draft'
-          AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL`,
+        sql: `UPDATE agent_execution_plans SET
+          status = 'ready', stage = 'apply', execution_result_json = ?,
+          last_transition_id = ?, updated_at = ?
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+          AND status = 'draft' AND definition_digest = ?
+          AND expires_at > ? AND cancelled_at IS NULL`,
         params: [
-          JSON.stringify(input.snapshot),
-          JSON.stringify(input.diff),
-          JSON.stringify(input.validation),
+          JSON.stringify({
+            snapshot: input.snapshot,
+            diff: input.diff,
+            validation: input.validation,
+          }),
           input.audit.id,
           input.now,
           input.tenantId,
@@ -733,8 +806,9 @@ export class AgentConfigurationRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_configuration_plans',
-        where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -750,73 +824,80 @@ export class AgentConfigurationRepository {
     audit: AdminAgentAuditWrite;
     confirmationId?: string;
   }): Promise<boolean> {
+    let expectedConfirmationJson: string | undefined;
+    let consumedConfirmationJson: string | undefined;
+    if (input.confirmationId) {
+      const existing = await this.adapter.queryOne<{
+        grant_id: string | null;
+        actor_sub: string | null;
+        confirmation_json: string | null;
+      }>(
+        `SELECT grant_id, actor_sub, confirmation_json FROM agent_execution_plans
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+           AND definition_digest = ?`,
+        [input.tenantId, input.id, input.version, input.definitionDigest]
+      );
+      if (!existing?.confirmation_json) return false;
+      const parsed = parseStoredConfirmation(existing.confirmation_json);
+      if (
+        !parsed ||
+        parsed.id !== input.confirmationId ||
+        parsed.plan_digest !== input.definitionDigest ||
+        parsed.grant_id !== existing.grant_id ||
+        parsed.actor_sub !== existing.actor_sub ||
+        parsed.status !== 'confirmed' ||
+        parsed.expires_at <= input.now
+      ) {
+        return false;
+      }
+      expectedConfirmationJson = existing.confirmation_json;
+      consumedConfirmationJson = JSON.stringify({
+        ...parsed,
+        status: 'consumed',
+        consumed_at: input.now,
+        last_transition_id: input.audit.id,
+      });
+    }
     const results = await this.adapter.batch([
-      {
-        sql: `UPDATE agent_configuration_plans SET
-        status = 'running', last_transition_id = ?, updated_at = ?
-       WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'ready'
-        AND stage = 'apply' AND definition_digest = ? AND expires_at > ?
-        AND cancelled_at IS NULL
-        AND (? IS NULL OR EXISTS (
-          SELECT 1 FROM agent_plan_confirmations c
-          WHERE c.id = ? AND c.tenant_id = agent_configuration_plans.tenant_id
-            AND c.plan_id = agent_configuration_plans.id
-            AND c.plan_version = agent_configuration_plans.version
-            AND c.plan_digest = agent_configuration_plans.definition_digest
-            AND c.grant_id = agent_configuration_plans.grant_id
-            AND c.actor_sub = agent_configuration_plans.actor_sub
-            AND c.status = 'confirmed' AND c.expires_at > ?
-        ))`,
-        params: [
-          input.audit.id,
-          input.now,
-          input.tenantId,
-          input.id,
-          input.version,
-          input.definitionDigest,
-          input.now,
-          input.confirmationId ?? null,
-          input.confirmationId ?? null,
-          input.now,
-        ],
-      },
-      ...(input.confirmationId
-        ? [
-            {
-              sql: `UPDATE agent_plan_confirmations SET
-                status = 'consumed', consumed_at = ?, last_transition_id = ?
-               WHERE id = ? AND tenant_id = ? AND plan_id = ? AND plan_version = ?
-                AND plan_digest = ? AND grant_id = (
-                  SELECT grant_id FROM agent_configuration_plans
-                  WHERE tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?
-                ) AND actor_sub = (
-                  SELECT actor_sub FROM agent_configuration_plans
-                  WHERE tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?
-                ) AND status = 'confirmed' AND expires_at > ?`,
-              params: [
-                input.now,
-                input.audit.id,
-                input.confirmationId,
-                input.tenantId,
-                input.id,
-                input.version,
-                input.definitionDigest,
-                input.tenantId,
-                input.id,
-                input.version,
-                input.audit.id,
-                input.tenantId,
-                input.id,
-                input.version,
-                input.audit.id,
-                input.now,
-              ],
-            },
-          ]
-        : []),
+      input.confirmationId
+        ? {
+            sql: `UPDATE agent_execution_plans SET
+              status = 'running', confirmation_json = ?, last_transition_id = ?, updated_at = ?
+             WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+              AND status = 'ready' AND stage = 'apply' AND definition_digest = ?
+              AND expires_at > ? AND cancelled_at IS NULL AND confirmation_json = ?`,
+            params: [
+              consumedConfirmationJson!,
+              input.audit.id,
+              input.now,
+              input.tenantId,
+              input.id,
+              input.version,
+              input.definitionDigest,
+              input.now,
+              expectedConfirmationJson!,
+            ],
+          }
+        : {
+            sql: `UPDATE agent_execution_plans SET
+              status = 'running', last_transition_id = ?, updated_at = ?
+             WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+              AND status = 'ready' AND stage = 'apply' AND definition_digest = ?
+              AND expires_at > ? AND cancelled_at IS NULL`,
+            params: [
+              input.audit.id,
+              input.now,
+              input.tenantId,
+              input.id,
+              input.version,
+              input.definitionDigest,
+              input.now,
+            ],
+          },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_configuration_plans',
-        where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -835,30 +916,40 @@ export class AgentConfigurationRepository {
     expiresAt: number;
     audit: AdminAgentAuditWrite;
   }): Promise<AgentPlanConfirmationRecord> {
+    const confirmationPayload: StoredPlanConfirmation = {
+      id: input.id,
+      plan_digest: input.planDigest,
+      grant_id: input.grantId,
+      actor_sub: input.actorSub,
+      confirmed_by: null,
+      confirmed_at: null,
+      consumed_at: null,
+      status: 'pending',
+      created_at: input.now,
+      expires_at: input.expiresAt,
+      last_transition_id: input.audit.id,
+    };
     await this.adapter.batch([
       {
-        sql: `INSERT INTO agent_plan_confirmations (
-          id, tenant_id, plan_id, plan_version, plan_digest, grant_id, actor_sub,
-          status, created_at, expires_at, last_transition_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
-        ON CONFLICT(plan_id, plan_version, plan_digest) DO NOTHING`,
+        sql: `UPDATE agent_execution_plans SET
+          confirmation_json = ?, last_transition_id = ?, updated_at = ?
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+          AND definition_digest = ? AND confirmation_json IS NULL`,
         params: [
-          input.id,
+          JSON.stringify(confirmationPayload),
+          input.audit.id,
+          input.now,
           input.tenantId,
           input.planId,
           input.planVersion,
           input.planDigest,
-          input.grantId,
-          input.actorSub,
-          input.now,
-          input.expiresAt,
-          input.audit.id,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_plan_confirmations',
-        where: 'id = ? AND tenant_id = ? AND last_transition_id = ?',
-        params: [input.id, input.tenantId, input.audit.id],
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
+        params: [input.tenantId, input.planId, input.planVersion, input.audit.id],
       })),
     ]);
     const confirmation = await this.getPlanConfirmation(
@@ -878,37 +969,32 @@ export class AgentConfigurationRepository {
     planDigest: string
   ): Promise<AgentPlanConfirmationRecord | null> {
     const row = await this.adapter.queryOne<{
-      id: string;
       tenant_id: string;
       plan_id: string;
       plan_version: number;
-      plan_digest: string;
-      grant_id: string;
-      actor_sub: string;
-      confirmed_by: string | null;
-      status: AgentPlanConfirmationRecord['status'];
-      expires_at: number;
+      confirmation_json: string | null;
     }>(
-      `SELECT id, tenant_id, plan_id, plan_version, plan_digest, grant_id, actor_sub,
-        confirmed_by, status, expires_at
-       FROM agent_plan_confirmations
-       WHERE tenant_id = ? AND plan_id = ? AND plan_version = ? AND plan_digest = ?`,
+      `SELECT tenant_id, id AS plan_id, version AS plan_version, confirmation_json
+       FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+         AND definition_digest = ? AND confirmation_json IS NOT NULL`,
       [tenantId, planId, planVersion, planDigest]
     );
-    return row
-      ? {
-          id: row.id,
-          tenantId: row.tenant_id,
-          planId: row.plan_id,
-          planVersion: row.plan_version,
-          planDigest: row.plan_digest,
-          grantId: row.grant_id,
-          actorSub: row.actor_sub,
-          confirmedBy: row.confirmed_by ?? undefined,
-          status: row.status,
-          expiresAt: row.expires_at,
-        }
-      : null;
+    if (!row?.confirmation_json) return null;
+    const parsed = parseStoredConfirmation(row.confirmation_json);
+    if (!parsed || parsed.plan_digest !== planDigest) return null;
+    return {
+      id: parsed.id,
+      tenantId: row.tenant_id,
+      planId: row.plan_id,
+      planVersion: row.plan_version,
+      planDigest: parsed.plan_digest,
+      grantId: parsed.grant_id,
+      actorSub: parsed.actor_sub,
+      confirmedBy: parsed.confirmed_by ?? undefined,
+      status: parsed.status,
+      expiresAt: parsed.expires_at,
+    };
   }
 
   async confirmPlan(input: {
@@ -921,28 +1007,52 @@ export class AgentConfigurationRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const existing = await this.adapter.queryOne<{ confirmation_json: string | null }>(
+      `SELECT confirmation_json FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+         AND definition_digest = ?`,
+      [input.tenantId, input.planId, input.planVersion, input.planDigest]
+    );
+    if (!existing?.confirmation_json) return false;
+    const parsed = parseStoredConfirmation(existing.confirmation_json);
+    if (
+      !parsed ||
+      parsed.id !== input.confirmationId ||
+      parsed.plan_digest !== input.planDigest ||
+      parsed.status !== 'pending' ||
+      parsed.expires_at <= input.now
+    ) {
+      return false;
+    }
+    const nextConfirmationJson = JSON.stringify({
+      ...parsed,
+      status: 'confirmed',
+      confirmed_by: input.confirmedBy,
+      confirmed_at: input.now,
+      last_transition_id: input.audit.id,
+    });
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_plan_confirmations SET
-          status = 'confirmed', confirmed_by = ?, confirmed_at = ?, last_transition_id = ?
-         WHERE tenant_id = ? AND id = ? AND plan_id = ? AND plan_version = ?
-          AND plan_digest = ? AND status = 'pending' AND expires_at > ?`,
+        sql: `UPDATE agent_execution_plans SET
+          confirmation_json = ?, last_transition_id = ?, updated_at = ?
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+          AND definition_digest = ? AND confirmation_json = ?`,
         params: [
-          input.confirmedBy,
-          input.now,
+          nextConfirmationJson,
           input.audit.id,
+          input.now,
           input.tenantId,
-          input.confirmationId,
           input.planId,
           input.planVersion,
           input.planDigest,
-          input.now,
+          existing.confirmation_json,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_plan_confirmations',
-        where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
-        params: [input.tenantId, input.confirmationId, input.audit.id],
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
+        params: [input.tenantId, input.planId, input.planVersion, input.audit.id],
       })),
     ]);
     return (results[0]?.rowsAffected ?? 0) === 1;
@@ -961,23 +1071,38 @@ export class AgentConfigurationRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const existing = await this.adapter.queryOne<{
+      execution_result_json: string | null;
+      metadata_json: string | null;
+    }>(
+      `SELECT execution_result_json, metadata_json FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?`,
+      [input.tenantId, input.id, input.version]
+    );
+    const prevExec = jsonObject(existing?.execution_result_json);
+    const prevMeta = jsonObject(existing?.metadata_json);
+    const purgeFloor = input.now + 30 * 24 * 60 * 60_000;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_configuration_plans SET
-          status = ?, stage = 'verify', result_json = ?, applied_step_count = ?,
-          failed_step_id = ?, failure_kind = ?, last_transition_id = ?, updated_at = ?,
-          payload_purge_at = MIN(payload_purge_at, ?)
-         WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'running'
-          AND definition_digest = ? AND cancelled_at IS NULL`,
+        sql: `UPDATE agent_execution_plans SET
+          status = ?, stage = 'verify', execution_result_json = ?, applied_step_count = ?,
+          metadata_json = ?, last_transition_id = ?, updated_at = ?,
+          payload_purge_at = CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+          AND status = 'running' AND definition_digest = ? AND cancelled_at IS NULL`,
         params: [
           input.status,
-          JSON.stringify(input.result),
+          JSON.stringify({ ...(prevExec ?? {}), result: input.result }),
           input.appliedStepCount,
-          input.failedStepId ?? null,
-          input.failureKind ?? null,
+          JSON.stringify({
+            ...(prevMeta ?? {}),
+            failed_step_id: input.failedStepId ?? null,
+            failure_kind: input.failureKind ?? null,
+          }),
           input.audit.id,
           input.now,
-          input.now + 30 * 24 * 60 * 60_000,
+          purgeFloor,
+          purgeFloor,
           input.tenantId,
           input.id,
           input.version,
@@ -985,8 +1110,9 @@ export class AgentConfigurationRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_configuration_plans',
-        where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -1002,13 +1128,14 @@ export class AgentConfigurationRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const purgeFloor = input.now + 30 * 24 * 60 * 60_000;
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_configuration_plans SET
+        sql: `UPDATE agent_execution_plans SET
           cancelled_at = ?, cancelled_by = ?, cancel_reason = ?,
           last_transition_id = ?, updated_at = ?,
-          payload_purge_at = MIN(payload_purge_at, ?)
-         WHERE tenant_id = ? AND id = ? AND version = ?
+          payload_purge_at = CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
           AND status IN ('draft', 'ready', 'running') AND cancelled_at IS NULL`,
         params: [
           input.now,
@@ -1016,15 +1143,17 @@ export class AgentConfigurationRepository {
           input.reason,
           input.audit.id,
           input.now,
-          input.now + 30 * 24 * 60 * 60_000,
+          purgeFloor,
+          purgeFloor,
           input.tenantId,
           input.id,
           input.version,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_configuration_plans',
-        where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -1042,17 +1171,31 @@ export class AgentConfigurationRepository {
     now: number;
     audit: AdminAgentAuditWrite;
   }): Promise<boolean> {
+    const existing = await this.adapter.queryOne<{
+      execution_result_json: string | null;
+      metadata_json: string | null;
+    }>(
+      `SELECT execution_result_json, metadata_json FROM agent_execution_plans
+       WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?`,
+      [input.tenantId, input.id, input.version]
+    );
+    const prevExec = jsonObject(existing?.execution_result_json);
+    const prevMeta = jsonObject(existing?.metadata_json);
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_configuration_plans SET
-          status = 'failed', stage = 'verify', result_json = ?, applied_step_count = ?,
-          failed_step_id = ?, failure_kind = 'plan_cancelled', last_transition_id = ?, updated_at = ?
-         WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'running'
-          AND definition_digest = ? AND cancelled_at IS NOT NULL`,
+        sql: `UPDATE agent_execution_plans SET
+          status = 'failed', stage = 'verify', execution_result_json = ?, applied_step_count = ?,
+          metadata_json = ?, last_transition_id = ?, updated_at = ?
+         WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ?
+          AND status = 'running' AND definition_digest = ? AND cancelled_at IS NOT NULL`,
         params: [
-          JSON.stringify(input.result),
+          JSON.stringify({ ...(prevExec ?? {}), result: input.result }),
           input.appliedStepCount,
-          input.failedStepId ?? null,
+          JSON.stringify({
+            ...(prevMeta ?? {}),
+            failed_step_id: input.failedStepId ?? null,
+            failure_kind: 'plan_cancelled',
+          }),
           input.audit.id,
           input.now,
           input.tenantId,
@@ -1062,8 +1205,9 @@ export class AgentConfigurationRepository {
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_configuration_plans',
-        where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+        from: 'agent_execution_plans',
+        where:
+          "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.version, input.audit.id],
       })),
     ]);
@@ -1072,12 +1216,13 @@ export class AgentConfigurationRepository {
 
   async purgeExpiredPayloads(now: number, limit = 100): Promise<number> {
     const result = await this.adapter.execute(
-      `UPDATE agent_configuration_plans SET
-        definition_json = NULL, snapshot_json = NULL, diff_json = NULL,
-        validation_json = NULL, result_json = NULL, payload_purged_at = ?, updated_at = ?
-       WHERE rowid IN (
-        SELECT rowid FROM agent_configuration_plans
-        WHERE payload_purge_at <= ? AND payload_purged_at IS NULL LIMIT ?
+      `UPDATE agent_execution_plans SET
+        definition_json = NULL, execution_result_json = NULL, steps_json = '[]',
+        payload_purged_at = ?, updated_at = ?
+       WHERE (id, version) IN (
+        SELECT id, version FROM agent_execution_plans
+        WHERE plan_kind = 'configuration' AND payload_purge_at <= ? AND payload_purged_at IS NULL
+        LIMIT ?
        )`,
       [now, now, now, Math.min(Math.max(limit, 1), 500)]
     );
@@ -1098,20 +1243,21 @@ export class AgentConfigurationRepository {
   }): Promise<void> {
     await this.adapter.batch([
       {
-        sql: `INSERT INTO agent_secret_refs (
-          id, tenant_id, resource_type, resource_id, purpose, provider_key,
-          status, created_by, created_at, expires_at
-        ) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?)`,
+        sql: `INSERT INTO secret_key_vault (
+          id, tenant_id, vault_domain, resource_type, resource_id, purpose, material_ref,
+          status, created_by, expires_at, created_at, updated_at
+        ) VALUES (?, ?, 'agent_secret', ?, ?, ?, ?, 'active', ?, ?, ?, ?)`,
         params: [
           input.id,
           input.tenantId,
           input.resourceType,
-          input.resourceId ?? null,
+          input.resourceId || null,
           input.purpose,
           input.providerKey,
           input.createdBy,
-          input.now,
           input.expiresAt ?? null,
+          input.now,
+          input.now,
         ],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit)),
@@ -1135,8 +1281,10 @@ export class AgentConfigurationRepository {
       `SELECT id, tenant_id, resource_type, resource_id, purpose,
         CASE WHEN status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?
           THEN 'expired' ELSE status END AS status,
-        created_by, created_at, expires_at, revoked_at, revoked_by
-       FROM agent_secret_refs WHERE tenant_id = ? ORDER BY created_at DESC, id DESC`,
+        created_by, created_at, expires_at, retired_at AS revoked_at, revoked_by
+       FROM secret_key_vault
+       WHERE vault_domain = 'agent_secret' AND tenant_id = ?
+       ORDER BY created_at DESC, id DESC`,
       [now, tenantId]
     );
     return rows.map((row) => ({
@@ -1162,6 +1310,7 @@ export class AgentConfigurationRepository {
     purpose: string;
     now: number;
   }): Promise<ResolvedAgentSecretRef | null> {
+    const resourceId = input.resourceId || null;
     const rows = await this.adapter.query<{
       id: string;
       tenant_id: string;
@@ -1176,18 +1325,20 @@ export class AgentConfigurationRepository {
       revoked_at: number | null;
       revoked_by: string | null;
     }>(
-      `SELECT id, tenant_id, resource_type, resource_id, purpose, provider_key, status,
-        created_by, created_at, expires_at, revoked_at, revoked_by
-       FROM agent_secret_refs
-       WHERE tenant_id = ? AND id = ? AND resource_type = ?
-         AND COALESCE(resource_id, '') = COALESCE(?, '') AND purpose = ?
+      `SELECT id, tenant_id, resource_type, resource_id, purpose,
+        material_ref AS provider_key, status,
+        created_by, created_at, expires_at, retired_at AS revoked_at, revoked_by
+       FROM secret_key_vault
+       WHERE vault_domain = 'agent_secret' AND tenant_id = ? AND id = ? AND resource_type = ?
+         AND (resource_id = ? OR (resource_id IS NULL AND ? IS NULL)) AND purpose = ?
          AND status = 'active' AND (expires_at IS NULL OR expires_at > ?)
        LIMIT 1`,
       [
         input.tenantId,
         input.id,
         input.resourceType,
-        input.resourceId ?? null,
+        resourceId,
+        resourceId,
         input.purpose,
         input.now,
       ]
@@ -1220,14 +1371,15 @@ export class AgentConfigurationRepository {
   }): Promise<boolean> {
     const results = await this.adapter.batch([
       {
-        sql: `UPDATE agent_secret_refs SET
-          status = 'revoked', revoked_at = ?, revoked_by = ?, last_transition_id = ?
-         WHERE tenant_id = ? AND id = ? AND status = 'active'`,
-        params: [input.now, input.revokedBy, input.audit.id, input.tenantId, input.id],
+        sql: `UPDATE secret_key_vault SET
+          status = 'revoked', retired_at = ?, revoked_by = ?, last_transition_id = ?, updated_at = ?
+         WHERE vault_domain = 'agent_secret' AND tenant_id = ? AND id = ? AND status = 'active'`,
+        params: [input.now, input.revokedBy, input.audit.id, input.now, input.tenantId, input.id],
       },
       ...(await prepareAdminAgentAuditStatements(this.auditWriter, this.adapter, input.audit, {
-        from: 'agent_secret_refs',
-        where: 'tenant_id = ? AND id = ? AND last_transition_id = ?',
+        from: 'secret_key_vault',
+        where:
+          "vault_domain = 'agent_secret' AND tenant_id = ? AND id = ? AND last_transition_id = ?",
         params: [input.tenantId, input.id, input.audit.id],
       })),
     ]);

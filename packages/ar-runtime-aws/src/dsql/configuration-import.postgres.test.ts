@@ -131,12 +131,12 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       fullRuntimeReady: false,
     });
     expect(receipt.tables.map((item) => [item.datasetId, item.rowCount])).toEqual([
-      ['core.identity_providers', 3],
+      ['core.external_identity_providers', 3],
       ['core.flows', 3],
       ['core.flow_versions', 3],
       ['core.flow_assignments', 4],
     ]);
-    expect(receipt.omittedDatasets).toContain('core.users_core');
+    expect(receipt.omittedDatasets).toContain('core.identity_accounts');
     expect(receipt.omittedDatasets).not.toContain('core.flows');
     expect(await verifyDsqlConfigurationSubset(input)).toEqual(receipt);
     expect(repliesLost).toBe(1);
@@ -160,7 +160,9 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       restoreDsqlConfigurationSlice({ ...input, trustedReceiptSha256: 'f'.repeat(64) })
     ).rejects.toThrow('aurora_dsql_configuration_import_invalid');
     expect(
-      await db.queryOne(`SELECT COUNT(*)::int AS count FROM ${table('identity_providers')}`)
+      await db.queryOne(
+        `SELECT COUNT(*)::int AS count FROM ${table('external_identity_providers')}`
+      )
     ).toEqual({ count: 2 });
   });
 
@@ -266,7 +268,10 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       })
     ).rejects.toMatchObject({ code: '23505' });
     await expect(
-      clone('identity_providers', 'synthetic-sp-000000', { id: 'duplicate-sp', enabled: 0 })
+      clone('external_identity_providers', 'synthetic-sp-000000', {
+        id: 'duplicate-sp',
+        enabled: 0,
+      })
     ).rejects.toMatchObject({ code: '23505' });
   });
 });

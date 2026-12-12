@@ -39,26 +39,55 @@ async function seedDefinitions(adapter: DatabaseAdapter): Promise<void> {
      VALUES(?,?,?,?,?,?,?)`,
     [STATEMENT, TENANT, 'terms', 'terms_of_service', 1, 1, 1]
   );
-  for (const [id, version, current] of [
-    [OLD_VERSION_ID, '20260101', 0],
-    [NEW_VERSION_ID, '20261025', 1],
+  for (const [id, version, current, localizationsJson] of [
+    [OLD_VERSION_ID, '20260101', 0, '{}'],
+    [
+      NEW_VERSION_ID,
+      '20261025',
+      1,
+      JSON.stringify({
+        en: {
+          id: 'loc-en',
+          title: 'Terms',
+          description: 'English description',
+          document_url: null,
+          inline_content: null,
+          processing_purpose: null,
+          withdrawal_impact: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+        ja: {
+          id: 'loc-ja',
+          title: '利用規約',
+          description: '',
+          document_url: null,
+          inline_content: null,
+          processing_purpose: null,
+          withdrawal_impact: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      }),
+    ],
   ] as const) {
     await adapter.execute(
-      `INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,is_current,created_at,updated_at)
-       VALUES(?,?,?,?,?,?,?,?,?)`,
-      [id, TENANT, STATEMENT, version, 1, current ? 'active' : 'archived', current, 1, 1]
+      `INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,is_current,localizations_json,created_at,updated_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      [
+        id,
+        TENANT,
+        STATEMENT,
+        version,
+        1,
+        current ? 'active' : 'archived',
+        current,
+        localizationsJson,
+        1,
+        1,
+      ]
     );
   }
-  await adapter.execute(
-    `INSERT INTO consent_statement_localizations(id,tenant_id,version_id,language,title,description,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?)`,
-    ['loc-en', TENANT, NEW_VERSION_ID, 'en', 'Terms', 'English description', 1, 1]
-  );
-  await adapter.execute(
-    `INSERT INTO consent_statement_localizations(id,tenant_id,version_id,language,title,description,created_at,updated_at)
-     VALUES(?,?,?,?,?,?,?,?)`,
-    ['loc-ja', TENANT, NEW_VERSION_ID, 'ja', '利用規約', '', 1, 1]
-  );
 }
 
 /** A record in the account database for an older version; its definitions are not there. */

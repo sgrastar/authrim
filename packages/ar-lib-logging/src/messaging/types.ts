@@ -1,6 +1,6 @@
 import type { LoggingDeliveryLane } from '../delivery/types';
 
-export type LoggingMessageJobKind = 'retry_delivery' | 'export_build';
+export type LoggingMessageJobKind = 'retry_delivery' | 'export_build' | 'catalog_repair';
 
 export type LoggingMessageJobStatus =
   | 'queued'
@@ -19,6 +19,7 @@ export type LoggingMessageJobCriticality = 'standard' | 'critical';
 export type LoggingMessageJobTopologyType =
   | 'platform'
   | 'control_plane_d1'
+  | 'managed_relational'
   | 'external_db'
   | 'unknown';
 
@@ -32,7 +33,7 @@ export interface LoggingMessageTopologySnapshot {
   topologyType: LoggingMessageJobTopologyType;
   databaseBindingRef?: string | null;
   connectionRef?: string | null;
-  topologySnapshotVersion?: string | null;
+  topologySnapshotVersion?: string | number | null;
   topologyResolvedAt?: number | null;
 }
 
@@ -55,13 +56,13 @@ export interface LoggingMessageJobRecord {
   topologyType: LoggingMessageJobTopologyType;
   databaseBindingRef: string | null;
   connectionRef: string | null;
-  topologySnapshotVersion: string | null;
+  topologySnapshotVersion: number | null;
   topologyResolvedAt: number | null;
   scopeType: LoggingMessageJobScopeType;
   scopeId: string | null;
   scopeKey: string;
-  sourceType: LoggingMessageJobSourceType;
-  sourceId: string;
+  sourceType: LoggingMessageJobSourceType | null;
+  sourceId: string | null;
   rootJobId: string | null;
   parentJobId: string | null;
   depth: number;
@@ -108,6 +109,7 @@ export interface LoggingMessageJobCreateInput {
   sourceId: string;
   rootJobId?: string | null;
   parentJobId?: string | null;
+  exportJobId?: string | null;
   depth?: number;
   payloadObjectRef: string;
   payloadSha256: string;

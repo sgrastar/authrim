@@ -167,8 +167,8 @@ describe('updatePrincipal', () => {
     });
     expect(h.batch.mock.calls[0][0]).toStrictEqual([
       {
-        sql: 'UPDATE admin_machine_principals SET display_name = ?, description = ?, status = ?, token_ttl_seconds = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-        params: ['New', null, 'active', 0, NOW, 'amp_1'],
+        sql: 'UPDATE admin_machine_principals SET display_name = ?, description = ?, status = ?, token_ttl_seconds = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['New', null, 'active', 0, NOW, NOW, 'amp_1'],
       },
     ]);
   });
@@ -183,8 +183,8 @@ describe('updatePrincipal', () => {
       });
       expect(h.batch.mock.calls[0][0]).toStrictEqual([
         {
-          sql: 'UPDATE admin_machine_principals SET status = ?, disabled_at = ?, disabled_by_actor_type = ?, disabled_by_actor_id = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-          params: [status, NOW, 'admin', 'adm', NOW, 'amp_1'],
+          sql: 'UPDATE admin_machine_principals SET status = ?, disabled_at = ?, disabled_by_actor_type = ?, disabled_by_actor_id = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+          params: [status, NOW, 'admin', 'adm', NOW, NOW, 'amp_1'],
         },
       ]);
     }
@@ -202,6 +202,7 @@ describe('updatePrincipal', () => {
       null,
       null,
       NOW,
+      NOW,
       'amp_1',
     ]);
   });
@@ -215,29 +216,29 @@ describe('updatePrincipal', () => {
     );
     expect(h.batch.mock.calls[0][0]).toHaveLength(2);
     expect(h.batch.mock.calls[0][0][0].sql).toContain('revision_check');
+    expect(h.batch.mock.calls[0][0][0].params).toStrictEqual(['amp_1', 'r']);
   });
 });
 
 describe('updatePrincipalWithGrant', () => {
-  it('uses the field update plus the grant statements', async () => {
+  it('combines field updates and JSON grant updates into one UPDATE statement', async () => {
     const h = makeAdapter({ queryOne: () => principalRow() });
     const result = await new AdminMachineAccessRepository(h.adapter).updatePrincipalWithGrant(
       'amp_1',
       { displayName: 'New' },
-      { permissions: ['admin:a'] },
+      { permissions: ['admin:b', 'admin:a'] },
       { actorType: 'admin', actorId: 'adm' }
     );
     expect(result).toStrictEqual(PRINCIPAL_MODEL);
     const statements = h.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(3);
-    expect(statements[0].sql).toContain('SET display_name = ?');
-    expect(statements[1].sql).toBe(
-      'DELETE FROM admin_machine_principal_permissions WHERE principal_id = ?'
-    );
-    expect(statements[2].params).toStrictEqual(['amp_1', 'admin:a', NOW, 'admin', 'adm']);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toStrictEqual({
+      sql: 'UPDATE admin_machine_principals SET display_name = ?, permissions_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+      params: ['New', '["admin:a","admin:b"]', NOW, NOW, 'amp_1'],
+    });
   });
 
-  it('touches updated_at when only the grant changes', async () => {
+  it('updates grant JSON and advances updated_at when only the grant changes', async () => {
     const h = makeAdapter({ queryOne: () => principalRow() });
     await new AdminMachineAccessRepository(h.adapter).updatePrincipalWithGrant(
       'amp_1',
@@ -245,12 +246,23 @@ describe('updatePrincipalWithGrant', () => {
       { tenantScopes: [{ scopeMode: 'none', tenantId: null }] }
     );
     const statements = h.batch.mock.calls[0][0];
-    expect(statements[0]).toStrictEqual({
-      sql: 'UPDATE admin_machine_principals SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-      params: [NOW, 'amp_1'],
-    });
-    expect(statements).toHaveLength(3);
-    expect(statements[2].params).toStrictEqual(['amp_1', 'none', null, NOW, null, null]);
+    expect(statements).toStrictEqual([
+      {
+        sql: 'UPDATE admin_machine_principals SET tenant_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['[{"scope_mode":"none","tenant_id":null}]', NOW, NOW, 'amp_1'],
+      },
+    ]);
+  });
+
+  it('touches updated_at when neither plain fields nor grants are provided', async () => {
+    const h = makeAdapter({ queryOne: () => principalRow() });
+    await new AdminMachineAccessRepository(h.adapter).updatePrincipalWithGrant('amp_1', {}, {});
+    expect(h.batch.mock.calls[0][0]).toStrictEqual([
+      {
+        sql: 'UPDATE admin_machine_principals SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: [NOW, NOW, 'amp_1'],
+      },
+    ]);
   });
 
   it('returns null for a vanished principal', async () => {
@@ -291,8 +303,8 @@ describe('updateCredential', () => {
     });
     expect(h.batch.mock.calls[0][0]).toStrictEqual([
       {
-        sql: 'UPDATE admin_machine_credentials SET display_name = ?, description = ?, status = ?, not_before = ?, expires_at = ?, revoke_reason = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-        params: ['N', null, 'expired', null, 0, null, NOW, 'amk_1'],
+        sql: 'UPDATE admin_machine_credentials SET display_name = ?, description = ?, status = ?, not_before = ?, expires_at = ?, revoke_reason = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['N', null, 'expired', null, 0, null, NOW, NOW, 'amk_1'],
       },
     ]);
   });
@@ -307,8 +319,8 @@ describe('updateCredential', () => {
     });
     expect(h.batch.mock.calls[0][0]).toStrictEqual([
       {
-        sql: 'UPDATE admin_machine_credentials SET status = ?, revoked_at = ?, revoked_by_actor_type = ?, revoked_by_actor_id = ?, revoke_reason = ?, updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-        params: ['revoked', NOW, 'admin', 'adm', 'leaked', NOW, 'amk_1'],
+        sql: 'UPDATE admin_machine_credentials SET status = ?, revoked_at = ?, revoked_by_actor_type = ?, revoked_by_actor_id = ?, revoke_reason = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+        params: ['revoked', NOW, 'admin', 'adm', 'leaked', NOW, NOW, 'amk_1'],
       },
     ]);
 
@@ -319,12 +331,13 @@ describe('updateCredential', () => {
       null,
       null,
       NOW,
+      NOW,
       'amk_1',
     ]);
 
     await repo.updateCredential('amk_1', { status: 'rotating', revokedBy: { actorId: 'x' } });
     expect(h.batch.mock.calls[2][0][0].sql).not.toContain('revoked_at');
-    expect(h.batch.mock.calls[2][0][0].params).toStrictEqual(['rotating', NOW, 'amk_1']);
+    expect(h.batch.mock.calls[2][0][0].params).toStrictEqual(['rotating', NOW, NOW, 'amk_1']);
   });
 
   it('passes the guard through to the batch', async () => {
@@ -335,12 +348,12 @@ describe('updateCredential', () => {
       { credential: { id: 'amk_1', revision: 'r' } }
     );
     expect(h.batch.mock.calls[0][0]).toHaveLength(2);
-    expect(h.batch.mock.calls[0][0][0].params).toStrictEqual(['amk_1', 'amk_1', 'amk_1', 'r']);
+    expect(h.batch.mock.calls[0][0][0].params).toStrictEqual(['amk_1', 'r']);
   });
 });
 
 describe('updateCredentialWithGrant', () => {
-  it('uses the field update plus the credential grant statements', async () => {
+  it('combines field updates and credential JSON grants into one UPDATE statement', async () => {
     const h = makeAdapter({ queryOne: () => credentialRow() });
     const result = await new AdminMachineAccessRepository(h.adapter).updateCredentialWithGrant(
       'amk_1',
@@ -350,19 +363,14 @@ describe('updateCredentialWithGrant', () => {
     );
     expect(result).toStrictEqual(CREDENTIAL_MODEL);
     const statements = h.batch.mock.calls[0][0];
-    expect(statements).toHaveLength(5);
-    expect(statements[0].sql).toContain('UPDATE admin_machine_credentials SET display_name = ?');
-    expect(statements[1].sql).toBe(
-      'DELETE FROM admin_machine_credential_permissions WHERE credential_id = ?'
-    );
-    expect(statements[2].params).toStrictEqual(['amk_1', 'admin:a', NOW, 'admin', 'adm']);
-    expect(statements[3].sql).toBe(
-      'DELETE FROM admin_machine_credential_tenant_scopes WHERE credential_id = ?'
-    );
-    expect(statements[4].params).toStrictEqual(['amk_1', 'allow', 't1', NOW, 'admin', 'adm']);
+    expect(statements).toHaveLength(1);
+    expect(statements[0]).toStrictEqual({
+      sql: 'UPDATE admin_machine_credentials SET display_name = ?, permissions_json = ?, tenant_scopes_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+      params: ['N', '["admin:a"]', '[{"scope_mode":"allow","tenant_id":"t1"}]', NOW, NOW, 'amk_1'],
+    });
   });
 
-  it('touches updated_at when only the grant changes', async () => {
+  it('updates grant JSON and advances updated_at when only the grant changes', async () => {
     const h = makeAdapter({ queryOne: () => credentialRow() });
     await new AdminMachineAccessRepository(h.adapter).updateCredentialWithGrant(
       'amk_1',
@@ -370,8 +378,17 @@ describe('updateCredentialWithGrant', () => {
       { permissions: [] }
     );
     expect(h.batch.mock.calls[0][0][0]).toStrictEqual({
-      sql: 'UPDATE admin_machine_credentials SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-      params: [NOW, 'amk_1'],
+      sql: 'UPDATE admin_machine_credentials SET permissions_json = ?, updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+      params: ['[]', NOW, NOW, 'amk_1'],
+    });
+  });
+
+  it('touches updated_at when neither plain fields nor grants are provided', async () => {
+    const h = makeAdapter({ queryOne: () => credentialRow() });
+    await new AdminMachineAccessRepository(h.adapter).updateCredentialWithGrant('amk_1', {}, {});
+    expect(h.batch.mock.calls[0][0][0]).toStrictEqual({
+      sql: 'UPDATE admin_machine_credentials SET updated_at = CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END WHERE id = ?',
+      params: [NOW, NOW, 'amk_1'],
     });
   });
 

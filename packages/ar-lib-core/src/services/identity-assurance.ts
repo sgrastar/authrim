@@ -403,9 +403,11 @@ export async function resolveUserEffectiveIAL(
     `SELECT e.id, e.assurance_framework, e.assurance_level, e.verified_at, e.expires_at,
             e.revoked_at
        FROM identity_accounts a
-       JOIN assurance_evidence e
-         ON e.tenant_id = a.tenant_id AND e.subject_id = a.primary_subject_id
-      WHERE a.tenant_id = ? AND a.legacy_user_id = ? AND e.revoked_at IS NULL`,
+       JOIN subject_verifications e
+         ON e.tenant_id = a.tenant_id
+        AND e.subject_id = a.primary_subject_id
+        AND e.record_kind = 'assurance_evidence'
+      WHERE a.tenant_id = ? AND a.user_id = ? AND e.revoked_at IS NULL`,
     [tenantId, userId]
   );
   return computeEffectiveIAL(evidence, now);

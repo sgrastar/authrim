@@ -1,12 +1,64 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { buildTenantMigrationCapturePlan } from '../tenant-placement-migration-capture';
 import type { TenantMigrationTableInventory } from '../tenant-placement-migration-inventory';
 
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+const CONSOLIDATED_CAPTURE_DDL = `
+CREATE TABLE core_coordination_state (
+  scope_id TEXT NOT NULL,
+  namespace TEXT NOT NULL CHECK (namespace IN ('shard_metadata', 'schema_metadata', 'runtime_probe', 'guest_mutation_epoch', 'dynamic_group_epoch', 'policy_rules_version', 'refresh_token_shard_config', 'profile_registry', 'did_document_cache', 'consent_retention_permit', 'directory_release_advisory', 'tenant_placement_capture', 'migration_state')),
+  state_key TEXT NOT NULL,
+  status TEXT,
+  epoch_or_version INTEGER NOT NULL DEFAULT 0,
+  fencing_token INTEGER NOT NULL DEFAULT 0,
+  correlation_id TEXT,
+  value_json TEXT CHECK (value_json IS NULL OR (json_valid(value_json) AND json_type(value_json) = 'object')),
+  lease_owner TEXT,
+  lease_expires_at INTEGER,
+  expires_at INTEGER,
+  created_at INTEGER NOT NULL DEFAULT 0,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, namespace, state_key)
+);
+CREATE UNIQUE INDEX idx_core_coordination_one_active_capture
+  ON core_coordination_state(scope_id, namespace)
+  WHERE namespace = 'tenant_placement_capture' AND status IN ('capturing', 'write_fenced', 'cutover_committed');
+CREATE TABLE core_event_outbox (
+  id TEXT PRIMARY KEY NOT NULL,
+  tenant_id TEXT NOT NULL DEFAULT 'default',
+  outbox_kind TEXT NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration')),
+  topic TEXT NOT NULL DEFAULT 'core.event',
+  event_type TEXT NOT NULL,
+  event_version INTEGER NOT NULL DEFAULT 1,
+  subject_type TEXT,
+  subject_id TEXT,
+  operation_id TEXT,
+  plugin_installation_id TEXT,
+  dedupe_key TEXT,
+  sequence_number INTEGER,
+  route_generation INTEGER,
+  route_schema_version INTEGER,
+  hmac_key_generation INTEGER,
+  fencing_token INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('prepared', 'queued', 'pending', 'leased', 'locked', 'processing', 'retry', 'waiting_retry', 'succeeded', 'delivered', 'applied', 'blocked', 'failed', 'dead_letter', 'dead_lettered', 'canceled', 'cancelled')),
+  attempt_count INTEGER NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
+  max_attempts INTEGER NOT NULL DEFAULT 10 CHECK (max_attempts >= 1),
+  next_attempt_at INTEGER,
+  lease_owner TEXT,
+  claim_token TEXT,
+  lease_expires_at INTEGER,
+  payload_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(payload_json) AND json_type(payload_json) = 'object'),
+  metadata_json TEXT CHECK (metadata_json IS NULL OR (json_valid(metadata_json) AND json_type(metadata_json) = 'object')),
+  last_error_code TEXT,
+  last_error_detail TEXT,
+  completed_at INTEGER,
+  dead_lettered_at INTEGER,
+  canceled_at INTEGER,
+  delete_after INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+`;
 
 const inventory: TenantMigrationTableInventory[] = [
   {
@@ -32,7 +84,7 @@ const inventory: TenantMigrationTableInventory[] = [
     disposition: 'migrate',
   },
   {
-    table: 'internal_notification_events',
+    table: 'consent_statements',
     columns: [
       { name: 'id', primaryKeyPosition: 1 },
       { name: 'tenant_id', primaryKeyPosition: 0 },
@@ -42,17 +94,17 @@ const inventory: TenantMigrationTableInventory[] = [
     disposition: 'migrate',
   },
   {
-    table: 'internal_notification_delivery_attempts',
+    table: 'consent_statement_versions',
     columns: [
       { name: 'id', primaryKeyPosition: 1 },
-      { name: 'event_id', primaryKeyPosition: 0 },
+      { name: 'statement_id', primaryKeyPosition: 0 },
       { name: 'status', primaryKeyPosition: 0 },
     ],
     primaryKey: ['id'],
     ownership: {
       kind: 'parent',
-      foreignKeyColumn: 'event_id',
-      parentTable: 'internal_notification_events',
+      foreignKeyColumn: 'statement_id',
+      parentTable: 'consent_statements',
       parentKeyColumn: 'id',
       parentTenantColumn: 'tenant_id',
     },
@@ -77,26 +129,18 @@ describe('tenant placement migration capture triggers', () => {
         tenant_id TEXT NOT NULL,
         display_name TEXT NOT NULL
       );
-      CREATE TABLE internal_notification_events (
+      CREATE TABLE consent_statements (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL
       );
-      CREATE TABLE internal_notification_delivery_attempts (
+      CREATE TABLE consent_statement_versions (
         id TEXT PRIMARY KEY,
-        event_id TEXT NOT NULL,
+        statement_id TEXT NOT NULL,
         status TEXT NOT NULL,
-        FOREIGN KEY (event_id) REFERENCES internal_notification_events(id)
+        FOREIGN KEY (statement_id) REFERENCES consent_statements(id)
       );
     `);
-    database.exec(
-      readFileSync(
-        resolve(
-          REPO_ROOT,
-          'packages/ar-control/src/__tests__/fixtures/tenant-placement-migration-capture.sql'
-        ),
-        'utf8'
-      )
-    );
+    database.exec(CONSOLIDATED_CAPTURE_DDL);
     database
       .prepare('INSERT INTO tenants (id, tenant_key, name) VALUES (?, ?, ?)')
       .run('tenant-a', 'tenant-key-a', 'Tenant A');
@@ -133,7 +177,11 @@ describe('tenant placement migration capture triggers', () => {
       .run('user-a-rolled-back', 'tenant-a', 'Rolled Back');
     database.exec('ROLLBACK');
     expect(
-      database.prepare('SELECT COUNT(*) AS count FROM tenant_placement_migration_outbox').get()
+      database
+        .prepare(
+          "SELECT COUNT(*) AS count FROM core_event_outbox WHERE outbox_kind = 'tenant_placement_migration'"
+        )
+        .get()
     ).toEqual({ count: 0 });
 
     database
@@ -145,20 +193,28 @@ describe('tenant placement migration capture triggers', () => {
 
     const rows = database
       .prepare(
-        `SELECT tenant_id, table_name, mutation_kind, mutation_key_json, row_json,
-                capture_fencing_token
-           FROM tenant_placement_migration_outbox
-          ORDER BY source_sequence`
+        `SELECT tenant_id, fencing_token, payload_json
+           FROM core_event_outbox
+          WHERE outbox_kind = 'tenant_placement_migration'
+          ORDER BY sequence_number`
       )
-      .all();
-    expect(rows).toEqual([
+      .all() as Array<{ tenant_id: string; fencing_token: number; payload_json: string }>;
+    expect(
+      rows.map((row) => ({
+        tenant_id: row.tenant_id,
+        fencing_token: row.fencing_token,
+        payload: JSON.parse(row.payload_json),
+      }))
+    ).toEqual([
       {
         tenant_id: 'tenant-a',
-        table_name: 'users',
-        mutation_kind: 'upsert',
-        mutation_key_json: '{"id":"user-a"}',
-        row_json: '{"id":"user-a","tenant_id":"tenant-a","display_name":"User A"}',
-        capture_fencing_token: 7,
+        fencing_token: 7,
+        payload: {
+          table_name: 'users',
+          mutation_kind: 'upsert',
+          mutation_key_json: { id: 'user-a' },
+          row_json: { id: 'user-a', tenant_id: 'tenant-a', display_name: 'User A' },
+        },
       },
     ]);
   });
@@ -166,26 +222,34 @@ describe('tenant placement migration capture triggers', () => {
   it('captures indirectly owned rows through their authoritative parent', async () => {
     await install();
     database
-      .prepare('INSERT INTO internal_notification_events (id, tenant_id) VALUES (?, ?)')
-      .run('event-a', 'tenant-a');
+      .prepare('INSERT INTO consent_statements (id, tenant_id) VALUES (?, ?)')
+      .run('stmt-a', 'tenant-a');
     database
       .prepare(
-        `INSERT INTO internal_notification_delivery_attempts (id, event_id, status)
+        `INSERT INTO consent_statement_versions (id, statement_id, status)
          VALUES (?, ?, ?)`
       )
-      .run('attempt-a', 'event-a', 'queued');
+      .run('version-a', 'stmt-a', 'active');
 
+    const rows = database
+      .prepare(
+        `SELECT payload_json
+           FROM core_event_outbox
+          WHERE outbox_kind = 'tenant_placement_migration'
+          ORDER BY sequence_number`
+      )
+      .all() as Array<{ payload_json: string }>;
     expect(
-      database
-        .prepare(
-          `SELECT table_name, mutation_kind
-             FROM tenant_placement_migration_outbox
-            ORDER BY source_sequence`
-        )
-        .all()
+      rows.map((row) => {
+        const payload = JSON.parse(row.payload_json) as {
+          table_name: string;
+          mutation_kind: string;
+        };
+        return { table_name: payload.table_name, mutation_kind: payload.mutation_kind };
+      })
     ).toEqual([
-      { table_name: 'internal_notification_events', mutation_kind: 'upsert' },
-      { table_name: 'internal_notification_delivery_attempts', mutation_kind: 'upsert' },
+      { table_name: 'consent_statements', mutation_kind: 'upsert' },
+      { table_name: 'consent_statement_versions', mutation_kind: 'upsert' },
     ]);
   });
 
@@ -193,11 +257,12 @@ describe('tenant placement migration capture triggers', () => {
     await install();
     database
       .prepare(
-        `UPDATE tenant_placement_migration_captures
-            SET capture_state = 'write_fenced', write_fenced_at = ?, updated_at = ?
-          WHERE operation_id = ? AND fencing_token = ?`
+        `UPDATE core_coordination_state
+            SET status = 'write_fenced', updated_at = ?
+          WHERE scope_id = ? AND namespace = 'tenant_placement_capture'
+            AND state_key = ? AND fencing_token = ?`
       )
-      .run(110, 110, 'placement-migration:test-a', 7);
+      .run(110, 'tenant-a', 'placement-migration:test-a', 7);
 
     expect(() =>
       database

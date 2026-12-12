@@ -60,11 +60,15 @@ export async function verifyTenantBackupArtifactPart(
     const now = input.now();
     if (!Number.isSafeInteger(now) || now < 0) fail();
     const row = await input.database.queryOne<Stream>(
-      `SELECT s.header_hex,s.next_sequence,s.plain_bytes,s.finished,a.part_count,a.byte_count
-      FROM tenant_backup_cipher_streams s JOIN tenant_backup_artifact_attempts a ON a.id=s.attempt_id AND a.tenant_id=s.tenant_id
+      `SELECT s.record_key AS header_hex,s.ordinal AS next_sequence,s.byte_count AS plain_bytes,
+              s.secondary_ordinal AS finished,a.part_count,a.byte_count
+      FROM tenant_backup_artifacts s
+      JOIN tenant_backup_artifacts a
+        ON a.artifact_kind='export_attempt' AND a.id=s.parent_artifact_id AND a.tenant_id=s.tenant_id
       JOIN tenant_backup_operations o ON o.id=a.operation_id AND o.tenant_id=a.tenant_id
-      WHERE s.attempt_id=? AND o.id=? AND o.tenant_id=? AND a.state='sealed' AND o.state='running'
-      AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?`,
+      WHERE s.artifact_kind='cipher_stream' AND s.parent_artifact_id=?
+        AND o.id=? AND o.tenant_id=? AND a.state='sealed' AND o.state='running'
+        AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?`,
       [
         input.attemptId,
         input.lease.operationId,
@@ -105,7 +109,10 @@ export async function verifyTenantBackupArtifactPart(
   } else {
     const sequence = input.ordinal - 1;
     const reservation = await input.database.queryOne<Reservation>(
-      'SELECT frame_type,plain_sha256,plain_length,checkpoint_json FROM tenant_backup_cipher_frames WHERE attempt_id=? AND sequence=?',
+      `SELECT secondary_ordinal AS frame_type,checksum_sha256 AS plain_sha256,
+              byte_count AS plain_length,payload_text AS checkpoint_json
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='cipher_frame' AND parent_artifact_id=? AND ordinal=?`,
       [input.attemptId, sequence]
     );
     const type = sequence === saved.next_sequence - 1 ? 2 : 1;
@@ -139,7 +146,8 @@ export async function verifyTenantBackupArtifactPart(
       fail();
     const before = sequence
       ? await input.database.queryOne<{ checkpoint_json: string }>(
-          'SELECT checkpoint_json FROM tenant_backup_cipher_frames WHERE attempt_id=? AND sequence=?',
+          `SELECT payload_text AS checkpoint_json FROM tenant_backup_artifacts
+           WHERE artifact_kind='cipher_frame' AND parent_artifact_id=? AND ordinal=?`,
           [input.attemptId, sequence - 1]
         )
       : null;

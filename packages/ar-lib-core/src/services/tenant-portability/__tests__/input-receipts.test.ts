@@ -94,8 +94,8 @@ describe('TenantBackupInputReceipts.append', () => {
     let savedHash = '';
     queryOne.mockImplementation(async (sql: string, params: unknown[]) => {
       if (sql.startsWith('INSERT')) {
-        savedCheckpoint = params[2] as string;
-        savedHash = params[3] as string;
+        savedCheckpoint = params[4] as string;
+        savedHash = params[5] as string;
         return { sequence: 0 };
       }
       return { sequence: 0, checkpoint_json: savedCheckpoint, event_sha256: savedHash };
@@ -108,9 +108,10 @@ describe('TenantBackupInputReceipts.append', () => {
     expect(JSON.parse(savedCheckpoint)).toEqual(checkpoint);
     expect(savedHash).toBe(await hash({ kind: 'header' }));
     expect(queryOne).toHaveBeenCalledTimes(2);
+    expect(queryOne.mock.calls[0][0]).toContain('INSERT INTO tenant_backup_artifacts');
     expect(queryOne.mock.calls[0][0]).toContain('lease_owner=? AND o.fencing_token=?');
-    expect(queryOne.mock.calls[0][0]).toContain('p.checkpoint_json=?');
-    expect(queryOne.mock.calls[0][0]).toContain('p.sequence>=?');
+    expect(queryOne.mock.calls[0][0]).toContain('p.payload_text=?');
+    expect(queryOne.mock.calls[0][0]).toContain('p.ordinal>=?');
     expect(queryOne.mock.calls[0][1]).toEqual(
       expect.arrayContaining(['operation-a', 'tenant-a', 'worker-a', 7, 100])
     );
@@ -221,11 +222,10 @@ describe('TenantBackupInputReceipts.datasetStart', () => {
     queryOne.mockResolvedValue({ sequence: 4 });
 
     await expect(receipts.datasetStart(bundleId, 'core.clients', input as never)).resolves.toBe(5);
-    expect(queryOne.mock.calls[0][0]).toContain(
-      "json_extract(checkpoint_json,'$.content.datasetIndex')=?"
-    );
+    expect(queryOne.mock.calls[0][0]).toContain("r.artifact_kind='input_receipt'");
+    expect(queryOne.mock.calls[0][0]).toContain('r.record_key=?');
     const params = queryOne.mock.calls[0][1] as unknown[];
-    expect(params[params.length - 1]).toBe(1);
+    expect(params[params.length - 1]).toBe('datasets:0:1');
     expect(replay).toHaveBeenCalledWith(bundleId, 4, input);
   });
 

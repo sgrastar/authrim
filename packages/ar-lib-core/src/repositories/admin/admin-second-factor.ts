@@ -90,8 +90,13 @@ export type AdminSecondFactorRevokeResult =
   | { revoked: true }
   | { revoked: false; reason: 'not_found' | 'minimum_reached' };
 
-const ACTIVE_COUNT_SQL = `(SELECT COUNT(*) FROM admin_second_factors
-  WHERE admin_user_id = ? AND revoked_at IS NULL)`;
+const SECOND_FACTOR_ROLES_SQL =
+  "factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')";
+
+const ACTIVE_SECOND_FACTOR_SQL = `${SECOND_FACTOR_ROLES_SQL} AND status = 'active' AND revoked_at IS NULL`;
+
+const ACTIVE_COUNT_SQL = `(SELECT COUNT(*) FROM admin_credentials
+  WHERE admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL})`;
 
 /**
  * The condition for a first registration without L2 (`firstOnly`). Either the one-time window
@@ -100,22 +105,33 @@ const ACTIVE_COUNT_SQL = `(SELECT COUNT(*) FROM admin_second_factors
  * revoked ones stay). Params: firstOnly flag, admin, admin, grace length, now, admin, admin, now.
  */
 const FIRST_ONLY_SQL = `(? = 0 OR (
-  (NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE admin_user_id = ?)
+  (NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND ${SECOND_FACTOR_ROLES_SQL})
     AND EXISTS (
       SELECT 1 FROM admin_users
        WHERE id = ? AND COALESCE(second_factor_grace_started_at, created_at) + ? > ?
     ))
   OR (NOT EXISTS (
-      SELECT 1 FROM admin_second_factors WHERE admin_user_id = ? AND revoked_at IS NULL
+      SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
     )
     AND EXISTS (
       SELECT 1 FROM admin_users WHERE id = ? AND second_factor_reenroll_until > ?
     ))
 ))`;
 
-/** An unknown kind is read as WebAuthn only for rows that predate the kind column's values. */
+function kindToFactorRole(kind: string): string {
+  if (kind === 'keyring_holder_key') return 'second_factor_keyring';
+  if (kind === 'totp') return 'second_factor_totp';
+  if (kind === 'webauthn_credential') return 'second_factor_webauthn';
+  return kind;
+}
+
 function kindOf(value: unknown): AdminSecondFactorKind {
-  if (value === 'keyring_holder_key' || value === 'totp') return value;
+  if (value === 'second_factor_keyring' || value === 'keyring_holder_key') {
+    return 'keyring_holder_key';
+  }
+  if (value === 'second_factor_totp' || value === 'totp') {
+    return 'totp';
+  }
   return 'webauthn_credential';
 }
 
@@ -133,7 +149,7 @@ function firstOnlyParams(firstOnly: boolean, adminUserId: string, now: number): 
 }
 
 /** When a session is named, it must still be the admin's and unexpired. */
-const SESSION_ALIVE_SQL = `(? IS NULL OR EXISTS (
+const SESSION_ALIVE_SQL = `(CAST(? AS TEXT) IS NULL OR EXISTS (
   SELECT 1 FROM admin_sessions WHERE id = ? AND admin_user_id = ? AND expires_at > ?
 ))`;
 
@@ -151,7 +167,7 @@ function sessionAliveParams(
  */
 const CONSUME_REENROLL_WINDOW_SQL = `UPDATE admin_users SET second_factor_reenroll_until = NULL
   WHERE id = ? AND second_factor_reenroll_until IS NOT NULL
-    AND EXISTS (SELECT 1 FROM admin_second_factors WHERE id = ?)`;
+    AND EXISTS (SELECT 1 FROM admin_credentials WHERE id = ? AND ${SECOND_FACTOR_ROLES_SQL})`;
 
 /** What the last-resort recovery did to the admin's account. */
 export interface AdminSecondFactorLastResortResult {
@@ -187,12 +203,14 @@ export class AdminSecondFactorRepository {
       [adminUserId]
     );
     const until = row?.second_factor_reenroll_until;
-    return typeof until === 'number' && until > now ? until : null;
+    return until !== null && until !== undefined && Number(until) > now ? Number(until) : null;
   }
 
   async listByUser(adminUserId: string): Promise<AdminSecondFactor[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      'SELECT * FROM admin_second_factors WHERE admin_user_id = ? ORDER BY created_at DESC',
+      `SELECT * FROM admin_credentials
+        WHERE admin_user_id = ? AND ${SECOND_FACTOR_ROLES_SQL}
+        ORDER BY created_at DESC`,
       [adminUserId]
     );
     return rows.map((row) => this.rowToFactor(row));
@@ -200,8 +218,9 @@ export class AdminSecondFactorRepository {
 
   async listActiveByUser(adminUserId: string): Promise<AdminSecondFactor[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_second_factors
-        WHERE admin_user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`,
+      `SELECT * FROM admin_credentials
+        WHERE admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
+        ORDER BY created_at DESC`,
       [adminUserId]
     );
     return rows.map((row) => this.rowToFactor(row));
@@ -209,7 +228,9 @@ export class AdminSecondFactorRepository {
 
   async findActiveByCredentialId(credentialId: string): Promise<AdminSecondFactor | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_second_factors WHERE credential_id = ? AND revoked_at IS NULL',
+      `SELECT * FROM admin_credentials
+        WHERE credential_id = ? AND factor_role = 'second_factor_webauthn'
+          AND status = 'active' AND revoked_at IS NULL`,
       [credentialId]
     );
     return row ? this.rowToFactor(row) : null;
@@ -218,7 +239,8 @@ export class AdminSecondFactorRepository {
   /** Whether the admin has ever registered a second factor (revoked ones included). */
   async hasEverEnrolled(adminUserId: string): Promise<boolean> {
     const row = await this.adapter.queryOne<{ found: number }>(
-      'SELECT 1 AS found FROM admin_second_factors WHERE admin_user_id = ? LIMIT 1',
+      `SELECT 1 AS found FROM admin_credentials
+        WHERE admin_user_id = ? AND ${SECOND_FACTOR_ROLES_SQL} LIMIT 1`,
       [adminUserId]
     );
     return row !== null;
@@ -226,8 +248,8 @@ export class AdminSecondFactorRepository {
 
   async isActive(adminUserId: string, id: string): Promise<boolean> {
     const row = await this.adapter.queryOne<{ id: string }>(
-      `SELECT id FROM admin_second_factors
-        WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL`,
+      `SELECT id FROM admin_credentials
+        WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}`,
       [id, adminUserId]
     );
     return row !== null;
@@ -260,15 +282,18 @@ export class AdminSecondFactorRepository {
     const result = await this.insertConsumingWindow(
       input.admin_user_id,
       id,
-      `INSERT INTO admin_second_factors (
-         id, admin_user_id, kind, credential_id, public_key, counter, transports_json, aaguid,
-         backup_eligible, backup_state, label, created_at
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status,
+         credential_id, public_key, counter, transports_json, aaguid,
+         backup_eligible, backup_state, device_name, created_at, updated_at
        )
-       SELECT ?, ?, 'webauthn_credential', ?, ?, ?, ?, ?, ?, ?, ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM admin_passkeys WHERE credential_id = ?)
-         AND NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE credential_id = ?)
-         AND (? IS NULL OR (EXISTS (
-           SELECT 1 FROM admin_second_factors WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL
+       SELECT ?,
+              COALESCE((SELECT tenant_id FROM admin_users WHERE id = ?), 'default'),
+              ?, 'second_factor_webauthn', 'active',
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM admin_credentials WHERE credential_id = ?)
+         AND (CAST(? AS TEXT) IS NULL OR (EXISTS (
+           SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
          ) AND EXISTS (
            SELECT 1 FROM admin_sessions WHERE id = ? AND admin_user_id = ? AND second_factor_id = ?
          )))
@@ -276,6 +301,7 @@ export class AdminSecondFactorRepository {
          AND ${SESSION_ALIVE_SQL}`,
       [
         id,
+        input.admin_user_id,
         input.admin_user_id,
         input.credential_id,
         input.public_key,
@@ -286,7 +312,7 @@ export class AdminSecondFactorRepository {
         input.backup_state ? 1 : 0,
         input.label ?? null,
         now,
-        input.credential_id,
+        now,
         input.credential_id,
         approval ? approval.factorId : null,
         approval?.factorId ?? null,
@@ -300,9 +326,8 @@ export class AdminSecondFactorRepository {
     );
     if (result.rowsAffected === 0) {
       const inUse = await this.adapter.queryOne<{ found: number }>(
-        `SELECT 1 AS found FROM admin_passkeys WHERE credential_id = ?
-         UNION ALL SELECT 1 FROM admin_second_factors WHERE credential_id = ? LIMIT 1`,
-        [input.credential_id, input.credential_id]
+        'SELECT 1 AS found FROM admin_credentials WHERE credential_id = ? LIMIT 1',
+        [input.credential_id]
       );
       if (inUse) return { inserted: false, reason: 'credential_in_use' };
       if (approval) return { inserted: false, reason: 'approval_revoked' };
@@ -370,11 +395,17 @@ export class AdminSecondFactorRepository {
     const result = await this.insertConsumingWindow(
       input.admin_user_id,
       id,
-      `INSERT INTO admin_second_factors (id, admin_user_id, kind, holder_jkt, label, created_at)
-       SELECT ?, ?, 'keyring_holder_key', ?, ?, ?
-       WHERE NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE holder_jkt = ?)
-         AND (? IS NULL OR (EXISTS (
-           SELECT 1 FROM admin_second_factors WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status,
+         holder_jkt, device_name, created_at, updated_at
+       )
+       SELECT ?,
+              COALESCE((SELECT tenant_id FROM admin_users WHERE id = ?), 'default'),
+              ?, 'second_factor_keyring', 'active',
+              ?, ?, ?, ?
+       WHERE NOT EXISTS (SELECT 1 FROM admin_credentials WHERE holder_jkt = ?)
+         AND (CAST(? AS TEXT) IS NULL OR (EXISTS (
+           SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
          ) AND EXISTS (
            SELECT 1 FROM admin_sessions WHERE id = ? AND admin_user_id = ? AND second_factor_id = ?
          )))
@@ -383,8 +414,10 @@ export class AdminSecondFactorRepository {
       [
         id,
         input.admin_user_id,
+        input.admin_user_id,
         input.holder_jkt,
         input.label ?? null,
+        now,
         now,
         input.holder_jkt,
         approval ? approval.factorId : null,
@@ -399,7 +432,7 @@ export class AdminSecondFactorRepository {
     );
     if (result.rowsAffected === 0) {
       const inUse = await this.adapter.queryOne<{ found: number }>(
-        'SELECT 1 AS found FROM admin_second_factors WHERE holder_jkt = ? LIMIT 1',
+        'SELECT 1 AS found FROM admin_credentials WHERE holder_jkt = ? LIMIT 1',
         [input.holder_jkt]
       );
       if (inUse) return { inserted: false, reason: 'credential_in_use' };
@@ -458,17 +491,22 @@ export class AdminSecondFactorRepository {
     const result = await this.insertConsumingWindow(
       input.admin_user_id,
       id,
-      `INSERT INTO admin_second_factors (
-         id, admin_user_id, kind, secret_encrypted, secret_key_version, last_used_time_step,
-         label, created_at, last_used_at
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status,
+         totp_secret_encrypted, secret_key_version, last_used_time_step,
+         device_name, created_at, updated_at, last_used_at
        )
-       SELECT ?, ?, 'totp', ?, ?, ?, ?, ?, ?
+       SELECT ?,
+              COALESCE((SELECT tenant_id FROM admin_users WHERE id = ?), 'default'),
+              ?, 'second_factor_totp', 'active',
+              ?, ?, ?, ?, ?, ?, ?
        WHERE NOT EXISTS (
-           SELECT 1 FROM admin_second_factors
-            WHERE admin_user_id = ? AND kind = 'totp' AND revoked_at IS NULL
+           SELECT 1 FROM admin_credentials
+            WHERE admin_user_id = ? AND factor_role = 'second_factor_totp'
+              AND status = 'active' AND revoked_at IS NULL
          )
-         AND (? IS NULL OR (EXISTS (
-           SELECT 1 FROM admin_second_factors WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL
+         AND (CAST(? AS TEXT) IS NULL OR (EXISTS (
+           SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
          ) AND EXISTS (
            SELECT 1 FROM admin_sessions WHERE id = ? AND admin_user_id = ? AND second_factor_id = ?
          )))
@@ -477,10 +515,12 @@ export class AdminSecondFactorRepository {
       [
         id,
         input.admin_user_id,
+        input.admin_user_id,
         input.secret_encrypted,
         input.secret_key_version,
         input.time_step,
         input.label ?? null,
+        now,
         now,
         now,
         input.admin_user_id,
@@ -496,8 +536,9 @@ export class AdminSecondFactorRepository {
     );
     if (result.rowsAffected === 0) {
       const existing = await this.adapter.queryOne<{ found: number }>(
-        `SELECT 1 AS found FROM admin_second_factors
-          WHERE admin_user_id = ? AND kind = 'totp' AND revoked_at IS NULL LIMIT 1`,
+        `SELECT 1 AS found FROM admin_credentials
+          WHERE admin_user_id = ? AND factor_role = 'second_factor_totp'
+            AND status = 'active' AND revoked_at IS NULL LIMIT 1`,
         [input.admin_user_id]
       );
       if (existing) return { inserted: false, reason: 'kind_in_use' };
@@ -538,18 +579,21 @@ export class AdminSecondFactorRepository {
   /** The admin's active TOTP factors with their encrypted secrets, newest first. */
   async listActiveTotpSecrets(adminUserId: string): Promise<AdminTotpSecret[]> {
     const rows = await this.adapter.query<Record<string, unknown>>(
-      `SELECT * FROM admin_second_factors
-        WHERE admin_user_id = ? AND kind = 'totp' AND revoked_at IS NULL
-          AND secret_encrypted IS NOT NULL AND secret_key_version IS NOT NULL
+      `SELECT * FROM admin_credentials
+        WHERE admin_user_id = ? AND factor_role = 'second_factor_totp'
+          AND status = 'active' AND revoked_at IS NULL
+          AND totp_secret_encrypted IS NOT NULL AND secret_key_version IS NOT NULL
         ORDER BY created_at DESC`,
       [adminUserId]
     );
     return rows.map((row) => ({
       factor: this.rowToFactor(row),
-      secret_encrypted: String(row.secret_encrypted),
+      secret_encrypted: String(row.totp_secret_encrypted),
       secret_key_version: Number(row.secret_key_version),
       last_used_time_step:
-        typeof row.last_used_time_step === 'number' ? row.last_used_time_step : null,
+        row.last_used_time_step !== null && row.last_used_time_step !== undefined
+          ? Number(row.last_used_time_step)
+          : null,
     }));
   }
 
@@ -562,10 +606,12 @@ export class AdminSecondFactorRepository {
    */
   async recordTotpUse(id: string, use: { timeStep: number; usedAt: number }): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE admin_second_factors SET last_used_time_step = ?, last_used_at = ?
-        WHERE id = ? AND kind = 'totp' AND revoked_at IS NULL
+      `UPDATE admin_credentials
+          SET last_used_time_step = ?, last_used_at = ?, updated_at = ?
+        WHERE id = ? AND factor_role = 'second_factor_totp'
+          AND status = 'active' AND revoked_at IS NULL
           AND (last_used_time_step IS NULL OR last_used_time_step < ?)`,
-      [use.timeStep, use.usedAt, id, use.timeStep]
+      [use.timeStep, use.usedAt, use.usedAt, id, use.timeStep]
     );
     return result.rowsAffected > 0;
   }
@@ -573,8 +619,8 @@ export class AdminSecondFactorRepository {
   /** The admin's factor when it is active (its kind tells which policy strength it counts as). */
   async findActive(adminUserId: string, id: string): Promise<AdminSecondFactor | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM admin_second_factors
-        WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL`,
+      `SELECT * FROM admin_credentials
+        WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}`,
       [id, adminUserId]
     );
     return row ? this.rowToFactor(row) : null;
@@ -586,9 +632,9 @@ export class AdminSecondFactorRepository {
     holderJkt: string
   ): Promise<AdminSecondFactor | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      `SELECT * FROM admin_second_factors
-        WHERE admin_user_id = ? AND holder_jkt = ? AND kind = 'keyring_holder_key'
-          AND revoked_at IS NULL`,
+      `SELECT * FROM admin_credentials
+        WHERE admin_user_id = ? AND holder_jkt = ? AND factor_role = 'second_factor_keyring'
+          AND status = 'active' AND revoked_at IS NULL`,
       [adminUserId, holderJkt]
     );
     return row ? this.rowToFactor(row) : null;
@@ -623,9 +669,9 @@ export class AdminSecondFactorRepository {
         params: [input.reenrollUntil, now, adminUserId],
       },
       {
-        sql: `UPDATE admin_second_factors SET revoked_at = ?
-          WHERE admin_user_id = ? AND revoked_at IS NULL`,
-        params: [now, adminUserId],
+        sql: `UPDATE admin_credentials SET status = 'revoked', revoked_at = ?, updated_at = ?
+          WHERE admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}`,
+        params: [now, now, adminUserId],
       },
       {
         sql: 'DELETE FROM admin_sessions WHERE admin_user_id = ?',
@@ -639,7 +685,10 @@ export class AdminSecondFactorRepository {
       },
     ]);
     const revoked = await this.adapter.query<{ id: string }>(
-      'SELECT id FROM admin_second_factors WHERE admin_user_id = ? AND revoked_at = ? ORDER BY id',
+      `SELECT id FROM admin_credentials
+        WHERE admin_user_id = ? AND ${SECOND_FACTOR_ROLES_SQL}
+          AND status = 'revoked' AND revoked_at = ?
+        ORDER BY id`,
       [adminUserId, now]
     );
     const cancelled = await this.adapter.query<{ id: string }>(
@@ -659,8 +708,9 @@ export class AdminSecondFactorRepository {
   /** Mark a factor used now (Keyring factors have no counter). */
   async touch(id: string, usedAt: number): Promise<boolean> {
     const result = await this.adapter.execute(
-      'UPDATE admin_second_factors SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL',
-      [usedAt, id]
+      `UPDATE admin_credentials SET last_used_at = ?, updated_at = ?
+        WHERE id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}`,
+      [usedAt, usedAt, id]
     );
     return result.rowsAffected > 0;
   }
@@ -677,9 +727,11 @@ export class AdminSecondFactorRepository {
     use: { expectedCounter: number; counter: number; backupState: boolean; usedAt: number }
   ): Promise<boolean> {
     const result = await this.adapter.execute(
-      `UPDATE admin_second_factors SET counter = ?, backup_state = ?, last_used_at = ?
-        WHERE id = ? AND revoked_at IS NULL AND counter = ?`,
-      [use.counter, use.backupState ? 1 : 0, use.usedAt, id, use.expectedCounter]
+      `UPDATE admin_credentials
+          SET counter = ?, backup_state = ?, last_used_at = ?, updated_at = ?
+        WHERE id = ? AND factor_role = 'second_factor_webauthn'
+          AND status = 'active' AND revoked_at IS NULL AND counter = ?`,
+      [use.counter, use.backupState ? 1 : 0, use.usedAt, use.usedAt, id, use.expectedCounter]
     );
     return result.rowsAffected > 0;
   }
@@ -698,27 +750,36 @@ export class AdminSecondFactorRepository {
     // The minimum counts every active factor, or with `countedKinds` only those of kinds that
     // still satisfy L2 under the tenant's policy: a factor of a kind the tenant no longer allows
     // may always be removed, but the last one that counts may not (it would leave no way to L2).
-    const counted = options.countedKinds;
-    const marks = (counted ?? []).map(() => '?').join(', ');
-    const minimumSql = counted
-      ? `AND (kind NOT IN (${marks}) OR (SELECT COUNT(*) FROM admin_second_factors
-            WHERE admin_user_id = ? AND revoked_at IS NULL AND kind IN (${marks})) > ?)`
-      : `AND ${ACTIVE_COUNT_SQL} > ?`;
-    const minimumParams = counted
-      ? [...counted, adminUserId, ...counted, ADMIN_SECOND_FACTOR_MINIMUM]
-      : [adminUserId, ADMIN_SECOND_FACTOR_MINIMUM];
+    const countedRoles = options.countedKinds?.map(kindToFactorRole);
+    const marks = (countedRoles ?? []).map(() => '?').join(', ');
+    const minimumSql =
+      countedRoles === undefined
+        ? `AND ${ACTIVE_COUNT_SQL} > ?`
+        : countedRoles.length === 0
+          ? ''
+          : `AND (factor_role NOT IN (${marks}) OR (SELECT COUNT(*) FROM admin_credentials
+              WHERE admin_user_id = ? AND status = 'active' AND revoked_at IS NULL AND factor_role IN (${marks})) > ?)`;
+    const minimumParams =
+      countedRoles === undefined
+        ? [adminUserId, ADMIN_SECOND_FACTOR_MINIMUM]
+        : countedRoles.length === 0
+          ? []
+          : [...countedRoles, adminUserId, ...countedRoles, ADMIN_SECOND_FACTOR_MINIMUM];
     const [revoke] = await this.adapter.batch([
       {
-        sql: `UPDATE admin_second_factors SET revoked_at = ?
-          WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL
+        sql: `UPDATE admin_credentials SET status = 'revoked', revoked_at = ?, updated_at = ?
+          WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}
             ${minimumSql}`,
-        params: [now, id, adminUserId, ...minimumParams],
+        params: [now, now, id, adminUserId, ...minimumParams],
       },
       {
         // Narrowed by admin so the admin_user_id index is used rather than a table scan.
         sql: `UPDATE admin_sessions SET second_factor_id = NULL, second_factor_verified_at = NULL
           WHERE admin_user_id = ? AND second_factor_id = ?
-            AND EXISTS (SELECT 1 FROM admin_second_factors WHERE id = ? AND revoked_at IS NOT NULL)`,
+            AND EXISTS (
+              SELECT 1 FROM admin_credentials
+               WHERE id = ? AND status = 'revoked' AND revoked_at IS NOT NULL
+            )`,
         params: [adminUserId, id, id],
       },
     ]);
@@ -740,14 +801,17 @@ export class AdminSecondFactorRepository {
     const now = getCurrentTimestamp();
     const [revoke] = await this.adapter.batch([
       {
-        sql: `UPDATE admin_second_factors SET revoked_at = ?
-          WHERE id = ? AND admin_user_id = ? AND revoked_at IS NULL`,
-        params: [now, id, adminUserId],
+        sql: `UPDATE admin_credentials SET status = 'revoked', revoked_at = ?, updated_at = ?
+          WHERE id = ? AND admin_user_id = ? AND ${ACTIVE_SECOND_FACTOR_SQL}`,
+        params: [now, now, id, adminUserId],
       },
       {
         sql: `UPDATE admin_sessions SET second_factor_id = NULL, second_factor_verified_at = NULL
           WHERE admin_user_id = ? AND second_factor_id = ?
-            AND EXISTS (SELECT 1 FROM admin_second_factors WHERE id = ? AND revoked_at IS NOT NULL)`,
+            AND EXISTS (
+              SELECT 1 FROM admin_credentials
+               WHERE id = ? AND status = 'revoked' AND revoked_at IS NOT NULL
+            )`,
         params: [adminUserId, id, id],
       },
     ]);
@@ -796,7 +860,7 @@ export class AdminSecondFactorRepository {
     return {
       id: String(row.id),
       admin_user_id: String(row.admin_user_id),
-      kind: kindOf(row.kind),
+      kind: kindOf(row.factor_role ?? row.kind),
       credential_id: typeof row.credential_id === 'string' ? row.credential_id : null,
       holder_jkt: typeof row.holder_jkt === 'string' ? row.holder_jkt : null,
       public_key: typeof row.public_key === 'string' ? row.public_key : null,
@@ -805,10 +869,19 @@ export class AdminSecondFactorRepository {
       aaguid: typeof row.aaguid === 'string' ? row.aaguid : null,
       backup_eligible: flag(row.backup_eligible),
       backup_state: flag(row.backup_state),
-      label: typeof row.label === 'string' ? row.label : null,
+      label:
+        typeof row.device_name === 'string'
+          ? row.device_name
+          : typeof row.label === 'string'
+            ? row.label
+            : null,
       created_at: Number(row.created_at),
-      last_used_at: typeof row.last_used_at === 'number' ? row.last_used_at : null,
-      revoked_at: typeof row.revoked_at === 'number' ? row.revoked_at : null,
+      last_used_at:
+        row.last_used_at !== null && row.last_used_at !== undefined
+          ? Number(row.last_used_at)
+          : null,
+      revoked_at:
+        row.revoked_at !== null && row.revoked_at !== undefined ? Number(row.revoked_at) : null,
     };
   }
 }

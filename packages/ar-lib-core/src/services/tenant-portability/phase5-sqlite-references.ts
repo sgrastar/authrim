@@ -47,6 +47,7 @@ interface Rule {
   to: string;
   nullable?: boolean;
   validationOnly?: boolean;
+  when?: { column: string; equals: string };
 }
 
 function id(family: 'core' | 'admin', table: string): string {
@@ -66,42 +67,56 @@ const RULES: readonly Rule[] = [
     validationOnly: true,
   },
   {
-    from: id('admin', 'credential_profile_versions'),
+    from: id('admin', 'mapping_profile_versions'),
     columns: ['issuance_flow_id'],
     to: id('core', 'flows'),
+    nullable: true,
+    when: { column: 'version_kind', equals: 'credential_version' },
   },
   {
-    from: id('admin', 'credential_profile_versions'),
+    from: id('admin', 'mapping_profile_versions'),
     columns: ['issuance_flow_version_id'],
     to: id('core', 'flow_versions'),
     nullable: true,
+    when: { column: 'version_kind', equals: 'credential_version' },
   },
   {
-    from: id('admin', 'credential_profile_versions'),
+    from: id('admin', 'mapping_profile_versions'),
     columns: ['verification_flow_id'],
     to: id('core', 'flows'),
     nullable: true,
+    when: { column: 'version_kind', equals: 'credential_version' },
   },
   {
-    from: id('admin', 'credential_profile_versions'),
+    from: id('admin', 'mapping_profile_versions'),
     columns: ['verification_flow_version_id'],
     to: id('core', 'flow_versions'),
     nullable: true,
+    when: { column: 'version_kind', equals: 'credential_version' },
   },
   {
-    from: id('admin', 'credential_secret_metadata'),
-    columns: ['destination_id'],
+    from: id('admin', 'secret_key_vault'),
+    columns: ['tenant_id'],
+    to: id('core', 'tenants'),
+  },
+  {
+    from: id('admin', 'secret_key_vault'),
+    columns: ['parent_id'],
+    to: id('admin', 'secret_key_vault'),
+    nullable: true,
+  },
+  {
+    from: id('admin', 'secret_key_vault'),
+    columns: ['active_version_id'],
+    to: id('admin', 'secret_key_vault'),
+    nullable: true,
+    validationOnly: true,
+  },
+  {
+    from: id('admin', 'secret_key_vault'),
+    columns: ['resource_id'],
     to: id('admin', 'admin_destinations'),
-  },
-  {
-    from: id('admin', 'credential_secret_bodies'),
-    columns: ['credential_ref'],
-    to: id('admin', 'credential_secret_metadata'),
-  },
-  {
-    from: id('admin', 'logging_destination_overrides'),
-    columns: ['destination_id'],
-    to: id('admin', 'admin_destinations'),
+    when: { column: 'vault_domain', equals: 'credential_secret' },
   },
 ] as const;
 
@@ -138,7 +153,21 @@ function scalarReferences(
   row: PortableSqliteRow,
   identity: TenantPortableRecordIdentity
 ): TenantPortableDependency[] {
+  if (
+    datasetId === 'admin.mapping_profile_versions' &&
+    'version_kind' in row &&
+    row.version_kind?.[1] === 'credential_version'
+  ) {
+    const issuanceFlow = field(row, 'issuance_flow_id');
+    if (issuanceFlow[0] !== 'text' || !issuanceFlow[1]) invalid();
+  }
   return RULES.filter(({ from }) => from === datasetId).flatMap((rule) => {
+    if (rule.when) {
+      if (!(rule.when.column in row)) return [];
+      const condition = field(row, rule.when.column);
+      if (condition[0] !== 'text') invalid();
+      if (condition[1] !== rule.when.equals) return [];
+    }
     const values = rule.columns.map((column) => field(row, column));
     const nulls = values.filter(([type, value]) => type === 'null' && value === null).length;
     if (nulls === values.length && rule.nullable) return [];
@@ -214,8 +243,8 @@ function flowReferences(
           .map((profileId) => reference(identity, id('admin', table), [['text', profileId]]));
   return [
     ...[...screenIds].map((screenId) => reference(identity, 'core.screens', [['text', screenId]])),
-    ...ownProfiles(authenticationProfileIds, 'method', 'authentication_method_profiles'),
-    ...ownProfiles(sessionProfileIds, 'session', 'session_profiles'),
+    ...ownProfiles(authenticationProfileIds, 'method', 'settings_documents'),
+    ...ownProfiles(sessionProfileIds, 'session', 'settings_documents'),
   ];
 }
 
@@ -233,9 +262,10 @@ function assignmentTarget(
   if (target[0] !== 'text' || !target[1]) invalid();
   if (type[1] === 'oidc_client')
     return [reference(identity, 'core.oauth_clients', [['text', identity.tenantId], target])];
-  if (type[1] === 'saml_sp') return [reference(identity, 'core.identity_providers', [target])];
+  if (type[1] === 'saml_sp')
+    return [reference(identity, 'core.external_identity_providers', [target])];
   if (type[1] === 'credential_profile')
-    return [reference(identity, 'admin.credential_profiles', [target])];
+    return [reference(identity, 'admin.mapping_profiles', [target])];
   return invalid();
 }
 
@@ -262,9 +292,6 @@ export function phase5SqliteRestoreDependencies(datasetId: string): readonly str
     return [
       ...new Set([
         ...phase4SqliteRestoreDependencies(datasetId),
-        // Creating a tenant installs this default row through a trigger. Restore the source value
-        // first so the trigger's ON CONFLICT DO NOTHING keeps it without requiring an upsert.
-        ...(datasetId === 'core.tenants' ? [id('core', 'lookup_retention_policies')] : []),
         ...RULES.filter(
           (rule) => rule.from === datasetId && rule.to !== datasetId && !rule.validationOnly
         ).map(({ to }) => to),
@@ -281,8 +308,7 @@ export function phase5SqliteRestoreDependencies(datasetId: string): readonly str
 }
 
 export const PHASE5_SENSITIVE_SQLITE_DATASETS = [
-  'admin.credential_secret_bodies',
-  'admin.logging_key_material_bodies',
+  'admin.secret_key_vault',
   'core.webhook_configs',
 ] as const;
 
@@ -292,8 +318,7 @@ export function phase5SqliteRestoreOverrides(
   if (previousIds.has(datasetId)) return phase4SqliteRestoreOverrides(datasetId);
   if (!phase5Ids.has(datasetId)) invalid();
   if (datasetId === 'core.webhook_configs') return { secret_encrypted: ['null', null] };
-  if (datasetId === 'admin.credential_secret_bodies') return { envelope_json: ['text', '{}'] };
-  if (datasetId === 'admin.logging_key_material_bodies') return { envelope_json: ['text', '{}'] };
+  if (datasetId === 'admin.secret_key_vault') return { envelope_json: ['text', '{}'] };
   return undefined;
 }
 
@@ -309,11 +334,7 @@ export function phase5SqliteVerificationIgnoredColumns(datasetId: string): reado
   if (previousIds.has(datasetId)) return phase4SqliteVerificationIgnoredColumns(datasetId);
   if (!phase5Ids.has(datasetId)) invalid();
   if (datasetId === 'core.webhook_configs') return ['secret_encrypted'];
-  if (
-    datasetId === 'admin.credential_secret_bodies' ||
-    datasetId === 'admin.logging_key_material_bodies'
-  )
-    return ['envelope_json'];
+  if (datasetId === 'admin.secret_key_vault') return ['envelope_json'];
   return [];
 }
 
@@ -382,11 +403,31 @@ export function createPhase5SqliteInspectionPolicies(
       ...(entry.partitions ? { partitions: [...entry.partitions] } : {}),
       inspectRow: async (row, identity) => {
         if (entry.dataset.id === 'core.webhook_configs') portableWebhookSecret(row);
-        if (
-          entry.dataset.id === 'admin.credential_secret_bodies' ||
-          entry.dataset.id === 'admin.logging_key_material_bodies'
-        )
-          await input.validateAdminEnvelope(entry.dataset.id, row);
+        if (entry.dataset.id === 'admin.secret_key_vault') {
+          const domain = field(row, 'vault_domain');
+          if (
+            domain[0] !== 'text' ||
+            ![
+              'key_registry',
+              'key_version',
+              'credential_secret',
+              'logging_key',
+              'agent_secret',
+            ].includes(domain[1] ?? '')
+          )
+            invalid();
+          const requiresEnvelope =
+            domain[1] === 'logging_key' ||
+            (domain[1] === 'credential_secret' &&
+              row.backend_type?.[1] === 'd1_encrypted_table' &&
+              row.status?.[1] !== 'deleted');
+          if (requiresEnvelope) {
+            await input.validateAdminEnvelope(entry.dataset.id, row);
+          } else {
+            const envelope = field(row, 'envelope_json');
+            if (envelope[0] !== 'null' || envelope[1] !== null) invalid();
+          }
+        }
         return inspectPhase5SqliteReferences(entry.dataset.id, row, identity);
       },
     };

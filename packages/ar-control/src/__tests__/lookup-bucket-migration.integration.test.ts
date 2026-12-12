@@ -1,12 +1,9 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import { type DatabaseSync, type StatementSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { LookupBucketMigrationService } from '../lookup-bucket-migration';
+import { controlDatabase } from './support/sqlite-d1';
 
 type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 
 function required<T>(value: T | null | undefined): T {
   if (value == null) throw new Error('required_test_value_missing');
@@ -102,56 +99,51 @@ describe('LookupBucketMigrationService', () => {
   let runHook: ((sql: string) => void) | null;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
-         environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-       ) VALUES ('test', 'test', 'urn:authrim:control:test', 'active', 1, 1);
+         environment_id, environment_name, issuer, lifecycle_state, resource_policy_json,
+         created_at, updated_at
+       ) VALUES (
+         'test', 'test', 'urn:authrim:control:test', 'active',
+         '{"max_concurrent_provisioning":2,"max_ready_spares":2,"max_d1_resources":10,"daily_d1_create_budget":10,"target_account_count":100000}',
+         1, 1
+       );
        INSERT INTO control_operations (
          operation_id, environment_id, operation_kind, idempotency_key, status,
          requested_by_type, attempt_count, created_at, completed_at, updated_at
        ) VALUES (
          'seed', 'test', 'provision_shard', 'seed', 'succeeded', 'setup', 1, 1, 1, 1
        );
-       INSERT INTO control_environment_resource_policies (
-         environment_id, max_concurrent_provisioning, max_ready_spares,
-         max_d1_resources, daily_d1_create_budget, target_account_count,
-         created_at, updated_at
-       ) VALUES ('test', 2, 2, 10, 10, 100000, 1, 1);
        INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition,
          lookup_capacity_domain_id, status, created_at, updated_at
        ) VALUES
          ('test', 'global', 'default', 'lookup:global:default', 'active', 1, 1),
          ('test', 'global-eu', 'eu', 'lookup:global-eu:eu', 'active', 1, 1);
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
        ) VALUES
-         ('resource-a', 'test', 'd1', 'lookup-a', 'lookup-a', 'fingerprint-a', 'active', 'seed',
+         ('resource-a', 'test', 'managed', 'd1', 'lookup-a', 'lookup-a', 'fingerprint-a', 'active', 'seed',
           '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
           'identified', 'database-a', 1, 1, 1),
-         ('resource-b', 'test', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b', 'active', 'seed',
+         ('resource-b', 'test', 'managed', 'd1', 'lookup-b', 'lookup-b', 'fingerprint-b', 'active', 'seed',
           '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
           'identified', 'database-b', 1, 1, 1),
-         ('resource-c', 'test', 'd1', 'lookup-c', 'lookup-c', 'fingerprint-c', 'active', 'seed',
+         ('resource-c', 'test', 'managed', 'd1', 'lookup-c', 'lookup-c', 'fingerprint-c', 'active', 'seed',
           '{"residency_policy_id":"global-eu","lookup_capacity_domain_id":"lookup:global-eu:eu"}',
           'identified', 'database-c', 1, 1, 1);
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
        ) VALUES
-         ('lookup-a', 'test', 'default', 'LOOKUP_A', 'resource-a', 'active', 1, 1),
-         ('lookup-b', 'test', 'default', 'LOOKUP_B', 'resource-b', 'active', 1, 1),
-         ('lookup-c', 'test', 'eu', 'LOOKUP_C', 'resource-c', 'active', 1, 1);
+         ('lookup-a', 'test', 'global', 'default', 'lookup:global:default', 'LOOKUP_A', 'resource-a', 'active', 1, 1),
+         ('lookup-b', 'test', 'global', 'default', 'lookup:global:default', 'LOOKUP_B', 'resource-b', 'active', 1, 1),
+         ('lookup-c', 'test', 'global-eu', 'eu', 'lookup:global-eu:eu', 'LOOKUP_C', 'resource-c', 'active', 1, 1);
        INSERT INTO control_lookup_bucket_assignments (
          environment_id, virtual_bucket, lookup_shard_id, assignment_generation, state, updated_at
        ) VALUES
@@ -229,20 +221,23 @@ describe('LookupBucketMigrationService', () => {
 
   it('prefers an empty active shard when load-improvement scores tie', async () => {
     database.exec(
-      `INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, desired_spec_json, provider_create_state,
          provider_resource_id, provider_identity_checkpointed_at, created_at, updated_at
        ) VALUES (
-         'resource-d', 'test', 'd1', 'lookup-d', 'lookup-d', 'fingerprint-d', 'active', 'seed',
+         'resource-d', 'test', 'managed', 'd1', 'lookup-d', 'lookup-d', 'fingerprint-d', 'active', 'seed',
          '{"residency_policy_id":"global","lookup_capacity_domain_id":"lookup:global:default"}',
          'identified', 'database-d', 1, 1, 1
        );
-       INSERT INTO control_lookup_physical_shards (
-         lookup_shard_id, environment_id, residency_partition, binding_ref,
-         d1_desired_resource_id, status, created_at, updated_at
-       ) VALUES ('lookup-d', 'test', 'default', 'LOOKUP_D', 'resource-d', 'active', 1, 1);
+       INSERT INTO control_lookup_shards (
+         lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+         lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+         created_at, updated_at
+       ) VALUES (
+         'lookup-d', 'test', 'global', 'default', 'lookup:global:default', 'LOOKUP_D', 'resource-d', 'active', 1, 1
+       );
        INSERT INTO control_lookup_bucket_assignments (
          environment_id, virtual_bucket, lookup_shard_id, assignment_generation, state, updated_at
        ) VALUES ('test', 10, 'lookup-b', 1, 'active', 1);`
@@ -284,7 +279,7 @@ describe('LookupBucketMigrationService', () => {
 
   it('compares shard load after normalizing by configured capacity weight', async () => {
     database.exec(
-      `UPDATE control_lookup_physical_shards SET capacity_weight = 2
+      `UPDATE control_lookup_shards SET capacity_weight = 2
         WHERE lookup_shard_id = 'lookup-a';
        UPDATE control_lookup_bucket_assignments SET lookup_shard_id = 'lookup-b'
         WHERE virtual_bucket = 8;`
@@ -363,6 +358,33 @@ describe('LookupBucketMigrationService', () => {
     ).toEqual({ state: 'copying', target_lookup_shard_id: 'lookup-b' });
   });
 
+  it('blocks starting or cutting over a bucket migration while tenant disaster recovery is active', async () => {
+    database.exec(
+      `INSERT INTO control_operations (
+         operation_id, environment_id, operation_kind, idempotency_key, status,
+         requested_by_type, attempt_count, created_at, updated_at
+       ) VALUES ('dr-1', 'test', 'tenant_disaster_recovery', 'dr-1', 'running', 'admin', 1, 1, 1);
+       INSERT INTO control_disaster_recovery_operations (
+         operation_id, environment_id, tenant_id, isolation_policy, disaster_reason,
+         restore_reference, pinned_release_id, pinned_core_manifest_digest,
+         pinned_pii_manifest_digest, previous_route_generation, recovery_route_generation,
+         state, created_at, updated_at
+       ) VALUES (
+         'dr-1', 'test', 'tenant-a', 'tenant_exclusive', 'region_loss', 'backup-ref-1',
+         '0.4.0', '${'a'.repeat(64)}', '${'b'.repeat(64)}', 1, 2, 'fencing', 1, 1
+       );`
+    );
+
+    await expect(
+      service.start('test', {
+        virtualBucket: 7,
+        targetLookupShardId: 'lookup-b',
+        idempotencyKey: 'blocked-by-dr',
+        ownerId: 'management-run-1',
+      })
+    ).rejects.toThrow('control_tenant_dr_lookup_topology_locked');
+  });
+
   it('removes a provisional operation when the pre-mutation rewrite lease is raced', async () => {
     database.exec(
       `INSERT INTO control_operations (
@@ -371,20 +393,23 @@ describe('LookupBucketMigrationService', () => {
        ) VALUES
          ('old-rewrite', 'test', 'hmac_reindex', 'old-rewrite', 'queued', 'scheduler', 0, 1, 1),
          ('rival-rewrite', 'test', 'hmac_reindex', 'rival-rewrite', 'queued', 'scheduler', 0, 1, 1);
-       INSERT INTO control_directory_rewrite_leases (
-         environment_id, operation_id, operation_kind, owner_id, fencing_token,
-         checkpoint_json, lease_expires_at, mutation_started, updated_at
-       ) VALUES ('test', 'old-rewrite', 'hmac_reindex', 'old-owner', 1, '{}', 1, 0, 1);`
+       INSERT INTO control_leases (
+         environment_id, lease_kind, lease_key, owner_id, operation_id, operation_kind,
+         fencing_token, checkpoint_json, lease_expires_at, mutation_started, updated_at
+       ) VALUES ('test', 'directory_rewrite', 'singleton', 'old-owner', 'old-rewrite', 'hmac_reindex', 1, '{}', 1, 0, 1);`
     );
     runHook = (sql) => {
-      if (!sql.includes('UPDATE control_directory_rewrite_leases')) return;
+      if (!sql.includes('UPDATE control_leases')) return;
       runHook = null;
       database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET operation_id = 'rival-rewrite', operation_kind = 'hmac_reindex',
                   owner_id = 'rival-owner', fencing_token = 2, lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = 'test' AND operation_id = 'old-rewrite'`
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = 'old-rewrite'`
         )
         .run(now + 120, now);
     };
@@ -455,15 +480,12 @@ describe('LookupBucketMigrationService', () => {
     expect(
       database
         .prepare(
-          `SELECT migration.state AS migration_state, assignment.state AS assignment_state
-             FROM control_lookup_bucket_migrations migration
-             JOIN control_lookup_bucket_assignments assignment
-               ON assignment.environment_id = migration.environment_id
-              AND assignment.virtual_bucket = migration.virtual_bucket
-            WHERE migration.operation_id = ?`
+          `SELECT migration_state, state AS assignment_state
+             FROM control_lookup_bucket_assignments
+            WHERE migration_operation_id = ?`
         )
         .get(migration.operationId)
-    ).toEqual({ migration_state: 'dual_write', assignment_state: 'copying' });
+    ).toEqual({ migration_state: 'planned', assignment_state: 'copying' });
 
     now = 500;
     await expect(
@@ -536,7 +558,10 @@ describe('LookupBucketMigrationService', () => {
       database
         .prepare(
           `SELECT owner_id, fencing_token, lease_expires_at
-             FROM control_directory_rewrite_leases WHERE environment_id = 'test'`
+             FROM control_leases
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'`
         )
         .get()
     ).toEqual({
@@ -595,14 +620,14 @@ describe('LookupBucketMigrationService', () => {
     migration = await advance('verifying', '{"complete":true}');
     migration = await advance('backfilling');
     expect(migration).toMatchObject({ state: 'backfilling', verificationAttemptCount: 2 });
-    expect(
-      database
-        .prepare(
-          `SELECT verification_attempt_count FROM control_lookup_bucket_migrations
-            WHERE operation_id = ?`
-        )
-        .get(migration.operationId)
-    ).toEqual({ verification_attempt_count: 2 });
+    const verificationRow = database
+      .prepare(
+        `SELECT verification_result_json
+           FROM control_lookup_bucket_assignments
+          WHERE migration_operation_id = ?`
+      )
+      .get(migration.operationId) as { verification_result_json: string };
+    expect(JSON.parse(verificationRow.verification_result_json)).toMatchObject({ attemptCount: 2 });
   });
 
   it('advances only after verified counts and releases the rewrite lease after grace', async () => {
@@ -660,14 +685,17 @@ describe('LookupBucketMigrationService', () => {
       fencingToken: migration.fencingToken,
     });
     runHook = (sql) => {
-      if (!sql.includes("SET state = 'grace'")) return;
+      if (!sql.includes("SET migration_state = 'cutover_grace'")) return;
       runHook = null;
       database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET owner_id = 'cutover-racing-run', fencing_token = fencing_token + 1,
                   lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = 'test' AND operation_id = ?`
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?`
         )
         .run(now + 120, now, migration.operationId);
     };
@@ -685,8 +713,8 @@ describe('LookupBucketMigrationService', () => {
     expect(
       database
         .prepare(
-          `SELECT state, cutover_registry_generation
-             FROM control_lookup_bucket_migrations WHERE operation_id = ?`
+          `SELECT migration_state AS state, cutover_registry_generation
+             FROM control_lookup_bucket_assignments WHERE migration_operation_id = ?`
         )
         .get(migration.operationId)
     ).toEqual({ state: 'cutover_pending', cutover_registry_generation: null });
@@ -725,10 +753,13 @@ describe('LookupBucketMigrationService', () => {
       runHook = null;
       database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET owner_id = 'racing-run', fencing_token = fencing_token + 1,
                   lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = 'test' AND operation_id = ?`
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?`
         )
         .run(now + 120, now, migration.operationId);
     };
@@ -743,13 +774,14 @@ describe('LookupBucketMigrationService', () => {
     expect(
       database
         .prepare(
-          `SELECT migration.state, operation.status
-             FROM control_lookup_bucket_migrations migration
-             JOIN control_operations operation ON operation.operation_id = migration.operation_id
-            WHERE migration.operation_id = ?`
+          `SELECT assignment.migration_state AS state, operation.status
+             FROM control_lookup_bucket_assignments assignment
+             JOIN control_operations operation
+               ON operation.operation_id = assignment.migration_operation_id
+            WHERE assignment.migration_operation_id = ?`
         )
         .get(migration.operationId)
-    ).toEqual({ state: 'grace', status: 'running' });
+    ).toEqual({ state: 'cutover_grace', status: 'running' });
 
     now += 121;
     migration = await service.claim('test', {
@@ -769,7 +801,11 @@ describe('LookupBucketMigrationService', () => {
       migration: null,
     });
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_directory_rewrite_leases`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_leases WHERE lease_kind = 'directory_rewrite'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
@@ -800,10 +836,13 @@ describe('LookupBucketMigrationService', () => {
       runHook = null;
       database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET owner_id = 'racing-run', fencing_token = fencing_token + 1,
                   lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = 'test' AND operation_id = ?`
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?`
         )
         .run(now + 120, now, migration.operationId);
     };
@@ -830,14 +869,17 @@ describe('LookupBucketMigrationService', () => {
       ownerId: 'management-run-2',
     });
     runHook = (sql) => {
-      if (!sql.includes("SET state = 'blocked'")) return;
+      if (!sql.includes("migration_state = 'blocked'")) return;
       runHook = null;
       database
         .prepare(
-          `UPDATE control_directory_rewrite_leases
+          `UPDATE control_leases
               SET owner_id = 'second-racing-run', fencing_token = fencing_token + 1,
                   lease_expires_at = ?, updated_at = ?
-            WHERE environment_id = 'test' AND operation_id = ?`
+            WHERE environment_id = 'test'
+              AND lease_kind = 'directory_rewrite'
+              AND lease_key = 'singleton'
+              AND operation_id = ?`
         )
         .run(now + 120, now, migration.operationId);
     };
@@ -852,13 +894,13 @@ describe('LookupBucketMigrationService', () => {
     expect(
       database
         .prepare(
-          `SELECT migration.state, assignment.state AS assignment_state, operation.status
-             FROM control_lookup_bucket_migrations migration
-             JOIN control_lookup_bucket_assignments assignment
-               ON assignment.environment_id = migration.environment_id
-              AND assignment.virtual_bucket = migration.virtual_bucket
-             JOIN control_operations operation ON operation.operation_id = migration.operation_id
-            WHERE migration.operation_id = ?`
+          `SELECT assignment.migration_state AS state,
+                  assignment.state AS assignment_state,
+                  operation.status
+             FROM control_lookup_bucket_assignments assignment
+             JOIN control_operations operation
+               ON operation.operation_id = assignment.migration_operation_id
+            WHERE assignment.migration_operation_id = ?`
         )
         .get(migration.operationId)
     ).toEqual({ state: 'cutover_pending', assignment_state: 'cutover_pending', status: 'running' });
@@ -886,16 +928,11 @@ describe('LookupBucketMigrationService', () => {
   it('rejects a target in another explicit Lookup capacity domain', async () => {
     database
       .prepare(
-        `UPDATE control_desired_resources
-            SET desired_spec_json = ?
-          WHERE desired_resource_id = 'resource-b'`
+        `UPDATE control_lookup_shards
+            SET lookup_capacity_domain_id = ?
+          WHERE lookup_shard_id = 'lookup-b'`
       )
-      .run(
-        JSON.stringify({
-          residency_policy_id: 'global',
-          lookup_capacity_domain_id: 'lookup:isolated:default',
-        })
-      );
+      .run('lookup:isolated:default');
 
     await expect(
       service.start('test', {
@@ -906,7 +943,12 @@ describe('LookupBucketMigrationService', () => {
       })
     ).rejects.toThrow('control_lookup_bucket_migration_target_unavailable');
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM control_lookup_bucket_migrations`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_lookup_bucket_assignments
+            WHERE migration_operation_id IS NOT NULL`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 });

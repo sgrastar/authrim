@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type {
   DatabaseAdapter,
   ExecuteResult,
@@ -103,11 +103,9 @@ describe('directory scheduled processing', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      database.exec(sql);
+    }
     adapter = new SqliteAdapter(database);
   });
 
@@ -145,28 +143,30 @@ describe('directory scheduled processing', () => {
     expect(
       database
         .prepare(
-          `SELECT job_class, owner_id, budget_remaining, cursor_json
-             FROM lookup_directory_job_cursors ORDER BY job_class`
+          `SELECT state_key, lease_owner, budget_remaining, value_json
+             FROM lookup_coordination_state
+            WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+            ORDER BY state_key`
         )
         .all()
     ).toEqual([
       {
-        job_class: 'bucket_counter_reconciliation',
-        owner_id: null,
+        state_key: 'bucket_counter_reconciliation',
+        lease_owner: null,
         budget_remaining: 31,
-        cursor_json: '{"completed":"bucket_counter_reconciliation"}',
+        value_json: '{"completed":"bucket_counter_reconciliation"}',
       },
       {
-        job_class: 'hmac_reindex',
-        owner_id: null,
+        state_key: 'hmac_reindex',
+        lease_owner: null,
         budget_remaining: 49,
-        cursor_json: '{"completed":"hmac_reindex"}',
+        value_json: '{"completed":"hmac_reindex"}',
       },
       {
-        job_class: 'routing_outbox',
-        owner_id: null,
+        state_key: 'routing_outbox',
+        lease_owner: null,
         budget_remaining: 99,
-        cursor_json: '{"completed":"routing_outbox"}',
+        value_json: '{"completed":"routing_outbox"}',
       },
     ]);
   });
@@ -195,18 +195,20 @@ describe('directory scheduled processing', () => {
     expect(
       database
         .prepare(
-          `SELECT last_started_at, cursor_json FROM lookup_directory_job_cursors
-            WHERE job_class = 'hmac_reindex'`
+          `SELECT last_started_at, value_json FROM lookup_coordination_state
+            WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+              AND state_key = 'hmac_reindex'`
         )
         .get()
-    ).toEqual({ last_started_at: null, cursor_json: '{}' });
+    ).toEqual({ last_started_at: null, value_json: '{}' });
   });
 
   it('cannot claim a class held by an overlapping invocation', async () => {
     database.exec(
-      `UPDATE lookup_directory_job_cursors
-          SET owner_id = 'other-invocation', lease_expires_at = 999, fencing_token = 7
-        WHERE job_class = 'routing_outbox'`
+      `UPDATE lookup_coordination_state
+          SET lease_owner = 'other-invocation', lease_expires_at = 999, epoch_or_version = 7
+        WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+          AND state_key = 'routing_outbox'`
     );
     const processor = vi.fn<DirectoryJobProcessor>();
 
@@ -242,13 +244,15 @@ describe('directory scheduled processing', () => {
     expect(
       database
         .prepare(
-          `SELECT owner_id, cursor_json, last_error_code
-             FROM lookup_directory_job_cursors WHERE job_class = 'routing_outbox'`
+          `SELECT lease_owner, value_json, last_error_code
+             FROM lookup_coordination_state
+            WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+              AND state_key = 'routing_outbox'`
         )
         .get()
     ).toEqual({
-      owner_id: null,
-      cursor_json: '{}',
+      lease_owner: null,
+      value_json: '{}',
       last_error_code: 'directory_job_failed',
     });
   });
@@ -273,8 +277,9 @@ describe('directory scheduled processing', () => {
     expect(
       database
         .prepare(
-          `SELECT last_error_code FROM lookup_directory_job_cursors
-            WHERE job_class = 'hmac_reindex'`
+          `SELECT last_error_code FROM lookup_coordination_state
+            WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+              AND state_key = 'hmac_reindex'`
         )
         .get()
     ).toEqual({ last_error_code: 'lookup_hmac_reindex_key_state_mismatch' });
@@ -329,11 +334,12 @@ describe('directory scheduled processing', () => {
     expect(
       database
         .prepare(
-          `SELECT cursor_json FROM lookup_directory_job_cursors
-            WHERE job_class = 'bucket_counter_reconciliation'`
+          `SELECT value_json FROM lookup_coordination_state
+            WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+              AND state_key = 'bucket_counter_reconciliation'`
         )
         .get()
-    ).toEqual({ cursor_json: '{"next_bucket":32}' });
+    ).toEqual({ value_json: '{"next_bucket":32}' });
   });
 
   it('fails closed on malformed counter cursors and provider rows', async () => {

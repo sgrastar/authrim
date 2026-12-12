@@ -28,9 +28,15 @@ export function backupWorld(
 ): BackupWorld {
   const database = openRunnerDatabase();
   seedPlugin(database, { slots: [{ configKey: 'apiKey', required: true }] });
-  database.exec(
-    "INSERT INTO plugin_runner_approved_mutation_scopes (plugin_id, mutation_scope, approved_at) VALUES ('plugin-a', 'account.metadata.write', 1)"
-  );
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state,
+         config_version, approved_scopes_json, created_at, updated_at
+       ) VALUES ('plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL, 'enabled', 1, ?, 1, 1)
+       ON CONFLICT(installation_id) DO UPDATE SET approved_scopes_json = excluded.approved_scopes_json`
+    )
+    .run(JSON.stringify([{ mutation_scope: 'account.metadata.write', approved_at: 1 }]));
   const d1 = createD1(database, options);
   const env = {
     PLUGIN_RUNNER_DB: d1.db,
@@ -87,9 +93,16 @@ export async function seedSourceInstallation(
   if (options.scope) {
     world.database
       .prepare(
-        "INSERT INTO plugin_runner_installation_mutation_scopes (installation_id, mutation_scope, state, updated_at) VALUES (?, 'account.metadata.write', 'enabled', 12)"
+        `UPDATE plugin_installations
+            SET mutation_scopes_json = ?, updated_at = 12
+          WHERE installation_id = ? AND record_kind = 'installation'`
       )
-      .run(created.installationId);
+      .run(
+        JSON.stringify([
+          { mutation_scope: 'account.metadata.write', state: 'enabled', updated_at: 12 },
+        ]),
+        created.installationId
+      );
   }
   if (options.enabled) {
     await world.installations.configure({

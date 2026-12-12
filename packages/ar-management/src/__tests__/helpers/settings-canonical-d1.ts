@@ -10,7 +10,16 @@ type StatementSync = ReturnType<SQLiteDatabase['prepare']>;
 
 type SqlValue = string | number | null | Uint8Array;
 
-const MIGRATIONS = ['001_0_5_0_admin_baseline.sql', '021_mapping_transform_step_target.sql'];
+const MIGRATIONS = [
+  '001_0_5_0_admin_baseline.sql',
+  '002_0_5_1_admin_delta.sql',
+  '003_log_iceberg_retention_purge.sql',
+  '004_drop_dead_admin_tables.sql',
+  '005_consolidate_snapshot_boundaries.sql',
+  '006_consolidate_tenant_backup_control_plane.sql',
+  '007_consolidate_mapping_federation_vault.sql',
+  '008_consolidate_admin_schema.sql',
+];
 
 class BoundStatement {
   constructor(

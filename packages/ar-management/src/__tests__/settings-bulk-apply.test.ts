@@ -237,7 +237,7 @@ async function setup(env: Record<string, unknown> = {}, options: { realD1?: bool
     documents: context.db
       .prepare(
         // A read makes a tenant's empty document the first time; what a write leaves is not empty.
-        "SELECT tenant_id, scope_id, category, version, revision, document_json FROM tenant_settings_documents WHERE document_json <> '{}' ORDER BY 1, 2, 3"
+        "SELECT tenant_id, scope_id, category_or_key AS category, version_hash AS version, revision, document_json FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind != 'platform' AND document_json <> '{}' ORDER BY 1, 2, 3"
       )
       .all(),
     kv: [...settings.store.entries()].filter(([, value]) => value !== '{}').sort(),
@@ -256,10 +256,17 @@ async function setup(env: Record<string, unknown> = {}, options: { realD1?: bool
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'Bulk', 'automation', 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'Bulk', 'automation', 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(id, `client-${id}`, now, now);
+      .run(
+        id,
+        `client-${id}`,
+        JSON.stringify(permissions),
+        JSON.stringify([{ scope_mode: scope, tenant_id: scope === 'allow' ? TENANT : null }]),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
@@ -267,20 +274,6 @@ async function setup(env: Record<string, unknown> = {}, options: { realD1?: bool
          VALUES (?, ?, ?, ?, 'ES256', 'Key', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, JSON.stringify(PUBLIC_JWK), now, now);
-    for (const permission of permissions) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(id, permission, now);
-    }
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES (?, ?, ?, ?)`
-      )
-      .run(id, scope, scope === 'allow' ? TENANT : null, now);
     return kit.mint(context.db, `amk_${id}`, permissions);
   };
   return {
@@ -373,7 +366,9 @@ describe('who may use the bulk apply', () => {
           expect(response.status, mode).toBe(403);
           // Nothing was written, and the refused call left no idempotency record behind.
           expect(t.snapshot()).toEqual(before);
-          expect(t.rows('SELECT COUNT(*) AS n FROM idempotency_records')).toBe(0);
+          expect(
+            t.rows("SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api'")
+          ).toBe(0);
           expect(t.tenantIdempotencyRows()).toBe(0);
         }
       }
@@ -886,7 +881,7 @@ describe('a preview', () => {
       const t = await setup();
       t.db
         .prepare(
-          "UPDATE field_mapping_activations SET lifecycle_state = 'inactive' WHERE tenant_id = 'tenant-a'"
+          "UPDATE field_mapping_sets SET activations_json = json_set(activations_json, '$[0].lifecycle_state', 'inactive') WHERE tenant_id = 'tenant-a'"
         )
         .run();
 
@@ -1047,7 +1042,7 @@ describe('an apply', () => {
     expect(await t.own('tenant-b', 'identity-mapping', MAPPING_KEY)).toBe('set-plat');
     const history = t.db
       .prepare(
-        'SELECT tenant_id,tier,before_json,after_json,via,bulk_id,status FROM identity_mapping_level_history ORDER BY tenant_id'
+        "SELECT tenant_id,tier_or_scope AS tier,before_json,after_json,via,bulk_id,status FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY tenant_id"
       )
       .all();
     expect(history).toEqual(
@@ -1300,7 +1295,7 @@ describe('an apply', () => {
       let raced = false;
       // The tenant's document changes after the apply read it and before it saves.
       t.adapter.execute = async (sql: string, params?: unknown[]) => {
-        if (!raced && /UPDATE tenant_settings_documents/.test(sql)) {
+        if (!raced && /UPDATE settings_documents/.test(sql)) {
           raced = true;
           await t.seed('tenant-a', 'session', { 'session.max_ttl': 86400000 });
         }
@@ -1405,7 +1400,7 @@ describe('an apply', () => {
       const real = t.adapter.execute.bind(t.adapter);
       let broken = false;
       t.adapter.execute = async (sql: string, params?: unknown[]) => {
-        if (!broken && /UPDATE tenant_settings_documents/.test(sql)) {
+        if (!broken && /UPDATE settings_documents/.test(sql)) {
           broken = true;
           throw new Error('D1_ERROR: connection to secret-host.internal:5432 refused');
         }
@@ -1816,7 +1811,9 @@ describe('the size of an answer', () => {
       // The long values are not repeated in the answer, whole.
       expect(JSON.stringify(first.json)).not.toContain(big(300));
       // The answer was kept, and a repeat of the request gets it back.
-      const stored = t.db.prepare('SELECT status FROM idempotency_records').all() as Array<{
+      const stored = t.db
+        .prepare("SELECT status FROM admin_idempotency_records WHERE record_kind = 'api'")
+        .all() as Array<{
         status: string;
       }>;
       expect(stored.map((row) => row.status)).toEqual(['complete']);
@@ -1872,9 +1869,11 @@ describe('the size of an answer', () => {
     expect(many.status).toBe(400);
     expect(many.json).toMatchObject({ code: 'value_too_large' });
     expect(t.snapshot()).toEqual(before);
-    expect(t.rows("SELECT COUNT(*) AS n FROM idempotency_records WHERE status <> 'complete'")).toBe(
-      0
-    );
+    expect(
+      t.rows(
+        "SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api' AND status <> 'complete'"
+      )
+    ).toBe(0);
   });
 
   it('refuses at once a request whose answer could pass the limit, with the limits raised', async () => {
@@ -1895,9 +1894,11 @@ describe('the size of an answer', () => {
     );
     expect(response.status).toBe(400);
     expect(response.json).toMatchObject({ code: 'response_too_large' });
-    expect(t.rows("SELECT COUNT(*) AS n FROM idempotency_records WHERE status <> 'complete'")).toBe(
-      0
-    );
+    expect(
+      t.rows(
+        "SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api' AND status <> 'complete'"
+      )
+    ).toBe(0);
   });
 });
 
@@ -1960,8 +1961,16 @@ describe('a preview leaves no trace', () => {
       })
     );
     expect(response.status).toBe(200);
-    expect(t.rows('SELECT COUNT(*) AS n FROM tenant_settings_documents')).toBe(0);
-    expect(t.rows('SELECT COUNT(*) AS n FROM platform_settings_documents')).toBe(0);
+    expect(
+      t.rows(
+        "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind != 'platform'"
+      )
+    ).toBe(0);
+    expect(
+      t.rows(
+        "SELECT COUNT(*) AS n FROM settings_documents WHERE doc_kind = 'settings_document' AND scope_kind = 'platform'"
+      )
+    ).toBe(0);
     expect([...t.settings.store.keys()]).toEqual([]);
     expect(runTenantBackupCoveredMutation).not.toHaveBeenCalled();
     expect(
@@ -2193,9 +2202,11 @@ describe('an answer is never bigger than its estimate', () => {
       expect(again.status, mode).toBe(200);
       expect(again.json).toEqual(first.json);
     }
-    expect(t.rows("SELECT COUNT(*) AS n FROM idempotency_records WHERE status <> 'complete'")).toBe(
-      0
-    );
+    expect(
+      t.rows(
+        "SELECT COUNT(*) AS n FROM admin_idempotency_records WHERE record_kind = 'api' AND status <> 'complete'"
+      )
+    ).toBe(0);
   });
 
   it('does not refuse the largest request that is in order: 25 tenants and 20 settings of 254 characters', async () => {
@@ -2382,7 +2393,7 @@ describe('where the replay record is kept', () => {
   const records = (t: Awaited<ReturnType<typeof setup>>) =>
     t.db
       .prepare(
-        'SELECT tenant_id, operation_key, idempotency_key, status, response_ref FROM idempotency_records ORDER BY created_at, id'
+        "SELECT tenant_id, scope_key AS operation_key, idempotency_key, status, response_ref FROM admin_idempotency_records WHERE record_kind = 'api' ORDER BY created_at, id"
       )
       .all() as Array<{
       tenant_id: string;
@@ -2479,25 +2490,31 @@ describe('where the replay record is kept', () => {
         key: 'platform-key-05',
       });
       return (
-        t.db.prepare('SELECT operation_key FROM idempotency_records').get() as {
+        t.db
+          .prepare(
+            "SELECT scope_key AS operation_key FROM admin_idempotency_records WHERE record_kind = 'api'"
+          )
+          .get() as {
           operation_key: string;
         }
       ).operation_key;
     };
     const key = await operation();
-    t.db.prepare('DELETE FROM idempotency_records').run();
+    t.db.prepare("DELETE FROM admin_idempotency_records WHERE record_kind = 'api'").run();
     t.db
       .prepare(
-        `INSERT INTO idempotency_records (id, tenant_id, idempotency_key, operation_key, request_hash,
+        `INSERT INTO admin_idempotency_records (id, tenant_id, idempotency_key, scope_key, record_kind, request_hash,
            response_ref, status, expires_at, created_at, updated_at)
-         VALUES ('r1', 'platform', 'platform-key-06', ?, ?, NULL, 'in_progress', ?, ?, ?)`
+         VALUES ('r1', 'platform', 'platform-key-06', ?, 'api', ?, NULL, 'in_progress', ?, ?, ?)`
       )
       .run(key, hash, now + 60_000, now, now);
     const running = await t.bulk(t.admin, body, { key: 'platform-key-06' });
     expect(running.status).toBe(425);
     expect(await t.own('tenant-a', 'session', TTL)).toBeUndefined();
 
-    t.db.prepare('UPDATE idempotency_records SET expires_at = ? WHERE id = ?').run(now - 1, 'r1');
+    t.db
+      .prepare('UPDATE admin_idempotency_records SET expires_at = ? WHERE id = ?')
+      .run(now - 1, 'r1');
     const runs = await t.bulk(t.admin, body, { key: 'platform-key-06' });
     expect(runs.status).toBe(200);
     expect(await t.own('tenant-a', 'session', TTL)).toBe(7200000);
@@ -2514,7 +2531,7 @@ describe('where the replay record is kept', () => {
     const t = await setup();
     const real = t.adapter.execute.bind(t.adapter);
     t.adapter.execute = async (sql: string, params?: unknown[]) => {
-      if (/INSERT INTO idempotency_records/.test(sql)) throw new Error('d1 down');
+      if (/INSERT INTO admin_idempotency_records/.test(sql)) throw new Error('d1 down');
       return real(sql, params);
     };
     const response = await t.bulk(t.admin, request(), { key: 'platform-key-08' });
@@ -2761,7 +2778,7 @@ describe('the replay record through the real D1 adapter', () => {
   const rows = (t: Awaited<ReturnType<typeof setup>>) =>
     t.db
       .prepare(
-        'SELECT status, response_ref, operation_key, expires_at FROM idempotency_records ORDER BY created_at, id'
+        "SELECT status, response_ref, scope_key AS operation_key, expires_at FROM admin_idempotency_records WHERE record_kind = 'api' ORDER BY created_at, id"
       )
       .all() as Array<{
       status: string;
@@ -2797,13 +2814,13 @@ describe('the replay record through the real D1 adapter', () => {
       .join('');
     await t.bulk(t.admin, request({ changes: [ttl(1)] }), { key: 'real-d1-key-00' });
     const { operation_key: operation } = rows(t)[0];
-    t.db.prepare('DELETE FROM idempotency_records').run();
+    t.db.prepare("DELETE FROM admin_idempotency_records WHERE record_kind = 'api'").run();
     const now = Date.now();
     t.db
       .prepare(
-        `INSERT INTO idempotency_records (id, tenant_id, idempotency_key, operation_key, request_hash,
+        `INSERT INTO admin_idempotency_records (id, tenant_id, idempotency_key, scope_key, record_kind, request_hash,
            response_ref, status, expires_at, created_at, updated_at)
-         VALUES ('r1', 'platform', 'real-d1-key-02', ?, ?, NULL, 'in_progress', ?, ?, ?)`
+         VALUES ('r1', 'platform', 'real-d1-key-02', ?, 'api', ?, NULL, 'in_progress', ?, ?, ?)`
       )
       .run(operation, hash, now + 60_000, now, now);
     const running = await t.bulk(t.admin, request(), { key: 'real-d1-key-02' });
@@ -2839,9 +2856,11 @@ describe('a record whose answer could not be kept', () => {
     return attempts;
   };
   const status = (t: Awaited<ReturnType<typeof setup>>) =>
-    (t.db.prepare('SELECT status FROM idempotency_records').all() as Array<{ status: string }>).map(
-      (row) => row.status
-    );
+    (
+      t.db
+        .prepare("SELECT status FROM admin_idempotency_records WHERE record_kind = 'api'")
+        .all() as Array<{ status: string }>
+    ).map((row) => row.status);
 
   it('is tried a few times, then held as unknown: a repeat is not run again, whatever changed since', async () => {
     const t = await setup();
@@ -2906,20 +2925,24 @@ describe('how long the replay record lasts', () => {
   ) =>
     t.db
       .prepare(
-        `INSERT INTO idempotency_records (id, tenant_id, idempotency_key, operation_key, request_hash,
+        `INSERT INTO admin_idempotency_records (id, tenant_id, idempotency_key, scope_key, record_kind, request_hash,
            response_ref, status, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'h', '{"status":200,"body":{}}', 'complete', ?, 1, 1)`
+         VALUES (?, ?, ?, ?, 'api', 'h', '{"status":200,"body":{}}', 'complete', ?, 1, 1)`
       )
       .run(row.id, row.tenant ?? 'platform', row.key ?? row.id, row.operation, row.expires);
   const ids = (t: Awaited<ReturnType<typeof setup>>) =>
     (
-      t.db.prepare('SELECT id FROM idempotency_records ORDER BY id').all() as Array<{ id: string }>
+      t.db
+        .prepare("SELECT id FROM admin_idempotency_records WHERE record_kind = 'api' ORDER BY id")
+        .all() as Array<{ id: string }>
     ).map((row) => row.id);
 
   it('is not replayed after it has run out, and the key can be used again', async () => {
     const t = await setup();
     const first = await t.bulk(t.admin, request(), { key: 'ttl-key-0001' });
-    t.db.prepare('UPDATE idempotency_records SET expires_at = ?').run(Date.now() - 1);
+    t.db
+      .prepare("UPDATE admin_idempotency_records SET expires_at = ? WHERE record_kind = 'api'")
+      .run(Date.now() - 1);
     const again = await t.bulk(t.admin, request(), { key: 'ttl-key-0001' });
     expect(again.status).toBe(200);
     expect(again.json.bulk_id).not.toBe(first.json.bulk_id);
@@ -3068,12 +3091,12 @@ describe('the tenants an all-tenants machine scope does not include, in the bulk
     const t = await setup();
     exclude(t, 'tenant-b');
     const token = await t.principal(['admin:settings:write'], 'all');
-    t.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         SELECT id, 'allow', 'tenant-b', ? FROM admin_machine_principals`
-      )
-      .run(Date.now());
+    t.db.prepare(`UPDATE admin_machine_principals SET tenant_scopes_json = ?`).run(
+      JSON.stringify([
+        { scope_mode: 'all', tenant_id: null },
+        { scope_mode: 'allow', tenant_id: 'tenant-b' },
+      ])
+    );
     const response = await t.bulkAsToken(token, request());
     expect(response.status).toBe(200);
     expect(resultFor(response.json, 'tenant-b').status).toBe('applied');

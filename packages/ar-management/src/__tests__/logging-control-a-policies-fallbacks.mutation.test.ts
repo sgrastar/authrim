@@ -81,14 +81,25 @@ function world(
   destination: Record<string, unknown> | null,
   opts: { assigned?: boolean; existingFallback?: unknown } = {}
 ) {
+  const effectiveDestination =
+    destination === null
+      ? null
+      : {
+          ...destination,
+          ...(opts.assigned === false
+            ? {
+                allowed_tenant_ids: JSON.stringify(['other-tenant']),
+                allowed_log_types: JSON.stringify(['other-log-type']),
+              }
+            : {}),
+        };
   routeSql(mockAdapter, {
     one: [
       {
-        match: /FROM storage_destination_assignments/,
-        result: opts.assigned === false ? null : { id: 'sda_1' },
+        match: /FROM settings_documents[\s\S]*doc_kind = 'logging_fallback_policy'/,
+        result: opts.existingFallback ?? null,
       },
-      { match: /FROM logging_fallback_policies/, result: opts.existingFallback ?? null },
-      { match: /FROM admin_destinations/, result: destination },
+      { match: /FROM admin_destinations/, result: effectiveDestination },
     ],
   });
 }
@@ -141,39 +152,44 @@ describe('POST /assignments: success', () => {
     expect(res.body.item.created_at).toBe(res.body.item.updated_at);
     expect(res.body.audit_id).toBe('audit_1');
     const item = res.body.item;
-    const [insertSql, p] = mockAdapter.execute.mock.calls[0];
-    expect(insertSql).toContain('INSERT INTO logging_destination_overrides');
-    expect(p).toEqual([
-      item.id,
-      null,
-      'diagnostic',
-      'external_sink',
-      'dest_1',
-      'pol_fb',
-      0,
-      'platform',
-      'approval_required',
-      'appr_1',
-      item.policy_hash,
-      'admin-1',
-      'admin-1',
-      item.created_at,
-      item.created_at,
-      1,
+    const [updateSql, p] = mockAdapter.execute.mock.calls[0];
+    expect(updateSql).toContain('UPDATE admin_destinations');
+    expect(JSON.parse(p[0])).toEqual([
+      {
+        id: item.id,
+        tenant_id: null,
+        log_type: 'diagnostic',
+        plane: 'external_sink',
+        destination_id: 'dest_1',
+        fallback_policy_id: 'pol_fb',
+        enabled: 0,
+        managed_by: 'platform',
+        change_protection: 'approval_required',
+        approval_policy_id: 'appr_1',
+        policy_hash: item.policy_hash,
+        created_by: 'admin-1',
+        updated_by: 'admin-1',
+        created_at: item.created_at,
+        updated_at: item.created_at,
+        version: 1,
+      },
     ]);
+    expect(p.slice(1)).toEqual([item.created_at, 'dest_1', 1]);
     const [histSql, h] = mockAdapter.execute.mock.calls[1];
-    expect(histSql).toContain('INSERT INTO logging_destination_override_history');
-    expect(h.slice(1, 8)).toEqual([
-      item.id,
-      null,
-      'diagnostic',
-      'external_sink',
-      null,
-      'dest_1',
-      null,
-    ]);
-    expect(h[21]).toBe('create');
-    expect(h[22]).toBeNull();
+    expect(histSql).toContain('INSERT INTO admin_config_history');
+    expect(h.slice(1, 6)).toEqual(['platform', item.id, 'platform', 'diagnostic', 'external_sink']);
+    expect(h[6]).toBeNull();
+    expect(JSON.parse(h[7])).toMatchObject({
+      destination_id: 'dest_1',
+      fallback_policy_id: 'pol_fb',
+      enabled: 0,
+      change_protection: 'approval_required',
+      approval_policy_id: 'appr_1',
+      policy_hash: item.policy_hash,
+      version: 1,
+    });
+    expect(h[11]).toBe('create');
+    expect(h[12]).toBeNull();
     expect(stepUp.mock.calls[0][1]).toMatchObject({
       operation: 'webhook.destination.update',
       params: {
@@ -343,19 +359,21 @@ describe('POST /fallbacks', () => {
     const item = res.body.item;
     expect(item.fallback_destination_id).toBe('dest_1');
     const [sql, p] = mockAdapter.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO logging_fallback_policies');
-    expect(p).toEqual([
+    expect(sql).toContain('INSERT INTO settings_documents');
+    expect(p.slice(0, 5)).toEqual([
       item.id,
       'platform',
+      'platform',
       'global',
-      'diagnostic',
-      'external_sink',
-      'dest_1',
-      'retry_then_dlq',
-      item.created_at,
-      item.created_at,
-      1,
+      'diagnostic:external_sink',
     ]);
+    expect(JSON.parse(p[5])).toEqual({
+      log_type: 'diagnostic',
+      plane: 'external_sink',
+      fallback_destination_id: 'dest_1',
+      failure_mode: 'retry_then_dlq',
+    });
+    expect(p.slice(6)).toEqual(['admin-1', 'admin-1', item.created_at, item.created_at]);
     expect(stepUp.mock.calls[0][1]).toMatchObject({
       params: {
         kind: 'logging.fallback.create',
@@ -381,11 +399,9 @@ describe('POST /fallbacks', () => {
     expect(stepUp).not.toHaveBeenCalled();
     expect(mockAdapter.execute).not.toHaveBeenCalled();
     const probe = must(
-      mockAdapter.queryOne.mock.calls.find(([s]) =>
-        String(s).includes('FROM logging_fallback_policies')
-      )
+      mockAdapter.queryOne.mock.calls.find(([s]) => String(s).includes('FROM settings_documents'))
     );
-    expect(probe[1]).toEqual(['platform', 'global', 'diagnostic', 'external_sink']);
+    expect(probe[1]).toEqual(['platform', 'global', 'diagnostic:external_sink']);
   });
 
   it('applies the critical-policy rules and surfaces step-up and database failures', async () => {

@@ -38,6 +38,13 @@ export interface TenantMutationBoundary {
   held_at: number | null;
   released_at: number | null;
 }
+
+export const SELECT_MUTATION_BOUNDARY_COLUMNS_SQL = `boundary_id AS id, tenant_id, operation_id, inventory_digest, state, created_at, deadline_at, held_at, released_at`;
+
+export function controlMutationPermitBoundaryId(permitId: string): string {
+  return `permit:${permitId}`;
+}
+
 function validate(now: number, ...ids: string[]): void {
   if (
     !Number.isSafeInteger(now) ||
@@ -96,25 +103,44 @@ export class TenantBackupMutationAdmission {
     background: boolean
   ): Promise<boolean> {
     validate(now, tenantId, permitId);
+    const permitBoundaryId = controlMutationPermitBoundaryId(permitId);
     const clock = sqliteBoundaryClockParameter(this.databaseClock);
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_mutation_permits(id,tenant_id,created_at,environment_id,scope)
-       SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
-         WHERE environment_id=? AND (?='environment' OR tenant_id=?)
-         AND state IN ('draining','held') AND deadline_at>${clock})${
-           background
-             ? `
-         AND NOT EXISTS (SELECT 1 FROM tenant_backup_export_notices
-           WHERE environment_id=? AND (?='environment' OR tenant_id=?) AND expires_at>${clock})`
-             : ''
-         }
-       ON CONFLICT(id) DO NOTHING RETURNING id`,
+      `INSERT INTO control_backup_boundaries (
+         boundary_id, environment_id, tenant_id, boundary_kind, scope, state,
+         boundary_clock, resource_id, created_at, updated_at
+       )
+       SELECT ?, ?, ?, 'mutation_permit', ?, 'active', ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM control_backup_boundaries
+           WHERE boundary_kind = 'mutation_boundary'
+             AND environment_id = ?
+             AND (? = 'environment' OR tenant_id = ?)
+             AND state IN ('draining', 'held')
+             AND deadline_at > ${clock}
+        )${
+          background
+            ? `
+          AND NOT EXISTS (
+            SELECT 1 FROM control_backup_boundaries
+             WHERE boundary_kind = 'export_notice'
+               AND environment_id = ?
+               AND (? = 'environment' OR tenant_id = ?)
+               AND expires_at > ${clock}
+          )`
+            : ''
+        }
+       ON CONFLICT(boundary_id) DO NOTHING
+       RETURNING boundary_id AS id`,
       [
-        permitId,
-        tenantId,
-        now,
+        permitBoundaryId,
         this.environmentId,
+        tenantId,
         scope,
+        now,
+        permitId,
+        now,
+        now,
         this.environmentId,
         scope,
         tenantId,
@@ -123,8 +149,17 @@ export class TenantBackupMutationAdmission {
       ]
     );
     return !!(await this.database.queryOne(
-      `SELECT id FROM tenant_backup_mutation_permits WHERE id=? AND tenant_id=? AND environment_id=? AND scope=? AND completed_at IS NULL AND created_at<=?`,
-      [permitId, tenantId, this.environmentId, scope, now]
+      `SELECT boundary_id AS id
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_permit'
+          AND resource_id = ?
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND scope = ?
+          AND completed_at IS NULL
+          AND created_at <= ?`,
+      [permitBoundaryId, permitId, tenantId, this.environmentId, scope, now]
     ));
   }
 
@@ -144,21 +179,32 @@ export class TenantBackupMutationAdmission {
     scope: 'tenant' | 'environment'
   ): Promise<void> {
     validate(now, tenantId, permitId);
+    const permitBoundaryId = controlMutationPermitBoundaryId(permitId);
     await this.database.execute(
-      `INSERT INTO tenant_backup_mutation_permits(id,tenant_id,created_at,environment_id,scope,completed_at)
-       VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET completed_at=COALESCE(tenant_backup_mutation_permits.completed_at,excluded.completed_at)
-       WHERE tenant_backup_mutation_permits.tenant_id=excluded.tenant_id
-         AND tenant_backup_mutation_permits.environment_id=excluded.environment_id
-         AND tenant_backup_mutation_permits.scope=excluded.scope AND tenant_backup_mutation_permits.created_at<=excluded.completed_at`,
-      [permitId, tenantId, now, this.environmentId, scope, now]
+      `INSERT INTO control_backup_boundaries (
+         boundary_id, environment_id, tenant_id, boundary_kind, scope, state,
+         boundary_clock, resource_id, completed_at, created_at, updated_at
+       )
+       VALUES (?, ?, ?, 'mutation_permit', ?, 'completed', ?, ?, ?, ?, ?)
+       ON CONFLICT(boundary_id) DO UPDATE SET
+         state = 'completed',
+         completed_at = COALESCE(control_backup_boundaries.completed_at, excluded.completed_at),
+         updated_at = excluded.updated_at
+       WHERE control_backup_boundaries.boundary_kind = 'mutation_permit'
+         AND control_backup_boundaries.tenant_id = excluded.tenant_id
+         AND control_backup_boundaries.environment_id = excluded.environment_id
+         AND control_backup_boundaries.scope = excluded.scope
+         AND control_backup_boundaries.created_at <= excluded.completed_at`,
+      [permitBoundaryId, this.environmentId, tenantId, scope, now, permitId, now, now, now]
     );
-    // A writer that lost the reply of its acquisition closes the permit it could not see. When the
-    // acquisition is still on its way, this closed record makes it find the permit already
-    // completed, so it cannot open a permit no writer will ever close.
     await this.database.execute(
-      `INSERT INTO tenant_backup_mutation_permits(id,tenant_id,created_at,completed_at,environment_id,scope)
-       VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`,
-      [permitId, tenantId, now, now, this.environmentId, scope]
+      `INSERT INTO control_backup_boundaries (
+         boundary_id, environment_id, tenant_id, boundary_kind, scope, state,
+         boundary_clock, resource_id, completed_at, created_at, updated_at
+       )
+       VALUES (?, ?, ?, 'mutation_permit', ?, 'completed', ?, ?, ?, ?, ?)
+       ON CONFLICT(boundary_id) DO NOTHING`,
+      [permitBoundaryId, this.environmentId, tenantId, scope, now, permitId, now, now, now]
     );
   }
 
@@ -172,22 +218,45 @@ export class TenantBackupMutationAdmission {
     validate(input.now, input.id, input.tenantId, input.operationId);
     if (!/^[a-f0-9]{64}$/.test(input.inventoryDigest))
       throw new Error('backup_mutation_admission_input');
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
     await this.database.execute(
-      `UPDATE tenant_backup_mutation_boundaries SET state='aborted' WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held') AND deadline_at<=${sqliteBoundaryClockParameter(this.databaseClock)}`,
-      [input.tenantId, this.environmentId, input.now]
+      `UPDATE control_backup_boundaries
+          SET state = 'aborted', updated_at = ?
+        WHERE boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND state IN ('draining', 'held')
+          AND deadline_at <= ${clock}`,
+      [input.now, input.tenantId, this.environmentId, input.now]
     );
-    // The boundary id is deterministic, so a retry after a failed admission meets its own aborted
-    // row. Re-arm it only if it was never held (no participant can have started a snapshot under
-    // it) and the tenant has no other active boundary.
     await this.database.execute(
-      `UPDATE tenant_backup_mutation_boundaries SET state='draining',created_at=?,deadline_at=?
-       WHERE id=? AND tenant_id=? AND operation_id=? AND inventory_digest=? AND environment_id=?
-       AND state='aborted' AND held_at IS NULL AND released_at IS NULL
-       AND NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
-         WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held'))`,
+      `UPDATE control_backup_boundaries
+          SET state = 'draining',
+              boundary_clock = ?,
+              created_at = ?,
+              deadline_at = ?,
+              updated_at = ?
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND environment_id = ?
+          AND state = 'aborted'
+          AND held_at IS NULL
+          AND released_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM control_backup_boundaries
+             WHERE boundary_kind = 'mutation_boundary'
+               AND tenant_id = ?
+               AND environment_id = ?
+               AND state IN ('draining', 'held')
+          )`,
       [
         input.now,
+        input.now,
         input.now + TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
+        input.now,
         input.id,
         input.tenantId,
         input.operationId,
@@ -198,24 +267,46 @@ export class TenantBackupMutationAdmission {
       ]
     );
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_mutation_boundaries(id,tenant_id,operation_id,inventory_digest,state,created_at,deadline_at,environment_id)
-       SELECT ?,?,?,?,'draining',?,?,? WHERE NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_boundaries
-         WHERE tenant_id=? AND environment_id=? AND state IN ('draining','held')) ON CONFLICT(id) DO NOTHING RETURNING id`,
+      `INSERT INTO control_backup_boundaries (
+         boundary_id, environment_id, tenant_id, boundary_kind, state,
+         boundary_clock, operation_id, inventory_digest, created_at, deadline_at, updated_at
+       )
+       SELECT ?, ?, ?, 'mutation_boundary', 'draining', ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM control_backup_boundaries
+           WHERE boundary_kind = 'mutation_boundary'
+             AND tenant_id = ?
+             AND environment_id = ?
+             AND state IN ('draining', 'held')
+        )
+       ON CONFLICT(boundary_id) DO NOTHING
+       RETURNING boundary_id AS id`,
       [
         input.id,
+        this.environmentId,
         input.tenantId,
+        input.now,
         input.operationId,
         input.inventoryDigest,
         input.now,
         input.now + TENANT_BACKUP_BOUNDARY_DEADLINE_MS,
-        this.environmentId,
+        input.now,
         input.tenantId,
         this.environmentId,
       ]
     );
     return this.database.queryOne<TenantMutationBoundary>(
-      `SELECT * FROM tenant_backup_mutation_boundaries WHERE id=? AND tenant_id=? AND operation_id=? AND inventory_digest=? AND environment_id=?
-       AND state IN ('draining','held') AND created_at<=? AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}`,
+      `SELECT ${SELECT_MUTATION_BOUNDARY_COLUMNS_SQL}
+         FROM control_backup_boundaries
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND operation_id = ?
+          AND inventory_digest = ?
+          AND environment_id = ?
+          AND state IN ('draining', 'held')
+          AND created_at <= ?
+          AND deadline_at > ${clock}`,
       [
         input.id,
         input.tenantId,
@@ -235,16 +326,33 @@ export class TenantBackupMutationAdmission {
     now: number
   ): Promise<TenantMutationBoundary | null> {
     validate(now, tenantId, boundaryId);
+    const clock = sqliteBoundaryClockParameter(this.databaseClock);
     return this.database.queryOne<TenantMutationBoundary>(
-      `UPDATE tenant_backup_mutation_boundaries SET state='held',
-         held_at=CASE WHEN state='draining' THEN ${sqliteBoundaryClockParameter(this.databaseClock)} ELSE held_at END
-       WHERE id=? AND tenant_id=? AND environment_id=?
-       AND state IN ('draining','held') AND (state='draining' OR held_at IS NOT NULL)
-       AND created_at<=? AND deadline_at>${sqliteBoundaryClockParameter(this.databaseClock)}
-       AND NOT EXISTS (SELECT 1 FROM tenant_backup_mutation_permits WHERE ((environment_id=? AND (tenant_id=? OR scope='environment')) OR (?!='legacy' AND environment_id='legacy')) AND completed_at IS NULL
-         ${this.strictIncompletePermits ? '' : `AND created_at>${sqliteBoundaryClockParameter(this.databaseClock)}-${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}`})
-       RETURNING *`,
+      `UPDATE control_backup_boundaries
+          SET state = 'held',
+              held_at = CASE WHEN state = 'draining' THEN ${clock} ELSE held_at END,
+              updated_at = ?
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND state IN ('draining', 'held')
+          AND (state = 'draining' OR held_at IS NOT NULL)
+          AND created_at <= ?
+          AND deadline_at > ${clock}
+          AND NOT EXISTS (
+            SELECT 1 FROM control_backup_boundaries
+             WHERE boundary_kind = 'mutation_permit'
+               AND (
+                 (environment_id = ? AND (tenant_id = ? OR scope = 'environment'))
+                 OR (? != 'legacy' AND environment_id = 'legacy')
+               )
+               AND completed_at IS NULL
+               ${this.strictIncompletePermits ? '' : `AND created_at > ${clock} - ${TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS}`}
+          )
+       RETURNING ${SELECT_MUTATION_BOUNDARY_COLUMNS_SQL}`,
       [
+        now,
         now,
         boundaryId,
         tenantId,
@@ -262,8 +370,15 @@ export class TenantBackupMutationAdmission {
   async abort(tenantId: string, boundaryId: string, now: number): Promise<void> {
     validate(now, tenantId, boundaryId);
     await this.database.execute(
-      `UPDATE tenant_backup_mutation_boundaries SET state='aborted' WHERE id=? AND tenant_id=? AND environment_id=? AND state IN ('draining','held') AND created_at<=?`,
-      [boundaryId, tenantId, this.environmentId, now]
+      `UPDATE control_backup_boundaries
+          SET state = 'aborted', updated_at = ?
+        WHERE boundary_id = ?
+          AND boundary_kind = 'mutation_boundary'
+          AND tenant_id = ?
+          AND environment_id = ?
+          AND state IN ('draining', 'held')
+          AND created_at <= ?`,
+      [now, boundaryId, tenantId, this.environmentId, now]
     );
   }
 }

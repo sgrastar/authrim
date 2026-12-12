@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TENANT_DATASET_ROW_PARTITIONS } from '../dataset-registry.js';
 import type { PlannedInstalledSqliteDataset } from '../installed-sqlite-datasets.js';
 import {
   PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS,
@@ -19,39 +20,44 @@ const nil = ['null', null] as const;
 const restoreHold = () => ({ write: vi.fn(), verify: vi.fn() });
 
 function planned(): PlannedInstalledSqliteDataset[] {
-  return PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map((registration, ordinal) => ({
-    ordinal,
-    firstOrdinal: 0,
-    resourceId: `${registration.family}-db`,
-    family: registration.family,
-    table: registration.table,
-    dataset: structuredClone(registration.dataset),
-    ...(registration.partitions ? { partitions: [...registration.partitions] } : {}),
-    capture: {
+  return PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map((registration, ordinal) => {
+    const partitionRule = TENANT_DATASET_ROW_PARTITIONS.find(
+      (entry) => entry.family === registration.family && entry.table === registration.table
+    );
+    const partitionColumn = partitionRule?.column ?? 'resource_type';
+    const seedTimestampTables = ['admin_policies', 'admin_roles', 'admin_user_attributes'];
+    const baseColumns = seedTimestampTables.includes(registration.table)
+      ? ['id', 'tenant_id', 'created_at', 'updated_at']
+      : ['id', 'tenant_id'];
+    return {
+      ordinal,
+      firstOrdinal: 0,
+      resourceId: `${registration.family}-db`,
+      family: registration.family,
       table: registration.table,
-      columns: registration.partitions
-        ? ['id', 'tenant_id', 'resource_type']
-        : ['admin_attributes', 'admin_rebac_definitions', 'admin_roles'].includes(
-              registration.table
-            )
-          ? ['id', 'tenant_id', 'created_at', 'updated_at']
-          : ['id', 'tenant_id'],
-      primaryKey: ['id'],
-      uniqueKeys: [],
-      tenantColumn: 'tenant_id',
-      ...(registration.partitions
-        ? {
-            rowPartition: {
-              column: 'resource_type',
-              values: PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.filter(
-                (candidate) =>
-                  candidate.family === registration.family && candidate.table === registration.table
-              ).flatMap((candidate) => candidate.partitions ?? []),
-            },
-          }
-        : {}),
-    },
-  }));
+      dataset: structuredClone(registration.dataset),
+      ...(registration.partitions ? { partitions: [...registration.partitions] } : {}),
+      capture: {
+        table: registration.table,
+        columns: registration.partitions ? [...baseColumns, partitionColumn] : baseColumns,
+        primaryKey: ['id'],
+        uniqueKeys: [],
+        tenantColumn: 'tenant_id',
+        ...(registration.partitions
+          ? {
+              rowPartition: {
+                column: partitionColumn,
+                values: PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.filter(
+                  (candidate) =>
+                    candidate.family === registration.family &&
+                    candidate.table === registration.table
+                ).flatMap((candidate) => candidate.partitions ?? []),
+              },
+            }
+          : {}),
+      },
+    };
+  });
 }
 
 const identity = {
@@ -84,16 +90,15 @@ describe('Phase 8 SQL references', () => {
       policies.find(({ dataset }) => dataset.id === 'core.contact_points')?.restoreAfter
     ).toEqual(['core.identity_accounts', 'core.identity_subjects']);
     expect(
-      policies.find(({ dataset }) => dataset.id === 'core.attribute_verifications')
-        ?.restoreOverrides
+      policies.find(({ dataset }) => dataset.id === 'core.subject_verifications')?.restoreOverrides
     ).toEqual({ vp_request_id: nil });
     expect(
       policies.find(({ dataset }) => dataset.id === 'admin.admin_users')?.restoreDisposition
     ).toBe('reference_only');
     for (const datasetId of [
-      'admin.admin_attributes',
-      'admin.admin_rebac_definitions',
+      'admin.admin_policies',
       'admin.admin_roles',
+      'admin.admin_user_attributes.definitions',
     ]) {
       const policy = policies.find(({ dataset }) => dataset.id === datasetId);
       expect(policy?.verificationIgnoredColumns, datasetId).toEqual(['created_at', 'updated_at']);
@@ -115,27 +120,14 @@ describe('Phase 8 SQL references', () => {
         datasetId
       ).toBe(true);
     }
-    for (const datasetId of [
-      'core.oauth_clients',
-      'core.service_group_inputs',
-      'core.web_origin_registry',
-      'pii.service_group_inputs',
-    ]) {
+    for (const datasetId of ['core.oauth_clients', 'core.web_origin_registry']) {
       expect(
         policies.find(({ dataset }) => dataset.id === datasetId)?.restoreAllowsAdditionalRows,
         datasetId
       ).toBe(true);
     }
-    for (const datasetId of ['core.service_group_inputs', 'pii.service_group_inputs']) {
-      const policy = policies.find(({ dataset }) => dataset.id === datasetId);
-      expect(policy?.restoreDisposition, datasetId).toBe('reference_only');
-      expect(policy?.verificationIgnoredColumns, datasetId).toBeUndefined();
-      expect(policy?.restoreOverrides, datasetId).toBeUndefined();
-      expect(policy?.restoreIdentityOverrides, datasetId).toBeUndefined();
-      expect(policy?.restoreTenantKey, datasetId).toBeUndefined();
-    }
     expect(
-      policies.find(({ dataset }) => dataset.id === 'core.branding_settings')
+      policies.find(({ dataset }) => dataset.id === 'core.webhook_configs')
         ?.restoreAllowsAdditionalRows
     ).toBeUndefined();
     expect(
@@ -148,24 +140,27 @@ describe('Phase 8 SQL references', () => {
 
   it('pins the target tenant key for datasets owned through a parent table', () => {
     const plan = planned();
-    const registry = plan.find(({ dataset }) => dataset.id === 'admin.logging_export_jobs')!;
-    registry.capture = {
-      table: 'logging_export_jobs',
-      columns: ['id', 'tenant_key'],
-      primaryKey: ['id'],
+    const parentEntry = plan.find(({ dataset }) => dataset.id === 'admin.agent_execution_plans')!;
+    parentEntry.capture = {
+      table: 'agent_execution_plans',
+      columns: ['id', 'version', 'tenant_key'],
+      primaryKey: ['id', 'version'],
       uniqueKeys: [],
       tenantColumn: 'tenant_key',
       tenantIdentity: 'tenantKey',
     };
-    const versions = plan.find(
-      ({ dataset }) => dataset.id === 'admin.logging_message_export_builds'
+    const childEntry = plan.find(
+      ({ dataset }) => dataset.id === 'admin.agent_bulk_tenant_executions'
     )!;
-    versions.capture = {
-      table: 'logging_message_export_builds',
-      columns: ['export_job_id', 'version'],
-      primaryKey: ['export_job_id', 'version'],
+    childEntry.capture = {
+      table: 'agent_bulk_tenant_executions',
+      columns: ['id', 'bulk_plan_id', 'bulk_plan_version'],
+      primaryKey: ['id'],
       uniqueKeys: [],
-      parent: { childColumns: ['export_job_id'], schema: structuredClone(registry.capture) },
+      parent: {
+        childColumns: ['bulk_plan_id', 'bulk_plan_version'],
+        schema: structuredClone(parentEntry.capture),
+      },
     };
     const policy = createPhase8SqliteInspectionPolicies(plan, {
       tenantKey: 'tenant-key-a',
@@ -174,7 +169,7 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
       resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'admin.logging_message_export_builds');
+    }).find(({ dataset }) => dataset.id === 'admin.agent_bulk_tenant_executions');
     expect(policy).toMatchObject({
       tenantKey: PORTABLE_TENANT_KEY,
       restoreTenantKey: 'tenant-key-a',
@@ -189,7 +184,7 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
       resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'admin.admin_rebac_definitions')!;
+    }).find(({ dataset }) => dataset.id === 'admin.admin_policies')!;
     const manifest: TenantBundleManifest = {
       formatVersion: 1,
       bundleId: 'a'.repeat(32),
@@ -213,21 +208,27 @@ describe('Phase 8 SQL references', () => {
   it('preserves destination runtime registry generations and signed routing metadata', () => {
     const plan = planned();
     const runtimeRegistry = plan.find(
-      ({ dataset }) => dataset.id === 'admin.tenant_runtime_cache_generations'
+      ({ dataset }) => dataset.id === 'admin.admin_coordination_state.tenant_state'
     )!;
     runtimeRegistry.capture = {
-      table: 'tenant_runtime_cache_generations',
+      table: 'admin_coordination_state',
       columns: [
-        'tenant_id',
-        'cache_namespace',
-        'generation',
+        'scope_id',
+        'namespace',
+        'state_key',
+        'epoch_or_version',
+        'correlation_id',
+        'value_json',
+        'lease_owner',
         'updated_at',
-        'updated_by',
-        'metadata_json',
       ],
-      primaryKey: ['tenant_id', 'cache_namespace'],
+      primaryKey: ['scope_id', 'namespace', 'state_key'],
       uniqueKeys: [],
-      tenantColumn: 'tenant_id',
+      tenantColumn: 'scope_id',
+      rowPartition: {
+        column: 'namespace',
+        values: ['runtime_cache_generation', 'operational_notification'],
+      },
     };
     const policy = createPhase8SqliteInspectionPolicies(plan, {
       tenantKey: 'tenant-key-a',
@@ -236,63 +237,24 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
       resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'admin.tenant_runtime_cache_generations');
+    }).find(({ dataset }) => dataset.id === 'admin.admin_coordination_state.tenant_state');
     expect(policy).toMatchObject({
       restoreReplacesInstalledSeedRows: true,
-      restorePreservedSeedColumns: ['generation', 'updated_at', 'updated_by', 'metadata_json'],
-      verificationIgnoredColumns: ['generation', 'updated_at', 'updated_by', 'metadata_json'],
+      restorePreservedSeedColumns: [
+        'epoch_or_version',
+        'correlation_id',
+        'value_json',
+        'lease_owner',
+        'updated_at',
+      ],
+      verificationIgnoredColumns: [
+        'epoch_or_version',
+        'correlation_id',
+        'value_json',
+        'lease_owner',
+        'updated_at',
+      ],
     });
-  });
-
-  it('treats trigger-maintained service group inputs as valid reference-only datasets', async () => {
-    const plan = planned();
-    for (const datasetId of ['core.service_group_inputs', 'pii.service_group_inputs']) {
-      const entry = plan.find(({ dataset }) => dataset.id === datasetId)!;
-      entry.capture = {
-        table: 'service_group_inputs',
-        columns: ['tenant_id', 'user_id', 'revision'],
-        primaryKey: ['tenant_id', 'user_id'],
-        uniqueKeys: [],
-        tenantColumn: 'tenant_id',
-      };
-    }
-    const policies = createPhase8SqliteInspectionPolicies(plan, {
-      tenantKey: 'tenant-key-a',
-      validateAdminEnvelope: vi.fn(),
-      validatePhase8Envelope: vi.fn(),
-      resolveAdminReference: vi.fn(async (_context, source) => `target-${source}`),
-      resolvePluginReference: vi.fn(async (_context, _source, plugin) => `target-${plugin}`),
-      restoreHold: restoreHold(),
-    });
-    for (const datasetId of ['core.service_group_inputs', 'pii.service_group_inputs']) {
-      const policy = policies.find(({ dataset }) => dataset.id === datasetId)!;
-      const manifest: TenantBundleManifest = {
-        formatVersion: 1,
-        bundleId: 'a'.repeat(32),
-        source: { tenantId: 'default', issuer: 'https://issuer.example', productVersion: '0.4.2' },
-        selection: {
-          settings: true,
-          users: true,
-          admin: true,
-          artifacts: true,
-          logs: { audit: true, other: true, sensitive: true, period: 'all' },
-        },
-        snapshotId: 'snapshot-a',
-        boundaryUnixMs: 100,
-        inventoryDigestSha256: 'b'.repeat(64),
-        datasets: [policy.dataset],
-      };
-      const inspector = await createSqliteDatasetInspectorFactory(policy)(policy.dataset, manifest);
-      const result = await inspector.chunk(
-        new TextEncoder().encode(
-          '{"tenant_id":["text","default"],"user_id":["text","user-a"],"revision":["integer","4"]}\n'
-        ),
-        0
-      );
-      expect(result.records).toHaveLength(1);
-      await inspector.finish();
-      await inspector.dispose();
-    }
   });
 
   it('rekeys tenant metadata and tenant-key primary keys only after portable inspection', () => {
@@ -305,7 +267,7 @@ describe('Phase 8 SQL references', () => {
       uniqueKeys: [['tenant_key']],
       tenantColumn: 'id',
     };
-    const index = plan.find(({ dataset }) => dataset.id === 'core.log_chunk_record_index')!;
+    const index = plan.find(({ dataset }) => dataset.id === 'admin.log_chunk_record_index')!;
     index.capture = {
       table: 'log_chunk_record_index',
       columns: ['tenant_key', 'log_type', 'plane', 'record_id'],
@@ -326,7 +288,7 @@ describe('Phase 8 SQL references', () => {
       restoreOverrides: { tenant_key: text('target-key') },
     });
     expect(
-      policies.find(({ dataset }) => dataset.id === 'core.log_chunk_record_index')
+      policies.find(({ dataset }) => dataset.id === 'admin.log_chunk_record_index')
     ).toMatchObject({
       tenantKey: PORTABLE_TENANT_KEY,
       restoreTenantKey: 'target-key',
@@ -358,21 +320,22 @@ describe('Phase 8 SQL references', () => {
   });
 
   it('preserves historical choices without requiring a current Mapping Set or client', () => {
-    const datasetId = 'admin.identity_mapping_level_history';
+    const datasetId = 'admin.admin_config_history.settings';
     expect(
       inspectPhase8SqliteReferences(
         datasetId,
         {
           id: text('history-a'),
           tenant_id: text('tenant-a'),
-          tier: text('client'),
+          resource_type: text('identity_mapping_level'),
+          tier_or_scope: text('client'),
           client_id: text('deleted-client'),
           actor_id: text('deleted-admin'),
           before_json: text(JSON.stringify({ setId: 'deleted-set' })),
           after_json: text(JSON.stringify({ setId: 'different-deleted-set' })),
           status: text('committed'),
         },
-        { ...identity, module: 'logs', collection: datasetId }
+        { ...identity, module: 'integrations', collection: datasetId }
       )
     ).toEqual([]);
     expect(phase8SqliteRestoreDependencies(datasetId)).toEqual([]);
@@ -391,15 +354,14 @@ describe('Phase 8 SQL references', () => {
     ]);
     expect(
       inspectPhase8SqliteReferences(
-        'core.plugin_account_metadata_audit',
+        'admin.agent_bulk_tenant_executions',
         {
-          tenant_id: text('tenant-a'),
-          plugin_installation_id: text('plugin-a'),
-          operation_id: text('operation-a'),
+          bulk_plan_id: text('plan-a'),
+          bulk_plan_version: ['integer', '2'],
         },
-        { ...identity, collection: 'core.plugin_account_metadata_audit' }
+        { ...identity, collection: 'admin.agent_bulk_tenant_executions' }
       )[0]?.to.id
-    ).toBe(JSON.stringify([text('tenant-a'), text('plugin-a'), text('operation-a')]));
+    ).toBe(JSON.stringify([text('plan-a'), ['integer', '2']]));
   });
 
   it('maps operational Admin principals while preserving typed non-Admin subjects', async () => {
@@ -443,13 +405,16 @@ describe('Phase 8 SQL references', () => {
 
     expect(
       inspectPhase8SqliteReferences(
-        'admin.approval_request_approvals',
+        'admin.approval_requests',
         {
-          approval_request_id: text('request-a'),
-          subject_type: text('end_user'),
-          subject_id: text('user-a'),
+          detail_object_catalog_id: nil,
+          requester_subject_type: text('end_user'),
+          requester_subject_id: text('user-a'),
+          approvals_json: text(
+            JSON.stringify([{ id: 'ap-1', subject_type: 'end_user', subject_id: 'user-b' }])
+          ),
         },
-        { ...identity, module: 'admin-auth', collection: 'admin.approval_request_approvals' }
+        { ...identity, module: 'admin', collection: 'admin.approval_requests' }
       ).filter(({ to }) => to.collection === 'admin.admin_users')
     ).toEqual([]);
   });
@@ -466,11 +431,7 @@ describe('Phase 8 SQL references', () => {
       resolvePluginReference,
       restoreHold: restoreHold(),
     });
-    for (const datasetId of [
-      'core.plugin_account_metadata',
-      'core.plugin_account_metadata_mutations',
-      'core.plugin_account_metadata_audit',
-    ]) {
+    for (const datasetId of ['core.plugin_account_metadata']) {
       const policy = policies.find(({ dataset }) => dataset.id === datasetId);
       const transformed = await policy?.restoreTransform?.transform(
         {} as never,
@@ -485,15 +446,15 @@ describe('Phase 8 SQL references', () => {
         text('target-example-plugin')
       );
     }
-    expect(resolvePluginReference).toHaveBeenCalledTimes(3);
+    expect(resolvePluginReference).toHaveBeenCalledTimes(1);
   });
 
   it('matches SQLite nullable-FK semantics and rejects malformed typed fields', () => {
     expect(
       inspectPhase8SqliteReferences(
-        'pii.identity_identifier_replacement_operations',
-        { challenge_id: nil },
-        { ...identity, collection: 'pii.identity_identifier_replacement_operations' }
+        'core.identity_accounts',
+        { primary_subject_id: nil },
+        { ...identity, collection: 'core.identity_accounts' }
       )
     ).toEqual([]);
     expect(() =>
@@ -514,16 +475,10 @@ describe('Phase 8 SQL references', () => {
       resolveAdminReference: vi.fn(async (_context, source) => source),
       resolvePluginReference: vi.fn(async (_context, source) => source),
       restoreHold: restoreHold(),
-    }).find(({ dataset }) => dataset.id === 'pii.identity_identifier_replacement_challenges');
+    }).find(({ dataset }) => dataset.id === 'pii.pii_identity_operations');
     expect(policy).toBeDefined();
-    await policy!.inspectRow(
-      {},
-      { ...identity, collection: 'pii.identity_identifier_replacement_challenges' }
-    );
-    expect(validatePhase8Envelope).toHaveBeenCalledWith(
-      'pii.identity_identifier_replacement_challenges',
-      {}
-    );
+    await policy!.inspectRow({}, { ...identity, collection: 'pii.pii_identity_operations' });
+    expect(validatePhase8Envelope).toHaveBeenCalledWith('pii.pii_identity_operations', {});
   });
 
   it('pins every generated dependency target to the cumulative installed registry', () => {

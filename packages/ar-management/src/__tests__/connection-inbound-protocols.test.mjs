@@ -585,10 +585,21 @@ describe('saved connection-v1 mappings at signed protocol receiver boundaries', 
             "UPDATE upstream_providers SET provider_quirks=json_set(provider_quirks, '$.inboundIdentityMapping', json('{}')) WHERE id='op'"
           )
           .run();
-      if (failure === 'inactive')
-        t.db.prepare("UPDATE field_mapping_activations SET lifecycle_state='inactive'").run();
+      if (failure === 'inactive') {
+        for (const row of t.db
+          .prepare('SELECT id, activations_json FROM field_mapping_sets')
+          .all()) {
+          const activations = JSON.parse(row.activations_json).map((act) => ({
+            ...act,
+            lifecycle_state: 'inactive',
+          }));
+          t.db
+            .prepare('UPDATE field_mapping_sets SET activations_json=? WHERE id=?')
+            .run(JSON.stringify(activations), row.id);
+        }
+      }
       if (failure === 'wrong-tenant')
-        t.db.prepare("UPDATE field_mapping_activations SET tenant_id='other-tenant'").run();
+        t.db.prepare("UPDATE field_mapping_sets SET tenant_id='other-tenant'").run();
       const other = failure === 'invalid-signature' ? await generateKeyPair('RS256') : t.keys;
       const response = await oidcCallback(t, {}, other.privateKey);
       expect(response.status).toBe(302);
@@ -673,10 +684,21 @@ describe('saved connection-v1 mappings at signed protocol receiver boundaries', 
       const t = await fixture('idp');
       let xml = signedSAML(t);
       if (failure === 'invalid-signature') xml = xml.replace('signed-nameid', 'tampered-nameid');
-      if (failure === 'inactive')
-        t.db.prepare("UPDATE field_mapping_activations SET lifecycle_state='inactive'").run();
+      if (failure === 'inactive') {
+        for (const row of t.db
+          .prepare('SELECT id, activations_json FROM field_mapping_sets')
+          .all()) {
+          const activations = JSON.parse(row.activations_json).map((act) => ({
+            ...act,
+            lifecycle_state: 'inactive',
+          }));
+          t.db
+            .prepare('UPDATE field_mapping_sets SET activations_json=? WHERE id=?')
+            .run(JSON.stringify(activations), row.id);
+        }
+      }
       if (failure === 'wrong-tenant')
-        t.db.prepare("UPDATE field_mapping_activations SET tenant_id='other-tenant'").run();
+        t.db.prepare("UPDATE field_mapping_sets SET tenant_id='other-tenant'").run();
       const response = await t.call('POST', '/protocol/saml', { xml });
       expect(response.status).toBeGreaterThanOrEqual(400);
       expect(seams.provisionSAML).not.toHaveBeenCalled();

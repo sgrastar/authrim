@@ -185,6 +185,9 @@ function personRows(): Record<string, readonly PortableSqliteRow[]> {
         subject_type: t('person'),
         lifecycle_state: t('active'),
         primary_account_id: t('account:alice'),
+        profile_json: t('{}'),
+        provenance_json: t('{}'),
+        version: i(1),
         created_at: i(now),
         updated_at: i(now),
       }),
@@ -195,28 +198,17 @@ function personRows(): Record<string, readonly PortableSqliteRow[]> {
         tenant_id: t('tenant-a'),
         account_type: t('user'),
         lifecycle_state: t('active'),
-        legacy_user_id: t('alice'),
+        user_id: t('alice'),
         primary_subject_id: t('subject-a'),
         directory_publication_state: t('active'),
         account_route_generation: i(7),
         registration_state: t('registered'),
-        created_at: i(now),
-        updated_at: i(now),
-      }),
-    ],
-    'core.users_core': [
-      row('core.users_core', {
-        id: t('alice'),
-        tenant_id: t('tenant-a'),
         email_verified: i(1),
         phone_number_verified: i(0),
-        is_active: i(1),
-        user_type: t('end_user'),
-        pii_partition: t('default'),
-        pii_status: t('pending'),
-        email_domain_hash_version: i(1),
-        status: t('active'),
-        lifecycle_state: t('active'),
+        legal_hold_active: i(0),
+        pii_field_keys_json: t('[]'),
+        custom_fields_json: t('{}'),
+        version: i(1),
         created_at: i(now),
         updated_at: i(now),
       }),
@@ -231,17 +223,6 @@ function personRows(): Record<string, readonly PortableSqliteRow[]> {
         counter: i(5),
         created_at: i(now),
         rp_id: t('idp.example.test'),
-      }),
-    ],
-    'core.profiles': [
-      row('core.profiles', {
-        id: t('profile-a'),
-        tenant_id: t('tenant-a'),
-        subject_id: t('subject-a'),
-        profile_type: t('person'),
-        lifecycle_state: t('active'),
-        created_at: i(now),
-        updated_at: i(now),
       }),
     ],
     'core.contact_points': [
@@ -624,7 +605,7 @@ run(
         tenant_id: t('tenant-a'),
         account_type: t('human'),
         lifecycle_state: t('active'),
-        legacy_user_id: t('alice'),
+        user_id: t('alice'),
         created_at: i(now),
         updated_at: i(now),
         directory_publication_state: t('active'),
@@ -671,27 +652,18 @@ run(
 run('converts D1 JSON text to PII JSONB and keeps its target separate from Core', async () => {
   await withFamilyDatabase('pii', async (connectionString, client) => {
     const source = backup('pii', {
-      'pii.users_pii': [
-        row('pii.users_pii', {
-          id: t('alice'),
+      'pii.account_pii_records': [
+        row('pii.account_pii_records', {
           tenant_id: t('tenant-a'),
-          pii_class: t('PROFILE'),
-          email: t('alice@example.test'),
-          custom_attributes_json: t('{"z":1,"a":true}'),
-          created_at: i(now),
-          updated_at: i(now),
-        }),
-      ],
-      'pii.identity_sensitive_values': [
-        row('pii.identity_sensitive_values', {
-          id: t('sensitive-a'),
-          tenant_id: t('tenant-a'),
-          owner_type: t('user'),
-          owner_id: t('alice'),
-          value_key: t('name'),
-          value_json: t('{"given":"Alice"}'),
-          classification: t('sensitive'),
+          account_id: t('account:alice'),
+          user_id: t('alice'),
+          subject_id: t('subject:alice'),
           lifecycle_state: t('active'),
+          email: t('alice@example.test'),
+          display_name: t('Alice'),
+          claims_json: t('{}'),
+          custom_attributes_json: t('{"z":1,"a":true}'),
+          version: i(1),
           created_at: i(now),
           updated_at: i(now),
         }),
@@ -705,13 +677,17 @@ run('converts D1 JSON text to PII JSONB and keeps its target separate from Core'
       targetId,
       connectionString,
     });
-    expect(receipt.tables.find((entry) => entry.datasetId === 'pii.users_pii')?.rowCount).toBe(1);
     expect(
-      (
-        await client.query<{ custom_attributes_json: unknown }>(
-          "SELECT custom_attributes_json FROM users_pii WHERE id='alice'"
-        )
-      ).rows[0].custom_attributes_json
+      receipt.tables.find((entry) => entry.datasetId === 'pii.account_pii_records')?.rowCount
+    ).toBe(1);
+    expect(
+      JSON.parse(
+        (
+          await client.query<{ custom_attributes_json: string }>(
+            "SELECT custom_attributes_json FROM account_pii_records WHERE user_id='alice'"
+          )
+        ).rows[0].custom_attributes_json
+      )
     ).toEqual({ a: true, z: 1 });
     expect(await readPostgresFamilyStagingReceipt({ connectionString, targetId })).toEqual(receipt);
     expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(receipt);
@@ -796,13 +772,9 @@ async function actualSource(family: 'core' | 'pii', tenantId = 'tenant-a') {
           VALUES ('request-a','${tenantId}','operator-a','POST','/users','key-a','${'b'.repeat(64)}',201,'{"id":"alice"}',${now},${now + 1000});`);
     } else {
       db.prepare(
-        `INSERT INTO users_pii (id,tenant_id,email,custom_attributes_json,created_at,updated_at)
-        VALUES ('alice',?,'alice@example.test','{"precise":9007199254740993}',?,?)`
-      ).run(tenantId, BigInt(now), BigInt(now));
-      db.prepare(
-        `INSERT INTO identity_sensitive_values
-        (id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at)
-        VALUES ('value-a',?,'user','alice','name','{"precise":9007199254740993}',?,?)`
+        `INSERT INTO account_pii_records
+        (tenant_id,account_id,user_id,subject_id,lifecycle_state,email,display_name,claims_json,custom_attributes_json,version,created_at,updated_at)
+        VALUES (?,'account:alice','alice','subject:alice','active','alice@example.test','Alice','{}','{"precise":9007199254740993}',1,?,?)`
       ).run(tenantId, BigInt(now), BigInt(now));
     }
     const rows: Record<string, PortableSqliteRow[]> = {};
@@ -976,12 +948,12 @@ run(
       expect(
         (
           await client.query<Record<string, unknown>>(
-            `SELECT custom_attributes_json->>'precise' AS value FROM users_pii`
+            `SELECT (custom_attributes_json::jsonb)->>'precise' AS value FROM account_pii_records`
           )
         ).rows[0].value
       ).toBe('9007199254740993');
       await client.query<Record<string, unknown>>(
-        `UPDATE users_pii SET custom_attributes_json='{"precise":9007199254740992}'`
+        `UPDATE account_pii_records SET custom_attributes_json='{"precise":9007199254740992}'`
       );
       await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
         'aws_postgres_restore_invalid'
@@ -1365,8 +1337,8 @@ it.each([
 
 run('rejects duplicate JSON keys instead of changing their SQLite interpretation', async () => {
   const source = await actualSource('pii');
-  source.rows['pii.users_pii'][0] = {
-    ...source.rows['pii.users_pii'][0],
+  source.rows['pii.account_pii_records'][0] = {
+    ...source.rows['pii.account_pii_records'][0],
     custom_attributes_json: t('{"role":"user","role":"admin"}'),
   };
   await withFamilyDatabase('pii', async (connectionString, client) => {
@@ -1380,7 +1352,11 @@ run('rejects duplicate JSON keys instead of changing their SQLite interpretation
       })
     ).rejects.toThrow('aws_postgres_restore_invalid');
     expect(
-      (await client.query<{ n: number }>('SELECT count(*)::int AS n FROM users_pii')).rows[0].n
+      (
+        await client.query<{ n: number }>(
+          'SELECT count(*)::int AS n FROM account_pii_records'
+        )
+      ).rows[0].n
     ).toBe(0);
   });
 });

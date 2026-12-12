@@ -143,9 +143,21 @@ async function signCredentialProfileContract(
     .replace(/=+$/u, '');
 }
 
+const PROFILE_SELECT = `id, tenant_id, profile_key, display_name, description, lifecycle_state,
+  active_version_id AS current_published_version_id, created_at, updated_at`;
+
+const VERSION_SELECT = `id, tenant_id, profile_id AS credential_profile_id, version_number,
+  lifecycle_state, credential_configuration_id, issuance_flow_id, issuance_flow_version_id,
+  verification_flow_id, verification_flow_version_id, issuance_mapping_set_id,
+  issuance_mapping_version_id, issuance_mapping_snapshot_hash, verification_mapping_set_id,
+  verification_mapping_version_id, verification_mapping_snapshot_hash,
+  schema_json AS claim_allowlist_json, offer_ttl_seconds, maximum_attribute_age_seconds,
+  transaction_code_required, schema_hash AS snapshot_hash, activated_at AS published_at,
+  created_at, updated_at`;
+
 async function loadProfile(c: AdminContext, id: string): Promise<ProfileRow | null> {
   return adminDb(c).queryOne<ProfileRow>(
-    'SELECT * FROM credential_profiles WHERE tenant_id = ? AND id = ?',
+    `SELECT ${PROFILE_SELECT} FROM mapping_profiles WHERE tenant_id = ? AND profile_kind = 'credential' AND id = ?`,
     [getTenantIdFromContext(c), id]
   );
 }
@@ -156,15 +168,15 @@ async function loadVersion(
   versionId: string
 ): Promise<VersionRow | null> {
   return adminDb(c).queryOne<VersionRow>(
-    `SELECT * FROM credential_profile_versions
-      WHERE tenant_id = ? AND credential_profile_id = ? AND id = ?`,
+    `SELECT ${VERSION_SELECT} FROM mapping_profile_versions
+      WHERE tenant_id = ? AND version_kind = 'credential_version' AND profile_id = ? AND id = ?`,
     [getTenantIdFromContext(c), profileId, versionId]
   );
 }
 
 export async function adminCredentialProfilesListHandler(c: AdminContext) {
   const rows = await adminDb(c).query<ProfileRow>(
-    'SELECT * FROM credential_profiles WHERE tenant_id = ? ORDER BY updated_at DESC',
+    `SELECT ${PROFILE_SELECT} FROM mapping_profiles WHERE tenant_id = ? AND profile_kind = 'credential' ORDER BY updated_at DESC`,
     [getTenantIdFromContext(c)]
   );
   return c.json({ credential_profiles: rows });
@@ -184,10 +196,10 @@ export async function adminCredentialProfileCreateHandler(c: AdminContext) {
     const id = crypto.randomUUID();
     const now = Math.floor(Date.now() / 1000);
     await adminDb(c).execute(
-      `INSERT INTO credential_profiles
-       (id, tenant_id, profile_key, display_name, description, lifecycle_state,
+      `INSERT INTO mapping_profiles
+       (id, tenant_id, profile_kind, profile_key, display_name, description, lifecycle_state,
         created_by, created_at, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?)`,
+       VALUES (?, ?, 'credential', ?, ?, ?, 'draft', ?, ?, ?, ?)`,
       [
         id,
         tenantId,
@@ -221,8 +233,8 @@ export async function adminCredentialProfileGetHandler(c: AdminContext) {
   const profile = await loadProfile(c, pathId(c, 'id'));
   if (!profile) return invalid(c, 'Credential profile was not found', 404);
   const versions = await adminDb(c).query<VersionRow>(
-    `SELECT * FROM credential_profile_versions
-      WHERE tenant_id = ? AND credential_profile_id = ? ORDER BY version_number DESC`,
+    `SELECT ${VERSION_SELECT} FROM mapping_profile_versions
+      WHERE tenant_id = ? AND version_kind = 'credential_version' AND profile_id = ? ORDER BY version_number DESC`,
     [profile.tenant_id, profile.id]
   );
   return c.json({ credential_profile: profile, versions });
@@ -244,9 +256,9 @@ export async function adminCredentialProfileUpdateHandler(c: AdminContext) {
     if (!displayName || displayName.length > 200) return invalid(c, 'display_name is invalid');
     const now = Math.floor(Date.now() / 1000);
     await adminDb(c).execute(
-      `UPDATE credential_profiles
+      `UPDATE mapping_profiles
           SET display_name = ?, description = ?, lifecycle_state = ?, updated_by = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND profile_kind = 'credential' AND id = ?`,
       [
         displayName,
         body.description === undefined
@@ -301,19 +313,19 @@ export async function adminCredentialProfileVersionCreateHandler(c: AdminContext
     if (!Number.isSafeInteger(maxAge) || maxAge < 60 || maxAge > 2592000)
       throw new Error('invalid_attribute_age');
     const latest = await adminDb(c).queryOne<{ max_version: number | null }>(
-      'SELECT MAX(version_number) AS max_version FROM credential_profile_versions WHERE tenant_id = ? AND credential_profile_id = ?',
+      "SELECT MAX(version_number) AS max_version FROM mapping_profile_versions WHERE tenant_id = ? AND version_kind = 'credential_version' AND profile_id = ?",
       [profile.tenant_id, profile.id]
     );
     const id = crypto.randomUUID();
     const now = Math.floor(Date.now() / 1000);
     await adminDb(c).execute(
-      `INSERT INTO credential_profile_versions
-       (id, tenant_id, credential_profile_id, version_number, lifecycle_state,
+      `INSERT INTO mapping_profile_versions
+       (id, tenant_id, version_kind, profile_id, version_number, lifecycle_state,
         credential_configuration_id, issuance_flow_id, verification_flow_id,
-        issuance_mapping_set_id, verification_mapping_set_id, claim_allowlist_json,
+        issuance_mapping_set_id, verification_mapping_set_id, schema_json,
         offer_ttl_seconds, maximum_attribute_age_seconds, transaction_code_required,
         created_by, created_at, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, 'credential_version', ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         id,
         profile.tenant_id,
@@ -523,14 +535,14 @@ export async function adminCredentialProfilePublishHandler(c: AdminContext) {
     const now = Math.floor(Date.now() / 1000);
     await adminDb(c).transaction(async (tx) => {
       await tx.execute(
-        `UPDATE credential_profile_versions SET lifecycle_state = 'retired', updated_at = ? WHERE tenant_id = ? AND credential_profile_id = ? AND lifecycle_state = 'published'`,
+        `UPDATE mapping_profile_versions SET lifecycle_state = 'retired', updated_at = ? WHERE tenant_id = ? AND version_kind = 'credential_version' AND profile_id = ? AND lifecycle_state = 'published'`,
         [now, profile.tenant_id, profile.id]
       );
       await tx.execute(
-        `UPDATE credential_profile_versions SET lifecycle_state = 'published', issuance_flow_version_id = ?,
+        `UPDATE mapping_profile_versions SET lifecycle_state = 'published', issuance_flow_version_id = ?,
          verification_flow_version_id = ?, issuance_mapping_version_id = ?, issuance_mapping_snapshot_hash = ?,
-         verification_mapping_version_id = ?, verification_mapping_snapshot_hash = ?, snapshot_hash = ?,
-         published_at = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND lifecycle_state = 'draft'`,
+         verification_mapping_version_id = ?, verification_mapping_snapshot_hash = ?, schema_hash = ?,
+         activated_at = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND version_kind = 'credential_version' AND id = ? AND lifecycle_state = 'draft'`,
         [
           issuanceFlowVersionId,
           verificationFlowVersionId,
@@ -547,7 +559,7 @@ export async function adminCredentialProfilePublishHandler(c: AdminContext) {
         ]
       );
       await tx.execute(
-        `UPDATE credential_profiles SET lifecycle_state = 'published', current_published_version_id = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND id = ?`,
+        `UPDATE mapping_profiles SET lifecycle_state = 'published', active_version_id = ?, updated_by = ?, updated_at = ? WHERE tenant_id = ? AND profile_kind = 'credential' AND id = ?`,
         [version.id, actorId(c), now, profile.tenant_id, profile.id]
       );
     });

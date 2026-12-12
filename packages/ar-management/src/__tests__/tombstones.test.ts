@@ -73,28 +73,23 @@ describe('tombstones routes', () => {
   it('lists tombstones from the runtime-resolved pii store for the current tenant', async () => {
     const piiAdapter = createMockAdapter({
       queryOne: (sql, params) => {
-        if (sql.includes('SELECT COUNT(*) as count FROM users_pii_tombstone')) {
+        if (sql.includes('SELECT COUNT(*) as count FROM pii_erasure_tombstones')) {
+          if (sql.includes('retention_until < ?')) {
+            return { count: 0 };
+          }
+          if (sql.includes('deleted_at >= ?')) {
+            return { count: 1 };
+          }
           expect(params).toEqual(['acme']);
-          return { count: 1 };
-        }
-        if (
-          sql.includes(
-            'SELECT COUNT(*) as count FROM users_pii_tombstone WHERE tenant_id = ? AND retention_until < ?'
-          )
-        ) {
-          return { count: 0 };
-        }
-        if (
-          sql.includes(
-            'SELECT COUNT(*) as count FROM users_pii_tombstone WHERE tenant_id = ? AND deleted_at >= ?'
-          )
-        ) {
           return { count: 1 };
         }
         return null;
       },
       query: (sql, params) => {
-        if (sql.includes('SELECT * FROM users_pii_tombstone')) {
+        if (
+          sql.includes('FROM pii_erasure_tombstones') &&
+          sql.includes('SELECT record_id AS id')
+        ) {
           expect(params[0]).toBe('acme');
           return [
             {

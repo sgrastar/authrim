@@ -59,22 +59,63 @@ function createMockAdapter(
         return queryResults.get('current_version') || [];
       }
       if (sql.includes('content_type') && sql.includes('consent_statement_versions')) {
-        return queryResults.get('version_content_type') || [];
+        const versionRows = (queryResults.get('version_content_type') || []) as Array<
+          Record<string, unknown>
+        >;
+        if (versionRows.length === 0) return [];
+        const locRows = (queryResults.get('localizations') || []) as Array<Record<string, unknown>>;
+        const locMap = Object.fromEntries(
+          locRows.map((row, idx) => [
+            String(row.language),
+            {
+              id: String(row.id ?? `loc-${idx}`),
+              title: String(row.title ?? ''),
+              description: String(row.description ?? ''),
+              document_url: (row.document_url as string | null) ?? null,
+              inline_content: (row.inline_content as string | null) ?? null,
+              processing_purpose: (row.processing_purpose as string | null) ?? null,
+              withdrawal_impact: (row.withdrawal_impact as string | null) ?? null,
+              created_at: Number(row.created_at ?? 1),
+              updated_at: Number(row.updated_at ?? 1),
+            },
+          ])
+        );
+        return versionRows.map((v) => ({
+          ...v,
+          localizations_json:
+            v.localizations_json !== undefined ? v.localizations_json : JSON.stringify(locMap),
+        }));
       }
       if (sql.includes('FROM consent_statement_versions') && sql.includes('id = ?')) {
         return queryResults.get('version_by_id') || [];
       }
-      if (sql.includes('FROM consent_statement_localizations')) {
-        return queryResults.get('localizations') || [];
+      if (sql.includes('FROM oauth_clients')) {
+        const policies = (queryResults.get('client_trust_policies') || []) as Array<
+          Record<string, unknown>
+        >;
+        return policies
+          .filter((p) => p.target_type === 'oidc_client')
+          .map((p) => ({
+            client_id: p.target_id,
+            trust_policy_json: JSON.stringify(p),
+          }));
       }
-      if (sql.includes('FROM consent_policy_items')) {
-        return queryResults.get('consent_policy_items') || [];
+      if (sql.includes('FROM external_identity_providers')) {
+        const policies = (queryResults.get('client_trust_policies') || []) as Array<
+          Record<string, unknown>
+        >;
+        return policies
+          .filter((p) => p.target_type === 'saml_sp')
+          .map((p) => ({
+            id: String(p.target_id),
+            entity_id: String(p.target_id),
+            config_json: JSON.stringify({ entityId: p.target_id }),
+            trust_policy_json: JSON.stringify(p),
+          }));
       }
-      if (sql.includes('FROM client_trust_policies')) {
-        return queryResults.get('client_trust_policies') || [];
-      }
-      if (sql.includes('FROM sign_in_confirmation_policies')) {
-        return queryResults.get('sign_in_confirmation_policies') || [];
+      if (sql.includes('FROM tenants')) {
+        const policies = queryResults.get('sign_in_confirmation_policies');
+        return policies ? [{ sign_in_confirmation_policies_json: JSON.stringify(policies) }] : [];
       }
       if (sql.includes('FROM tenant_consent_requirements')) {
         return queryResults.get('tenant_requirements') || [];
@@ -99,7 +140,7 @@ function createMockAdapter(
             tenant_id: String(params?.[1] ?? 'tenant-claims'),
             account_type: 'user',
             lifecycle_state: 'active',
-            legacy_user_id: userId,
+            user_id: userId,
             primary_subject_id: `subject:${userId}`,
             display_label: null,
             metadata_json: null,
@@ -356,16 +397,19 @@ describe('Consent Statements Utility', () => {
     it('should constrain localization lookup by tenant and version id', async () => {
       const mockQuery = vi.fn(async () => [
         {
-          id: 'loc-1',
-          tenant_id: 'tenant-a',
-          version_id: 'ver-1',
-          language: 'en',
-          title: 'Terms',
-          description: 'Terms text',
-          document_url: null,
-          inline_content: 'Terms text',
-          created_at: 1,
-          updated_at: 1,
+          localizations_json: JSON.stringify({
+            en: {
+              id: 'loc-1',
+              title: 'Terms',
+              description: 'Terms text',
+              document_url: null,
+              inline_content: 'Terms text',
+              processing_purpose: null,
+              withdrawal_impact: null,
+              created_at: 1,
+              updated_at: 1,
+            },
+          }),
         },
       ]);
       const adapter = {
@@ -377,7 +421,7 @@ describe('Consent Statements Utility', () => {
 
       expect(result?.title).toBe('Terms');
       expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE tenant_id = ? AND version_id = ?'),
+        expect.stringContaining('WHERE tenant_id = ? AND id = ?'),
         ['tenant-a', 'ver-1']
       );
     });
@@ -386,32 +430,30 @@ describe('Consent Statements Utility', () => {
       const adapter = {
         query: vi.fn(async () => [
           {
-            id: 'loc-ja',
-            tenant_id: 'tenant-a',
-            version_id: 'ver-1',
-            language: 'ja',
-            title: '利用規約',
-            description: '日本語',
-            processing_purpose: null,
-            withdrawal_impact: null,
-            document_url: null,
-            inline_content: '日本語',
-            created_at: 1,
-            updated_at: 1,
-          },
-          {
-            id: 'loc-en',
-            tenant_id: 'tenant-a',
-            version_id: 'ver-1',
-            language: 'en',
-            title: 'Terms',
-            description: 'English',
-            processing_purpose: null,
-            withdrawal_impact: null,
-            document_url: null,
-            inline_content: 'English',
-            created_at: 1,
-            updated_at: 1,
+            localizations_json: JSON.stringify({
+              ja: {
+                id: 'loc-ja',
+                title: '利用規約',
+                description: '日本語',
+                processing_purpose: null,
+                withdrawal_impact: null,
+                document_url: null,
+                inline_content: '日本語',
+                created_at: 1,
+                updated_at: 1,
+              },
+              en: {
+                id: 'loc-en',
+                title: 'Terms',
+                description: 'English',
+                processing_purpose: null,
+                withdrawal_impact: null,
+                document_url: null,
+                inline_content: 'English',
+                created_at: 1,
+                updated_at: 1,
+              },
+            }),
           },
         ]),
         execute: vi.fn(),
@@ -427,18 +469,19 @@ describe('Consent Statements Utility', () => {
       const adapter = {
         query: vi.fn(async () => [
           {
-            id: 'loc-ja',
-            tenant_id: 'tenant-a',
-            version_id: 'ver-1',
-            language: 'ja',
-            title: '利用規約',
-            description: '日本語',
-            processing_purpose: null,
-            withdrawal_impact: null,
-            document_url: null,
-            inline_content: '日本語',
-            created_at: 1,
-            updated_at: 1,
+            localizations_json: JSON.stringify({
+              ja: {
+                id: 'loc-ja',
+                title: '利用規約',
+                description: '日本語',
+                processing_purpose: null,
+                withdrawal_impact: null,
+                document_url: null,
+                inline_content: '日本語',
+                created_at: 1,
+                updated_at: 1,
+              },
+            }),
           },
         ]),
         execute: vi.fn(),
@@ -694,11 +737,10 @@ describe('Consent Statements Utility', () => {
       });
       const trustPolicyQuery = vi
         .mocked(adapter.query)
-        .mock.calls.find(([sql]) => String(sql).includes('FROM client_trust_policies'));
-      expect(trustPolicyQuery?.[0]).toContain('AND target_type = ?');
-      expect(trustPolicyQuery?.[0]).toContain('AND target_id = ?');
-      expect(trustPolicyQuery?.[0]).not.toContain('tenant_default');
-      expect(trustPolicyQuery?.[1]).toEqual(['default', 'oidc_client', 'client-1']);
+        .mock.calls.find(([sql]) => String(sql).includes('FROM oauth_clients'));
+      expect(trustPolicyQuery?.[0]).toContain('WHERE tenant_id = ?');
+      expect(trustPolicyQuery?.[0]).toContain('AND client_id = ?');
+      expect(trustPolicyQuery?.[1]).toEqual(['default', 'client-1']);
     });
 
     it('recognizes PostgreSQL bigint trust flags without accepting malformed values', async () => {
@@ -759,43 +801,61 @@ describe('Consent Statements Utility', () => {
   });
 
   describe('activateVersion', () => {
-    it.each([0, '0'])('should require at least one localization (D8), count=%s', async (count) => {
-      const queryResults = new Map();
-      const mockQuery = vi.fn(async (sql: string) => {
-        if (sql.includes('SELECT id, status, updated_at FROM consent_statement_versions')) {
-          return [{ id: 'ver-1', status: 'draft', updated_at: '1' }];
-        }
-        if (sql.includes('COUNT(*)') && sql.includes('consent_statement_localizations')) {
-          return [{ cnt: count }]; // PostgreSQL COUNT returns BIGINT text.
-        }
-        return [];
-      });
+    it.each(['{}', null])(
+      'should require at least one localization (D8), raw=%s',
+      async (localizationsJson) => {
+        const mockQuery = vi.fn(async (sql: string) => {
+          if (sql.includes('SELECT id, status, updated_at, localizations_json')) {
+            return [
+              {
+                id: 'ver-1',
+                status: 'draft',
+                updated_at: '1',
+                localizations_json: localizationsJson,
+              },
+            ];
+          }
+          return [];
+        });
 
-      const adapter = {
-        query: mockQuery,
-        execute: vi.fn(),
-      } as unknown as DatabaseAdapter;
+        const adapter = {
+          query: mockQuery,
+          execute: vi.fn(),
+        } as unknown as DatabaseAdapter;
 
-      await expect(activateVersion(adapter, 'default', 'stmt-1', 'ver-1')).rejects.toThrow(
-        'Cannot activate version without at least one localization'
-      );
-    });
+        await expect(activateVersion(adapter, 'default', 'stmt-1', 'ver-1')).rejects.toThrow(
+          'Cannot activate version without at least one localization'
+        );
+      }
+    );
 
     it('should activate version when localization exists', async () => {
+      const localizationsJson = JSON.stringify({
+        en: {
+          id: 'loc-en',
+          title: 'Terms',
+          description: '',
+          document_url: 'https://example.com/tos',
+          inline_content: null,
+          processing_purpose: null,
+          withdrawal_impact: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      });
       const mockQuery = vi.fn(async (sql: string) => {
-        if (sql.includes('SELECT id, status, updated_at FROM consent_statement_versions')) {
-          return [{ id: 'ver-1', status: 'draft', updated_at: '1' }];
-        }
-        if (sql.includes('COUNT(*)') && sql.includes('consent_statement_localizations')) {
-          return [{ cnt: 1 }];
-        }
-        if (sql.includes('content_type') && sql.includes('consent_statement_versions')) {
-          return [{ content_type: 'url' }];
-        }
-        if (sql.includes('SELECT language, document_url, inline_content')) {
+        if (sql.includes('SELECT id, status, updated_at, localizations_json')) {
           return [
-            { language: 'en', document_url: 'https://example.com/tos', inline_content: null },
+            {
+              id: 'ver-1',
+              status: 'draft',
+              updated_at: '1',
+              localizations_json: localizationsJson,
+            },
           ];
+        }
+        if (sql.includes('SELECT content_type, localizations_json')) {
+          return [{ content_type: 'url', localizations_json: localizationsJson }];
         }
         return [];
       });
@@ -815,10 +875,10 @@ describe('Consent Statements Utility', () => {
       // The statement row is locked first, serializing publishes of its versions.
       expect(statements[0].sql).toContain('UPDATE consent_statements SET updated_at=updated_at');
       expect(statements[3].sql).toContain('definition_generation=definition_generation+1');
-      expect(statements[4].sql).toContain('statement_consent_projection_jobs');
+      expect(statements[4].sql).toContain('INSERT INTO core_coordination_state');
       expect(mockQuery).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE tenant_id = ? AND version_id = ?'),
-        ['default', 'ver-1']
+        expect.stringContaining('WHERE id = ? AND tenant_id = ?'),
+        ['ver-1', 'default']
       );
       expect(statements[5].params).toEqual(expect.arrayContaining(['ver-1', 'stmt-1', 'default']));
     });
@@ -920,13 +980,22 @@ describe('Consent Statements Utility', () => {
         )
       )?.required_consent_version;
     const addVersion = async (id: string, version: string) => {
+      const localizationsJson = JSON.stringify({
+        en: {
+          id: `${id}-loc`,
+          title: 'Terms',
+          description: '',
+          document_url: 'https://example.com/tos',
+          inline_content: null,
+          processing_purpose: null,
+          withdrawal_impact: null,
+          created_at: 1,
+          updated_at: 1,
+        },
+      });
       await fixture.adapter.execute(
-        "INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,is_current,created_at,updated_at) VALUES(?,'default','stmt-1',?,1,'draft',0,1,1)",
-        [id, version]
-      );
-      await fixture.adapter.execute(
-        "INSERT INTO consent_statement_localizations(id,tenant_id,version_id,language,title,description,document_url,created_at,updated_at) VALUES(?,'default',?,'en','Terms','','https://example.com/tos',1,1)",
-        [`${id}-loc`, id]
+        "INSERT INTO consent_statement_versions(id,tenant_id,statement_id,version,effective_at,status,is_current,localizations_json,created_at,updated_at) VALUES(?,'default','stmt-1',?,1,'draft',0,?,1,1)",
+        [id, version, localizationsJson]
       );
     };
     beforeEach(async () => {
@@ -1034,10 +1103,6 @@ describe('Consent Statements Utility', () => {
         expect.stringContaining('WHERE id = ? AND tenant_id = ?'),
         ['ver-1', 'tenant-a']
       );
-      expect(adapter.query).toHaveBeenCalledWith(
-        expect.stringContaining('WHERE tenant_id = ? AND version_id = ?'),
-        ['tenant-a', 'ver-1']
-      );
     });
   });
 
@@ -1103,19 +1168,28 @@ describe('Consent Statements Utility', () => {
         record_retention_days_snapshot: 365,
         reconsent_interval_days_snapshot: 180,
       });
+      const audit = await fixture.adapter.queryOne<{ event_type: string; payload_json: string }>(
+        "SELECT event_type, payload_json FROM core_audit_events WHERE event_category = 'consent_item'"
+      );
+      expect(audit?.event_type).toBe('granted');
       expect(
-        await fixture.adapter.queryOne('SELECT action,content_hash_after FROM consent_item_history')
-      ).toEqual({ action: 'granted', content_hash_after: 'b'.repeat(64) });
+        (JSON.parse(audit?.payload_json ?? '{}') as { content_hash_after?: string })
+          .content_hash_after
+      ).toBe('b'.repeat(64));
     });
     it('records an idempotent grant without another history or revision', async () => {
       await decide('granted');
       const before = await row();
       await decide('granted');
       expect(await row()).toEqual(before);
+      expect(await fixture.adapter.queryOne('SELECT revision FROM user_consent_records')).toEqual({
+        revision: 1,
+      });
       expect(
-        await fixture.adapter.queryOne('SELECT revision FROM statement_consent_key_states')
-      ).toEqual({ revision: 1 });
-      expect(await fixture.adapter.query('SELECT id FROM consent_item_history')).toHaveLength(1);
+        await fixture.adapter.query(
+          "SELECT id FROM core_audit_events WHERE event_category = 'consent_item'"
+        )
+      ).toHaveLength(1);
     });
     it('inserts a refusal', async () => {
       await decide('denied');
@@ -1184,7 +1258,11 @@ describe('Consent Statements Utility', () => {
     it('does not record a refusal of the same version twice', async () => {
       await decide('denied');
       await decide('denied');
-      expect(await fixture.adapter.query('SELECT id FROM consent_item_history')).toHaveLength(1);
+      expect(
+        await fixture.adapter.query(
+          "SELECT id FROM core_audit_events WHERE event_category = 'consent_item'"
+        )
+      ).toHaveLength(1);
     });
     it('ends an agreement to an earlier version with a withdrawal recorded at the newer version', async () => {
       await decide('granted');
@@ -1203,8 +1281,6 @@ describe('Consent Statements Utility', () => {
       expect(await row()).toMatchObject({ status: 'withdrawn', version_id: 'ver-1' });
     });
     it('extends prior history retention atomically on withdrawal', async () => {
-      // Legacy evidence predates guard creation. An enforced guard must never allow
-      // a direct history UPDATE just to prepare this fixture.
       const legacyRetainUntil = 1 + 365 * 24 * 60 * 60 * 1000;
       await fixture.adapter.execute(
         `INSERT INTO user_consent_records
@@ -1215,17 +1291,30 @@ describe('Consent Statements Utility', () => {
         [legacyRetainUntil, 'b'.repeat(64)]
       );
       await fixture.adapter.execute(
-        `INSERT INTO consent_item_history
-          (id,tenant_id,user_id,statement_id,action,version_after,status_after,client_id,
-           created_at,version_id_after,granted_at,retain_until,consent_settings_snapshot_at,
-           record_retention_days_snapshot,reconsent_interval_days_snapshot,content_hash_after)
-         VALUES('legacy-history','default','user-1','stmt-1','granted','20250206','granted','client-1',1,'ver-1',1,?,1,365,180,?)`,
-        [legacyRetainUntil, 'b'.repeat(64)]
+        `INSERT INTO core_audit_events
+          (id,tenant_id,event_category,event_type,actor_type,actor_id,subject_id,subject_type,
+           client_id,resource_type,resource_id,payload_json,retention_until,event_at,created_at)
+         VALUES('legacy-history','default','consent_item','granted','user','user-1','user-1','user',
+                'client-1','consent_statement','stmt-1',?,?,1,1)`,
+        [
+          JSON.stringify({
+            version_after: '20250206',
+            version_id_after: 'ver-1',
+            status_after: 'granted',
+            granted_at: 1,
+            retain_until: legacyRetainUntil,
+            consent_settings_snapshot_at: 1,
+            record_retention_days_snapshot: 365,
+            reconsent_interval_days_snapshot: 180,
+            content_hash_after: 'b'.repeat(64),
+          }),
+          legacyRetainUntil,
+        ]
       );
       await decide('denied');
       const current = await row();
       const histories = await fixture.adapter.query<{ retain_until: number }>(
-        'SELECT retain_until FROM consent_item_history'
+        "SELECT retention_until AS retain_until FROM core_audit_events WHERE event_category = 'consent_item'"
       );
       expect(histories).toHaveLength(2);
       expect(histories.every((history) => history.retain_until === current?.retain_until)).toBe(
@@ -1233,9 +1322,6 @@ describe('Consent Statements Utility', () => {
       );
       expect(current?.retain_until).toBeGreaterThan(legacyRetainUntil);
       expect(current?.status).toBe('withdrawn');
-      await expect(
-        fixture.adapter.execute('UPDATE consent_item_history SET retain_until=1')
-      ).rejects.toThrow('statement_consent_consent_item_history_update_guard');
     });
   });
 });

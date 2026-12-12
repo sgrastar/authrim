@@ -309,8 +309,8 @@ describe('device code grant: issuance', () => {
   it('refuses and revokes a family whose consent was withdrawn while it was created', async () => {
     let reads = 0;
     mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('oauth_client_consent_revocations')
-        ? { generation: reads++ === 0 ? 0 : 1, revoked_at: Date.now() - 60_000 }
+      sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+        ? { revocation_generation: reads++ === 0 ? 0 : 1, revoked_at: Date.now() - 60_000 }
         : null
     );
     const revoke = vi.fn().mockResolvedValue(true);
@@ -338,14 +338,16 @@ describe('device code grant: issuance', () => {
 
   it('carries the release approval a trusted client is given into the family and token', async () => {
     mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('client_trust_policies')
+      sql.includes('FROM oauth_clients')
         ? [
             {
-              target_type: 'oidc_client',
-              target_id: CLIENT_ID,
-              first_party: 1,
-              trusted: 1,
-              skip_authorization_consent: 1,
+              client_id: CLIENT_ID,
+              trust_policy_json: JSON.stringify({
+                is_active: 1,
+                first_party: 1,
+                trusted: 1,
+                skip_authorization_consent: 1,
+              }),
             },
           ]
         : []

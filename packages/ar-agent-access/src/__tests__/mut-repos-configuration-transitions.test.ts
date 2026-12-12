@@ -16,8 +16,9 @@ function setup() {
 }
 
 const PLAN_GUARD = {
-  from: 'agent_configuration_plans',
-  where: 'tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?',
+  from: 'agent_execution_plans',
+  where:
+    "plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ?",
   params: ['tenant-1', 'plan-1', 2, 'audit-1'],
 };
 const THIRTY_DAYS = 30 * 24 * 60 * 60_000;
@@ -53,12 +54,10 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expectCasBoolean(batch, run);
     const [update, auditStatement] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_configuration_plans SET status = 'ready', stage = 'apply', snapshot_json = ?, diff_json = ?, validation_json = ?, last_transition_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'draft' AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET status = 'ready', stage = 'apply', execution_result_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status = 'draft' AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL"
     );
     expect(update.params).toEqual([
-      '{"s":1}',
-      '{"d":1}',
-      '{"v":1}',
+      '{"snapshot":{"s":1},"diff":{"d":1},"validation":{"v":1}}',
       'audit-1',
       10,
       'tenant-1',
@@ -71,7 +70,7 @@ describe('AgentConfigurationRepository plan transitions', () => {
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
   });
 
-  it('claimPlanApply without confirmation binds NULL and skips the consume statement', async () => {
+  it('claimPlanApply without confirmation updates status directly', async () => {
     const { repo, batch, writer, adapter } = setup();
     const audit = auditWrite();
     const run = () =>
@@ -86,71 +85,95 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expectCasBoolean(batch, run);
     const statements = batchStatements(batch);
     expect(statements).toHaveLength(2);
-    const sql = flat(statements[0].sql);
-    expect(sql).toContain("SET status = 'running', last_transition_id = ?, updated_at = ?");
-    expect(sql).toContain(
-      "WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'ready' AND stage = 'apply' AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL"
+    expect(flat(statements[0].sql)).toBe(
+      "UPDATE agent_execution_plans SET status = 'running', last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status = 'ready' AND stage = 'apply' AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL"
     );
-    expect(sql).toContain('AND (? IS NULL OR EXISTS ( SELECT 1 FROM agent_plan_confirmations c');
-    expect(sql).toContain("AND c.status = 'confirmed' AND c.expires_at > ?");
-    expect(sql).toContain('AND c.actor_sub = agent_configuration_plans.actor_sub');
-    expect(statements[0].params).toEqual([
-      'audit-1',
-      10,
-      'tenant-1',
-      'plan-1',
-      2,
-      'pd-1',
-      10,
-      null,
-      null,
-      10,
-    ]);
+    expect(statements[0].params).toEqual(['audit-1', 10, 'tenant-1', 'plan-1', 2, 'pd-1', 10]);
     expect(statements[1]).toBe(AUDIT_STATEMENT);
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
   });
 
-  it('claimPlanApply with a confirmation consumes it in the same batch', async () => {
-    const { repo, batch } = setup();
-    await repo.claimPlanApply({
-      tenantId: 'tenant-1',
-      id: 'plan-1',
-      version: 2,
-      definitionDigest: 'pd-1',
-      now: 10,
-      audit: auditWrite(),
-      confirmationId: 'conf-1',
+  it('claimPlanApply with a confirmation consumes confirmation_json atomically', async () => {
+    const { repo, batch, queryOne } = setup();
+    const storedConfirmation = JSON.stringify({
+      id: 'conf-1',
+      plan_digest: 'pd-1',
+      grant_id: 'grant-1',
+      actor_sub: 'agent:sub',
+      confirmed_by: 'admin-1',
+      confirmed_at: 5,
+      consumed_at: null,
+      status: 'confirmed',
+      created_at: 1,
+      expires_at: 99,
+      last_transition_id: 'audit-0',
     });
+    queryOne.mockResolvedValueOnce({
+      grant_id: 'grant-1',
+      actor_sub: 'agent:sub',
+      confirmation_json: storedConfirmation,
+    });
+    await expect(
+      repo.claimPlanApply({
+        tenantId: 'tenant-1',
+        id: 'plan-1',
+        version: 2,
+        definitionDigest: 'pd-1',
+        now: 10,
+        audit: auditWrite(),
+        confirmationId: 'conf-1',
+      })
+    ).resolves.toBe(true);
     const statements = batchStatements(batch);
-    expect(statements).toHaveLength(3);
-    expect(statements[0].params!.slice(7, 9)).toEqual(['conf-1', 'conf-1']);
-    const consume = statements[1];
-    expect(flat(consume.sql)).toBe(
-      "UPDATE agent_plan_confirmations SET status = 'consumed', consumed_at = ?, last_transition_id = ? WHERE id = ? AND tenant_id = ? AND plan_id = ? AND plan_version = ? AND plan_digest = ? AND grant_id = ( SELECT grant_id FROM agent_configuration_plans WHERE tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ? ) AND actor_sub = ( SELECT actor_sub FROM agent_configuration_plans WHERE tenant_id = ? AND id = ? AND version = ? AND last_transition_id = ? ) AND status = 'confirmed' AND expires_at > ?"
+    expect(statements).toHaveLength(2);
+    expect(flat(statements[0].sql)).toBe(
+      "UPDATE agent_execution_plans SET status = 'running', confirmation_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status = 'ready' AND stage = 'apply' AND definition_digest = ? AND expires_at > ? AND cancelled_at IS NULL AND confirmation_json = ?"
     );
-    expect(consume.params).toEqual([
-      10,
+    expect(statements[0].params).toEqual([
+      JSON.stringify({
+        id: 'conf-1',
+        plan_digest: 'pd-1',
+        grant_id: 'grant-1',
+        actor_sub: 'agent:sub',
+        confirmed_by: 'admin-1',
+        confirmed_at: 5,
+        consumed_at: 10,
+        status: 'consumed',
+        created_at: 1,
+        expires_at: 99,
+        last_transition_id: 'audit-1',
+      }),
       'audit-1',
-      'conf-1',
+      10,
       'tenant-1',
       'plan-1',
       2,
       'pd-1',
-      'tenant-1',
-      'plan-1',
-      2,
-      'audit-1',
-      'tenant-1',
-      'plan-1',
-      2,
-      'audit-1',
       10,
+      storedConfirmation,
     ]);
-    expect(statements[2]).toBe(AUDIT_STATEMENT);
+    expect(statements[1]).toBe(AUDIT_STATEMENT);
+
+    queryOne.mockResolvedValueOnce(null);
+    await expect(
+      repo.claimPlanApply({
+        tenantId: 'tenant-1',
+        id: 'plan-1',
+        version: 2,
+        definitionDigest: 'pd-1',
+        now: 10,
+        audit: auditWrite(),
+        confirmationId: 'conf-1',
+      })
+    ).resolves.toBe(false);
   });
 
   it('completePlan records the verify stage and shortens payload retention', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
+    queryOne.mockResolvedValue({
+      execution_result_json: '{"snapshot":{"s":1}}',
+      metadata_json: '{}',
+    });
     const audit = auditWrite();
     const base = {
       tenantId: 'tenant-1',
@@ -165,16 +188,16 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expectCasBoolean(batch, () => repo.completePlan({ ...base, status: 'completed' }));
     const [update] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_configuration_plans SET status = ?, stage = 'verify', result_json = ?, applied_step_count = ?, failed_step_id = ?, failure_kind = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = MIN(payload_purge_at, ?) WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND definition_digest = ? AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET status = ?, stage = 'verify', execution_result_json = ?, applied_step_count = ?, metadata_json = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND definition_digest = ? AND cancelled_at IS NULL"
     );
     expect(update.params).toEqual([
       'completed',
-      '{"ok":true}',
+      '{"snapshot":{"s":1},"result":{"ok":true}}',
       3,
-      null,
-      null,
+      '{"failed_step_id":null,"failure_kind":null}',
       'audit-1',
       10,
+      10 + THIRTY_DAYS,
       10 + THIRTY_DAYS,
       'tenant-1',
       'plan-1',
@@ -189,12 +212,11 @@ describe('AgentConfigurationRepository plan transitions', () => {
       failedStepId: 'step-2',
       failureKind: 'conflict',
     });
-    expect(batchStatements(batch, 3)[0].params!.slice(0, 5)).toEqual([
+    expect(batchStatements(batch, 3)[0].params!.slice(0, 4)).toEqual([
       'failed',
-      '{"ok":true}',
+      '{"snapshot":{"s":1},"result":{"ok":true}}',
       3,
-      'step-2',
-      'conflict',
+      '{"failed_step_id":"step-2","failure_kind":"conflict"}',
     ]);
   });
 
@@ -214,7 +236,7 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expectCasBoolean(batch, run);
     const [update] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_configuration_plans SET cancelled_at = ?, cancelled_by = ?, cancel_reason = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = MIN(payload_purge_at, ?) WHERE tenant_id = ? AND id = ? AND version = ? AND status IN ('draft', 'ready', 'running') AND cancelled_at IS NULL"
+      "UPDATE agent_execution_plans SET cancelled_at = ?, cancelled_by = ?, cancel_reason = ?, last_transition_id = ?, updated_at = ?, payload_purge_at = CASE WHEN payload_purge_at < ? THEN payload_purge_at ELSE ? END WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status IN ('draft', 'ready', 'running') AND cancelled_at IS NULL"
     );
     expect(update.params).toEqual([
       10,
@@ -222,6 +244,7 @@ describe('AgentConfigurationRepository plan transitions', () => {
       'stop',
       'audit-1',
       10,
+      10 + THIRTY_DAYS,
       10 + THIRTY_DAYS,
       'tenant-1',
       'plan-1',
@@ -231,7 +254,11 @@ describe('AgentConfigurationRepository plan transitions', () => {
   });
 
   it('failCancelledRunningPlan fails a running plan that was cancelled', async () => {
-    const { repo, batch, writer, adapter } = setup();
+    const { repo, batch, queryOne, writer, adapter } = setup();
+    queryOne.mockResolvedValue({
+      execution_result_json: null,
+      metadata_json: '{}',
+    });
     const audit = auditWrite();
     const base = {
       tenantId: 'tenant-1',
@@ -246,12 +273,12 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expectCasBoolean(batch, () => repo.failCancelledRunningPlan(base));
     const [update] = batchStatements(batch);
     expect(flat(update.sql)).toBe(
-      "UPDATE agent_configuration_plans SET status = 'failed', stage = 'verify', result_json = ?, applied_step_count = ?, failed_step_id = ?, failure_kind = 'plan_cancelled', last_transition_id = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND definition_digest = ? AND cancelled_at IS NOT NULL"
+      "UPDATE agent_execution_plans SET status = 'failed', stage = 'verify', execution_result_json = ?, applied_step_count = ?, metadata_json = ?, last_transition_id = ?, updated_at = ? WHERE plan_kind = 'configuration' AND tenant_id = ? AND id = ? AND version = ? AND status = 'running' AND definition_digest = ? AND cancelled_at IS NOT NULL"
     );
     expect(update.params).toEqual([
-      '{"stopped":true}',
+      '{"result":{"stopped":true}}',
       1,
-      null,
+      '{"failed_step_id":null,"failure_kind":"plan_cancelled"}',
       'audit-1',
       10,
       'tenant-1',
@@ -261,7 +288,9 @@ describe('AgentConfigurationRepository plan transitions', () => {
     ]);
     expect(writer).toHaveBeenCalledWith(adapter, audit, PLAN_GUARD);
     await repo.failCancelledRunningPlan({ ...base, failedStepId: 'step-9' });
-    expect(batchStatements(batch, 3)[0].params![2]).toBe('step-9');
+    expect(batchStatements(batch, 3)[0].params![2]).toBe(
+      '{"failed_step_id":"step-9","failure_kind":"plan_cancelled"}'
+    );
   });
 
   it.each([
@@ -275,7 +304,7 @@ describe('AgentConfigurationRepository plan transitions', () => {
     await expect(repo.purgeExpiredPayloads(10, limit)).resolves.toBe(4);
     const [sql, params] = execute.mock.calls[0];
     expect(flat(sql)).toBe(
-      'UPDATE agent_configuration_plans SET definition_json = NULL, snapshot_json = NULL, diff_json = NULL, validation_json = NULL, result_json = NULL, payload_purged_at = ?, updated_at = ? WHERE rowid IN ( SELECT rowid FROM agent_configuration_plans WHERE payload_purge_at <= ? AND payload_purged_at IS NULL LIMIT ? )'
+      "UPDATE agent_execution_plans SET definition_json = NULL, execution_result_json = NULL, steps_json = '[]', payload_purged_at = ?, updated_at = ? WHERE (id, version) IN ( SELECT id, version FROM agent_execution_plans WHERE plan_kind = 'configuration' AND payload_purge_at <= ? AND payload_purged_at IS NULL LIMIT ? )"
     );
     expect(params).toEqual([10, 10, 10, bound]);
   });

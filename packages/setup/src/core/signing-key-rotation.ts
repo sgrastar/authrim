@@ -26,8 +26,8 @@ export type SigningKeyRotationBatchExecutor = (
 interface MetadataRow extends Record<string, unknown> {
   slot: unknown;
   key_id: unknown;
-  public_jwk_json: unknown;
-  public_key_fingerprint: unknown;
+  payload_json: unknown;
+  key_fingerprint: unknown;
   state: unknown;
   updated_at: unknown;
 }
@@ -248,11 +248,11 @@ function validateActiveRow(
     !row ||
     row.state !== 'active' ||
     row.key_id !== expected.activeKeyId ||
-    row.public_key_fingerprint !== expected.activeFingerprint
+    row.key_fingerprint !== expected.activeFingerprint
   ) {
     throw new Error(code);
   }
-  const publicJwk = parsePublicJwk(row.public_jwk_json, code);
+  const publicJwk = parsePublicJwk(row.payload_json, code);
   if (fingerprint(publicJwk) !== expected.activeFingerprint) throw new Error(code);
   return publicJwk;
 }
@@ -281,9 +281,9 @@ export async function stageControlSigningKeyRotation(input: {
   const execute = input.executeBatch ?? executeD1Batch;
   const preflight = await execute(input.controlDatabaseId, [
     {
-      sql: `SELECT slot, key_id, public_jwk_json, public_key_fingerprint, state, updated_at
-              FROM control_signing_key_metadata
-             WHERE environment_id = ? AND key_purpose = ?
+      sql: `SELECT slot, key_id, payload_json, key_fingerprint, state, updated_at
+              FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND key_purpose = ?
              ORDER BY slot`,
       params: [input.environmentId, input.purpose],
     },
@@ -297,14 +297,14 @@ export async function stageControlSigningKeyRotation(input: {
   const inactive = metadataRow(metadata, candidateSlot);
   if (inactive?.state === 'staged') {
     const candidatePublic = parsePublicJwk(
-      inactive.public_jwk_json,
+      inactive.payload_json,
       'signing_key_rotation_staged_metadata_invalid'
     );
     if (
       typeof inactive.key_id !== 'string' ||
-      typeof inactive.public_key_fingerprint !== 'string' ||
-      !HEX_DIGEST.test(inactive.public_key_fingerprint) ||
-      fingerprint(candidatePublic) !== inactive.public_key_fingerprint
+      typeof inactive.key_fingerprint !== 'string' ||
+      !HEX_DIGEST.test(inactive.key_fingerprint) ||
+      fingerprint(candidatePublic) !== inactive.key_fingerprint
     ) {
       throw new Error('signing_key_rotation_staged_metadata_invalid');
     }
@@ -330,14 +330,14 @@ export async function stageControlSigningKeyRotation(input: {
       activeKeyId: current.activeKeyId,
       candidateKeyId: inactive.key_id,
       activeFingerprint: current.activeFingerprint,
-      candidateFingerprint: inactive.public_key_fingerprint,
+      candidateFingerprint: inactive.key_fingerprint,
       privateSecretName: privateSecretName(input.purpose, candidateSlot),
       verifyingSecretName: verifyingSecretName(input.purpose),
       operationId,
       resumed: true,
     };
   }
-  if (inactive && inactive.state !== 'previous' && inactive.state !== 'retired') {
+  if (inactive && inactive.state !== 'retiring' && inactive.state !== 'retired') {
     throw new Error('signing_key_rotation_inactive_slot_unavailable');
   }
 
@@ -351,84 +351,98 @@ export async function stageControlSigningKeyRotation(input: {
     .slice(0, 32)}`;
   const pendingPath = join(input.keysDir, pendingPrivateFile(input.purpose, candidateSlot, keyId));
   await writeSensitive(pendingPath, JSON.stringify(generated.privateJwk, null, 2));
+  const activeSlotLower = current.activeSlot.toLowerCase();
+  const candidateSlotLower = candidateSlot.toLowerCase();
+  const activeStateKey = `${input.purpose}:${activeSlotLower}`;
+  const candidateStateKey = `${input.purpose}:${candidateSlotLower}`;
   const staged = await execute(input.controlDatabaseId, [
     {
-      sql: `DELETE FROM control_signing_key_metadata
-             WHERE environment_id = ? AND key_purpose = ? AND slot = ?
-               AND state IN ('previous', 'retired') AND updated_at <= ?
+      sql: `DELETE FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+               AND key_purpose = ? AND slot = ?
+               AND state IN ('retiring', 'retired') AND updated_at <= ?
                AND EXISTS (
-                 SELECT 1 FROM control_signing_key_metadata active
-                  WHERE active.environment_id = ? AND active.key_purpose = ?
+                 SELECT 1 FROM control_key_states active
+                  WHERE active.environment_id = ? AND active.record_kind = 'signing_key'
+                    AND active.state_key = ? AND active.key_purpose = ?
                     AND active.state = 'active' AND active.slot = ?
-                    AND active.key_id = ? AND active.public_key_fingerprint = ?
+                    AND active.key_id = ? AND active.key_fingerprint = ?
                )`,
       params: [
         input.environmentId,
+        candidateStateKey,
         input.purpose,
-        candidateSlot.toLowerCase(),
+        candidateSlotLower,
         now - MINIMUM_PREVIOUS_KEY_AGE_SECONDS,
         input.environmentId,
+        activeStateKey,
         input.purpose,
-        current.activeSlot.toLowerCase(),
+        activeSlotLower,
         current.activeKeyId,
         current.activeFingerprint,
       ],
     },
     {
-      sql: `UPDATE control_signing_key_metadata
+      sql: `UPDATE control_key_states
                SET updated_at = ?
-             WHERE environment_id = ? AND key_purpose = ? AND state = 'active'
-               AND slot = ? AND key_id = ? AND public_key_fingerprint = ?`,
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+               AND key_purpose = ? AND state = 'active'
+               AND slot = ? AND key_id = ? AND key_fingerprint = ?`,
       params: [
         now,
         input.environmentId,
+        activeStateKey,
         input.purpose,
-        current.activeSlot.toLowerCase(),
+        activeSlotLower,
         current.activeKeyId,
         current.activeFingerprint,
       ],
     },
     {
-      sql: `INSERT INTO control_signing_key_metadata (
-        environment_id, key_purpose, slot, key_id, public_jwk_json,
-        public_key_fingerprint, state, active_key_guard, updated_at
+      sql: `INSERT INTO control_key_states (
+        environment_id, record_kind, state_key, key_purpose, slot, key_id,
+        key_fingerprint, state, payload_json, updated_at
       )
-      SELECT ?, ?, ?, ?, ?, ?, 'staged', 'slot:' || ?, ?
+      SELECT ?, 'signing_key', ?, ?, ?, ?, ?, 'staged', ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM control_signing_key_metadata
-          WHERE environment_id = ? AND key_purpose = ? AND state = 'active'
-            AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
+         SELECT 1 FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+            AND key_purpose = ? AND state = 'active'
+            AND slot = ? AND key_id = ? AND key_fingerprint = ?
             AND updated_at = ?
        )`,
       params: [
         input.environmentId,
+        candidateStateKey,
         input.purpose,
-        candidateSlot.toLowerCase(),
+        candidateSlotLower,
         keyId,
-        JSON.stringify(candidatePublic),
         candidateFingerprint,
-        candidateSlot.toLowerCase(),
+        JSON.stringify(candidatePublic),
         now,
         input.environmentId,
+        activeStateKey,
         input.purpose,
-        current.activeSlot.toLowerCase(),
+        activeSlotLower,
         current.activeKeyId,
         current.activeFingerprint,
         now,
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_operations (
+      sql: `INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, requested_by_id, attempt_count, created_at, started_at,
         completed_at, updated_at
       )
       SELECT ?, ?, 'stage_signing_key', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM control_signing_key_metadata
-          WHERE environment_id = ? AND key_purpose = ? AND state = 'staged'
-            AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
-       )`,
+         SELECT 1 FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+            AND key_purpose = ? AND state = 'staged'
+            AND slot = ? AND key_id = ? AND key_fingerprint = ?
+       )
+      ON CONFLICT(operation_id) DO NOTHING`,
       params: [
         operationId,
         input.environmentId,
@@ -439,24 +453,27 @@ export async function stageControlSigningKeyRotation(input: {
         now,
         now,
         input.environmentId,
+        candidateStateKey,
         input.purpose,
-        candidateSlot.toLowerCase(),
+        candidateSlotLower,
         keyId,
         candidateFingerprint,
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
         event_id, environment_id, operation_id, event_type, actor_type, actor_id,
         resource_kind, resource_id, outcome, redacted_payload_json, created_at
       )
       SELECT ?, ?, ?, 'control.signing_key.staged', 'setup', ?,
              'signing_key', ?, 'succeeded', ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM control_signing_key_metadata
-          WHERE environment_id = ? AND key_purpose = ? AND state = 'staged'
-            AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
-       )`,
+         SELECT 1 FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+            AND key_purpose = ? AND state = 'staged'
+            AND slot = ? AND key_id = ? AND key_fingerprint = ?
+       )
+      ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${operationId}:staged`,
         input.environmentId,
@@ -470,16 +487,17 @@ export async function stageControlSigningKeyRotation(input: {
         }),
         now,
         input.environmentId,
+        candidateStateKey,
         input.purpose,
-        candidateSlot.toLowerCase(),
+        candidateSlotLower,
         keyId,
         candidateFingerprint,
       ],
     },
     {
-      sql: `SELECT slot, key_id, public_jwk_json, public_key_fingerprint, state, updated_at
-              FROM control_signing_key_metadata
-             WHERE environment_id = ? AND key_purpose = ?
+      sql: `SELECT slot, key_id, payload_json, key_fingerprint, state, updated_at
+              FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND key_purpose = ?
                AND state IN ('active', 'staged') ORDER BY state, slot`,
       params: [input.environmentId, input.purpose],
     },
@@ -496,11 +514,11 @@ export async function stageControlSigningKeyRotation(input: {
     !reflected ||
     reflected.state !== 'staged' ||
     reflected.key_id !== keyId ||
-    reflected.public_key_fingerprint !== candidateFingerprint ||
+    reflected.key_fingerprint !== candidateFingerprint ||
     !reflectedActive ||
-    reflectedActive.slot !== current.activeSlot.toLowerCase() ||
+    reflectedActive.slot !== activeSlotLower ||
     reflectedActive.key_id !== current.activeKeyId ||
-    reflectedActive.public_key_fingerprint !== current.activeFingerprint ||
+    reflectedActive.key_fingerprint !== current.activeFingerprint ||
     reflectedActive.updated_at !== now
   ) {
     throw new Error('signing_key_rotation_stage_reflection_failed');
@@ -553,121 +571,120 @@ export async function activateControlSigningKeyRotation(input: {
   ) {
     throw new Error('signing_key_rotation_verification_targets_invalid');
   }
-  const expectedWorkersJson = JSON.stringify(expectedWorkers);
   const execute = input.executeBatch ?? executeD1Batch;
   const operationId = input.staged.operationId.replace('op_key_stage_', 'op_key_activate_');
+  const activeSlotLower = input.staged.activeSlot.toLowerCase();
+  const candidateSlotLower = input.staged.candidateSlot.toLowerCase();
+  const activeStateKey = `${input.staged.purpose}:${activeSlotLower}`;
+  const candidateStateKey = `${input.staged.purpose}:${candidateSlotLower}`;
+  const verificationOperationId = `signing_key_verify:${input.staged.purpose}:${input.staged.candidateKeyId}`;
+  const workerPlaceholders = expectedWorkers.map(() => '?').join(', ');
+  const verificationGuardSql = `(
+    SELECT COUNT(DISTINCT verification.service_name)
+      FROM control_operation_targets verification
+     WHERE verification.operation_id = ?
+       AND verification.target_kind = 'signing_key_verification'
+       AND verification.environment_id = ?
+       AND verification.secondary_key = ?
+       AND verification.subject_id = ?
+       AND verification.service_name IN (${workerPlaceholders})
+       AND verification.status = 'succeeded'
+  ) = ?`;
+  const verificationGuardParams = [
+    verificationOperationId,
+    input.environmentId,
+    input.staged.purpose,
+    input.staged.candidateKeyId,
+    ...expectedWorkers,
+    expectedWorkers.length,
+  ];
   const activated = await execute(input.controlDatabaseId, [
     {
-      sql: `UPDATE control_signing_key_metadata
-               SET state = 'previous', active_key_guard = 'slot:' || slot, updated_at = ?
-             WHERE environment_id = ? AND key_purpose = ? AND state = 'active'
-               AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
+      sql: `UPDATE control_key_states
+               SET state = 'retiring', updated_at = ?
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+               AND key_purpose = ? AND state = 'active'
+               AND slot = ? AND key_id = ? AND key_fingerprint = ?
                AND EXISTS (
-                 SELECT 1 FROM control_signing_key_metadata candidate
-                  WHERE candidate.environment_id = ? AND candidate.key_purpose = ?
+                 SELECT 1 FROM control_key_states candidate
+                  WHERE candidate.environment_id = ? AND candidate.record_kind = 'signing_key'
+                    AND candidate.state_key = ? AND candidate.key_purpose = ?
                     AND candidate.state = 'staged' AND candidate.slot = ?
-                    AND candidate.key_id = ? AND candidate.public_key_fingerprint = ?
+                    AND candidate.key_id = ? AND candidate.key_fingerprint = ?
                )
-               AND (SELECT COUNT(DISTINCT value) FROM json_each(?)) = ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM json_each(?) expected
-                  WHERE NOT EXISTS (
-                    SELECT 1 FROM control_signing_key_verifications verification
-                     WHERE verification.environment_id = ?
-                       AND verification.key_purpose = ?
-                       AND verification.key_id = ?
-                       AND verification.slot = ?
-                       AND verification.worker_script_name = expected.value
-                       AND verification.status = 'succeeded'
-                  )
-               )`,
+               AND ${verificationGuardSql}`,
       params: [
         now,
         input.environmentId,
+        activeStateKey,
         input.staged.purpose,
-        input.staged.activeSlot.toLowerCase(),
+        activeSlotLower,
         input.staged.activeKeyId,
         input.staged.activeFingerprint,
         input.environmentId,
+        candidateStateKey,
         input.staged.purpose,
-        input.staged.candidateSlot.toLowerCase(),
+        candidateSlotLower,
         input.staged.candidateKeyId,
         input.staged.candidateFingerprint,
-        expectedWorkersJson,
-        expectedWorkers.length,
-        expectedWorkersJson,
-        input.environmentId,
-        input.staged.purpose,
-        input.staged.candidateKeyId,
-        input.staged.candidateSlot.toLowerCase(),
+        ...verificationGuardParams,
       ],
     },
     {
-      sql: `UPDATE control_signing_key_metadata
-               SET state = 'active', active_key_guard = 'active', activated_at = ?, updated_at = ?
-             WHERE environment_id = ? AND key_purpose = ? AND state IN ('staged', 'active')
-               AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
+      sql: `UPDATE control_key_states
+               SET state = 'active', activated_at = ?, updated_at = ?
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+               AND key_purpose = ? AND state IN ('staged', 'active')
+               AND slot = ? AND key_id = ? AND key_fingerprint = ?
                AND (
                  state = 'active' OR EXISTS (
-                   SELECT 1 FROM control_signing_key_metadata previous
-                    WHERE previous.environment_id = ? AND previous.key_purpose = ?
-                      AND previous.state = 'previous' AND previous.slot = ?
-                      AND previous.key_id = ? AND previous.public_key_fingerprint = ?
+                   SELECT 1 FROM control_key_states previous
+                    WHERE previous.environment_id = ? AND previous.record_kind = 'signing_key'
+                      AND previous.state_key = ? AND previous.key_purpose = ?
+                      AND previous.state = 'retiring' AND previous.slot = ?
+                      AND previous.key_id = ? AND previous.key_fingerprint = ?
                  )
                )
-               AND (SELECT COUNT(DISTINCT value) FROM json_each(?)) = ?
-               AND NOT EXISTS (
-                 SELECT 1 FROM json_each(?) expected
-                  WHERE NOT EXISTS (
-                    SELECT 1 FROM control_signing_key_verifications verification
-                     WHERE verification.environment_id = ?
-                       AND verification.key_purpose = ?
-                       AND verification.key_id = ?
-                       AND verification.slot = ?
-                       AND verification.worker_script_name = expected.value
-                       AND verification.status = 'succeeded'
-                  )
-               )`,
+               AND ${verificationGuardSql}`,
       params: [
         now,
         now,
         input.environmentId,
+        candidateStateKey,
         input.staged.purpose,
-        input.staged.candidateSlot.toLowerCase(),
+        candidateSlotLower,
         input.staged.candidateKeyId,
         input.staged.candidateFingerprint,
         input.environmentId,
+        activeStateKey,
         input.staged.purpose,
-        input.staged.activeSlot.toLowerCase(),
+        activeSlotLower,
         input.staged.activeKeyId,
         input.staged.activeFingerprint,
-        expectedWorkersJson,
-        expectedWorkers.length,
-        expectedWorkersJson,
-        input.environmentId,
-        input.staged.purpose,
-        input.staged.candidateKeyId,
-        input.staged.candidateSlot.toLowerCase(),
+        ...verificationGuardParams,
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_operations (
+      sql: `INSERT INTO control_operations (
         operation_id, environment_id, operation_kind, idempotency_key, status,
         requested_by_type, requested_by_id, attempt_count, created_at, started_at,
         completed_at, updated_at
       )
       SELECT ?, ?, 'activate_signing_key', ?, 'succeeded', 'setup', ?, 1, ?, ?, ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM control_signing_key_metadata
-          WHERE environment_id = ? AND key_purpose = ? AND state = 'active'
-            AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
+         SELECT 1 FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+            AND key_purpose = ? AND state = 'active'
+            AND slot = ? AND key_id = ? AND key_fingerprint = ?
             AND EXISTS (
-              SELECT 1 FROM control_signing_key_metadata previous
-               WHERE previous.environment_id = ? AND previous.key_purpose = ?
-                 AND previous.state = 'previous' AND previous.slot = ?
-                 AND previous.key_id = ? AND previous.public_key_fingerprint = ?
+              SELECT 1 FROM control_key_states previous
+               WHERE previous.environment_id = ? AND previous.record_kind = 'signing_key'
+                 AND previous.state_key = ? AND previous.key_purpose = ?
+                 AND previous.state = 'retiring' AND previous.slot = ?
+                 AND previous.key_id = ? AND previous.key_fingerprint = ?
             )
-       )`,
+       )
+      ON CONFLICT(operation_id) DO NOTHING`,
       params: [
         operationId,
         input.environmentId,
@@ -678,35 +695,40 @@ export async function activateControlSigningKeyRotation(input: {
         now,
         now,
         input.environmentId,
+        candidateStateKey,
         input.staged.purpose,
-        input.staged.candidateSlot.toLowerCase(),
+        candidateSlotLower,
         input.staged.candidateKeyId,
         input.staged.candidateFingerprint,
         input.environmentId,
+        activeStateKey,
         input.staged.purpose,
-        input.staged.activeSlot.toLowerCase(),
+        activeSlotLower,
         input.staged.activeKeyId,
         input.staged.activeFingerprint,
       ],
     },
     {
-      sql: `INSERT OR IGNORE INTO control_audit_events (
+      sql: `INSERT INTO control_audit_events (
         event_id, environment_id, operation_id, event_type, actor_type, actor_id,
         resource_kind, resource_id, outcome, redacted_payload_json, created_at
       )
       SELECT ?, ?, ?, 'control.signing_key.activated', 'setup', ?,
              'signing_key', ?, 'succeeded', ?, ?
        WHERE EXISTS (
-         SELECT 1 FROM control_signing_key_metadata
-          WHERE environment_id = ? AND key_purpose = ? AND state = 'active'
-            AND slot = ? AND key_id = ? AND public_key_fingerprint = ?
+         SELECT 1 FROM control_key_states
+          WHERE environment_id = ? AND record_kind = 'signing_key' AND state_key = ?
+            AND key_purpose = ? AND state = 'active'
+            AND slot = ? AND key_id = ? AND key_fingerprint = ?
             AND EXISTS (
-              SELECT 1 FROM control_signing_key_metadata previous
-               WHERE previous.environment_id = ? AND previous.key_purpose = ?
-                 AND previous.state = 'previous' AND previous.slot = ?
-                 AND previous.key_id = ? AND previous.public_key_fingerprint = ?
+              SELECT 1 FROM control_key_states previous
+               WHERE previous.environment_id = ? AND previous.record_kind = 'signing_key'
+                 AND previous.state_key = ? AND previous.key_purpose = ?
+                 AND previous.state = 'retiring' AND previous.slot = ?
+                 AND previous.key_id = ? AND previous.key_fingerprint = ?
             )
-       )`,
+       )
+      ON CONFLICT(event_id) DO NOTHING`,
       params: [
         `audit:${operationId}:activated`,
         input.environmentId,
@@ -721,22 +743,24 @@ export async function activateControlSigningKeyRotation(input: {
         }),
         now,
         input.environmentId,
+        candidateStateKey,
         input.staged.purpose,
-        input.staged.candidateSlot.toLowerCase(),
+        candidateSlotLower,
         input.staged.candidateKeyId,
         input.staged.candidateFingerprint,
         input.environmentId,
+        activeStateKey,
         input.staged.purpose,
-        input.staged.activeSlot.toLowerCase(),
+        activeSlotLower,
         input.staged.activeKeyId,
         input.staged.activeFingerprint,
       ],
     },
     {
-      sql: `SELECT slot, key_id, public_jwk_json, public_key_fingerprint, state, updated_at
-              FROM control_signing_key_metadata
-             WHERE environment_id = ? AND key_purpose = ?
-               AND state IN ('active', 'previous') ORDER BY state, slot`,
+      sql: `SELECT slot, key_id, payload_json, key_fingerprint, state, updated_at
+              FROM control_key_states
+             WHERE environment_id = ? AND record_kind = 'signing_key' AND key_purpose = ?
+               AND state IN ('active', 'retiring') ORDER BY state, slot`,
       params: [input.environmentId, input.staged.purpose],
     },
   ]);
@@ -746,15 +770,15 @@ export async function activateControlSigningKeyRotation(input: {
     'signing_key_rotation_activation_reflection_invalid'
   );
   const active = reflected.find((row) => row.state === 'active');
-  const previous = reflected.find((row) => row.state === 'previous');
+  const previous = reflected.find((row) => row.state === 'retiring');
   if (
     reflected.length !== 2 ||
-    active?.slot !== input.staged.candidateSlot.toLowerCase() ||
+    active?.slot !== candidateSlotLower ||
     active.key_id !== input.staged.candidateKeyId ||
-    active.public_key_fingerprint !== input.staged.candidateFingerprint ||
-    previous?.slot !== input.staged.activeSlot.toLowerCase() ||
+    active.key_fingerprint !== input.staged.candidateFingerprint ||
+    previous?.slot !== activeSlotLower ||
     previous.key_id !== input.staged.activeKeyId ||
-    previous.public_key_fingerprint !== input.staged.activeFingerprint
+    previous.key_fingerprint !== input.staged.activeFingerprint
   ) {
     throw new Error('signing_key_rotation_activation_reflection_failed');
   }

@@ -137,7 +137,7 @@ async function unpublished(
      VALUES (?, ?, 'person', 'active', NULL, ?, 1, 1)`
   ).run(`subject:${USER}`, TENANT, ACCOUNT);
   db.prepare(
-    `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+    `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
        primary_subject_id, metadata_json, created_at, updated_at, directory_publication_state,
        registration_state)
      VALUES (?, ?, 'user', 'active', ?, ?, '{}', 1, 1, ?, 'registered')`
@@ -178,9 +178,12 @@ async function unpublished(
   );
   // The mark's time is up (the sign-up began 72 hours before).
   db.prepare(
-    `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
-     VALUES (?, ?, 'email_code', ?, ?)`
-  ).run(TENANT, USER, NOW_SECONDS - 73 * 3600, NOW_SECONDS - 3600);
+    `UPDATE identity_accounts
+        SET registration_pending_flow = 'email_code',
+            registration_pending_created_at = ?,
+            registration_pending_expires_at = ?
+      WHERE tenant_id = ? AND user_id = ?`
+  ).run(NOW_SECONDS - 73 * 3600, NOW_SECONDS - 3600, TENANT, USER);
 }
 
 const run = () =>
@@ -199,15 +202,6 @@ beforeEach(() => {
   mocks.kv.clear();
   const store = openCoreStore(TENANT);
   db = store.db;
-  db.exec(
-    renderPortableMigrationSql(
-      readMigrationSource(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '007_account_registration_pending.sql'
-      ),
-      'sqlite'
-    )
-  );
   // As D1: the removal's prepare runs as one batch.
   core = { ...store.adapter, getType: () => 'd1' };
   mocks.operationsAdapter = core;
@@ -305,7 +299,11 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       env,
       expect.objectContaining({ userId: 'system', action: 'user.deleted', resourceId: USER })
     );
-    expect(one('SELECT COUNT(*) AS n FROM account_registration_pending')).toEqual({ n: 0 });
+    expect(
+      one(
+        'SELECT COUNT(*) AS n FROM identity_accounts WHERE registration_pending_expires_at IS NOT NULL'
+      )
+    ).toEqual({ n: 0 });
   });
 
   it('releases an allocation still only reserved, and counts none', async () => {
@@ -338,7 +336,11 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     // Moved later (24 h), still its own: not this clean-up's deletion.
     expect(
       one<{ created_at: number; expires_at: number }>(
-        'SELECT created_at, expires_at FROM account_registration_pending'
+        `SELECT registration_pending_created_at AS created_at,
+                registration_pending_expires_at AS expires_at
+           FROM identity_accounts
+          WHERE id = ?`,
+        ACCOUNT
       )
     ).toMatchObject({ expires_at: NOW_SECONDS + 24 * 3600 });
   });
@@ -423,7 +425,10 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     );
     await expect(run()).resolves.toMatchObject({ failed: 1 });
     expect(
-      one<{ created_at: number }>('SELECT created_at FROM account_registration_pending')
+      one<{ created_at: number }>(
+        'SELECT registration_pending_created_at AS created_at FROM identity_accounts WHERE id = ?',
+        ACCOUNT
+      )
     ).toEqual({ created_at: 0 });
 
     // The next run resumes it as it is (nothing checked again), adopting the prepared removal.
@@ -438,7 +443,11 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       // Its decision time, kept in its mark since the first attempt.
       expect.objectContaining({ createdAt: NOW_SECONDS * 1000 })
     );
-    expect(one('SELECT COUNT(*) AS n FROM account_registration_pending')).toEqual({ n: 0 });
+    expect(
+      one(
+        'SELECT COUNT(*) AS n FROM identity_accounts WHERE registration_pending_expires_at IS NOT NULL'
+      )
+    ).toEqual({ n: 0 });
   });
 
   it('lets a resume that arrives while it is being taken keep its creation', async () => {
@@ -494,12 +503,16 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       `UPDATE account_creation_operations SET status = 'blocked',
           last_error_code = 'registration_abandoned', updated_at = ?`
     ).run(NOW_SECONDS - 10);
-    db.prepare('UPDATE account_registration_pending SET created_at = 0, expires_at = ?').run(
-      NOW_SECONDS - 10
-    );
+    db.prepare(
+      'UPDATE identity_accounts SET registration_pending_created_at = 0, registration_pending_expires_at = ?'
+    ).run(NOW_SECONDS - 10);
 
     await expect(run()).resolves.toMatchObject({ deleted_unpublished: 1 });
-    expect(one('SELECT COUNT(*) AS n FROM account_registration_pending')).toEqual({ n: 0 });
+    expect(
+      one(
+        'SELECT COUNT(*) AS n FROM identity_accounts WHERE registration_pending_expires_at IS NOT NULL'
+      )
+    ).toEqual({ n: 0 });
   });
 
   it('gives up nothing for an account under a legal hold', async () => {

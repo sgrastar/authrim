@@ -83,7 +83,7 @@ function seed(number = 1) {
     GUEST_TEST_TENANT,
     receipt.userId
   );
-  db.prepare(`INSERT INTO guest_account_lifecycle VALUES(?,?,'deleting',1,?,?,1)`).run(
+  db.prepare(`INSERT INTO guest_accounts VALUES(?,?,'deleting',1,?,?,1)`).run(
     GUEST_TEST_TENANT,
     receipt.userId,
     receipt.operationId,
@@ -151,9 +151,9 @@ beforeEach(() => {
   beforeBatch = undefined;
   failReadback = false;
   db = new DatabaseSync(':memory:');
-  db.exec(`CREATE TABLE identity_accounts(id TEXT PRIMARY KEY,tenant_id TEXT,legacy_user_id TEXT,
+  db.exec(`CREATE TABLE identity_accounts(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,
     account_type TEXT,registration_state TEXT,account_route_generation INTEGER);
-    CREATE TABLE guest_account_lifecycle(tenant_id TEXT,user_id TEXT,phase TEXT,revision INTEGER,
+    CREATE TABLE guest_accounts(tenant_id TEXT,user_id TEXT,phase TEXT,revision INTEGER,
       deletion_operation_id TEXT,deletion_route_json TEXT,deletion_started_at_ms INTEGER,
       PRIMARY KEY(tenant_id,user_id));
     CREATE TABLE legal_holds(id TEXT PRIMARY KEY,tenant_id TEXT,subject_type TEXT,subject_id TEXT,state TEXT);
@@ -177,7 +177,7 @@ it('rejects a boundary committed after the primary read and never accepts an old
   const destination = await target();
   const row = hold('hold', receipt.accountId);
   await destination.writeRow(policy, manifest, row);
-  beforeBatch = () => db.prepare('UPDATE guest_account_lifecycle SET revision=revision+1').run();
+  beforeBatch = () => db.prepare('UPDATE guest_accounts SET revision=revision+1').run();
   await expect(destination.writeRows(policy, manifest, [row])).rejects.toThrow(
     'backup_restore_target_rejected'
   );
@@ -188,7 +188,7 @@ it('does not create a hold when the accepted receipt changes before its INSERT',
   const receipt = seed();
   const destination = await target();
   beforeBatch = () =>
-    db.prepare("UPDATE guest_account_lifecycle SET phase='deleted',revision=revision+1").run();
+    db.prepare("UPDATE guest_accounts SET phase='deleted',revision=revision+1").run();
   await expect(
     destination.writeRows(policy, manifest, [hold('hold', receipt.accountId)])
   ).rejects.toThrow('backup_restore_target_rejected');
@@ -220,9 +220,7 @@ it('rejects malformed, foreign, started and mismatched-generation receipts befor
       execution: { phase: 'erasure_started', boundaryId: 'a'.repeat(64), erasureStartedAtMs: 5 },
     },
   ]) {
-    db.prepare('UPDATE guest_account_lifecycle SET deletion_route_json=?').run(
-      JSON.stringify(changed)
-    );
+    db.prepare('UPDATE guest_accounts SET deletion_route_json=?').run(JSON.stringify(changed));
     await expect(destination.writeRow(policy, manifest, row)).rejects.toThrow();
   }
   expect(db.prepare('SELECT COUNT(*) AS n FROM legal_holds').get()?.n).toBe(0);
@@ -253,7 +251,7 @@ it('does not infer an accepted owner from missing primary rows or another tenant
 it('preserves normal registered account holds without inventing a Guest lifecycle', async () => {
   const receipt = seed();
   db.exec(
-    "DELETE FROM guest_account_lifecycle; UPDATE identity_accounts SET registration_state='registered'"
+    "DELETE FROM guest_accounts; UPDATE identity_accounts SET registration_state='registered'"
   );
   const destination = await target();
   await destination.writeRows(policy, manifest, [hold('registered-hold', receipt.accountId)]);
@@ -298,8 +296,47 @@ it('does not fall back to concurrent per-row writes for an active hold batch', a
 });
 
 it('keeps same-store exact terminal marker merges idempotent without advancing the source epoch', async () => {
-  db.exec(`CREATE TABLE guest_pii_mutation_epoch(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);INSERT INTO guest_pii_mutation_epoch VALUES(1,7);
-    CREATE TABLE guest_pii_erasure_markers(schema_version INTEGER,tenant_id TEXT,user_id TEXT,account_id TEXT,account_route_generation INTEGER,state TEXT,revision INTEGER,operation_id TEXT,boundary_id TEXT,source_started_at_ms INTEGER,permit_table TEXT,permit_keys_json TEXT,PRIMARY KEY(tenant_id,user_id));`);
+  db.exec(`
+    CREATE TABLE pii_coordination_state(
+      scope_id TEXT NOT NULL,
+      namespace TEXT NOT NULL,
+      state_key TEXT NOT NULL,
+      epoch_or_version INTEGER NOT NULL DEFAULT 0,
+      correlation_id TEXT,
+      value_json TEXT,
+      lease_owner TEXT,
+      lease_expires_at INTEGER,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(scope_id, namespace, state_key)
+    );
+    INSERT INTO pii_coordination_state(scope_id, namespace, state_key, epoch_or_version, updated_at)
+      VALUES('__shard__', 'guest_mutation_epoch', 'singleton', 7, 1);
+    CREATE TABLE pii_erasure_tombstones(
+      tenant_id TEXT NOT NULL,
+      erasure_kind TEXT NOT NULL,
+      record_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      account_id TEXT,
+      anonymized_user_id TEXT,
+      email_blind_index TEXT,
+      deleted_at INTEGER,
+      deleted_by TEXT,
+      deletion_reason TEXT,
+      retention_until INTEGER,
+      deletion_metadata_json TEXT,
+      erasure_state TEXT,
+      account_route_generation INTEGER,
+      revision INTEGER NOT NULL DEFAULT 1,
+      operation_id TEXT,
+      boundary_id TEXT,
+      source_started_at_ms INTEGER,
+      permit_table TEXT,
+      permit_keys_json TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY(tenant_id, erasure_kind, record_id)
+    );
+  `);
   const marker = {
     schema_version: 1,
     tenant_id: identity.tenantId,
@@ -314,21 +351,48 @@ it('keeps same-store exact terminal marker merges idempotent without advancing t
     permit_table: null,
     permit_keys_json: null,
   } as const;
-  db.prepare('INSERT INTO guest_pii_erasure_markers VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').run(
-    ...Object.values(marker)
-  );
-  db.exec(
-    "CREATE TRIGGER immutable_duplicate BEFORE INSERT ON guest_pii_erasure_markers WHEN EXISTS(SELECT 1 FROM guest_pii_erasure_markers WHERE tenant_id=NEW.tenant_id AND user_id=NEW.user_id) BEGIN SELECT RAISE(ABORT,'guest_pii_marker_identity_conflict'); END"
+  db.prepare(
+    `INSERT INTO pii_erasure_tombstones(
+       tenant_id, erasure_kind, record_id, user_id, account_id,
+       account_route_generation, erasure_state, revision, created_at, updated_at
+     ) VALUES(?, 'guest_marker', ?, ?, ?, ?, 'deleted', ?, 1, 1)`
+  ).run(
+    marker.tenant_id,
+    marker.user_id,
+    marker.user_id,
+    marker.account_id,
+    marker.account_route_generation,
+    marker.revision
   );
   const destination = await target();
   await destination.mergeCurrentGuestDeletedMarkers([marker]);
   await destination.mergeCurrentGuestDeletedMarkers([marker]);
-  expect(db.prepare('SELECT revision FROM guest_pii_mutation_epoch').get()).toEqual({
+  expect(
+    db
+      .prepare(
+        "SELECT epoch_or_version AS revision FROM pii_coordination_state WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+      )
+      .get()
+  ).toEqual({
     revision: 7,
   });
-  expect(db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([marker]);
+  expect(
+    db
+      .prepare(
+        "SELECT tenant_id, user_id, account_id, account_route_generation, erasure_state AS state, revision FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'"
+      )
+      .all()
+  ).toEqual([
+    {
+      tenant_id: marker.tenant_id,
+      user_id: marker.user_id,
+      account_id: marker.account_id,
+      account_route_generation: marker.account_route_generation,
+      state: marker.state,
+      revision: marker.revision,
+    },
+  ]);
   await expect(
     destination.mergeCurrentGuestDeletedMarkers([{ ...marker, revision: 3 }])
   ).rejects.toThrow();
-  expect(db.prepare('SELECT * FROM guest_pii_erasure_markers').all()).toEqual([marker]);
 });

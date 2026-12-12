@@ -54,6 +54,10 @@ export interface CreateTombstoneInput {
   metadata?: Record<string, unknown>;
 }
 
+const TOMBSTONE_SELECT_COLS = `record_id AS id, tenant_id, email_blind_index, deleted_at,
+  deleted_by, deletion_reason, retention_until, deletion_metadata_json AS deletion_metadata,
+  created_at, updated_at`;
+
 /**
  * Tombstone Repository
  */
@@ -78,17 +82,20 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
 
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'users_pii_tombstone',
-      primaryKey: 'id',
+      tableName: 'pii_erasure_tombstones',
+      primaryKey: 'record_id',
       softDelete: false, // Tombstones are never soft-deleted
       allowedFields: [
         'tenant_id',
+        'erasure_kind',
+        'record_id',
+        'user_id',
         'email_blind_index',
         'deleted_at',
         'deleted_by',
         'deletion_reason',
         'retention_until',
-        'deletion_metadata',
+        'deletion_metadata_json',
       ],
     });
   }
@@ -108,6 +115,7 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const now = getCurrentTimestamp();
     const retentionDays = input.retention_days ?? TombstoneRepository.DEFAULT_RETENTION_DAYS;
     const retentionMs = retentionDays * 24 * 60 * 60 * 1000;
+    const baseUserId = input.id.includes('#') ? input.id.slice(0, input.id.indexOf('#')) : input.id;
 
     const tombstone: Tombstone = {
       id: input.id,
@@ -123,16 +131,17 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     };
 
     const sql = `
-      INSERT INTO users_pii_tombstone (
-        id, tenant_id, email_blind_index, deleted_at, deleted_by,
-        deletion_reason, retention_until, deletion_metadata,
-        created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO pii_erasure_tombstones (
+        tenant_id, erasure_kind, record_id, user_id, email_blind_index,
+        deleted_at, deleted_by, deletion_reason, retention_until,
+        deletion_metadata_json, created_at, updated_at
+      ) VALUES (?, 'tombstone', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await db.execute(sql, [
-      tombstone.id,
       tombstone.tenant_id,
+      tombstone.id,
+      baseUserId,
       tombstone.email_blind_index,
       tombstone.deleted_at,
       tombstone.deleted_by,
@@ -160,8 +169,9 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
   ): Promise<Tombstone | null> {
     const db = adapter ?? this.adapter;
     return db.queryOne<Tombstone>(
-      'SELECT * FROM users_pii_tombstone WHERE id = ? AND tenant_id = ?',
-      [userId, tenantId]
+      `SELECT ${TOMBSTONE_SELECT_COLS} FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?`,
+      [tenantId, userId]
     );
   }
 
@@ -182,12 +192,13 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const now = getCurrentTimestamp();
 
     const result = await db.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM users_pii_tombstone
-       WHERE email_blind_index = ? AND tenant_id = ? AND retention_until > ?`,
-      [emailBlindIndex, tenantId, now]
+      `SELECT COUNT(*) as count FROM pii_erasure_tombstones
+       WHERE tenant_id = ? AND erasure_kind = 'tombstone'
+         AND email_blind_index = ? AND retention_until > ?`,
+      [tenantId, emailBlindIndex, now]
     );
 
-    return (result?.count ?? 0) > 0;
+    return Number(result?.count ?? 0) > 0;
   }
 
   /**
@@ -203,8 +214,9 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const db = adapter ?? this.adapter;
     const placeholders = emailBlindIndexes.map(() => '?').join(', ');
     return db.queryOne<Pick<Tombstone, 'deleted_at' | 'retention_until'>>(
-      `SELECT deleted_at, retention_until FROM users_pii_tombstone
-       WHERE tenant_id = ? AND email_blind_index IN (${placeholders}) AND retention_until > ?
+      `SELECT deleted_at, retention_until FROM pii_erasure_tombstones
+       WHERE tenant_id = ? AND erasure_kind = 'tombstone'
+         AND email_blind_index IN (${placeholders}) AND retention_until > ?
        ORDER BY deleted_at DESC LIMIT 1`,
       [tenantId, ...emailBlindIndexes, getCurrentTimestamp()]
     );
@@ -227,9 +239,10 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const now = getCurrentTimestamp();
 
     return db.queryOne<Tombstone>(
-      `SELECT * FROM users_pii_tombstone
-       WHERE email_blind_index = ? AND tenant_id = ? AND retention_until > ?`,
-      [emailBlindIndex, tenantId, now]
+      `SELECT ${TOMBSTONE_SELECT_COLS} FROM pii_erasure_tombstones
+       WHERE tenant_id = ? AND erasure_kind = 'tombstone'
+         AND email_blind_index = ? AND retention_until > ?`,
+      [tenantId, emailBlindIndex, now]
     );
   }
 
@@ -246,7 +259,8 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const validLimit = this.validateLimit(limit);
 
     return db.query<Tombstone>(
-      'SELECT * FROM users_pii_tombstone WHERE retention_until < ? LIMIT ?',
+      `SELECT ${TOMBSTONE_SELECT_COLS} FROM pii_erasure_tombstones
+        WHERE erasure_kind = 'tombstone' AND retention_until < ? LIMIT ?`,
       [now, validLimit]
     );
   }
@@ -261,9 +275,10 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
     const db = adapter ?? this.adapter;
     const now = getCurrentTimestamp();
 
-    const result = await db.execute('DELETE FROM users_pii_tombstone WHERE retention_until < ?', [
-      now,
-    ]);
+    const result = await db.execute(
+      "DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND retention_until < ?",
+      [now]
+    );
 
     return result.rowsAffected;
   }
@@ -289,25 +304,25 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
 
     // Total count
     const totalSql = tenantId
-      ? 'SELECT COUNT(*) as count FROM users_pii_tombstone WHERE tenant_id = ?'
-      : 'SELECT COUNT(*) as count FROM users_pii_tombstone';
+      ? "SELECT COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND tenant_id = ?"
+      : "SELECT COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone'";
     const totalResult = await db.queryOne<{ count: number }>(totalSql, tenantId ? [tenantId] : []);
-    const total = totalResult?.count ?? 0;
+    const total = Number(totalResult?.count ?? 0);
 
     // Expired count
     const expiredSql = tenantId
-      ? 'SELECT COUNT(*) as count FROM users_pii_tombstone WHERE tenant_id = ? AND retention_until < ?'
-      : 'SELECT COUNT(*) as count FROM users_pii_tombstone WHERE retention_until < ?';
+      ? "SELECT COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?"
+      : "SELECT COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND retention_until < ?";
     const expiredResult = await db.queryOne<{ count: number }>(
       expiredSql,
       tenantId ? [tenantId, now] : [now]
     );
-    const expired = expiredResult?.count ?? 0;
+    const expired = Number(expiredResult?.count ?? 0);
 
     // By reason
     const reasonSql = tenantId
-      ? 'SELECT deletion_reason, COUNT(*) as count FROM users_pii_tombstone WHERE tenant_id = ? GROUP BY deletion_reason'
-      : 'SELECT deletion_reason, COUNT(*) as count FROM users_pii_tombstone GROUP BY deletion_reason';
+      ? "SELECT deletion_reason, COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND tenant_id = ? GROUP BY deletion_reason"
+      : "SELECT deletion_reason, COUNT(*) as count FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' GROUP BY deletion_reason";
     const reasonResults = await db.query<{ deletion_reason: string | null; count: number }>(
       reasonSql,
       tenantId ? [tenantId] : []
@@ -315,7 +330,7 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
 
     const byReason = new Map<string, number>();
     for (const row of reasonResults) {
-      byReason.set(row.deletion_reason ?? 'unknown', row.count);
+      byReason.set(row.deletion_reason ?? 'unknown', Number(row.count));
     }
 
     return {
@@ -344,13 +359,17 @@ export class TombstoneRepository extends BaseRepository<Tombstone> {
 
     if (tenantId) {
       return db.query<Tombstone>(
-        'SELECT * FROM users_pii_tombstone WHERE tenant_id = ? ORDER BY deleted_at DESC LIMIT ?',
+        `SELECT ${TOMBSTONE_SELECT_COLS} FROM pii_erasure_tombstones
+          WHERE erasure_kind = 'tombstone' AND tenant_id = ?
+          ORDER BY deleted_at DESC LIMIT ?`,
         [tenantId, validLimit]
       );
     }
 
     return db.query<Tombstone>(
-      'SELECT * FROM users_pii_tombstone ORDER BY deleted_at DESC LIMIT ?',
+      `SELECT ${TOMBSTONE_SELECT_COLS} FROM pii_erasure_tombstones
+        WHERE erasure_kind = 'tombstone'
+        ORDER BY deleted_at DESC LIMIT ?`,
       [validLimit]
     );
   }

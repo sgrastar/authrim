@@ -210,7 +210,7 @@ export async function normalizeLauncherInput(
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAuthContextFromHono(c, tenantId);
     const provider = await authCtx.coreAdapter.queryOne<{ config_json: string }>(
-      `SELECT config_json FROM identity_providers
+      `SELECT config_json FROM external_identity_providers
         WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_sp' AND enabled = 1`,
       [tenantId, applicationId]
     );
@@ -461,9 +461,9 @@ async function readOverlays(
   const authCtx = createAuthContextFromHono(c, tenantId);
   for (const ids of chunks(launcherIds)) {
     const rows = await authCtx.coreAdapter.query<SharedStateRow>(
-      `SELECT launcher_id, hidden, sort_order, copy_json, copy_from_version, updated_at
-         FROM shared_launcher_states
-        WHERE tenant_id = ? AND launcher_id IN (${ids.map(() => '?').join(', ')})`,
+      `SELECT id AS launcher_id, hidden, sort_order, copy_json, copy_from_version, updated_at
+         FROM application_launchers
+        WHERE tenant_id = ? AND entry_kind = 'shared_state' AND id IN (${ids.map(() => '?').join(', ')})`,
       [tenantId, ...ids]
     );
     for (const row of rows) overlays.set(row.launcher_id, readOverlay(row));
@@ -481,7 +481,7 @@ async function readTenantLaunchers(
     authCtx.coreAdapter.query<LauncherRow>(
       `SELECT id, config_json, created_at, updated_at
          FROM application_launchers
-        WHERE tenant_id = ?
+        WHERE tenant_id = ? AND entry_kind = 'tenant_launcher'
         ORDER BY updated_at ASC, id ASC
         LIMIT ?`,
       [tenantId, TENANT_LAUNCHER_LIMIT + 1]
@@ -549,21 +549,21 @@ async function writeSharedState(
     'updated_at = excluded.updated_at',
   ];
   await authCtx.coreAdapter.execute(
-    `INSERT INTO shared_launcher_states
-       (tenant_id, launcher_id, hidden, sort_order, copy_json, copy_from_version,
+    `INSERT INTO application_launchers
+       (tenant_id, id, entry_kind, config_json, hidden, sort_order, copy_json, copy_from_version,
         created_at, updated_at)
-     VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
-     ON CONFLICT (tenant_id, launcher_id) DO UPDATE SET ${sets.join(', ')}`,
+     VALUES (?, ?, 'shared_state', '{}', ?, NULL, ?, ?, ?, ?)
+     ON CONFLICT (tenant_id, id) DO UPDATE SET ${sets.join(', ')}`,
     [tenantId, id, hidden ?? 0, copyJson, fromVersion, now, now]
   );
 }
 
 /** The statement setting a shared launcher's place only (whether it is hidden or copied stays). */
-const sharedOrderSql = `INSERT INTO shared_launcher_states
-    (tenant_id, launcher_id, hidden, sort_order, copy_json, copy_from_version,
+const sharedOrderSql = `INSERT INTO application_launchers
+    (tenant_id, id, entry_kind, config_json, hidden, sort_order, copy_json, copy_from_version,
      created_at, updated_at)
-  VALUES (?, ?, 0, ?, NULL, NULL, ?, ?)
-  ON CONFLICT (tenant_id, launcher_id) DO UPDATE
+  VALUES (?, ?, 'shared_state', '{}', 0, ?, NULL, NULL, ?, ?)
+  ON CONFLICT (tenant_id, id) DO UPDATE
     SET sort_order = excluded.sort_order, updated_at = excluded.updated_at`;
 
 function chunks<T>(values: T[], size = 90): T[][] {
@@ -615,7 +615,7 @@ async function filterAvailableLinkedApplications(
   for (const ids of chunks(samlIds)) {
     const placeholders = ids.map(() => '?').join(', ');
     const rows = await authCtx.coreAdapter.query<{ id: string; config_json: string }>(
-      `SELECT id, config_json FROM identity_providers
+      `SELECT id, config_json FROM external_identity_providers
         WHERE tenant_id = ? AND id IN (${placeholders})
           AND provider_type = 'saml_sp' AND enabled = 1`,
       [tenantId, ...ids]
@@ -761,9 +761,9 @@ export async function adminLauncherCreateHandler(c: LauncherContext): Promise<Re
     // The limit is checked in the statement too, so two created at once cannot pass it together.
     const inserted = await authCtx.coreAdapter.execute(
       `INSERT INTO application_launchers
-        (tenant_id, id, config_json, created_at, updated_at)
-       SELECT ?, ?, ?, ?, ?
-        WHERE (SELECT COUNT(*) FROM application_launchers WHERE tenant_id = ?) < ?`,
+        (tenant_id, id, entry_kind, config_json, created_at, updated_at)
+       SELECT ?, ?, 'tenant_launcher', ?, ?, ?
+        WHERE (SELECT COUNT(*) FROM application_launchers WHERE tenant_id = ? AND entry_kind = 'tenant_launcher') < ?`,
       [tenantId, id, JSON.stringify(launcher), now, now, tenantId, TENANT_LAUNCHER_LIMIT]
     );
     if (inserted.rowsAffected !== 1) {
@@ -908,7 +908,7 @@ export async function adminLauncherUpdateHandler(c: LauncherContext): Promise<Re
     await authCtx.coreAdapter.execute(
       `UPDATE application_launchers
           SET config_json = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND id = ? AND entry_kind = 'tenant_launcher'`,
       [JSON.stringify(updated), now, tenantId, id]
     );
     await recordAdminAudit(c, 'launcher.updated', id, {
@@ -946,9 +946,9 @@ export async function adminLauncherCustomizationDeleteHandler(
       const next = { ...overlay, copy: null, copy_from_version: null };
       const tenantId = getTenantIdFromContext(c);
       await createAuthContextFromHono(c, tenantId).coreAdapter.execute(
-        `UPDATE shared_launcher_states
+        `UPDATE application_launchers
             SET copy_json = NULL, copy_from_version = NULL, updated_at = ?
-          WHERE tenant_id = ? AND launcher_id = ?`,
+          WHERE tenant_id = ? AND id = ? AND entry_kind = 'shared_state'`,
         [now, tenantId, id]
       );
       await recordAdminAudit(c, 'launcher.shared_reverted', id, {
@@ -1014,7 +1014,7 @@ export async function adminLauncherOrderHandler(c: LauncherContext): Promise<Res
         statements.push({
           sql: `UPDATE application_launchers
                    SET config_json = ?, updated_at = ?
-                 WHERE tenant_id = ? AND id = ?`,
+                 WHERE tenant_id = ? AND id = ? AND entry_kind = 'tenant_launcher'`,
           params: [JSON.stringify(launcher), now, tenantId, id],
         });
         ordered.push({ ...launcher, shared: null });
@@ -1057,7 +1057,7 @@ export async function adminLauncherDeleteHandler(c: LauncherContext): Promise<Re
     const row = await authCtx.coreAdapter.queryOne<LauncherRow>(
       `SELECT id, config_json, created_at, updated_at
          FROM application_launchers
-        WHERE tenant_id = ? AND id = ?`,
+        WHERE tenant_id = ? AND id = ? AND entry_kind = 'tenant_launcher'`,
       [tenantId, id]
     );
     if (!row) {
@@ -1076,7 +1076,7 @@ export async function adminLauncherDeleteHandler(c: LauncherContext): Promise<Re
     }
     const existing = ownLauncher(row);
     await authCtx.coreAdapter.execute(
-      'DELETE FROM application_launchers WHERE tenant_id = ? AND id = ?',
+      "DELETE FROM application_launchers WHERE tenant_id = ? AND id = ? AND entry_kind = 'tenant_launcher'",
       [tenantId, id]
     );
     await recordAdminAudit(c, 'launcher.deleted', id, {
@@ -1170,9 +1170,10 @@ async function resolveAccountAudience(
     ),
     customClaimResolver.resolveFieldValues(tenantId, userId, customFieldKeys),
     authCtx.coreAdapter.query<{ attribute_name: string; attribute_value: string }>(
-      `SELECT attribute_name, attribute_value FROM user_verified_attributes
-        WHERE tenant_id = ? AND user_id = ? AND (expires_at IS NULL OR expires_at > CURRENT_TIMESTAMP)`,
-      [tenantId, userId]
+      `SELECT attribute_name, attribute_value FROM subject_verifications
+        WHERE tenant_id = ? AND record_kind = 'verified_attribute' AND user_id = ?
+          AND (expires_at IS NULL OR expires_at > ?)`,
+      [tenantId, userId, new Date(now * 1000).toISOString()]
     ),
   ]);
   const attributes = new Map<string, string[]>();
@@ -1270,6 +1271,92 @@ export function accountLauncher(launcher: ApplicationLauncher, favorite: boolean
   };
 }
 
+interface StoredLauncherFavorite {
+  launcher_id: string;
+  created_at: number;
+}
+
+function parseLauncherFavoritesJson(raw: string | null | undefined): StoredLauncherFavorite[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const entries: StoredLauncherFavorite[] = [];
+    for (const item of parsed) {
+      if (typeof item === 'string' && item && !seen.has(item)) {
+        seen.add(item);
+        entries.push({ launcher_id: item, created_at: 0 });
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        const record = item as { launcher_id?: unknown; created_at?: unknown };
+        if (
+          typeof record.launcher_id === 'string' &&
+          record.launcher_id &&
+          !seen.has(record.launcher_id)
+        ) {
+          seen.add(record.launcher_id);
+          entries.push({
+            launcher_id: record.launcher_id,
+            created_at: typeof record.created_at === 'number' ? record.created_at : 0,
+          });
+        }
+      }
+    }
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+async function readUserLauncherFavorites(
+  adapter: Pick<ReturnType<typeof createAuthContextFromHono>['coreAdapter'], 'queryOne'>,
+  tenantId: string,
+  userId: string
+): Promise<StoredLauncherFavorite[]> {
+  const row = await adapter.queryOne<{ launcher_favorites_json: string | null }>(
+    'SELECT launcher_favorites_json FROM identity_accounts WHERE tenant_id = ? AND user_id = ? LIMIT 1',
+    [tenantId, userId]
+  );
+  return parseLauncherFavoritesJson(row?.launcher_favorites_json);
+}
+
+async function mutateUserLauncherFavorites(
+  adapter: ReturnType<typeof createAuthContextFromHono>['coreAdapter'],
+  tenantId: string,
+  userId: string,
+  transform: (current: StoredLauncherFavorite[]) => StoredLauncherFavorite[]
+): Promise<void> {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const row = await adapter.queryOne<{
+      id: string;
+      launcher_favorites_json: string | null;
+      version?: number | null;
+    }>(
+      'SELECT id, launcher_favorites_json, version FROM identity_accounts WHERE tenant_id = ? AND user_id = ? LIMIT 1',
+      [tenantId, userId]
+    );
+    if (!row) return;
+    const current = parseLauncherFavoritesJson(row.launcher_favorites_json);
+    const next = transform(current);
+    const nextJson = JSON.stringify(next);
+    if (nextJson === JSON.stringify(current)) return;
+    if (typeof row.version === 'number') {
+      const result = await adapter.execute(
+        'UPDATE identity_accounts SET launcher_favorites_json = ?, version = ?, updated_at = ? WHERE tenant_id = ? AND id = ? AND version = ?',
+        [nextJson, row.version + 1, Math.floor(Date.now() / 1000), tenantId, row.id, row.version]
+      );
+      if (result.rowsAffected === 1) return;
+    } else {
+      await adapter.execute(
+        'UPDATE identity_accounts SET launcher_favorites_json = ?, updated_at = ? WHERE tenant_id = ? AND id = ?',
+        [nextJson, Math.floor(Date.now() / 1000), tenantId, row.id]
+      );
+      return;
+    }
+  }
+  throw new Error('launcher_favorites_cas_conflict');
+}
+
 export async function getAccountLaunchersHandler(c: LauncherContext): Promise<Response> {
   c.header('Cache-Control', 'private, no-store');
   const session = await requireAccountSession(c);
@@ -1284,10 +1371,7 @@ export async function getAccountLaunchersHandler(c: LauncherContext): Promise<Re
     } = await readLaunchers(c, { lenient: true });
     const [launchers, favorites] = await Promise.all([
       visibleAccountLaunchers(c, session.userId, definitions),
-      authCtx.coreAdapter.query<{ launcher_id: string }>(
-        'SELECT launcher_id FROM launcher_favorites WHERE tenant_id = ? AND user_id = ?',
-        [tenantId, session.userId]
-      ),
+      readUserLauncherFavorites(authCtx.coreAdapter, tenantId, session.userId),
     ]);
     const definitionsById = new Map(definitions.map((launcher) => [launcher.id, launcher]));
     const staleFavoriteIds = [
@@ -1306,14 +1390,13 @@ export async function getAccountLaunchersHandler(c: LauncherContext): Promise<Re
       ),
     ];
     if (staleFavoriteIds.length > 0) {
+      const staleSet = new Set(staleFavoriteIds);
       try {
-        await authCtx.coreAdapter.batch(
-          chunks(staleFavoriteIds).map((ids) => ({
-            sql: `DELETE FROM launcher_favorites
-                   WHERE tenant_id = ? AND user_id = ?
-                     AND launcher_id IN (${ids.map(() => '?').join(', ')})`,
-            params: [tenantId, session.userId, ...ids],
-          }))
+        await mutateUserLauncherFavorites(
+          authCtx.coreAdapter,
+          tenantId,
+          session.userId,
+          (current) => current.filter((entry) => !staleSet.has(entry.launcher_id))
         );
       } catch (error) {
         getLogger(c)
@@ -1351,7 +1434,7 @@ export async function buildLaunchTarget(
   if (launcher.application_type === 'saml_sp') {
     if (!launcher.application_id) return null;
     const provider = await authCtx.coreAdapter.queryOne<{ config_json: string }>(
-      `SELECT config_json FROM identity_providers
+      `SELECT config_json FROM external_identity_providers
         WHERE tenant_id = ? AND id = ? AND provider_type = 'saml_sp' AND enabled = 1`,
       [tenantId, launcher.application_id]
     );
@@ -1442,16 +1525,15 @@ export async function setAccountLauncherFavoriteHandler(c: LauncherContext): Pro
     const tenantId = getTenantIdFromContext(c);
     const authCtx = createAccountAuthContextFromHono(c, tenantId);
     if (body.favorite) {
-      await authCtx.coreAdapter.execute(
-        `INSERT INTO launcher_favorites (tenant_id, user_id, launcher_id, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT (tenant_id, user_id, launcher_id) DO NOTHING`,
-        [tenantId, session.userId, launcher.id, Date.now()]
+      const now = Date.now();
+      await mutateUserLauncherFavorites(authCtx.coreAdapter, tenantId, session.userId, (current) =>
+        current.some((entry) => entry.launcher_id === launcher.id)
+          ? current
+          : [...current, { launcher_id: launcher.id, created_at: now }]
       );
     } else {
-      await authCtx.coreAdapter.execute(
-        'DELETE FROM launcher_favorites WHERE tenant_id = ? AND user_id = ? AND launcher_id = ?',
-        [tenantId, session.userId, launcher.id]
+      await mutateUserLauncherFavorites(authCtx.coreAdapter, tenantId, session.userId, (current) =>
+        current.filter((entry) => entry.launcher_id !== launcher.id)
       );
     }
     await recordAccountOperation(c, {

@@ -39,11 +39,11 @@ export const DIRECTORY_JOB_CLASSES = [
 export type DirectoryJobClass = (typeof DIRECTORY_JOB_CLASSES)[number];
 
 interface DirectoryJobCursorRow {
-  job_class: DirectoryJobClass;
-  owner_id: string | null;
-  fencing_token: number | string;
+  state_key: DirectoryJobClass;
+  lease_owner: string | null;
+  epoch_or_version: number | string;
   lease_expires_at: number | string | null;
-  cursor_json: string;
+  value_json: string;
   budget_remaining: number | string;
 }
 
@@ -166,18 +166,21 @@ async function claimDirectoryJob(
   nowSeconds: number
 ): Promise<DirectoryJobCursorRow | null> {
   await adapter.execute(
-    `INSERT OR IGNORE INTO lookup_directory_job_cursors (
-       job_class, cursor_json, budget_remaining, updated_at
-     ) VALUES (?, ?, 0, ?)`,
+    `INSERT INTO lookup_coordination_state (
+       scope_id, namespace, state_key, epoch_or_version, correlation_id, value_json,
+       lease_owner, lease_expires_at, budget_remaining, last_started_at, last_completed_at,
+       last_error_code, updated_at
+     ) VALUES ('__shard__', 'directory_job_cursor', ?, 0, NULL, ?, NULL, NULL, 0, NULL, NULL, NULL, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
     [jobClass, JSON.stringify(initialCursor(jobClass)), nowSeconds]
   );
   const claimed = await adapter.execute(
-    `UPDATE lookup_directory_job_cursors
-        SET owner_id = ?, fencing_token = fencing_token + 1,
+    `UPDATE lookup_coordination_state
+        SET lease_owner = ?, epoch_or_version = epoch_or_version + 1,
             lease_expires_at = ?, budget_remaining = ?, last_started_at = ?,
             last_error_code = NULL, updated_at = ?
-      WHERE job_class = ?
-        AND (owner_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
+      WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor' AND state_key = ?
+        AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
     [
       ownerId,
       nowSeconds + DIRECTORY_LEASE_SECONDS,
@@ -190,10 +193,11 @@ async function claimDirectoryJob(
   );
   if (claimed.rowsAffected !== 1) return null;
   return adapter.queryOne<DirectoryJobCursorRow>(
-    `SELECT job_class, owner_id, fencing_token, lease_expires_at,
-            cursor_json, budget_remaining
-       FROM lookup_directory_job_cursors
-      WHERE job_class = ? AND owner_id = ?`,
+    `SELECT state_key, lease_owner, epoch_or_version, lease_expires_at,
+            value_json, budget_remaining
+       FROM lookup_coordination_state
+      WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+        AND state_key = ? AND lease_owner = ?`,
     [jobClass, ownerId]
   );
 }
@@ -209,23 +213,24 @@ async function releaseDirectoryJob(
     errorCode: string | null;
   }
 ): Promise<void> {
+  const setCompletedAt = input.errorCode === null ? 'last_completed_at = ?,' : '';
   const result = await adapter.execute(
-    `UPDATE lookup_directory_job_cursors
-        SET owner_id = NULL, lease_expires_at = NULL, cursor_json = ?,
+    `UPDATE lookup_coordination_state
+        SET lease_owner = NULL, lease_expires_at = NULL, value_json = ?,
             budget_remaining = ?,
-            last_completed_at = CASE WHEN ? IS NULL THEN ? ELSE last_completed_at END,
+            ${setCompletedAt}
             last_error_code = ?, updated_at = ?
-      WHERE job_class = ? AND owner_id = ? AND fencing_token = ?`,
+      WHERE scope_id = '__shard__' AND namespace = 'directory_job_cursor'
+        AND state_key = ? AND lease_owner = ? AND epoch_or_version = ?`,
     [
       input.cursorJson,
       input.budgetRemaining,
+      ...(input.errorCode === null ? [input.nowSeconds] : []),
       input.errorCode,
       input.nowSeconds,
-      input.errorCode,
-      input.nowSeconds,
-      lease.job_class,
+      lease.state_key,
       input.ownerId,
-      safeInteger(lease.fencing_token),
+      safeInteger(lease.epoch_or_version),
     ]
   );
   if (result.rowsAffected !== 1) throw new Error('directory_job_stale_lease');
@@ -261,7 +266,7 @@ export async function runDirectoryScheduledJobs(
       continue;
     }
     try {
-      const cursor = parseCursor(lease.cursor_json);
+      const cursor = parseCursor(lease.value_json);
       const result = validateProcessorResult(
         await processor({
           adapter,
@@ -270,7 +275,7 @@ export async function runDirectoryScheduledJobs(
           rowLimit: policy.rowLimit,
           deadlineMs: Math.min(invocationDeadline, nowMs() + policy.wallClockMs),
           ownerId,
-          fencingToken: safeInteger(lease.fencing_token),
+          fencingToken: safeInteger(lease.epoch_or_version),
           nowMs,
         }),
         policy.rowLimit
@@ -288,7 +293,7 @@ export async function runDirectoryScheduledJobs(
       const errorCode = safeDirectoryJobErrorCode(error);
       await releaseDirectoryJob(adapter, lease, {
         ownerId,
-        cursorJson: lease.cursor_json,
+        cursorJson: lease.value_json,
         budgetRemaining: safeInteger(lease.budget_remaining),
         nowSeconds: Math.floor(nowMs() / 1000),
         errorCode,
@@ -389,6 +394,22 @@ function accountLifecyclePayload(row: AccountLifecycleEventClaimRow): AccountLif
   return value as unknown as AccountLifecyclePayload;
 }
 
+function extractLifecyclePluginTargetsJson(metadataJson: string | null | undefined): string | null {
+  if (metadataJson === null || metadataJson === undefined) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(metadataJson);
+  } catch {
+    throw new Error('account_lifecycle_plugin_targets_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('account_lifecycle_plugin_targets_invalid');
+  }
+  const record = parsed as Record<string, unknown>;
+  if (!('plugin_targets' in record) || record.plugin_targets === null) return null;
+  return JSON.stringify(record.plugin_targets);
+}
+
 async function claimAccountLifecycleEvent(
   session: D1DatabaseSession,
   ownerId: string,
@@ -396,20 +417,23 @@ async function claimAccountLifecycleEvent(
 ): Promise<AccountLifecycleEventClaimRow | null> {
   const candidate = await firstSession<{ event_id: string }>(
     session,
-    `SELECT event_id FROM account_lifecycle_event_outbox
-      WHERE (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-         OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-      ORDER BY created_at, event_id LIMIT 1`,
+    `SELECT id AS event_id FROM core_event_outbox
+      WHERE outbox_kind = 'account_lifecycle'
+        AND (
+          (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+          OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        )
+      ORDER BY created_at, id LIMIT 1`,
     [now, now]
   );
   if (!candidate || !SAFE_RUNTIME_ID.test(candidate.event_id)) return null;
   const claimed = await session
     .prepare(
-      `UPDATE account_lifecycle_event_outbox
+      `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
-        WHERE event_id = ? AND (
+        WHERE id = ? AND outbox_kind = 'account_lifecycle' AND (
           (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
           OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
         )`
@@ -417,14 +441,22 @@ async function claimAccountLifecycleEvent(
     .bind(ownerId, now + ACCOUNT_EVENT_LEASE_SECONDS, now, candidate.event_id, now, now)
     .run();
   if ((claimed.meta.changes ?? 0) !== 1) return null;
-  return firstSession<AccountLifecycleEventClaimRow>(
+  const row = await firstSession<
+    Omit<AccountLifecycleEventClaimRow, 'plugin_targets_json'> & { metadata_json: string | null }
+  >(
     session,
-    `SELECT event_id, tenant_id, account_id, operation_id, event_type, event_version,
-            payload_json, plugin_targets_json, attempt_count, created_at
-       FROM account_lifecycle_event_outbox
-      WHERE event_id = ? AND status = 'leased' AND lease_owner = ?`,
+    `SELECT id AS event_id, tenant_id, subject_id AS account_id, operation_id,
+            event_type, event_version, payload_json, metadata_json, attempt_count, created_at
+       FROM core_event_outbox
+      WHERE id = ? AND outbox_kind = 'account_lifecycle'
+        AND status = 'leased' AND lease_owner = ?`,
     [candidate.event_id, ownerId]
   );
+  if (!row) return null;
+  return {
+    ...row,
+    plugin_targets_json: extractLifecyclePluginTargetsJson(row.metadata_json),
+  };
 }
 
 async function claimAccountLifecycleEventByOperation(
@@ -439,8 +471,8 @@ async function claimAccountLifecycleEventByOperation(
   }
   const candidate = await firstSession<{ event_id: string }>(
     session,
-    `SELECT event_id FROM account_lifecycle_event_outbox
-      WHERE tenant_id = ? AND operation_id = ? AND (
+    `SELECT id AS event_id FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'account_lifecycle' AND operation_id = ? AND (
         (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
         OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
       )
@@ -450,14 +482,15 @@ async function claimAccountLifecycleEventByOperation(
   if (!candidate || !SAFE_RUNTIME_ID.test(candidate.event_id)) return null;
   const claimed = await session
     .prepare(
-      `UPDATE account_lifecycle_event_outbox
+      `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
-        WHERE event_id = ? AND tenant_id = ? AND operation_id = ? AND (
-          (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-          OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-        )`
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_lifecycle'
+          AND operation_id = ? AND (
+            (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+            OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+          )`
     )
     .bind(
       ownerId,
@@ -471,14 +504,22 @@ async function claimAccountLifecycleEventByOperation(
     )
     .run();
   if ((claimed.meta.changes ?? 0) !== 1) return null;
-  return firstSession<AccountLifecycleEventClaimRow>(
+  const row = await firstSession<
+    Omit<AccountLifecycleEventClaimRow, 'plugin_targets_json'> & { metadata_json: string | null }
+  >(
     session,
-    `SELECT event_id, tenant_id, account_id, operation_id, event_type, event_version,
-            payload_json, plugin_targets_json, attempt_count, created_at
-       FROM account_lifecycle_event_outbox
-      WHERE event_id = ? AND status = 'leased' AND lease_owner = ?`,
+    `SELECT id AS event_id, tenant_id, subject_id AS account_id, operation_id,
+            event_type, event_version, payload_json, metadata_json, attempt_count, created_at
+       FROM core_event_outbox
+      WHERE id = ? AND outbox_kind = 'account_lifecycle'
+        AND status = 'leased' AND lease_owner = ?`,
     [candidate.event_id, ownerId]
   );
+  if (!row) return null;
+  return {
+    ...row,
+    plugin_targets_json: extractLifecyclePluginTargetsJson(row.metadata_json),
+  };
 }
 
 function pluginTargets(value: string): AccountLifecyclePluginTarget[] {
@@ -557,14 +598,17 @@ async function snapshotAccountEventTargets(
     });
     targetCache.set(claim.tenant_id, targetPromise);
   }
-  const encoded = JSON.stringify(await targetPromise);
+  const resolvedTargets = await targetPromise;
+  const encoded = JSON.stringify(resolvedTargets);
+  const metadataJson = JSON.stringify({ plugin_targets: resolvedTargets });
   const updated = await session
     .prepare(
-      `UPDATE account_lifecycle_event_outbox SET plugin_targets_json = ?, updated_at = ?
-        WHERE event_id = ? AND status = 'leased' AND lease_owner = ?
-          AND attempt_count = ? AND plugin_targets_json IS NULL`
+      `UPDATE core_event_outbox SET metadata_json = ?, updated_at = ?
+        WHERE id = ? AND outbox_kind = 'account_lifecycle'
+          AND status = 'leased' AND lease_owner = ?
+          AND attempt_count = ? AND metadata_json IS NULL`
     )
-    .bind(encoded, now, claim.event_id, ownerId, claim.attempt_count)
+    .bind(metadataJson, now, claim.event_id, ownerId, claim.attempt_count)
     .run();
   if ((updated.meta.changes ?? 0) !== 1) {
     throw new Error('account_lifecycle_event_stale_lease');
@@ -607,23 +651,30 @@ async function completeAccountLifecycleEvent(
     });
   }
   if (prepared.length > 0) {
+    const hookMetadataJson = JSON.stringify({
+      idempotency_key: claim.event_id,
+      payload_class: 'reference_v1',
+    });
     await tenantCore.batch(
       prepared.map((target) =>
         tenantCore
           .prepare(
-            `INSERT OR IGNORE INTO plugin_hook_outbox (
-               outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-               event_version, idempotency_key, payload_json, payload_class,
-               status, attempt_no, created_at, updated_at
-             ) VALUES (?, ?, ?, 'hook.account.lifecycle', 'account.created', 1, ?, ?,
-                       'reference_v1', 'queued', 0, ?, ?)`
+            `INSERT INTO core_event_outbox (
+               id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+               event_version, subject_type, subject_id, dedupe_key,
+               payload_json, metadata_json, status, attempt_count, created_at, updated_at
+             ) VALUES (?, ?, 'plugin_hook', 'hook.account.lifecycle', ?, 'account.created',
+                       1, 'account', ?, ?, ?, ?, 'queued', 0, ?, ?)
+             ON CONFLICT (id) DO NOTHING`
           )
           .bind(
             target.outboxId,
             payload.tenantId,
             target.installationId,
-            claim.event_id,
+            payload.accountId,
+            `${target.installationId}\0hook.account.lifecycle\0${claim.event_id}`,
             target.payload,
+            hookMetadataJson,
             now,
             now
           )
@@ -632,25 +683,35 @@ async function completeAccountLifecycleEvent(
     for (const target of prepared) {
       const reflected = await firstSession<{
         tenant_id: string;
-        plugin_installation_id: string;
-        capability: string;
+        plugin_installation_id: string | null;
+        topic: string;
         event_type: string;
-        idempotency_key: string;
+        metadata_json: string | null;
         payload_json: string;
       }>(
         session,
-        `SELECT tenant_id, plugin_installation_id, capability, event_type,
-                idempotency_key, payload_json
-           FROM plugin_hook_outbox WHERE outbox_id = ?`,
+        `SELECT tenant_id, plugin_installation_id, topic, event_type,
+                metadata_json, payload_json
+           FROM core_event_outbox
+          WHERE id = ? AND outbox_kind = 'plugin_hook'`,
         [target.outboxId]
       );
+      let reflectedKey: string | null = null;
+      if (reflected?.metadata_json) {
+        try {
+          const meta = JSON.parse(reflected.metadata_json) as Record<string, unknown>;
+          if (typeof meta.idempotency_key === 'string') reflectedKey = meta.idempotency_key;
+        } catch {
+          reflectedKey = null;
+        }
+      }
       if (
         !reflected ||
         reflected.tenant_id !== payload.tenantId ||
         reflected.plugin_installation_id !== target.installationId ||
-        reflected.capability !== 'hook.account.lifecycle' ||
+        reflected.topic !== 'hook.account.lifecycle' ||
         reflected.event_type !== 'account.created' ||
-        reflected.idempotency_key !== claim.event_id ||
+        reflectedKey !== claim.event_id ||
         reflected.payload_json !== target.payload
       ) {
         throw new Error('account_lifecycle_plugin_outbox_conflict');
@@ -659,11 +720,12 @@ async function completeAccountLifecycleEvent(
   }
   const completed = await session
     .prepare(
-      `UPDATE account_lifecycle_event_outbox
-          SET status = 'succeeded', succeeded_at = COALESCE(succeeded_at, ?),
+      `UPDATE core_event_outbox
+          SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
               lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
-        WHERE event_id = ? AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
+        WHERE id = ? AND outbox_kind = 'account_lifecycle'
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
     )
     .bind(now, now, claim.event_id, ownerId, claim.attempt_count)
     .run();
@@ -686,15 +748,20 @@ async function releaseAccountLifecycleEventFailure(
   const deadLetter = now - createdAt >= ACCOUNT_EVENT_RETRY_BUDGET_SECONDS;
   const result = await session
     .prepare(
-      `UPDATE account_lifecycle_event_outbox
+      `UPDATE core_event_outbox
           SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
-              next_attempt_at = ?, last_error_code = ?, updated_at = ?
-        WHERE event_id = ? AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
+              next_attempt_at = ?, last_error_code = ?,
+              dead_lettered_at = CASE WHEN ? = 'dead_letter' THEN COALESCE(dead_lettered_at, ?) ELSE dead_lettered_at END,
+              updated_at = ?
+        WHERE id = ? AND outbox_kind = 'account_lifecycle'
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
     )
     .bind(
       deadLetter ? 'dead_letter' : 'retry',
       deadLetter ? null : now + retryDelaySeconds(claim.event_id, attemptCount),
       deadLetter ? 'account_lifecycle_retry_budget_exhausted' : 'account_lifecycle_retryable',
+      deadLetter ? 'dead_letter' : 'retry',
+      now,
       now,
       claim.event_id,
       ownerId,
@@ -785,23 +852,26 @@ async function claimRoutingOutboxRow(
 ): Promise<RoutingOutboxClaimRow | null> {
   const candidate = await firstSession<RoutingOutboxClaimRow>(
     session,
-    `SELECT outbox_id, tenant_id, account_id, event_kind, payload_json, attempt_count, created_at
-       FROM account_routing_outbox
-      WHERE event_kind IN ('account_created', 'identifier_added', 'account_deleted', 'identifier_removed') AND (
-        (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-        OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-      )
-      ORDER BY created_at, outbox_id LIMIT 1`,
+    `SELECT id AS outbox_id, tenant_id, subject_id AS account_id,
+            event_type AS event_kind, payload_json, attempt_count, created_at
+       FROM core_event_outbox
+      WHERE outbox_kind = 'account_routing'
+        AND event_type IN ('account_created', 'identifier_added', 'account_deleted', 'identifier_removed')
+        AND (
+          (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+          OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        )
+      ORDER BY created_at, id LIMIT 1`,
     [nowSeconds, nowSeconds]
   );
   if (!candidate) return null;
   const claimed = await session
     .prepare(
-      `UPDATE account_routing_outbox
+      `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
-        WHERE outbox_id = ? AND (
+        WHERE id = ? AND outbox_kind = 'account_routing' AND (
           (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
           OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
         )`
@@ -818,9 +888,11 @@ async function claimRoutingOutboxRow(
   if ((claimed.meta.changes ?? 0) !== 1) return null;
   return firstSession<RoutingOutboxClaimRow>(
     session,
-    `SELECT outbox_id, tenant_id, account_id, event_kind, payload_json, attempt_count, created_at
-       FROM account_routing_outbox
-      WHERE outbox_id = ? AND status = 'leased' AND lease_owner = ?`,
+    `SELECT id AS outbox_id, tenant_id, subject_id AS account_id,
+            event_type AS event_kind, payload_json, attempt_count, created_at
+       FROM core_event_outbox
+      WHERE id = ? AND outbox_kind = 'account_routing'
+        AND status = 'leased' AND lease_owner = ?`,
     [candidate.outbox_id, ownerId]
   );
 }
@@ -831,13 +903,15 @@ async function hasRunnableRoutingOutboxRow(
 ): Promise<boolean> {
   const candidate = await firstSession<{ outbox_id: string }>(
     session,
-    `SELECT outbox_id
-       FROM account_routing_outbox
-      WHERE event_kind IN ('account_created', 'identifier_added', 'account_deleted', 'identifier_removed') AND (
-        (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-        OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-      )
-      ORDER BY created_at, outbox_id LIMIT 1`,
+    `SELECT id AS outbox_id
+       FROM core_event_outbox
+      WHERE outbox_kind = 'account_routing'
+        AND event_type IN ('account_created', 'identifier_added', 'account_deleted', 'identifier_removed')
+        AND (
+          (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+          OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        )
+      ORDER BY created_at, id LIMIT 1`,
     [nowSeconds, nowSeconds]
   );
   return candidate !== null;
@@ -895,10 +969,11 @@ async function releaseRoutingOutboxFailure(
   const { blocked, code } = routingFailureOutcome(claim, nowSeconds, error);
   const result = await session
     .prepare(
-      `UPDATE account_routing_outbox
+      `UPDATE core_event_outbox
           SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
               next_attempt_at = ?, last_error_code = ?, updated_at = ?
-        WHERE outbox_id = ? AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
+        WHERE id = ? AND outbox_kind = 'account_routing'
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
     )
     .bind(
       blocked ? 'blocked' : 'retry',

@@ -27,10 +27,7 @@ export function createPhase5TenantBackupRowTransform(
       return phase4(input);
     if (input.datasetId === 'core.webhook_configs')
       return exportPortableWebhookSecretRow(input.rowJson, env.PII_ENCRYPTION_KEY);
-    if (
-      input.datasetId === 'admin.credential_secret_bodies' ||
-      input.datasetId === 'admin.logging_key_material_bodies'
-    )
+    if (input.datasetId === 'admin.secret_key_vault')
       return port.transformAdminEnvelope(input.datasetId, input.rowJson);
     throw new Error('backup_phase5_row_transform_dataset');
   };

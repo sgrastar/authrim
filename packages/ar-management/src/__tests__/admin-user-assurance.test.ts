@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
@@ -88,18 +88,15 @@ describe('Admin identity assurance', () => {
     mocks.audit.mockResolvedValue(undefined);
     mocks.actor = 'operator-a';
     db = new DatabaseSync(':memory:');
-    db.exec(
-      readRenderedMigrationSql(
-        resolve(REPO_ROOT, 'migrations/core/d1/'),
-        '001_0_5_0_core_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1/'))) {
+      db.exec(sql);
+    }
 
     db.exec(
       `INSERT INTO identity_subjects (id, tenant_id, subject_type, created_at, updated_at)
        VALUES ('subject-a', 'tenant-a', 'person', 100, 100);
        INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, primary_subject_id,
+         id, tenant_id, account_type, lifecycle_state, user_id, primary_subject_id,
          created_at, updated_at
        ) VALUES ('account-a', 'tenant-a', 'person', 'active', 'user-a', 'subject-a', 100, 100)`
     );

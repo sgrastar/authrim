@@ -12,7 +12,7 @@ export class LogIcebergTableLease {
     this.taskId = `log_iceberg:${tableUuid}`;
   }
   get predicate(): string {
-    return `EXISTS(SELECT 1 FROM scheduled_task_leases WHERE task_id=? AND lease_token=? AND lease_until>${LOG_ICEBERG_DB_NOW})`;
+    return `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${LOG_ICEBERG_DB_NOW})`;
   }
   get params(): string[] {
     return [this.taskId, this.token];
@@ -20,10 +20,10 @@ export class LogIcebergTableLease {
   async acquire(): Promise<boolean> {
     try {
       await this.admin.execute(
-        `INSERT INTO scheduled_task_leases(task_id,lease_token,lease_until,updated_at)
-        VALUES(?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW})
-        ON CONFLICT(task_id) DO UPDATE SET lease_token=excluded.lease_token,lease_until=excluded.lease_until,updated_at=excluded.updated_at
-        WHERE scheduled_task_leases.lease_until<=${LOG_ICEBERG_DB_NOW}`,
+        `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at)
+        VALUES('__platform__','scheduled_task_lease',?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW})
+        ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET lease_owner=excluded.lease_owner,lease_expires_at=excluded.lease_expires_at,updated_at=excluded.updated_at
+        WHERE admin_coordination_state.lease_expires_at<=${LOG_ICEBERG_DB_NOW}`,
         this.params
       );
     } catch (error) {
@@ -46,7 +46,7 @@ export class LogIcebergTableLease {
   }
   async release(): Promise<void> {
     await this.admin.execute(
-      'DELETE FROM scheduled_task_leases WHERE task_id=? AND lease_token=?',
+      `DELETE FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=?`,
       this.params
     );
   }

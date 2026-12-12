@@ -1,11 +1,15 @@
 import type { AccountRegistrationState } from '../../services/guest-lifecycle';
 import type { DatabaseAdapter } from '../../db/adapter';
-import type {
-  ContactPointRow,
-  IdentityAccountRow,
-  IdentitySubjectRow,
-  ProfileAttributeValueRow,
-  ProfileRow,
+import {
+  extractSensitiveFieldFromPiiRecord,
+  readAccountPiiRecord,
+  type AccountPiiRecordRow,
+} from '../pii/account-pii-record';
+import {
+  isStoredProfileAttributeRef,
+  type ContactPointRow,
+  type IdentityAccountRow,
+  type IdentitySubjectRow,
 } from './canonical-identity';
 
 export interface CanonicalRuntimeValueResolver {
@@ -354,39 +358,80 @@ export class CanonicalRuntimeUserProjectionRepository {
     legacyUserId: string,
     options?: CanonicalRuntimeUserProjectionOptions
   ): Promise<CanonicalRuntimeUserProjection | null> {
-    const account = await this.adapter.queryOne<IdentityAccountRow>(
-      `SELECT *
-         FROM identity_accounts
-        WHERE legacy_user_id = ? AND tenant_id = ?${activeAccountClause(options?.includeInactive)}
-        LIMIT 1`,
-      [legacyUserId, this.tenantId]
-    );
+    const canPreloadPii =
+      this.valueResolver instanceof CanonicalSensitiveValueResolver &&
+      this.mightNeedPiiResolution(options);
+    const [account, preloadedPii] = await Promise.all([
+      this.adapter.queryOne<IdentityAccountRow>(
+        `SELECT *
+           FROM identity_accounts
+          WHERE user_id = ? AND tenant_id = ?${activeAccountClause(options?.includeInactive)}
+          LIMIT 1`,
+        [legacyUserId, this.tenantId]
+      ),
+      canPreloadPii
+        ? readAccountPiiRecord(
+            (this.valueResolver as CanonicalSensitiveValueResolver).getAdapter(),
+            this.tenantId,
+            legacyUserId
+          )
+        : Promise.resolve(undefined),
+    ]);
     if (!account) {
+      // Core account missing or invisible: discard any parallel PII result immediately.
       return null;
     }
-    return this.projectAccount(account, options);
+    return this.projectAccount(account, options, preloadedPii);
   }
 
   async findByAccountId(
     accountId: string,
     options?: CanonicalRuntimeUserProjectionOptions
   ): Promise<CanonicalRuntimeUserProjection | null> {
-    const account = await this.adapter.queryOne<IdentityAccountRow>(
-      `SELECT *
-         FROM identity_accounts
-        WHERE id = ? AND tenant_id = ?${activeAccountClause(options?.includeInactive)}
-        LIMIT 1`,
-      [accountId, this.tenantId]
-    );
+    const derivedUserId = accountId.startsWith('account:')
+      ? accountId.slice('account:'.length)
+      : null;
+    const canPreloadPii =
+      derivedUserId !== null &&
+      this.valueResolver instanceof CanonicalSensitiveValueResolver &&
+      this.mightNeedPiiResolution(options);
+    const [account, preloadedPii] = await Promise.all([
+      this.adapter.queryOne<IdentityAccountRow>(
+        `SELECT *
+           FROM identity_accounts
+          WHERE id = ? AND tenant_id = ?${activeAccountClause(options?.includeInactive)}
+          LIMIT 1`,
+        [accountId, this.tenantId]
+      ),
+      canPreloadPii && derivedUserId
+        ? readAccountPiiRecord(
+            (this.valueResolver as CanonicalSensitiveValueResolver).getAdapter(),
+            this.tenantId,
+            derivedUserId
+          )
+        : Promise.resolve(undefined),
+    ]);
     if (!account) {
       return null;
     }
-    return this.projectAccount(account, options);
+    return this.projectAccount(account, options, preloadedPii);
+  }
+
+  private mightNeedPiiResolution(options?: CanonicalRuntimeUserProjectionOptions): boolean {
+    if (!options?.claimNames) return true;
+    const wanted = new Set(options.claimNames);
+    if (CONTACT_DERIVED_CLAIMS.some((claim) => wanted.has(claim))) return true;
+    if (wanted.has('address')) return true;
+    for (const field of Object.values(PROFILE_ATTRIBUTE_TO_RUNTIME_FIELD)) {
+      if (wanted.has(field)) return true;
+    }
+    return false;
   }
 
   private async projectAccount(
     account: IdentityAccountRow,
-    options?: CanonicalRuntimeUserProjectionOptions
+    options?: CanonicalRuntimeUserProjectionOptions,
+    preloadedPii?: AccountPiiRecordRow | null
   ): Promise<CanonicalRuntimeUserProjection | null> {
     if (!account.primary_subject_id) {
       return null;
@@ -399,19 +444,11 @@ export class CanonicalRuntimeUserProjectionRepository {
     // that is resolved the full way; otherwise no contact is read.
     const needsContacts =
       !wanted || CONTACT_DERIVED_CLAIMS.some((claimName) => wanted.has(claimName));
-    const [subject, profile, subjectContacts] = await Promise.all([
+    const [subject, subjectContacts] = await Promise.all([
       this.adapter.queryOne<IdentitySubjectRow>(
         `SELECT *
            FROM identity_subjects
           WHERE id = ? AND tenant_id = ?${activeClause(options?.includeInactive)}
-          LIMIT 1`,
-        [account.primary_subject_id, this.tenantId]
-      ),
-      this.adapter.queryOne<ProfileRow>(
-        `SELECT *
-           FROM profiles
-          WHERE subject_id = ? AND tenant_id = ?${activeClause(options?.includeInactive)}
-          ORDER BY profile_type ASC, created_at ASC
           LIMIT 1`,
         [account.primary_subject_id, this.tenantId]
       ),
@@ -429,18 +466,26 @@ export class CanonicalRuntimeUserProjectionRepository {
       return null;
     }
 
-    const projection = this.emptyProjection(account, subject, profile);
-    if (profile) {
-      await this.applyProfileAttributes(projection, subject, account, profile, wanted);
-    }
-    await this.applyContactPoints(projection, subject, account, subjectContacts);
+    const resolver =
+      preloadedPii !== undefined && this.valueResolver instanceof CanonicalSensitiveValueResolver
+        ? this.valueResolver.withScopedRecord(
+            this.tenantId,
+            account.user_id ?? account.id.replace(/^account:/u, ''),
+            preloadedPii
+          )
+        : this.valueResolver instanceof CanonicalSensitiveValueResolver
+          ? this.valueResolver.withRequestCache()
+          : this.valueResolver;
+
+    const projection = this.emptyProjection(account, subject);
+    await this.applySubjectProfile(projection, subject, account, wanted, resolver);
+    await this.applyContactPoints(projection, subject, account, subjectContacts, resolver);
     return projection;
   }
 
   private emptyProjection(
     account: IdentityAccountRow,
-    subject: IdentitySubjectRow,
-    profile: ProfileRow | null
+    subject: IdentitySubjectRow
   ): CanonicalRuntimeUserProjection {
     const accountMetadata = parseJson(account.metadata_json);
     const accountMetadataObject =
@@ -448,7 +493,7 @@ export class CanonicalRuntimeUserProjectionRepository {
         ? (accountMetadata as Record<string, unknown>)
         : {};
     return {
-      id: account.legacy_user_id ?? account.id,
+      id: account.user_id ?? account.id,
       tenant_id: this.tenantId,
       subject_id: subject.id,
       account_id: account.id,
@@ -456,10 +501,11 @@ export class CanonicalRuntimeUserProjectionRepository {
       registration_state: account.registration_state,
       lifecycle_state: account.lifecycle_state,
       status: accountStatusFromMetadata(account.lifecycle_state, accountMetadataObject),
-      suspended_at: toNumberOrNull(accountMetadataObject.suspended_at),
-      suspended_until: toNumberOrNull(accountMetadataObject.suspended_until),
-      locked_at: toNumberOrNull(accountMetadataObject.locked_at),
-      locked_until: toNumberOrNull(accountMetadataObject.locked_until),
+      suspended_at: account.suspended_at ?? toNumberOrNull(accountMetadataObject.suspended_at),
+      suspended_until:
+        account.suspended_until ?? toNumberOrNull(accountMetadataObject.suspended_until),
+      locked_at: account.locked_at ?? toNumberOrNull(accountMetadataObject.locked_at),
+      locked_until: account.locked_until ?? toNumberOrNull(accountMetadataObject.locked_until),
       email: null,
       email_verified: 0,
       name: subject.display_label ?? account.display_label,
@@ -473,13 +519,13 @@ export class CanonicalRuntimeUserProjectionRepository {
       website: null,
       gender: null,
       birthdate: null,
-      zoneinfo: profile?.zoneinfo ?? null,
-      locale: profile?.locale ?? null,
+      zoneinfo: subject.zoneinfo ?? null,
+      locale: subject.locale ?? null,
       phone_number: null,
       phone_number_verified: 0,
       address_json: null,
-      password_hash: toStringOrNull(accountMetadataObject.password_hash),
-      external_id: toStringOrNull(accountMetadataObject.external_id),
+      password_hash: account.password_hash ?? toStringOrNull(accountMetadataObject.password_hash),
+      external_id: account.external_id ?? toStringOrNull(accountMetadataObject.external_id),
       last_login_at:
         typeof accountMetadataObject.last_login_at === 'number'
           ? accountMetadataObject.last_login_at
@@ -493,54 +539,68 @@ export class CanonicalRuntimeUserProjectionRepository {
     };
   }
 
-  private async applyProfileAttributes(
+  private async applySubjectProfile(
     projection: CanonicalRuntimeUserProjection,
     subject: IdentitySubjectRow,
     account: IdentityAccountRow,
-    profile: ProfileRow,
-    wanted: ReadonlySet<string> | null
+    wanted: ReadonlySet<string> | null,
+    resolver: CanonicalRuntimeValueResolver = this.valueResolver
   ): Promise<void> {
-    const allAttributes = await this.adapter.query<ProfileAttributeValueRow>(
-      `SELECT *
-         FROM profile_attribute_values
-        WHERE profile_id = ? AND tenant_id = ?${activeClause(false)}
-        ORDER BY display_order ASC, created_at ASC`,
-      [profile.id, this.tenantId]
-    );
-    // Only the values behind the claims asked for are resolved (a sensitive-value read each), and
-    // the profile's email and phone when a contact-derived claim is asked for: they take
-    // precedence over the contacts, so the contacts' values depend on them.
+    const parsedProfile = parseJson(subject.profile_json);
+    const profileRecord =
+      parsedProfile && typeof parsedProfile === 'object' && !Array.isArray(parsedProfile)
+        ? (parsedProfile as Record<string, unknown>)
+        : {};
+    const allEntries = Object.entries(profileRecord);
+    if (allEntries.length === 0) {
+      return;
+    }
+
     const contactDerived =
       wanted !== null && CONTACT_DERIVED_CLAIMS.some((name) => wanted.has(name));
-    const attributes = wanted
-      ? allAttributes.filter((attribute) => {
-          const field = PROFILE_ATTRIBUTE_TO_RUNTIME_FIELD[attribute.catalog_entry_id];
+    const entries = wanted
+      ? allEntries.filter(([catalogEntryId]) => {
+          const field = PROFILE_ATTRIBUTE_TO_RUNTIME_FIELD[catalogEntryId];
           return field
             ? wanted.has(field) ||
                 (contactDerived && (field === 'email' || field === 'phone_number'))
-            : ADDRESS_CATALOG_IDS.has(attribute.catalog_entry_id) && wanted.has('address');
+            : ADDRESS_CATALOG_IDS.has(catalogEntryId) && wanted.has('address');
         })
-      : allAttributes;
+      : allEntries;
     const customAttributes: Record<string, unknown> = {};
 
-    const values = await mapInBoundedBatches(attributes, (attribute) =>
-      this.resolveAttributeValue(attribute, subject, account)
+    const refEntries = entries.filter(([, rawValue]) => isStoredProfileAttributeRef(rawValue));
+    const resolvedRefList = await mapInBoundedBatches(
+      refEntries,
+      async ([catalogEntryId, rawValue]) =>
+        [
+          catalogEntryId,
+          await resolver.resolveValue((rawValue as { $ref: string }).$ref, {
+            tenantId: this.tenantId,
+            subjectId: subject.id,
+            accountId: account.id,
+            catalogEntryId,
+          }),
+        ] as const
     );
+    const resolvedRefs = new Map<string, unknown>(resolvedRefList);
 
-    for (const [index, attribute] of attributes.entries()) {
-      const value = values[index];
-      const field = PROFILE_ATTRIBUTE_TO_RUNTIME_FIELD[attribute.catalog_entry_id];
+    for (const [catalogEntryId, rawValue] of entries) {
+      const value = isStoredProfileAttributeRef(rawValue)
+        ? resolvedRefs.get(catalogEntryId)
+        : rawValue;
+      const field = PROFILE_ATTRIBUTE_TO_RUNTIME_FIELD[catalogEntryId];
       if (field) {
         projection[field] = toStringOrNull(value);
-      } else if (ADDRESS_CATALOG_IDS.has(attribute.catalog_entry_id)) {
+      } else if (ADDRESS_CATALOG_IDS.has(catalogEntryId)) {
         projection.address_json =
           value == null ? null : typeof value === 'string' ? value : JSON.stringify(value);
-      } else if (CUSTOM_ATTRIBUTES_CATALOG_IDS.has(attribute.catalog_entry_id)) {
+      } else if (CUSTOM_ATTRIBUTES_CATALOG_IDS.has(catalogEntryId)) {
         if (value && typeof value === 'object' && !Array.isArray(value)) {
           Object.assign(customAttributes, value);
         }
       } else {
-        customAttributes[attribute.catalog_entry_id] = value;
+        customAttributes[catalogEntryId] = value;
       }
     }
 
@@ -549,27 +609,12 @@ export class CanonicalRuntimeUserProjectionRepository {
     }
   }
 
-  private async resolveAttributeValue(
-    attribute: ProfileAttributeValueRow,
-    subject: IdentitySubjectRow,
-    account: IdentityAccountRow
-  ): Promise<unknown> {
-    if (attribute.value_storage_ref) {
-      return this.valueResolver.resolveValue(attribute.value_storage_ref, {
-        tenantId: this.tenantId,
-        subjectId: subject.id,
-        accountId: account.id,
-        catalogEntryId: attribute.catalog_entry_id,
-      });
-    }
-    return parseJson(attribute.value_json);
-  }
-
   private async applyContactPoints(
     projection: CanonicalRuntimeUserProjection,
     subject: IdentitySubjectRow,
     account: IdentityAccountRow,
-    subjectContacts: ContactPointRow[]
+    subjectContacts: ContactPointRow[],
+    resolver: CanonicalRuntimeValueResolver = this.valueResolver
   ): Promise<void> {
     const accountContacts = subjectContacts.filter((contact) => contact.account_id === account.id);
     const contacts =
@@ -578,7 +623,7 @@ export class CanonicalRuntimeUserProjectionRepository {
         : subjectContacts.filter((contact) => contact.account_id === null);
 
     const values = await mapInBoundedBatches(contacts, (contact) =>
-      this.valueResolver.resolveValue(contact.value_storage_ref, {
+      resolver.resolveValue(contact.value_storage_ref, {
         tenantId: this.tenantId,
         subjectId: subject.id,
         accountId: account.id,
@@ -601,28 +646,41 @@ export class CanonicalRuntimeUserProjectionRepository {
 }
 
 export class CanonicalSensitiveValueResolver implements CanonicalRuntimeValueResolver {
-  constructor(private readonly adapter: DatabaseAdapter) {}
+  constructor(
+    private readonly adapter: DatabaseAdapter,
+    private readonly recordCache?: Map<string, Promise<AccountPiiRecordRow | null>>
+  ) {}
+
+  getAdapter(): DatabaseAdapter {
+    return this.adapter;
+  }
+
+  withRequestCache(): CanonicalSensitiveValueResolver {
+    return new CanonicalSensitiveValueResolver(this.adapter, new Map());
+  }
+
+  withScopedRecord(
+    tenantId: string,
+    userId: string,
+    record: AccountPiiRecordRow | null
+  ): CanonicalSensitiveValueResolver {
+    const cache = new Map<string, Promise<AccountPiiRecordRow | null>>();
+    cache.set(`${tenantId}\0${userId}`, Promise.resolve(record));
+    return new CanonicalSensitiveValueResolver(this.adapter, cache);
+  }
 
   async resolveValue(valueStorageRef: string, context: { tenantId: string }): Promise<unknown> {
     const ref = decodeCanonicalSensitiveValueRef(valueStorageRef);
     if (ref.tenantId !== context.tenantId) {
       throw new Error('canonical sensitive value ref tenant mismatch');
     }
-    // node-pg decodes JSONB before returning rows. Preserve the JSON text contract that
-    // parseJson uses (including JSON strings such as an email address).
-    const valueColumn =
-      this.adapter.getType?.() === 'postgres' ? 'value_json::text AS value_json' : 'value_json';
-    const row = await this.adapter.queryOne<{ value_json: string | null }>(
-      `SELECT ${valueColumn}
-         FROM identity_sensitive_values
-        WHERE tenant_id = ?
-          AND owner_type = 'runtime_user'
-          AND owner_id = ?
-          AND value_key = ?
-          AND lifecycle_state = 'active'
-        LIMIT 1`,
-      [ref.tenantId, ref.userId, ref.field]
-    );
-    return parseJson(row?.value_json);
+    const cacheKey = `${ref.tenantId}\0${ref.userId}`;
+    let pending = this.recordCache?.get(cacheKey);
+    if (!pending) {
+      pending = readAccountPiiRecord(this.adapter, ref.tenantId, ref.userId);
+      this.recordCache?.set(cacheKey, pending);
+    }
+    const row = await pending;
+    return extractSensitiveFieldFromPiiRecord(row, ref.field);
   }
 }

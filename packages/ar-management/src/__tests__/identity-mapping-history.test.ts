@@ -26,7 +26,7 @@ vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   ...(await original<typeof import('@authrim/ar-lib-core/services/log-iceberg-read')>()),
   readLogIcebergDataset: async (_env: unknown, request: { tenantId: string }) => ({
     rows: await mocks.admin!.query(
-      "SELECT * FROM identity_mapping_level_history WHERE status='committed' AND tenant_id=?",
+      "SELECT id,tenant_id,tier_or_scope AS tier,client_id,before_json,after_json,actor_id,actor_type,via,bulk_id,source_version,status,created_at,updated_at,committed_at,last_reconciled_at,receipt_acknowledged_at FROM admin_config_history WHERE resource_type='identity_mapping_level' AND status='committed' AND tenant_id=?",
       [request.tenantId]
     ),
     hasArchive: false,
@@ -229,7 +229,9 @@ function setup() {
     (await fixture.call(cookie, method, path, body, headers)) as unknown as TestResponse;
   const historyRows = () =>
     fixture.db
-      .prepare('SELECT * FROM identity_mapping_level_history ORDER BY created_at,id')
+      .prepare(
+        "SELECT id,tenant_id,tier_or_scope AS tier,client_id,before_json,after_json,actor_id,actor_type,via,bulk_id,source_version,status,created_at,updated_at,committed_at,last_reconciled_at,receipt_acknowledged_at FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY created_at,id"
+      )
       .all() as Array<Record<string, unknown>>;
   const client = () =>
     core
@@ -312,11 +314,15 @@ describe('mapping selection history, restore and committed evidence', () => {
         // is taken out of use, which is what the binding then reports.
         expect(
           f.db
-            .prepare('SELECT lifecycle_state FROM destination_profiles WHERE id=?')
+            .prepare(
+              "SELECT lifecycle_state FROM mapping_profiles WHERE profile_kind='destination' AND id=?"
+            )
             .get('profile-b')
         ).toMatchObject({ lifecycle_state: 'active' });
         f.db
-          .prepare("UPDATE destination_profiles SET lifecycle_state='draft' WHERE id=?")
+          .prepare(
+            "UPDATE mapping_profiles SET lifecycle_state='draft' WHERE profile_kind='destination' AND id=?"
+          )
           .run('profile-b');
       }
       const page = await f.call('GET', HISTORY);
@@ -394,15 +400,27 @@ describe('mapping selection history, restore and committed evidence', () => {
       snapshotState: 'active',
     });
     f.db
-      .prepare("UPDATE destination_profiles SET lifecycle_state='draft' WHERE id=?")
+      .prepare(
+        "UPDATE mapping_profiles SET lifecycle_state='draft' WHERE profile_kind='destination' AND id=?"
+      )
       .run('profile-invalid');
     f.db
       .prepare(
-        `INSERT INTO field_mapping_activations
-      (id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-      VALUES ('act-invalid-after',?,'set-a','ver-invalid-after',?,'active',200,200,200)`
+        "UPDATE field_mapping_sets SET activations_json = json_insert(activations_json, '$[#]', json(?)) WHERE id = 'set-a'"
       )
-      .run(TENANT, JSON.stringify({ clientId: 'app' }));
+      .run(
+        JSON.stringify({
+          id: 'act-invalid-after',
+          field_mapping_version_id: 'ver-invalid-after',
+          activation_scope_json: JSON.stringify({ clientId: 'app' }),
+          lifecycle_state: 'active',
+          active_from: null,
+          active_until: null,
+          activated_at: 200,
+          created_at: 200,
+          updated_at: 200,
+        })
+      );
     expect((await f.call('POST', `${HISTORY}/${id}/restore`, { preview: true })).status).toBe(503);
     expect(f.client().identity_mapping).toBe('{"fieldMappingSetId":"set-b"}');
   });
@@ -419,18 +437,29 @@ describe('mapping selection history, restore and committed evidence', () => {
     const id = String(f.historyRows()[1].id);
     f.db
       .prepare(
-        `INSERT INTO field_catalog_versions
-      (id,tenant_id,catalog_id,version_label,bundle_hash,lifecycle_state,created_at,updated_at)
-      VALUES ('catalog-a-draft',?,'catalog-def-a','draft','draft-hash','draft',2,2)`
+        `INSERT INTO schema_catalog_versions
+      (id,tenant_id,version_kind,catalog_id,version_label,bundle_hash,entries_json,lifecycle_state,created_at,updated_at)
+      VALUES ('catalog-a-draft',?,'catalog_version','catalog-def-a','draft','draft-hash',?,'draft',2,2)`
       )
-      .run(TENANT);
-    f.db
-      .prepare(
-        `INSERT INTO field_catalog_entries
-      (id,tenant_id,catalog_version_id,stable_field_id,namespace,path,target_taxonomy,value_type,classification,created_at,updated_at)
-      VALUES ('entry-a-draft',?,'catalog-a-draft','field.profile.email.a','authrim.profile','email','canonical','number','pii',2,2)`
-      )
-      .run(TENANT);
+      .run(
+        TENANT,
+        JSON.stringify([
+          {
+            id: 'entry-a-draft',
+            stable_field_id: 'field.profile.email.a',
+            namespace: 'authrim.profile',
+            path: 'email',
+            target_taxonomy: 'canonical',
+            value_type: 'number',
+            cardinality: 'single',
+            classification: 'pii',
+            aliases_json: null,
+            validation_json: null,
+            created_at: 2,
+            updated_at: 2,
+          },
+        ])
+      );
     const compiled = await f.call(
       'POST',
       '/api/admin/identity-mapping/field-mapping-sets/set-a/versions/ver-a/compile',
@@ -441,7 +470,7 @@ describe('mapping selection history, restore and committed evidence', () => {
     expect(
       f.db
         .prepare(
-          "SELECT lifecycle_state FROM compiled_mapping_snapshots WHERE catalog_version_id='catalog-a-draft'"
+          "SELECT json_extract(s.value, '$.lifecycle_state') AS lifecycle_state FROM field_mapping_versions v, json_each(v.compiled_snapshots_json) s WHERE v.id='ver-a' AND json_extract(s.value, '$.catalog_version_id')='catalog-a-draft'"
         )
         .get()
     ).toMatchObject({ lifecycle_state: 'draft' });
@@ -563,19 +592,36 @@ describe('mapping selection history, restore and committed evidence', () => {
     async (source) => {
       const f = setup();
       if (source === 'activation fallback') {
+        const setRow = f.db
+          .prepare('SELECT activations_json FROM field_mapping_sets WHERE id=?')
+          .get('set-a') as { activations_json: string };
+        const activations = (
+          JSON.parse(setRow.activations_json) as Array<Record<string, unknown>>
+        ).map((act) =>
+          act.id === 'act-a'
+            ? {
+                ...act,
+                activation_scope_json: JSON.stringify({ destinationNamespace: 'custom.claim' }),
+              }
+            : act
+        );
+        activations.push({
+          id: 'act-a-decoy',
+          field_mapping_version_id: 'ver-a',
+          activation_scope_json: JSON.stringify({
+            clientId: 'another-app',
+            destinationNamespace: 'oidc.claim',
+          }),
+          lifecycle_state: 'active',
+          active_from: null,
+          active_until: null,
+          activated_at: 200,
+          created_at: 200,
+          updated_at: 200,
+        });
         f.db
-          .prepare('UPDATE field_mapping_activations SET activation_scope_json=? WHERE id=?')
-          .run(JSON.stringify({ destinationNamespace: 'custom.claim' }), 'act-a');
-        f.db
-          .prepare(
-            `INSERT INTO field_mapping_activations
-        (id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-        VALUES ('act-a-decoy',?,'set-a','ver-a',?,'active',200,200,200)`
-          )
-          .run(
-            TENANT,
-            JSON.stringify({ clientId: 'another-app', destinationNamespace: 'oidc.claim' })
-          );
+          .prepare('UPDATE field_mapping_sets SET activations_json=? WHERE id=?')
+          .run(JSON.stringify(activations), 'set-a');
       }
       f.core.prepare("UPDATE oauth_clients SET scope='openid email profile'").run();
       for (const [namespace, path] of [
@@ -585,53 +631,92 @@ describe('mapping selection history, restore and committed evidence', () => {
       ]) {
         f.db
           .prepare(
-            `INSERT INTO field_catalog_entries
-        (id,tenant_id,catalog_version_id,stable_field_id,namespace,path,target_taxonomy,value_type,classification,created_at,updated_at)
-        VALUES (?,?, 'catalog-a',?,?,?,'canonical','string','pii',1,1)`
+            "UPDATE schema_catalog_versions SET entries_json = json_insert(entries_json, '$[#]', json(?)) WHERE id = 'catalog-a'"
           )
-          .run(`destination-${path}`, TENANT, `destination.${path}`, namespace, path);
+          .run(
+            JSON.stringify({
+              id: `destination-${path}`,
+              stable_field_id: `destination.${path}`,
+              namespace,
+              path,
+              target_taxonomy: 'canonical',
+              value_type: 'string',
+              cardinality: 'single',
+              classification: 'pii',
+              aliases_json: null,
+              validation_json: null,
+              created_at: 1,
+              updated_at: 1,
+            })
+          );
       }
+      const nicknameTargetJson = JSON.stringify({
+        side: 'destination',
+        profileId: 'profile-a',
+        namespace: 'custom.claim',
+        path: 'nickname',
+      });
       f.db
         .prepare(
-          `INSERT INTO mapping_rule_edges
-      (id,tenant_id,rule_id,source_ref_json,target_ref_json,edge_kind,display_order,created_at,updated_at)
-      VALUES ('edge-namespace',?,'rule-a',?,?,'direct',1,1,1)`
+          "UPDATE field_mapping_versions SET authoring_graph_json = json_insert(authoring_graph_json, '$.rules[#]', json(?)) WHERE id = 'ver-a'"
         )
         .run(
-          TENANT,
-          JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'name' }),
           JSON.stringify({
-            side: 'destination',
-            profileId: 'profile-a',
-            namespace: 'custom.claim',
-            path: 'nickname',
+            id: 'rule-namespace',
+            rule_key: 'namespace',
+            rule_kind: 'mapping',
+            action: 'allow',
+            priority: 1,
+            scope_json: null,
+            condition_json: null,
+            metadata_json: null,
+            output_edge_id: 'edge-namespace',
+            output_step_id: null,
+            target_ref_json: nicknameTargetJson,
+            created_at: 1,
+            updated_at: 1,
+            edges: [
+              {
+                id: 'edge-namespace',
+                source_ref_json: JSON.stringify({
+                  side: 'source',
+                  namespace: 'authrim.profile',
+                  path: 'name',
+                }),
+                target_ref_json: nicknameTargetJson,
+                edge_kind: 'direct',
+                display_order: 1,
+                created_at: 1,
+                updated_at: 1,
+              },
+            ],
+            steps: [],
           })
         );
       f.db
-        .exec(`INSERT INTO mapping_rules (id,tenant_id,field_mapping_version_id,rule_key,rule_kind,action,priority,created_at,updated_at,output_edge_id,target_ref_json)
-        SELECT 'rule-namespace',tenant_id,field_mapping_version_id,'namespace','mapping','allow',1,1,1,'edge-namespace',
-          (SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-namespace') FROM mapping_rules WHERE id='rule-a';
-        UPDATE mapping_rule_edges SET rule_id='rule-namespace' WHERE id='edge-namespace';`);
-      f.db.prepare('UPDATE destination_profile_versions SET schema_json=? WHERE profile_id=?').run(
-        JSON.stringify({
-          destinationType: 'oidc',
-          claims: ['sub', 'email', 'nickname'].map((claimName) => ({
-            claimName,
-            required: claimName === 'sub',
-            surfaces: ['id_token', 'userinfo'],
-            requiredScopes: [
-              claimName === 'email' ? 'email' : claimName === 'sub' ? 'openid' : 'profile',
-            ],
-            classification: 'pii',
-          })),
-        }),
-        'profile-a'
-      );
+        .prepare(
+          "UPDATE mapping_profile_versions SET schema_json=? WHERE version_kind='destination_version' AND profile_id=?"
+        )
+        .run(
+          JSON.stringify({
+            destinationType: 'oidc',
+            claims: ['sub', 'email', 'nickname'].map((claimName) => ({
+              claimName,
+              required: claimName === 'sub',
+              surfaces: ['id_token', 'userinfo'],
+              requiredScopes: [
+                claimName === 'email' ? 'email' : claimName === 'sub' ? 'openid' : 'profile',
+              ],
+              classification: 'pii',
+            })),
+          }),
+          'profile-a'
+        );
       f.core
         .prepare(
-          `INSERT INTO consent_records
-      (id,tenant_id,subject_user_id,protocol,consent_kind,recipient_type,recipient_id,binding_type,binding_key,statement_id,statement_version,decision,released_claims_json,created_at,updated_at)
-      VALUES ('consent-namespace',?,'test-subject','oidc','scope_claim_release','oidc_client','app','destination_field_mapping_set','profile-a','destination_profile:profile-a','profile-a-v1','accepted','["email","nickname"]',1,1)`
+          `INSERT INTO user_consent_records
+      (id,record_kind,tenant_id,user_id,protocol,consent_kind,recipient_type,recipient_id,binding_type,binding_key,statement_id,version,decision,released_claims_json,created_at,updated_at)
+      VALUES ('consent-namespace','flow_decision',?,'test-subject','oidc','scope_claim_release','oidc_client','app','destination_field_mapping_set','profile-a','destination_profile:profile-a','profile-a-v1','accepted','["email","nickname"]',1,1)`
         )
         .run(TENANT);
       const save = (destinationNamespace?: string) =>
@@ -878,7 +963,9 @@ describe('mapping selection history, restore and committed evidence', () => {
       ).status
     ).toBe(403);
     f.db
-      .prepare('UPDATE identity_mapping_level_history SET tenant_id=? WHERE id=?')
+      .prepare(
+        "UPDATE admin_config_history SET tenant_id=? WHERE resource_type='identity_mapping_level' AND id=?"
+      )
       .run('tenant-other', id);
     expect((await f.call('POST', `${HISTORY}/${id}/restore`, { preview: true })).status).toBe(404);
     expect((await f.call('GET', HISTORY)).json.entries).toHaveLength(0);
@@ -887,7 +974,7 @@ describe('mapping selection history, restore and committed evidence', () => {
   it('stops before the client write when history preparation fails', async () => {
     const f = setup();
     f.db.exec(
-      "CREATE TRIGGER fail_history BEFORE INSERT ON identity_mapping_level_history BEGIN SELECT RAISE(ABORT,'injected_prepare'); END"
+      "CREATE TRIGGER fail_history BEFORE INSERT ON admin_config_history WHEN NEW.resource_type='identity_mapping_level' BEGIN SELECT RAISE(ABORT,'injected_prepare'); END"
     );
     expect(
       (
@@ -926,15 +1013,18 @@ describe('mapping selection history, restore and committed evidence', () => {
       )?.sourceVersion
     ).toBe(String(f.client().updated_at));
     expect(
-      (f.core.prepare('SELECT expires_at FROM idempotency_keys').get() as { expires_at: number })
-        .expires_at
+      (
+        f.core.prepare('SELECT expires_at FROM idempotency_records').get() as {
+          expires_at: number;
+        }
+      ).expires_at
     ).toBe(UNACKNOWLEDGED_EXPIRES_AT);
   });
 
   it('keeps committed history after a later HTTP failure and never acknowledges before Admin commit', async () => {
     const f = setup();
     f.db.exec(
-      "CREATE TRIGGER fail_finalize BEFORE UPDATE ON identity_mapping_level_history WHEN NEW.status='committed' BEGIN SELECT RAISE(ABORT,'injected_finalize'); END"
+      "CREATE TRIGGER fail_finalize BEFORE UPDATE ON admin_config_history WHEN NEW.resource_type='identity_mapping_level' AND NEW.status='committed' BEGIN SELECT RAISE(ABORT,'injected_finalize'); END"
     );
     const uncertain = await f.call('PUT', '/api/admin/clients/app', {
       identity_mapping: { mode: 'none' },
@@ -942,8 +1032,11 @@ describe('mapping selection history, restore and committed evidence', () => {
     expect(uncertain.status).toBe(503);
     expect(f.historyRows()[0].status).toBe('pending');
     expect(
-      (f.core.prepare('SELECT expires_at FROM idempotency_keys').get() as { expires_at: number })
-        .expires_at
+      (
+        f.core.prepare('SELECT expires_at FROM idempotency_records').get() as {
+          expires_at: number;
+        }
+      ).expires_at
     ).toBe(UNACKNOWLEDGED_EXPIRES_AT);
     f.db.exec('DROP TRIGGER fail_finalize');
     mocks.audit.mockRejectedValueOnce(new Error('later_http_failure'));
@@ -970,7 +1063,7 @@ describe('mapping selection history, restore and committed evidence', () => {
     ).toBe(409);
     expect(f.historyRows()[0].status).toBe('aborted');
     expect(f.client().client_name).toBe('Client app');
-    expect(f.core.prepare('SELECT id FROM idempotency_keys').all()).toHaveLength(0);
+    expect(f.core.prepare('SELECT id FROM idempotency_records').all()).toHaveLength(0);
     f.coreHooks.beforeBatch = race;
     expect(
       (
@@ -989,7 +1082,7 @@ describe('mapping selection history, restore and committed evidence', () => {
     const execute = f.adapter.execute.bind(f.adapter);
     f.adapter.execute = async (sql, params) => {
       const result = await execute(sql, params);
-      if (sql.includes('INSERT INTO identity_mapping_level_history')) {
+      if (sql.includes('INSERT INTO admin_config_history')) {
         f.core
           .prepare('UPDATE oauth_clients SET updated_at=updated_at+1,identity_mapping=?')
           .run('{"fieldMappingSetId":"set-b"}');
@@ -1007,7 +1100,7 @@ describe('mapping selection history, restore and committed evidence', () => {
     expect(f.historyRows()[0].status).toBe('aborted');
     expect(f.client().identity_mapping).toBe('{"fieldMappingSetId":"set-b"}');
     expect(f.client().client_name).toBe('Client app');
-    expect(f.core.prepare('SELECT id FROM idempotency_keys').all()).toHaveLength(0);
+    expect(f.core.prepare('SELECT id FROM idempotency_records').all()).toHaveLength(0);
   });
 
   it('lists and previews without bootstrapping settings documents or writing KV', async () => {
@@ -1015,10 +1108,22 @@ describe('mapping selection history, restore and committed evidence', () => {
     await f.call('PUT', '/api/admin/clients/app', { identity_mapping: { mode: 'none' } });
     const id = String(f.historyRows()[0].id);
     const writes = f.kvWrites();
-    expect(f.db.prepare('SELECT category FROM tenant_settings_documents').all()).toHaveLength(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT category_or_key FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='tenant'"
+        )
+        .all()
+    ).toHaveLength(0);
     expect((await f.call('GET', HISTORY)).status).toBe(200);
     expect((await f.call('POST', `${HISTORY}/${id}/restore`, { preview: true })).status).toBe(200);
-    expect(f.db.prepare('SELECT category FROM tenant_settings_documents').all()).toHaveLength(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT category_or_key FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='tenant'"
+        )
+        .all()
+    ).toHaveLength(0);
     expect(f.kvWrites()).toBe(writes);
     expect(f.historyRows()).toHaveLength(1);
   });
@@ -1042,21 +1147,20 @@ describe('mapping selection history, restore and committed evidence', () => {
           id: 'tenant-custom',
           snapshotState: 'active',
         });
-        f.db.prepare('UPDATE mapping_rule_edges SET target_ref_json=? WHERE id=?').run(
-          JSON.stringify({
-            side: 'destination',
-            profileId: 'profile-tenant',
-            namespace: 'custom.claim',
-            path: 'nickname',
-          }),
-          'edge-tenant-custom-0'
-        );
-        f.db.exec(
-          "UPDATE mapping_rules SET target_ref_json=(SELECT target_ref_json FROM mapping_rule_edges WHERE id='edge-tenant-custom-0') WHERE id='rule-tenant-custom'"
-        );
+        const tenantCustomTargetJson = JSON.stringify({
+          side: 'destination',
+          profileId: 'profile-tenant',
+          namespace: 'custom.claim',
+          path: 'nickname',
+        });
         f.db
           .prepare(
-            "UPDATE destination_profile_versions SET schema_json=json_insert(schema_json,'$.claims[#]',json(?)) WHERE profile_id=?"
+            "UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].target_ref_json', ?, '$.rules[0].edges[0].target_ref_json', ?) WHERE id = 'ver-tenant-custom'"
+          )
+          .run(tenantCustomTargetJson, tenantCustomTargetJson);
+        f.db
+          .prepare(
+            "UPDATE mapping_profile_versions SET schema_json=json_insert(schema_json,'$.claims[#]',json(?)) WHERE version_kind='destination_version' AND profile_id=?"
           )
           .run(
             JSON.stringify({
@@ -1073,14 +1177,23 @@ describe('mapping selection history, restore and committed evidence', () => {
         ]) {
           f.db
             .prepare(
-              `INSERT INTO field_mapping_activations
-          (id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-          VALUES (?,?,'set-tenant','ver-tenant-custom',?,'active',200,200,200)`
+              "UPDATE field_mapping_sets SET activations_json = json_insert(activations_json, '$[#]', json(?)) WHERE id = 'set-tenant'"
             )
             .run(
-              `act-tenant-${id}`,
-              TENANT,
-              JSON.stringify({ clientId, destinationNamespace: namespace })
+              JSON.stringify({
+                id: `act-tenant-${id}`,
+                field_mapping_version_id: 'ver-tenant-custom',
+                activation_scope_json: JSON.stringify({
+                  clientId,
+                  destinationNamespace: namespace,
+                }),
+                lifecycle_state: 'active',
+                active_from: null,
+                active_until: null,
+                activated_at: 200,
+                created_at: 200,
+                updated_at: 200,
+              })
             );
         }
       }
@@ -1103,7 +1216,11 @@ describe('mapping selection history, restore and committed evidence', () => {
           return queryOne(...args);
         };
       }
-      const before = f.db.prepare('SELECT COUNT(*) AS n FROM identity_mapping_level_history').get();
+      const before = f.db
+        .prepare(
+          "SELECT COUNT(*) AS n FROM admin_config_history WHERE resource_type='identity_mapping_level'"
+        )
+        .get();
       const preview = await f.call('POST', `${HISTORY}/${String(entry.id)}/restore`, {
         preview: true,
       });
@@ -1132,7 +1249,11 @@ describe('mapping selection history, restore and committed evidence', () => {
         );
       }
       expect(
-        f.db.prepare('SELECT COUNT(*) AS n FROM identity_mapping_level_history').get()
+        f.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM admin_config_history WHERE resource_type='identity_mapping_level'"
+          )
+          .get()
       ).toEqual(before);
       expect(
         (
@@ -1176,11 +1297,21 @@ describe('mapping selection history, restore and committed evidence', () => {
       seedMappingVersion(f.db, { owner: TENANT, setSeed: 'tenant', id, snapshotState: 'active' });
       f.db
         .prepare(
-          `INSERT INTO field_mapping_activations
-        (id,tenant_id,field_mapping_set_id,field_mapping_version_id,activation_scope_json,lifecycle_state,activated_at,created_at,updated_at)
-        VALUES (?,?,'set-tenant',?,?,'active',200,200,200)`
+          "UPDATE field_mapping_sets SET activations_json = json_insert(activations_json, '$[#]', json(?)) WHERE id = 'set-tenant'"
         )
-        .run(`act-${id}`, TENANT, `ver-${id}`, JSON.stringify({ clientId }));
+        .run(
+          JSON.stringify({
+            id: `act-${id}`,
+            field_mapping_version_id: `ver-${id}`,
+            activation_scope_json: JSON.stringify({ clientId }),
+            lifecycle_state: 'active',
+            active_from: null,
+            active_until: null,
+            activated_at: 200,
+            created_at: 200,
+            updated_at: 200,
+          })
+        );
     }
     const preview = await f.call('POST', `${HISTORY}/${String(entry.id)}/restore`, {
       preview: true,

@@ -77,32 +77,97 @@ function retryDelaySeconds(operationId: string, attemptCount: number): number {
   return Math.min(1800, 30 * 2 ** Math.min(6, Math.max(0, attemptCount - 1))) + jitter;
 }
 
+interface SchedulerValuePayload {
+  afterShardId: string | null;
+  lastStartedAt: number | null;
+  lastCompletedAt: number | null;
+  lastErrorCode: string | null;
+}
+
+function parseSchedulerValue(raw: string | null | undefined): SchedulerValuePayload {
+  if (!raw) {
+    return {
+      afterShardId: null,
+      lastStartedAt: null,
+      lastCompletedAt: null,
+      lastErrorCode: null,
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      afterShardId: typeof parsed.afterShardId === 'string' ? parsed.afterShardId : null,
+      lastStartedAt: typeof parsed.lastStartedAt === 'number' ? parsed.lastStartedAt : null,
+      lastCompletedAt: typeof parsed.lastCompletedAt === 'number' ? parsed.lastCompletedAt : null,
+      lastErrorCode: typeof parsed.lastErrorCode === 'string' ? parsed.lastErrorCode : null,
+    };
+  } catch {
+    return {
+      afterShardId: null,
+      lastStartedAt: null,
+      lastCompletedAt: null,
+      lastErrorCode: null,
+    };
+  }
+}
+
 async function claimScheduler(
   admin: DatabaseAdapter,
   ownerId: string,
   now: number
 ): Promise<SchedulerStateRow | null> {
   await admin.execute(
-    `INSERT OR IGNORE INTO identifier_replacement_scheduler_state (
-       singleton_id, after_shard_id, fencing_token, updated_at
-     ) VALUES (1, NULL, 0, ?)`,
+    `INSERT INTO admin_coordination_state (
+       scope_id, namespace, state_key, epoch_or_version, value_json, updated_at
+     ) VALUES ('__platform__', 'identifier_scheduler', 'singleton', 0, '{}', ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
     [now]
   );
   const claimed = await admin.execute(
-    `UPDATE identifier_replacement_scheduler_state
-        SET lease_owner = ?, lease_expires_at = ?, fencing_token = fencing_token + 1,
-            last_started_at = ?, last_error_code = NULL, updated_at = ?
-      WHERE singleton_id = 1
+    `UPDATE admin_coordination_state
+        SET lease_owner = ?, lease_expires_at = ?, epoch_or_version = epoch_or_version + 1,
+            updated_at = ?
+      WHERE scope_id = '__platform__'
+        AND namespace = 'identifier_scheduler'
+        AND state_key = 'singleton'
         AND (lease_owner IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)`,
-    [ownerId, now + LEASE_SECONDS, now, now, now]
+    [ownerId, now + LEASE_SECONDS, now, now]
   );
   if (claimed.rowsAffected !== 1) return null;
-  return admin.queryOne<SchedulerStateRow>(
-    `SELECT after_shard_id, fencing_token
-       FROM identifier_replacement_scheduler_state
-      WHERE singleton_id = 1 AND lease_owner = ?`,
+  const row = await admin.queryOne<{
+    epoch_or_version: number | string;
+    value_json: string | null;
+  }>(
+    `SELECT epoch_or_version, value_json
+       FROM admin_coordination_state
+      WHERE scope_id = '__platform__'
+        AND namespace = 'identifier_scheduler'
+        AND state_key = 'singleton'
+        AND lease_owner = ?`,
     [ownerId]
   );
+  if (!row) return null;
+  const parsed = parseSchedulerValue(row.value_json);
+  const nextValue = JSON.stringify({
+    afterShardId: parsed.afterShardId,
+    lastStartedAt: now,
+    lastCompletedAt: parsed.lastCompletedAt,
+    lastErrorCode: null,
+  });
+  await admin.execute(
+    `UPDATE admin_coordination_state
+        SET value_json = ?, updated_at = ?
+      WHERE scope_id = '__platform__'
+        AND namespace = 'identifier_scheduler'
+        AND state_key = 'singleton'
+        AND lease_owner = ?
+        AND epoch_or_version = ?`,
+    [nextValue, now, ownerId, row.epoch_or_version]
+  );
+  return {
+    after_shard_id: parsed.afterShardId,
+    fencing_token: row.epoch_or_version,
+  };
 }
 
 async function releaseScheduler(
@@ -115,21 +180,33 @@ async function releaseScheduler(
     errorCode?: string;
   }
 ): Promise<void> {
+  const current = await admin.queryOne<{ value_json: string | null }>(
+    `SELECT value_json
+       FROM admin_coordination_state
+      WHERE scope_id = '__platform__'
+        AND namespace = 'identifier_scheduler'
+        AND state_key = 'singleton'
+        AND lease_owner = ?
+        AND epoch_or_version = ?`,
+    [input.ownerId, input.fencingToken]
+  );
+  if (!current) throw new Error('identifier_replacement_scheduler_stale_lease');
+  const parsed = parseSchedulerValue(current.value_json);
+  const nextValue = JSON.stringify({
+    afterShardId: input.afterShardId,
+    lastStartedAt: parsed.lastStartedAt,
+    lastCompletedAt: input.errorCode ? parsed.lastCompletedAt : input.now,
+    lastErrorCode: input.errorCode ?? null,
+  });
   const result = await admin.execute(
-    `UPDATE identifier_replacement_scheduler_state
-        SET after_shard_id = ?, lease_owner = NULL, lease_expires_at = NULL,
-            last_completed_at = CASE WHEN ? IS NULL THEN ? ELSE last_completed_at END,
-            last_error_code = ?, updated_at = ?
-      WHERE singleton_id = 1 AND lease_owner = ? AND fencing_token = ?`,
-    [
-      input.afterShardId,
-      input.errorCode ?? null,
-      input.now,
-      input.errorCode ?? null,
-      input.now,
-      input.ownerId,
-      input.fencingToken,
-    ]
+    `UPDATE admin_coordination_state
+        SET lease_owner = NULL, lease_expires_at = NULL, value_json = ?, updated_at = ?
+      WHERE scope_id = '__platform__'
+        AND namespace = 'identifier_scheduler'
+        AND state_key = 'singleton'
+        AND lease_owner = ?
+        AND epoch_or_version = ?`,
+    [nextValue, input.now, input.ownerId, input.fencingToken]
   );
   if (result.rowsAffected !== 1) throw new Error('identifier_replacement_scheduler_stale_lease');
 }
@@ -140,30 +217,32 @@ async function claimOutbox(
   now: number
 ): Promise<OutboxClaimRow | null> {
   const candidate = await pii.queryOne<OutboxClaimRow>(
-    `SELECT outbox.outbox_id, outbox.operation_id, outbox.tenant_id, outbox.account_id,
-            outbox.attempt_count, operation.retry_budget_expires_at
-       FROM identity_identifier_replacement_outbox outbox
-       JOIN identity_identifier_replacement_operations operation
-         ON operation.operation_id = outbox.operation_id
-      WHERE (
+    `SELECT outbox.id AS outbox_id, outbox.partition_key AS operation_id, outbox.tenant_id,
+            operation.account_id, outbox.attempt_count,
+            operation.expires_at AS retry_budget_expires_at
+       FROM pii_event_outbox outbox
+       JOIN pii_identity_operations operation
+         ON operation.operation_id = outbox.partition_key
+        AND operation.operation_kind = 'identifier_replacement'
+      WHERE outbox.topic = 'identifier.replacement' AND (
         (outbox.status IN ('pending', 'retry') AND
          (outbox.next_attempt_at IS NULL OR outbox.next_attempt_at <= ?))
-        OR (outbox.status = 'leased' AND outbox.lease_expires_at IS NOT NULL AND
-            outbox.lease_expires_at <= ?)
+        OR (outbox.status = 'processing' AND outbox.lock_expires_at IS NOT NULL AND
+            outbox.lock_expires_at <= ?)
       ) AND operation.state NOT IN ('completed', 'canceled', 'blocked_forward_repair')
-      ORDER BY outbox.created_at, outbox.outbox_id LIMIT 1`,
+      ORDER BY outbox.created_at, outbox.id LIMIT 1`,
     [now, now],
     { consistencyClass: 'primary_required' }
   );
   if (!candidate) return null;
   const claimed = await pii.execute(
-    `UPDATE identity_identifier_replacement_outbox
-        SET status = 'leased', attempt_count = attempt_count + 1,
-            lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
-            error_code = NULL, updated_at = ?
-      WHERE outbox_id = ? AND (
+    `UPDATE pii_event_outbox
+        SET status = 'processing', attempt_count = attempt_count + 1,
+            lock_owner = ?, lock_expires_at = ?, next_attempt_at = 0,
+            last_error = NULL, updated_at = ?
+      WHERE id = ? AND topic = 'identifier.replacement' AND (
         (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-        OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
+        OR (status = 'processing' AND lock_expires_at IS NOT NULL AND lock_expires_at <= ?)
       )`,
     [ownerId, now + LEASE_SECONDS, now, candidate.outbox_id, now, now]
   );
@@ -190,7 +269,7 @@ async function releaseOutboxFailure(
   const permanent = isPermanentIdentifierReplacementFailure(error);
   if (now >= retryBudgetExpiresAt || permanent) {
     const operation = await pii.queryOne<{ state: string }>(
-      `SELECT state FROM identity_identifier_replacement_operations WHERE operation_id = ?`,
+      `SELECT state FROM pii_identity_operations WHERE operation_id = ? AND operation_kind = 'identifier_replacement'`,
       [claim.operation_id],
       { consistencyClass: 'primary_required' }
     );
@@ -204,28 +283,31 @@ async function releaseOutboxFailure(
       : 'identifier_replacement_retry_budget_exhausted';
     await pii.batch([
       {
-        sql: `UPDATE identity_identifier_replacement_operations
+        sql: `UPDATE pii_identity_operations
                  SET state = ?, error_code = ?,
                      updated_at = ?
-               WHERE operation_id = ? AND state NOT IN ('completed', 'canceled', 'blocked_forward_repair')`,
+               WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+                 AND state NOT IN ('completed', 'canceled', 'blocked_forward_repair')`,
         params: [nextState, errorCode, now, claim.operation_id],
       },
       {
-        sql: `UPDATE identity_identifier_replacement_outbox
-                 SET status = 'blocked', lease_owner = NULL, lease_expires_at = NULL,
-                     next_attempt_at = NULL,
-                     error_code = ?, updated_at = ?
-               WHERE outbox_id = ? AND status = 'leased' AND lease_owner = ?`,
+        sql: `UPDATE pii_event_outbox
+                 SET status = 'blocked', lock_owner = NULL, lock_expires_at = NULL,
+                     next_attempt_at = 0,
+                     last_error = ?, updated_at = ?
+               WHERE id = ? AND topic = 'identifier.replacement'
+                 AND status = 'processing' AND lock_owner = ?`,
         params: [errorCode, now, claim.outbox_id, ownerId],
       },
     ]);
     return;
   }
   await pii.execute(
-    `UPDATE identity_identifier_replacement_outbox
-        SET status = 'retry', lease_owner = NULL, lease_expires_at = NULL,
-            next_attempt_at = ?, error_code = 'identifier_replacement_retryable', updated_at = ?
-      WHERE outbox_id = ? AND status = 'leased' AND lease_owner = ?`,
+    `UPDATE pii_event_outbox
+        SET status = 'retry', lock_owner = NULL, lock_expires_at = NULL,
+            next_attempt_at = ?, last_error = 'identifier_replacement_retryable', updated_at = ?
+      WHERE id = ? AND topic = 'identifier.replacement'
+        AND status = 'processing' AND lock_owner = ?`,
     [now + retryDelaySeconds(claim.operation_id, attemptCount), now, claim.outbox_id, ownerId]
   );
 }
@@ -281,8 +363,9 @@ async function recordScheduledAccountEmailChange(
       identifier_kind: string;
     }>(
       `SELECT authority, identifier_kind
-         FROM identity_identifier_replacement_operations
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ?`,
+         FROM pii_identity_operations
+        WHERE operation_id = ? AND operation_kind = 'identifier_replacement'
+          AND tenant_id = ? AND account_id = ?`,
       [claim.operation_id, claim.tenant_id, claim.account_id],
       { consistencyClass: 'primary_required' }
     );

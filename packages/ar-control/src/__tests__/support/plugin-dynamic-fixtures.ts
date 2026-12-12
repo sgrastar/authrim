@@ -1,72 +1,11 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
+import { controlDatabase, d1Over } from './sqlite-d1';
 
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../../', import.meta.url));
 export const MANIFEST_DIGEST = 'a'.repeat(64);
 export const VERSION_DIGEST = 'b'.repeat(64);
 
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
 export function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-    async batch(statements: BoundStatement[]) {
-      database.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        database.exec('COMMIT');
-        return results;
-      } catch (error) {
-        database.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as D1Database;
+  return d1Over(database);
 }
 
 export function aggregate(
@@ -113,10 +52,7 @@ export function aggregate(
 }
 
 export function seededDatabase(): DatabaseSync {
-  const database = new DatabaseSync(':memory:');
-  database.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  const database = controlDatabase({ foreignKeys: true });
   database.exec(`
     INSERT INTO control_environments (
       environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
@@ -131,12 +67,12 @@ export function seededDatabase(): DatabaseSync {
   `);
   database
     .prepare(
-      `INSERT INTO control_external_capability_sources (
-         environment_id, source_kind, source_id, source_manifest_path, source_manifest_hash,
-         capability_manifest_digest, aggregate_json, status, review_state,
-         registered_by_operation_id, registered_at
-       ) VALUES ('test', 'plugin_manifest', 'plugin-a', ?, ?, ?, ?, 'active',
-         'auto_registered', 'manifest-op', 1)`
+      `INSERT INTO control_service_inventory (
+         environment_id, record_kind, inventory_key, source_kind, source_reference,
+         source_manifest_path, source_manifest_hash, capability_manifest_digest,
+         payload_json, status, review_state, operation_id, created_at, updated_at
+       ) VALUES ('test', 'external_source', 'plugin_manifest:plugin-a', 'plugin_manifest', 'plugin-a',
+         ?, ?, ?, ?, 'active', 'auto_registered', 'manifest-op', 1, 1)`
     )
     .run(
       'plugins/plugin-a/authrim.plugin-worker-capabilities.json',
@@ -146,13 +82,26 @@ export function seededDatabase(): DatabaseSync {
     );
   database
     .prepare(
-      `INSERT INTO control_external_capability_bindings (
-         environment_id, source_kind, source_id, worker_reference, worker_script_name,
-         binding_name, binding_kind, capability, capability_scope, reason, updated_at
-       ) VALUES ('test', 'plugin_manifest', 'plugin-a', 'plugin:plugin-a', NULL,
-         'TENANT_PROFILE', 'plugin_interface', 'authrim.account_metadata.v1', 'tenant', NULL, 1)`
+      `INSERT INTO control_service_bindings (
+         environment_id, binding_scope, service_key, binding_name, service_name,
+         binding_kind, desired_state, target_identifier, desired_spec_json,
+         created_at, updated_at
+       ) VALUES (
+         'test', 'external_capability', 'plugin_manifest:plugin-a:plugin:plugin-a',
+         'TENANT_PROFILE', NULL, 'plugin_interface', 'present',
+         'authrim.account_metadata.v1', ?, 1, 1
+       )`
     )
-    .run();
+    .run(
+      JSON.stringify({
+        sourceKind: 'plugin_manifest',
+        sourceId: 'plugin-a',
+        workerReference: 'plugin:plugin-a',
+        capability: 'authrim.account_metadata.v1',
+        scope: 'tenant',
+        reason: null,
+      })
+    );
   return database;
 }
 
@@ -174,7 +123,10 @@ export function withStateResource(
 ): void {
   database
     .prepare(
-      `UPDATE control_external_capability_sources SET aggregate_json = ? WHERE source_id = 'plugin-a'`
+      `UPDATE control_service_inventory
+          SET payload_json = ?
+        WHERE record_kind = 'external_source'
+          AND inventory_key = 'plugin_manifest:plugin-a'`
     )
     .run(aggregate(undefined, resources));
   database.exec(`
@@ -186,12 +138,12 @@ export function withStateResource(
       'setup', 1, 1, 1, 1
     );
     INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_at, activated_at
+      environment_id, stream_id, release_id, manifest_digest, manifest_object_key,
+      state, registered_by_operation_id, registered_at, activated_at
     ) VALUES (
       'test', 'plugin/plugin-a/state', '0.4.0', '${'f'.repeat(64)}',
       'releases/0.4.0/${'f'.repeat(64)}/manifest.json',
-      'active', 'active', 'plugin-release-op', 1, 1
+      'active', 'plugin-release-op', 1, 1
     );
   `);
 }

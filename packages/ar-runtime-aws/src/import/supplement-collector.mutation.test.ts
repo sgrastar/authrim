@@ -119,7 +119,7 @@ const sourceRows: Record<string, PortableSqliteRow[]> = {
       tenant_id: textCell(TENANT),
       id: textCell('account:user-1'),
       account_type: textCell('user'),
-      legacy_user_id: textCell('user-1'),
+      user_id: textCell('user-1'),
       lifecycle_state: textCell('active'),
       directory_publication_state: textCell('active'),
       account_route_generation: integerCell(1),

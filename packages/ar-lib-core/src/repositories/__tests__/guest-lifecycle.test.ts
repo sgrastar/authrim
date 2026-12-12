@@ -1,74 +1,34 @@
 import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
-import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
+import { type DatabaseSync } from 'node:sqlite';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import type { DatabaseAdapter } from '../../db/adapter';
 import { GuestLifecycleRepository } from '../guest-lifecycle';
+import { sqliteAdapter } from './sqlite-core-schema';
 
-describe.each(['d1', 'postgresql'])('guest lifecycle conditional SQL (%s schema)', (dialect) => {
+describe('guest lifecycle conditional SQL (consolidated core schema)', () => {
   let sqlite: DatabaseSync;
   let repository: GuestLifecycleRepository;
   let otherTenant: GuestLifecycleRepository;
 
   beforeEach(() => {
-    sqlite = new DatabaseSync(':memory:');
-    sqlite.exec(`CREATE TABLE identity_accounts (
-      tenant_id TEXT, legacy_user_id TEXT, account_type TEXT, deleted_at INTEGER, registration_state TEXT, updated_at INTEGER);
-      INSERT INTO identity_accounts VALUES ('tenant-1', 'guest-1', 'user', NULL, 'guest', 0);
-      INSERT INTO identity_accounts VALUES ('tenant-2', 'guest-1', 'user', NULL, 'guest', 0);
-      INSERT INTO identity_accounts VALUES ('tenant-1', 'device-1', 'device', NULL, 'registered', 0);`);
-    // Candidate reads require the lifecycle rows and their durable completion task.
-    // Keep each dialect's real DDL rather than an incomplete synthetic task table.
-    for (const migration of [
-      '002_guest_account_lifecycle.sql',
-      '004_guest_deletion_audit_outbox.sql',
-    ])
-      sqlite.exec(
-        readMigrationSource(
-          new URL(`../../../../../migrations/core/${dialect}/`, import.meta.url),
-          `${migration}`
-        )
-      );
-    const params = (values: unknown[] = []): SQLInputValue[] =>
-      values.map((value) => {
-        if (value === null || typeof value === 'string' || typeof value === 'number') return value;
-        throw new Error('unsupported_test_sql_value');
-      });
-    const adapter: DatabaseAdapter = {
-      async query<T>(sql: string, values?: unknown[]) {
-        return sqlite.prepare(sql).all(...params(values)) as T[];
-      },
-      async queryOne<T>(sql: string, values?: unknown[]) {
-        return (sqlite.prepare(sql).get(...params(values)) ?? null) as T | null;
-      },
-      async execute(sql, values) {
-        return {
-          success: true,
-          rowsAffected: Number(sqlite.prepare(sql).run(...params(values)).changes),
-        };
-      },
-      async transaction() {
-        throw new Error('not_used');
-      },
-      async batch(statements) {
-        sqlite.exec('BEGIN');
-        try {
-          const results = statements.map(({ sql, params: values }) => ({
-            success: true,
-            rowsAffected: Number(sqlite.prepare(sql).run(...params(values)).changes),
-          }));
-          sqlite.exec('COMMIT');
-          return results;
-        } catch (error) {
-          sqlite.exec('ROLLBACK');
-          throw error;
-        }
-      },
-      async isHealthy() {
-        return { healthy: true, latencyMs: 0, type: 'sqlite' };
-      },
+    const store = sqliteAdapter('core');
+    sqlite = store.db;
+    sqlite.exec(`
+      INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+        VALUES ('tenant-1', 'tenant-1', 'key:t1', 'Tenant 1', 1, 1),
+               ('tenant-2', 'tenant-2', 'key:t2', 'Tenant 2', 1, 1);
+      INSERT INTO identity_accounts (
+        id, tenant_id, user_id, account_type, lifecycle_state, directory_publication_state,
+        deleted_at, registration_state, created_at, updated_at
+      ) VALUES
+        ('tenant-1:guest-1', 'tenant-1', 'guest-1', 'user', 'active', 'active', NULL, 'guest', 0, 0),
+        ('tenant-2:guest-1', 'tenant-2', 'guest-1', 'user', 'active', 'active', NULL, 'guest', 0, 0),
+        ('tenant-1:device-1', 'tenant-1', 'device-1', 'device', 'active', 'active', NULL, 'registered', 0, 0);
+    `);
+    const adapter = {
+      ...store.adapter,
       getType() {
-        return 'sqlite';
+        return 'sqlite' as const;
       },
     };
     repository = new GuestLifecycleRepository(adapter, 'tenant-1');
@@ -188,7 +148,7 @@ describe.each(['d1', 'postgresql'])('guest lifecycle conditional SQL (%s schema)
   it('rolls back the stored registration if lifecycle commit fails', async () => {
     await repository.enroll(enrollment);
     await repository.beginUpgrade('guest-1', 'upgrade-1', 1000, 1600);
-    sqlite.exec(`CREATE TRIGGER fail_registration BEFORE UPDATE OF phase ON guest_account_lifecycle
+    sqlite.exec(`CREATE TRIGGER fail_registration BEFORE UPDATE OF phase ON guest_accounts
       WHEN NEW.phase = 'registered' BEGIN SELECT RAISE(ABORT, 'commit_failed'); END;`);
     await expect(repository.completeUpgrade('guest-1', 'upgrade-1', 1001)).rejects.toThrow(
       'commit_failed'
@@ -196,7 +156,7 @@ describe.each(['d1', 'postgresql'])('guest lifecycle conditional SQL (%s schema)
     expect(
       sqlite
         .prepare(
-          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?'
+          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND user_id = ?'
         )
         .get('tenant-1', 'guest-1')
     ).toMatchObject({ registration_state: 'guest' });
@@ -206,14 +166,14 @@ describe.each(['d1', 'postgresql'])('guest lifecycle conditional SQL (%s schema)
     expect(
       sqlite
         .prepare(
-          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?'
+          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND user_id = ?'
         )
         .get('tenant-1', 'guest-1')
     ).toMatchObject({ registration_state: 'registered' });
     expect(
       sqlite
         .prepare(
-          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?'
+          'SELECT registration_state FROM identity_accounts WHERE tenant_id = ? AND user_id = ?'
         )
         .get('tenant-2', 'guest-1')
     ).toMatchObject({ registration_state: 'guest' });
@@ -244,5 +204,20 @@ describe.each(['d1', 'postgresql'])('guest lifecycle conditional SQL (%s schema)
     expect(await repository.applyRetention('guest-1', current!.revision + 1, 1, 'v5', 1005)).toBe(
       false
     );
+  });
+
+  it('keeps 1:1 guest_accounts and core_event_outbox DDL parity across d1 and postgresql', () => {
+    const d1 = readMigrationSource(
+      new URL('../../../../../migrations/core/d1/', import.meta.url),
+      '008_consolidate_core_schema.sql'
+    );
+    const pg = readMigrationSource(
+      new URL('../../../../../migrations/core/postgresql/', import.meta.url),
+      '008_consolidate_core_schema.sql'
+    );
+    for (const table of ['guest_accounts', 'core_event_outbox']) {
+      expect(d1).toContain(`CREATE TABLE ${table} (`);
+      expect(pg).toContain(`CREATE TABLE ${table} (`);
+    }
   });
 });

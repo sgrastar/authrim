@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { Hono } from 'hono';
@@ -25,15 +25,8 @@ const REPO_ROOT = resolve(__dirname, '../../../../..');
 
 export function openAdminDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '012_admin_groups.sql',
-    '021_mapping_transform_step_target.sql',
-    '023_mapping_rule_graph.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
   }
 
   return db;
@@ -270,41 +263,33 @@ export async function createTokenKit(
   publicJwk.alg = 'RS256';
   const env = { PUBLIC_JWK_JSON: JSON.stringify(publicJwk), ISSUER_URL: issuer };
 
-  const scopesOf = (
-    db: SQLiteDatabase,
-    table: string,
-    column: string,
-    id: string
-  ): AdminMachineTenantScope[] =>
+  const scopesOf = (raw: string): AdminMachineTenantScope[] =>
     (
-      db
-        .prepare(`SELECT scope_mode, tenant_id FROM ${table} WHERE ${column} = ?`)
-        .all(id) as Array<{ scope_mode: 'none' | 'all' | 'allow'; tenant_id: string | null }>
+      JSON.parse(raw) as Array<{ scope_mode: 'none' | 'all' | 'allow'; tenant_id: string | null }>
     ).map((row) => ({ scopeMode: row.scope_mode, tenantId: row.tenant_id }));
-  const permissionsOf = (db: SQLiteDatabase, table: string, column: string, id: string) =>
-    (
-      db.prepare(`SELECT permission FROM ${table} WHERE ${column} = ?`).all(id) as Array<{
-        permission: string;
-      }>
-    ).map((row) => row.permission);
+  const permissionsOf = (raw: string): string[] => JSON.parse(raw) as string[];
 
   /** What the credential can do, as the token endpoint works it out from the stored rows. */
   function grantOf(db: SQLiteDatabase, credentialId: string) {
     const credential = db
-      .prepare('SELECT principal_id FROM admin_machine_credentials WHERE id = ?')
-      .get(credentialId) as { principal_id: string };
-    const principalPermissions = permissionsOf(
-      db,
-      'admin_machine_principal_permissions',
-      'principal_id',
-      credential.principal_id
-    );
-    const credentialPermissions = permissionsOf(
-      db,
-      'admin_machine_credential_permissions',
-      'credential_id',
-      credentialId
-    );
+      .prepare(
+        'SELECT principal_id, permissions_json, tenant_scopes_json FROM admin_machine_credentials WHERE id = ?'
+      )
+      .get(credentialId) as {
+      principal_id: string;
+      permissions_json: string;
+      tenant_scopes_json: string;
+    };
+    const principal = db
+      .prepare(
+        'SELECT permissions_json, tenant_scopes_json FROM admin_machine_principals WHERE id = ?'
+      )
+      .get(credential.principal_id) as {
+      permissions_json: string;
+      tenant_scopes_json: string;
+    };
+    const principalPermissions = permissionsOf(principal.permissions_json);
+    const credentialPermissions = permissionsOf(credential.permissions_json);
     return {
       principalId: credential.principal_id,
       permissions:
@@ -312,13 +297,8 @@ export async function createTokenKit(
           ? intersectMachinePermissionSets(principalPermissions, credentialPermissions)
           : principalPermissions,
       tenantScope: resolveMachineTenantScope(
-        scopesOf(
-          db,
-          'admin_machine_principal_tenant_scopes',
-          'principal_id',
-          credential.principal_id
-        ),
-        scopesOf(db, 'admin_machine_credential_tenant_scopes', 'credential_id', credentialId)
+        scopesOf(principal.tenant_scopes_json),
+        scopesOf(credential.tenant_scopes_json)
       ),
     };
   }

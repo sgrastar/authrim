@@ -98,7 +98,7 @@ const route = (core = 'CORE_1', pii = 'PII_1', generation = 3) => ({
 });
 const settingDoc = (doc: Record<string, unknown>) => ({
   document_json: JSON.stringify(doc),
-  version: generateVersion(doc),
+  version_hash: generateVersion(doc),
 });
 
 const signingBundle = () => ({
@@ -129,15 +129,15 @@ function reset(data: Record<string, unknown[]> = {}) {
 
 function baseData(): Record<string, unknown[]> {
   return {
-    'admin.tenant_settings_documents': [],
+    'admin.settings_documents': [],
     'federation.saml_local_signing_state': [
       row({ tenant_id: TENANT, bundle_json: JSON.stringify(signingBundle()) }),
     ],
     'credentials.key_manager_tenant_state': [row({ tenant_id: TENANT })],
-    'core.identity_providers': [
+    'core.external_identity_providers': [
       row({
         tenant_id: TENANT,
-        provider_type: 'saml_sp',
+        protocol: 'saml_sp',
         enabled: 1,
         config_json: JSON.stringify({ entityId: 'https://sp.example.test' }),
       }),
@@ -147,7 +147,7 @@ function baseData(): Record<string, unknown[]> {
         tenant_id: TENANT,
         id: 'account:u1',
         account_type: 'user',
-        legacy_user_id: 'u1',
+        user_id: 'u1',
         lifecycle_state: 'active',
         directory_publication_state: 'active',
         account_route_generation: 3,
@@ -157,8 +157,17 @@ function baseData(): Record<string, unknown[]> {
     'admin.field_mapping_sets': [
       row({ id: 'set-1', tenant_id: TENANT, lifecycle_state: 'active' }),
     ],
-    'admin.field_catalog_versions': [row({ id: 'catv-1', catalog_id: 'cat-1' })],
-    'admin.field_catalogs': [row({ id: 'cat-1', tenant_id: TENANT, lifecycle_state: 'active' })],
+    'admin.schema_catalog_versions': [
+      row({ id: 'catv-1', catalog_id: 'cat-1', version_kind: 'catalog_version' }),
+    ],
+    'admin.schema_catalogs': [
+      row({
+        id: 'cat-1',
+        tenant_id: TENANT,
+        catalog_kind: 'field_catalog',
+        lifecycle_state: 'active',
+      }),
+    ],
   };
 }
 
@@ -343,8 +352,8 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       expect.objectContaining({
         tenantId: TENANT,
         platformRows: {
-          destination_profiles: [{ p: 1 }],
-          destination_profile_versions: [{ v: 1 }],
+          mapping_profiles: [{ p: 1 }],
+          mapping_profile_versions: [{ v: 1 }],
         },
         rows: expect.objectContaining(
           Object.fromEntries(SNAPSHOT_ADMIN_MAPPING_TABLES.map((t) => [t, expect.any(Array)]))
@@ -612,10 +621,12 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       extra: Record<string, string> = {}
     ) =>
       row({
+        id: `settings:tenant:${TENANT}:${TENANT}:${category}`,
+        doc_kind: 'settings_document',
         tenant_id: TENANT,
-        scope_type: 'tenant',
+        scope_kind: 'tenant',
         scope_id: TENANT,
-        category,
+        category_or_key: category,
         ...settingDoc(doc),
         ...extra,
       });
@@ -629,13 +640,15 @@ describe('assembleAwsSamlTenantFromBackup', () => {
     it('serves tenant, client and platform documents under their storage keys', async () => {
       const settings = await read(
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
+          (d['admin.settings_documents'] = [
             tenantRow('login', { a: 1 }),
             row({
+              id: `settings:client:${TENANT}:client-1:oidc`,
+              doc_kind: 'settings_document',
               tenant_id: TENANT,
-              scope_type: 'client',
+              scope_kind: 'client',
               scope_id: 'client-1',
-              category: 'oidc',
+              category_or_key: 'oidc',
               ...settingDoc({ c: 2 }),
             }),
           ]),
@@ -655,7 +668,7 @@ describe('assembleAwsSamlTenantFromBackup', () => {
     it('keeps an agreeing stored SAML document but replaces it with the bundle settings', async () => {
       const settings = await read(
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
+          (d['admin.settings_documents'] = [
             tenantRow('saml', { entityIdStyle: 'metadata_url', unrelated: 'x' }),
           ])
       );
@@ -667,9 +680,7 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       await rejects(
         undefined,
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
-            tenantRow('saml', { entityIdStyle: 'issuer_url' }),
-          ])
+          (d['admin.settings_documents'] = [tenantRow('saml', { entityIdStyle: 'issuer_url' })])
       );
     });
     it('compares object-valued policy fields structurally', async () => {
@@ -682,13 +693,13 @@ describe('assembleAwsSamlTenantFromBackup', () => {
         d['federation.saml_local_signing_state'] = [
           row({ tenant_id: TENANT, bundle_json: JSON.stringify(bundle) }),
         ];
-        d['admin.tenant_settings_documents'] = [tenantRow('saml', { nested: { a: [2, 1] } })];
+        d['admin.settings_documents'] = [tenantRow('saml', { nested: { a: [2, 1] } })];
       });
       const made = await assemble(undefined, (d) => {
         d['federation.saml_local_signing_state'] = [
           row({ tenant_id: TENANT, bundle_json: JSON.stringify(bundle) }),
         ];
-        d['admin.tenant_settings_documents'] = [tenantRow('saml', { nested: { a: [1, 2] } })];
+        d['admin.settings_documents'] = [tenantRow('saml', { nested: { a: [1, 2] } })];
       });
       await expect(made.result).resolves.toBeDefined();
     });
@@ -696,25 +707,34 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       [
         'other tenant row',
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
+          (d['admin.settings_documents'] = [
             row({
+              id: 'settings:tenant:x:x:a',
+              doc_kind: 'settings_document',
               tenant_id: 'x',
-              scope_type: 'tenant',
+              scope_kind: 'tenant',
               scope_id: 'x',
-              category: 'a',
+              category_or_key: 'a',
               ...settingDoc({}),
             }),
           ]),
       ],
       [
+        'unsupported doc_kind',
+        (d) =>
+          (d['admin.settings_documents'] = [tenantRow('a', {}, { doc_kind: 'login_ui_theme' })]),
+      ],
+      [
         'unknown scope',
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
+          (d['admin.settings_documents'] = [
             row({
+              id: `settings:platform:a`,
+              doc_kind: 'settings_document',
               tenant_id: TENANT,
-              scope_type: 'platform',
+              scope_kind: 'platform',
               scope_id: TENANT,
-              category: 'a',
+              category_or_key: 'a',
               ...settingDoc({}),
             }),
           ]),
@@ -722,44 +742,41 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       [
         'tenant scope for another tenant',
         (d) =>
-          (d['admin.tenant_settings_documents'] = [
+          (d['admin.settings_documents'] = [
             row({
+              id: `settings:tenant:${TENANT}:other:a`,
+              doc_kind: 'settings_document',
               tenant_id: TENANT,
-              scope_type: 'tenant',
+              scope_kind: 'tenant',
               scope_id: 'other',
-              category: 'a',
+              category_or_key: 'a',
               ...settingDoc({}),
             }),
           ]),
       ],
       [
         'duplicate document',
-        (d) => (d['admin.tenant_settings_documents'] = [tenantRow('a', {}), tenantRow('a', {})]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}), tenantRow('a', {})]),
       ],
       [
         'version mismatch',
-        (d) =>
-          (d['admin.tenant_settings_documents'] = [tenantRow('a', {}, { version: 'sha256:0' })]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}, { version_hash: 'sha256:0' })]),
       ],
       [
         'invalid json',
-        (d) =>
-          (d['admin.tenant_settings_documents'] = [tenantRow('a', {}, { document_json: '{' })]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}, { document_json: '{' })]),
       ],
       [
         'null document',
-        (d) =>
-          (d['admin.tenant_settings_documents'] = [tenantRow('a', {}, { document_json: 'null' })]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}, { document_json: 'null' })]),
       ],
       [
         'array document',
-        (d) =>
-          (d['admin.tenant_settings_documents'] = [tenantRow('a', {}, { document_json: '[]' })]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}, { document_json: '[]' })]),
       ],
       [
         'scalar document',
-        (d) =>
-          (d['admin.tenant_settings_documents'] = [tenantRow('a', {}, { document_json: '5' })]),
+        (d) => (d['admin.settings_documents'] = [tenantRow('a', {}, { document_json: '5' })]),
       ],
     ])('rejects %s', async (_n, data) => {
       await rejects(undefined, data);
@@ -857,17 +874,17 @@ describe('assembleAwsSamlTenantFromBackup', () => {
     const idp = (config: unknown, extra: Record<string, string | number> = {}) =>
       row({
         tenant_id: TENANT,
-        provider_type: 'saml_sp',
+        protocol: 'saml_sp',
         enabled: 1,
         config_json: typeof config === 'string' ? config : JSON.stringify(config),
         ...extra,
       });
     it.each<[string, (d: Record<string, unknown[]>) => void]>([
-      ['no matching provider', (d) => (d['core.identity_providers'] = [])],
+      ['no matching provider', (d) => (d['core.external_identity_providers'] = [])],
       [
         'two matching providers',
         (d) =>
-          (d['core.identity_providers'] = [
+          (d['core.external_identity_providers'] = [
             idp({ entityId: 'https://sp.example.test' }),
             idp({ entityId: 'https://sp.example.test' }),
           ]),
@@ -875,11 +892,11 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       [
         'disabled provider',
         (d) =>
-          (d['core.identity_providers'] = [
+          (d['core.external_identity_providers'] = [
             idp({ entityId: 'https://sp.example.test' }, { enabled: 0 }),
           ]),
       ],
-      ['provider config invalid json', (d) => (d['core.identity_providers'] = [idp('{')])],
+      ['provider config invalid json', (d) => (d['core.external_identity_providers'] = [idp('{')])],
       ['no field mapping set', (d) => (d['admin.field_mapping_sets'] = [])],
       [
         'set owned by other tenant',
@@ -903,27 +920,56 @@ describe('assembleAwsSamlTenantFromBackup', () => {
             ...d['admin.field_mapping_sets'],
           ]),
       ],
-      ['catalog without row', (d) => (d['admin.field_catalogs'] = [])],
+      ['catalog without row', (d) => (d['admin.schema_catalogs'] = [])],
       [
         'catalog of other tenant',
         (d) =>
-          (d['admin.field_catalogs'] = [
-            row({ id: 'cat-1', tenant_id: 'x', lifecycle_state: 'active' }),
+          (d['admin.schema_catalogs'] = [
+            row({
+              id: 'cat-1',
+              tenant_id: 'x',
+              catalog_kind: 'field_catalog',
+              lifecycle_state: 'active',
+            }),
+          ]),
+      ],
+      [
+        'catalog of wrong kind',
+        (d) =>
+          (d['admin.schema_catalogs'] = [
+            row({
+              id: 'cat-1',
+              tenant_id: TENANT,
+              catalog_kind: 'claim_schema',
+              lifecycle_state: 'active',
+            }),
+          ]),
+      ],
+      [
+        'catalog version of wrong kind',
+        (d) =>
+          (d['admin.schema_catalog_versions'] = [
+            row({ id: 'catv-1', catalog_id: 'cat-1', version_kind: 'claim_schema_version' }),
           ]),
       ],
       [
         'inactive catalog',
         (d) =>
-          (d['admin.field_catalogs'] = [
-            row({ id: 'cat-1', tenant_id: TENANT, lifecycle_state: 'archived' }),
+          (d['admin.schema_catalogs'] = [
+            row({
+              id: 'cat-1',
+              tenant_id: TENANT,
+              catalog_kind: 'field_catalog',
+              lifecycle_state: 'archived',
+            }),
           ]),
       ],
       [
         'duplicate catalog',
         (d) =>
-          (d['admin.field_catalogs'] = [
-            ...d['admin.field_catalogs'],
-            ...d['admin.field_catalogs'],
+          (d['admin.schema_catalogs'] = [
+            ...d['admin.schema_catalogs'],
+            ...d['admin.schema_catalogs'],
           ]),
       ],
     ])('rejects %s and still closes the admin adapter', async (_n, data) => {
@@ -932,17 +978,17 @@ describe('assembleAwsSamlTenantFromBackup', () => {
     });
     it('skips providers of another tenant or type', async () => {
       const made = await assemble(undefined, (d) => {
-        d['core.identity_providers'] = [
+        d['core.external_identity_providers'] = [
           idp({ entityId: 'https://sp.example.test' }),
           row({
             tenant_id: 'other',
-            provider_type: 'saml_sp',
+            protocol: 'saml_sp',
             enabled: 1,
             config_json: '{"entityId":"https://sp.example.test"}',
           }),
           row({
             tenant_id: TENANT,
-            provider_type: 'oidc',
+            protocol: 'oidc',
             enabled: 1,
             config_json: '{"entityId":"https://sp.example.test"}',
           }),
@@ -975,7 +1021,7 @@ describe('assembleAwsSamlTenantFromBackup', () => {
         sourceBindingRef: { fieldMappingSetId: 'set-1' },
         binding: { catalog: { identity: { id } } },
       });
-      const made = await assemble(undefined, (d) => (d['admin.field_catalog_versions'] = []));
+      const made = await assemble(undefined, (d) => (d['admin.schema_catalog_versions'] = []));
       if (ok) await expect(made.result).resolves.toBeDefined();
       else await expect(made.result).rejects.toThrow(INVALID);
     });
@@ -994,7 +1040,7 @@ describe('assembleAwsSamlTenantFromBackup', () => {
       const made = await assemble(
         (r) => (r.spEntityIds = ['https://sp.example.test', 'https://sp2.example.test']),
         (d) =>
-          (d['core.identity_providers'] = [
+          (d['core.external_identity_providers'] = [
             idp({ entityId: 'https://sp.example.test' }),
             idp({ entityId: 'https://sp2.example.test' }),
           ])
@@ -1210,7 +1256,7 @@ describe('assertCompleteDatasetCoverage', () => {
       ['federation.saml_local_signing_state', 'durable_object'],
       ['credentials.key_manager_tenant_state', 'durable_object'],
       [SAML_DR_RUNTIME_STATE_DATASET.id, 'durable_object'],
-      ['admin.tenant_settings_documents', 'database'],
+      ['admin.settings_documents', 'database'],
       ['core.anything', 'database'],
       ['pii.anything', 'database'],
       ...SNAPSHOT_ADMIN_MAPPING_TABLES.map((t) => [`admin.${t}`, 'database']),
@@ -1231,7 +1277,7 @@ describe('assertCompleteDatasetCoverage', () => {
       dataset({ id: 'federation.saml_local_signing_state', store: 'database' }, 1),
       dataset({ id: 'core', store: 'database' }, 1),
       dataset({ id: 'xcore.users', store: 'database' }, 1),
-      dataset({ id: 'admin.tenant_settings_documents', store: 'kv' }, 1),
+      dataset({ id: 'admin.settings_documents', store: 'kv' }, 1),
     ]) {
       expect(() => assertCompleteDatasetCoverage({ backup: backupOf([d]) })).toThrow(INVALID);
     }

@@ -180,8 +180,8 @@ export class AccountCreationOperationRepository {
       `SELECT operation_id, tenant_id, actor_id, idempotency_key,
               allocation_idempotency_key, request_hash, user_id, account_id,
               status, publication_json, last_error_code
-         FROM account_creation_operations
-        WHERE operation_id = ? AND tenant_id = ?`,
+         FROM identity_onboarding_operations
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'`,
       [operationId, tenantId],
       { consistencyClass: 'primary_required' }
     );
@@ -218,8 +218,8 @@ export class AccountCreationOperationRepository {
       `SELECT operation_id, tenant_id, actor_id, idempotency_key,
               allocation_idempotency_key, request_hash, user_id, account_id,
               status, publication_json, last_error_code
-         FROM account_creation_operations
-        WHERE tenant_id = ? AND actor_id = ?
+         FROM identity_onboarding_operations
+        WHERE tenant_id = ? AND operation_kind = 'account_creation' AND actor_id = ?
           AND idempotency_key IN (${input.idempotencyKeys.map(() => '?').join(', ')})`,
       [tenantId, actorId, ...input.idempotencyKeys],
       { consistencyClass: 'primary_required' }
@@ -242,8 +242,8 @@ export class AccountCreationOperationRepository {
       `SELECT operation_id, tenant_id, actor_id, idempotency_key,
               allocation_idempotency_key, request_hash, user_id, account_id,
               status, publication_json, last_error_code, updated_at
-         FROM account_creation_operations
-        WHERE tenant_id = ? AND account_id = ?`,
+         FROM identity_onboarding_operations
+        WHERE tenant_id = ? AND operation_kind = 'account_creation' AND account_id = ?`,
       [tenantId, accountId],
       { consistencyClass: 'primary_required' }
     );
@@ -266,9 +266,10 @@ export class AccountCreationOperationRepository {
         // Blocked for another reason (the directory worker's retries used up, a reservation
         // conflict): given up for good, only as it was read.
         await this.adapter.execute(
-          `UPDATE account_creation_operations
+          `UPDATE identity_onboarding_operations
               SET last_error_code = 'registration_abandoned', updated_at = ?
-            WHERE operation_id = ? AND tenant_id = ? AND status = 'blocked'
+            WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+              AND status = 'blocked'
               AND updated_at = ? AND COALESCE(last_error_code, '') = ?`,
           [
             input.now,
@@ -289,9 +290,10 @@ export class AccountCreationOperationRepository {
       return false;
     }
     const result = await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET status = 'blocked', last_error_code = 'registration_abandoned', updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND status = ? AND updated_at = ?`,
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+          AND status = ? AND updated_at = ?`,
       [
         input.now,
         input.operation.operationId,
@@ -318,9 +320,10 @@ export class AccountCreationOperationRepository {
       throw new Error('account_creation_operation_transition_invalid');
     }
     await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
-        WHERE operation_id = ? AND tenant_id = ? AND status = ?`,
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+          AND status = ?`,
       [now, now, operation.operationId, operation.tenantId, operation.status]
     );
     const row = await this.findRow(operation.tenantId, operation.operationId);
@@ -396,10 +399,11 @@ export class AccountCreationOperationRepository {
       eventVersion: 1,
     });
     const transition = await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET status = 'succeeded', last_error_code = NULL,
               completed_at = COALESCE(completed_at, ?), updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND account_id = ?
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+          AND account_id = ?
           AND status IN ('writing', 'directory_pending', 'succeeded')`,
       [input.now, input.now, operation.operationId, operation.tenantId, operation.accountId]
     );
@@ -412,10 +416,13 @@ export class AccountCreationOperationRepository {
     }
     const lifecycleEventAdapter = input.lifecycleEventAdapter ?? this.adapter;
     const inserted = await lifecycleEventAdapter.execute(
-      `INSERT OR IGNORE INTO account_lifecycle_event_outbox (
-         event_id, tenant_id, account_id, operation_id, event_type,
-         event_version, payload_json, status, attempt_count, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, 'account.created', 1, ?, 'pending', 0, ?, ?)`,
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, event_type, event_version,
+         subject_type, subject_id, operation_id, payload_json,
+         status, attempt_count, created_at, updated_at
+       ) VALUES (?, ?, 'account_lifecycle', 'account.lifecycle', 'account.created', 1,
+                 'account', ?, ?, ?, 'pending', 0, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
       [
         eventId,
         operation.tenantId,
@@ -428,8 +435,8 @@ export class AccountCreationOperationRepository {
     );
     if (!inserted.success) throw new Error('account_creation_completion_event_write_failed');
     const event = await lifecycleEventAdapter.queryOne<{ payload_json: string }>(
-      `SELECT payload_json FROM account_lifecycle_event_outbox
-        WHERE event_id = ? AND tenant_id = ? AND operation_id = ?`,
+      `SELECT payload_json FROM core_event_outbox
+        WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_lifecycle' AND operation_id = ?`,
       [eventId, operation.tenantId, operation.operationId],
       { consistencyClass: 'primary_required' }
     );
@@ -473,8 +480,8 @@ export class AccountCreationOperationRepository {
       `SELECT operation_id, tenant_id, actor_id, idempotency_key,
               allocation_idempotency_key, request_hash, user_id, account_id,
               status, publication_json, last_error_code
-         FROM account_creation_operations
-        WHERE tenant_id = ? AND account_id = ?`,
+         FROM identity_onboarding_operations
+        WHERE tenant_id = ? AND operation_kind = 'account_creation' AND account_id = ?`,
       [tenantId, accountId]
     );
     if (!row) return null;
@@ -508,11 +515,12 @@ export class AccountCreationOperationRepository {
       `${tenantId}\0${actorId}\0${input.idempotencyKey}`
     )}`;
     await this.adapter.execute(
-      `INSERT OR IGNORE INTO account_creation_operations (
-           operation_id, tenant_id, actor_id, idempotency_key,
+      `INSERT INTO identity_onboarding_operations (
+           operation_id, operation_kind, tenant_id, actor_id, idempotency_key,
            allocation_idempotency_key, request_hash, user_id, account_id,
            status, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?)`,
+         ) VALUES (?, 'account_creation', ?, ?, ?, ?, ?, ?, ?, 'preparing', ?, ?)
+         ON CONFLICT DO NOTHING`,
       [
         operationId,
         tenantId,
@@ -530,8 +538,9 @@ export class AccountCreationOperationRepository {
       `SELECT operation_id, tenant_id, actor_id, idempotency_key,
                 allocation_idempotency_key, request_hash, user_id, account_id,
                 status, publication_json, last_error_code
-           FROM account_creation_operations
-          WHERE tenant_id = ? AND actor_id = ? AND idempotency_key = ?`,
+           FROM identity_onboarding_operations
+          WHERE tenant_id = ? AND operation_kind = 'account_creation'
+            AND actor_id = ? AND idempotency_key = ?`,
       [tenantId, actorId, input.idempotencyKey],
       { consistencyClass: 'primary_required' }
     );
@@ -566,9 +575,10 @@ export class AccountCreationOperationRepository {
     }
     const serialized = JSON.stringify(publication);
     await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET publication_json = ?, last_error_code = NULL, updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND publication_json IS NULL
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+          AND publication_json IS NULL
           AND status = 'preparing'`,
       [serialized, now, operation.operationId, operation.tenantId]
     );
@@ -593,9 +603,9 @@ export class AccountCreationOperationRepository {
       throw new Error('account_creation_operation_preparation_failure_invalid');
     }
     await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET last_error_code = ?, updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ?
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
           AND status = 'preparing' AND publication_json IS NULL`,
       [errorCode, now, operation.operationId, operation.tenantId]
     );
@@ -617,12 +627,28 @@ export class AccountCreationOperationRepository {
     ) {
       throw new Error('account_creation_operation_transition_invalid');
     }
+    const allowedNext: Record<
+      AccountCreationOperationStatus,
+      readonly AccountCreationOperationStatus[]
+    > = {
+      preparing: ['preparing', 'reserved', 'blocked', 'canceled'],
+      reserved: ['reserved', 'writing', 'blocked', 'canceled'],
+      writing: ['writing', 'directory_pending', 'succeeded', 'blocked'],
+      directory_pending: ['directory_pending', 'succeeded', 'blocked'],
+      succeeded: ['succeeded'],
+      blocked: ['blocked'],
+      canceled: ['canceled'],
+    };
+    if (!allowedNext[operation.status].includes(targetStatus)) {
+      throw new Error('invalid_account_creation_operation_status_transition');
+    }
     await this.adapter.execute(
-      `UPDATE account_creation_operations
+      `UPDATE identity_onboarding_operations
           SET status = ?, last_error_code = ?,
               completed_at = CASE WHEN ? = 'succeeded' THEN COALESCE(completed_at, ?) ELSE completed_at END,
               updated_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND status = ?`,
+        WHERE operation_id = ? AND tenant_id = ? AND operation_kind = 'account_creation'
+          AND status = ?`,
       [
         targetStatus,
         errorCode,

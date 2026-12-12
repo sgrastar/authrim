@@ -21,7 +21,7 @@ interface MigrationRow {
   stream_id: string;
   release_id: string;
   manifest_digest: string;
-  manifest_r2_object_key: string;
+  manifest_object_key: string;
   migration_state: 'requested' | 'applying' | 'waiting_retry';
   operation_status: 'queued' | 'running' | 'waiting_retry';
   next_attempt_at: number | null;
@@ -71,26 +71,31 @@ export class PluginResourceMigrationReconciler {
     const now = this.now();
     const rows = await this.database
       .prepare(
-        `SELECT migration.plugin_resource_id, migration.environment_id,
-                migration.operation_id, resource.provider_resource_id AS provider_database_id,
-                resource.desired_spec_json, migration.stream_id, migration.release_id,
-                migration.manifest_digest, catalog.manifest_r2_object_key,
-                migration.state AS migration_state, operation.status AS operation_status,
-                operation.next_attempt_at, operation.created_at
-           FROM control_plugin_resource_migration_state AS migration
-           JOIN control_plugin_desired_resources AS resource
-             ON resource.plugin_resource_id = migration.plugin_resource_id
-            AND resource.environment_id = migration.environment_id
-            AND resource.operation_id = migration.operation_id
+        `SELECT resource.resource_id AS plugin_resource_id,
+                resource.environment_id,
+                resource.origin_operation_id AS operation_id,
+                resource.provider_resource_id AS provider_database_id,
+                resource.desired_spec_json,
+                resource.migration_stream_id AS stream_id,
+                resource.migration_release_id AS release_id,
+                resource.migration_manifest_digest AS manifest_digest,
+                catalog.manifest_object_key,
+                resource.migration_state,
+                operation.status AS operation_status,
+                operation.next_attempt_at,
+                operation.created_at
+           FROM control_resources AS resource
            JOIN control_operations AS operation
-             ON operation.operation_id = migration.operation_id
-            AND operation.environment_id = migration.environment_id
+             ON operation.operation_id = resource.origin_operation_id
+            AND operation.environment_id = resource.environment_id
            JOIN control_migration_release_catalog AS catalog
-             ON catalog.environment_id = migration.environment_id
-            AND catalog.stream_id = migration.stream_id
-            AND catalog.release_id = migration.release_id
-            AND catalog.manifest_digest = migration.manifest_digest
-          WHERE resource.resource_kind = 'd1' AND resource.status = 'ready'
+             ON catalog.environment_id = resource.environment_id
+            AND catalog.stream_id = resource.migration_stream_id
+            AND catalog.release_id = resource.migration_release_id
+            AND catalog.manifest_digest = resource.migration_manifest_digest
+          WHERE resource.resource_class = 'plugin'
+            AND resource.resource_kind = 'd1'
+            AND resource.provisioning_state = 'ready'
             AND resource.provider_resource_id IS NOT NULL
             AND (
               resource.lifecycle_mode = 'existing' OR (
@@ -99,10 +104,11 @@ export class PluginResourceMigrationReconciler {
                 AND resource.provider_identity_checkpointed_at IS NOT NULL
               )
             )
-            AND migration.state IN ('requested', 'applying', 'waiting_retry')
+            AND resource.migration_operation_id = resource.origin_operation_id
+            AND resource.migration_state IN ('requested', 'applying', 'waiting_retry')
             AND operation.status IN ('queued', 'running', 'waiting_retry')
             AND (operation.next_attempt_at IS NULL OR operation.next_attempt_at <= ?)
-          ORDER BY operation.created_at, migration.plugin_resource_id
+          ORDER BY operation.created_at, resource.resource_id
           LIMIT ?`
       )
       .bind(now, Math.max(1, Math.min(10, Math.floor(limit))))
@@ -142,32 +148,41 @@ export class PluginResourceMigrationReconciler {
     }
     const claimedState = await this.database
       .prepare(
-        `UPDATE control_plugin_resource_migration_state
-            SET state = 'applying', provider_database_id = ?,
-                started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
-            AND state IN ('requested', 'applying', 'waiting_retry')
-          RETURNING plugin_resource_id`
+        `UPDATE control_resources
+            SET migration_state = 'applying',
+                migration_attempt_count = migration_attempt_count + 1,
+                updated_at = ?
+          WHERE resource_id = ?
+            AND environment_id = ?
+            AND resource_class = 'plugin'
+            AND origin_operation_id = ?
+            AND migration_operation_id = ?
+            AND provider_resource_id = ?
+            AND migration_state IN ('requested', 'applying', 'waiting_retry')
+          RETURNING resource_id`
       )
       .bind(
-        row.provider_database_id,
-        now,
         now,
         row.plugin_resource_id,
         row.environment_id,
-        row.operation_id
+        row.operation_id,
+        row.operation_id,
+        row.provider_database_id
       )
-      .first<{ plugin_resource_id: string }>();
+      .first<{ resource_id: string }>();
     if (!claimedState) {
       await this.release(row, claim, now);
       return false;
     }
     await this.database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', attempt_count = attempt_count + 1,
                 started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ? AND step_key = ? AND status IN ('queued', 'waiting_retry')`
+          WHERE operation_id = ?
+            AND target_kind = 'step'
+            AND target_key = ?
+            AND status IN ('queued', 'waiting_retry')`
       )
       .bind(now, now, row.operation_id, stepKey)
       .run();
@@ -180,7 +195,7 @@ export class PluginResourceMigrationReconciler {
           streamId: row.stream_id,
           releaseId: row.release_id,
           manifestDigest: row.manifest_digest,
-          manifestObjectKey: row.manifest_r2_object_key,
+          manifestObjectKey: row.manifest_object_key,
         },
       });
       await this.recordSuccess(row, claim, stepKey, result);
@@ -208,11 +223,22 @@ export class PluginResourceMigrationReconciler {
     await this.database.batch([
       this.database
         .prepare(
-          `UPDATE control_plugin_resource_migration_state
-              SET state = 'ready', expected_file_count = ?, applied_file_count = ?,
-                  last_filename = ?, last_error_code = NULL, completed_at = ?, updated_at = ?
-            WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?
-              AND state = 'applying'
+          `UPDATE control_resources
+              SET migration_state = 'ready',
+                  migration_expected_file_count = ?,
+                  migration_applied_file_count = ?,
+                  migration_skipped_file_count = ?,
+                  migration_last_filename = ?,
+                  migration_last_error_code = NULL,
+                  migration_last_error_redacted = NULL,
+                  migration_completed_at = ?,
+                  updated_at = ?
+            WHERE resource_id = ?
+              AND environment_id = ?
+              AND resource_class = 'plugin'
+              AND origin_operation_id = ?
+              AND migration_operation_id = ?
+              AND migration_state = 'applying'
               AND EXISTS (
                 SELECT 1 FROM control_operations
                  WHERE operation_id = ? AND environment_id = ?
@@ -222,6 +248,7 @@ export class PluginResourceMigrationReconciler {
         .bind(
           result.totalFiles,
           result.totalFiles,
+          result.skippedFiles,
           result.lastFilename,
           now,
           now,
@@ -229,14 +256,18 @@ export class PluginResourceMigrationReconciler {
           row.environment_id,
           row.operation_id,
           row.operation_id,
+          row.operation_id,
           row.environment_id,
           claim.fencing_token
         ),
       this.database
         .prepare(
-          `UPDATE control_operation_steps
+          `UPDATE control_operation_targets
               SET status = 'succeeded', observed_resource_id = ?, completed_at = ?, updated_at = ?
-            WHERE operation_id = ? AND step_key = ? AND status = 'running'`
+            WHERE operation_id = ?
+              AND target_kind = 'step'
+              AND target_key = ?
+              AND status = 'running'`
         )
         .bind(row.provider_database_id, now, now, row.operation_id, stepKey),
       this.database
@@ -249,11 +280,12 @@ export class PluginResourceMigrationReconciler {
         .bind(now, row.operation_id, row.environment_id, claim.fencing_token),
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) VALUES (?, ?, ?, 'plugin.resource.migration.ready', 'worker', 'ar-control',
-             'plugin_resource', ?, 'succeeded', ?, ?)`
+             'plugin_resource', ?, 'succeeded', ?, ?)
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit_plugin_migration_${row.plugin_resource_id.slice(-32)}_${claim.fencing_token}`,
@@ -292,12 +324,21 @@ export class PluginResourceMigrationReconciler {
     const statements = [
       this.database
         .prepare(
-          `UPDATE control_plugin_resource_migration_state
-              SET state = ?, last_error_code = ?, updated_at = ?
-            WHERE plugin_resource_id = ? AND environment_id = ? AND operation_id = ?`
+          `UPDATE control_resources
+              SET migration_state = ?,
+                  migration_next_attempt_at = ?,
+                  migration_last_error_code = ?,
+                  migration_last_error_redacted = ?,
+                  updated_at = ?
+            WHERE resource_id = ?
+              AND environment_id = ?
+              AND resource_class = 'plugin'
+              AND origin_operation_id = ?`
         )
         .bind(
           blocked ? 'blocked' : 'waiting_retry',
+          decision.nextAttemptAt,
+          decision.code,
           decision.code,
           now,
           row.plugin_resource_id,
@@ -324,11 +365,12 @@ export class PluginResourceMigrationReconciler {
         ),
       this.database
         .prepare(
-          `INSERT OR IGNORE INTO control_audit_events (
+          `INSERT INTO control_audit_events (
              event_id, environment_id, operation_id, event_type, actor_type, actor_id,
              resource_kind, resource_id, outcome, redacted_payload_json, created_at
            ) VALUES (?, ?, ?, 'plugin.resource.migration.failed', 'worker', 'ar-control',
-             'plugin_resource', ?, ?, ?, ?)`
+             'plugin_resource', ?, ?, ?, ?)
+           ON CONFLICT(event_id) DO NOTHING`
         )
         .bind(
           `audit_plugin_migration_${row.plugin_resource_id.slice(-32)}_${claim.fencing_token}`,
@@ -344,10 +386,13 @@ export class PluginResourceMigrationReconciler {
       statements.push(
         this.database
           .prepare(
-            `UPDATE control_operation_steps
+            `UPDATE control_operation_targets
                 SET status = ?, next_attempt_at = ?, last_error_code = ?,
                     last_error_redacted = ?, updated_at = ?
-              WHERE operation_id = ? AND step_key = ? AND status = 'running'`
+              WHERE operation_id = ?
+                AND target_kind = 'step'
+                AND target_key = ?
+                AND status = 'running'`
           )
           .bind(
             blocked ? 'blocked' : 'waiting_retry',

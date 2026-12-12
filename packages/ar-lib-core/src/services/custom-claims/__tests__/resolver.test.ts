@@ -86,7 +86,9 @@ describe('CustomClaimSchemaResolver', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDb.query.mockResolvedValue([]);
+    mockDb.queryOne.mockResolvedValue(null);
     mockPiiDb.query.mockResolvedValue([]);
+    mockPiiDb.queryOne.mockResolvedValue(null);
     mockKV.get.mockResolvedValue(null);
   });
 
@@ -112,7 +114,9 @@ describe('CustomClaimSchemaResolver', () => {
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
     // DataFetcher: non-PII data
-    mockDb.query.mockResolvedValue([{ field_name: 'dept', field_value: 'engineering' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ dept: 'engineering' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -142,15 +146,15 @@ describe('CustomClaimSchemaResolver', () => {
     };
     const nonPiiDb = {
       ...mockDb,
-      query: vi.fn().mockResolvedValue([{ field_name: 'dept', field_value: 'engineering' }]),
+      queryOne: vi.fn().mockResolvedValue({
+        custom_fields_json: JSON.stringify({ dept: 'engineering' }),
+      }),
     };
     const piiDb = {
       ...mockPiiDb,
-      query: vi
-        .fn()
-        .mockResolvedValue([
-          { value_key: 'custom_attribute:tax_id', value_json: JSON.stringify('TX-123') },
-        ]),
+      queryOne: vi.fn().mockResolvedValue({
+        custom_attributes_json: JSON.stringify({ tax_id: 'TX-123' }),
+      }),
     };
 
     const resolver = createCustomClaimSchemaResolverFromSources({
@@ -165,15 +169,14 @@ describe('CustomClaimSchemaResolver', () => {
     expect(schemaDb.query).toHaveBeenCalledWith(expect.stringContaining('custom_claim_schemas'), [
       'default',
     ]);
-    expect(nonPiiDb.query).toHaveBeenCalledWith(expect.stringContaining('user_custom_fields'), [
+    expect(nonPiiDb.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM identity_accounts'),
+      ['default', 'user-1'],
+      undefined
+    );
+    expect(piiDb.queryOne).toHaveBeenCalledWith(expect.stringContaining('FROM account_pii_records'), [
       'default',
       'user-1',
-      'dept',
-    ]);
-    expect(piiDb.query).toHaveBeenCalledWith(expect.stringContaining('identity_sensitive_values'), [
-      'default',
-      'user-1',
-      'custom_attribute:tax_id',
     ]);
   });
 
@@ -186,17 +189,19 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'roles', field_value: '["admin","auditor"]' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ roles: '["admin","auditor"]' }),
+    });
 
     const result = await createResolver().resolveFieldValues('default', 'user-1', ['roles']);
 
     expect(result.claims).toEqual({ roles: ['admin', 'auditor'] });
     expect(result.pii_accessed).toBe(false);
-    expect(mockDb.query).toHaveBeenCalledWith(expect.stringContaining('user_custom_fields'), [
-      'default',
-      'user-1',
-      'roles',
-    ]);
+    expect(mockDb.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM identity_accounts'),
+      ['default', 'user-1'],
+      undefined
+    );
     expect(mockPiiDb.query).not.toHaveBeenCalled();
   });
 
@@ -208,7 +213,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'department', field_value: 'engineering' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ department: 'engineering' }),
+    });
     const judged: string[] = [];
 
     const result = await createResolver().resolveFieldValues(
@@ -238,29 +245,24 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    // The store answers for the keys each query binds, and those only.
-    mockDb.query.mockImplementation(async (_sql: string, params: unknown[]) =>
-      (params as string[]).slice(2).map((key) => ({ field_name: key, field_value: `v-${key}` }))
+    const allFieldsJson = JSON.stringify(
+      Object.fromEntries(schemas.map((schema) => [schema.field_key, `v-${schema.field_key}`]))
     );
+    mockDb.queryOne.mockResolvedValue({ custom_fields_json: allFieldsJson });
     const keys = schemas.map((schema) => schema.field_key);
 
     const result = await createResolver().resolveFieldValues('default', 'user-1', keys, {
       everyField: true,
     });
 
-    // The schemas once; every field asked of the store (the fetcher pages its queries by bound
-    // parameters), so none is dropped by the fetcher's cap; every slice's values kept.
     expect(mockKV.get).toHaveBeenCalledTimes(1);
-    const asked = new Set(
-      mockDb.query.mock.calls.flatMap((call) => ((call as unknown[])[1] as string[]).slice(2))
-    );
-    expect(asked.size).toBe(201);
+    expect(mockDb.queryOne).toHaveBeenCalledTimes(2);
     expect(Object.keys(result.claims)).toHaveLength(201);
     expect(result.claims.f0).toBe('v-f0');
     expect(result.claims.f200).toBe('v-f200');
 
     // Without the option, one fetch as before: the field past the cap is dropped.
-    mockDb.query.mockClear();
+    mockDb.queryOne.mockClear();
     const capped = await createResolver().resolveFieldValues('default', 'user-1', keys);
     expect(Object.keys(capped.claims)).toHaveLength(200);
   });
@@ -273,7 +275,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'dept', field_value: 'sales' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ dept: 'sales' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'userinfo');
@@ -289,7 +293,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'dept', field_value: 'engineering' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ dept: 'engineering' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'vc');
@@ -339,7 +345,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'role', field_value: 'admin' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ role: 'admin' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -359,7 +367,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'email', field_value: 'test@example.com' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ email: 'test@example.com' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -379,7 +389,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'employee_number', field_value: '42' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ employee_number: '42' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -399,7 +411,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue([{ field_name: 'bad_number', field_value: 'not-a-number' }]);
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify({ bad_number: 'not-a-number' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -419,9 +433,11 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockDb.query.mockResolvedValue(
-      schemas.map((s) => ({ field_name: s.field_key, field_value: 'val' }))
-    );
+    mockDb.queryOne.mockResolvedValue({
+      custom_fields_json: JSON.stringify(
+        Object.fromEntries(schemas.map((s) => [s.field_key, 'val']))
+      ),
+    });
 
     const resolver = createResolver(3); // max 3
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'id_token');
@@ -440,9 +456,9 @@ describe('CustomClaimSchemaResolver', () => {
     mockKV.get.mockResolvedValue(
       JSON.stringify({ schemas, fetched_at: Date.now(), schema_version_max: 1 })
     );
-    mockPiiDb.query.mockResolvedValue([
-      { value_key: 'custom_attribute:ssn', value_json: JSON.stringify('123') },
-    ]);
+    mockPiiDb.queryOne.mockResolvedValue({
+      custom_attributes_json: JSON.stringify({ ssn: '123' }),
+    });
 
     const resolver = createResolver();
     const result = await resolver.resolveClaimsForTarget('default', 'user-1', [], 'userinfo');
@@ -527,18 +543,20 @@ describe('CustomClaimSchemaResolver', () => {
       );
 
       // Non-PII data
-      mockDb.query.mockResolvedValue([
-        { field_name: 'department', field_value: 'engineering' },
-        { field_name: 'salary_grade', field_value: 'L5' },
-        { field_name: 'badge_level', field_value: 'gold' },
-        { field_name: 'email', field_value: 'custom@test.com' },
-        { field_name: 'bad_metric', field_value: 'NaN' },
-      ]);
+      mockDb.queryOne.mockResolvedValue({
+        custom_fields_json: JSON.stringify({
+          department: 'engineering',
+          salary_grade: 'L5',
+          badge_level: 'gold',
+          email: 'custom@test.com',
+          bad_metric: 'NaN',
+        }),
+      });
 
       // PII data
-      mockPiiDb.query.mockResolvedValue([
-        { value_key: 'custom_attribute:tax_id', value_json: JSON.stringify('TX-123') },
-      ]);
+      mockPiiDb.queryOne.mockResolvedValue({
+        custom_attributes_json: JSON.stringify({ tax_id: 'TX-123' }),
+      });
 
       const resolver = createResolver();
       const result = await resolver.resolveClaimsForTarget(

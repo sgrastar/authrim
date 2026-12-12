@@ -88,6 +88,10 @@ describe('administrator initial email addition over real SQL and the real additi
     metadata = openCoreStore();
     pii = openGuestStore('pii');
     lookup = openGuestStore('lookup');
+    core.db.exec('PRAGMA foreign_keys = ON;');
+    metadata.db.exec('PRAGMA foreign_keys = ON;');
+    pii.db.exec('PRAGMA foreign_keys = ON;');
+    lookup.db.exec('PRAGMA foreign_keys = ON;');
     sources.core = core.adapter;
     sources.pii = pii.adapter;
     sources.metadata = metadata.adapter;
@@ -160,25 +164,33 @@ describe('administrator initial email addition over real SQL and the real additi
       env
     );
 
+  const snapshotEntries = () => {
+    const row = pii.db
+      .prepare("SELECT webhook_snapshot_json FROM account_pii_records WHERE user_id='user-a'")
+      .get() as { webhook_snapshot_json: string | null } | undefined;
+    if (!row?.webhook_snapshot_json) return [];
+    return Object.values(
+      JSON.parse(row.webhook_snapshot_json) as Record<
+        string,
+        { event_type: string; email_before_json: string; email_after_json: string }
+      >
+    );
+  };
+
   it.each(['', null, undefined])(
     'replaces the stored empty value %j, remains unverified, and retries after a reload',
     async (initial) => {
-      if (initial === undefined)
-        pii.db.exec("DELETE FROM identity_sensitive_values WHERE value_key='email'");
-      else
-        pii.db
-          .prepare("UPDATE identity_sensitive_values SET value_json=? WHERE value_key='email'")
-          .run(JSON.stringify(initial));
+      pii.db
+        .prepare("UPDATE account_pii_records SET email=? WHERE user_id='user-a'")
+        .run(initial ?? null);
       const result = await save();
       expect(await result.clone().json()).toMatchObject({
         user: { email: 'new@example.test', email_verified: 0 },
       });
       expect(result.status).toBe(200);
       expect(
-        pii.db
-          .prepare("SELECT value_json FROM identity_sensitive_values WHERE value_key='email'")
-          .get()
-      ).toEqual({ value_json: JSON.stringify('new@example.test') });
+        pii.db.prepare("SELECT email FROM account_pii_records WHERE user_id='user-a'").get()
+      ).toEqual({ email: 'new@example.test' });
       expect(
         core.db
           .prepare("SELECT verification_state FROM contact_points WHERE contact_type='email'")
@@ -187,7 +199,7 @@ describe('administrator initial email addition over real SQL and the real additi
       expect(
         lookup.db
           .prepare(
-            "SELECT count(*) AS total FROM lookup_identifier_reservations WHERE index_kind='email_exact'"
+            "SELECT count(*) AS total FROM lookup_identifier_claims WHERE claim_kind='reservation' AND index_kind='email_exact'"
           )
           .get()
       ).toEqual({ total: 1 });
@@ -201,12 +213,8 @@ describe('administrator initial email addition over real SQL and the real additi
           .get()
       ).toEqual({ total: 1 });
       expect(
-        pii.db
-          .prepare(
-            "SELECT count(*) AS total FROM account_webhook_snapshots WHERE event_type='account.email.changed'"
-          )
-          .get()
-      ).toEqual({ total: 1 });
+        snapshotEntries().filter((entry) => entry.event_type === 'account.email.changed')
+      ).toHaveLength(1);
     }
   );
   it('finishes the same publication after a PII write interruption and a new form request key', async () => {
@@ -215,9 +223,7 @@ describe('administrator initial email addition over real SQL and the real additi
     pii.adapter.batch = async (statements) => {
       if (
         !interrupted &&
-        statements.some((statement) =>
-          statement.sql.includes('INSERT INTO identity_sensitive_values')
-        )
+        statements.some((statement) => statement.sql.includes('account_pii_records'))
       ) {
         interrupted = true;
         throw new Error('simulated_pii_write_interruption');
@@ -236,18 +242,14 @@ describe('administrator initial email addition over real SQL and the real additi
         .get()
     ).toEqual({ total: 1 });
     expect(
-      pii.db
-        .prepare(
-          "SELECT count(*) AS total FROM account_webhook_snapshots WHERE event_type='account.email.changed'"
-        )
-        .get()
-    ).toEqual({ total: 1 });
+      snapshotEntries().filter((entry) => entry.event_type === 'account.email.changed')
+    ).toHaveLength(1);
   });
 
   it('retains the existing protection against overwriting a different nonempty address', async () => {
     pii.db
-      .prepare("UPDATE identity_sensitive_values SET value_json=? WHERE value_key='email'")
-      .run(JSON.stringify('existing@example.test'));
+      .prepare("UPDATE account_pii_records SET email=? WHERE user_id='user-a'")
+      .run('existing@example.test');
     await expect(
       addAccountEmail(context, {
         tenantId: 'tenant-a',
@@ -259,13 +261,9 @@ describe('administrator initial email addition over real SQL and the real additi
       })
     ).rejects.toThrow('account_email_addition_authoritative_conflict');
     expect(
-      pii.db
-        .prepare("SELECT value_json FROM identity_sensitive_values WHERE value_key='email'")
-        .get()
-    ).toEqual({ value_json: JSON.stringify('existing@example.test') });
-    expect(pii.db.prepare('SELECT count(*) AS total FROM account_webhook_snapshots').get()).toEqual(
-      { total: 0 }
-    );
+      pii.db.prepare("SELECT email FROM account_pii_records WHERE user_id='user-a'").get()
+    ).toEqual({ email: 'existing@example.test' });
+    expect(snapshotEntries()).toHaveLength(0);
   });
 
   it('keeps ownership-verified self-service additions verified', async () => {
@@ -281,10 +279,9 @@ describe('administrator initial email addition over real SQL and the real additi
         .prepare("SELECT verification_state FROM contact_points WHERE contact_type='email'")
         .get()
     ).toEqual({ verification_state: 'verified' });
-    expect(
-      pii.db
-        .prepare('SELECT email_before_json,email_after_json FROM account_webhook_snapshots')
-        .get()
-    ).toEqual({ email_before_json: 'null', email_after_json: JSON.stringify('new@example.test') });
+    expect(snapshotEntries()[0]).toMatchObject({
+      email_before_json: 'null',
+      email_after_json: JSON.stringify('new@example.test'),
+    });
   });
 });

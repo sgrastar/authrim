@@ -18,19 +18,20 @@ describe('guest upgrade admission and crash recovery', () => {
     allowed.mockResolvedValue(true);
     commit.mockResolvedValue(undefined);
     db = new DatabaseSync(':memory:');
-    db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, legacy_user_id TEXT, account_type TEXT, deleted_at INTEGER, registration_state TEXT, updated_at INTEGER);
+    db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, user_id TEXT, account_type TEXT, deleted_at INTEGER, registration_state TEXT, updated_at INTEGER);
       INSERT INTO identity_accounts VALUES ('tenant', 'guest', 'user', NULL, 'guest', 0);`);
-    for (const [family, name] of [
-      ['core', 'guest_account_lifecycle'],
-      ['pii', 'guest_upgrade_operations'],
-    ]) {
-      db.exec(
-        readMigrationSource(
-          new URL(`../../../../../migrations/${family}/d1/`, import.meta.url),
-          `002_${name}.sql`
-        )
-      );
-    }
+    db.exec(
+      readMigrationSource(
+        new URL('../../../../../migrations/core/d1/', import.meta.url),
+        '002_guest_account_lifecycle.sql'
+      )
+    );
+    db.exec(
+      readMigrationSource(
+        new URL('../../../../../migrations/pii/d1/', import.meta.url),
+        '004_consolidate_pii_trigger_free.sql'
+      )
+    );
     const adapter = {
       async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
         db.exec('BEGIN');

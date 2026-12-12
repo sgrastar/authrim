@@ -24,17 +24,17 @@ function alias(value: string): string {
   return value;
 }
 function activeWitness(hold: string): string {
-  return `EXISTS(SELECT 1 FROM log_iceberg_restore_activations a WHERE a.id=${hold}.operation_id AND a.tenant_id=${hold}.tenant_id AND a.storage_generation=${hold}.storage_generation AND a.state='active')`;
+  return `EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=${hold}.operation_id AND a.tenant_id=${hold}.tenant_id AND a.storage_generation=${hold}.storage_generation AND a.state='active')`;
 }
-const holdProjection = `h.id,h.operation_id,h.tenant_id,h.payload_hmac,h.storage_generation,h.state,h.expires_at,h.created_at,h.cleanup_completed_at,(SELECT a.state FROM log_iceberg_restore_activations a WHERE a.id=h.operation_id AND a.tenant_id=h.tenant_id AND a.storage_generation=h.storage_generation) AS operation_state`;
+const holdProjection = `h.id,h.operation_id,h.tenant_id,h.payload_hmac,h.storage_generation,h.state,h.expires_at,h.created_at,h.cleanup_completed_at,(SELECT a.state FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.tenant_id=h.tenant_id AND a.storage_generation=h.storage_generation) AS operation_state`;
 
 /** A pending operation still owns staging; original TTL and a final abort take precedence. */
 export function logIcebergRestorePendingSql(table = 'log_iceberg_outbox'): string {
-  return `EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=${alias(table)}.id AND h.state!='aborted' AND NOT EXISTS(SELECT 1 FROM log_iceberg_restore_activations d WHERE d.id=h.operation_id AND d.state='aborted') AND NOT ${activeWitness('h')})`;
+  return `EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=${alias(table)}.id AND h.state<>'aborted' AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance d WHERE d.governance_kind='restore_activation' AND d.id=h.operation_id AND d.state='aborted') AND NOT ${activeWitness('h')})`;
 }
 /** A held historical copy is not a live tenant log until its target is activated. */
 export function logIcebergRestoreVisibleSql(table = 'log_iceberg_records'): string {
-  return `NOT EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=${alias(table)}.id AND (h.state='aborted' OR NOT ${activeWitness('h')}))`;
+  return `NOT EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=${alias(table)}.id AND (h.state='aborted' OR NOT ${activeWitness('h')}))`;
 }
 /** A final abort or the original retention deadline blocks every late prepared write. */
 export async function loadLogIcebergRestoreHold(
@@ -42,7 +42,7 @@ export async function loadLogIcebergRestoreHold(
   id: string
 ): Promise<LogIcebergRestoreHoldStatus | null> {
   return admin.queryOne<LogIcebergRestoreHoldStatus>(
-    `SELECT ${holdProjection} FROM log_iceberg_restore_holds h WHERE h.id=?`,
+    `SELECT ${holdProjection} FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=?`,
     [id],
     { consistencyClass: 'primary_required' }
   );
@@ -52,7 +52,7 @@ export async function isLogIcebergRestoreDenied(
   id: string
 ): Promise<boolean> {
   return !!(await admin.queryOne(
-    `SELECT id FROM log_iceberg_restore_holds h WHERE h.id=? AND (h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_restore_activations a WHERE a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW}))`,
+    `SELECT id FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND (h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW}))`,
     [id],
     { consistencyClass: 'primary_required' }
   ));
@@ -66,7 +66,7 @@ export async function filterLogIcebergRestoreRecords(
   for (let offset = 0; offset < entries.length; offset += 64) {
     const ids = entries.slice(offset, offset + 64).map((entry) => entry.id);
     const rows = await admin.query<LogIcebergRestoreHoldStatus>(
-      `SELECT ${holdProjection} FROM log_iceberg_restore_holds h WHERE h.id IN(${ids.map(() => '?').join(',')})`,
+      `SELECT ${holdProjection} FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id IN(${ids.map(() => '?').join(',')})`,
       ids,
       { consistencyClass: 'primary_required' }
     );
@@ -123,7 +123,15 @@ export function logIcebergRestoreWriteGuard(input: {
   expiresAt: number | null;
 }): { where: string; params: unknown[] } {
   return {
-    where: `NOT EXISTS(SELECT 1 FROM log_iceberg_restore_holds h WHERE h.id=? AND (h.tenant_id!=? OR h.payload_hmac!=? OR h.storage_generation!=? OR h.expires_at IS NOT ? OR h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_restore_activations a WHERE a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW})))`,
-    params: [input.id, input.tenantId, input.hmac, input.generation, input.expiresAt],
+    where: `NOT EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND (h.tenant_id<>? OR h.payload_hmac<>? OR h.storage_generation<>? OR ((? IS NULL AND h.expires_at IS NOT NULL) OR (? IS NOT NULL AND (h.expires_at IS NULL OR h.expires_at<>?))) OR h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW})))`,
+    params: [
+      input.id,
+      input.tenantId,
+      input.hmac,
+      input.generation,
+      input.expiresAt,
+      input.expiresAt,
+      input.expiresAt,
+    ],
   };
 }

@@ -168,7 +168,7 @@ export class CheckAuditService {
           throw new Error('check_audit_retention_invalid');
         await emitLogIcebergRow(this.env, {
           tenantId: frozen.tenantId,
-          sourceDataset: 'core.permission_check_audit',
+          sourceDataset: 'core.core_audit_events',
           logType: 'audit',
           eventAt: checkedAt * 1000,
           expiresAt: (checkedAt + retentionDays * 86400) * 1000,
@@ -182,18 +182,28 @@ export class CheckAuditService {
           row: {
             id: frozen.id,
             tenant_id: frozen.tenantId,
+            event_category: 'permission_check',
+            event_type: frozen.permission,
+            result: frozen.allowed ? 'allow' : 'deny',
+            severity: 'info',
+            actor_id: frozen.apiKeyId ?? null,
             subject_id: frozen.subjectId,
-            permission: frozen.permission,
-            permission_json: frozen.permissionParsed
-              ? JSON.stringify(frozen.permissionParsed)
-              : null,
-            allowed: frozen.allowed ? 1 : 0,
-            resolved_via_json: JSON.stringify(frozen.resolvedVia),
-            final_decision: frozen.finalDecision,
-            reason: frozen.reason ?? null,
-            api_key_id: frozen.apiKeyId ?? null,
             client_id: frozen.clientId ?? null,
-            checked_at: checkedAt,
+            request_id: frozen.requestId ?? null,
+            method: frozen.finalDecision,
+            reason_code: frozen.reason ?? null,
+            payload_json: JSON.stringify({
+              permission: frozen.permission,
+              permission_parsed: frozen.permissionParsed ?? null,
+              allowed: frozen.allowed,
+              resolved_via: frozen.resolvedVia,
+              final_decision: frozen.finalDecision,
+              reason: frozen.reason ?? null,
+              api_key_id: frozen.apiKeyId ?? null,
+            }),
+            retention_until: (checkedAt + retentionDays * 86400) * 1000,
+            event_at: checkedAt * 1000,
+            created_at: checkedAt,
           },
         });
       } catch (error) {

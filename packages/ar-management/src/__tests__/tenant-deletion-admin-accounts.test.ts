@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 
 import { resolve } from 'node:path';
@@ -26,20 +26,8 @@ const HOUR = 3_600_000;
 
 function openDatabase(): SQLiteDatabase {
   const db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-    '010_keyring_second_factor_recoveries.sql',
-    '011_admin_second_factor_reenroll_window.sql',
-    '012_admin_groups.sql',
-    '016_admin_invitation_code_delivery.sql',
-  ]) {
-    db.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    db.exec(sql);
   }
   return db;
 }
@@ -634,16 +622,29 @@ describe('purging the administrators of a deleted tenant', () => {
 
   it('deactivates an administrator a backup restore mapping names, which cannot be deleted', async () => {
     const db = setup();
-    // Restore mapping rows are immutable history; a bare row stands in for one (the FK check is
-    // switched off only to insert it without the operation and head rows).
-    db.exec('PRAGMA foreign_keys = OFF');
-    db.exec('DROP TRIGGER tenant_backup_admin_mapping_insert_authorized');
-    db.exec('DROP TRIGGER tenant_backup_admin_mapping_insert_revision');
-    db.exec(
-      `INSERT INTO tenant_backup_admin_mappings (operation_id, tenant_id, source_admin_id, target_admin_id, updated_by, updated_at)
-       VALUES ('op', '${X}', 'source', '${X}-two', 'u', 1)`
-    );
-    db.exec('PRAGMA foreign_keys = ON');
+    // Restore mapping entries live inside tenant_backup_operations.admin_mapping_json.
+    put(db, 'tenant_backup_operations', {
+      id: 'op',
+      tenant_id: X,
+      kind: 'import',
+      idempotency_key: 'idem',
+      request_digest: 'a'.repeat(64),
+      state: 'completed',
+      phase: 'complete',
+      created_by: 'u',
+      created_at: NOW,
+      updated_at: NOW,
+      admin_mapping_json: JSON.stringify({
+        state: 'frozen',
+        revision: 1,
+        sealed_digest: 'a'.repeat(64),
+        updated_by: 'u',
+        updated_at: 1,
+        mappings: {
+          source: { target_admin_id: `${X}-two`, updated_by: 'u', updated_at: 1 },
+        },
+      }),
+    });
 
     const outcome = await run(db).result();
 

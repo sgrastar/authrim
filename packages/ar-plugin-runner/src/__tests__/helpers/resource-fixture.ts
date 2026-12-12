@@ -81,7 +81,16 @@ export function insertResource(
 ): void {
   runner
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_resources (
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state,
+         config_version, created_at, updated_at
+       ) VALUES (?, 'installation', ?, ?, 'dynamic_worker', ?, 'enabled', 1, 1, 1)
+       ON CONFLICT(installation_id) DO NOTHING`
+    )
+    .run(props.installationId, props.tenantId, props.pluginId, props.pluginId);
+  runner
+    .prepare(
+      `INSERT INTO plugin_resources (
          installation_id, tenant_id, plugin_id, logical_resource_id, logical_binding_name,
          host_binding_ref, resource_kind, access_mode, ownership_fingerprint,
          control_operation_id, state, updated_at
@@ -108,10 +117,18 @@ export function publishResourcePolicy(
 ): void {
   runner
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_releases (
+      `UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = 'plugin-a' AND manifest_state IS NOT NULL`
+    )
+    .run();
+  runner
+    .prepare(
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 1, 1)`
+         capability_manifest_digest, policy_json, state,
+         manifest_state, manifest_updated_at, published_at, updated_at
+       ) VALUES ('plugin-a', ?, ?, ?, ?, ?, ?, 'published', 'active', 1, 1, 1)`
     )
     .run(
       VERSION_DIGEST,
@@ -121,13 +138,6 @@ export function publishResourcePolicy(
       '4'.repeat(64),
       typeof policy === 'string' ? policy : JSON.stringify(policy)
     );
-  runner
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('plugin-a', ?, 'active', 1)`
-    )
-    .run(VERSION_DIGEST);
 }
 
 export function fakeKv(values = new Map<string, string>()) {

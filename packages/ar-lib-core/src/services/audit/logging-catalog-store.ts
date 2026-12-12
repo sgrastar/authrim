@@ -46,12 +46,12 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
       `INSERT INTO log_object_catalog (
         id, tenant_key, log_type, plane, surface, object_key, object_kind, status,
         record_count, byte_count, checksum_sha256, compression, encryption_scope,
-        key_version, created_at, committed_at, deleted_at${
+        key_version, created_at, updated_at, committed_at, deleted_at${
           archive
             ? ', source_table, chunk_id, first_event_at, last_event_at, max_expires_at, never_expires'
             : ''
         }
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${archive ? ', ?, ?, ?, ?, ?, ?' : ''})
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${archive ? ', ?, ?, ?, ?, ?, ?' : ''})
       ON CONFLICT(id) DO NOTHING`,
       [
         row.id,
@@ -68,6 +68,7 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
         row.compression,
         row.encryptionScope ?? null,
         row.keyVersion ?? null,
+        row.createdAt,
         row.createdAt,
         // committed_at is otherwise unused while status=pending, so it carries the bounded
         // writer lease without requiring a second coordination table or schema transition.
@@ -152,9 +153,10 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
       `UPDATE log_object_catalog
        SET status = 'pending',
            checksum_sha256 = NULL,
-           committed_at = ?
+           committed_at = ?,
+           updated_at = ?
        WHERE id = ? AND status = 'orphan_candidate'`,
-      [claimLeaseUntil, id]
+      [claimLeaseUntil, claimLeaseUntil, id]
     );
     return result.rowsAffected > 0;
   }
@@ -166,11 +168,12 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
   ): Promise<boolean> {
     const result = await this.adapter.execute(
       `UPDATE log_object_catalog
-       SET committed_at = ?
+       SET committed_at = ?,
+           updated_at = ?
        WHERE id = ?
          AND status = 'pending'
          AND (committed_at IS NULL OR committed_at <= ?)`,
-      [claimLeaseUntil, id, now]
+      [claimLeaseUntil, now, id, now]
     );
     return result.rowsAffected > 0;
   }
@@ -185,11 +188,11 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
         const input = row as LogChunkRecordIndexRowInput;
         return {
           sql: `INSERT INTO log_chunk_record_index (
-          record_id, tenant_key, log_type, plane, surface, object_catalog_id, chunk_id,
+          index_kind, record_id, tenant_key, log_type, plane, surface, object_catalog_id, chunk_id,
           line_number, block_offset, block_length, record_offset, record_length,
           event_at, index_profile, indexed_fields, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(tenant_key, log_type, plane, record_id) DO UPDATE SET
+        ) VALUES ('log_record', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(index_kind, tenant_key, log_type, plane, record_id) DO UPDATE SET
           surface = excluded.surface,
           object_catalog_id = excluded.object_catalog_id,
           chunk_id = excluded.chunk_id,
@@ -230,22 +233,21 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
 
   async upsertManifest(row: LogChunkManifestRowInput): Promise<void> {
     const update = await this.adapter.execute(
-      `UPDATE log_chunk_manifests
-       SET id = ?,
-           bucket_end_at = ?,
-           manifest_object_key = ?,
+      `UPDATE log_object_catalog
+       SET bucket_end_at = ?,
+           object_key = ?,
            chunk_count = ?,
            record_count = ?,
            checksum_sha256 = ?,
            status = ?,
-         updated_at = ?
-     WHERE tenant_key = ?
-       AND log_type = ?
-       AND plane = ?
-       AND bucket_start_at = ?
-       AND shard = ?`,
+           updated_at = ?
+       WHERE object_kind = 'chunk_manifest'
+         AND tenant_key = ?
+         AND log_type = ?
+         AND plane = ?
+         AND bucket_start_at = ?
+         AND shard = ?`,
       [
-        row.id,
         row.bucketEndAt,
         row.manifestObjectKey,
         row.chunkCount,
@@ -266,11 +268,21 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
     }
 
     await this.adapter.execute(
-      `INSERT INTO log_chunk_manifests (
-        id, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
-        manifest_object_key, chunk_count, record_count, checksum_sha256, status,
+      `INSERT INTO log_object_catalog (
+        id, object_kind, tenant_key, log_type, plane, bucket_start_at, bucket_end_at, shard,
+        object_key, chunk_count, record_count, byte_count, checksum_sha256, status,
         created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, 'chunk_manifest', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+      ON CONFLICT (tenant_key, log_type, plane, bucket_start_at, shard)
+      WHERE object_kind = 'chunk_manifest'
+      DO UPDATE SET
+        bucket_end_at = excluded.bucket_end_at,
+        object_key = excluded.object_key,
+        chunk_count = excluded.chunk_count,
+        record_count = excluded.record_count,
+        checksum_sha256 = excluded.checksum_sha256,
+        status = excluded.status,
+        updated_at = excluded.updated_at`,
       [
         row.id,
         row.tenantKey,
@@ -299,9 +311,10 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
        SET status = 'committed',
            byte_count = ?,
            checksum_sha256 = ?,
-           committed_at = ?
+           committed_at = ?,
+           updated_at = ?
        WHERE id = ? AND status = 'pending'`,
-      [update.byteCount, update.checksumSha256, update.committedAt, id]
+      [update.byteCount, update.checksumSha256, update.committedAt, update.committedAt, id]
     );
   }
 
@@ -309,7 +322,7 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
     await this.adapter.execute(
       `UPDATE log_chunk_record_index
        SET status = 'committed'
-       WHERE object_catalog_id = ? AND status = 'pending'`,
+       WHERE object_catalog_id = ? AND index_kind = 'log_record' AND status = 'pending'`,
       [objectCatalogId]
     );
   }
@@ -318,14 +331,15 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
     await this.adapter.execute(
       `UPDATE log_object_catalog
        SET status = 'orphan_candidate',
-           committed_at = ?
+           committed_at = ?,
+           updated_at = ?
        WHERE id = ? AND status = 'pending'`,
-      [failedAt, id]
+      [failedAt, failedAt, id]
     );
     await this.adapter.execute(
       `UPDATE log_chunk_record_index
        SET status = 'deleted'
-       WHERE object_catalog_id = ? AND status = 'pending'`,
+       WHERE object_catalog_id = ? AND index_kind = 'log_record' AND status = 'pending'`,
       [id]
     );
   }

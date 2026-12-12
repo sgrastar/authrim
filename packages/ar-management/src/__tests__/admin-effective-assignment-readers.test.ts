@@ -20,6 +20,10 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
     why: "writes the invited admin's own assignment",
     lines: ['sql: `INSERT INTO admin_role_assignments ('],
   },
+  'packages/ar-lib-core/src/db/runtime-role-permissions.ts': {
+    why: "names the table in the manifest the database bootstrap grants the admin runtime role's rights on",
+    lines: ["'admin_role_assignments',"],
+  },
   'packages/ar-lib-core/src/types/admin.ts': {
     why: 'a comment',
     lines: ['* - admin_role_assignments + admin_roles (for permissions)'],
@@ -124,10 +128,6 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
     why: 'counts own assignments for a statistic',
     lines: ["'SELECT COUNT(*) as count FROM admin_role_assignments WHERE tenant_id = ?',"],
   },
-  'packages/ar-runtime-aws/src/maintenance/database.ts': {
-    why: "names the table in the list the database bootstrap grants the admin runtime role's rights on",
-    lines: ["'admin_role_assignments',"],
-  },
   'packages/setup/src/core/cloudflare.ts': {
     why: "setup writes and repairs the first administrator's own assignment",
     lines: [
@@ -141,6 +141,10 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
       'UPDATE admin_role_assignments',
       'WHERE copy.id = admin_role_assignments.admin_role_id',
     ],
+  },
+  'packages/setup/src/core/generated-env-validator.ts': {
+    why: 'lists the admin schema tables checked by generated environment validation',
+    lines: ["'admin_role_assignments',"],
   },
 };
 

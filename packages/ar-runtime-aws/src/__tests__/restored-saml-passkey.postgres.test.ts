@@ -182,7 +182,7 @@ async function seedAccount(
   );
   await core.query(
     `INSERT INTO identity_accounts
-       (id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,
+       (id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,
         directory_publication_state,registration_state,created_at,updated_at)
      VALUES ($1,$2,'user','active',$3,$4,'active','registered',$5,$5)`,
     [accountId, tenantId, userId, subjectId, createdAt]
@@ -201,20 +201,11 @@ async function seedAccount(
       new URL(origin).hostname,
     ]
   );
-  await core.query(
-    `INSERT INTO users_core (id,tenant_id,created_at,updated_at) VALUES ($1,$2,$3,$3)`,
-    [userId, tenantId, createdAt]
-  );
   await pii.query(
-    `INSERT INTO users_pii (id,tenant_id,email,created_at,updated_at)
-     VALUES ($1,$2,$3,$4,$4)`,
-    [userId, tenantId, `${userId}@example.test`, createdAt]
-  );
-  await pii.query(
-    `INSERT INTO identity_sensitive_values
-       (id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at)
-     VALUES ($1,$2,'runtime_user',$3,'email',$4::jsonb,$5,$5)`,
-    [`sensitive-${tenantId}`, tenantId, userId, JSON.stringify(`${userId}@example.test`), createdAt]
+    `INSERT INTO account_pii_records
+       (tenant_id,account_id,user_id,subject_id,lifecycle_state,email,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,'active',$5,$6,$6)`,
+    [tenantId, accountId, userId, subjectId, `${userId}@example.test`, createdAt]
   );
   await core.query(
     `INSERT INTO contact_points

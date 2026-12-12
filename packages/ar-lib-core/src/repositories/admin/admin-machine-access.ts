@@ -80,6 +80,13 @@ export interface AdminMachineTenantScope {
   tenantId: string | null;
 }
 
+export interface AdminMachineResourceScope {
+  id?: string;
+  resourceType: string;
+  resourceId: string;
+  constraintsJson?: string | null;
+}
+
 export interface AdminMachineClientCredential {
   principal: AdminMachinePrincipal;
   credential: AdminMachineCredential;
@@ -152,12 +159,13 @@ export interface AdminMachineCredentialUpdateInput {
 }
 
 /**
- * Permissions and tenant scopes written together with the principal or credential they belong to.
- * Leaving one out leaves it as it is.
+ * Permissions, tenant scopes, and resource scopes written together with the principal or
+ * credential they belong to. Leaving one out leaves it as it is.
  */
 export interface AdminMachineGrantWrite {
   permissions?: readonly string[];
   tenantScopes?: readonly AdminMachineTenantScope[];
+  resourceScopes?: readonly AdminMachineResourceScope[];
 }
 
 /**
@@ -201,6 +209,9 @@ interface AdminMachinePrincipalRow {
   status: AdminMachinePrincipalStatus;
   default_audience: string;
   token_ttl_seconds: number;
+  permissions_json?: string;
+  tenant_scopes_json?: string;
+  resource_scopes_json?: string;
   created_by_actor_type: string | null;
   created_by_actor_id: string | null;
   created_at: number;
@@ -219,6 +230,9 @@ interface AdminMachineCredentialRow {
   display_name: string;
   description: string | null;
   status: AdminMachineCredentialStatus;
+  permissions_json?: string;
+  tenant_scopes_json?: string;
+  resource_scopes_json?: string;
   not_before: number | null;
   expires_at: number | null;
   last_used_at: number | null;
@@ -235,10 +249,10 @@ interface AdminMachineCredentialRow {
 }
 
 interface AdminMachineGrantSnapshotRow extends AdminMachineClientCredentialRow {
-  principal_permissions_json: string;
-  credential_permissions_json: string;
-  principal_scopes_json: string;
-  credential_scopes_json: string;
+  principal_permissions_json?: string;
+  credential_permissions_json?: string;
+  principal_scopes_json?: string;
+  credential_scopes_json?: string;
 }
 
 interface AdminMachineClientCredentialRow extends AdminMachinePrincipalRow {
@@ -250,6 +264,9 @@ interface AdminMachineClientCredentialRow extends AdminMachinePrincipalRow {
   credential_display_name: string;
   credential_description: string | null;
   credential_status: AdminMachineCredentialStatus;
+  credential_permissions_json?: string;
+  credential_tenant_scopes_json?: string;
+  credential_resource_scopes_json?: string;
   credential_not_before: number | null;
   credential_expires_at: number | null;
   credential_last_used_at: number | null;
@@ -263,6 +280,187 @@ interface AdminMachineClientCredentialRow extends AdminMachinePrincipalRow {
   credential_revoked_by_actor_type: string | null;
   credential_revoked_by_actor_id: string | null;
   credential_revoke_reason: string | null;
+}
+
+interface StoredTenantScopeJson {
+  scope_mode?: AdminMachineTenantScopeMode;
+  scopeMode?: AdminMachineTenantScopeMode;
+  tenant_id?: string | null;
+  tenantId?: string | null;
+}
+
+interface StoredResourceScopeJson {
+  id?: string;
+  resource_type?: string;
+  resourceType?: string;
+  resource_id?: string;
+  resourceId?: string;
+  constraints_json?: string | null;
+  constraintsJson?: string | null;
+}
+
+const FORWARD_UPDATED_AT_SQL = 'CASE WHEN updated_at >= ? THEN updated_at + 1 ELSE ? END';
+
+function compareStrings(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function serializePermissionsJson(permissions: readonly string[]): string {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const permission of permissions) {
+    if (typeof permission !== 'string') {
+      throw new Error('admin_machine_invalid_permission');
+    }
+    if (!seen.has(permission)) {
+      seen.add(permission);
+      unique.push(permission);
+    }
+  }
+  unique.sort(compareStrings);
+  return JSON.stringify(unique);
+}
+
+function parsePermissionsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  const unique = new Set<string>();
+  for (const item of parsed) {
+    if (typeof item === 'string') {
+      unique.add(item);
+    }
+  }
+  return Array.from(unique).sort(compareStrings);
+}
+
+function serializeTenantScopesJson(scopes: readonly AdminMachineTenantScope[]): string {
+  const seen = new Set<string>();
+  const normalized: Array<{
+    scope_mode: AdminMachineTenantScopeMode;
+    tenant_id: string | null;
+  }> = [];
+
+  for (const scope of scopes) {
+    const mode = scope.scopeMode;
+    const tenantId = scope.tenantId ?? null;
+    if (mode !== 'none' && mode !== 'all' && mode !== 'allow') {
+      throw new Error('admin_machine_invalid_tenant_scope_mode');
+    }
+    if (mode === 'allow') {
+      if (typeof scope.tenantId !== 'string') {
+        throw new Error('admin_machine_allow_scope_requires_tenant_id');
+      }
+    } else if (tenantId !== null) {
+      throw new Error('admin_machine_non_allow_scope_forbids_tenant_id');
+    }
+    const key = `${mode}\u0000${tenantId ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({ scope_mode: mode, tenant_id: tenantId });
+  }
+
+  normalized.sort(
+    (left, right) =>
+      compareStrings(left.scope_mode, right.scope_mode) ||
+      compareStrings(left.tenant_id ?? '', right.tenant_id ?? '')
+  );
+  return JSON.stringify(normalized);
+}
+
+function parseTenantScopesJson(raw: string | null | undefined): AdminMachineTenantScope[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set<string>();
+  const result: AdminMachineTenantScope[] = [];
+  for (const entry of parsed as StoredTenantScopeJson[]) {
+    if (!entry || typeof entry !== 'object') continue;
+    const mode = entry.scope_mode ?? entry.scopeMode;
+    if (mode !== 'none' && mode !== 'all' && mode !== 'allow') continue;
+    const tenantId = (entry.tenant_id !== undefined ? entry.tenant_id : entry.tenantId) ?? null;
+    const key = `${mode}\u0000${tenantId ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({ scopeMode: mode, tenantId });
+  }
+  result.sort(
+    (left, right) =>
+      compareStrings(left.scopeMode, right.scopeMode) ||
+      compareStrings(left.tenantId ?? '', right.tenantId ?? '')
+  );
+  return result;
+}
+
+function serializeResourceScopesJson(scopes: readonly AdminMachineResourceScope[]): string {
+  const seen = new Set<string>();
+  const normalized: Array<{
+    id: string;
+    resource_type: string;
+    resource_id: string;
+    constraints_json: string | null;
+  }> = [];
+
+  for (const scope of scopes) {
+    if (
+      typeof scope.resourceType !== 'string' ||
+      scope.resourceType.length === 0 ||
+      typeof scope.resourceId !== 'string' ||
+      scope.resourceId.length === 0
+    ) {
+      throw new Error('admin_machine_invalid_resource_scope');
+    }
+    const constraintsJson = scope.constraintsJson ?? null;
+    const key = `${scope.resourceType}\u0000${scope.resourceId}\u0000${constraintsJson ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    normalized.push({
+      id: scope.id ?? generateId(),
+      resource_type: scope.resourceType,
+      resource_id: scope.resourceId,
+      constraints_json: constraintsJson,
+    });
+  }
+
+  normalized.sort(
+    (left, right) =>
+      compareStrings(left.resource_type, right.resource_type) ||
+      compareStrings(left.resource_id, right.resource_id) ||
+      compareStrings(left.id, right.id)
+  );
+  return JSON.stringify(normalized);
+}
+
+function parseResourceScopesJson(raw: string | null | undefined): AdminMachineResourceScope[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed)) return [];
+  const seen = new Set<string>();
+  const result: AdminMachineResourceScope[] = [];
+  for (const entry of parsed as StoredResourceScopeJson[]) {
+    if (!entry || typeof entry !== 'object') continue;
+    const resourceType = entry.resource_type ?? entry.resourceType;
+    const resourceId = entry.resource_id ?? entry.resourceId;
+    if (typeof resourceType !== 'string' || typeof resourceId !== 'string') continue;
+    const constraintsJson =
+      (entry.constraints_json !== undefined ? entry.constraints_json : entry.constraintsJson) ??
+      null;
+    const key = `${resourceType}\u0000${resourceId}\u0000${constraintsJson ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      ...(typeof entry.id === 'string' ? { id: entry.id } : {}),
+      resourceType,
+      resourceId,
+      constraintsJson,
+    });
+  }
+  result.sort(
+    (left, right) =>
+      compareStrings(left.resourceType, right.resourceType) ||
+      compareStrings(left.resourceId, right.resourceId)
+  );
+  return result;
 }
 
 export class AdminMachineAccessRepository {
@@ -282,21 +480,30 @@ export class AdminMachineAccessRepository {
   async createPrincipalWithGrant(
     input: AdminMachinePrincipalCreateInput,
     grant: AdminMachineGrantWrite,
-    actor?: AdminMachineActorRef
+    _actor?: AdminMachineActorRef
   ): Promise<AdminMachinePrincipal> {
-    const { row, statement } = this.principalInsert(input);
-    await this.adapter.batch([
-      statement,
-      ...this.grantStatements('principal', row.id, grant, actor),
-    ]);
+    const { row, statement } = this.principalInsert(input, grant);
+    await this.adapter.batch([statement]);
     return this.principalFromRow(row);
   }
 
-  private principalInsert(input: AdminMachinePrincipalCreateInput): {
+  private principalInsert(
+    input: AdminMachinePrincipalCreateInput,
+    grant?: AdminMachineGrantWrite
+  ): {
     row: AdminMachinePrincipalRow;
     statement: BatchStatement;
   } {
     const now = getCurrentTimestamp();
+    const permissionsJson =
+      grant?.permissions !== undefined ? serializePermissionsJson(grant.permissions) : '[]';
+    const tenantScopesJson =
+      grant?.tenantScopes !== undefined ? serializeTenantScopesJson(grant.tenantScopes) : '[]';
+    const resourceScopesJson =
+      grant?.resourceScopes !== undefined
+        ? serializeResourceScopesJson(grant.resourceScopes)
+        : '[]';
+
     const row: AdminMachinePrincipalRow = {
       id: input.id ?? generateId(),
       client_id: input.clientId,
@@ -306,6 +513,9 @@ export class AdminMachineAccessRepository {
       status: input.status ?? 'active',
       default_audience: input.defaultAudience ?? 'authrim:admin-api',
       token_ttl_seconds: input.tokenTtlSeconds ?? 600,
+      permissions_json: permissionsJson,
+      tenant_scopes_json: tenantScopesJson,
+      resource_scopes_json: resourceScopesJson,
       created_by_actor_type: input.createdBy?.actorType ?? null,
       created_by_actor_id: input.createdBy?.actorId ?? null,
       created_at: now,
@@ -320,9 +530,11 @@ export class AdminMachineAccessRepository {
       statement: {
         sql: `INSERT INTO admin_machine_principals (
         id, client_id, display_name, description, principal_type, status,
-        default_audience, token_ttl_seconds, created_by_actor_type, created_by_actor_id,
+        default_audience, token_ttl_seconds,
+        permissions_json, tenant_scopes_json, resource_scopes_json,
+        created_by_actor_type, created_by_actor_id,
         created_at, updated_at, disabled_at, disabled_by_actor_type, disabled_by_actor_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           row.id,
           row.client_id,
@@ -332,6 +544,9 @@ export class AdminMachineAccessRepository {
           row.status,
           row.default_audience,
           row.token_ttl_seconds,
+          row.permissions_json,
+          row.tenant_scopes_json,
+          row.resource_scopes_json,
           row.created_by_actor_type,
           row.created_by_actor_id,
           row.created_at,
@@ -354,20 +569,17 @@ export class AdminMachineAccessRepository {
 
   /**
    * Create a credential with its own permissions and tenant scopes in one atomic write. Without
-   * rows of its own a credential takes everything its principal has, so the key must not exist
+   * grants of its own a credential takes everything its principal has, so the key must not exist
    * before they do.
    */
   async createCredentialWithGrant(
     input: AdminMachineCredentialCreateInput,
     grant: AdminMachineGrantWrite,
-    actor?: AdminMachineActorRef,
+    _actor?: AdminMachineActorRef,
     guard?: AdminMachineWriteGuard
   ): Promise<AdminMachineCredential> {
-    const { row, statement } = this.credentialInsert(input);
-    await this.guardedBatch(
-      [statement, ...this.grantStatements('credential', row.id, grant, actor)],
-      guard
-    );
+    const { row, statement } = this.credentialInsert(input, grant);
+    await this.guardedBatch([statement], guard);
     return this.credentialFromRow(row);
   }
 
@@ -383,24 +595,29 @@ export class AdminMachineAccessRepository {
     actor?: AdminMachineActorRef;
     guard?: AdminMachineWriteGuard;
   }): Promise<AdminMachineCredential> {
-    const { row, statement } = this.credentialInsert(input.next);
+    const { row, statement } = this.credentialInsert(input.next, input.grant);
     const update = this.credentialUpdate(input.previousCredentialId, input.previousUpdate);
-    await this.guardedBatch(
-      [
-        ...(update ? [update] : []),
-        statement,
-        ...this.grantStatements('credential', row.id, input.grant, input.actor),
-      ],
-      input.guard
-    );
+    await this.guardedBatch([...(update ? [update] : []), statement], input.guard);
     return this.credentialFromRow(row);
   }
 
-  private credentialInsert(input: AdminMachineCredentialCreateInput): {
+  private credentialInsert(
+    input: AdminMachineCredentialCreateInput,
+    grant?: AdminMachineGrantWrite
+  ): {
     row: AdminMachineCredentialRow;
     statement: BatchStatement;
   } {
     const now = getCurrentTimestamp();
+    const permissionsJson =
+      grant?.permissions !== undefined ? serializePermissionsJson(grant.permissions) : '[]';
+    const tenantScopesJson =
+      grant?.tenantScopes !== undefined ? serializeTenantScopesJson(grant.tenantScopes) : '[]';
+    const resourceScopesJson =
+      grant?.resourceScopes !== undefined
+        ? serializeResourceScopesJson(grant.resourceScopes)
+        : '[]';
+
     const row: AdminMachineCredentialRow = {
       id: input.id ?? generateId(),
       principal_id: input.principalId,
@@ -410,6 +627,9 @@ export class AdminMachineAccessRepository {
       display_name: input.displayName,
       description: input.description ?? null,
       status: input.status ?? 'active',
+      permissions_json: permissionsJson,
+      tenant_scopes_json: tenantScopesJson,
+      resource_scopes_json: resourceScopesJson,
       not_before: input.notBefore ?? null,
       expires_at: input.expiresAt ?? null,
       last_used_at: null,
@@ -430,10 +650,11 @@ export class AdminMachineAccessRepository {
       statement: {
         sql: `INSERT INTO admin_machine_credentials (
         id, principal_id, kid, public_jwk_json, alg, display_name, description, status,
+        permissions_json, tenant_scopes_json, resource_scopes_json,
         not_before, expires_at, last_used_at, last_used_ip, last_used_user_agent,
         created_by_actor_type, created_by_actor_id, created_at, updated_at, revoked_at,
         revoked_by_actor_type, revoked_by_actor_id, revoke_reason
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         params: [
           row.id,
           row.principal_id,
@@ -443,6 +664,9 @@ export class AdminMachineAccessRepository {
           row.display_name,
           row.description,
           row.status,
+          row.permissions_json,
+          row.tenant_scopes_json,
+          row.resource_scopes_json,
           row.not_before,
           row.expires_at,
           row.last_used_at,
@@ -531,35 +755,35 @@ export class AdminMachineAccessRepository {
     id: string,
     input: AdminMachinePrincipalUpdateInput,
     grant: AdminMachineGrantWrite,
-    actor?: AdminMachineActorRef,
+    _actor?: AdminMachineActorRef,
     guard?: AdminMachineWriteGuard
   ): Promise<AdminMachinePrincipal | null> {
-    // Changing the grant changes the revision even when no field of the row does.
-    const statement = this.principalUpdate(id, input) ?? this.principalTouch(id);
-    await this.guardedBatch(
-      [statement, ...this.grantStatements('principal', id, grant, actor)],
-      guard
-    );
+    // Changing the grant changes the revision even when no plain field of the row does.
+    const statement = this.principalUpdate(id, input, grant) ?? this.principalTouch(id);
+    await this.guardedBatch([statement], guard);
     return this.findPrincipalById(id);
   }
 
   private principalTouch(id: string): BatchStatement {
+    const now = getCurrentTimestamp();
     return {
-      sql: 'UPDATE admin_machine_principals SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-      params: [getCurrentTimestamp(), id],
+      sql: `UPDATE admin_machine_principals SET updated_at = ${FORWARD_UPDATED_AT_SQL} WHERE id = ?`,
+      params: [now, now, id],
     };
   }
 
   private credentialTouch(id: string): BatchStatement {
+    const now = getCurrentTimestamp();
     return {
-      sql: 'UPDATE admin_machine_credentials SET updated_at = MAX(updated_at + 1, ?) WHERE id = ?',
-      params: [getCurrentTimestamp(), id],
+      sql: `UPDATE admin_machine_credentials SET updated_at = ${FORWARD_UPDATED_AT_SQL} WHERE id = ?`,
+      params: [now, now, id],
     };
   }
 
   private principalUpdate(
     id: string,
-    input: AdminMachinePrincipalUpdateInput
+    input: AdminMachinePrincipalUpdateInput,
+    grant?: AdminMachineGrantWrite
   ): BatchStatement | null {
     const updates: string[] = [];
     const params: unknown[] = [];
@@ -585,12 +809,24 @@ export class AdminMachineAccessRepository {
       updates.push('token_ttl_seconds = ?');
       params.push(input.tokenTtlSeconds);
     }
+    if (grant?.permissions !== undefined) {
+      updates.push('permissions_json = ?');
+      params.push(serializePermissionsJson(grant.permissions));
+    }
+    if (grant?.tenantScopes !== undefined) {
+      updates.push('tenant_scopes_json = ?');
+      params.push(serializeTenantScopesJson(grant.tenantScopes));
+    }
+    if (grant?.resourceScopes !== undefined) {
+      updates.push('resource_scopes_json = ?');
+      params.push(serializeResourceScopesJson(grant.resourceScopes));
+    }
     if (updates.length === 0) {
       return null;
     }
 
-    updates.push('updated_at = MAX(updated_at + 1, ?)');
-    params.push(now, id);
+    updates.push(`updated_at = ${FORWARD_UPDATED_AT_SQL}`);
+    params.push(now, now, id);
     return {
       sql: `UPDATE admin_machine_principals SET ${updates.join(', ')} WHERE id = ?`,
       params,
@@ -624,20 +860,18 @@ export class AdminMachineAccessRepository {
     id: string,
     input: AdminMachineCredentialUpdateInput,
     grant: AdminMachineGrantWrite,
-    actor?: AdminMachineActorRef,
+    _actor?: AdminMachineActorRef,
     guard?: AdminMachineWriteGuard
   ): Promise<AdminMachineCredential | null> {
-    const statement = this.credentialUpdate(id, input) ?? this.credentialTouch(id);
-    await this.guardedBatch(
-      [statement, ...this.grantStatements('credential', id, grant, actor)],
-      guard
-    );
+    const statement = this.credentialUpdate(id, input, grant) ?? this.credentialTouch(id);
+    await this.guardedBatch([statement], guard);
     return this.findCredentialById(id);
   }
 
   private credentialUpdate(
     id: string,
-    input: AdminMachineCredentialUpdateInput
+    input: AdminMachineCredentialUpdateInput,
+    grant?: AdminMachineGrantWrite
   ): BatchStatement | null {
     const updates: string[] = [];
     const params: unknown[] = [];
@@ -671,12 +905,24 @@ export class AdminMachineAccessRepository {
       updates.push('revoke_reason = ?');
       params.push(input.revokeReason);
     }
+    if (grant?.permissions !== undefined) {
+      updates.push('permissions_json = ?');
+      params.push(serializePermissionsJson(grant.permissions));
+    }
+    if (grant?.tenantScopes !== undefined) {
+      updates.push('tenant_scopes_json = ?');
+      params.push(serializeTenantScopesJson(grant.tenantScopes));
+    }
+    if (grant?.resourceScopes !== undefined) {
+      updates.push('resource_scopes_json = ?');
+      params.push(serializeResourceScopesJson(grant.resourceScopes));
+    }
     if (updates.length === 0) {
       return null;
     }
 
-    updates.push('updated_at = MAX(updated_at + 1, ?)');
-    params.push(now, id);
+    updates.push(`updated_at = ${FORWARD_UPDATED_AT_SQL}`);
+    params.push(now, now, id);
     return {
       sql: `UPDATE admin_machine_credentials SET ${updates.join(', ')} WHERE id = ?`,
       params,
@@ -759,16 +1005,10 @@ export class AdminMachineAccessRepository {
         c.revoked_by_actor_type AS credential_revoked_by_actor_type,
         c.revoked_by_actor_id AS credential_revoked_by_actor_id,
         c.revoke_reason AS credential_revoke_reason,
-        (SELECT json_group_array(permission) FROM admin_machine_principal_permissions
-          WHERE principal_id = p.id) AS principal_permissions_json,
-        (SELECT json_group_array(permission) FROM admin_machine_credential_permissions
-          WHERE credential_id = c.id) AS credential_permissions_json,
-        (SELECT json_group_array(json_object('scope_mode', scope_mode, 'tenant_id', tenant_id))
-           FROM admin_machine_principal_tenant_scopes
-          WHERE principal_id = p.id) AS principal_scopes_json,
-        (SELECT json_group_array(json_object('scope_mode', scope_mode, 'tenant_id', tenant_id))
-           FROM admin_machine_credential_tenant_scopes
-          WHERE credential_id = c.id) AS credential_scopes_json
+        p.permissions_json AS principal_permissions_json,
+        c.permissions_json AS credential_permissions_json,
+        p.tenant_scopes_json AS principal_scopes_json,
+        c.tenant_scopes_json AS credential_scopes_json
        FROM admin_machine_principals p
        JOIN admin_machine_credentials c ON c.principal_id = p.id
        WHERE p.id = ? AND c.id = ?`,
@@ -777,22 +1017,18 @@ export class AdminMachineAccessRepository {
     if (!row) {
       return null;
     }
-    const permissions = (json: string) => (JSON.parse(json) as string[]).slice().sort();
-    const scopes = (json: string): AdminMachineTenantScope[] =>
-      (
-        JSON.parse(json) as Array<{
-          scope_mode: AdminMachineTenantScopeMode;
-          tenant_id: string | null;
-        }>
-      )
-        .map((entry) => ({ scopeMode: entry.scope_mode, tenantId: entry.tenant_id }))
-        .sort((a, b) =>
-          `${a.scopeMode}:${a.tenantId ?? ''}`.localeCompare(`${b.scopeMode}:${b.tenantId ?? ''}`)
-        );
-    const principalPermissions = permissions(row.principal_permissions_json);
-    const credentialPermissions = permissions(row.credential_permissions_json);
-    const principalTenantScopes = scopes(row.principal_scopes_json);
-    const credentialTenantScopes = scopes(row.credential_scopes_json);
+    const principalPermissions = parsePermissionsJson(
+      row.principal_permissions_json ?? row.permissions_json
+    );
+    const credentialPermissions = parsePermissionsJson(
+      row.credential_permissions_json ?? row.credential_permissions_json
+    );
+    const principalTenantScopes = parseTenantScopesJson(
+      row.principal_scopes_json ?? row.tenant_scopes_json
+    );
+    const credentialTenantScopes = parseTenantScopesJson(
+      row.credential_scopes_json ?? row.credential_tenant_scopes_json
+    );
     return {
       principal: this.principalFromRow(row),
       credential: this.credentialFromJoinedRow(row),
@@ -880,17 +1116,14 @@ export class AdminMachineAccessRepository {
   } | null> {
     const row = await this.adapter.queryOne<
       AdminMachinePrincipalRow & {
-        principal_permissions_json: string;
-        principal_scopes_json: string;
+        principal_permissions_json?: string;
+        principal_scopes_json?: string;
       }
     >(
       `SELECT
         p.*,
-        (SELECT json_group_array(permission) FROM admin_machine_principal_permissions
-          WHERE principal_id = p.id) AS principal_permissions_json,
-        (SELECT json_group_array(json_object('scope_mode', scope_mode, 'tenant_id', tenant_id))
-           FROM admin_machine_principal_tenant_scopes
-          WHERE principal_id = p.id) AS principal_scopes_json
+        p.permissions_json AS principal_permissions_json,
+        p.tenant_scopes_json AS principal_scopes_json
        FROM admin_machine_principals p
        WHERE p.id = ?`,
       [principalId]
@@ -898,116 +1131,136 @@ export class AdminMachineAccessRepository {
     if (!row) return null;
     return {
       principal: this.principalFromRow(row),
-      permissions: (JSON.parse(row.principal_permissions_json) as string[]).slice().sort(),
-      tenantScopes: (
-        JSON.parse(row.principal_scopes_json) as Array<{
-          scope_mode: AdminMachineTenantScopeMode;
-          tenant_id: string | null;
-        }>
-      ).map((entry) => ({ scopeMode: entry.scope_mode, tenantId: entry.tenant_id })),
+      permissions: parsePermissionsJson(row.principal_permissions_json ?? row.permissions_json),
+      tenantScopes: parseTenantScopesJson(row.principal_scopes_json ?? row.tenant_scopes_json),
     };
   }
 
   async getPrincipalPermissions(principalId: string): Promise<string[]> {
-    const rows = await this.adapter.query<{ permission: string }>(
-      `SELECT permission
-       FROM admin_machine_principal_permissions
-       WHERE principal_id = ?
-       ORDER BY permission ASC`,
+    const row = await this.adapter.queryOne<{ permissions_json: string }>(
+      'SELECT permissions_json FROM admin_machine_principals WHERE id = ?',
       [principalId]
     );
-    return rows.map((row) => row.permission);
+    return parsePermissionsJson(row?.permissions_json);
   }
 
   async getCredentialPermissions(credentialId: string): Promise<string[]> {
-    const rows = await this.adapter.query<{ permission: string }>(
-      `SELECT permission
-       FROM admin_machine_credential_permissions
-       WHERE credential_id = ?
-       ORDER BY permission ASC`,
+    const row = await this.adapter.queryOne<{ permissions_json: string }>(
+      'SELECT permissions_json FROM admin_machine_credentials WHERE id = ?',
       [credentialId]
     );
-    return rows.map((row) => row.permission);
+    return parsePermissionsJson(row?.permissions_json);
   }
 
   async setPrincipalPermissions(
     principalId: string,
     permissions: string[],
-    createdBy?: AdminMachineActorRef
+    _createdBy?: AdminMachineActorRef
   ): Promise<void> {
-    await this.adapter.batch(
-      this.grantStatements('principal', principalId, { permissions }, createdBy)
-    );
+    const statement = this.principalUpdate(principalId, {}, { permissions });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
   }
 
   async setCredentialPermissions(
     credentialId: string,
     permissions: string[],
-    createdBy?: AdminMachineActorRef
+    _createdBy?: AdminMachineActorRef
   ): Promise<void> {
-    await this.adapter.batch(
-      this.grantStatements('credential', credentialId, { permissions }, createdBy)
-    );
+    const statement = this.credentialUpdate(credentialId, {}, { permissions });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
   }
 
   async getPrincipalTenantScopes(principalId: string): Promise<AdminMachineTenantScope[]> {
-    const rows = await this.adapter.query<{
-      scope_mode: AdminMachineTenantScopeMode;
-      tenant_id: string | null;
-    }>(
-      `SELECT scope_mode, tenant_id
-       FROM admin_machine_principal_tenant_scopes
-       WHERE principal_id = ?
-       ORDER BY scope_mode ASC, tenant_id ASC`,
+    const row = await this.adapter.queryOne<{ tenant_scopes_json: string }>(
+      'SELECT tenant_scopes_json FROM admin_machine_principals WHERE id = ?',
       [principalId]
     );
-    return rows.map((row) => ({ scopeMode: row.scope_mode, tenantId: row.tenant_id }));
+    return parseTenantScopesJson(row?.tenant_scopes_json);
   }
 
   async getCredentialTenantScopes(credentialId: string): Promise<AdminMachineTenantScope[]> {
-    const rows = await this.adapter.query<{
-      scope_mode: AdminMachineTenantScopeMode;
-      tenant_id: string | null;
-    }>(
-      `SELECT scope_mode, tenant_id
-       FROM admin_machine_credential_tenant_scopes
-       WHERE credential_id = ?
-       ORDER BY scope_mode ASC, tenant_id ASC`,
+    const row = await this.adapter.queryOne<{ tenant_scopes_json: string }>(
+      'SELECT tenant_scopes_json FROM admin_machine_credentials WHERE id = ?',
       [credentialId]
     );
-    return rows.map((row) => ({ scopeMode: row.scope_mode, tenantId: row.tenant_id }));
+    return parseTenantScopesJson(row?.tenant_scopes_json);
   }
 
   async setPrincipalTenantScopes(
     principalId: string,
     scopes: AdminMachineTenantScope[],
-    createdBy?: AdminMachineActorRef
+    _createdBy?: AdminMachineActorRef
   ): Promise<void> {
-    await this.adapter.batch(
-      this.grantStatements('principal', principalId, { tenantScopes: scopes }, createdBy)
-    );
+    const statement = this.principalUpdate(principalId, {}, { tenantScopes: scopes });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
   }
 
   async setCredentialTenantScopes(
     credentialId: string,
     scopes: AdminMachineTenantScope[],
-    createdBy?: AdminMachineActorRef
+    _createdBy?: AdminMachineActorRef
   ): Promise<void> {
-    await this.adapter.batch(
-      this.grantStatements('credential', credentialId, { tenantScopes: scopes }, createdBy)
+    const statement = this.credentialUpdate(credentialId, {}, { tenantScopes: scopes });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
+  }
+
+  async getPrincipalResourceScopes(principalId: string): Promise<AdminMachineResourceScope[]> {
+    const row = await this.adapter.queryOne<{ resource_scopes_json: string }>(
+      'SELECT resource_scopes_json FROM admin_machine_principals WHERE id = ?',
+      [principalId]
     );
+    return parseResourceScopesJson(row?.resource_scopes_json);
+  }
+
+  async getCredentialResourceScopes(credentialId: string): Promise<AdminMachineResourceScope[]> {
+    const row = await this.adapter.queryOne<{ resource_scopes_json: string }>(
+      'SELECT resource_scopes_json FROM admin_machine_credentials WHERE id = ?',
+      [credentialId]
+    );
+    return parseResourceScopesJson(row?.resource_scopes_json);
+  }
+
+  async setPrincipalResourceScopes(
+    principalId: string,
+    scopes: AdminMachineResourceScope[],
+    _createdBy?: AdminMachineActorRef
+  ): Promise<void> {
+    const statement = this.principalUpdate(principalId, {}, { resourceScopes: scopes });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
+  }
+
+  async setCredentialResourceScopes(
+    credentialId: string,
+    scopes: AdminMachineResourceScope[],
+    _createdBy?: AdminMachineActorRef
+  ): Promise<void> {
+    const statement = this.credentialUpdate(credentialId, {}, { resourceScopes: scopes });
+    if (statement) {
+      await this.adapter.batch([statement]);
+    }
   }
 
   /**
-   * The revision of a principal: its row's `updated_at` and status, and its permissions and tenant
-   * scopes, read by one statement. Every write through this repository moves `updated_at`, and the
-   * sets are part of the value, so a change made any way shows.
+   * The revision of a principal: its row's `updated_at` and status, its embedded permissions and
+   * scopes JSON, and its credentials' aggregate digest, read by one portable SQL statement. Every
+   * write through this repository moves `updated_at` forward, and the JSON sets are part of the
+   * value, so a change made any way shows.
    */
   async getPrincipalRevision(id: string): Promise<string | null> {
     const row = await this.adapter.queryOne<{ revision: string | null }>(
       `SELECT ${this.revisionExpression('principal')} AS revision
          FROM admin_machine_principals p WHERE p.id = ?`,
-      [id, id, id]
+      [id]
     );
     return row?.revision ?? null;
   }
@@ -1017,47 +1270,35 @@ export class AdminMachineAccessRepository {
     const row = await this.adapter.queryOne<{ revision: string | null }>(
       `SELECT ${this.revisionExpression('credential')} AS revision
          FROM admin_machine_credentials p WHERE p.id = ?`,
-      [id, id, id]
+      [id]
     );
     return row?.revision ?? null;
   }
 
   private revisionExpression(owner: 'principal' | 'credential'): string {
-    const column = owner === 'principal' ? 'principal_id' : 'credential_id';
     const window =
       owner === 'credential'
-        ? " || '|' || COALESCE(p.not_before, '') || '|' || COALESCE(p.expires_at, '')"
+        ? " || '|' || COALESCE(CAST(p.not_before AS TEXT), '') || '|' || COALESCE(CAST(p.expires_at AS TEXT), '')"
         : '';
-    // A principal's revision also covers its credentials (their status, window, scopes and
-    // permissions, and its `updated_at`, which every write moves strictly up (`MAX(updated_at + 1, now)`),
-    // so a key revoked and revived does not return the revision to an old value): what a key reaches follows the principal's scope, so a decision made on the
-    // principal against one set of keys must not be saved after the set changed, and a key's own
-    // write is guarded on the principal's revision it read (the principal moving counts too).
+    // A principal's revision also covers its credentials (their count, strictly monotonic
+    // `updated_at`, status, window, and embedded grant JSON): what a key reaches follows the
+    // principal's scope, so a decision made on the principal against one set of keys must not be
+    // saved after the set changed, and a key's own write is guarded on the principal's revision it
+    // read (the principal moving counts too).
+    const credentialDigest =
+      "c.id || ':' || CAST(c.updated_at AS TEXT) || ':' || c.status || ':' || COALESCE(CAST(c.not_before AS TEXT), '') || ':' || COALESCE(CAST(c.expires_at AS TEXT), '') || ':' || c.permissions_json || ':' || c.tenant_scopes_json || ':' || c.resource_scopes_json";
     const credentials =
       owner === 'principal'
-        ? ` || '|' || COALESCE((SELECT group_concat(c.id || ':' || c.updated_at || ':' || c.status || ':' || COALESCE(c.not_before, '') || ':' || COALESCE(c.expires_at, '') || ':' ||
-              COALESCE((SELECT group_concat(scope_mode || ':' || COALESCE(tenant_id, ''), char(31)) FROM (
-                SELECT scope_mode, tenant_id FROM admin_machine_credential_tenant_scopes
-                 WHERE credential_id = c.id ORDER BY scope_mode, tenant_id)), '') || ':' ||
-              COALESCE((SELECT group_concat(permission, char(31)) FROM (
-                SELECT permission FROM admin_machine_credential_permissions
-                 WHERE credential_id = c.id ORDER BY permission)), ''), char(30))
-            FROM (SELECT * FROM admin_machine_credentials WHERE principal_id = p.id ORDER BY id) c), '')`
+        ? ` || '|' || (SELECT CAST(COUNT(*) AS TEXT) || ':' || COALESCE(CAST(MAX(c.updated_at) AS TEXT), '') || ':' || COALESCE(CAST(SUM(c.updated_at % 1000000000) AS TEXT), '') || ':' || COALESCE(MIN(${credentialDigest}), '') || ':' || COALESCE(MAX(${credentialDigest}), '') FROM admin_machine_credentials c WHERE c.principal_id = p.id)`
         : '';
-    return `(p.updated_at || '|' || p.status${window} || '|' ||
-      COALESCE((SELECT group_concat(permission, char(31)) FROM (
-        SELECT permission FROM admin_machine_${owner}_permissions
-         WHERE ${column} = ? ORDER BY permission)), '') || '|' ||
-      COALESCE((SELECT group_concat(scope_mode || ':' || COALESCE(tenant_id, ''), char(31)) FROM (
-        SELECT scope_mode, tenant_id FROM admin_machine_${owner}_tenant_scopes
-         WHERE ${column} = ? ORDER BY scope_mode, tenant_id)), '')${credentials})`;
+    return `(CAST(p.updated_at AS TEXT) || '|' || p.status${window} || '|' || p.permissions_json || '|' || p.tenant_scopes_json || '|' || p.resource_scopes_json${credentials})`;
   }
 
   /**
    * Run `statements` as one atomic batch that first checks `guard`. The check is a statement that
-   * fails (integer overflow) when the revision is not the one the caller read; D1 runs a batch as
-   * one transaction and a failing statement rolls all of it back, so nothing after it is written.
-   * The revision is re-read afterwards to tell that failure from any other.
+   * fails (integer overflow) when the revision is not the one the caller read; D1 and PostgreSQL
+   * run a batch as one transaction and a failing statement rolls all of it back, so nothing after
+   * it is written. The revision is re-read afterwards to tell that failure from any other.
    */
   private async guardedBatch(
     statements: BatchStatement[],
@@ -1074,7 +1315,7 @@ export class AdminMachineAccessRepository {
       checks.push({
         sql: `SELECT CASE WHEN (SELECT ${this.revisionExpression(owner)} FROM ${table} p WHERE p.id = ?) = ?
                 THEN 0 ELSE abs(-9223372036854775807 - 1) END AS revision_check`,
-        params: [entry.id, entry.id, entry.id, entry.revision],
+        params: [entry.id, entry.revision],
       });
     }
     if (checks.length === 0) {
@@ -1096,59 +1337,6 @@ export class AdminMachineAccessRepository {
       }
       throw error;
     }
-  }
-
-  /**
-   * The statements that replace the permissions and/or tenant scopes of a principal or credential.
-   * Run them in one `batch`: D1 applies a batch atomically, whereas a callback transaction does
-   * not roll back, so a failure half-way would leave the old scope with the new permissions.
-   * Duplicates are removed first; the table keys would refuse them.
-   */
-  private grantStatements(
-    owner: 'principal' | 'credential',
-    id: string,
-    grant: AdminMachineGrantWrite,
-    actor?: AdminMachineActorRef
-  ): BatchStatement[] {
-    const now = getCurrentTimestamp();
-    const column = owner === 'principal' ? 'principal_id' : 'credential_id';
-    const statements: BatchStatement[] = [];
-    if (grant.permissions !== undefined) {
-      const table = `admin_machine_${owner}_permissions`;
-      statements.push({ sql: `DELETE FROM ${table} WHERE ${column} = ?`, params: [id] });
-      for (const permission of new Set(grant.permissions)) {
-        statements.push({
-          sql: `INSERT INTO ${table} (
-            ${column}, permission, created_at, created_by_actor_type, created_by_actor_id
-          ) VALUES (?, ?, ?, ?, ?)`,
-          params: [id, permission, now, actor?.actorType ?? null, actor?.actorId ?? null],
-        });
-      }
-    }
-    if (grant.tenantScopes !== undefined) {
-      const table = `admin_machine_${owner}_tenant_scopes`;
-      statements.push({ sql: `DELETE FROM ${table} WHERE ${column} = ?`, params: [id] });
-      const seen = new Set<string>();
-      for (const scope of grant.tenantScopes) {
-        const key = `${scope.scopeMode}\u0000${scope.tenantId ?? ''}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
-        statements.push({
-          sql: `INSERT INTO ${table} (
-            ${column}, scope_mode, tenant_id, created_at, created_by_actor_type, created_by_actor_id
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
-          params: [
-            id,
-            scope.scopeMode,
-            scope.tenantId,
-            now,
-            actor?.actorType ?? null,
-            actor?.actorId ?? null,
-          ],
-        });
-      }
-    }
-    return statements;
   }
 
   async recordAssertionJti(input: {

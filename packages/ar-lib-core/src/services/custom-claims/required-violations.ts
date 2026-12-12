@@ -4,16 +4,12 @@ import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
 import type { UserLifecycleState } from './user-lifecycle';
 import { setUserLifecycleState } from './user-lifecycle';
 import { SchemaLoader } from './schema-loader';
-import {
-  customAttributeFieldKey,
-  customAttributeValueKey,
-  deserializeCustomAttributeValue,
-} from './pii-field-storage';
 import type { MissingRequiredCustomClaim } from './write-validator';
 import { collectMissingRequiredCustomClaims } from './write-validator';
+import { parseStoredCustomFieldsJson } from './non-pii-storage';
+import { parsePiiJsonObject } from '../../repositories/pii/account-pii-record';
 
 const USER_BATCH_SIZE = 25;
-const NON_PII_FIELD_BATCH_SIZE = 50;
 
 export interface RequiredCustomClaimViolationStatus {
   userId: string;
@@ -111,59 +107,58 @@ export async function getRequiredCustomClaimViolationStatuses(
 
     if (nonPiiKeys.length > 0) {
       const userPlaceholders = userIdBatch.map(() => '?').join(', ');
+      const wantedKeys = new Set(nonPiiKeys);
+      const rows = await coreAdapter.query<{
+        user_id: string;
+        custom_fields_json: string | null;
+      }>(
+        `SELECT user_id, custom_fields_json
+           FROM identity_accounts
+          WHERE tenant_id = ? AND user_id IN (${userPlaceholders})`,
+        [tenantId, ...userIdBatch]
+      );
 
-      for (const fieldKeyBatch of chunk(nonPiiKeys, NON_PII_FIELD_BATCH_SIZE)) {
-        const keyPlaceholders = fieldKeyBatch.map(() => '?').join(', ');
-        const rows = await coreAdapter.query<{
-          user_id: string;
-          field_name: string;
-          field_value: string | null;
-        }>(
-          `SELECT user_id, field_name, field_value
-           FROM user_custom_fields
-           WHERE tenant_id = ? AND user_id IN (${userPlaceholders}) AND field_name IN (${keyPlaceholders})`,
-          [tenantId, ...userIdBatch, ...fieldKeyBatch]
-        );
-
-        for (const row of rows) {
-          if (!row.field_value) {
+      for (const row of rows) {
+        const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
+        for (const [fieldName, entry] of Object.entries(entries)) {
+          if (!wantedKeys.has(fieldName) || !entry.value) {
             continue;
           }
-          userValueMap.get(row.user_id)?.set(row.field_name, row.field_value);
+          userValueMap.get(row.user_id)?.set(fieldName, entry.value);
         }
       }
     }
 
     if (piiKeys.length > 0 && piiAdapter) {
       const userPlaceholders = userIdBatch.map(() => '?').join(', ');
-      const valueKeys = piiKeys.map(customAttributeValueKey);
-      const rows: { owner_id: string; value_key: string; value_json: unknown }[] = [];
-      // As for the non-PII fields: the keys in batches, within D1's bound-parameter limit.
-      for (const valueKeyBatch of chunk(valueKeys, NON_PII_FIELD_BATCH_SIZE)) {
-        const keyPlaceholders = valueKeyBatch.map(() => '?').join(', ');
-        rows.push(
-          ...(await piiAdapter.query<{
-            owner_id: string;
-            value_key: string;
-            value_json: unknown;
-          }>(
-            `SELECT owner_id, value_key, value_json
-               FROM identity_sensitive_values
-              WHERE tenant_id = ?
-                AND owner_type = 'runtime_user'
-                AND owner_id IN (${userPlaceholders})
-                AND value_key IN (${keyPlaceholders})
-                AND lifecycle_state = 'active'`,
-            [tenantId, ...userIdBatch, ...valueKeyBatch]
-          ))
-        );
-      }
+      const rows = await piiAdapter.query<{
+        user_id: string;
+        custom_attributes_json: unknown;
+      }>(
+        `SELECT user_id, custom_attributes_json
+           FROM account_pii_records
+          WHERE tenant_id = ?
+            AND user_id IN (${userPlaceholders})
+            AND lifecycle_state = 'active'`,
+        [tenantId, ...userIdBatch]
+      );
 
       for (const row of rows) {
-        const fieldKey = customAttributeFieldKey(row.value_key);
-        const value = deserializeCustomAttributeValue(row.value_json);
-        const userValues = userValueMap.get(row.owner_id);
-        if (fieldKey && value !== null && userValues) userValues.set(fieldKey, value);
+        const userValues = userValueMap.get(row.user_id);
+        if (!userValues) continue;
+        const attrs = parsePiiJsonObject(row.custom_attributes_json);
+        for (const fieldKey of piiKeys) {
+          if (!Object.prototype.hasOwnProperty.call(attrs, fieldKey)) continue;
+          const rawVal = attrs[fieldKey];
+          if (rawVal === null || rawVal === undefined) continue;
+          const strVal =
+            typeof rawVal === 'string'
+              ? rawVal
+              : typeof rawVal === 'number' || typeof rawVal === 'boolean'
+                ? String(rawVal)
+                : JSON.stringify(rawVal);
+          userValues.set(fieldKey, strVal);
+        }
       }
     }
 

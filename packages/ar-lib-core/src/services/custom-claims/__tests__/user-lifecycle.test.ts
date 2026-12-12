@@ -66,6 +66,12 @@ function createMockCoreDb(
           return { results: [] };
         }),
         first: vi.fn(async () => {
+          if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
+            const [_tenantId, userId] = args;
+            return {
+              custom_fields_json: JSON.stringify(state.userCustomFields.get(userId) || {}),
+            };
+          }
           if (sql.includes('FROM identity_accounts account')) {
             const [userId] = args;
             return {

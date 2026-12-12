@@ -119,8 +119,12 @@ export async function mfaCoverageReport(
   const roleNames = DEFAULT_ADMIN_SIGN_IN_ROLES;
   const admins = await adminAdapter.query<{ id: string; has_passkey: number }>(
     `SELECT u.id,
-            CASE WHEN EXISTS (SELECT 1 FROM admin_passkeys p WHERE p.admin_user_id = u.id)
-                 THEN 1 ELSE 0 END AS has_passkey
+            CASE WHEN EXISTS (
+              SELECT 1 FROM admin_credentials p
+               WHERE p.admin_user_id = u.id
+                 AND p.factor_role = 'primary_passkey'
+                 AND p.status = 'active'
+            ) THEN 1 ELSE 0 END AS has_passkey
        FROM admin_users u
       WHERE u.is_active = 1
         AND u.status = 'active'
@@ -175,17 +179,17 @@ export async function mfaCoverageReport(
       has_passkey: number;
       has_totp: number;
     }>(
-      `SELECT a.legacy_user_id AS user_id, a.registration_state,
+      `SELECT a.user_id AS user_id, a.registration_state,
               CASE WHEN EXISTS (
-                SELECT 1 FROM passkeys p WHERE p.tenant_id = a.tenant_id AND p.user_id = a.legacy_user_id
+                SELECT 1 FROM passkeys p WHERE p.tenant_id = a.tenant_id AND p.user_id = a.user_id
               ) THEN 1 ELSE 0 END AS has_passkey,
               CASE WHEN EXISTS (
                 SELECT 1 FROM totp_credentials t
-                 WHERE t.tenant_id = a.tenant_id AND t.user_id = a.legacy_user_id AND t.status = 'active'
+                 WHERE t.tenant_id = a.tenant_id AND t.user_id = a.user_id AND t.status = 'active'
               ) THEN 1 ELSE 0 END AS has_totp
          FROM identity_accounts a
         WHERE a.tenant_id = ? AND a.account_type = 'user' AND a.lifecycle_state = 'active'
-        ORDER BY a.legacy_user_id
+        ORDER BY a.user_id
         LIMIT ?`,
       [tenantId, left + 1]
     );

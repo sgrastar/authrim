@@ -69,99 +69,11 @@ export const PHASE4_SQLITE_REFERENCE_RULES: readonly Phase3SqliteReferenceRule[]
   ...tenantReferences,
   relation(
     'admin',
-    'credential_profile_versions',
-    ['credential_profile_id'],
-    'admin',
-    'credential_profiles'
-  ),
-  relation(
-    'admin',
-    'credential_profile_versions',
-    ['issuance_mapping_set_id'],
-    'admin',
-    'field_mapping_sets'
-  ),
-  relation(
-    'admin',
-    'credential_profile_versions',
-    ['issuance_mapping_version_id'],
-    'admin',
-    'field_mapping_versions',
-    { nullable: true }
-  ),
-  relation(
-    'admin',
-    'credential_profile_versions',
-    ['verification_mapping_set_id'],
-    'admin',
-    'field_mapping_sets',
-    { nullable: true }
-  ),
-  relation(
-    'admin',
-    'credential_profile_versions',
-    ['verification_mapping_version_id'],
-    'admin',
-    'field_mapping_versions',
-    { nullable: true }
-  ),
-  relation(
-    'admin',
-    'credential_profiles',
-    ['current_published_version_id'],
-    'admin',
-    'credential_profile_versions',
-    { nullable: true, restoreOrdering: 'validation-only' }
-  ),
-  relation(
-    'admin',
-    'federation_metadata_documents',
-    ['trust_source_id'],
-    'admin',
-    'federation_trust_sources'
-  ),
-  relation(
-    'admin',
-    'federation_saml_runtime_entities',
-    ['metadata_document_id'],
-    'admin',
-    'federation_metadata_documents'
-  ),
-  relation(
-    'admin',
     'federation_saml_runtime_entities',
     ['trust_source_id'],
     'admin',
     'federation_trust_sources'
   ),
-  relation(
-    'admin',
-    'federation_trust_anchors',
-    ['trust_source_id'],
-    'admin',
-    'federation_trust_sources'
-  ),
-  relation(
-    'admin',
-    'federation_trust_scope_bindings',
-    ['trust_source_id'],
-    'admin',
-    'federation_trust_sources'
-  ),
-  relation(
-    'admin',
-    'federation_trust_sources',
-    ['active_metadata_document_id'],
-    'admin',
-    'federation_metadata_documents',
-    { nullable: true, restoreOrdering: 'validation-only' }
-  ),
-  relation('admin', 'key_material_refs', ['key_version_id'], 'admin', 'key_versions'),
-  relation('admin', 'key_versions', ['key_registry_id'], 'admin', 'key_registries'),
-  relation('admin', 'key_registries', ['active_version_id'], 'admin', 'key_versions', {
-    nullable: true,
-    restoreOrdering: 'validation-only',
-  }),
 ];
 
 function value(row: PortableSqliteRow, column: string) {
@@ -220,6 +132,7 @@ function phase4StructuredReferences(
   identity: TenantPortableRecordIdentity
 ): TenantPortableDependency[] {
   if (datasetId === 'core.application_launchers') {
+    if ('entry_kind' in row && row.entry_kind?.[1] === 'shared_state') return [];
     const config = jsonObject(row, 'config_json');
     if (config.application_type !== 'saml_sp') return [];
     if (
@@ -231,12 +144,39 @@ function phase4StructuredReferences(
     return [
       installedDependency(identity, {
         module: 'federation',
-        collection: 'core.identity_providers',
+        collection: 'core.external_identity_providers',
         values: [config.application_id],
       }),
     ];
   }
-  if (datasetId !== 'core.identity_providers') return [];
+  if (datasetId === 'admin.federation_trust_sources') {
+    if ('metadata_documents_json' in row) {
+      let docs: unknown;
+      try {
+        docs = JSON.parse(requiredText(row, 'metadata_documents_json')) as unknown;
+      } catch {
+        throw new Error('backup_phase4_structured_reference');
+      }
+      if (!Array.isArray(docs) || docs.length > 1024)
+        throw new Error('backup_phase4_structured_reference');
+      const docIds = new Set<string>();
+      for (const item of docs) {
+        if (!item || typeof item !== 'object' || Array.isArray(item))
+          throw new Error('backup_phase4_structured_reference');
+        const id = (item as Record<string, unknown>).id;
+        if (typeof id === 'string' && id) docIds.add(id);
+      }
+      if ('active_metadata_document_id' in row) {
+        const active = value(row, 'active_metadata_document_id');
+        if (active[0] !== 'null') {
+          if (active[0] !== 'text' || !active[1] || !docIds.has(active[1]))
+            throw new Error('backup_phase4_structured_reference');
+        }
+      }
+    }
+    return [];
+  }
+  if (datasetId !== 'core.external_identity_providers') return [];
   const config = jsonObject(row, 'config_json');
   const references: TenantPortableDependency[] = [];
   const mapping = config.identityMapping;
@@ -254,10 +194,10 @@ function phase4StructuredReferences(
         'admin.field_mapping_versions',
         'mapping',
       ],
-      [(mapping as Record<string, unknown>).sourceProfileId, 'admin.source_profiles', 'mapping'],
+      [(mapping as Record<string, unknown>).sourceProfileId, 'admin.mapping_profiles', 'mapping'],
       [
         (mapping as Record<string, unknown>).destinationProfileId,
-        'admin.destination_profiles',
+        'admin.mapping_profiles',
         'mapping',
       ],
     ] as const;
@@ -270,17 +210,6 @@ function phase4StructuredReferences(
       references.push(installedDependency(identity, { module, collection, values: [normalized] }));
     }
   }
-  const preset = config.attributePresetId;
-  if (typeof preset === 'string' && preset.startsWith('custom:'))
-    references.push(
-      installedDependency(identity, {
-        module: 'federation',
-        collection: 'core.saml_attribute_presets',
-        values: [preset],
-      })
-    );
-  else if (preset !== undefined && (typeof preset !== 'string' || !preset || preset.length > 1024))
-    throw new Error('backup_phase4_structured_reference');
   return references;
 }
 
@@ -340,14 +269,36 @@ export function phase4SqliteRestoreOverrides(
 ): Readonly<Record<string, readonly [string, string | null]>> | undefined {
   if (phase3Ids.has(datasetId)) return phase3SqliteRestoreOverrides(datasetId);
   if (!phase4Ids.has(datasetId)) throw new Error('backup_phase4_reference_dataset');
-  if (datasetId === 'core.upstream_providers')
+  if (datasetId === 'core.external_identity_providers')
     return {
       client_secret_encrypted: ['text', ''],
       private_key_jwk_encrypted: ['null', null],
     };
-  if (datasetId === 'admin.federation_metadata_documents')
-    return { validation_state: ['text', 'pending'], validated_at: ['null', null] };
   return undefined;
+}
+
+async function resetFederationTrustSourceValidation(
+  _context: unknown,
+  rowJson: string
+): Promise<string> {
+  const row = JSON.parse(rowJson) as Record<string, readonly [string, string | null]>;
+  const docsField = row.metadata_documents_json;
+  if (!docsField) return rowJson;
+  if (docsField[0] !== 'text' || docsField[1] === null)
+    throw new Error('backup_phase4_structured_reference');
+  const parsed: unknown = JSON.parse(docsField[1]);
+  if (!Array.isArray(parsed)) throw new Error('backup_phase4_structured_reference');
+  const docs = parsed.map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry))
+      throw new Error('backup_phase4_structured_reference');
+    return {
+      ...(entry as Record<string, unknown>),
+      validation_state: 'pending',
+      validated_at: null,
+    };
+  });
+  row.metadata_documents_json = ['text', JSON.stringify(docs)];
+  return JSON.stringify(row);
 }
 
 export function phase4SqliteRestoreTransform(
@@ -355,13 +306,19 @@ export function phase4SqliteRestoreTransform(
 ): SqliteDatasetInspectionPolicy['restoreTransform'] {
   if (phase3Ids.has(datasetId)) return phase3SqliteRestoreTransform(datasetId);
   if (!phase4Ids.has(datasetId)) throw new Error('backup_phase4_reference_dataset');
+  if (datasetId === 'admin.federation_trust_sources') {
+    return {
+      id: 'federation-trust-source-reset-validation-v1',
+      transform: resetFederationTrustSourceValidation,
+    };
+  }
   return undefined;
 }
 
 export function phase4SqliteVerificationIgnoredColumns(datasetId: string): readonly string[] {
   if (phase3Ids.has(datasetId)) return phase3SqliteVerificationIgnoredColumns(datasetId);
   if (!phase4Ids.has(datasetId)) throw new Error('backup_phase4_reference_dataset');
-  return datasetId === 'core.upstream_providers'
+  return datasetId === 'core.external_identity_providers'
     ? ['client_secret_encrypted', 'private_key_jwk_encrypted']
     : [];
 }

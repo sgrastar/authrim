@@ -34,6 +34,7 @@ const TEST_TENANT = 'default';
 const allowPolicy: Record<string, unknown> = {
   id: 'policy-allow-users',
   tenant_id: TEST_TENANT,
+  policy_kind: 'access_policy',
   name: 'allow_user_read',
   display_name: 'Allow User Read',
   description: 'Allows reading user data',
@@ -54,6 +55,7 @@ const allowPolicy: Record<string, unknown> = {
 const denyPolicy: Record<string, unknown> = {
   id: 'policy-deny-delete',
   tenant_id: TEST_TENANT,
+  policy_kind: 'access_policy',
   name: 'deny_user_delete',
   display_name: 'Deny User Delete',
   description: 'Denies deleting users',
@@ -75,6 +77,7 @@ const denyPolicy: Record<string, unknown> = {
 const systemPolicy: Record<string, unknown> = {
   id: 'policy-system-super',
   tenant_id: TEST_TENANT,
+  policy_kind: 'access_policy',
   name: 'super_admin_full_access',
   display_name: 'Super Admin Full Access',
   description: 'Super admin has full access',
@@ -94,6 +97,7 @@ const systemPolicy: Record<string, unknown> = {
 const inactivePolicy: Record<string, unknown> = {
   id: 'policy-inactive',
   tenant_id: TEST_TENANT,
+  policy_kind: 'access_policy',
   name: 'inactive_policy',
   display_name: 'Inactive Policy',
   description: 'This policy is inactive',

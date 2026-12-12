@@ -55,23 +55,34 @@ describe('administrator email changes use durable operations and real blind inde
     expect(await changeAdminUserEmail(context, { ...base, pii: pii.adapter })).toBe(true);
     const row = pii.db
       .prepare(
-        `SELECT authority, account_id, initiating_session_ref FROM identity_identifier_replacement_operations`
+        `SELECT authority, account_id, initiating_session_ref, projections_json
+           FROM pii_identity_operations
+          WHERE operation_kind = 'identifier_replacement'`
       )
-      .get();
-    expect(row).toEqual({ authority: 'admin', account_id: 'user-a', initiating_session_ref: null });
+      .get() as {
+      authority: string;
+      account_id: string;
+      initiating_session_ref: string | null;
+      projections_json: string;
+    };
+    expect({
+      authority: row.authority,
+      account_id: row.account_id,
+      initiating_session_ref: row.initiating_session_ref,
+    }).toEqual({ authority: 'admin', account_id: 'user-a', initiating_session_ref: null });
     expect(
       pii.db
         .prepare(
-          `SELECT old_value_json, new_value_json FROM identity_identifier_replacement_history`
+          `SELECT old_value_json, new_value_json
+             FROM pii_audit_events
+            WHERE event_kind = 'identifier_replacement'`
         )
         .get()
     ).toEqual({
       old_value_json: JSON.stringify('Old@Example.test'),
       new_value_json: JSON.stringify('new@example.test'),
     });
-    expect(
-      pii.db.prepare(`SELECT blind_digest FROM identity_identifier_replacement_projections`).all()
-    ).toHaveLength(2);
+    expect(JSON.parse(row.projections_json)).toHaveLength(2);
     expect(
       await changeAdminUserEmail(context, {
         ...base,
@@ -80,7 +91,11 @@ describe('administrator email changes use durable operations and real blind inde
       })
     ).toBe(true);
     expect(
-      pii.db.prepare('SELECT operation_id FROM identity_identifier_replacement_operations').all()
+      pii.db
+        .prepare(
+          "SELECT operation_id FROM pii_identity_operations WHERE operation_kind = 'identifier_replacement'"
+        )
+        .all()
     ).toHaveLength(1);
     expect(mocks.resume).toHaveBeenCalledTimes(2);
   });
@@ -115,7 +130,9 @@ describe('administrator email changes use durable operations and real blind inde
 
   it('reports canceled reservations as conflicts and resumable work as pending', async () => {
     mocks.resume.mockImplementation(async () => {
-      pii.db.exec(`UPDATE identity_identifier_replacement_operations SET state = 'canceled'`);
+      pii.db.exec(
+        `UPDATE pii_identity_operations SET state = 'canceled' WHERE operation_kind = 'identifier_replacement'`
+      );
       return null;
     });
     await expect(changeAdminUserEmail(context, { ...base, pii: pii.adapter })).rejects.toThrow(
@@ -130,7 +147,7 @@ describe('administrator email changes use durable operations and real blind inde
   it('distinguishes operations needing recovery from retryable work', async () => {
     await changeAdminUserEmail(context, { ...base, pii: pii.adapter });
     pii.db.exec(
-      `UPDATE identity_identifier_replacement_operations SET state = 'blocked_forward_repair', authoritative_switched_at = 1`
+      `UPDATE pii_identity_operations SET state = 'blocked_forward_repair', authoritative_switched_at = 1 WHERE operation_kind = 'identifier_replacement'`
     );
     mocks.resume.mockResolvedValue(null);
     await expect(changeAdminUserEmail(context, { ...base, pii: pii.adapter })).rejects.toThrow(

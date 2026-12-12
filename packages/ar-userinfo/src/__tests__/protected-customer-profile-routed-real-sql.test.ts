@@ -52,7 +52,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       async (c: { set(key: string, value: unknown): void }, accountId: string) => {
         const userId = accountId.replace(/^account:/u, '');
         const exists = await (world.accountCore as DatabaseAdapter).queryOne(
-          'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+          'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
           [TENANT, userId]
         );
         if (!exists) throw new Error('account_data_route_not_found');
@@ -204,7 +204,7 @@ describe.each(['shared_pool', 'tenant_exclusive'] as const)(
       databases.accountCore.raw
         .prepare(
           `UPDATE identity_accounts SET directory_publication_state = 'active'
-            WHERE tenant_id = ? AND legacy_user_id = ?`
+            WHERE tenant_id = ? AND user_id = ?`
         )
         .run(TENANT, USER);
     });

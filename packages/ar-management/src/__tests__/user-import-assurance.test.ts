@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
@@ -132,18 +132,15 @@ describe('assurance of an imported account that exists', () => {
 
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
-    db.exec(
-      readRenderedMigrationSql(
-        resolve(REPO_ROOT, 'migrations/core/d1/'),
-        '001_0_5_0_core_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1/'))) {
+      db.exec(sql);
+    }
 
     db.exec(
       `INSERT INTO identity_subjects (id, tenant_id, subject_type, created_at, updated_at)
        VALUES ('subject-a', 'tenant-a', 'person', 100, 100);
        INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, primary_subject_id,
+         id, tenant_id, account_type, lifecycle_state, user_id, primary_subject_id,
          created_at, updated_at
        ) VALUES ('account-a', 'tenant-a', 'person', 'active', 'user-a', 'subject-a', 100, 100)`
     );
@@ -155,8 +152,12 @@ describe('assurance of an imported account that exists', () => {
   const active = () =>
     db
       .prepare(
-        `SELECT evidence_type, issuer_ref, assurance_level, verified_at, revoked_by
-           FROM assurance_evidence WHERE revoked_at IS NULL ORDER BY created_at, id`
+        `SELECT evidence_type, issuer_ref, assurance_level,
+                CASE WHEN verified_at IS NOT NULL THEN CAST(verified_at AS INTEGER) ELSE NULL END AS verified_at,
+                revoked_by
+           FROM subject_verifications
+          WHERE record_kind = 'assurance_evidence' AND revoked_at IS NULL
+          ORDER BY created_at, id`
       )
       .all();
   const apply = (
@@ -167,7 +168,9 @@ describe('assurance of an imported account that exists', () => {
   const revokeAll = () =>
     db
       .prepare(
-        `UPDATE assurance_evidence SET revoked_at = 9, revoked_by = 'admin:a' WHERE revoked_at IS NULL`
+        `UPDATE subject_verifications
+            SET revoked_at = 9, revoked_by = 'admin:a'
+          WHERE record_kind = 'assurance_evidence' AND revoked_at IS NULL`
       )
       .run();
 
@@ -235,7 +238,13 @@ describe('assurance of an imported account that exists', () => {
     expect(await apply({ ial: 'IAL2', verifiedAt: 5_000 }, 'job-1')).toBe('unchanged');
 
     expect(active()).toEqual([]);
-    expect(db.prepare(`SELECT count(*) AS n FROM assurance_evidence`).get()).toEqual({ n: 1 });
+    expect(
+      db
+        .prepare(
+          `SELECT count(*) AS n FROM subject_verifications WHERE record_kind = 'assurance_evidence'`
+        )
+        .get()
+    ).toEqual({ n: 1 });
   });
 
   it('names the evidence by its content alone: another job with the same content brings back nothing either', async () => {
@@ -278,21 +287,27 @@ describe('assurance of an imported account that exists', () => {
     revokeAll();
     expect(await apply({ ial: 'IAL3', verifiedAt: null }, 'job-a', 7_000)).toBe('unchanged');
     expect(active()).toEqual([]);
-    expect(db.prepare(`SELECT count(*) AS n FROM assurance_evidence`).get()).toEqual({ n: 2 });
+    expect(
+      db
+        .prepare(
+          `SELECT count(*) AS n FROM subject_verifications WHERE record_kind = 'assurance_evidence'`
+        )
+        .get()
+    ).toEqual({ n: 2 });
   });
 
   it('does not let revoking the evidence of another source make a retried date-less row record anew', async () => {
     db.exec(
-      `INSERT INTO assurance_evidence (
-         id, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
+      `INSERT INTO subject_verifications (
+         id, record_kind, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
          assurance_level, verified_at, created_at, updated_at
-       ) VALUES ('admin-0', 'tenant-a', 'subject-a', 'admin_attestation', 'admin:a',
-                 'nist_800_63', 'IAL3', 1000, 1, 1)`
+       ) VALUES ('admin-0', 'assurance_evidence', 'tenant-a', 'subject-a', 'admin_attestation', 'admin:a',
+                 'nist_800_63', 'IAL3', '1000', 1, 1)`
     );
 
     expect(await apply({ ial: 'IAL3', verifiedAt: null }, 'job-a', 7_000)).toBe('recorded');
     db.prepare(
-      `UPDATE assurance_evidence SET revoked_at = 9, revoked_by = 'admin:a' WHERE id = 'admin-0'`
+      `UPDATE subject_verifications SET revoked_at = 9, revoked_by = 'admin:a' WHERE id = 'admin-0' AND record_kind = 'assurance_evidence'`
     ).run();
     expect(await apply({ ial: 'IAL3', verifiedAt: null }, 'job-a', 7_000)).toBe('unchanged');
     revokeAll();
@@ -306,11 +321,11 @@ describe('assurance of an imported account that exists', () => {
 
   it('never touches evidence of another source', async () => {
     db.exec(
-      `INSERT INTO assurance_evidence (
-         id, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
+      `INSERT INTO subject_verifications (
+         id, record_kind, tenant_id, subject_id, evidence_type, issuer_ref, assurance_framework,
          assurance_level, verified_at, created_at, updated_at
-       ) VALUES ('admin-1', 'tenant-a', 'subject-a', 'admin_attestation', 'admin:a',
-                 'nist_800_63', 'IAL3', 1000, 1, 1)`
+       ) VALUES ('admin-1', 'assurance_evidence', 'tenant-a', 'subject-a', 'admin_attestation', 'admin:a',
+                 'nist_800_63', 'IAL3', '1000', 1, 1)`
     );
 
     await apply({ ial: 'IAL2', verifiedAt: 5_000 });
@@ -336,12 +351,9 @@ describe('custom attributes named like the assurance columns', () => {
 
   beforeEach(() => {
     db = new DatabaseSync(':memory:');
-    db.exec(
-      readRenderedMigrationSql(
-        resolve(REPO_ROOT, 'migrations/core/d1'),
-        '001_0_5_0_core_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      db.exec(sql);
+    }
     adapter = sqliteAdapter(db);
   });
   afterEach(() => db.close());

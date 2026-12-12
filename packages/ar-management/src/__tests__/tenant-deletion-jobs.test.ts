@@ -322,7 +322,7 @@ describe('tenant deletion jobs', () => {
       [JSON.stringify({ stage: 'lookup_disabled' }), expect.any(Number), 'job-1', 'operator-tenant']
     );
     expect(mockControlAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE tenant_database_active_pointers'),
+      expect.stringContaining("SET pointer_status = 'disabled'"),
       [expect.any(String), 'job-1', expect.any(String), 'target-tenant']
     );
     expect(mockPurgeTenantAuthoritativeShards).toHaveBeenCalledWith(
@@ -340,7 +340,7 @@ describe('tenant deletion jobs', () => {
       ['target-tenant']
     );
     expect(mockControlTx.execute).toHaveBeenCalledWith(
-      'DELETE FROM login_ui_themes WHERE tenant_id = ?',
+      'DELETE FROM settings_documents WHERE tenant_id = ?',
       ['target-tenant']
     );
     expect(mockControlTx.execute).not.toHaveBeenCalledWith(
@@ -348,7 +348,7 @@ describe('tenant deletion jobs', () => {
       expect.any(Array)
     );
     expect(mockControlTx.execute).not.toHaveBeenCalledWith(
-      'DELETE FROM tenant_runtime_cache_generations WHERE tenant_id = ?',
+      'DELETE FROM admin_coordination_state WHERE tenant_id = ?',
       expect.any(Array)
     );
     expect(mockControlTx.execute).toHaveBeenCalledWith(
@@ -359,10 +359,6 @@ describe('tenant deletion jobs', () => {
     expect(mockControlAdapter.execute).toHaveBeenCalledWith(
       'DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?)',
       ['target-tenant', 'job-1']
-    );
-    expect(mockControlTx.execute).toHaveBeenCalledWith(
-      'DELETE FROM tenant_settings_documents WHERE tenant_id = ?',
-      ['target-tenant']
     );
     // Admin's removed business table must never be targeted; an engine sentinel may exist instead.
     for (const execute of [mockControlTx.execute, mockControlAdapter.execute]) {
@@ -1167,11 +1163,11 @@ describe('tenant deletion jobs', () => {
 
     // In DB_ADMIN, where the scheduled admin job run claims it.
     expect(mockAdapter.execute).not.toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO admin_jobs'),
+      expect.stringContaining('INSERT INTO admin_jobs'),
       expect.anything()
     );
     expect(mockControlAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO admin_jobs'),
+      expect.stringContaining('INSERT INTO admin_jobs'),
       expect.arrayContaining([
         expect.any(String),
         'target-tenant',
@@ -1348,7 +1344,7 @@ describe('tenant deletion jobs', () => {
       ]);
       mockAdapter.queryOne.mockResolvedValue(null);
       mockControlAdapter.queryOne.mockImplementation(async (sql: string) =>
-        sql.includes('tenant_runtime_cache_generations')
+        sql.includes('admin_coordination_state')
           ? {
               tenant_id: 'target-tenant',
               cache_namespace: 'runtime_registry',
@@ -1405,7 +1401,7 @@ describe('tenant deletion jobs', () => {
 
       expect(
         mockControlAdapter.queryOne.mock.calls.some((call) =>
-          String(call[0]).includes('tenant_runtime_cache_generations')
+          String(call[0]).includes('admin_coordination_state')
         )
       ).toBe(false);
     });
@@ -1428,7 +1424,7 @@ describe('tenant deletion jobs', () => {
       ]);
       mockAdapter.queryOne.mockResolvedValue(null);
       mockControlAdapter.queryOne.mockImplementation(async (sql: string) =>
-        sql.includes('tenant_runtime_cache_generations') && options.route
+        sql.includes('admin_coordination_state') && options.route
           ? {
               tenant_id: 'target-tenant',
               cache_namespace: 'runtime_registry',
@@ -1458,7 +1454,7 @@ describe('tenant deletion jobs', () => {
     /** Order of the first "deleting" pointer write and the first publish. */
     function order() {
       const deleting = mockControlAdapter.execute.mock.calls.findIndex((call) =>
-        String(call[0]).includes('tenant_database_active_pointers')
+        String(call[0]).includes("pointer_status = 'disabled'")
       );
       const deletingAt =
         deleting < 0 ? Infinity : mockControlAdapter.execute.mock.invocationCallOrder[deleting];
@@ -1499,7 +1495,7 @@ describe('tenant deletion jobs', () => {
       await processPendingTenantDeletionJobs(controlEnvironment(), logger);
       expect(
         mockControlAdapter.queryOne.mock.calls.some((call) =>
-          String(call[0]).includes('tenant_runtime_cache_generations')
+          String(call[0]).includes('admin_coordination_state')
         )
       ).toBe(false);
     });

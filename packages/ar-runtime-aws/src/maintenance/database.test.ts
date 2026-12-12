@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readdir, readFile } from 'node:fs/promises';
+import { ADMIN_RUNTIME_PERMISSION_MANIFEST } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import {
   ADMIN_RUNTIME_TABLES,
   ADMIN_RUNTIME_VIEWS,
@@ -385,7 +386,13 @@ describe('optional admin database family', () => {
       'admin',
       new URL('../../../../', import.meta.url)
     );
-    expect(schema.files).toEqual(['001_admin_identity.sql']);
+    expect(schema.files).toEqual([
+      '001_admin_identity.sql',
+      '002_consolidate_snapshot_boundaries.sql',
+      '003_consolidate_tenant_backup_control_plane.sql',
+      '004_consolidate_mapping_federation_vault.sql',
+      '005_consolidate_admin_schema.sql',
+    ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(schema.sql).toContain('CREATE TABLE admin_users');
     expect(schema.sql).not.toMatch(/CREATE\s+(?:OR\s+REPLACE\s+)?(?:TRIGGER|FUNCTION)|plpgsql/iu);
@@ -541,21 +548,22 @@ describe('optional admin database family', () => {
   });
 
   describe('admin runtime role', () => {
-    const SELECT_ALL =
-      'GRANT SELECT ON TABLE "admin_users", "admin_roles", "admin_role_assignments", "admin_passkeys", "admin_sessions", "admin_ip_allowlist", "admin_groups", "admin_group_members", "admin_group_role_grants", "admin_notices", "admin_notice_dismissals", "admin_onboarding_progress", "admin_effective_role_assignments" TO "test_admin_runtime"';
+    const runtimeTablesSql = ADMIN_RUNTIME_TABLES.map((name) => `"${name}"`).join(', ');
+    const runtimeViewsSql = ADMIN_RUNTIME_VIEWS.map((name) => `"${name}"`).join(', ');
+    const SELECT_ALL = `GRANT SELECT ON TABLE ${runtimeTablesSql}, ${runtimeViewsSql} TO "test_admin_runtime"`;
     const READ_ONLY = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
       SELECT_ALL,
       'GRANT INSERT, DELETE ON TABLE "admin_sessions" TO "test_admin_runtime"',
       'GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO "test_admin_runtime"',
-      'GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_passkeys" TO "test_admin_runtime"',
+      'GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_credentials" TO "test_admin_runtime"',
     ];
     const READ_WRITE = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
-      'GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE "admin_users", "admin_roles", "admin_role_assignments", "admin_passkeys", "admin_sessions", "admin_ip_allowlist", "admin_groups", "admin_group_members", "admin_group_role_grants", "admin_notices", "admin_notice_dismissals", "admin_onboarding_progress" TO "test_admin_runtime"',
-      'GRANT SELECT ON TABLE "admin_effective_role_assignments" TO "test_admin_runtime"',
+      `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE ${runtimeTablesSql} TO "test_admin_runtime"`,
+      `GRANT SELECT ON TABLE ${runtimeViewsSql} TO "test_admin_runtime"`,
     ];
     const run = async (
       options: Parameters<typeof masterOf>[0] = {},
@@ -579,6 +587,11 @@ describe('optional admin database family', () => {
     const grantsOf = (admin: string[]) => admin.slice(admin.lastIndexOf('BEGIN') + 1, -1);
 
     it('emits the exact statements of each profile', () => {
+      expect(ADMIN_RUNTIME_TABLES).toHaveLength(74);
+      expect(ADMIN_RUNTIME_TABLES).toContain('admin_credentials');
+      expect(ADMIN_RUNTIME_TABLES).not.toContain('admin_passkeys');
+      expect(ADMIN_RUNTIME_TABLES).not.toContain('admin_notice_dismissals');
+      expect(ADMIN_RUNTIME_TABLES).not.toContain('migration_metadata');
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_only')).toEqual(READ_ONLY);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
       for (const sql of [...READ_ONLY, ...READ_WRITE])
@@ -661,17 +674,28 @@ describe('optional admin database family', () => {
     });
     it('covers every table and view the admin migrations create', async () => {
       const directory = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
-      const created = new Set<string>();
-      for (const file of (await readdir(directory)).filter((name) => name.endsWith('.sql'))) {
-        const sql = await readFile(new URL(file, directory), 'utf8');
+      const live = new Set<string>();
+      for (const file of (await readdir(directory))
+        .filter((name) => name.endsWith('.sql'))
+        .sort()) {
+        const sql = (await readFile(new URL(file, directory), 'utf8')).replace(/--[^\r\n]*/gu, '');
         for (const match of sql.matchAll(
-          /CREATE\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([a-z_][a-z0-9_]*)"?/giu
-        ))
-          created.add(`${match[1].toUpperCase()} ${match[2]}`);
+          /\b(?:(CREATE)\s+(?:OR\s+REPLACE\s+)?(?:MATERIALIZED\s+)?(TABLE|VIEW)\s+(?:IF\s+NOT\s+EXISTS\s+)?|(DROP)\s+(?:MATERIALIZED\s+)?(TABLE|VIEW)\s+(?:IF\s+EXISTS\s+)?)(?:"?public"?\.)?"?([a-z_][a-z0-9_]*)"?/giu
+        )) {
+          const action = (match[1] ?? match[3]).toUpperCase();
+          const kind = (match[2] ?? match[4]).toUpperCase();
+          const name = match[5];
+          if (action === 'DROP') {
+            live.delete(`${kind} ${name}`);
+          } else {
+            live.add(`${kind} ${name}`);
+          }
+        }
       }
-      expect([...created].sort()).toEqual(
+      expect([...live].sort()).toEqual(
         [
           ...ADMIN_RUNTIME_TABLES.map((name) => `TABLE ${name}`),
+          ...ADMIN_RUNTIME_PERMISSION_MANIFEST.migrationTables.map((name) => `TABLE ${name}`),
           ...ADMIN_RUNTIME_VIEWS.map((name) => `VIEW ${name}`),
         ].sort()
       );

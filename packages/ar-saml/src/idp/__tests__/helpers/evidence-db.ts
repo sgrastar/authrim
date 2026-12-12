@@ -3,7 +3,7 @@
  * person and their assurance evidence, so an IAL read runs the production query against the
  * production columns. Counts the reads of the evidence table.
  */
-import { readMigrationSource } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 
 type SqlValue = string | number | null;
@@ -87,8 +87,8 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
     DatabaseSync: new (path: string) => SqliteDatabase;
   };
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql', '011_saml_sp_release_consent.sql']) {
-    db.exec(renderForSqlite(readMigrationSource(MIGRATIONS, file)));
+  for (const sql of readCurrentStreamSql(MIGRATIONS)) {
+    db.exec(sql);
   }
   let reads = 0;
   let evidenceError: Error | null = null;
@@ -121,7 +121,7 @@ export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<
   ).run(`subject:${userId}`, EVIDENCE_TENANT);
   db.prepare(
     `INSERT INTO identity_accounts
-       (id, tenant_id, account_type, legacy_user_id, primary_subject_id, created_at, updated_at)
+       (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
      VALUES (?, ?, 'user', ?, ?, 1, 1)`
   ).run(`account:${userId}`, EVIDENCE_TENANT, userId, `subject:${userId}`);
 

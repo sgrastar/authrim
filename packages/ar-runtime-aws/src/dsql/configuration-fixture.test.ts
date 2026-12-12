@@ -16,18 +16,18 @@ describe('encrypted portable configuration fixture', () => {
     fixtures.push(fixture);
     expect(fixture.trustedReceiptDigest).toMatch(/^[a-f0-9]{64}$/u);
     expect(fixture.expectedRows).toMatchObject({
-      'core.identity_providers': 2,
+      'core.external_identity_providers': 2,
       'core.flows': 2,
       'core.flow_versions': 2,
       'core.flow_assignments': 3,
-      'core.users_core': 0,
+      'core.identity_accounts': 0,
     });
     const read = async (id: string): Promise<PortableSqliteRow> => {
       const next = await fixture.backup.dataset(id).readNextRow(null);
       if (!next) throw new Error('missing_fixture_row');
       return JSON.parse(next.rowJson) as PortableSqliteRow;
     };
-    const sp = await read('core.identity_providers');
+    const sp = await read('core.external_identity_providers');
     const flow = await read('core.flows');
     const version = await read('core.flow_versions');
     expect(sp.enabled).toEqual(['integer', '1']);

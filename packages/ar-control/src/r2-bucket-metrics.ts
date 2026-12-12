@@ -35,18 +35,28 @@ const RETENTION_BY_BINDING: Record<ControlR2BucketBinding, string> = {
   SENSITIVE_DETAILS: 'Object-catalog and policy managed',
 };
 
+interface StoredMetricPayload {
+  ownerWorker?: string;
+  objectCount: number;
+  totalBytes: number;
+  oldestObjectAt: number | null;
+  encryptionMethods: Record<string, number>;
+  retentionOverdueObjects: number | null;
+  retentionPolicy: string;
+  scanComplete: boolean;
+  measuredAt: number;
+  reportedAt: number;
+}
+
 interface StoredMetricRow {
-  binding: string;
-  owner_worker: string;
-  object_count: number;
-  total_bytes: number;
-  oldest_object_at: number | null;
-  encryption_methods_json: string;
-  retention_overdue_objects: number | null;
-  retention_policy: string;
-  scan_complete: number;
-  measured_at: number;
-  reported_at: number;
+  logical_id: string;
+  latest_metrics_json: string | null;
+}
+
+const STORAGE_SCAN_NAMESPACE = 'storage_metric_scan';
+
+function storageMetricResourceId(environmentId: string, binding: ControlR2BucketBinding): string {
+  return `storage_metric:${environmentId}:${binding}`;
 }
 
 interface ScanAccumulator extends Omit<ControlR2BucketMetric, 'scanComplete' | 'measuredAt'> {
@@ -158,41 +168,41 @@ async function storeMetrics(
   reportedAt: number
 ): Promise<void> {
   await database.batch(
-    metrics.map((metric) =>
-      database
+    metrics.map((metric) => {
+      const payload: StoredMetricPayload = {
+        ownerWorker: owner,
+        objectCount: metric.objectCount,
+        totalBytes: metric.totalBytes,
+        oldestObjectAt: metric.oldestObjectAt,
+        encryptionMethods: metric.encryptionMethods,
+        retentionOverdueObjects: metric.retentionOverdueObjects,
+        retentionPolicy: metric.retentionPolicy,
+        scanComplete: metric.scanComplete,
+        measuredAt: metric.measuredAt,
+        reportedAt,
+      };
+      return database
         .prepare(
-          `INSERT INTO control_r2_bucket_metric_reports (
-             environment_id, binding, owner_worker, object_count, total_bytes,
-             oldest_object_at, encryption_methods_json, retention_overdue_objects,
-             retention_policy, scan_complete, measured_at, reported_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(environment_id, binding) DO UPDATE SET
-             owner_worker = excluded.owner_worker,
-             object_count = excluded.object_count,
-             total_bytes = excluded.total_bytes,
-             oldest_object_at = excluded.oldest_object_at,
-             encryption_methods_json = excluded.encryption_methods_json,
-             retention_overdue_objects = excluded.retention_overdue_objects,
-             retention_policy = excluded.retention_policy,
-             scan_complete = excluded.scan_complete,
-             measured_at = excluded.measured_at,
-             reported_at = excluded.reported_at`
+          `INSERT INTO control_resources (
+             resource_id, environment_id, resource_class, resource_kind,
+             logical_id, binding_name, deterministic_name, provisioning_state,
+             latest_metrics_json, created_at, updated_at
+           ) VALUES (?, ?, 'platform_storage', 'object_storage', ?, ?, ?, 'active', ?, ?, ?)
+           ON CONFLICT(resource_id) DO UPDATE SET
+             latest_metrics_json = excluded.latest_metrics_json,
+             updated_at = excluded.updated_at`
         )
         .bind(
+          storageMetricResourceId(environmentId, metric.binding),
           environmentId,
           metric.binding,
-          owner,
-          metric.objectCount,
-          metric.totalBytes,
-          metric.oldestObjectAt,
-          JSON.stringify(metric.encryptionMethods),
-          metric.retentionOverdueObjects,
-          metric.retentionPolicy,
-          metric.scanComplete ? 1 : 0,
-          metric.measuredAt,
+          metric.binding,
+          metric.binding,
+          JSON.stringify(payload),
+          reportedAt,
           reportedAt
-        )
-    )
+        );
+    })
   );
 }
 
@@ -208,20 +218,51 @@ export async function reportR2BucketMetrics(
   return getR2BucketMetricInventory(database, environmentId, nowMs);
 }
 
-function decodeMethods(raw: string): Record<string, number> {
+function decodeMethods(raw: unknown): Record<string, number> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>).filter(
+      ([method, count]) =>
+        SAFE_METHOD.test(method) &&
+        typeof count === 'number' &&
+        Number.isSafeInteger(count) &&
+        count >= 0
+    )
+  ) as Record<string, number>;
+}
+
+function decodeStoredMetricPayload(raw: string | null): StoredMetricPayload | null {
+  if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
-    return Object.fromEntries(
-      Object.entries(parsed).filter(
-        ([method, count]) =>
-          SAFE_METHOD.test(method) &&
-          typeof count === 'number' &&
-          Number.isSafeInteger(count) &&
-          count >= 0
-      )
-    ) as Record<string, number>;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      typeof parsed.objectCount !== 'number' ||
+      typeof parsed.totalBytes !== 'number' ||
+      typeof parsed.retentionPolicy !== 'string' ||
+      typeof parsed.scanComplete !== 'boolean' ||
+      typeof parsed.measuredAt !== 'number' ||
+      typeof parsed.reportedAt !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      ownerWorker: typeof parsed.ownerWorker === 'string' ? parsed.ownerWorker : undefined,
+      objectCount: parsed.objectCount,
+      totalBytes: parsed.totalBytes,
+      oldestObjectAt: typeof parsed.oldestObjectAt === 'number' ? parsed.oldestObjectAt : null,
+      encryptionMethods: decodeMethods(parsed.encryptionMethods),
+      retentionOverdueObjects:
+        typeof parsed.retentionOverdueObjects === 'number' ? parsed.retentionOverdueObjects : null,
+      retentionPolicy: parsed.retentionPolicy,
+      scanComplete: parsed.scanComplete,
+      measuredAt: parsed.measuredAt,
+      reportedAt: parsed.reportedAt,
+    };
   } catch {
-    return {};
+    return null;
   }
 }
 
@@ -232,15 +273,17 @@ export async function getR2BucketMetricInventory(
 ): Promise<ControlR2BucketMetricInventory> {
   const result = await database
     .prepare(
-      `SELECT binding, owner_worker, object_count, total_bytes, oldest_object_at,
-              encryption_methods_json, retention_overdue_objects, retention_policy,
-              scan_complete, measured_at, reported_at
-         FROM control_r2_bucket_metric_reports
-        WHERE environment_id = ?`
+      `SELECT logical_id, latest_metrics_json
+         FROM control_resources
+        WHERE environment_id = ? AND resource_class = 'platform_storage'`
     )
     .bind(environmentId)
     .all<StoredMetricRow>();
-  const byBinding = new Map(result.results.map((row) => [row.binding, row]));
+  const byBinding = new Map<string, StoredMetricPayload>();
+  for (const row of result.results) {
+    const decoded = decodeStoredMetricPayload(row.latest_metrics_json);
+    if (decoded) byBinding.set(row.logical_id, decoded);
+  }
   return {
     metrics: CONTROL_R2_BUCKET_BINDINGS.map((binding) => {
       const row = byBinding.get(binding);
@@ -261,21 +304,21 @@ export async function getR2BucketMetricInventory(
           measuredAt: 0,
         };
       }
-      const stale = nowMs - row.reported_at > STALE_AFTER_MS;
+      const stale = nowMs - row.reportedAt > STALE_AFTER_MS;
       return {
         binding,
         ownerWorker: OWNER_BY_BINDING[binding],
         availability: stale ? ('stale' as const) : ('current' as const),
         unavailableReason: stale ? 'metric_report_stale' : null,
-        reportedAt: row.reported_at,
-        objectCount: row.object_count,
-        totalBytes: row.total_bytes,
-        oldestObjectAt: row.oldest_object_at,
-        encryptionMethods: decodeMethods(row.encryption_methods_json),
-        retentionOverdueObjects: row.retention_overdue_objects,
-        retentionPolicy: row.retention_policy,
-        scanComplete: row.scan_complete === 1,
-        measuredAt: row.measured_at,
+        reportedAt: row.reportedAt,
+        objectCount: row.objectCount,
+        totalBytes: row.totalBytes,
+        oldestObjectAt: row.oldestObjectAt,
+        encryptionMethods: row.encryptionMethods,
+        retentionOverdueObjects: row.retentionOverdueObjects,
+        retentionPolicy: row.retentionPolicy,
+        scanComplete: row.scanComplete,
+        measuredAt: row.measuredAt,
       };
     }),
     generatedAt: nowMs,
@@ -289,19 +332,23 @@ export async function scanControlR2BucketMetrics(
   const environmentId = env.AUTHRIM_ENVIRONMENT_NAME;
   if (!environmentId || !env.MIGRATION_RELEASES) return;
   const state = await env.CONTROL_DB.prepare(
-    `SELECT accumulator_json FROM control_r2_metric_scan_state
-      WHERE environment_id = ? AND binding = 'MIGRATION_RELEASES'`
+    `SELECT value_json FROM control_coordination_state
+      WHERE scope_id = ? AND namespace = ? AND state_key = 'MIGRATION_RELEASES'`
   )
-    .bind(environmentId)
-    .first<{ accumulator_json: string }>();
+    .bind(environmentId, STORAGE_SCAN_NAMESPACE)
+    .first<{ value_json: string | null }>();
   if (!state) {
     const previous = await env.CONTROL_DB.prepare(
-      `SELECT scan_complete, reported_at FROM control_r2_bucket_metric_reports
-        WHERE environment_id = ? AND binding = 'MIGRATION_RELEASES'`
+      `SELECT latest_metrics_json FROM control_resources
+        WHERE resource_id = ? AND environment_id = ? AND resource_class = 'platform_storage'`
     )
-      .bind(environmentId)
-      .first<{ scan_complete: number; reported_at: number }>();
-    if (previous?.scan_complete === 1 && nowMs - previous.reported_at < COMPLETE_SCAN_INTERVAL_MS) {
+      .bind(storageMetricResourceId(environmentId, 'MIGRATION_RELEASES'), environmentId)
+      .first<{ latest_metrics_json: string | null }>();
+    const decodedPrevious = decodeStoredMetricPayload(previous?.latest_metrics_json ?? null);
+    if (
+      decodedPrevious?.scanComplete === true &&
+      nowMs - decodedPrevious.reportedAt < COMPLETE_SCAN_INTERVAL_MS
+    ) {
       return;
     }
   }
@@ -315,9 +362,9 @@ export async function scanControlR2BucketMetrics(
     retentionPolicy: RETENTION_BY_BINDING.MIGRATION_RELEASES,
     cursor: null,
   };
-  if (state) {
+  if (state?.value_json) {
     try {
-      accumulator = JSON.parse(state.accumulator_json) as ScanAccumulator;
+      accumulator = JSON.parse(state.value_json) as ScanAccumulator;
     } catch {
       // Restart a corrupt, internal-only accumulator without exposing its contents.
     }
@@ -352,19 +399,21 @@ export async function scanControlR2BucketMetrics(
   await storeMetrics(env.CONTROL_DB, environmentId, 'ar-control', [metric], nowMs);
   if (listed.truncated) {
     await env.CONTROL_DB.prepare(
-      `INSERT INTO control_r2_metric_scan_state (environment_id, binding, accumulator_json, updated_at)
-       VALUES (?, 'MIGRATION_RELEASES', ?, ?)
-       ON CONFLICT(environment_id, binding) DO UPDATE SET
-         accumulator_json = excluded.accumulator_json, updated_at = excluded.updated_at`
+      `INSERT INTO control_coordination_state (
+         scope_id, namespace, state_key, value_json, updated_at
+       ) VALUES (?, ?, 'MIGRATION_RELEASES', ?, ?)
+       ON CONFLICT(scope_id, namespace, state_key) DO UPDATE SET
+         value_json = excluded.value_json,
+         updated_at = excluded.updated_at`
     )
-      .bind(environmentId, JSON.stringify(accumulator), nowMs)
+      .bind(environmentId, STORAGE_SCAN_NAMESPACE, JSON.stringify(accumulator), nowMs)
       .run();
   } else {
     await env.CONTROL_DB.prepare(
-      `DELETE FROM control_r2_metric_scan_state
-        WHERE environment_id = ? AND binding = 'MIGRATION_RELEASES'`
+      `DELETE FROM control_coordination_state
+        WHERE scope_id = ? AND namespace = ? AND state_key = 'MIGRATION_RELEASES'`
     )
-      .bind(environmentId)
+      .bind(environmentId, STORAGE_SCAN_NAMESPACE)
       .run();
   }
 }

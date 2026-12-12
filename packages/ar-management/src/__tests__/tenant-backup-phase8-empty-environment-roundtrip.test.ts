@@ -1,6 +1,6 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -85,48 +85,9 @@ function renderSqliteMigration(sql: string): string {
 function freshDatabase(family: Family) {
   const database = new DatabaseSync(':memory:');
   const directory = `${root}migrations/${family}/d1`;
-  // The 0.5.0 baseline, and the later admin tables the backup registry requires.
-  for (const file of [
-    `001_0_5_0_${family}_baseline.sql`,
-    ...(family === 'core' ? ['012_oauth_client_enabled.sql'] : []),
-    ...(family === 'admin'
-      ? [
-          '009_login_ui_themes.sql',
-          '012_admin_groups.sql',
-          '013_authentication_method_profiles.sql',
-          '014_session_profiles.sql',
-          '015_platform_profiles.sql',
-          '017_mapped_identifier_values.sql',
-          '018_drop_persistent_identifier_profiles.sql',
-          '019_mapped_identifier_values_account_binding.sql',
-          '020_identifier_source_values.sql',
-          '021_mapping_transform_step_target.sql',
-          '022_mapped_identifier_exceptions.sql',
-          '023_mapping_rule_graph.sql',
-          '026_platform_launchers.sql',
-          '029_drop_logging_key_registry.sql',
-        ]
-      : []),
-    ...(family === 'core'
-      ? [
-          '007_account_registration_pending.sql',
-          '009_consent_policies_removed.sql',
-          '011_saml_sp_release_consent.sql',
-          '014_shared_launcher_states.sql',
-          '015_end_user_groups.sql',
-          '016_invitation_group.sql',
-          '017_service_group_scim_membership_inputs.sql',
-          '018_remove_organizations.sql',
-          '019_dynamic_publication_unknown_groups.sql',
-          '020_relationship_userset_relation.sql',
-          '021_check_resource_registry.sql',
-        ]
-      : []),
-    ...(family === 'pii'
-      ? ['003_screen_responses.sql', '004_account_pii_erasure_markers.sql']
-      : []),
-  ])
-    database.exec(renderSqliteMigration(readMigrationSource(directory, file)));
+  for (const sql of readCurrentStreamSql(directory)) {
+    database.exec(renderSqliteMigration(sql));
+  }
   database.exec('PRAGMA foreign_keys = ON');
   return database;
 }
@@ -250,7 +211,9 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
   // budget as the other real-SQL cases; assertions and the global timeout stay unchanged.
   it('roundtrips failure aggregates selected by last_at with their complete cumulative count', async () => {
     const planned = await phase8Plan();
-    const entry = planned.find(({ dataset }) => dataset.id === 'admin.identity_mapping_failures');
+    const entry = planned.find(
+      ({ dataset }) => dataset.id === 'admin.identity_mapping_reviews.history'
+    );
     if (!entry) throw new Error('mapping_failure_dataset_missing');
     const source = freshDatabase('admin');
     const target = freshDatabase('admin');
@@ -264,22 +227,31 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
       logs: { audit: false, other: true, sensitive: false, period: 7 as const },
     };
     try {
-      const insert = source.prepare(`INSERT INTO identity_mapping_failures
-        (id,tenant_id,client_id,code,tier,set_id,first_at,last_at,count)
-        VALUES (?,?,?,'set_missing',NULL,NULL,1,?,?)`);
+      const insert = source.prepare(`INSERT INTO identity_mapping_reviews
+        (tenant_id,item_kind,id,client_id,failure_code,mapping_tier,mapping_set_id,first_at,last_at,occurrence_count,created_at,updated_at)
+        VALUES (?,'failure_aggregate',?,?,'set_missing',NULL,NULL,1,?,?,1,?)`);
       for (const [id, lastAt, count] of [
         ['a', lower - 1, 99],
         ['b', lower, 12345],
         ['c', boundaryUnixMs, 54321],
         ['d', boundaryUnixMs + 1, 12],
       ] as const)
-        insert.run(id.repeat(64), 'tenant-a', `client-${id}`, lastAt, count);
-      insert.run('e'.repeat(64), 'tenant-b', 'other-tenant-client', boundaryUnixMs, 999);
+        insert.run('tenant-a', id.repeat(64), `client-${id}`, lastAt, count, lastAt);
+      insert.run(
+        'tenant-b',
+        'e'.repeat(64),
+        'other-tenant-client',
+        boundaryUnixMs,
+        999,
+        boundaryUnixMs
+      );
       applySnapshot(source, [entry]);
       // The export uses T0 even when this mutable tuple is incremented after capture.
       source
-        .prepare('UPDATE identity_mapping_failures SET count=count+1,last_at=? WHERE id=?')
-        .run(boundaryUnixMs + 2, 'b'.repeat(64));
+        .prepare(
+          "UPDATE identity_mapping_reviews SET occurrence_count=occurrence_count+1,last_at=?,updated_at=? WHERE tenant_id='tenant-a' AND item_kind='failure_aggregate' AND id=?"
+        )
+        .run(boundaryUnixMs + 2, boundaryUnixMs + 2, 'b'.repeat(64));
       const filter = createPhase8TenantBackupRowFilter();
       const selectedRows: string[] = [];
       for (const other of [false, true]) {
@@ -290,7 +262,7 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         expect(datasets.some(({ id }) => id === entry.dataset.id)).toBe(other);
         if (!other) continue;
         const rows = source
-          .prepare(sqliteSnapshotPageQuery(entry.capture, 'json'))
+          .prepare(sqliteSnapshotPageQuery(entry.capture, 'json', entry.partitions))
           .all('phase8-snapshot', 'tenant-a', '', 100) as Array<{ row_json: string | null }>;
         for (const { row_json: rowJson } of rows) {
           if (
@@ -332,15 +304,21 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
       }
       expect(
         target
-          .prepare('SELECT id,first_at,last_at,count FROM identity_mapping_failures ORDER BY id')
+          .prepare(
+            "SELECT id,first_at,last_at,occurrence_count FROM identity_mapping_reviews WHERE item_kind='failure_aggregate' ORDER BY id"
+          )
           .all()
       ).toEqual([
-        { id: 'b'.repeat(64), first_at: 1, last_at: lower, count: 12345 },
-        { id: 'c'.repeat(64), first_at: 1, last_at: boundaryUnixMs, count: 54321 },
+        { id: 'b'.repeat(64), first_at: 1, last_at: lower, occurrence_count: 12345 },
+        { id: 'c'.repeat(64), first_at: 1, last_at: boundaryUnixMs, occurrence_count: 54321 },
       ]);
       expect(
-        source.prepare('SELECT count FROM identity_mapping_failures WHERE id=?').get('b'.repeat(64))
-      ).toEqual({ count: 12346 });
+        source
+          .prepare(
+            "SELECT occurrence_count FROM identity_mapping_reviews WHERE tenant_id='tenant-a' AND item_kind='failure_aggregate' AND id=?"
+          )
+          .get('b'.repeat(64))
+      ).toEqual({ occurrence_count: 12346 });
     } finally {
       source.close();
       target.close();
@@ -353,7 +331,7 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
     const pii = freshDatabase('pii');
     const admin = freshDatabase('admin');
     try {
-      coreB.exec('PRAGMA foreign_keys = OFF; DROP TABLE users_core; PRAGMA foreign_keys = ON');
+      coreB.exec('PRAGMA foreign_keys = OFF; DROP TABLE passkeys; PRAGMA foreign_keys = ON');
       await expect(
         planPhase8InstalledSqliteResources(
           [
@@ -398,28 +376,28 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         VALUES('tenant-a','TENANTA','${sourceTenantKey}','Tenant A',1,1);
         INSERT INTO oauth_clients(tenant_id,client_id,client_name,redirect_uris,grant_types,response_types,enabled,created_at,updated_at)
         VALUES('tenant-a','draft-client','Draft','[]','["authorization_code"]','["code"]',0,1,1);
-        INSERT INTO users_core(
-          id,tenant_id,email_verified,password_hash,is_active,user_type,pii_partition,pii_status,
-          created_at,updated_at,status,lifecycle_state
-        ) VALUES('user-a','tenant-a',1,'${sourceUserPasswordHash}',1,'end_user','default','active',1,1,'active','active');
         INSERT INTO identity_subjects(
           id,tenant_id,subject_type,lifecycle_state,display_label,created_at,updated_at
         ) VALUES('subject-a','tenant-a','human','active','User A',1,1);
         INSERT INTO identity_accounts(
-          id,tenant_id,account_type,lifecycle_state,primary_subject_id,created_at,updated_at
-        ) VALUES('account-a','tenant-a','human','active','subject-a',1,1);
+          id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,email_verified,
+          password_hash,created_at,updated_at
+        ) VALUES('account-a','tenant-a','human','active','user-a','subject-a',1,'${sourceUserPasswordHash}',1,1);
         INSERT INTO totp_credentials(
           id,tenant_id,user_id,secret_encrypted,secret_key_version,status,created_at
         ) VALUES('totp-a','tenant-a','user-a','${totp.encrypted}',3,'active',1);
       `);
       source.pii.exec(`
-        INSERT INTO users_pii(id,tenant_id,pii_class,email,created_at,updated_at)
-        VALUES('user-a','tenant-a','IDENTITY_CORE','user@example.test',1,1);
+        INSERT INTO account_pii_records(
+          tenant_id,account_id,user_id,subject_id,lifecycle_state,email,version,created_at,updated_at
+        ) VALUES(
+          'tenant-a','account-a','user-a','subject-a','active','user@example.test',1,1,1
+        );
         INSERT INTO linked_identities(
-          id,tenant_id,user_id,provider_id,provider_user_id,linked_at,email_verified,
+          id,tenant_id,account_id,user_id,provider_id,provider_user_id,linked_at,email_verified,
           access_token_encrypted,refresh_token_encrypted,provisioning_state
         ) VALUES(
-          'link-a','tenant-a','user-a','provider-a','provider-user-a',1,1,
+          'link-a','tenant-a','account-a','user-a','provider-a','provider-user-a',1,1,
           '${access}','${refresh}','active'
         );
       `);
@@ -457,28 +435,27 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         ) VALUES('grant-a','tenant-a','group-a','role_ar_support','tenant','tenant-a',1,1);
         INSERT INTO admin_invitations(
           id,tenant_id,admin_user_id,email,code_hash,status,admin_role_id,admin_role_name,
-          scope_type,scope_id,expires_at,last_sent_at,created_by,created_at,updated_at,
+          scope_type,scope_id,groups_json,expires_at,last_sent_at,created_by,created_at,updated_at,
           pending_email_key
         ) VALUES(
           'invitation-a','tenant-a','invited-admin','invited@example.test','hash','pending',
-          'role-a','tenant_operator','tenant','tenant-a',9999999999999,1,'source-admin',1,1,
+          'role-a','tenant_operator','tenant','tenant-a',
+          '[{"admin_group_id":"group-a","group_display_name":"Operators","group_revision":2}]',
+          9999999999999,1,'source-admin',1,1,
           'invited@example.test'
         );
-        INSERT INTO admin_invitation_groups(
-          id,tenant_id,invitation_id,admin_group_id,group_display_name,group_revision,created_at
-        ) VALUES('invitation-group-a','tenant-a','invitation-a','group-a','Operators',2,1);
-        INSERT INTO tenant_settings_documents(
-          tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,
-          updated_at,projected_at
+        INSERT INTO settings_documents(
+          id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,
+          revision,projection_state,created_at,updated_at,projected_at
         ) VALUES(
-          'tenant-a','tenant','tenant-a','institution',
-          '{"institution.scopes":["other-university.example"]}',
-          'sha256:${'a'.repeat(16)}',1,'applied',1,1
+          'settings:tenant:tenant-a:institution','settings_document','tenant','tenant-a','tenant-a',
+          'institution','{"institution.scopes":["other-university.example"]}',
+          'sha256:${'a'.repeat(16)}',1,'applied',1,1,1
         );
-        INSERT INTO identity_mapping_failures
-          (id,tenant_id,client_id,code,tier,set_id,first_at,last_at,count)
-        VALUES('${'f'.repeat(64)}','tenant-a','deleted-client','set_missing',
-          'platform_default','deleted-set',1,1000,777);
+        INSERT INTO identity_mapping_reviews
+          (tenant_id,item_kind,id,client_id,failure_code,mapping_tier,mapping_set_id,first_at,last_at,occurrence_count,created_at,updated_at)
+        VALUES('tenant-a','failure_aggregate','${'f'.repeat(64)}','deleted-client','set_missing',
+          'platform_default','deleted-set',1,1000,777,1,1000);
       `);
       target.admin.exec(`
         INSERT INTO admin_users(
@@ -647,7 +624,7 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
       const refusedRows = [
         ...restored
           .get(TENANT_SETTINGS_DOCUMENTS_DATASET)!
-          .filter((row) => JSON.parse(row).category[1] === 'institution')
+          .filter((row) => JSON.parse(row).category_or_key[1] === 'institution')
           .map((row) => [TENANT_SETTINGS_DOCUMENTS_DATASET, row] as const),
         ...restored
           .get(ADMIN_ROLE_ASSIGNMENTS_DATASET)!
@@ -750,27 +727,27 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         );
 
       expect(planned).toHaveLength(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
-      expect(planned.find(({ dataset }) => dataset.id === 'core.users_core')?.sources).toHaveLength(
-        2
-      );
-      expect(planned.find(({ dataset }) => dataset.id === 'pii.users_pii')?.sources).toHaveLength(
-        1
-      );
+      expect(
+        planned.find(({ dataset }) => dataset.id === 'core.identity_accounts')?.sources
+      ).toHaveLength(2);
+      expect(
+        planned.find(({ dataset }) => dataset.id === 'pii.account_pii_records')?.sources
+      ).toHaveLength(1);
       expect(restored.size).toBe(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
       expect(
         target.admin
           .prepare(
-            'SELECT client_id,code,tier,set_id,first_at,last_at,count FROM identity_mapping_failures'
+            "SELECT client_id,failure_code,mapping_tier,mapping_set_id,first_at,last_at,occurrence_count FROM identity_mapping_reviews WHERE item_kind='failure_aggregate'"
           )
           .get()
       ).toEqual({
         client_id: 'deleted-client',
-        code: 'set_missing',
-        tier: 'platform_default',
-        set_id: 'deleted-set',
+        failure_code: 'set_missing',
+        mapping_tier: 'platform_default',
+        mapping_set_id: 'deleted-set',
         first_at: 1,
         last_at: 1000,
-        count: 777,
+        occurrence_count: 777,
       });
       expect(JSON.parse(restored.get('core.tenants')![0]).tenant_key).toEqual([
         'text',
@@ -780,7 +757,7 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
         target.core.prepare("SELECT tenant_key FROM tenants WHERE id='tenant-a'").get()
       ).toEqual({ tenant_key: targetTenantKey });
       const targetUser = target.core
-        .prepare("SELECT password_hash FROM users_core WHERE id='user-a'")
+        .prepare("SELECT password_hash FROM identity_accounts WHERE user_id='user-a'")
         .get() as { password_hash: string };
       expect(targetUser.password_hash).toBe(sourceUserPasswordHash);
       expect(await verifyPassword(sourceUserPassword, targetUser.password_hash)).toBe(true);
@@ -824,7 +801,7 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
       expect(
         target.admin
           .prepare(
-            "SELECT document_json FROM tenant_settings_documents WHERE category='institution'"
+            "SELECT document_json FROM settings_documents WHERE doc_kind='settings_document' AND category_or_key='institution'"
           )
           .get()
       ).toEqual({ document_json: '{"institution.scopes":["other-university.example"]}' });
@@ -851,9 +828,9 @@ describe('Phase 8 empty-environment SQL roundtrip', () => {
           .all()
       ).toEqual([{ admin_role_id: 'role_ar_support', source: 'group', admin_group_id: 'group-a' }]);
       // The invitation is held, and the group it names with it.
-      expect(
-        target.admin.prepare('SELECT count(*) total FROM admin_invitation_groups').get()
-      ).toEqual({ total: 0 });
+      expect(target.admin.prepare('SELECT count(*) total FROM admin_invitations').get()).toEqual({
+        total: 0,
+      });
       for (const database of Object.values(target))
         expect(database.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {

@@ -269,15 +269,19 @@ async function transitionReservation(
   } & ({ from: typeof RETRYABLE_STATUS } | { from: typeof IN_PROGRESS_STATUS; ownerBody: string })
 ): Promise<boolean> {
   const owned = input.from === IN_PROGRESS_STATUS;
+  const nowTs = Math.floor(Date.now() / 1000);
+  const status = input.to === IN_PROGRESS_STATUS ? 'executing' : 'completed';
   const result = await adapter.execute(
-    `UPDATE idempotency_keys
-     SET response_status = ?, response_body = ?, expires_at = ?
-     WHERE id = ? AND body_hash = ? AND response_status = ${input.from}${
+    `UPDATE idempotency_records
+     SET status = ?, response_status = ?, response_body = ?, updated_at = ?, expires_at = ?
+     WHERE id = ? AND scope = 'http_api' AND body_hash = ? AND response_status = ${input.from}${
        owned ? ' AND response_body = ?' : ''
      }`,
     [
+      status,
       input.to,
       input.responseBody,
+      nowTs,
       input.expiresAt,
       input.keyId,
       input.bodyHash,
@@ -334,9 +338,9 @@ async function reserveKey(input: {
     } else {
       try {
         await adapter.execute(
-          `INSERT INTO idempotency_keys
-           (id, tenant_id, actor_id, method, path, resource_id, idempotency_key, body_hash, response_status, response_body, created_at, expires_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO idempotency_records
+           (id, tenant_id, scope, actor_id, method, path, resource_id, idempotency_key, body_hash, status, response_status, response_body, created_at, updated_at, expires_at)
+           VALUES (?, ?, 'http_api', ?, ?, ?, ?, ?, ?, 'executing', ?, ?, ?, ?, ?)`,
           [
             row.keyId,
             row.tenantId,
@@ -344,10 +348,11 @@ async function reserveKey(input: {
             row.method,
             row.path,
             row.resourceId,
-            row.idempotencyKey,
+            row.keyId,
             row.bodyHash,
             IN_PROGRESS_STATUS,
             ownerBody,
+            now,
             now,
             now + input.ttlSeconds,
           ]
@@ -358,15 +363,15 @@ async function reserveKey(input: {
       }
     }
     entry = await adapter.queryOne<IdempotencyKeyEntry>(
-      'SELECT * FROM idempotency_keys WHERE id = ? AND expires_at > ?',
+      "SELECT * FROM idempotency_records WHERE id = ? AND scope = 'http_api' AND expires_at > ?",
       [row.keyId, now]
     );
     if (!entry) {
       // The conflicting row has expired but not been swept yet: an expired outcome no longer binds
       // the key. An expired reservation is left alone: its handler may still be running.
       await adapter.execute(
-        `DELETE FROM idempotency_keys
-         WHERE id = ? AND expires_at <= ? AND response_status <> ${IN_PROGRESS_STATUS}`,
+        `DELETE FROM idempotency_records
+         WHERE id = ? AND scope = 'http_api' AND expires_at <= ? AND response_status <> ${IN_PROGRESS_STATUS}`,
         [row.keyId, now]
       );
     }
@@ -474,7 +479,7 @@ export function idempotencyMiddleware(
     try {
       // Check for existing idempotency key
       const existingEntry = await adapter.queryOne<IdempotencyKeyEntry>(
-        'SELECT * FROM idempotency_keys WHERE id = ? AND expires_at > ?',
+        "SELECT * FROM idempotency_records WHERE id = ? AND scope = 'http_api' AND expires_at > ?",
         [keyId, Math.floor(Date.now() / 1000)]
       );
 
@@ -605,10 +610,10 @@ export function idempotencyMiddleware(
             })
           : (
               await adapter.execute(
-                `UPDATE idempotency_keys
-                 SET response_status = ?, response_body = ?, expires_at = ?
-                 WHERE id = ?`,
-                [responseStatus, sanitizedBody, expiresAt, keyId]
+                `UPDATE idempotency_records
+                 SET status = 'completed', response_status = ?, response_body = ?, updated_at = ?, expires_at = ?
+                 WHERE id = ? AND scope = 'http_api'`,
+                [responseStatus, sanitizedBody, nowTs, expiresAt, keyId]
               )
             ).rowsAffected > 0;
 
@@ -618,9 +623,9 @@ export function idempotencyMiddleware(
         }
         try {
           await adapter.execute(
-            `INSERT INTO idempotency_keys
-             (id, tenant_id, actor_id, method, path, resource_id, idempotency_key, body_hash, response_status, response_body, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            `INSERT INTO idempotency_records
+             (id, tenant_id, scope, actor_id, method, path, resource_id, idempotency_key, body_hash, status, response_status, response_body, created_at, updated_at, expires_at)
+             VALUES (?, ?, 'http_api', ?, ?, ?, ?, ?, ?, 'completed', ?, ?, ?, ?, ?)`,
             [
               keyId,
               tenantId,
@@ -628,10 +633,11 @@ export function idempotencyMiddleware(
               method,
               normalizedPath,
               resourceId,
-              idempotencyKey,
+              keyId,
               bodyHash,
               responseStatus,
               sanitizedBody,
+              nowTs,
               nowTs,
               expiresAt,
             ]
@@ -641,7 +647,7 @@ export function idempotencyMiddleware(
             throw error;
           }
           const winner = await adapter.queryOne<IdempotencyKeyEntry>(
-            'SELECT * FROM idempotency_keys WHERE id = ? AND expires_at > ?',
+            "SELECT * FROM idempotency_records WHERE id = ? AND scope = 'http_api' AND expires_at > ?",
             [keyId, nowTs]
           );
           if (
@@ -709,7 +715,7 @@ export const EXPIRED_IDEMPOTENCY_KEYS_CONDITION = `expires_at < ? AND (response_
 export async function cleanupExpiredIdempotencyKeys(adapter: DatabaseAdapter): Promise<number> {
   const nowTs = Math.floor(Date.now() / 1000);
   const result = await adapter.execute(
-    `DELETE FROM idempotency_keys WHERE ${EXPIRED_IDEMPOTENCY_KEYS_CONDITION}`,
+    `DELETE FROM idempotency_records WHERE scope = 'http_api' AND ${EXPIRED_IDEMPOTENCY_KEYS_CONDITION}`,
     [nowTs, nowTs - IDEMPOTENCY_RESERVATION_RETENTION_SECONDS]
   );
   return result.rowsAffected;

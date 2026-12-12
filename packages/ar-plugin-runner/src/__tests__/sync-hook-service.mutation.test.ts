@@ -53,25 +53,53 @@ const backendFailing = () => ({
   invoke: vi.fn(() => Promise.reject(new Error('plugin_sync_transient_failure'))),
 });
 const breaker = () =>
-  database.prepare('SELECT * FROM plugin_runner_circuit_breakers').get() as
-    | Record<string, unknown>
-    | undefined;
+  database
+    .prepare("SELECT * FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'")
+    .get() as Record<string, unknown> | undefined;
+
+function setBuiltinPolicies(
+  updater: (entries: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
+) {
+  const existing = database
+    .prepare(
+      `SELECT hook_policies_json FROM plugin_installations WHERE installation_id = 'plugin-policy:builtin-plugin'`
+    )
+    .get() as { hook_policies_json: string } | undefined;
+  const current = existing
+    ? (JSON.parse(existing.hook_policies_json) as Array<Record<string, unknown>>)
+    : [];
+  const next = JSON.stringify(updater(current));
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, hook_policies_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:builtin-plugin', 'plugin_policy', '__platform__', 'builtin-plugin',
+         'in_process', NULL, 'enabled', 1, ?, 1, 1
+       )
+       ON CONFLICT(installation_id) DO UPDATE SET hook_policies_json = excluded.hook_policies_json`
+    )
+    .run(next);
+}
 
 function policy(
   capability: string,
   over: { threshold?: number; cooldown?: number; timeout?: number; failure?: string } = {}
 ) {
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_hook_policies (plugin_id, capability, timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at) VALUES ('builtin-plugin', ?, ?, ?, 1, 60, ?, ?, 1)`
-    )
-    .run(
+  setBuiltinPolicies((entries) => [
+    ...entries.filter((entry) => entry.capability !== capability),
+    {
       capability,
-      over.timeout ?? 750,
-      over.failure ?? 'fail_closed',
-      over.threshold ?? 3,
-      over.cooldown ?? 30
-    );
+      timeout_ms: over.timeout ?? 750,
+      failure_policy: over.failure ?? 'fail_closed',
+      max_attempts: 1,
+      async_retry_budget_seconds: 60,
+      circuit_breaker_threshold: over.threshold ?? 3,
+      circuit_breaker_cooldown_seconds: over.cooldown ?? 30,
+      updated_at: 1,
+    },
+  ]);
 }
 
 beforeEach(async () => {
@@ -134,12 +162,10 @@ describe('execution', () => {
     await expect(s.runFlowHook({ ...FLOW, hookName: 'Bad Name' })).resolves.toEqual(DENY);
     expect(calls).toEqual([]);
   });
-  it('binds the capability three times, then the installation and tenant', async () => {
+  it('binds the capability, installation and tenant', async () => {
     const { service: s, calls } = service(backendReturning());
     await s.runHumanVerification(HV);
     expect(calls.find((c) => c.kind === 'first')?.values).toEqual([
-      'human_verification.verify',
-      'human_verification.verify',
       'human_verification.verify',
       'builtin-installation',
       'tenant-a',
@@ -162,14 +188,23 @@ describe('policy availability', () => {
     expect(backend.invoke).not.toHaveBeenCalled();
   };
   it('denies a disabled installation', () =>
-    denied(() => database.exec("UPDATE plugin_runner_installations SET state = 'disabled'")));
+    denied(() =>
+      database.exec(
+        "UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'builtin-installation'"
+      )
+    ));
   it('denies an installation of another tenant', () =>
-    denied(() => database.exec("UPDATE plugin_runner_installations SET tenant_id = 'tenant-b'")));
-  it('denies a capability without a policy', () =>
-    denied(() => database.exec('DELETE FROM plugin_runner_hook_policies')));
+    denied(() =>
+      database.exec(
+        "UPDATE plugin_installations SET tenant_id = 'tenant-b' WHERE installation_id = 'builtin-installation'"
+      )
+    ));
+  it('denies a capability without a policy', () => denied(() => setBuiltinPolicies(() => [])));
   it.each(['fail_open', 'retry_async'])('denies a policy that is not fail-closed (%s)', (failure) =>
     denied(() =>
-      database.exec(`UPDATE plugin_runner_hook_policies SET failure_policy = '${failure}'`)
+      setBuiltinPolicies((entries) =>
+        entries.map((entry) => ({ ...entry, failure_policy: failure }))
+      )
     )
   );
   it('denies a built-in installation that carries a script name', async () => {
@@ -191,9 +226,23 @@ describe('dynamic installations', () => {
     seedPlugin(database, { pluginId: 'dyn-plugin' });
     database
       .prepare(
-        `INSERT INTO plugin_runner_dynamic_worker_hook_policies (plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts, async_retry_budget_seconds, circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at) VALUES ('dyn-plugin', ?, ?, 900, 'fail_closed', 1, 60, 2, 20, 1)`
+        `UPDATE plugin_releases SET hook_policies_json = ? WHERE plugin_id = 'dyn-plugin' AND version_digest = ?`
       )
-      .run('1'.repeat(64), options.policyCapability ?? 'human_verification.verify');
+      .run(
+        JSON.stringify([
+          {
+            capability: options.policyCapability ?? 'human_verification.verify',
+            timeout_ms: 900,
+            failure_policy: 'fail_closed',
+            max_attempts: 1,
+            async_retry_budget_seconds: 60,
+            circuit_breaker_threshold: 2,
+            circuit_breaker_cooldown_seconds: 20,
+            updated_at: 1,
+          },
+        ]),
+        '1'.repeat(64)
+      );
     const id = await seedInstallation(database, {
       tenantId: 'tenant-a',
       pluginId: 'dyn-plugin',
@@ -204,7 +253,13 @@ describe('dynamic installations', () => {
     seedArtifact(database, id, '1'.repeat(64), 'active', 'dyn-plugin');
     if (options.gate !== false) {
       database.exec(
-        "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 1, 1, 1)"
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, external_gate_json, created_at, updated_at
+         ) VALUES (
+           'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+           'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+         )`
       );
     }
   }
@@ -226,7 +281,13 @@ describe('dynamic installations', () => {
     const backend = backendReturning();
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
     database.exec(
-      "INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at) VALUES ('tenant-a', 0, 1, 1)"
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'disabled', 1, '{"allowed":0,"generation":1}', 1, 1
+       )`
     );
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
     expect(backend.invoke).not.toHaveBeenCalled();
@@ -240,14 +301,14 @@ describe('dynamic installations', () => {
   it('denies an installation without an active pin, a revoked release or a withdrawn manifest', async () => {
     await dynamic();
     const backend = backendReturning();
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET manifest_state = 'revoked'");
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'active'");
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET manifest_state = 'active'");
+    database.exec("UPDATE plugin_releases SET state = 'revoked'");
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
-    database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'published'");
+    database.exec("UPDATE plugin_releases SET state = 'published'");
     database.exec(
-      "UPDATE plugin_runner_dynamic_worker_artifacts SET state = 'retired', activated_at = NULL"
+      "UPDATE plugin_installations SET pinned_version_digest = NULL, pinned_activated_at = NULL WHERE installation_id = 'dyn-installation'"
     );
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
     expect(backend.invoke).not.toHaveBeenCalled();
@@ -255,7 +316,7 @@ describe('dynamic installations', () => {
   it('denies a dynamic installation whose script name is not usable', async () => {
     await dynamic();
     database.exec(
-      "UPDATE plugin_runner_installations SET script_name = 'Bad Script' WHERE installation_id = 'dyn-installation'"
+      "UPDATE plugin_installations SET script_name = 'Bad Script' WHERE installation_id = 'dyn-installation'"
     );
     const backend = backendReturning();
     await expect(service(backend).service.runHumanVerification(input)).resolves.toEqual(DENY);
@@ -269,10 +330,11 @@ describe('circuit breaker', () => {
   it('records a success as a closed breaker', async () => {
     await run(backendReturning());
     expect(breaker()).toMatchObject({
-      plugin_id: 'builtin-plugin',
+      limit_kind: 'circuit_breaker',
+      scope_id: 'builtin-plugin',
       tenant_id: 'tenant-a',
       capability: 'human_verification.verify',
-      state: 'closed',
+      breaker_state: 'closed',
       failure_count: 0,
       opened_at: null,
       retry_after: null,
@@ -284,7 +346,7 @@ describe('circuit breaker', () => {
   it('turns a backend failure into a denial and counts it', async () => {
     await expect(run(backendFailing())).resolves.toEqual(DENY);
     expect(breaker()).toMatchObject({
-      state: 'closed',
+      breaker_state: 'closed',
       failure_count: 1,
       opened_at: null,
       retry_after: null,
@@ -294,7 +356,7 @@ describe('circuit breaker', () => {
     const backend = backendFailing();
     for (let attempt = 0; attempt < 3; attempt++) await run(backend, NOW + attempt);
     expect(breaker()).toMatchObject({
-      state: 'open',
+      breaker_state: 'open',
       failure_count: 3,
       opened_at: NOW + 2,
       retry_after: NOW + 2 + 30,
@@ -305,17 +367,21 @@ describe('circuit breaker', () => {
     await expect(run(blocked, NOW + 31 + 0)).resolves.toEqual(DENY);
   });
   it('opens at once when the threshold is one', async () => {
-    database.exec('UPDATE plugin_runner_hook_policies SET circuit_breaker_threshold = 1');
+    setBuiltinPolicies((entries) =>
+      entries.map((entry) => ({ ...entry, circuit_breaker_threshold: 1 }))
+    );
     await run(backendFailing());
     expect(breaker()).toMatchObject({
-      state: 'open',
+      breaker_state: 'open',
       failure_count: 1,
       opened_at: NOW,
       retry_after: NOW + 30,
     });
   });
   it('lets exactly one probe through once the cooldown has elapsed and closes on success', async () => {
-    database.exec('UPDATE plugin_runner_hook_policies SET circuit_breaker_threshold = 1');
+    setBuiltinPolicies((entries) =>
+      entries.map((entry) => ({ ...entry, circuit_breaker_threshold: 1 }))
+    );
     await run(backendFailing());
     const probe = backendReturning();
     await expect(run(probe, NOW + 29)).resolves.toEqual(DENY);
@@ -323,14 +389,16 @@ describe('circuit breaker', () => {
     await expect(run(probe, NOW + 30)).resolves.toMatchObject({ decision: 'allow' });
     expect(probe.invoke).toHaveBeenCalledOnce();
     expect(breaker()).toMatchObject({
-      state: 'closed',
+      breaker_state: 'closed',
       failure_count: 0,
       retry_after: null,
       probe_token: null,
     });
   });
   it('fences a second caller while a probe is in flight and frees the fence when it expires', async () => {
-    database.exec('UPDATE plugin_runner_hook_policies SET circuit_breaker_threshold = 1');
+    setBuiltinPolicies((entries) =>
+      entries.map((entry) => ({ ...entry, circuit_breaker_threshold: 1 }))
+    );
     await run(backendFailing());
     let resolveProbe: (value: unknown) => void = () => undefined;
     const slow = {
@@ -343,7 +411,7 @@ describe('circuit breaker', () => {
     };
     const first = run(slow, NOW + 30);
     await vi.waitFor(() => expect(slow.invoke).toHaveBeenCalled());
-    expect(breaker()).toMatchObject({ state: 'half_open', probe_until: NOW + 30 + 60 });
+    expect(breaker()).toMatchObject({ breaker_state: 'half_open', probe_until: NOW + 30 + 60 });
     const second = backendReturning();
     await expect(run(second, NOW + 31)).resolves.toEqual(DENY);
     await expect(run(second, NOW + 30 + 59)).resolves.toEqual(DENY);
@@ -353,13 +421,21 @@ describe('circuit breaker', () => {
     await first;
   });
   it('re-opens the breaker when the probe fails even though the threshold was not reached', async () => {
-    database.exec('UPDATE plugin_runner_hook_policies SET circuit_breaker_threshold = 5');
+    setBuiltinPolicies((entries) =>
+      entries.map((entry) => ({ ...entry, circuit_breaker_threshold: 5 }))
+    );
     database.exec(
-      `INSERT INTO plugin_runner_circuit_breakers (plugin_id, tenant_id, capability, state, failure_count, opened_at, retry_after, updated_at) VALUES ('builtin-plugin', 'tenant-a', 'human_verification.verify', 'open', 2, 1, 100, 1)`
+      `INSERT INTO plugin_runtime_limits (
+         limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+         breaker_state, failure_count, opened_at, retry_after, created_at, updated_at
+       ) VALUES (
+         'circuit_breaker', 'builtin-plugin', 'tenant-a', 'human_verification.verify', '', '',
+         'open', 2, 1, 100, 1, 1
+       )`
     );
     await run(backendFailing(), 200);
     expect(breaker()).toMatchObject({
-      state: 'open',
+      breaker_state: 'open',
       failure_count: 3,
       opened_at: 200,
       retry_after: 230,
@@ -372,7 +448,7 @@ describe('circuit breaker', () => {
     expect(
       rows<{ capability: string; failure_count: number }>(
         database,
-        'SELECT capability, failure_count FROM plugin_runner_circuit_breakers ORDER BY capability'
+        "SELECT capability, failure_count FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker' ORDER BY capability"
       )
     ).toEqual([
       { capability: 'human_verification.verify', failure_count: 1 },
@@ -410,11 +486,15 @@ describe('circuit breaker', () => {
     ).resolves.toEqual(DENY);
   });
   it('binds the breaker update of a probe to the clock and a 60 second fence', async () => {
-    database.exec('UPDATE plugin_runner_hook_policies SET circuit_breaker_threshold = 1');
+    setBuiltinPolicies((entries) =>
+      entries.map((entry) => ({ ...entry, circuit_breaker_threshold: 1 }))
+    );
     await run(backendFailing());
     const { service: s, calls } = service(backendReturning(), {}, NOW + 30);
     await s.runHumanVerification(HV);
-    const update = calls.find((c) => c.kind === 'run' && c.sql.includes("state = 'half_open'"));
+    const update = calls.find(
+      (c) => c.kind === 'run' && c.sql.includes("breaker_state = 'half_open'")
+    );
     expect(update?.values).toEqual([
       expect.stringMatching(/^probe-[0-9a-f-]{36}$/u),
       NOW + 30 + 60,
@@ -429,11 +509,41 @@ describe('circuit breaker', () => {
 });
 
 describe('stored policy edges', () => {
+  const POLICY_JSON_KEYS = new Set([
+    'timeout_ms',
+    'failure_policy',
+    'circuit_breaker_threshold',
+    'circuit_breaker_cooldown_seconds',
+  ]);
   const rewriteRow = (patch: Record<string, unknown>) => ({
-    rewrite: (call: { kind: string; sql: string }, value: unknown) =>
-      call.kind === 'first' && call.sql.includes('breaker.state AS breaker_state') && value
-        ? { ...value, ...patch }
-        : value,
+    rewrite: (call: { kind: string; sql: string }, value: unknown) => {
+      if (
+        call.kind !== 'first' ||
+        !call.sql.includes('breaker.breaker_state AS breaker_state') ||
+        !value
+      ) {
+        return value;
+      }
+      const row = { ...(value as Record<string, unknown>) };
+      const policyPatch: Record<string, unknown> = {};
+      for (const [key, val] of Object.entries(patch)) {
+        if (POLICY_JSON_KEYS.has(key)) {
+          policyPatch[key] = val;
+        } else {
+          row[key] = val;
+        }
+      }
+      if (
+        Object.keys(policyPatch).length > 0 &&
+        typeof row.plugin_hook_policies_json === 'string'
+      ) {
+        const parsed = JSON.parse(row.plugin_hook_policies_json) as Array<Record<string, unknown>>;
+        row.plugin_hook_policies_json = JSON.stringify(
+          parsed.map((entry) => ({ ...entry, ...policyPatch }))
+        );
+      }
+      return row;
+    },
   });
   const denied = async (patch: Record<string, unknown>) => {
     const backend = backendReturning();
@@ -500,7 +610,13 @@ describe('stored policy edges', () => {
   });
   it('lets an open breaker probe when only a stale probe fence lies in the future', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_circuit_breakers (plugin_id, tenant_id, capability, state, failure_count, opened_at, retry_after, updated_at, probe_until) VALUES ('builtin-plugin', 'tenant-a', 'human_verification.verify', 'open', 3, 1, 900, 1, 5000)`
+      `INSERT INTO plugin_runtime_limits (
+         limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+         breaker_state, failure_count, opened_at, retry_after, probe_until, created_at, updated_at
+       ) VALUES (
+         'circuit_breaker', 'builtin-plugin', 'tenant-a', 'human_verification.verify', '', '',
+         'open', 3, 1, 900, 5000, 1, 1
+       )`
     );
     const backend = backendReturning();
     await expect(
@@ -509,7 +625,13 @@ describe('stored policy edges', () => {
   });
   it('lets a half-open breaker probe when only a stale retry time lies in the future', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_circuit_breakers (plugin_id, tenant_id, capability, state, failure_count, opened_at, retry_after, updated_at, probe_token, probe_until) VALUES ('builtin-plugin', 'tenant-a', 'human_verification.verify', 'half_open', 3, 1, 5000, 1, 'old', 900)`
+      `INSERT INTO plugin_runtime_limits (
+         limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+         breaker_state, failure_count, opened_at, retry_after, probe_token, probe_until, created_at, updated_at
+       ) VALUES (
+         'circuit_breaker', 'builtin-plugin', 'tenant-a', 'human_verification.verify', '', '',
+         'half_open', 3, 1, 5000, 'old', 900, 1, 1
+       )`
     );
     const backend = backendReturning();
     await expect(
@@ -518,13 +640,19 @@ describe('stored policy edges', () => {
   });
   it('blocks an open breaker until its retry time and a half-open one until its probe fence ends', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_circuit_breakers (plugin_id, tenant_id, capability, state, failure_count, opened_at, retry_after, updated_at) VALUES ('builtin-plugin', 'tenant-a', 'human_verification.verify', 'open', 3, 1, 1001, 1)`
+      `INSERT INTO plugin_runtime_limits (
+         limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+         breaker_state, failure_count, opened_at, retry_after, created_at, updated_at
+       ) VALUES (
+         'circuit_breaker', 'builtin-plugin', 'tenant-a', 'human_verification.verify', '', '',
+         'open', 3, 1, 1001, 1, 1
+       )`
     );
     await expect(
       service(backendReturning(), {}, 1_000).service.runHumanVerification(HV)
     ).resolves.toEqual(DENY);
     database.exec(
-      "UPDATE plugin_runner_circuit_breakers SET state = 'half_open', retry_after = 1, probe_until = 1001, probe_token = 'x'"
+      "UPDATE plugin_runtime_limits SET breaker_state = 'half_open', retry_after = 1, probe_until = 1001, probe_token = 'x' WHERE limit_kind = 'circuit_breaker'"
     );
     await expect(
       service(backendReturning(), {}, 1_000).service.runHumanVerification(HV)
@@ -532,7 +660,13 @@ describe('stored policy edges', () => {
   });
   it('denies a probe that lost the race for the half-open fence', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_circuit_breakers (plugin_id, tenant_id, capability, state, failure_count, opened_at, retry_after, updated_at) VALUES ('builtin-plugin', 'tenant-a', 'human_verification.verify', 'open', 3, 1, 900, 1)`
+      `INSERT INTO plugin_runtime_limits (
+         limit_kind, scope_id, tenant_id, capability, destination_host, limit_id,
+         breaker_state, failure_count, opened_at, retry_after, created_at, updated_at
+       ) VALUES (
+         'circuit_breaker', 'builtin-plugin', 'tenant-a', 'human_verification.verify', '', '',
+         'open', 3, 1, 900, 1, 1
+       )`
     );
     const backend = backendReturning();
     await expect(
@@ -540,7 +674,7 @@ describe('stored policy edges', () => {
         backend,
         {
           intercept: (call) =>
-            call.kind === 'run' && call.sql.includes("state = 'half_open'")
+            call.kind === 'run' && call.sql.includes("breaker_state = 'half_open'")
               ? { value: { success: true, results: [], meta: { changes: 0 } } }
               : undefined,
         },

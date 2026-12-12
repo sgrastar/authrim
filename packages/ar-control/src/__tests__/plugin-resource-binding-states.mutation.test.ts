@@ -230,9 +230,13 @@ describe('plugin resource binding classification, leases and smoke series', () =
       h.takeLease(OPERATION_ID, 5000);
       h.database
         .prepare(
-          `UPDATE control_worker_deployment_leases SET mutation_started = 1, mutation_started_at = 7,
-             previous_deployment_id = 'deployment-keep', patch_result_version_id = 'version-keep',
-             expected_source_version_id = 'version-held'`
+          `UPDATE control_leases
+              SET mutation_started = 1,
+                  checkpoint_json = '{"mutationStartedAt":7}',
+                  previous_deployment_id = 'deployment-keep',
+                  patch_result_version_id = 'version-keep',
+                  expected_source_version_id = 'version-held'
+            WHERE lease_kind = 'service_deployment'`
         )
         .run();
       await h.reconciler().reconcile();
@@ -358,7 +362,7 @@ describe('plugin resource binding classification, leases and smoke series', () =
     it('defers when the lease is lost between smokes', async () => {
       seedTarget(h.database, { state: 'settings_patched' });
       h.smoke.mockImplementation(async (input) => {
-        h.database.exec('DELETE FROM control_worker_deployment_leases');
+        h.database.exec("DELETE FROM control_leases WHERE lease_kind = 'service_deployment'");
         const value = input as {
           operationId: string;
           installationId: string;
@@ -383,7 +387,7 @@ describe('plugin resource binding classification, leases and smoke series', () =
       seedTarget(h.database, { state: 'settings_patched' });
       h.smoke.mockImplementation(async (input) => {
         h.database.exec(
-          'UPDATE control_plugin_resource_binding_reconciliations SET smoke_attempt_count = 2'
+          "UPDATE control_operation_targets SET smoke_attempt_count = 2 WHERE target_kind = 'plugin_binding_reconciliation'"
         );
         const value = input as {
           operationId: string;

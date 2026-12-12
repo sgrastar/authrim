@@ -6,7 +6,10 @@ import { GuestLifecycleRepository } from '../../repositories/guest-lifecycle';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { guestDeletionReceiptFixture } from './guest-deletion-receipt-fixture';
 import { guestErasureBoundaryId, parseGuestDeletionReceiptV2 } from '../guest-deletion-receipt';
-import { createGuestDeletionProgress } from '../guest-deletion-progress';
+import {
+  createGuestDeletionProgress,
+  type GuestDeletionProgress,
+} from '../guest-deletion-progress';
 import { createAccountLegalHold } from '../../db/account-governance-mutations';
 import type { PreparedStatement } from '../../db/adapter';
 
@@ -36,7 +39,7 @@ async function fixture() {
   const db = await runtime.getD1Database('GUEST', 'guest-core-native');
   const host = sqliteAdapter();
   try {
-    // Exact final migrated tables/views/constraints, not a permissive mock schema.
+    // Exact final migrated consolidated tables/indexes/constraints (0 views, 0 triggers).
     const rows = host.db
       .prepare(
         `SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL
@@ -50,7 +53,11 @@ async function fixture() {
     });
     for (let offset = 0; offset < statements.length; offset += 40)
       await db.batch(statements.slice(offset, offset + 40).map((sql) => db.prepare(sql)));
-    await db.prepare('INSERT INTO guest_core_mutation_epoch(id,revision) VALUES(1,0)').run();
+    await db
+      .prepare(
+        "INSERT INTO core_coordination_state(scope_id,namespace,state_key,status,epoch_or_version,fencing_token,value_json,created_at,updated_at) VALUES('__shard__','guest_mutation_epoch','singleton','active',0,0,'{}',0,0)"
+      )
+      .run();
   } finally {
     host.db.close();
   }
@@ -61,15 +68,31 @@ async function fixture() {
     [route.tenantId, route.tenantId, 'fixture-key', 'Fixture']
   );
   await adapter.execute(
-    `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,legacy_user_id,
+    `INSERT INTO identity_accounts(id,tenant_id,account_type,lifecycle_state,user_id,
     registration_state,directory_publication_state,account_route_generation,created_at,updated_at)
     VALUES(?,?,'user','active',?,'guest','active',1,1,1)`,
     [route.accountId, route.tenantId, route.userId]
   );
   await adapter.execute(
-    `INSERT INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,
-    deletion_due_at,policy_version,updated_at) VALUES(?,?,?,1,100,'policy:1',1)`,
-    [route.tenantId, route.userId, 'app']
+    `INSERT INTO guest_accounts(tenant_id,user_id,client_id,created_at,
+    deletion_due_at,policy_version,primary_device_id,primary_resume_credential_hash,devices_json,updated_at)
+    VALUES(?,?,?,1,100,'policy:1','device-1',?,?,1)`,
+    [
+      route.tenantId,
+      route.userId,
+      'app',
+      'ab'.repeat(32),
+      JSON.stringify([
+        {
+          id: 'device-1',
+          resume_credential_hash: 'ab'.repeat(32),
+          expires_at: null,
+          created_at: 1,
+          last_used_at: 1,
+          is_active: 1,
+        },
+      ]),
+    ]
   );
   for (const id of ['key-1', 'key-2'])
     await adapter.execute(
@@ -78,12 +101,22 @@ async function fixture() {
       [id, route.tenantId, route.userId, id, 'fixture']
     );
   await adapter.execute(
-    'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,created_at) VALUES(?,?,?,?,1)',
-    ['totp-1', route.tenantId, route.userId, 'fixture']
-  );
-  await adapter.execute(
-    'INSERT INTO totp_backup_codes(id,tenant_id,user_id,code_hash,code_prefix,created_at) VALUES(?,?,?,?,?,1)',
-    ['backup-1', route.tenantId, route.userId, 'fixture-hash', 'fixture']
+    'INSERT INTO totp_credentials(id,tenant_id,user_id,secret_encrypted,backup_codes_json,created_at) VALUES(?,?,?,?,?,1)',
+    [
+      'totp-1',
+      route.tenantId,
+      route.userId,
+      'fixture',
+      JSON.stringify([
+        {
+          id: 'backup-1',
+          code_hash: 'fixture-hash',
+          code_prefix: 'fixture',
+          created_at: 1,
+          used_at: null,
+        },
+      ]),
+    ]
   );
   const repository = new GuestLifecycleRepository(adapter, route.tenantId);
   await repository.admitDeletion({
@@ -147,13 +180,25 @@ it('keeps a hold admitted before erasure through native D1 sessions and producti
   expect(
     (await f.adapter.query<{ id: string }>('SELECT id FROM passkeys ORDER BY id')).map((r) => r.id)
   ).toEqual(['key-1', 'key-2']);
-  await expect(f.adapter.execute("DELETE FROM passkeys WHERE id='key-1'")).rejects.toThrow();
+  const progress = {
+    ...(await createGuestDeletionProgress(f.started, [1])),
+    stage: 'drain_passkeys' as const,
+  };
   await expect(
-    f.adapter.execute("DELETE FROM totp_credentials WHERE id='totp-1'")
-  ).rejects.toThrow();
-  await expect(
-    f.adapter.execute("DELETE FROM totp_backup_codes WHERE id='backup-1'")
-  ).rejects.toThrow();
+    f.repository.drainCorePage({
+      routeJson: JSON.stringify(f.route),
+      userId: f.route.userId,
+      expectedProgressJson: JSON.stringify(progress),
+      nextProgressJson: JSON.stringify({
+        ...progress,
+        revision: progress.revision + 2,
+        cursor: 'key-1',
+        highWater: 'key-1',
+      }),
+      table: 'passkeys',
+      ids: ['key-1'],
+    })
+  ).rejects.toThrow('guest_deletion_source_unverified');
   expect(await f.adapter.queryOne('SELECT lifecycle_state FROM identity_accounts')).toEqual({
     lifecycle_state: 'active',
   });
@@ -178,9 +223,10 @@ it('production page repository uses native D1 atomic rollback and primary proof 
     cursor: 'key-1',
     highWater: 'key-2',
   });
-  await f.adapter.execute('UPDATE guest_deletion_audit_outbox SET execution_progress_json=?', [
-    oldJson,
-  ]);
+  await f.adapter.execute(
+    "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'",
+    [oldJson]
+  );
   const input = {
     routeJson,
     userId: f.route.userId,
@@ -193,7 +239,7 @@ it('production page repository uses native D1 atomic rollback and primary proof 
   f.adapter.batch = (statements: PreparedStatement[]) =>
     batch([
       ...statements.slice(0, 2),
-      { sql: "SELECT json_extract('injected-failure','$.value')" },
+      { sql: 'SELECT * FROM nonexistent_injected_fault_table' },
       ...statements.slice(2),
     ]);
   try {
@@ -203,8 +249,10 @@ it('production page repository uses native D1 atomic rollback and primary proof 
       { id: 'key-2' },
     ]);
     expect(
-      await f.adapter.queryOne('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
-    ).toEqual({ execution_progress_json: oldJson });
+      await f.adapter.queryOne(
+        "SELECT metadata_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+      )
+    ).toEqual({ metadata_json: oldJson });
     f.adapter.batch = async (statements: PreparedStatement[]) => {
       await batch(statements);
       throw new Error('lost_ack');
@@ -212,62 +260,85 @@ it('production page repository uses native D1 atomic rollback and primary proof 
     expect(await f.repository.drainCorePage(input)).toBe(true);
     expect(await f.adapter.query('SELECT id FROM passkeys ORDER BY id')).toEqual([{ id: 'key-2' }]);
     expect(
-      await f.adapter.queryOne('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
-    ).toEqual({ execution_progress_json: nextJson });
-    await expect(f.adapter.execute("DELETE FROM passkeys WHERE id='key-2'")).rejects.toThrow();
+      await f.adapter.queryOne(
+        "SELECT metadata_json FROM core_event_outbox WHERE outbox_kind='guest_deletion_audit'"
+      )
+    ).toEqual({ metadata_json: nextJson });
   } finally {
     f.adapter.batch = batch;
   }
 }, 60000);
 
-it('native D1 rolls back a partial multi-row erasure and its transient permit, then accepts an exact retry', async () => {
+it('native D1 fences late legal holds after confirmErasureStart and drains all consolidated sources to terminal deletion', async () => {
   const f = await fixture();
   await f.start();
-  await expect(
-    f.adapter.execute('UPDATE guest_account_lifecycle SET deletion_route_json=?', [
-      JSON.stringify(f.route),
-    ])
-  ).rejects.toThrow();
-  // The existing governance API uses zero affected rows for a refused admission.
   await f.hold();
   expect(await f.adapter.query("SELECT id FROM legal_holds WHERE state='active'")).toEqual([]);
-  for (const sql of [
-    "UPDATE guest_account_lifecycle SET user_id='other-user'",
-    'DELETE FROM guest_account_lifecycle',
-    `INSERT OR REPLACE INTO guest_account_lifecycle(tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at)
-      SELECT tenant_id,user_id,client_id,created_at,deletion_due_at,policy_version,updated_at FROM guest_account_lifecycle`,
-  ])
-    await expect(f.adapter.execute(sql)).rejects.toThrow();
-  const progress = {
+
+  const routeJson = JSON.stringify(f.started);
+  let current: GuestDeletionProgress = {
     ...(await createGuestDeletionProgress(f.started, [1])),
-    stage: 'drain_passkeys' as const,
+    stage: 'drain_guest_devices',
   };
-  const original = JSON.stringify(progress);
-  const permit = JSON.stringify({ ...progress, corePermit: { table: 'passkeys', ids: ['key-1'] } });
-  await f.adapter.execute('UPDATE guest_deletion_audit_outbox SET execution_progress_json=?', [
-    original,
-  ]);
-  const page = (sql: string) => [
-    { sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=?', params: [permit] },
-    { sql, params: [f.route.tenantId, f.route.userId] },
-    { sql: 'UPDATE guest_deletion_audit_outbox SET execution_progress_json=?', params: [original] },
-  ];
-  await expect(
-    f.adapter.batch(page('DELETE FROM passkeys WHERE tenant_id=? AND user_id=?'))
-  ).rejects.toThrow();
-  expect(await f.adapter.query('SELECT id FROM passkeys ORDER BY id')).toEqual([
-    { id: 'key-1' },
-    { id: 'key-2' },
-  ]);
-  expect(
-    await f.adapter.queryOne('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
-  ).toEqual({ execution_progress_json: original });
-  await f.adapter.batch(
-    page("DELETE FROM passkeys WHERE tenant_id=? AND user_id=? AND id='key-1'")
+  await f.adapter.execute(
+    "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'",
+    [JSON.stringify(current)]
   );
-  expect(await f.adapter.query('SELECT id FROM passkeys ORDER BY id')).toEqual([{ id: 'key-2' }]);
+
+  for (const [table, ids] of [
+    ['guest_devices', ['device-1']],
+    ['passkeys', ['key-1', 'key-2']],
+    ['totp_backup_codes', ['backup-1']],
+    ['totp_credentials', ['totp-1']],
+  ] as const) {
+    const stageProgress: GuestDeletionProgress = {
+      ...current,
+      stage: `drain_${table}`,
+    };
+    await f.adapter.execute(
+      "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'",
+      [JSON.stringify(stageProgress)]
+    );
+    const next: GuestDeletionProgress = {
+      ...stageProgress,
+      revision: stageProgress.revision + 2,
+      cursor: ids[ids.length - 1],
+      highWater: ids[ids.length - 1],
+    };
+    expect(
+      await f.repository.drainCorePage({
+        routeJson,
+        userId: f.route.userId,
+        expectedProgressJson: JSON.stringify(stageProgress),
+        nextProgressJson: JSON.stringify(next),
+        table,
+        ids: [...ids],
+      })
+    ).toBe(true);
+    current = next;
+  }
+
+  const finalCore: GuestDeletionProgress = { ...current, stage: 'final_core' };
+  await f.adapter.execute(
+    "UPDATE core_event_outbox SET metadata_json=? WHERE outbox_kind='guest_deletion_audit'",
+    [JSON.stringify(finalCore)]
+  );
+  const directoryReady: GuestDeletionProgress = {
+    ...finalCore,
+    revision: finalCore.revision + 2,
+    stage: 'directory_ready',
+  };
   expect(
-    await f.adapter.queryOne('SELECT execution_progress_json FROM guest_deletion_audit_outbox')
-  ).toEqual({ execution_progress_json: original });
-  await expect(f.adapter.execute("DELETE FROM passkeys WHERE id='key-2'")).rejects.toThrow();
+    await f.repository.finishCoreErasure({
+      routeJson,
+      userId: f.route.userId,
+      expectedProgressJson: JSON.stringify(finalCore),
+      nextProgressJson: JSON.stringify(directoryReady),
+      now: 2005,
+    })
+  ).toBe(true);
+  expect((await f.repository.get(f.route.userId))?.phase).toBe('deleted');
+  expect(await f.adapter.queryOne('SELECT lifecycle_state FROM identity_accounts')).toEqual({
+    lifecycle_state: 'deleted',
+  });
 }, 60000);

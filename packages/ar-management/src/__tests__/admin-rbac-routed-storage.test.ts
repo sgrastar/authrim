@@ -92,7 +92,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       constructor(private readonly options: { coreAdapter: DatabaseAdapter }) {}
       async findById(userId: string) {
         const row = await this.options.coreAdapter.queryOne<{ id: string }>(
-          'SELECT id FROM identity_accounts WHERE legacy_user_id = ?',
+          'SELECT id FROM identity_accounts WHERE user_id = ?',
           [userId]
         );
         return row ? { id: userId, email: `${userId}@example.test`, name: userId } : null;
@@ -141,7 +141,7 @@ function addUser(store: Store, id: string) {
   store.db
     .prepare(
       `INSERT INTO identity_accounts
-         (id, tenant_id, account_type, lifecycle_state, legacy_user_id, created_at, updated_at)
+         (id, tenant_id, account_type, lifecycle_state, user_id, created_at, updated_at)
        VALUES (?, 'tenant-a', 'user', 'active', ?, ?, ?)`
     )
     .run(`account:${id}`, id, NOW, NOW);

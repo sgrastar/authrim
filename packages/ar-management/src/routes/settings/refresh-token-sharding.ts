@@ -135,30 +135,48 @@ export async function updateRefreshTokenShardingConfig(c: Context<{ Bindings: En
     const coreAdapter = resolveOptionalCoreAdapter(c);
     if (coreAdapter) {
       const tenantId = getTenantIdFromContext(c);
+      const nowMs = Date.now();
+      const clientKey = clientId ?? '__global__';
+      const newStateKey = `${clientKey}:gen:${newConfig.currentGeneration}`;
 
       await coreAdapter.execute(
-        `INSERT INTO refresh_token_shard_configs
-         (id, tenant_id, client_id, generation, shard_count, activated_at, created_by, notes)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO core_coordination_state
+         (scope_id, namespace, state_key, status, epoch_or_version, value_json, created_at, updated_at)
+         VALUES (?, 'refresh_token_shard_config', ?, 'active', ?, ?, ?, ?)
+         ON CONFLICT (scope_id, namespace, state_key) DO UPDATE SET
+           status = excluded.status,
+           epoch_or_version = excluded.epoch_or_version,
+           value_json = excluded.value_json,
+           updated_at = excluded.updated_at`,
         [
-          `rtsc_${crypto.randomUUID()}`,
           tenantId,
-          clientId,
+          newStateKey,
           newConfig.currentGeneration,
-          newConfig.currentShardCount,
-          Date.now(),
-          adminUser,
-          body.notes || null,
+          JSON.stringify({
+            id: `rtsc_${crypto.randomUUID()}`,
+            tenant_id: tenantId,
+            client_id: clientId,
+            generation: newConfig.currentGeneration,
+            shard_count: newConfig.currentShardCount,
+            activated_at: nowMs,
+            deprecated_at: null,
+            created_by: adminUser,
+            notes: body.notes || null,
+          }),
+          nowMs,
+          nowMs,
         ]
       );
 
       // Mark previous generation as deprecated
       if (currentConfig.currentGeneration > 0) {
+        const prevStateKey = `${clientKey}:gen:${currentConfig.currentGeneration}`;
         await coreAdapter.execute(
-          `UPDATE refresh_token_shard_configs
-           SET deprecated_at = ?
-           WHERE tenant_id = ? AND client_id = ? AND generation = ? AND deprecated_at IS NULL`,
-          [Date.now(), tenantId, clientId, currentConfig.currentGeneration]
+          `UPDATE core_coordination_state
+           SET status = 'deprecated', updated_at = ?
+           WHERE scope_id = ? AND namespace = 'refresh_token_shard_config'
+             AND state_key = ? AND status = 'active'`,
+          [nowMs, tenantId, prevStateKey]
         );
       }
     }

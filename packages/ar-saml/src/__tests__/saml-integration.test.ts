@@ -774,7 +774,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any,
       TDB_TEST_PII: {
@@ -800,7 +800,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any,
       SAML_REQUEST_STORE: {
@@ -1400,7 +1400,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any;
       const res = await callACSDirectly(
@@ -1453,7 +1453,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any;
 
@@ -1486,7 +1486,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any;
       mockResolveRuntimeIdentityMappingBinding.mockResolvedValueOnce(
@@ -1530,7 +1530,7 @@ describe('SAML Integration', () => {
             }
             return null;
           }),
-          run: vi.fn().mockResolvedValue({ success: true }),
+          run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
         })),
       } as any;
 

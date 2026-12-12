@@ -1,8 +1,8 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type SQLiteDatabase } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   accountDirectoryRemovalOutboxId,
   createLookupBlindIndex,
@@ -182,23 +182,14 @@ describe('adding an identifier again after it was removed', () => {
   beforeEach(async () => {
     tenantDatabase = new DatabaseSync(':memory:');
     lookupDatabase = new DatabaseSync(':memory:');
-    const placeholders = (sql: string) =>
-      sql
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-    tenantDatabase.exec(
-      placeholders(
-        readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-      )
-    );
-    lookupDatabase.exec(
-      placeholders(
-        readFileSync(
-          resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'),
-          'utf8'
-        )
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
+    tenantDatabase.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookupDatabase.exec(sql);
+    }
+    lookupDatabase.exec('PRAGMA foreign_keys = ON');
     tenant = new SqliteD1(tenantDatabase);
     lookup = new SqliteD1(lookupDatabase);
     shared.lookup = lookup.binding;
@@ -246,6 +237,13 @@ describe('adding an identifier again after it was removed', () => {
         accountId,
         JSON.stringify(ROUTE)
       );
+    lookupDatabase
+      .prepare(
+        `UPDATE lookup_bucket_counters
+            SET estimated_active_identifier_count = estimated_active_identifier_count + 1
+          WHERE virtual_bucket = ?`
+      )
+      .run(index.virtualBucket);
   }
 
   async function addition(accountId: string, operationId: string) {
@@ -433,9 +431,10 @@ describe('adding an identifier again after it was removed', () => {
   function reservationRow() {
     return lookupDatabase
       .prepare(
-        `SELECT account_id, operation_id, reservation_state, lease_expires_at, committed_at,
+        `SELECT account_id, operation_id, claim_state, lease_expires_at, committed_at,
                 released_at
-           FROM lookup_identifier_reservations`
+           FROM lookup_identifier_claims
+          WHERE claim_kind = 'reservation'`
       )
       .get();
   }
@@ -469,12 +468,12 @@ describe('adding an identifier again after it was removed', () => {
     ) {
       lookupDatabase
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, lease_expires_at, committed_at, released_at,
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, lease_expires_at, committed_at, released_at,
              created_at, updated_at
-           ) VALUES (?, 'tenant-a', 'external_subject', ?, ?, ?, ?, ?, 'old-operation', ?, ?, ?, 1, 1)`
+           ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', ?, ?, ?, '', ?, ?, 'old-operation', ?, ?, ?, 1, 1)`
         )
         .run(
           didIndex.virtualBucket,
@@ -496,7 +495,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-a',
         operation_id: 'op-1',
-        reservation_state: 'reserved',
+        claim_state: 'reserved',
       });
     });
 
@@ -506,7 +505,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toEqual({
         account_id: 'account-a',
         operation_id: 'op-new',
-        reservation_state: 'reserved',
+        claim_state: 'reserved',
         lease_expires_at: clock + 7200,
         committed_at: null,
         released_at: null,
@@ -519,7 +518,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-b',
         operation_id: 'op-new',
-        reservation_state: 'reserved',
+        claim_state: 'reserved',
         released_at: null,
       });
     });
@@ -530,7 +529,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-b',
         operation_id: 'op-new',
-        reservation_state: 'reserved',
+        claim_state: 'reserved',
       });
     });
 
@@ -556,7 +555,9 @@ describe('adding an identifier again after it was removed', () => {
         'directory_identifier_reservation_conflict'
       );
       lookupDatabase
-        .prepare(`UPDATE lookup_identifier_reservations SET lease_expires_at = ?`)
+        .prepare(
+          `UPDATE lookup_identifier_claims SET lease_expires_at = ? WHERE claim_kind = 'reservation'`
+        )
         .run(clock);
       await reservations().reserve(await addition('account-a', 'op-new'));
       expect(reservationRow()).toMatchObject({ account_id: 'account-a', operation_id: 'op-new' });
@@ -583,7 +584,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual([
         expect.objectContaining({ lifecycle_state: 'disabled', runtime_route_status: 'disabled' }),
       ]);
-      expect(reservationRow()).toMatchObject({ reservation_state: 'released' });
+      expect(reservationRow()).toMatchObject({ claim_state: 'released' });
       expect(activeCounter()).toBe(activeAfterFirstAdd - 1);
 
       clock += 10;
@@ -603,7 +604,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-a',
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
         released_at: null,
       });
       expect(activeCounter()).toBe(activeAfterFirstAdd);
@@ -624,7 +625,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-b',
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
     });
 
@@ -690,7 +691,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual([expect.objectContaining({ lifecycle_state: 'disabled' })]);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-1',
-        reservation_state: 'released',
+        claim_state: 'released',
       });
       // The coordinator on its own refuses it too.
       await expect(coordinator().publish(await addition('account-a', 'op-1'))).rejects.toThrow(
@@ -709,7 +710,7 @@ describe('adding an identifier again after it was removed', () => {
     it.each([
       ['taken over by another account', `account_id = 'account-b', operation_id = 'op-other'`],
       ['taken over by another operation of the account', `operation_id = 'op-other'`],
-      ['released', `reservation_state = 'released', released_at = 1, lease_expires_at = NULL`],
+      ['released', `claim_state = 'released', released_at = 1, lease_expires_at = NULL`],
     ])(
       're-activates only in the statement that checks the reservation (reservation %s mid-publication)',
       async (_name, assignment) => {
@@ -731,10 +732,12 @@ describe('adding an identifier again after it was removed', () => {
           const session = original(constraint);
           const prepare = session.prepare.bind(session);
           session.prepare = (sql: string) => {
-            if (!swapped && sql.includes('INSERT OR IGNORE INTO lookup_identifiers')) {
+            if (!swapped && sql.includes('INSERT INTO lookup_identifiers')) {
               swapped = true;
               lookupDatabase
-                .prepare(`UPDATE lookup_identifier_reservations SET ${assignment}`)
+                .prepare(
+                  `UPDATE lookup_identifier_claims SET ${assignment} WHERE claim_kind = 'reservation'`
+                )
                 .run();
             }
             return prepare(sql);
@@ -795,7 +798,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual([expect.objectContaining({ lifecycle_state: 'disabled' })]);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-1',
-        reservation_state: 'released',
+        claim_state: 'released',
       });
 
       clock += 10;
@@ -803,7 +806,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(await resolveAccounts()).toEqual(['account-a']);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
 
       clock += 10;
@@ -840,7 +843,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toEqual(reservation);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
       expect(activeCounter()).toBe(active);
       expect(
@@ -870,8 +873,9 @@ describe('adding an identifier again after it was removed', () => {
       const fired = beforeStatement('UPDATE lookup_identifiers', () => {
         lookupDatabase
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET operation_id = 'op-2', created_at = ?, updated_at = ?`
+            `UPDATE lookup_identifier_claims
+                SET operation_id = 'op-2', created_at = ?, updated_at = ?
+              WHERE claim_kind = 'reservation'`
           )
           .run(clock + 5, clock + 5);
       });
@@ -882,7 +886,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(await resolveAccounts()).toEqual(['account-a']);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
       // Nothing was marked done: the next run sees the newer reservation and finishes.
       expect(
@@ -900,11 +904,12 @@ describe('adding an identifier again after it was removed', () => {
       await add('account-a', 'op-1');
       clock += 10;
       const slow = await removal('account-a', 'rm-1', clock);
-      const fired = beforeStatement("SET reservation_state = 'released'", () => {
+      const fired = beforeStatement("SET claim_state = 'released'", () => {
         lookupDatabase
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET operation_id = 'op-2', created_at = ?, updated_at = ?`
+            `UPDATE lookup_identifier_claims
+                SET operation_id = 'op-2', created_at = ?, updated_at = ?
+              WHERE claim_kind = 'reservation'`
           )
           .run(clock + 5, clock + 5);
       });
@@ -912,7 +917,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(fired()).toBe(true);
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-2',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
     });
 
@@ -927,7 +932,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual([
         expect.objectContaining({ lifecycle_state: 'disabled', runtime_route_status: 'disabled' }),
       ]);
-      expect(reservationRow()).toMatchObject({ reservation_state: 'released' });
+      expect(reservationRow()).toMatchObject({ claim_state: 'released' });
       expect(activeCounter()).toBe(active - 1);
     });
 
@@ -1004,8 +1009,9 @@ describe('adding an identifier again after it was removed', () => {
         .run(clock);
       lookupDatabase
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET reservation_state = 'released', lease_expires_at = NULL, released_at = ?`
+          `UPDATE lookup_identifier_claims
+              SET claim_state = 'released', lease_expires_at = NULL, released_at = ?
+            WHERE claim_kind = 'reservation'`
         )
         .run(clock);
       clock += 10;
@@ -1044,8 +1050,9 @@ describe('adding an identifier again after it was removed', () => {
       const input = await removal('account-a', 'rm-1', clock);
       lookupDatabase
         .prepare(
-          `UPDATE lookup_identifier_reservations
-              SET account_id = 'account-b', operation_id = 'op-b', created_at = ?, updated_at = ?`
+          `UPDATE lookup_identifier_claims
+              SET account_id = 'account-b', operation_id = 'op-b', created_at = ?, updated_at = ?
+            WHERE claim_kind = 'reservation'`
         )
         .run(clock + 5, clock + 5);
       const reservation = reservationRow();
@@ -1073,7 +1080,8 @@ describe('adding an identifier again after it was removed', () => {
         const fired = beforeStatement('UPDATE lookup_bucket_counters', () => {
           lookupDatabase
             .prepare(
-              `UPDATE lookup_identifier_reservations SET ${assignment}, lease_expires_at = 99999`
+              `UPDATE lookup_identifier_claims SET ${assignment}, lease_expires_at = 99999
+                WHERE claim_kind = 'reservation'`
             )
             .run();
         });
@@ -1089,7 +1097,7 @@ describe('adding an identifier again after it was removed', () => {
         expect(publicationCount()).toBe(published);
         expect(reservationRow()).toMatchObject({
           operation_id: 'op-other',
-          reservation_state: 'reserved',
+          claim_state: 'reserved',
         });
       }
     );
@@ -1104,8 +1112,9 @@ describe('adding an identifier again after it was removed', () => {
       beforeStatement('UPDATE lookup_bucket_counters', () => {
         lookupDatabase
           .prepare(
-            `UPDATE lookup_identifier_reservations
-                SET account_id = 'account-b', operation_id = 'op-other', lease_expires_at = 99999`
+            `UPDATE lookup_identifier_claims
+                SET account_id = 'account-b', operation_id = 'op-other', lease_expires_at = 99999
+              WHERE claim_kind = 'reservation'`
           )
           .run();
       });
@@ -1136,7 +1145,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(outboxStatus('op-x')).toBe('succeeded');
       expect(reservationRow()).toMatchObject({
         operation_id: 'op-y',
-        reservation_state: 'released',
+        claim_state: 'released',
       });
     }
 
@@ -1186,7 +1195,7 @@ describe('adding an identifier again after it was removed', () => {
       expect(reservationRow()).toMatchObject({
         account_id: 'account-b',
         operation_id: 'op-z',
-        reservation_state: 'committed',
+        claim_state: 'committed',
       });
       expect(routeRows()).toEqual([
         expect.objectContaining({ account_id: 'account-a', lifecycle_state: 'disabled' }),
@@ -1301,12 +1310,12 @@ describe('adding an identifier again after it was removed', () => {
         expect(
           lookupDatabase
             .prepare(
-              `SELECT hmac_key_generation, reservation_state, operation_id FROM lookup_identifier_reservations`
+              `SELECT hmac_key_generation, claim_state, operation_id
+                 FROM lookup_identifier_claims
+                WHERE claim_kind = 'reservation'`
             )
             .all()
-        ).toEqual([
-          { hmac_key_generation: 1, reservation_state: 'committed', operation_id: 'op-x' },
-        ]);
+        ).toEqual([{ hmac_key_generation: 1, claim_state: 'committed', operation_id: 'op-x' }]);
       }
     );
 
@@ -1322,7 +1331,11 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual(routes);
       expect(publicationCount()).toBe(count);
       expect(
-        lookupDatabase.prepare(`SELECT COUNT(*) AS count FROM lookup_identifier_reservations`).get()
+        lookupDatabase
+          .prepare(
+            `SELECT COUNT(*) AS count FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+          )
+          .get()
       ).toEqual({ count: 1 });
     });
 
@@ -1333,21 +1346,25 @@ describe('adding an identifier again after it was removed', () => {
       const candidate = await createLookupBlindIndex('external_subject', DID, shared.currentKey);
       lookupDatabase
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-           virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-           identifier_blind_digest, account_id, reservation_state, operation_id,
+          `INSERT INTO lookup_identifier_claims (
+           claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
+           identifier_blind_digest, claim_id, account_id, claim_state, operation_id,
            created_at, updated_at, committed_at
-         ) VALUES (?, 'tenant-a', 'external_subject', 1, 2, ?, 'account-a', 'committed',
+         ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', 1, 2, ?, '', 'account-a', 'committed',
                    'hmac-reindex:rotation', 1000, 1000, 1000)`
         )
         .run(candidate.virtualBucket, candidate.digest);
       const before = lookupDatabase
-        .prepare(`SELECT * FROM lookup_identifier_reservations WHERE hmac_key_generation = 2`)
+        .prepare(
+          `SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation' AND hmac_key_generation = 2`
+        )
         .get();
       await expect(productionAdd('account-a', 'op-x')).resolves.toMatchObject({ status: 201 });
       expect(
         lookupDatabase
-          .prepare(`SELECT * FROM lookup_identifier_reservations WHERE hmac_key_generation = 2`)
+          .prepare(
+            `SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation' AND hmac_key_generation = 2`
+          )
           .get()
       ).toEqual(before);
       expect(await resolveAccounts()).toEqual(['account-a']);
@@ -1355,16 +1372,20 @@ describe('adding an identifier again after it was removed', () => {
 
     it('fails closed when a pinned key has been retired', async () => {
       await productionAdd('account-a', 'op-x');
-      const before = lookupDatabase.prepare(`SELECT * FROM lookup_identifier_reservations`).all();
+      const before = lookupDatabase
+        .prepare(`SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`)
+        .all();
       const outbox = storedPayload();
       rotate();
       shared.previousAvailable = false;
       await expect(productionAdd('account-a', 'op-x')).rejects.toThrow(
         'account_identifier_addition_outbox_conflict'
       );
-      expect(lookupDatabase.prepare(`SELECT * FROM lookup_identifier_reservations`).all()).toEqual(
-        before
-      );
+      expect(
+        lookupDatabase
+          .prepare(`SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`)
+          .all()
+      ).toEqual(before);
       expect(storedPayload()).toEqual(outbox);
     });
 
@@ -1394,7 +1415,7 @@ describe('adding an identifier again after it was removed', () => {
         },
       });
       const reservationsBefore = lookupDatabase
-        .prepare(`SELECT * FROM lookup_identifier_reservations`)
+        .prepare(`SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`)
         .all();
       const outboxBefore = storedPayload();
       await expect(
@@ -1407,9 +1428,11 @@ describe('adding an identifier again after it was removed', () => {
           productionDependencies()
         )
       ).rejects.toThrow('account_identifier_addition_outbox_conflict');
-      expect(lookupDatabase.prepare(`SELECT * FROM lookup_identifier_reservations`).all()).toEqual(
-        reservationsBefore
-      );
+      expect(
+        lookupDatabase
+          .prepare(`SELECT * FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`)
+          .all()
+      ).toEqual(reservationsBefore);
       expect(storedPayload()).toEqual(outboxBefore);
     });
   });
@@ -1428,12 +1451,12 @@ describe('adding an identifier again after it was removed', () => {
     }) {
       lookupDatabase
         .prepare(
-          `INSERT INTO lookup_identifier_reservations (
-             virtual_bucket, tenant_id, index_kind, normalization_version,
-             hmac_key_generation, identifier_blind_digest, account_id,
-             reservation_state, operation_id, lease_expires_at, committed_at, released_at,
+          `INSERT INTO lookup_identifier_claims (
+             claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+             hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+             claim_state, operation_id, lease_expires_at, committed_at, released_at,
              created_at, updated_at
-           ) VALUES (?, 'tenant-a', 'external_subject', ?, ?, ?, ?, ?, ?, NULL, 1, NULL, 1, ?)`
+           ) VALUES ('reservation', ?, 'tenant-a', 'external_subject', ?, ?, ?, '', ?, ?, ?, NULL, 1, NULL, 1, ?)`
         )
         .run(
           didIndex.virtualBucket,

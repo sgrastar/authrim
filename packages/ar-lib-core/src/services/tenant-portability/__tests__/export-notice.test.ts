@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../../db/adapter';
@@ -25,17 +25,10 @@ let notices: TenantBackupExportNotices;
 
 beforeEach(() => {
   db = new DatabaseSync(':memory:');
-  for (const file of [
-    '001_0_5_0_control_baseline.sql',
-    '004_backup_boundary_rearm.sql',
-    '005_backup_export_notice.sql',
-  ])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../../../migrations/control/d1/', import.meta.url),
-        file
-      )
-    );
+  for (const ddl of readCurrentStreamSql(
+    new URL('../../../../../../migrations/control/d1/', import.meta.url)
+  ))
+    db.exec(ddl);
   adapter = {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T) ?? null;
@@ -65,10 +58,13 @@ describe('background permits under an export notice', () => {
     await expect(
       admission.acquire('tenant-b', 'background-b', 2_000, { background: true })
     ).resolves.toBe(true);
-    expect(db.prepare('SELECT id FROM tenant_backup_mutation_permits ORDER BY id').all()).toEqual([
-      { id: 'background-b' },
-      { id: 'request-a' },
-    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT resource_id AS id FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' ORDER BY resource_id"
+        )
+        .all()
+    ).toEqual([{ id: 'background-b' }, { id: 'request-a' }]);
   });
 
   it('refuses background environment permits while any tenant has a notice', async () => {
@@ -161,7 +157,11 @@ describe('export notice drain', () => {
     await admission.acquire('tenant-a', 'gap', 61_010, { background: true });
     await expect(short(61_020)).resolves.toBe(false);
     expect(
-      db.prepare('SELECT created_at,armed_at,expires_at FROM tenant_backup_export_notices').get()
+      db
+        .prepare(
+          "SELECT created_at,armed_at,expires_at FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .get()
     ).toEqual({ created_at: 1_000, armed_at: 61_020, expires_at: 121_020 });
   });
 
@@ -186,12 +186,24 @@ describe('export notice drain', () => {
     await arm(1_000);
     // Renewed every minute while the boundary keeps failing: the expiry never passes the cap.
     for (let now = 61_000; now < 1_000 + WAIT + TTL; now += 60_000) await arm(now);
-    expect(db.prepare('SELECT expires_at FROM tenant_backup_export_notices').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT expires_at FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .get()
+    ).toEqual({
       expires_at: 1_000 + WAIT + TTL,
     });
     await expect(arm(1_000 + WAIT + TTL)).resolves.toBe(true);
     await expect(arm(1_000 + WAIT + TTL + 60_000)).resolves.toBe(true);
-    expect(db.prepare('SELECT expires_at FROM tenant_backup_export_notices').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT expires_at FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .get()
+    ).toEqual({
       expires_at: 1_000 + WAIT + TTL,
     });
     await expect(
@@ -209,7 +221,11 @@ describe('export notice drain', () => {
       await notices.clear({ tenantId: 'tenant-z', operationId: 'other', now });
     }
     expect(
-      db.prepare('SELECT created_at,expires_at,renewed_at FROM tenant_backup_export_notices').get()
+      db
+        .prepare(
+          "SELECT created_at,expires_at,renewed_at FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .get()
     ).toEqual({ created_at: 1_000, expires_at: 1_000 + TTL, renewed_at: 172_800_000 });
     await expect(
       admission.acquire('tenant-a', 'background', 172_800_001, { background: true })
@@ -220,8 +236,13 @@ describe('export notice drain', () => {
     for (let i = 0; i < TENANT_BACKUP_EXPORT_NOTICE_SWEEP_LIMIT + 8; i++)
       await arm(1_000, 'tenant-old', `export-${i}`);
     const count = () =>
-      (db.prepare('SELECT COUNT(*) AS n FROM tenant_backup_export_notices').get() as { n: number })
-        .n;
+      (
+        db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+          )
+          .get() as { n: number }
+      ).n;
     // Armed again a moment short of the retention: kept.
     await arm(TENANT_BACKUP_EXPORT_NOTICE_RETENTION_MS, 'tenant-new', 'export-new');
     expect(count()).toBe(TENANT_BACKUP_EXPORT_NOTICE_SWEEP_LIMIT + 9);
@@ -229,16 +250,24 @@ describe('export notice drain', () => {
     await arm(later, 'tenant-new', 'export-new');
     expect(count()).toBe(9);
     await arm(later + 1, 'tenant-new', 'export-new');
-    expect(db.prepare('SELECT operation_id FROM tenant_backup_export_notices').all()).toEqual([
-      { operation_id: 'export-new' },
-    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT operation_id FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .all()
+    ).toEqual([{ operation_id: 'export-new' }]);
   });
 
   it('renews an unexpired notice without moving its start', async () => {
     await arm(1_000);
     await arm(30_000);
     expect(
-      db.prepare('SELECT created_at,armed_at,expires_at FROM tenant_backup_export_notices').get()
+      db
+        .prepare(
+          "SELECT created_at,armed_at,expires_at FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .get()
     ).toEqual({ created_at: 1_000, armed_at: 1_000, expires_at: 30_000 + TTL });
   });
 
@@ -265,7 +294,11 @@ describe('export notice drain', () => {
     // Expired but recently armed notices stay: they hold their operation's first notice.
     await notices.clear({ tenantId: 'tenant-c', operationId: 'export-3', now: 500_001 });
     expect(
-      db.prepare('SELECT tenant_id FROM tenant_backup_export_notices ORDER BY tenant_id').all()
+      db
+        .prepare(
+          "SELECT tenant_id FROM control_backup_boundaries WHERE boundary_kind='export_notice' ORDER BY tenant_id"
+        )
+        .all()
     ).toEqual([{ tenant_id: 'tenant-a' }, { tenant_id: 'tenant-b' }]);
     await arm(TENANT_BACKUP_EXPORT_NOTICE_RETENTION_MS, 'tenant-c', 'export-3');
     await notices.clear({
@@ -273,13 +306,23 @@ describe('export notice drain', () => {
       operationId: 'export-3',
       now: TENANT_BACKUP_EXPORT_NOTICE_RETENTION_MS + 1_000 + TTL,
     });
-    expect(db.prepare('SELECT tenant_id FROM tenant_backup_export_notices').all()).toEqual([]);
+    expect(
+      db
+        .prepare(
+          "SELECT tenant_id FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .all()
+    ).toEqual([]);
     await arm(600_000, 'tenant-a', 'export-1');
     await arm(600_000, 'tenant-b', 'export-2');
     await notices.clear({ tenantId: 'tenant-a', operationId: 'export-1', now: 600_001 });
-    expect(db.prepare('SELECT tenant_id FROM tenant_backup_export_notices').all()).toEqual([
-      { tenant_id: 'tenant-b' },
-    ]);
+    expect(
+      db
+        .prepare(
+          "SELECT tenant_id FROM control_backup_boundaries WHERE boundary_kind='export_notice'"
+        )
+        .all()
+    ).toEqual([{ tenant_id: 'tenant-b' }]);
   });
 
   it('refuses lifetimes and waits that are not among the choices', async () => {

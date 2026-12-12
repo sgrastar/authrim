@@ -48,14 +48,46 @@ const disable = (provider: keyof typeof IDS = 'turnstile') => ({
   enabled: false,
 });
 const installation = () =>
-  database.prepare('SELECT * FROM plugin_runner_installations').get() as
-    | Record<string, unknown>
-    | undefined;
-const configRows = () =>
-  rows<Record<string, unknown>>(
-    database,
-    'SELECT * FROM plugin_runner_human_verification_configs ORDER BY config_version'
+  database
+    .prepare("SELECT * FROM plugin_installations WHERE record_kind = 'installation'")
+    .get() as Record<string, unknown> | undefined;
+const policyRecord = () =>
+  database
+    .prepare("SELECT * FROM plugin_installations WHERE record_kind = 'plugin_policy'")
+    .get() as Record<string, unknown> | undefined;
+const hookPolicies = (): Array<Record<string, unknown>> => {
+  const row = policyRecord();
+  if (!row || typeof row.hook_policies_json !== 'string') return [];
+  return (JSON.parse(row.hook_policies_json) as Array<Record<string, unknown>>).map((entry) => ({
+    plugin_id: row.plugin_id,
+    ...entry,
+  }));
+};
+const egressHosts = (): Array<Record<string, unknown>> => {
+  const row = policyRecord();
+  if (!row || typeof row.egress_allowed_hosts_json !== 'string') return [];
+  return (JSON.parse(row.egress_allowed_hosts_json) as Array<Record<string, unknown>>).map(
+    (entry) => ({
+      plugin_id: row.plugin_id,
+      ...entry,
+    })
   );
+};
+const configRows = (): Array<Record<string, unknown>> => {
+  const inst = installation();
+  if (!inst || typeof inst.human_verification_json !== 'string') return [];
+  const parsed = JSON.parse(inst.human_verification_json) as Record<
+    string,
+    Record<string, unknown>
+  >;
+  return Object.entries(parsed)
+    .sort(([left], [right]) => Number(left) - Number(right))
+    .map(([version, config]) => ({
+      installation_id: inst.installation_id,
+      config_version: Number(version),
+      ...config,
+    }));
+};
 
 beforeEach(() => {
   database = openRunnerDatabase();
@@ -135,7 +167,7 @@ describe('disabling', () => {
       created_at: 1_000,
       updated_at: 1_000,
     });
-    expect(rows(database, 'SELECT * FROM plugin_runner_hook_policies')).toEqual([
+    expect(hookPolicies()).toEqual([
       {
         plugin_id: IDS.hcaptcha,
         capability: 'human_verification.verify',
@@ -148,7 +180,7 @@ describe('disabling', () => {
         updated_at: 1_000,
       },
     ]);
-    expect(rows(database, 'SELECT * FROM plugin_runner_egress_allowed_hosts')).toEqual([
+    expect(egressHosts()).toEqual([
       {
         plugin_id: IDS.hcaptcha,
         rule_id: 'siteverify',
@@ -162,9 +194,9 @@ describe('disabling', () => {
     'approves the verification host of %s',
     async (provider, [host]) => {
       await store().store.configure(disable(provider as keyof typeof IDS));
-      expect(rows(database, 'SELECT host_pattern FROM plugin_runner_egress_allowed_hosts')).toEqual(
-        [{ host_pattern: host }]
-      );
+      expect(egressHosts().map((entry) => ({ host_pattern: entry.host_pattern }))).toEqual([
+        { host_pattern: host },
+      ]);
     }
   );
   it('disables an enabled installation without touching its stored configuration', async () => {
@@ -188,13 +220,16 @@ describe('disabling', () => {
     await expect(store().store.configure(disable('hcaptcha'))).rejects.toThrow(
       /^plugin_human_verification_reflection_invalid$/u
     );
-    expect(rows(database, 'SELECT tenant_id, plugin_id FROM plugin_runner_installations')).toEqual([
-      { tenant_id: 'tenant-a', plugin_id: IDS.turnstile },
-    ]);
+    expect(
+      rows(
+        database,
+        "SELECT tenant_id, plugin_id FROM plugin_installations WHERE record_kind = 'installation'"
+      )
+    ).toEqual([{ tenant_id: 'tenant-a', plugin_id: IDS.turnstile }]);
   });
   it('refuses an installation that is not a built-in one', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', '${IDS.turnstile}', 'dynamic_worker', 'script', 'disabled', 1, 1, 1)`
+      `INSERT INTO plugin_installations (installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'installation', 'tenant-a', '${IDS.turnstile}', 'dynamic_worker', 'script', 'disabled', 1, 1, 1)`
     );
     await expect(store().store.configure(disable())).rejects.toThrow(
       /^plugin_human_verification_reflection_invalid$/u
@@ -202,7 +237,7 @@ describe('disabling', () => {
   });
   it('refuses a blocked installation', async () => {
     database.exec(
-      `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', '${IDS.turnstile}', 'in_process', NULL, 'blocked', 1, 1, 1)`
+      `INSERT INTO plugin_installations (installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'installation', 'tenant-a', '${IDS.turnstile}', 'in_process', NULL, 'blocked', 1, 1, 1)`
     );
     await expect(store().store.configure(disable())).rejects.toThrow(
       /^plugin_human_verification_reflection_invalid$/u
@@ -249,7 +284,7 @@ describe('enabling', () => {
       expect(
         rows(
           database,
-          'SELECT config_key, config_version, injection_kind, injection_name, destination_host FROM plugin_runner_encrypted_configs'
+          "SELECT config_key, config_version, injection_kind, injection_name, destination_host FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
         )
       ).toEqual([
         {
@@ -262,7 +297,10 @@ describe('enabling', () => {
       ]);
       expect(
         JSON.stringify(
-          rows(database, 'SELECT encrypted_value FROM plugin_runner_encrypted_configs')
+          rows(
+            database,
+            "SELECT encrypted_value FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
+          )
         )
       ).not.toContain('secret-key');
       expect(installation()).toMatchObject({
@@ -326,7 +364,7 @@ describe('enabling', () => {
     expect(
       rows(
         database,
-        'SELECT config_version FROM plugin_runner_encrypted_configs ORDER BY config_version'
+        "SELECT config_version FROM plugin_encrypted_configs WHERE record_kind = 'credential' ORDER BY config_version"
       )
     ).toEqual([{ config_version: 2 }, { config_version: 3 }]);
   });
@@ -371,10 +409,26 @@ describe('enabling', () => {
     ).rejects.toThrow(CONFIG_INVALID);
   });
   it('refuses a stored configuration of that version that differs', async () => {
-    database.exec(
-      `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', '${IDS.turnstile}', 'in_process', NULL, 'disabled', 1, 1, 1);
-       INSERT INTO plugin_runner_human_verification_configs (installation_id, config_version, provider, site_key, expected_hostname, widget_mode, score_threshold, config_fingerprint, created_at, updated_at) VALUES ('installation-a', 2, 'turnstile', 'another-key', NULL, 'managed', 0.5, '${'a'.repeat(64)}', 1, 1)`
-    );
+    const conflictingJson = JSON.stringify({
+      '2': {
+        provider: 'turnstile',
+        site_key: 'another-key',
+        expected_hostname: null,
+        widget_mode: 'managed',
+        score_threshold: 0.5,
+        config_fingerprint: 'a'.repeat(64),
+        created_at: 1,
+        updated_at: 1,
+      },
+    });
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, human_verification_json, created_at, updated_at
+         ) VALUES ('installation-a', 'installation', 'tenant-a', ?, 'in_process', NULL, 'disabled', 1, ?, 1, 1)`
+      )
+      .run(IDS.turnstile, conflictingJson);
     await expect(store().store.configure(enable())).rejects.toThrow(
       /^plugin_human_verification_config_conflict$/u
     );
@@ -382,7 +436,15 @@ describe('enabling', () => {
   it('refuses a prior operation that points below the first config version', async () => {
     await store().store.configure(disable());
     database.exec(
-      `INSERT INTO plugin_runner_config_mutations (operation_id, installation_id, tenant_id, request_fingerprint, fingerprint_key_id, target_config_version, state, created_at, applied_at, updated_at) VALUES ('operation-1', 'installation-a', 'tenant-a', '${'a'.repeat(64)}', 'mutation-v1', 1, 'applied', 1, 1, 1)`
+      `INSERT INTO plugin_encrypted_configs (
+         installation_id, config_key, config_version, record_kind, tenant_id,
+         operation_id, reencrypt_state, last_mutation_json, created_at, updated_at
+       ) VALUES (
+         'installation-a', '__mutation__', 1, 'mutation', 'tenant-a',
+         'operation-1', 'not_applicable',
+         '{"request_fingerprint":"${'a'.repeat(64)}","fingerprint_key_id":"mutation-v1","state":"applied","applied_at":1}',
+         1, 1
+       )`
     );
     await expect(store().store.configure(enable())).rejects.toThrow(
       /^plugin_human_verification_version_invalid$/u
@@ -402,10 +464,12 @@ describe('enabling', () => {
     const { store: s, calls } = store();
     await s.configure(disable());
     const batch = calls.find((c) => c.kind === 'batch');
-    expect(batch?.values.slice(0, 5)).toEqual([
+    expect(batch?.values.slice(0, 7)).toEqual([
       'installation-a',
       'tenant-a',
       IDS.turnstile,
+      expect.any(String),
+      expect.any(String),
       1_000,
       1_000,
     ]);
@@ -449,25 +513,26 @@ describe('identifier and boundary edges', () => {
     }
   });
   it.each([
-    ['provider', "provider = 'recaptcha'"],
-    ['hostname', "expected_hostname = 'other.example.test'"],
-    ['widget mode', "widget_mode = 'invisible'"],
-    ['threshold', 'score_threshold = 0.9'],
-    ['fingerprint', `config_fingerprint = '${'b'.repeat(64)}'`],
-  ])(
-    'refuses a stored configuration of that version whose %s differs',
-    async (_label, assignment) => {
-      await store().store.configure(enable('hcaptcha', { expectedHostname: 'login.example.test' }));
-      database.exec(`UPDATE plugin_runner_human_verification_configs SET ${assignment}`);
-      database.exec(
-        'DELETE FROM plugin_runner_encrypted_configs; DELETE FROM plugin_runner_config_mutations'
-      );
-      database.exec(
-        "UPDATE plugin_runner_installations SET config_version = 1, state = 'disabled'"
-      );
-      await expect(
-        store().store.configure(enable('hcaptcha', { expectedHostname: 'login.example.test' }))
-      ).rejects.toThrow(/^plugin_human_verification_config_conflict$/u);
-    }
-  );
+    ['provider', { provider: 'recaptcha' }],
+    ['hostname', { expected_hostname: 'other.example.test' }],
+    ['widget mode', { widget_mode: 'invisible' }],
+    ['threshold', { score_threshold: 0.9 }],
+    ['fingerprint', { config_fingerprint: 'b'.repeat(64) }],
+  ])('refuses a stored configuration of that version whose %s differs', async (_label, patch) => {
+    await store().store.configure(enable('hcaptcha', { expectedHostname: 'login.example.test' }));
+    const current = JSON.parse(String(installation()?.human_verification_json)) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    current['2'] = { ...current['2'], ...patch };
+    database
+      .prepare(
+        "UPDATE plugin_installations SET human_verification_json = ?, config_version = 1, state = 'disabled' WHERE installation_id = 'installation-a'"
+      )
+      .run(JSON.stringify(current));
+    database.exec('DELETE FROM plugin_encrypted_configs');
+    await expect(
+      store().store.configure(enable('hcaptcha', { expectedHostname: 'login.example.test' }))
+    ).rejects.toThrow(/^plugin_human_verification_config_conflict$/u);
+  });
 });

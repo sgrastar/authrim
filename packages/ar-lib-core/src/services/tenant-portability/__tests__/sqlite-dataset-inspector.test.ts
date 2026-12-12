@@ -319,7 +319,7 @@ it('reports legacy mapping graph columns before generic schema rejection, includ
     schema,
     rowShape: {
       id: 'mapping-graph-023',
-      assert: (row) => assertMappingGraphBackupShape('admin.mapping_transform_steps', row),
+      assert: (row) => assertMappingGraphBackupShape('admin.field_mapping_versions', row),
     },
     inspectRow: async () => [],
   });

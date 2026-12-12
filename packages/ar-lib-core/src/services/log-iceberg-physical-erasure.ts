@@ -33,7 +33,11 @@ import {
   type LogIcebergCatalogEnv,
 } from './log-iceberg-catalog';
 import { LOG_ICEBERG_DB_NOW } from './log-iceberg-lease';
-import { LOG_ICEBERG_PURGE_CUTOFF } from './log-iceberg-retention-scope';
+import {
+  LOG_ICEBERG_PURGE_CUTOFF,
+  parseLogIcebergRetentionJobConfig,
+} from './log-iceberg-retention-scope';
+import { parseIcebergExportBatchMetadata } from './log-iceberg-export';
 import { logIcebergDigest } from './log-iceberg-store';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
 
@@ -64,18 +68,26 @@ export type LogIcebergPhysicalRetentionInput = Omit<SubjectInput, 'erasureId' | 
   sourceDataset: string;
   cutoff: number;
 };
-function ledger(input: Input) {
-  return input.retention
-    ? ({
-        jobs: 'log_iceberg_retention_jobs',
-        artifacts: 'log_iceberg_retention_artifacts',
-        ownerColumn: 'retention_id',
-      } as const)
-    : ({
-        jobs: 'log_iceberg_subject_erasures',
-        artifacts: 'log_iceberg_erasure_artifacts',
-        ownerColumn: 'erasure_id',
-      } as const);
+function artifactKind(input: Input): 'retention_artifact' | 'erasure_artifact' {
+  return input.retention ? 'retention_artifact' : 'erasure_artifact';
+}
+export function logIcebergArtifactGovernanceId(
+  kind: 'retention_artifact' | 'erasure_artifact',
+  parentId: string,
+  tableUuid: string,
+  pathDigest: string
+): string {
+  return `${kind}:${parentId}:${tableUuid}:${pathDigest}`;
+}
+export async function deleteLogIcebergGovernanceArtifacts(
+  admin: Pick<DatabaseAdapter, 'execute'>,
+  kind: 'retention_artifact' | 'erasure_artifact',
+  parentId: string
+): Promise<void> {
+  await admin.execute(
+    `DELETE FROM log_iceberg_governance WHERE governance_kind=? AND parent_id=?`,
+    [kind, parentId]
+  );
 }
 function scanScope(input: Input) {
   return {
@@ -141,7 +153,7 @@ interface GcState {
 function fence(input: Input): { sql: string; params: string[] } {
   if (!/^[a-f0-9-]{36}$/.test(input.leaseToken)) throw new Error('log_iceberg_gc_fence_invalid');
   return {
-    sql: `EXISTS(SELECT 1 FROM scheduled_task_leases WHERE task_id=? AND lease_token=? AND lease_until>${LOG_ICEBERG_DB_NOW})`,
+    sql: `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${LOG_ICEBERG_DB_NOW})`,
     params: [`log_iceberg:${input.config.tableUuid}`, input.leaseToken],
   };
 }
@@ -356,6 +368,9 @@ function parseState(text: string | undefined, scope: string, table: IcebergLoade
   if (v.reason !== undefined) row.reason = stateString(v.reason, /^[a-z][a-z0-9_]{0,95}$/);
   return row;
 }
+const ARTIFACT_COLUMNS =
+  'table_uuid,path_digest,object_path AS path,origin,owner_identity,operation_id,witness_snapshot_id,state';
+
 async function recordArtifact(
   ports: LogIcebergPhysicalErasurePorts,
   input: Input,
@@ -372,14 +387,26 @@ async function recordArtifact(
   located(input.config, table, value.path);
   const guard = fence(input);
   const digest = await logIcebergDigest(value.path);
+  const kind = artifactKind(input);
+  const rowId = logIcebergArtifactGovernanceId(
+    kind,
+    input.erasureId,
+    input.config.tableUuid,
+    digest
+  );
   await ports.admin.execute(
-    `INSERT INTO ${ledger(input).artifacts}(${ledger(input).ownerColumn},table_uuid,path_digest,path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at)
-    SELECT ?,?,?,?,?,?,?,?,'found',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
-    ON CONFLICT(${ledger(input).ownerColumn},table_uuid,path_digest) DO UPDATE SET path=CASE WHEN ${ledger(input).artifacts}.path=excluded.path THEN excluded.path ELSE NULL END,
-      origin=CASE WHEN excluded.origin='committed' THEN 'committed' ELSE ${ledger(input).artifacts}.origin END,
-      witness_snapshot_id=COALESCE(${ledger(input).artifacts}.witness_snapshot_id,excluded.witness_snapshot_id),
-      owner_identity=COALESCE(${ledger(input).artifacts}.owner_identity,excluded.owner_identity),operation_id=CASE WHEN excluded.origin='committed' AND ${ledger(input).artifacts}.operation_id LIKE 'gc-rewrite:%' THEN NULL ELSE COALESCE(${ledger(input).artifacts}.operation_id,excluded.operation_id) END,state=CASE WHEN excluded.origin='committed' AND ? THEN 'found' ELSE ${ledger(input).artifacts}.state END,updated_at=excluded.updated_at`,
+    `INSERT INTO log_iceberg_governance(id,governance_kind,parent_id,table_uuid,path_digest,object_path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at)
+    SELECT ?,?,?,?,?,?,?,?,?,?,'found',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
+    ON CONFLICT(id) DO UPDATE SET object_path=CASE WHEN log_iceberg_governance.object_path=excluded.object_path THEN excluded.object_path ELSE NULL END,
+      origin=CASE WHEN excluded.origin='committed' THEN 'committed' ELSE log_iceberg_governance.origin END,
+      witness_snapshot_id=COALESCE(log_iceberg_governance.witness_snapshot_id,excluded.witness_snapshot_id),
+      owner_identity=COALESCE(log_iceberg_governance.owner_identity,excluded.owner_identity),
+      operation_id=CASE WHEN excluded.origin='committed' AND log_iceberg_governance.operation_id LIKE 'gc-rewrite:%' THEN NULL ELSE COALESCE(log_iceberg_governance.operation_id,excluded.operation_id) END,
+      state=CASE WHEN log_iceberg_governance.object_path IS NULL OR log_iceberg_governance.object_path<>excluded.object_path THEN NULL WHEN excluded.origin='committed' AND ?=1 THEN 'found' ELSE log_iceberg_governance.state END,
+      updated_at=excluded.updated_at`,
     [
+      rowId,
+      kind,
       input.erasureId,
       input.config.tableUuid,
       digest,
@@ -411,8 +438,8 @@ async function inventoriedManifests(
   if (paths.length > 64) throw new Error('log_iceberg_gc_snapshot_inventory_invalid');
   const digests = await Promise.all(paths.map((path) => logIcebergDigest(path)));
   const rows = await ports.admin.query<{ path: string | null }>(
-    `SELECT path FROM ${ledger(input).artifacts} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND state='found' AND origin='committed' AND updated_at>? AND path_digest IN(${digests.map(() => '?').join(',')})`,
-    [input.erasureId, input.config.tableUuid, since, ...digests],
+    `SELECT object_path AS path FROM log_iceberg_governance WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND state='found' AND origin='committed' AND updated_at>? AND path_digest IN(${digests.map(() => '?').join(',')})`,
+    [artifactKind(input), input.erasureId, input.config.tableUuid, since, ...digests],
     { consistencyClass: 'primary_required' }
   );
   const wanted = new Set(paths);
@@ -426,13 +453,18 @@ async function artifacts(
   after = '',
   limit = 32
 ): Promise<Artifact[]> {
+  const retiredIds = input.retiredDeleteIntents.map((v) => v.operationId);
+  if (!input.logicalVerified && retiredIds.length === 0) return [];
+  const retiredFilter = input.logicalVerified
+    ? '1=1'
+    : `origin='root_uncommitted' AND operation_id IN(${retiredIds.map(() => '?').join(',')})`;
   return ports.admin.query<Artifact>(
-    `SELECT * FROM ${ledger(input).artifacts} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND state='found' AND (? OR (origin='root_uncommitted' AND operation_id IN(SELECT value FROM json_each(?)))) AND path_digest>? ORDER BY path_digest LIMIT ?`,
+    `SELECT ${ARTIFACT_COLUMNS} FROM log_iceberg_governance WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND state='found' AND (${retiredFilter}) AND path_digest>? ORDER BY path_digest LIMIT ?`,
     [
+      artifactKind(input),
       input.erasureId,
       input.config.tableUuid,
-      input.logicalVerified ? 1 : 0,
-      JSON.stringify(input.retiredDeleteIntents.map((v) => v.operationId)),
+      ...(input.logicalVerified ? [] : retiredIds),
       after,
       limit,
     ],
@@ -445,13 +477,15 @@ async function currentChunk(
   state: GcState
 ): Promise<Artifact[]> {
   if (!state.artifactDigests) return artifacts(ports, input, state.artifactAfter);
+  if (state.artifactDigests.length === 0) return [];
   const rows = await ports.admin.query<Artifact>(
-    `SELECT * FROM ${ledger(input).artifacts} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND (state='found' OR (? AND state='live_output')) AND path_digest IN(SELECT value FROM json_each(?)) ORDER BY path_digest LIMIT 32`,
+    `SELECT ${ARTIFACT_COLUMNS} FROM log_iceberg_governance WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND (state='found' OR (?=1 AND state='live_output')) AND path_digest IN(${state.artifactDigests.map(() => '?').join(',')}) ORDER BY path_digest LIMIT 32`,
     [
+      artifactKind(input),
       input.erasureId,
       input.config.tableUuid,
       state.phase === 'references' ? 1 : 0,
-      JSON.stringify(state.artifactDigests),
+      ...state.artifactDigests,
     ],
     { consistencyClass: 'primary_required' }
   );
@@ -464,8 +498,8 @@ async function updateRemoved(
 ): Promise<void> {
   const guard = fence(input);
   await ports.admin.execute(
-    `UPDATE ${ledger(input).artifacts} SET state='removed',removed_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
-    [input.erasureId, input.config.tableUuid, pathDigest, ...guard.params]
+    `UPDATE log_iceberg_governance SET state='removed',removed_at=${LOG_ICEBERG_DB_NOW},updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
+    [artifactKind(input), input.erasureId, input.config.tableUuid, pathDigest, ...guard.params]
   );
 }
 function clearReferences(state: GcState): void {
@@ -521,22 +555,109 @@ async function markLiveOutput(
 ): Promise<void> {
   const guard = fence(input);
   await ports.admin.execute(
-    `UPDATE ${ledger(input).artifacts} SET state='live_output',origin='committed',witness_snapshot_id=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
-    [snapshotId, input.erasureId, input.config.tableUuid, row.path_digest, ...guard.params]
+    `UPDATE log_iceberg_governance SET state='live_output',origin='committed',witness_snapshot_id=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND path_digest=? AND ${guard.sql}`,
+    [
+      snapshotId,
+      artifactKind(input),
+      input.erasureId,
+      input.config.tableUuid,
+      row.path_digest,
+      ...guard.params,
+    ]
   );
+}
+function safeJsonObject(text: string | null | undefined): Record<string, unknown> | null {
+  if (typeof text !== 'string' || !text) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
 }
 async function otherSnapshotHolds(
   ports: LogIcebergPhysicalErasurePorts,
   input: Input,
   table: IcebergLoadedTable
 ): Promise<string[]> {
-  const anchors = await ports.admin.query<{ snapshot_id: string; sequence_number: number | null }>(
-    `SELECT DISTINCT json_extract(json_extract(mutation_receipt_json,'$.deleteState'),'$.plan.snapshotId') AS snapshot_id,json_extract(json_extract(mutation_receipt_json,'$.deleteState'),'$.plan.sequenceNumber') AS sequence_number
-    FROM (SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_subject_erasures UNION ALL SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_retention_jobs) WHERE id!=? AND state!='completed' AND json_extract(mutation_receipt_json,'$.logicalVerified')=0 AND json_extract(json_extract(mutation_receipt_json,'$.deleteState'),'$.plan.tableUuid')=?
-    UNION SELECT DISTINCT json_extract(scan_cursor_json,'$.snapshotId'),NULL FROM (SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_subject_erasures UNION ALL SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_retention_jobs) WHERE id!=? AND state!='completed' AND json_extract(scan_cursor_json,'$.tableUuid')=? LIMIT 4097`,
-    [input.erasureId, input.config.tableUuid, input.erasureId, input.config.tableUuid],
-    { consistencyClass: 'primary_required' }
-  );
+  const [erasureRows, retentionRows] = await Promise.all([
+    ports.admin.query<{
+      scan_cursor_json: string | null;
+      mutation_receipt_json: string | null;
+    }>(
+      `SELECT scan_cursor_json,mutation_receipt_json FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND id<>? AND state<>'completed' LIMIT 4097`,
+      [input.erasureId],
+      { consistencyClass: 'primary_required' }
+    ),
+    ports.admin.query<{
+      cursor_json: string | null;
+      result: string | null;
+    }>(
+      `SELECT cursor_json,result FROM admin_jobs WHERE job_type='log_iceberg_retention' AND id<>? AND status<>'completed' LIMIT 4097`,
+      [input.erasureId],
+      { consistencyClass: 'primary_required' }
+    ),
+  ]);
+  const openJobs = [
+    ...erasureRows,
+    ...retentionRows.map((r) => ({
+      scan_cursor_json: r.cursor_json,
+      mutation_receipt_json: r.result,
+    })),
+  ];
+  const anchorMap = new Map<string, { snapshot_id: string; sequence_number: number | null }>();
+  const discoverySet = new Set<string>();
+  for (const job of openJobs) {
+    const receiptObj = safeJsonObject(job.mutation_receipt_json);
+    if (receiptObj) {
+      if (receiptObj.logicalVerified === false && typeof receiptObj.deleteState === 'string') {
+        const deleteStateObj = safeJsonObject(receiptObj.deleteState);
+        const plan = deleteStateObj ? safeJsonObject(JSON.stringify(deleteStateObj.plan)) : null;
+        if (
+          plan &&
+          plan.tableUuid === input.config.tableUuid &&
+          plan.snapshotId !== undefined &&
+          plan.snapshotId !== null
+        ) {
+          const snapshotId = String(plan.snapshotId);
+          const seq =
+            typeof plan.sequenceNumber === 'number' && Number.isSafeInteger(plan.sequenceNumber)
+              ? plan.sequenceNumber
+              : null;
+          anchorMap.set(`${snapshotId}:${seq ?? 'null'}`, {
+            snapshot_id: snapshotId,
+            sequence_number: seq,
+          });
+        }
+      }
+      if (typeof receiptObj.gcReceiptJson === 'string') {
+        const gcObj = safeJsonObject(receiptObj.gcReceiptJson);
+        if (
+          gcObj &&
+          gcObj.tableUuid === input.config.tableUuid &&
+          gcObj.phase === 'discover' &&
+          Array.isArray(gcObj.snapshots)
+        ) {
+          for (const snap of gcObj.snapshots) {
+            if (snap !== undefined && snap !== null) discoverySet.add(String(snap));
+          }
+        }
+      }
+    }
+    const cursorObj = safeJsonObject(job.scan_cursor_json);
+    if (
+      cursorObj &&
+      cursorObj.tableUuid === input.config.tableUuid &&
+      cursorObj.snapshotId !== undefined &&
+      cursorObj.snapshotId !== null
+    ) {
+      const snapshotId = String(cursorObj.snapshotId);
+      anchorMap.set(`${snapshotId}:null`, { snapshot_id: snapshotId, sequence_number: null });
+    }
+  }
+  const anchors = [...anchorMap.values()];
   if (anchors.length > 4096) throw new Error('log_iceberg_gc_hold_inventory_budget');
   const held = new Set<string>();
   for (const row of anchors) {
@@ -551,16 +672,12 @@ async function otherSnapshotHolds(
     }))
       held.add(id);
   }
-  const discoveries = await ports.admin.query<{ snapshot_id: string }>(
-    `SELECT DISTINCT CAST(h.value AS TEXT) AS snapshot_id FROM (SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_subject_erasures UNION ALL SELECT id,state,scan_cursor_json,mutation_receipt_json FROM log_iceberg_retention_jobs) e,json_each(json_extract(json_extract(e.mutation_receipt_json,'$.gcReceiptJson'),'$.snapshots')) h WHERE e.id!=? AND e.state!='completed' AND json_extract(json_extract(e.mutation_receipt_json,'$.gcReceiptJson'),'$.tableUuid')=? AND json_extract(json_extract(e.mutation_receipt_json,'$.gcReceiptJson'),'$.phase')='discover' LIMIT 4097`,
-    [input.erasureId, input.config.tableUuid],
-    { consistencyClass: 'primary_required' }
-  );
+  const discoveries = [...discoverySet];
   if (discoveries.length > 4096) throw new Error('log_iceberg_gc_hold_inventory_budget');
-  for (const row of discoveries) {
-    if (!table.metadata.snapshots?.some((s) => String(s['snapshot-id']) === row.snapshot_id))
+  for (const snapshotId of discoveries) {
+    if (!table.metadata.snapshots?.some((s) => String(s['snapshot-id']) === snapshotId))
       throw new Error('log_iceberg_gc_other_discovery_missing');
-    held.add(row.snapshot_id);
+    held.add(snapshotId);
   }
   if (held.size > 4096) throw new Error('log_iceberg_gc_hold_inventory_budget');
   return [...held];
@@ -572,19 +689,21 @@ async function advanceAnchor(
 ): Promise<{ tableUuid: string; snapshotId: string; sequenceNumber: number }[]> {
   const old = await ports.admin.query<{
     table_uuid: string;
-    snapshot_id: string;
+    snapshot_id: string | null;
     minimum_sequence_number: number;
   }>(
-    'SELECT table_uuid,snapshot_id,minimum_sequence_number FROM log_iceberg_read_watermarks WHERE table_uuid=?',
+    `SELECT scope_id AS table_uuid,correlation_id AS snapshot_id,epoch_or_version AS minimum_sequence_number FROM admin_coordination_state WHERE scope_id=? AND namespace='iceberg_watermark'`,
     [input.config.tableUuid],
     { consistencyClass: 'primary_required' }
   );
-  for (const row of old)
+  for (const row of old) {
+    if (typeof row.snapshot_id !== 'string') continue;
     assertIcebergSnapshotLineage(table.metadata, {
       tableUuid: row.table_uuid,
       snapshotId: row.snapshot_id,
-      sequenceNumber: row.minimum_sequence_number,
+      sequenceNumber: Number(row.minimum_sequence_number),
     });
+  }
   const snapshot = table.metadata.snapshots?.find(
     (s) => String(s['snapshot-id']) === String(table.metadata['current-snapshot-id'])
   );
@@ -593,8 +712,8 @@ async function advanceAnchor(
   const id = String(snapshot['snapshot-id']);
   const sequence = snapshot['sequence-number'] ?? 0;
   await ports.admin.execute(
-    `INSERT INTO log_iceberg_read_watermarks(id,table_uuid,minimum_sequence_number,snapshot_id,updated_at) SELECT ?,?,?,?,${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
-    ON CONFLICT(id) DO UPDATE SET minimum_sequence_number=excluded.minimum_sequence_number,snapshot_id=excluded.snapshot_id,updated_at=excluded.updated_at WHERE log_iceberg_read_watermarks.minimum_sequence_number<=excluded.minimum_sequence_number`,
+    `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,epoch_or_version,correlation_id,updated_at) SELECT ?,'iceberg_watermark',?,?,?,${LOG_ICEBERG_DB_NOW} WHERE ${guard.sql}
+    ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET epoch_or_version=excluded.epoch_or_version,correlation_id=excluded.correlation_id,updated_at=excluded.updated_at WHERE admin_coordination_state.epoch_or_version<=excluded.epoch_or_version`,
     [input.config.tableUuid, input.config.tableUuid, sequence, id, ...guard.params]
   );
   return [{ tableUuid: input.config.tableUuid, snapshotId: id, sequenceNumber: sequence }];
@@ -617,18 +736,41 @@ async function runPhysicalArchiveRemovalStep(
   await assertFence();
   let table = await ports.catalog.loadTable();
   await validateLogIcebergTable(config, table);
-  const owner = await ports.admin.queryOne<{
-    tenant_key: string;
-    subject_id: string;
-    source_dataset: string;
+  let owner: {
+    tenant_key: string | null;
+    subject_id: string | null;
+    source_dataset: string | null;
     cutoff?: number;
-  }>(
-    input.retention
-      ? `SELECT tenant_key,'' AS subject_id,source_dataset,cutoff FROM log_iceberg_retention_jobs WHERE id=? AND table_uuid=?`
-      : 'SELECT tenant_key,subject_id,source_dataset FROM log_iceberg_subject_erasures WHERE id=?',
-    input.retention ? [input.erasureId, config.tableUuid] : [input.erasureId],
-    { consistencyClass: 'primary_required' }
-  );
+  } | null = null;
+  if (input.retention) {
+    const jobRow = await ports.admin.queryOne<{
+      tenant_key: string | null;
+      config: string | null;
+    }>(
+      `SELECT tenant_key,config FROM admin_jobs WHERE job_type='log_iceberg_retention' AND id=?`,
+      [input.erasureId],
+      { consistencyClass: 'primary_required' }
+    );
+    const jobCfg = parseLogIcebergRetentionJobConfig(jobRow?.config);
+    if (jobRow && jobCfg && jobCfg.table_uuid === config.tableUuid) {
+      owner = {
+        tenant_key: jobRow.tenant_key,
+        subject_id: '',
+        source_dataset: jobCfg.source_dataset,
+        cutoff: jobCfg.cutoff,
+      };
+    }
+  } else {
+    owner = await ports.admin.queryOne<{
+      tenant_key: string | null;
+      subject_id: string | null;
+      source_dataset: string | null;
+    }>(
+      `SELECT tenant_key,subject_id,source_dataset FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND id=?`,
+      [input.erasureId],
+      { consistencyClass: 'primary_required' }
+    );
+  }
   if (
     !owner ||
     owner.tenant_key !== input.tenantKey ||
@@ -773,8 +915,8 @@ async function runPhysicalArchiveRemovalStep(
     return output(state);
   }
   if (state.phase === 'owned') {
-    const batch = await ports.admin.queryOne<{ id: string; checkpoint_json: string | null }>(
-      `SELECT id,checkpoint_json FROM log_iceberg_export_batches WHERE tenant_key=? AND source_dataset=? AND last_error_code=? AND id>? ORDER BY id LIMIT 1`,
+    const rawBatch = await ports.admin.queryOne<{ id: string; metadata_json: string }>(
+      `SELECT id,metadata_json FROM log_object_catalog WHERE object_kind='iceberg_batch' AND tenant_key=? AND source_dataset=? AND last_error_code=? AND id>? ORDER BY id LIMIT 1`,
       [
         input.tenantKey,
         input.retention?.sourceDataset ?? 'pii.pii_log',
@@ -783,6 +925,13 @@ async function runPhysicalArchiveRemovalStep(
       ],
       { consistencyClass: 'primary_required' }
     );
+    const batch = rawBatch
+      ? {
+          id: rawBatch.id,
+          checkpoint_json:
+            parseIcebergExportBatchMetadata(rawBatch.metadata_json)?.checkpoint_json ?? null,
+        }
+      : null;
     if (batch?.checkpoint_json) {
       const checkpoint: unknown = JSON.parse(batch.checkpoint_json);
       if (
@@ -896,8 +1045,8 @@ async function runPhysicalArchiveRemovalStep(
     const retired: string[] = [];
     for (const intent of input.retiredDeleteIntents) {
       const pending = await ports.admin.queryOne(
-        `SELECT 1 FROM ${ledger(input).artifacts} WHERE ${ledger(input).ownerColumn}=? AND table_uuid=? AND operation_id=? AND state!='removed' LIMIT 1`,
-        [input.erasureId, config.tableUuid, intent.operationId],
+        `SELECT 1 FROM log_iceberg_governance WHERE governance_kind=? AND parent_id=? AND table_uuid=? AND operation_id=? AND state<>'removed' LIMIT 1`,
+        [artifactKind(input), input.erasureId, config.tableUuid, intent.operationId],
         { consistencyClass: 'primary_required' }
       );
       if (!pending) retired.push(intent.operationId);

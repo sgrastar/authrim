@@ -60,9 +60,10 @@ const MESSAGE_JOB_HELD_STATES = new Set([
 ]);
 
 type StreamTable =
+  | 'object_catalog'
   | 'object_catalog_objects'
   | 'log_object_catalog'
-  | 'logging_dlq_items'
+  | 'logging_delivery_events'
   | 'logging_message_jobs';
 
 interface WorkItem {
@@ -157,7 +158,13 @@ function plannedEntry(
   family: TenantBackupR2SourceFamily,
   table: string
 ): PlannedInstalledSqliteDataset {
-  const entries = planned.filter((entry) => entry.dataset.id === `${family}.${table}`);
+  const datasetId =
+    family === 'admin' && table === 'log_object_catalog'
+      ? 'admin.log_object_catalog.log_dependencies'
+      : family === 'admin' && table === 'logging_delivery_events'
+        ? 'admin.logging_delivery_events.admin'
+        : `${family}.${table}`;
+  const entries = planned.filter((entry) => entry.dataset.id === datasetId);
   if (entries.length !== 1) invalid();
   return entries[0];
 }
@@ -174,14 +181,13 @@ function workItems(
       datasetId === 'artifacts.object_catalog_bodies'
         ? [
             { family: 'core', table: 'object_catalog_objects' },
-            { family: 'admin', table: 'object_catalog_objects' },
+            { family: 'admin', table: 'object_catalog' },
           ]
         : [
-            { family: 'core', table: 'log_object_catalog' },
             { family: 'admin', table: 'log_object_catalog' },
             ...(context.selection.admin
               ? [
-                  { family: 'admin' as const, table: 'logging_dlq_items' as const },
+                  { family: 'admin' as const, table: 'logging_delivery_events' as const },
                   { family: 'admin' as const, table: 'logging_message_jobs' as const },
                 ]
               : []),
@@ -326,6 +332,11 @@ async function logObjectRows(
     Object.hasOwn(row, 'source_table') && text(row, 'source_table') !== null;
   // Committed T0 index rows per (catalog, log type, plane, chunk), aggregated in SQL.
   const indexEntry = plannedEntry(planned, family, 'log_chunk_record_index');
+  const indexFilters: Record<string, string> = {
+    status: 'committed',
+    tenant_key: tenantKey,
+    ...(indexEntry.capture.columns.includes('index_kind') ? { index_kind: 'log_record' } : {}),
+  };
   const byCatalog = new Map<
     string,
     { logType: string; plane: string; chunkId: string; count: number; min: number; max: number }[]
@@ -343,7 +354,7 @@ async function logObjectRows(
         column: 'object_catalog_id',
         values: batch,
         groupColumns: ['object_catalog_id', 'log_type', 'plane', 'chunk_id'],
-        filters: { status: 'committed', tenant_key: tenantKey },
+        filters: indexFilters,
         rangeColumn: 'event_at',
         ...(indexEntry.partitions?.length ? { partitions: indexEntry.partitions } : {}),
         preimageLimit: LOOKUP_PREIMAGE_LIMIT,
@@ -459,18 +470,117 @@ async function objectCatalogRows(
   return joined;
 }
 
+interface RawAdminRepresentation {
+  id?: unknown;
+  bucket_binding?: unknown;
+  object_key?: unknown;
+  key_version?: unknown;
+  checksum_sha256?: unknown;
+  total_bytes?: unknown;
+  deleted_at?: unknown;
+}
+
+/** Join Admin T0 object_catalog rows (inline representations_json) with sensitive_detail rows in log_chunk_record_index. */
+async function adminObjectCatalogRows(
+  source: SliceSource,
+  planned: readonly PlannedInstalledSqliteDataset[],
+  rows: readonly PortableSqliteRow[]
+): Promise<TenantBackupObjectCatalogRow[]> {
+  const activeCatalogs = rows.filter(
+    (catalog) =>
+      requiredText(catalog, 'tenant_id') === source.tenantId &&
+      integer(catalog, 'deleted_at') === null &&
+      requiredText(catalog, 'object_class') !== 'dr_bundle'
+  );
+  if (!activeCatalogs.length) return [];
+  const catalogIds = activeCatalogs.map((catalog) => requiredText(catalog, 'id'));
+  const sensitive = new Map<string, PortableSqliteRow>();
+  for (const row of await lookup(
+    source,
+    plannedEntry(planned, 'admin', 'log_chunk_record_index'),
+    'object_catalog_id',
+    catalogIds
+  )) {
+    if (
+      text(row, 'index_kind') === 'sensitive_detail' &&
+      text(row, 'status') === 'committed' &&
+      text(row, 'tenant_id') === source.tenantId &&
+      integer(row, 'deleted_at') === null
+    ) {
+      sensitive.set(requiredText(row, 'object_catalog_id'), row);
+    }
+  }
+  const joined: TenantBackupObjectCatalogRow[] = [];
+  for (const catalog of activeCatalogs) {
+    const catalogId = requiredText(catalog, 'id');
+    const objectClass = requiredText(catalog, 'object_class');
+    let representations: unknown;
+    try {
+      representations = JSON.parse(requiredText(catalog, 'representations_json'));
+    } catch {
+      invalid();
+    }
+    if (!Array.isArray(representations)) invalid();
+    const detail = sensitive.get(catalogId);
+    for (const raw of representations as RawAdminRepresentation[]) {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) invalid();
+      if (raw.deleted_at !== null && raw.deleted_at !== undefined) continue;
+      if (
+        typeof raw.id !== 'string' ||
+        !raw.id ||
+        typeof raw.bucket_binding !== 'string' ||
+        typeof raw.object_key !== 'string' ||
+        typeof raw.key_version !== 'number' ||
+        !Number.isSafeInteger(raw.key_version) ||
+        (raw.checksum_sha256 !== null &&
+          raw.checksum_sha256 !== undefined &&
+          typeof raw.checksum_sha256 !== 'string') ||
+        (raw.total_bytes !== null &&
+          raw.total_bytes !== undefined &&
+          (typeof raw.total_bytes !== 'number' || !Number.isSafeInteger(raw.total_bytes)))
+      )
+        invalid();
+      const matched = detail && text(detail, 'object_key') === raw.object_key ? detail : null;
+      joined.push({
+        id: raw.id,
+        catalog_id: catalogId,
+        object_class: objectClass,
+        bucket_binding: raw.bucket_binding,
+        object_key: raw.object_key,
+        key_version: raw.key_version,
+        checksum_sha256: (raw.checksum_sha256 as string | null | undefined) ?? null,
+        total_bytes: (raw.total_bytes as number | null | undefined) ?? null,
+        sensitive_catalog_id: matched ? requiredText(matched, 'object_catalog_id') : null,
+        sensitive_object_class: matched ? requiredText(matched, 'object_class') : null,
+        content_encoding: matched ? requiredText(matched, 'content_encoding') : null,
+        line_number: matched ? integer(matched, 'line_number') : null,
+        byte_offset: matched ? integer(matched, 'record_offset') : null,
+        byte_length: matched ? integer(matched, 'record_length') : null,
+        sensitive_key_version: matched ? integer(matched, 'key_version') : null,
+        sensitive_checksum_sha256: matched ? text(matched, 'checksum_sha256') : null,
+        sensitive_created_at: matched ? integer(matched, 'created_at') : null,
+      });
+    }
+  }
+  return joined;
+}
+
 function heldRows(
   table: StreamTable,
   rows: readonly PortableSqliteRow[]
 ): TenantBackupHeldPayloadRow[] {
-  if (table === 'logging_dlq_items')
+  if (table === 'logging_delivery_events')
     return rows
-      .filter((row) => text(row, 'status') === 'open')
+      .filter(
+        (row) =>
+          (!Object.hasOwn(row, 'record_kind') || text(row, 'record_kind') === 'dlq_item') &&
+          text(row, 'status') === 'open'
+      )
       .map((row) => ({
         id: requiredText(row, 'id'),
         payload_object_ref: requiredText(row, 'payload_object_ref'),
         payload_sha256: null,
-        hold_dataset_id: 'admin.logging_dlq_items' as const,
+        hold_dataset_id: 'admin.logging_delivery_events.admin' as const,
       }));
   return rows
     .filter((row) => MESSAGE_JOB_HELD_STATES.has(text(row, 'status') ?? ''))
@@ -576,6 +686,13 @@ export async function prepareTenantBackupR2Plans(input: {
         r2Source,
         tenantId,
         await objectCatalogRows(source, input.planned, work.family, read.rows)
+      );
+    else if (work.table === 'object_catalog')
+      descriptors = buildTenantBackupObjectCatalogDescriptors(
+        scoped,
+        r2Source,
+        tenantId,
+        await adminObjectCatalogRows(source, input.planned, read.rows)
       );
     else
       descriptors = buildTenantBackupHeldPayloadDescriptors(

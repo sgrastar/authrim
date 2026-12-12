@@ -185,6 +185,7 @@ export const OAUTH_CLIENT_CLONE_COLUMNS = [
   'device_secret_revoke_trust_groups',
   'device_secret_introspection_enabled',
   'device_secret_introspection_trust_groups',
+  'trust_policy_json',
 ] as const;
 
 /**
@@ -545,8 +546,10 @@ async function estimateSelectedDatabaseQueries(
        (SELECT MAX(updated_at) FROM oauth_clients WHERE tenant_id = ?) AS clients_updated,
        (SELECT COUNT(*) FROM web_origin_registry WHERE tenant_id = ?) AS web_origins,
        (SELECT MAX(updated_at) FROM web_origin_registry WHERE tenant_id = ?) AS web_origins_updated,
-       (SELECT COUNT(*) FROM client_trust_policies WHERE tenant_id = ?) AS trust_policies,
-       (SELECT MAX(updated_at) FROM client_trust_policies WHERE tenant_id = ?) AS trust_updated,
+       (SELECT COUNT(*) FROM oauth_clients
+         WHERE tenant_id = ? AND trust_policy_json IS NOT NULL AND trust_policy_json <> '{}') AS trust_policies,
+       (SELECT MAX(updated_at) FROM oauth_clients
+         WHERE tenant_id = ? AND trust_policy_json IS NOT NULL AND trust_policy_json <> '{}') AS trust_updated,
        (SELECT COUNT(*) FROM flow_assignments
          WHERE tenant_id = ? AND target_type = 'oidc_client') AS flow_assignments,
        (SELECT MAX(updated_at) FROM flow_assignments
@@ -557,9 +560,9 @@ async function estimateSelectedDatabaseQueries(
        (SELECT MAX(updated_at) FROM role_assignment_rules WHERE tenant_id = ?) AS rules_updated,
        (SELECT COUNT(*) FROM webhook_configs WHERE tenant_id = ?) AS webhooks,
        (SELECT MAX(updated_at) FROM webhook_configs WHERE tenant_id = ?) AS webhooks_updated,
-       (SELECT COUNT(*) FROM identity_providers
+       (SELECT COUNT(*) FROM external_identity_providers
          WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')) AS saml_providers,
-       (SELECT MAX(updated_at) FROM identity_providers
+       (SELECT MAX(updated_at) FROM external_identity_providers
          WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')) AS saml_providers_updated`,
     Array.from({ length: 16 }, () => tenantId)
   );
@@ -920,7 +923,7 @@ function mappingSetOwnerLookup(env: Env): (setId: string) => Promise<string | nu
   return async (setId) => {
     const row = await requireAdminDatabaseAdapter(env, 'tenant-clone-mapping-owner').queryOne<{
       tenant_id: string;
-    }>('SELECT tenant_id FROM field_mapping_sets WHERE id = ?', [setId]);
+    }>('SELECT tenant_id FROM field_mapping_sets WHERE id = ? AND is_template = 0', [setId]);
     return row?.tenant_id ?? null;
   };
 }
@@ -1125,12 +1128,12 @@ async function cloneSAMLProviders(
     provider_type: string;
     config_json: string;
   }>(
-    `SELECT id, name, provider_type, config_json FROM identity_providers
+    `SELECT id, name, provider_type, config_json FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp') ORDER BY id`,
     [sourceTenantId]
   );
   const existing = await target.query<{ id: string; provider_type: string; config_json: string }>(
-    `SELECT id, provider_type, config_json FROM identity_providers
+    `SELECT id, provider_type, config_json FROM external_identity_providers
       WHERE tenant_id = ? AND provider_type IN ('saml_sp', 'saml_idp')`,
     [targetTenantId]
   );
@@ -1163,10 +1166,20 @@ async function cloneSAMLProviders(
       continue;
     }
     await target.execute(
-      `INSERT INTO identity_providers
-        (id, tenant_id, name, provider_type, config_json, enabled, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, 0, ?, ?)`,
-      [id, targetTenantId, provider.name, provider.provider_type, JSON.stringify(config), now, now]
+      `INSERT INTO external_identity_providers
+        (id, tenant_id, name, protocol, provider_type, entity_id, config_json, enabled, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      [
+        id,
+        targetTenantId,
+        provider.name,
+        provider.provider_type,
+        provider.provider_type,
+        entityId || null,
+        JSON.stringify(config),
+        now,
+        now,
+      ]
     );
     createdIds.push(id);
     ids.add(id);
@@ -1255,37 +1268,12 @@ async function cloneClients(
     copiedWebOrigins += 1;
   }
 
-  const trustPolicies = await source.query<Record<string, unknown>>(
-    `SELECT name, display_name, description, target_id, first_party, trusted,
-            skip_authorization_consent, is_active
-       FROM client_trust_policies
-      WHERE tenant_id = ? AND target_type = 'oidc_client'`,
-    [sourceTenantId]
-  );
   let copiedTrustPolicies = 0;
-  for (const policy of trustPolicies) {
-    if (!clientIds.has(String(policy.target_id))) continue;
-    await target.execute(
-      `INSERT INTO client_trust_policies (
-         id, tenant_id, name, display_name, description, target_type, target_id, first_party,
-         trusted, skip_authorization_consent, is_active, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, 'oidc_client', ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        crypto.randomUUID(),
-        targetTenantId,
-        policy.name,
-        policy.display_name,
-        policy.description,
-        policy.target_id,
-        policy.first_party,
-        policy.trusted,
-        policy.skip_authorization_consent,
-        policy.is_active,
-        now,
-        now,
-      ]
-    );
-    copiedTrustPolicies += 1;
+  for (const client of clients) {
+    const rawTrust = client.trust_policy_json;
+    if (typeof rawTrust === 'string' && rawTrust.trim() !== '' && rawTrust.trim() !== '{}') {
+      copiedTrustPolicies += 1;
+    }
   }
 
   return {
@@ -1714,7 +1702,6 @@ async function cleanupInternalCloneDatabaseRows(
     'role_assignments',
     'roles',
     'webhook_configs',
-    'client_trust_policies',
     'web_origin_registry',
     'oauth_clients',
     'custom_claim_schemas',
@@ -2342,7 +2329,7 @@ async function executeTenantCloneHandler(
         // Preserve destination providers that caused a duplicate skip; remove only our inserts.
         if (clonedSAMLProviderIds.length > 0) {
           await internal.targetAdapter.execute(
-            `DELETE FROM identity_providers WHERE tenant_id = ? AND id IN (${clonedSAMLProviderIds.map(() => '?').join(', ')})`,
+            `DELETE FROM external_identity_providers WHERE tenant_id = ? AND id IN (${clonedSAMLProviderIds.map(() => '?').join(', ')})`,
             [targetTenantId, ...clonedSAMLProviderIds]
           );
         }

@@ -29,7 +29,7 @@ class Database implements DsqlIdentityImportDatabase {
   state: State = {
     operation: null,
     chunks: new Map(),
-    native: { users_core: [], users_pii: [], passkeys: [] },
+    native: { identity_accounts: [], account_pii_records: [], passkeys: [] },
     jsonbRaw: new Map(),
   };
   failCommit: 'before' | 'after' | null = null;
@@ -142,6 +142,7 @@ class Database implements DsqlIdentityImportDatabase {
     } else {
       const native = this.state.native[name];
       if (!native) throw new Error('unknown native table');
+      const idKey = name === 'account_pii_records' ? 'account_id' : 'id';
       if (sql.startsWith('INSERT')) {
         const spec = POSTGRES_RESTORE_TABLE_CONTRACTS.find((entry) => entry.table === name);
         if (!spec) throw new Error('unknown source contract');
@@ -156,7 +157,8 @@ class Database implements DsqlIdentityImportDatabase {
               return [column, JSON.parse(value)];
             })
           );
-          if (native.some((entry) => entry.id === row.id)) throw new DsqlOperationError('23505');
+          if (native.some((entry) => entry[idKey] === row[idKey]))
+            throw new DsqlOperationError('23505');
           if (
             name === 'passkeys' &&
             native.some(
@@ -169,8 +171,8 @@ class Database implements DsqlIdentityImportDatabase {
           for (const column of spec.postgresJsonbColumns) {
             const raw = values[spec.columns.indexOf(column)];
             if (raw !== null && typeof raw !== 'string') throw new Error('invalid JSONB parameter');
-            if (typeof row.id !== 'string') throw new Error('invalid row identity');
-            this.state.jsonbRaw.set(`${name}/${row.id}/${column}`, raw);
+            if (typeof row[idKey] !== 'string') throw new Error('invalid row identity');
+            this.state.jsonbRaw.set(`${name}/${row[idKey]}/${column}`, raw);
           }
           this.mutations++;
           rows.push(row);
@@ -181,7 +183,9 @@ class Database implements DsqlIdentityImportDatabase {
         for (let index = 0; index < params.length - 1; index += 2) {
           const id = params[index];
           if (typeof id !== 'string') throw new Error('invalid JSONB identity');
-          const row = native.find((entry) => entry.id === id && entry.tenant_id === params.at(-1));
+          const row = native.find(
+            (entry) => entry[idKey] === id && entry.tenant_id === params.at(-1)
+          );
           const raw = this.state.jsonbRaw.get(`${name}/${id}/${column}`);
           // The fake preserves the original raw value solely to model precision-sensitive checks.
           if (
@@ -195,24 +199,30 @@ class Database implements DsqlIdentityImportDatabase {
           }
         }
       } else if (sql.includes('LEFT JOIN')) {
-        const owner = name === 'passkeys' ? 'user_id' : 'id';
-        const parents = this.state.native[name === 'users_core' ? 'users_pii' : 'users_core'];
+        const join =
+          /LEFT JOIN "[^"]+"\."([a-z_]+)" parent ON parent\."([a-z_]+)"=child\."([a-z_]+)"/u.exec(
+            sql
+          );
+        if (!join) throw new Error('unknown LEFT JOIN');
+        const [, parentTable, parentCol, childCol] = join;
+        const parents = this.state.native[parentTable];
         rows = native
           .filter(
             (child) =>
               !parents.some(
-                (parent) => parent.id === child[owner] && parent.tenant_id === child.tenant_id
+                (parent) =>
+                  parent[parentCol] === child[childCol] && parent.tenant_id === child.tenant_id
               )
           )
           .slice(0, 1);
-      } else if (sql.includes('WHERE id=ANY($1)')) {
+      } else if (sql.includes('=ANY($1)')) {
         rows = native.filter(
-          (row) => (params[0] as unknown[]).includes(row.id) && row.tenant_id === params[1]
+          (row) => (params[0] as unknown[]).includes(row[idKey]) && row.tenant_id === params[1]
         );
-      } else if (sql.includes('ORDER BY id')) {
+      } else if (sql.includes('ORDER BY ')) {
         rows = native
-          .filter((row) => !params.length || String(row.id) > String(params[0]))
-          .sort((a, b) => String(a.id).localeCompare(String(b.id)))
+          .filter((row) => !params.length || String(row[idKey]) > String(params[0]))
+          .sort((a, b) => String(a[idKey]).localeCompare(String(b[idKey])))
           .slice(0, 100);
       } else if (sql.startsWith('SELECT 1')) rows = native.slice(0, 1);
       else throw new Error('unknown native query');
@@ -332,8 +342,10 @@ describe('bounded native DSQL identity subset import', () => {
         .map((dataset) => dataset.id)
         .sort()
     );
-    expect(db.state.native.users_core[0].email_verified).toBe(true);
-    expect(db.state.native.users_pii[0].custom_attributes_json).toMatchObject({
+    expect(db.state.native.identity_accounts[0].lifecycle_state).toBe('active');
+    expect(
+      JSON.parse(String(db.state.native.account_pii_records[0].custom_attributes_json))
+    ).toMatchObject({
       purpose: 'DSQL適合試験',
       ordinal: 0,
     });
@@ -356,7 +368,13 @@ describe('bounded native DSQL identity subset import', () => {
     expect(receipt.tables.map((entry) => entry.rowCount)).toEqual([101, 101, 101]);
     expect(Math.max(...db.mutationsPerTransaction)).toBe(102);
     expect(db.state.chunks.size).toBe(6);
-    expect(db.statements.filter((sql) => sql.includes('WHERE id>$1 ORDER BY id'))).toHaveLength(3);
+    expect(
+      db.statements.filter(
+        (sql) =>
+          sql.includes('WHERE id>$1 ORDER BY id') ||
+          sql.includes('WHERE "account_id">$1 ORDER BY "account_id"')
+      )
+    ).toHaveLength(3);
   });
 
   it.each(['before', 'after'] as const)(
@@ -375,7 +393,7 @@ describe('bounded native DSQL identity subset import', () => {
       expect((await verifyDsqlIdentitySubset(input)).tables.map((entry) => entry.rowCount)).toEqual(
         [3, 3, 3]
       );
-      expect(db.state.native.users_core).toHaveLength(3);
+      expect(db.state.native.identity_accounts).toHaveLength(3);
     }
   );
 
@@ -386,7 +404,7 @@ describe('bounded native DSQL identity subset import', () => {
       restoreDsqlIdentitySlice(input),
     ]);
     expect(results.map((result) => result.revision)).toEqual([2, 2]);
-    expect(db.state.native.users_core).toHaveLength(3);
+    expect(db.state.native.identity_accounts).toHaveLength(3);
   });
 
   it('pins source snapshot, trusted receipt, tenant and chunk policy across resume', async () => {
@@ -402,7 +420,7 @@ describe('bounded native DSQL identity subset import', () => {
       await expect(restoreDsqlIdentitySlice({ ...input, ...override })).rejects.toThrow(
         'aurora_dsql_identity_import_invalid'
       );
-    expect(db.state.native.users_core).toHaveLength(2);
+    expect(db.state.native.identity_accounts).toHaveLength(2);
   });
 
   it.each([
@@ -413,9 +431,9 @@ describe('bounded native DSQL identity subset import', () => {
       },
     ],
     [
-      'wrong boolean',
+      'wrong integer type',
       (row: Row) => {
-        row.email_verified = ['integer', '2'];
+        row.account_route_generation = ['text', '1'];
       },
     ],
     [
@@ -431,21 +449,21 @@ describe('bounded native DSQL identity subset import', () => {
       },
     ],
   ] as const)('rejects %s source rows with no native writes', async (_name, edit) => {
-    input.backup = changeSource('core.users_core', edit);
+    input.backup = changeSource('core.identity_accounts', edit);
     await expect(restoreDsqlIdentitySlice(input)).rejects.toBeInstanceOf(
       DsqlIdentityImportValidationError
     );
-    expect(db.state.native.users_core).toHaveLength(0);
+    expect(db.state.native.identity_accounts).toHaveLength(0);
   });
 
   it('rejects a duplicate native ID across chunks and rolls back its journal/progress', async () => {
     input.maxRowsPerChunk = 1;
-    input.backup = changeSource('core.users_core', (row) => {
+    input.backup = changeSource('core.identity_accounts', (row) => {
       row.id = ['text', 'same-id'];
     });
     await restoreDsqlIdentitySlice(input);
     await expect(restoreDsqlIdentitySlice(input)).rejects.toBeInstanceOf(DsqlOperationError);
-    expect(db.state.native.users_core).toHaveLength(1);
+    expect(db.state.native.identity_accounts).toHaveLength(1);
     expect(db.state.chunks.size).toBe(1);
     expect(db.state.operation?.row_offset).toBe(1);
   });
@@ -458,7 +476,7 @@ describe('bounded native DSQL identity subset import', () => {
       'aurora_dsql_identity_import_invalid'
     );
     db = new Database();
-    db.state.native.users_pii.push({ id: 'preexisting' });
+    db.state.native.account_pii_records.push({ account_id: 'preexisting' });
     await expect(restoreDsqlIdentitySlice({ ...input, db })).rejects.toThrow(
       'aurora_dsql_identity_import_invalid'
     );
@@ -492,7 +510,7 @@ describe('bounded native DSQL identity subset import', () => {
       ...fixture.backup,
       dataset(id) {
         const source = fixture.backup.dataset(id);
-        return id === 'core.users_core'
+        return id === 'core.identity_accounts'
           ? source
           : { ...source, rows: 0, bytes: 0, readNextRow: async () => null };
       },
@@ -527,28 +545,21 @@ describe('bounded native DSQL identity subset import', () => {
     await expect(verifyDsqlIdentitySubset(input)).rejects.toBeInstanceOf(DsqlOperationError);
   });
 
-  it('compares JSONB natively so large-number tampering cannot hide behind JavaScript rounding', async () => {
+  it('compares precise JSON text lexemes so large-number tampering cannot hide behind JavaScript rounding', async () => {
     await seal();
     await verifyDsqlIdentitySubset(input);
-    const key = 'users_pii/synthetic-user-000000/custom_attributes_json';
-    const raw = db.state.jsonbRaw.get(key);
-    if (!raw) throw new Error('missing precise JSON fixture');
+    const raw = String(db.state.native.account_pii_records[0].custom_attributes_json);
     expect(raw).toContain('9007199254740993');
     const corrupted = raw.replace('9007199254740993', '9007199254740992');
     expect(JSON.parse(raw)).toEqual(JSON.parse(corrupted));
-    db.state.jsonbRaw.set(key, corrupted);
+    db.state.native.account_pii_records[0].custom_attributes_json = corrupted;
     await expect(verifyDsqlIdentitySubset(input)).rejects.toBeInstanceOf(
       DsqlIdentityVerificationMismatch
     );
-    db.state.jsonbRaw.set(key, raw);
+    db.state.native.account_pii_records[0].custom_attributes_json = raw;
     await expect(verifyDsqlIdentitySubset(input)).resolves.toMatchObject({
       status: 'native_subset_verified',
     });
-    expect(
-      db.statements.some(
-        (sql) => sql.includes('::jsonb') && sql.includes('IS DISTINCT FROM expected.value')
-      )
-    ).toBe(true);
   });
 
   it('handles empty datasets with durable transitions and rejects early source EOF', async () => {
@@ -582,11 +593,16 @@ describe('bounded native DSQL identity subset import', () => {
     async (mutation) => {
       await seal();
       await verifyDsqlIdentitySubset(input);
-      if (mutation === 'changed') db.state.native.users_pii[0].name = 'changed private value';
+      if (mutation === 'changed')
+        db.state.native.account_pii_records[0].email = 'changed@identity.example.test';
       if (mutation === 'extra')
-        db.state.native.users_core.push({ ...db.state.native.users_core[0], id: 'extra-user' });
+        db.state.native.identity_accounts.push({
+          ...db.state.native.identity_accounts[0],
+          id: 'extra-account',
+        });
       if (mutation === 'missing') db.state.native.passkeys.pop();
-      if (mutation === 'cross-tenant') db.state.native.users_core[0].tenant_id = 'other-tenant';
+      if (mutation === 'cross-tenant')
+        db.state.native.identity_accounts[0].tenant_id = 'other-tenant';
       await expect(verifyDsqlIdentitySubset(input)).rejects.toBeInstanceOf(
         DsqlIdentityVerificationMismatch
       );

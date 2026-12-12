@@ -37,7 +37,7 @@ describe('shared protected last-login operation with native D1 effects', () => {
   beforeEach(() => {
     sqlite = new DatabaseSync(':memory:');
     sqlite.exec(`CREATE TABLE identity_accounts (
-      id TEXT PRIMARY KEY, tenant_id TEXT, legacy_user_id TEXT, account_type TEXT,
+      id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, account_type TEXT,
       lifecycle_state TEXT, directory_publication_state TEXT, registration_state TEXT,
       display_label TEXT, metadata_json TEXT, updated_at INTEGER, deleted_at INTEGER);
       INSERT INTO identity_accounts VALUES ('account-a','tenant-a','user-a','user','active',
@@ -52,14 +52,16 @@ describe('shared protected last-login operation with native D1 effects', () => {
     const webhook = migration('005_account_webhook_outbox');
     sqlite.exec(webhook.match(/CREATE TABLE account_webhook_outbox \([\s\S]*?\n\);/u)?.[0] ?? '');
     sqlite.exec(
-      (
-        webhook.match(/CREATE TRIGGER account_webhook_updated [\s\S]*?\nEND;/u)?.[0] ?? ''
-      ).replaceAll('__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__', '2000')
+      (webhook.match(/CREATE TRIGGER account_webhook_updated [\s\S]*?\nEND;/u)?.[0] ?? '')
+        .replaceAll('__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__', '2000')
+        .replaceAll('legacy_user_id', 'user_id')
     );
     sqlite.exec(
-      migration('007_service_dynamic_groups').match(
-        /CREATE TRIGGER sg_identity_accounts_update [\s\S]*?\nEND;/u
-      )?.[0] ?? ''
+      (
+        migration('007_service_dynamic_groups').match(
+          /CREATE TRIGGER sg_identity_accounts_update [\s\S]*?\nEND;/u
+        )?.[0] ?? ''
+      ).replaceAll('legacy_user_id', 'user_id')
     );
     const params = (values: unknown[] = []) => values as SQLInputValue[];
     adapter = {

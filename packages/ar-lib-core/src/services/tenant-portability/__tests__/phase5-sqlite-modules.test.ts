@@ -10,10 +10,18 @@ import {
 describe('Phase 5 SQL settings registry', () => {
   it('adds every remaining Core/Admin settings table exactly once', () => {
     const cumulative = PHASE5_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS;
-    expect(PHASE5_SQLITE_DATASET_REGISTRATIONS).toHaveLength(43);
-    expect(cumulative).toHaveLength(125);
+    expect(PHASE5_SQLITE_DATASET_REGISTRATIONS).toHaveLength(17);
+    expect(cumulative).toHaveLength(51);
     expect(new Set(cumulative.map(({ dataset }) => dataset.id)).size).toBe(cumulative.length);
 
+    const partitionedSettingsTables = new Set([
+      'directory_connectors',
+      'resource_permissions',
+      'identity_mapping_reviews',
+      'settings_documents',
+      'admin_config_history',
+      'agent_baseline_assignments',
+    ]);
     const classified = TENANT_DATASET_POLICIES.filter(
       ({ family, kind, table }) =>
         (family === 'core' || family === 'admin') &&
@@ -22,9 +30,9 @@ describe('Phase 5 SQL settings registry', () => {
     )
       .filter(({ family, table }) => family !== 'core' || table !== 'profile_registry')
       .map(({ family, table }) =>
-        table === 'resource_permissions' ? `${family}.${table}.settings` : `${family}.${table}`
+        partitionedSettingsTables.has(table) ? `${family}.${table}.settings` : `${family}.${table}`
       )
-      .concat('admin.tenant_runtime_cache_generations');
+      .concat('admin.admin_coordination_state.tenant_state');
 
     expect(cumulative.map(({ dataset }) => dataset.id).sort()).toEqual(classified.sort());
     expect(cumulative.some(({ table }) => table === 'profile_registry')).toBe(false);

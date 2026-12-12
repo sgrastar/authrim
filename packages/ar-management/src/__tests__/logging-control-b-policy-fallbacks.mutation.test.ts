@@ -58,7 +58,7 @@ function fallbackRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-function destinationRow(overrides: Record<string, unknown> = {}) {
+function destinationRow(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     id: 'dest_1',
     scope_type: 'platform',
@@ -82,13 +82,16 @@ function arrange(input: {
 }) {
   mockAdapter.queryOne.mockImplementation(async (sql: string) => {
     const text = String(sql);
-    if (text.includes('SELECT id FROM logging_fallback_policies')) return input.duplicate ?? null;
-    if (text.includes('FROM logging_fallback_policies'))
+    if (text.includes('SELECT id FROM settings_documents')) return input.duplicate ?? null;
+    if (text.includes('FROM settings_documents'))
       return input.current === undefined ? fallbackRow() : input.current;
-    if (text.includes('FROM admin_destinations'))
-      return input.destination === undefined ? destinationRow() : input.destination;
-    if (text.includes('storage_destination_assignments'))
-      return input.assigned === false ? null : { id: 'sda_1' };
+    if (text.includes('FROM admin_destinations')) {
+      const dest = input.destination === undefined ? destinationRow() : input.destination;
+      if (dest && input.assigned === false && !dest.allowed_log_types) {
+        return { ...dest, allowed_log_types: JSON.stringify(['other-log-type']) };
+      }
+      return dest;
+    }
     return null;
   });
 }
@@ -225,14 +228,21 @@ describe('PATCH /fallbacks/:fallback_id', () => {
       updated_at: NOW,
     });
     const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('WHERE id = ? AND version = ?');
+    expect(sql).toContain('WHERE id = ?');
+    expect(sql).toContain("AND doc_kind = 'logging_fallback_policy'");
+    expect(sql).toContain('AND revision = ?');
     expect(params).toEqual([
       'platform',
+      'platform',
       'global',
-      'normal',
-      'primary',
-      'dest_1',
-      'retry_then_dlq',
+      'normal:primary',
+      JSON.stringify({
+        log_type: 'normal',
+        plane: 'primary',
+        fallback_destination_id: 'dest_1',
+        failure_mode: 'retry_then_dlq',
+      }),
+      'admin-1',
       NOW,
       'fb_1',
       2,
@@ -264,7 +274,7 @@ describe('PATCH /fallbacks/:fallback_id', () => {
     expect(stepUpFakes.requireAdminStepUp).not.toHaveBeenCalled();
     expect(
       mockAdapter.queryOne.mock.calls.some(([sql]) =>
-        String(sql).includes('SELECT id FROM logging_fallback_policies')
+        String(sql).includes('SELECT id FROM settings_documents')
       )
     ).toBe(false);
     arrange({

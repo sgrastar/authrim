@@ -104,7 +104,13 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     expect((await first.getAll('security', { type: 'tenant', id: 'tenant-a' })).values).toEqual({
       'security.enabled': true,
     });
-    expect(db.prepare('SELECT projection_state FROM tenant_settings_documents').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT projection_state FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='tenant'"
+        )
+        .get()
+    ).toEqual({
       projection_state: 'applied',
     });
     values.set('settings:tenant:tenant-a:security', JSON.stringify({ 'security.enabled': false }));
@@ -122,7 +128,11 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     const initial = await first.getAll('security', platform);
     expect(initial.values).toEqual({ 'security.enabled': true });
     expect(
-      db.prepare('SELECT category,projection_state FROM platform_settings_documents').all()
+      db
+        .prepare(
+          "SELECT category_or_key AS category,projection_state FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+        )
+        .all()
     ).toEqual([{ category: 'security', projection_state: 'applied' }]);
 
     put.mockRejectedValue(new Error('kv unavailable'));
@@ -181,7 +191,9 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
         async put(key: string, value: string) {
           kv.set(key, value);
           // A discarded restore removes the document and its key while this write is in flight.
-          db.prepare("DELETE FROM tenant_settings_documents WHERE tenant_id='discarded'").run();
+          db.prepare(
+            "DELETE FROM settings_documents WHERE doc_kind='settings_document' AND tenant_id='discarded'"
+          ).run();
           kv.delete(key);
           kv.set(key, value);
         },
@@ -209,7 +221,9 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
       {
         async put(key: string, value: string) {
           kv.set(key, value);
-          db.prepare("DELETE FROM tenant_settings_documents WHERE tenant_id='discarded'").run();
+          db.prepare(
+            "DELETE FROM settings_documents WHERE doc_kind='settings_document' AND tenant_id='discarded'"
+          ).run();
         },
         async delete(key: string) {
           if (++deletes === 1) throw new Error('kv unavailable');
@@ -267,7 +281,13 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     );
     const result = await readOnly.getAll('security', { type: 'tenant', id: 'tenant-a' });
     expect(result.values).toEqual({ 'security.enabled': true });
-    expect(db.prepare('SELECT count(*) AS n FROM tenant_settings_documents').get()).toEqual({
+    expect(
+      db
+        .prepare(
+          "SELECT count(*) AS n FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='tenant'"
+        )
+        .get()
+    ).toEqual({
       n: 0,
     });
     await expect(
@@ -308,7 +328,9 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     const backwardsClockStore = new DatabaseSettingsCanonicalStore(adapter(db), () => 1, logging());
     await backwardsClockStore.markProjected(pending.category, pending.scope, pending.version);
     const timestamps = db
-      .prepare('SELECT updated_at,projected_at FROM tenant_settings_documents')
+      .prepare(
+        "SELECT updated_at,projected_at FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='tenant'"
+      )
       .get();
     expect(timestamps).toEqual({ updated_at: 102, projected_at: 102 });
   });
@@ -661,9 +683,7 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
               data: other,
               version: generateVersion(other),
             });
-            const refused = new Error(
-              'NOT NULL constraint failed: tenant_settings_documents.tenant_id'
-            );
+            const refused = new Error('NOT NULL constraint failed: settings_documents.id');
             throw Object.assign(
               new Error('D1Adapter.batch failed after retries exhausted', { cause: refused }),
               {
@@ -797,35 +817,73 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     expect(
       db
         .prepare(
-          `SELECT revision,projection_state,projected_at FROM tenant_settings_documents
-          WHERE tenant_id='tenant-bootstrap'`
+          `SELECT revision,projection_state,projected_at FROM settings_documents
+          WHERE doc_kind='settings_document' AND tenant_id='tenant-bootstrap'`
         )
         .get()
     ).toEqual({ revision: 2, projection_state: 'pending', projected_at: null });
   });
 
-  it('enforces storage identity and digest constraints during direct restore writes', () => {
+  it('enforces storage identity and digest constraints during direct restore writes and loads', async () => {
     const insert = db.prepare(
-      `INSERT INTO tenant_settings_documents
-      (tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at,projected_at)
-      VALUES(?,?,?,?,?,?,1,'pending',0,NULL)`
+      `INSERT INTO settings_documents
+      (id,doc_kind,scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,revision,projection_state,created_at,updated_at,projected_at)
+      VALUES(?,'settings_document',?,?,?,?,?,?,1,'pending',0,0,NULL)`
     );
     expect(() =>
-      insert.run(null, 'tenant', 'tenant-a', 'security', '{}', 'sha256:44136fa355b3678a')
+      insert.run(
+        'settings:tenant:null:security',
+        'tenant',
+        null,
+        'tenant-a',
+        'security',
+        '{}',
+        'sha256:44136fa355b3678a'
+      )
     ).toThrow();
-    expect(() =>
-      insert.run('tenant-a', 'tenant', 'different', 'security', '{}', 'sha256:44136fa355b3678a')
-    ).toThrow();
-    expect(() =>
-      insert.run('tenant-a', 'tenant', 'tenant-a', 'security', '{}', 'sha256:GGGGGGGGGGGGGGGG')
-    ).toThrow();
+    insert.run(
+      'settings:tenant:tenant-a:different:security',
+      'tenant',
+      'tenant-a',
+      'different',
+      'security',
+      '{}',
+      'sha256:44136fa355b3678a'
+    );
+    await expect(store.load('security', { type: 'tenant', id: 'tenant-a' })).resolves.toBeNull();
+    await expect(store.pending()).rejects.toThrow('settings_canonical_store_invalid');
+    db.prepare(
+      "DELETE FROM settings_documents WHERE id='settings:tenant:tenant-a:different:security'"
+    ).run();
+
+    insert.run(
+      'settings:tenant:tenant-a:tenant-a:security',
+      'tenant',
+      'tenant-a',
+      'tenant-a',
+      'security',
+      '{}',
+      'sha256:GGGGGGGGGGGGGGGG'
+    );
+    await expect(store.load('security', { type: 'tenant', id: 'tenant-a' })).rejects.toThrow(
+      'settings_canonical_store_invalid'
+    );
+    await expect(
+      store.create(
+        'security',
+        { type: 'tenant', id: 'tenant-c' },
+        { data: {}, version: 'sha256:GGGGGGGGGGGGGGGG' }
+      )
+    ).rejects.toThrow('settings_canonical_store_invalid');
   });
   describe('atomic tenant Mapping Set choice history', () => {
     const key = 'identity_mapping.oidc_default_set_id';
     const scope = { type: 'tenant', id: 'tenant-a' } as const;
     const history = () =>
       db
-        .prepare('SELECT * FROM identity_mapping_level_history ORDER BY created_at,id')
+        .prepare(
+          "SELECT id,tenant_id,tier_or_scope AS tier,client_id,before_json,after_json,actor_id,actor_type,via,bulk_id,source_version,status,created_at,updated_at,committed_at,last_reconciled_at,receipt_acknowledged_at FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY created_at,id"
+        )
         .all() as unknown as IdentityMappingLevelHistoryRow[];
     function mappingManager(metadata: Partial<IdentityMappingLevelHistoryMetadata> = {}) {
       const m = new SettingsManager({
@@ -1028,7 +1086,7 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
       const m = mappingManager();
       const initial = await m.getAll('identity-mapping', scope);
       db.exec(
-        `CREATE TRIGGER refuse_mapping_update BEFORE UPDATE ON tenant_settings_documents WHEN NEW.category='identity-mapping' BEGIN SELECT RAISE(ABORT,'source_write_failed'); END`
+        `CREATE TRIGGER refuse_mapping_update BEFORE UPDATE ON settings_documents WHEN NEW.doc_kind='settings_document' AND NEW.category_or_key='identity-mapping' BEGIN SELECT RAISE(ABORT,'source_write_failed'); END`
       );
       await expect(
         m.patch(
@@ -1045,7 +1103,7 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
       const m = mappingManager();
       const initial = await m.getAll('identity-mapping', scope);
       db.exec(
-        `CREATE TRIGGER refuse_mapping_history BEFORE INSERT ON identity_mapping_level_history BEGIN SELECT RAISE(ABORT,'history_write_failed'); END`
+        `CREATE TRIGGER refuse_mapping_history BEFORE INSERT ON admin_config_history WHEN NEW.resource_type='identity_mapping_level' BEGIN SELECT RAISE(ABORT,'history_write_failed'); END`
       );
       await expect(
         m.patch(

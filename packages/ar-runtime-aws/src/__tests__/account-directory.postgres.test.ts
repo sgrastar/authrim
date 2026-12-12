@@ -130,7 +130,7 @@ async function lookupRow(
       for (const account of ACCOUNTS) {
         await core.query(
           `INSERT INTO identity_accounts
-             (id,tenant_id,account_type,lifecycle_state,legacy_user_id,directory_publication_state,
+             (id,tenant_id,account_type,lifecycle_state,user_id,directory_publication_state,
               registration_state,account_route_generation,created_at,updated_at)
            VALUES ($1,$2,'user',$3,$4,$5,'registered',1,$6,$6)`,
           [
@@ -143,14 +143,15 @@ async function lookupRow(
           ]
         );
         await pii.query(
-          `INSERT INTO identity_sensitive_values
-             (id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at)
-           VALUES ($1,$2,'runtime_user',$3,'email',$4::jsonb,$5,$5)`,
+          `INSERT INTO account_pii_records
+             (tenant_id,account_id,user_id,subject_id,lifecycle_state,email,created_at,updated_at)
+           VALUES ($1,$2,$3,$4,'active',$5,$6,$6)`,
           [
-            `sensitive-${account.userId}`,
             account.tenantId,
+            `account:${account.userId}`,
             account.userId,
-            JSON.stringify(account.email ?? `${account.userId}@example.test`),
+            `subject:${account.userId}`,
+            account.email ?? `${account.userId}@example.test`,
             account.createdAt,
           ]
         );

@@ -60,14 +60,14 @@ const testState = vi.hoisted(() => {
     // The consent write is conditional on the consent generation and checks it wrote a row.
     execute: vi.fn(async (sql: string) => ({
       success: true,
-      rowsAffected: sql.includes('oauth_client_consents') ? 1 : 0,
+      rowsAffected: sql.includes('protocol_release_consents') ? 1 : 0,
     })),
     transaction: vi.fn(async (callback: (value: unknown) => unknown) => callback(adapter)),
     // The consent write and its history run as one batch; the write's row count is checked.
     batch: vi.fn(async (statements: Array<{ sql: string }>) =>
       statements.map((statement) => ({
         success: true,
-        rowsAffected: statement.sql.includes('oauth_client_consents') ? 1 : 0,
+        rowsAffected: statement.sql.includes('protocol_release_consents') ? 1 : 0,
       }))
     ),
     isHealthy: vi.fn(async () => ({ healthy: true, latencyMs: 0, type: 'mock' })),

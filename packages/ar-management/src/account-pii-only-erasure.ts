@@ -42,7 +42,9 @@ import type { KVNamespace } from '@cloudflare/workers-types';
 import {
   evaluateAndPublishDynamicMemberships,
   markDynamicMembershipsStale,
+  parseAccountWebhookSnapshots,
   resolveDynamicFreshnessSeconds,
+  serializeAccountWebhookSnapshots,
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
@@ -93,24 +95,27 @@ export async function findPiiOnlyErasureBlocker(
   input: { tenantId: string; userId: string }
 ): Promise<PiiOnlyErasureBlocker | null> {
   const change = await pii.queryOne<{ operation_id: string }>(
-    `SELECT operation_id FROM identity_identifier_replacement_operations
-      WHERE tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')
+    `SELECT operation_id FROM pii_identity_operations
+      WHERE operation_kind = 'identifier_replacement'
+        AND tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')
       LIMIT 1`,
     [input.tenantId, ...accountIds(input.userId)],
     { consistencyClass: 'primary_required' }
   );
   if (change) return 'identifier_change_in_progress';
   const unlink = await pii.queryOne<{ operation_id: string }>(
-    `SELECT operation_id FROM external_identifier_unlink_operations
-      WHERE tenant_id = ? AND user_id = ? AND state IN ('pending', 'directory_pending')
+    `SELECT operation_id FROM pii_identity_operations
+      WHERE operation_kind = 'external_unlink'
+        AND tenant_id = ? AND user_id = ? AND state IN ('pending', 'directory_pending')
       LIMIT 1`,
     [input.tenantId, input.userId],
     { consistencyClass: 'primary_required' }
   );
   if (unlink) return 'external_unlink_in_progress';
   const upgrade = await pii.queryOne<{ operation_id: string }>(
-    `SELECT operation_id FROM guest_upgrade_operations
-      WHERE tenant_id = ? AND user_id = ? AND state IN ('awaiting_proof', 'verified', 'committing')
+    `SELECT operation_id FROM pii_identity_operations
+      WHERE operation_kind = 'guest_upgrade'
+        AND tenant_id = ? AND user_id = ? AND state IN ('awaiting_proof', 'verified', 'committing')
       LIMIT 1`,
     [input.tenantId, input.userId],
     { consistencyClass: 'primary_required' }
@@ -130,12 +135,37 @@ export async function redactEarlierWebhookEmailSnapshots(
   pii: DatabaseAdapter,
   input: { tenantId: string; userId: string }
 ): Promise<void> {
-  await pii.execute(
-    `UPDATE account_webhook_snapshots SET email_before_json = 'null', email_after_json = 'null'
-      WHERE tenant_id = ? AND user_id = ?
-        AND email_after_json IS NOT NULL AND email_after_json <> 'null'`,
-    [input.tenantId, input.userId]
-  );
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const row = await pii.queryOne<{
+      webhook_snapshot_json: string | null;
+      version: number;
+    }>(
+      `SELECT webhook_snapshot_json, version
+         FROM account_pii_records
+        WHERE tenant_id = ? AND user_id = ?`,
+      [input.tenantId, input.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!row || !row.webhook_snapshot_json) return;
+    const snapshots = parseAccountWebhookSnapshots(row.webhook_snapshot_json);
+    let mutated = false;
+    for (const entry of Object.values(snapshots)) {
+      if (entry.email_after_json !== null && entry.email_after_json !== 'null') {
+        entry.email_before_json = 'null';
+        entry.email_after_json = 'null';
+        mutated = true;
+      }
+    }
+    if (!mutated) return;
+    const serialized = serializeAccountWebhookSnapshots(snapshots);
+    const updated = await pii.execute(
+      `UPDATE account_pii_records
+          SET webhook_snapshot_json = ?, version = version + 1
+        WHERE tenant_id = ? AND user_id = ? AND version = ?`,
+      [serialized, input.tenantId, input.userId, Number(row.version)]
+    );
+    if (updated.rowsAffected === 1) return;
+  }
 }
 
 export async function eraseRetainedAccountPii(
@@ -148,13 +178,15 @@ export async function eraseRetainedAccountPii(
   const ids = accountIds(input.userId);
   const statements = [
     {
-      // Every value the account keeps (as a full deletion erases them): the profile fields the
-      // writer marked deleted, the per-field PII custom attributes it does not touch, and any
-      // value kind added later. A value entered again afterwards is the person's own.
-      sql: `UPDATE identity_sensitive_values
-          SET value_json = NULL, lifecycle_state = 'deleted', updated_at = ?
-        WHERE tenant_id = ? AND owner_type = 'runtime_user' AND owner_id = ?
-          AND (value_json IS NOT NULL OR lifecycle_state <> 'deleted')`,
+      // Every PII value the account keeps: keep lifecycle_state = 'active' so sign-in identifiers
+      // (linked_identities FKs) remain valid and the person can re-enter profile values later.
+      sql: `UPDATE account_pii_records
+          SET email = NULL, phone_number = NULL, preferred_username = NULL, display_name = NULL,
+              claims_json = '{}', custom_attributes_json = '{}',
+              version = version + 1, updated_at = ?
+        WHERE tenant_id = ? AND user_id = ?
+          AND (email IS NOT NULL OR phone_number IS NOT NULL OR preferred_username IS NOT NULL
+               OR display_name IS NOT NULL OR claims_json <> '{}' OR custom_attributes_json <> '{}')`,
       params: [nowMs, input.tenantId, input.userId],
     },
     {
@@ -167,41 +199,48 @@ export async function eraseRetainedAccountPii(
       params: [nowMs, input.tenantId, input.userId],
     },
     {
-      sql: `UPDATE identity_identifier_replacement_history
+      sql: `UPDATE pii_audit_events
           SET old_value_json = NULL, new_value_json = NULL, raw_values_erased_at = ?
-        WHERE raw_values_erased_at IS NULL AND operation_id IN (
-          SELECT operation_id FROM identity_identifier_replacement_operations
-           WHERE tenant_id = ? AND account_id IN (?, ?) AND state IN ('completed', 'canceled')
-        )`,
+        WHERE event_kind = 'identifier_replacement'
+          AND raw_values_erased_at IS NULL
+          AND operation_id IN (
+            SELECT operation_id FROM pii_identity_operations
+             WHERE operation_kind = 'identifier_replacement'
+               AND tenant_id = ? AND account_id IN (?, ?) AND state IN ('completed', 'canceled')
+          )`,
       params: [now, input.tenantId, ...ids],
     },
     {
       // An unused challenge is used up with its value (its code is answered as invalid).
-      sql: `UPDATE identity_identifier_replacement_challenges
-          SET normalized_value_json = 'null', raw_value_erased_at = ?,
+      sql: `UPDATE pii_identity_operations
+          SET raw_payload_json = 'null', raw_values_erased_at = ?,
               attempt_count = CASE WHEN consumed_at IS NULL AND attempt_count < attempt_limit
                 THEN attempt_limit ELSE attempt_count END,
               updated_at = ?
-        WHERE tenant_id = ? AND account_id IN (?, ?) AND raw_value_erased_at IS NULL`,
+        WHERE operation_kind = 'identifier_challenge'
+          AND tenant_id = ? AND account_id IN (?, ?) AND raw_values_erased_at IS NULL`,
       params: [now, now, input.tenantId, ...ids],
     },
     {
       // An unlinked external identifier, kept while its unlinking ran (a stopped one keeps it).
-      sql: `UPDATE external_identifier_unlink_operations
-          SET issuer_json = NULL, subject_json = NULL, raw_values_erased_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND user_id = ? AND state IN ('completed', 'blocked')
+      sql: `UPDATE pii_identity_operations
+          SET raw_payload_json = NULL, raw_values_erased_at = ?, updated_at = ?
+        WHERE operation_kind = 'external_unlink'
+          AND tenant_id = ? AND user_id = ? AND state IN ('completed', 'blocked')
           AND raw_values_erased_at IS NULL`,
       params: [now, now, input.tenantId, input.userId],
     },
     {
       // A finished guest registration's proof (its address) and verifier.
-      sql: `UPDATE guest_upgrade_operations
-          SET proof_payload_json = NULL, reservation_publication_json = NULL,
-              challenge_verifier = NULL, updated_at = ?
-        WHERE tenant_id = ? AND user_id = ? AND state IN ('completed', 'canceled')
-          AND (proof_payload_json IS NOT NULL OR reservation_publication_json IS NOT NULL
+      sql: `UPDATE pii_identity_operations
+          SET raw_payload_json = NULL, projections_json = NULL,
+              challenge_verifier = NULL, raw_values_erased_at = COALESCE(raw_values_erased_at, ?),
+              updated_at = ?
+        WHERE operation_kind = 'guest_upgrade'
+          AND tenant_id = ? AND user_id = ? AND state IN ('completed', 'canceled')
+          AND (raw_payload_json IS NOT NULL OR projections_json IS NOT NULL
                OR challenge_verifier IS NOT NULL)`,
-      params: [now, input.tenantId, input.userId],
+      params: [now, now, input.tenantId, input.userId],
     },
     {
       // What the person answered to login screens (their response records).
@@ -213,8 +252,10 @@ export async function eraseRetainedAccountPii(
   if (results.length !== statements.length || results.some((result) => !result.success)) {
     throw new Error('account_pii_only_erasure_batch_failed');
   }
-  await core.execute('DELETE FROM user_custom_fields WHERE tenant_id = ? AND user_id = ?', [
-    input.tenantId,
-    input.userId,
-  ]);
+  await core.execute(
+    `UPDATE identity_accounts
+        SET custom_fields_json = '{}'
+      WHERE tenant_id = ? AND user_id = ? AND custom_fields_json != '{}'`,
+    [input.tenantId, input.userId]
+  );
 }

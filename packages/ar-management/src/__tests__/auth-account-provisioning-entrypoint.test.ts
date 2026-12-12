@@ -982,7 +982,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
     });
     expect(mocks.tenantBatch).toHaveBeenCalledWith([
       expect.objectContaining({
-        sql: expect.stringContaining('INSERT INTO external_identifier_unlink_operations'),
+        sql: expect.stringContaining('INSERT INTO pii_identity_operations'),
       }),
       expect.objectContaining({ sql: expect.stringContaining('DELETE FROM linked_identities') }),
     ]);
@@ -1404,7 +1404,8 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       );
       expect(mocks.publishIdentifier).not.toHaveBeenCalled();
       const [sql, params, options] = mocks.tenantQuery.mock.calls[1];
-      expect(sql).toContain('external_identifier_unlink_operations');
+      expect(sql).toContain('pii_identity_operations');
+      expect(sql).toContain("operation_kind = 'external_unlink'");
       expect(sql).toContain("state IN ('pending', 'directory_pending')");
       expect(params).toEqual([
         'tenant-a',

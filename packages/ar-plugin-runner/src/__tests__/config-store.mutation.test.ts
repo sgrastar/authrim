@@ -2,7 +2,13 @@ import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { decryptValue, deriveEncryptionKey } from '@authrim/ar-lib-plugin';
 import { D1PluginConfigStore } from '../config-store';
-import { rows, seedInstallation, seedPlugin } from './helpers/dynamic-plugin-seed';
+import {
+  rows,
+  seedArtifact,
+  seedInstallation,
+  seedPlugin,
+  VERSION_1,
+} from './helpers/dynamic-plugin-seed';
 import { createD1, openRunnerDatabase, type D1Options } from './helpers/sqlite-d1';
 
 const SECRET = 'plugin-encryption-secret-with-32-chars!';
@@ -41,9 +47,7 @@ async function dynamicInstallation(state: 'enabled' | 'disabled' = 'disabled') {
   seedPlugin(database, { slots: [{ configKey: 'apiKey', required: true }] });
   const id = await seedInstallation(database, { installationId: 'installation-a', state });
   if (state === 'enabled') {
-    database.exec(
-      `INSERT INTO plugin_runner_dynamic_worker_artifacts (artifact_id, installation_id, plugin_id, version_digest, state, activated_at, updated_at) VALUES ('art-1', '${id}', 'plugin-a', '${'1'.repeat(64)}', 'active', 1, 1)`
-    );
+    seedArtifact(database, id, VERSION_1, 'active', 'plugin-a');
   }
 }
 async function builtinInstallation() {
@@ -53,9 +57,21 @@ async function builtinInstallation() {
     backendKind: 'in_process',
     state: 'disabled',
   });
-  database.exec(
-    "INSERT INTO plugin_runner_egress_allowed_hosts (plugin_id, rule_id, match_kind, host_pattern, created_at) VALUES ('plugin-a', 'r1', 'exact', 'api.example.com', 1)"
-  );
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, egress_allowed_hosts_json, created_at, updated_at
+       ) VALUES (
+         'plugin-policy:plugin-a', 'plugin_policy', '__platform__', 'plugin-a', 'in_process', NULL,
+         'enabled', 1, ?, 1, 1
+       )`
+    )
+    .run(
+      JSON.stringify([
+        { rule_id: 'r1', match_kind: 'exact', host_pattern: 'api.example.com', created_at: 1 },
+      ])
+    );
 }
 
 beforeEach(() => {
@@ -177,7 +193,9 @@ describe('input', () => {
     ],
   ])('rejects %s', async (_label, input) => {
     await expect(run(input)).rejects.toThrow(INVALID);
-    expect(rows(database, 'SELECT * FROM plugin_runner_config_mutations')).toEqual([]);
+    expect(
+      rows(database, "SELECT * FROM plugin_encrypted_configs WHERE record_kind = 'mutation'")
+    ).toEqual([]);
   });
   it('accepts sixteen credentials, a value of 8192 characters and each injection kind', async () => {
     await builtinInstallation();
@@ -210,7 +228,7 @@ describe('replacement', () => {
     });
     const config = rows<Record<string, unknown>>(
       database,
-      'SELECT * FROM plugin_runner_encrypted_configs'
+      "SELECT * FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
     )[0] as Record<string, string | number>;
     expect(config).toMatchObject({
       installation_id: 'installation-a',
@@ -232,26 +250,40 @@ describe('replacement', () => {
     await expect(
       decryptValue(String(config.encrypted_value), key, aad('apiKey', 3))
     ).rejects.toThrow();
+    const mutationRows = rows<{
+      operation_id: string;
+      installation_id: string;
+      tenant_id: string;
+      config_version: number;
+      last_mutation_json: string;
+      created_at: number;
+      updated_at: number;
+    }>(
+      database,
+      `SELECT operation_id, installation_id, tenant_id, config_version, last_mutation_json,
+              created_at, updated_at
+         FROM plugin_encrypted_configs
+        WHERE record_kind = 'mutation'`
+    );
+    expect(mutationRows).toHaveLength(1);
+    expect(mutationRows[0]).toMatchObject({
+      operation_id: 'operation-1',
+      installation_id: 'installation-a',
+      tenant_id: 'tenant-a',
+      config_version: 2,
+      created_at: 1_000,
+      updated_at: 1_000,
+    });
+    expect(JSON.parse(String(mutationRows[0]?.last_mutation_json))).toMatchObject({
+      fingerprint_key_id: 'mutation-v1',
+      state: 'applied',
+      applied_at: 1_000,
+    });
     expect(
       rows(
         database,
-        'SELECT operation_id, installation_id, tenant_id, fingerprint_key_id, target_config_version, state, created_at, applied_at, updated_at FROM plugin_runner_config_mutations'
+        "SELECT config_version, updated_at FROM plugin_installations WHERE record_kind = 'installation'"
       )
-    ).toEqual([
-      {
-        operation_id: 'operation-1',
-        installation_id: 'installation-a',
-        tenant_id: 'tenant-a',
-        fingerprint_key_id: 'mutation-v1',
-        target_config_version: 2,
-        state: 'applied',
-        created_at: 1_000,
-        applied_at: 1_000,
-        updated_at: 1_000,
-      },
-    ]);
-    expect(
-      rows(database, 'SELECT config_version, updated_at FROM plugin_runner_installations')
     ).toEqual([{ config_version: 2, updated_at: 1_000 }]);
   });
   it('labels the stored key with the configured active key id', async () => {
@@ -259,9 +291,12 @@ describe('replacement', () => {
     await store({}, 1_000, { active: { id: 'v7', secret: SECRET } }).store.replaceCredentials(
       request()
     );
-    expect(rows(database, 'SELECT encryption_key_id FROM plugin_runner_encrypted_configs')).toEqual(
-      [{ encryption_key_id: 'v7' }]
-    );
+    expect(
+      rows(
+        database,
+        "SELECT encryption_key_id FROM plugin_encrypted_configs WHERE record_kind = 'credential'"
+      )
+    ).toEqual([{ encryption_key_id: 'v7' }]);
   });
   it('replaces the whole credential set for the next version without touching the previous one', async () => {
     await dynamicInstallation();
@@ -276,7 +311,7 @@ describe('replacement', () => {
     expect(
       rows(
         database,
-        'SELECT config_version FROM plugin_runner_encrypted_configs ORDER BY config_version'
+        "SELECT config_version FROM plugin_encrypted_configs WHERE record_kind = 'credential' ORDER BY config_version"
       )
     ).toEqual([{ config_version: 2 }, { config_version: 3 }]);
   });
@@ -292,8 +327,8 @@ describe('replacement', () => {
     });
   });
   it.each([
-    ['a blocked installation', "UPDATE plugin_runner_installations SET state = 'blocked'"],
-    ['another tenant', "UPDATE plugin_runner_installations SET tenant_id = 'tenant-b'"],
+    ['a blocked installation', "UPDATE plugin_installations SET state = 'blocked'"],
+    ['another tenant', "UPDATE plugin_installations SET tenant_id = 'tenant-b'"],
   ])('refuses %s', async (_label, sql) => {
     await dynamicInstallation();
     database.exec(sql);
@@ -310,7 +345,7 @@ describe('replacement', () => {
       await expect(
         store({
           rewrite: (call, value) =>
-            call.kind === 'first' && call.sql.includes('NULL AS dynamic_version_digest') && value
+            call.kind === 'first' && call.sql.includes('installation_egress_json') && value
               ? { ...value, ...patch }
               : value,
         }).store.replaceCredentials(request())
@@ -331,7 +366,7 @@ describe('replacement', () => {
     await expect(
       store({
         rewrite: (call, value) =>
-          call.kind === 'first' && call.sql.includes('NULL AS dynamic_version_digest') && value
+          call.kind === 'first' && call.sql.includes('installation_egress_json') && value
             ? { ...value, config_version: 'x' }
             : value,
       }).store.replaceCredentials(request())
@@ -339,7 +374,7 @@ describe('replacement', () => {
   });
   it('refuses a dynamic installation whose release is not available', async () => {
     await dynamicInstallation();
-    database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'revoked'");
+    database.exec("UPDATE plugin_releases SET manifest_state = 'revoked'");
     await expect(store().store.replaceCredentials(request())).rejects.toThrow(
       /^plugin_config_installation_unavailable$/u
     );
@@ -357,10 +392,17 @@ describe('replacement', () => {
     await expect(
       store({
         rewrite: (call, value) =>
-          call.kind === 'all' && call.sql.includes('host_pattern')
+          call.kind === 'first' && call.sql.includes('release.egress_allowed_hosts_json') && value
             ? {
                 ...(value as object),
-                results: Array.from({ length: 101 }, () => ({ host_pattern: 'api.example.com' })),
+                egress_allowed_hosts_json: JSON.stringify(
+                  Array.from({ length: 101 }, (_, i) => ({
+                    rule_id: `r${i}`,
+                    match_kind: 'exact',
+                    host_pattern: 'api.example.com',
+                    created_at: 1,
+                  }))
+                ),
               }
             : value,
       }).store.replaceCredentials(request())
@@ -373,11 +415,17 @@ describe('replacement', () => {
     ['another name', { injectionKind: 'bearer', injectionName: 'Authorization2' }],
   ])('refuses a credential for %s of the release slot', async (_label, patch) => {
     await dynamicInstallation();
-    database.exec(
-      "INSERT INTO plugin_runner_dynamic_worker_egress_allowed_hosts (plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at) VALUES ('plugin-a', '" +
-        '1'.repeat(64) +
-        "', 'extra', 'exact', 'api2.example.com', 1)"
-    );
+    database
+      .prepare(
+        `UPDATE plugin_releases
+            SET egress_allowed_hosts_json = json_insert(
+              egress_allowed_hosts_json,
+              '$[#]',
+              json('{"rule_id":"extra","match_kind":"exact","host_pattern":"api2.example.com","created_at":1}')
+            )
+          WHERE plugin_id = 'plugin-a'`
+      )
+      .run();
     await expect(
       store().store.replaceCredentials(request({ credentials: [credential(patch)] }))
     ).rejects.toThrow(/^plugin_config_(credential_slot_mismatch|input_invalid)$/u);
@@ -401,10 +449,19 @@ describe('replacement', () => {
     await expect(
       store({
         rewrite: (call, value) =>
-          call.kind === 'all' && call.sql.includes('credential_slots')
+          call.kind === 'first' && call.sql.includes('release.credential_slots_json') && value
             ? {
                 ...(value as object),
-                results: Array.from({ length: 17 }, () => ({ config_key: 'x', required: 0 })),
+                credential_slots_json: JSON.stringify(
+                  Array.from({ length: 17 }, (_, i) => ({
+                    config_key: `k${i}`,
+                    required: 0,
+                    destination_host: `h${i}.example.com`,
+                    injection_kind: 'bearer',
+                    injection_name: 'Authorization',
+                    updated_at: 1,
+                  }))
+                ),
               }
             : value,
       }).store.replaceCredentials(request())
@@ -415,7 +472,9 @@ describe('replacement', () => {
     await expect(store({}, now).store.replaceCredentials(request())).rejects.toThrow(
       /^plugin_config_now_invalid$/u
     );
-    expect(rows(database, 'SELECT * FROM plugin_runner_config_mutations')).toEqual([]);
+    expect(
+      rows(database, "SELECT * FROM plugin_encrypted_configs WHERE record_kind = 'mutation'")
+    ).toEqual([]);
   });
   it.each([
     ['a short batch', [{ success: true, results: [], meta: { changes: 1 } }]],
@@ -458,7 +517,9 @@ describe('replacement', () => {
       store({
         intercept: (call) => {
           if (call.kind === 'batch')
-            database.exec('UPDATE plugin_runner_installations SET config_version = 5');
+            database.exec(
+              "UPDATE plugin_installations SET config_version = 5 WHERE installation_id = 'installation-a'"
+            );
           return undefined;
         },
       }).store.replaceCredentials(request())
@@ -504,15 +565,27 @@ describe('idempotency', () => {
     await dynamicInstallation();
     await store().store.replaceCredentials(request());
     for (const patch of [{ fingerprint_key_id: 'mutation-v0' }, { state: 'applying' }]) {
-      const original = rows<Record<string, unknown>>(
+      const original = rows<{
+        installation_id: string;
+        tenant_id: string;
+        config_version: number;
+        last_mutation_json: string;
+      }>(
         database,
-        'SELECT * FROM plugin_runner_config_mutations'
+        "SELECT installation_id, tenant_id, config_version, last_mutation_json FROM plugin_encrypted_configs WHERE record_kind = 'mutation'"
       )[0];
       await expect(
         store({
           rewrite: (call, value) =>
-            call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_mutations')
-              ? { ...(original as object), ...patch }
+            call.kind === 'first' &&
+            call.sql.includes("WHERE record_kind = 'mutation' AND operation_id = ?")
+              ? {
+                  ...(original as object),
+                  last_mutation_json: JSON.stringify({
+                    ...(JSON.parse(String(original?.last_mutation_json)) as object),
+                    ...patch,
+                  }),
+                }
               : value,
         }).store.replaceCredentials(request())
       ).rejects.toThrow(/^plugin_config_idempotency_conflict$/u);
@@ -536,13 +609,14 @@ describe('idempotency', () => {
     await store().store.replaceCredentials(request());
     const original = rows<Record<string, unknown>>(
       database,
-      'SELECT * FROM plugin_runner_config_mutations'
+      "SELECT installation_id, tenant_id, config_version, last_mutation_json FROM plugin_encrypted_configs WHERE record_kind = 'mutation'"
     )[0];
     await expect(
       store({
         rewrite: (call, value) =>
-          call.kind === 'first' && call.sql.includes('FROM plugin_runner_config_mutations')
-            ? { ...(original as object), target_config_version: 0 }
+          call.kind === 'first' &&
+          call.sql.includes("WHERE record_kind = 'mutation' AND operation_id = ?")
+            ? { ...(original as object), config_version: 0 }
             : value,
       }).store.replaceCredentials(request())
     ).rejects.toThrow(/^plugin_config_version_invalid$/u);

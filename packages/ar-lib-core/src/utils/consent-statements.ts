@@ -186,6 +186,118 @@ async function getCurrentVersion(
 // Localization with Fallback (D8)
 // =============================================================================
 
+export interface StoredConsentStatementLocalizationEntry {
+  id: string;
+  title: string;
+  description: string;
+  document_url: string | null;
+  inline_content: string | null;
+  processing_purpose: string | null;
+  withdrawal_impact: string | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface StoredConsentStatementLocalizationRow extends StoredConsentStatementLocalizationEntry {
+  tenant_id: string;
+  version_id: string;
+  language: string;
+}
+
+export function parseConsentVersionLocalizationsMap(
+  raw: unknown
+): Record<string, StoredConsentStatementLocalizationEntry> {
+  let source: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return {};
+    try {
+      source = JSON.parse(raw);
+    } catch {
+      return {};
+    }
+  }
+  if (!source || typeof source !== 'object' || Array.isArray(source)) return {};
+  const out: Record<string, StoredConsentStatementLocalizationEntry> = {};
+  for (const [language, value] of Object.entries(source as Record<string, unknown>)) {
+    if (!language || !value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const entry = value as Record<string, unknown>;
+    const title = typeof entry.title === 'string' ? entry.title : '';
+    const description = typeof entry.description === 'string' ? entry.description : '';
+    out[language] = {
+      id: typeof entry.id === 'string' && entry.id ? entry.id : `${language}`,
+      title,
+      description,
+      document_url: typeof entry.document_url === 'string' ? entry.document_url : null,
+      inline_content: typeof entry.inline_content === 'string' ? entry.inline_content : null,
+      processing_purpose:
+        typeof entry.processing_purpose === 'string' ? entry.processing_purpose : null,
+      withdrawal_impact:
+        typeof entry.withdrawal_impact === 'string' ? entry.withdrawal_impact : null,
+      created_at: Number(entry.created_at ?? 0),
+      updated_at: Number(entry.updated_at ?? 0),
+    };
+  }
+  return out;
+}
+
+export function materializeConsentVersionLocalizations(
+  tenantId: string,
+  versionId: string,
+  raw: unknown
+): StoredConsentStatementLocalizationRow[] {
+  const map = parseConsentVersionLocalizationsMap(raw);
+  return Object.keys(map)
+    .sort()
+    .map((language) => ({
+      ...map[language],
+      tenant_id: tenantId,
+      version_id: versionId,
+      language,
+    }));
+}
+
+export function resolveConsentVersionLocalization(
+  tenantId: string,
+  versionId: string,
+  raw: unknown,
+  userLanguage: string,
+  tenantDefaultLanguage: string = 'en'
+): ConsentStatementLocalization | null {
+  const rows = materializeConsentVersionLocalizations(tenantId, versionId, raw);
+  if (rows.length === 0) return null;
+
+  const toLocalization = (
+    row: StoredConsentStatementLocalizationRow
+  ): ConsentStatementLocalization => ({
+    id: row.id,
+    tenant_id: row.tenant_id,
+    version_id: row.version_id,
+    language: row.language,
+    title: row.title,
+    description: row.description,
+    processing_purpose: row.processing_purpose ?? undefined,
+    withdrawal_impact: row.withdrawal_impact ?? undefined,
+    document_url: row.document_url ?? undefined,
+    inline_content: row.inline_content ?? undefined,
+    created_at: Number(row.created_at),
+    updated_at: Number(row.updated_at),
+  });
+
+  const fallbackChain = [userLanguage, tenantDefaultLanguage, 'en']
+    .map((lang) => lang?.trim())
+    .filter((lang): lang is string => Boolean(lang));
+  const seen = new Set<string>();
+
+  for (const lang of fallbackChain) {
+    if (seen.has(lang)) continue;
+    seen.add(lang);
+    const match = rows.find((r) => r.language === lang);
+    if (match) return toLocalization(match);
+  }
+
+  return toLocalization(rows[0]);
+}
+
 /**
  * Get localization for a version with fallback chain:
  * user language -> tenant default language -> English -> first available localization.
@@ -198,66 +310,50 @@ export async function getLocalization(
   tenantDefaultLanguage: string = 'en'
 ): Promise<ConsentStatementLocalization | null> {
   const rows = await adapter.query<{
-    id: string;
-    tenant_id: string;
-    version_id: string;
-    language: string;
-    title: string;
-    description: string;
-    processing_purpose: string | null;
-    withdrawal_impact: string | null;
-    document_url: string | null;
-    inline_content: string | null;
-    created_at: number;
-    updated_at: number;
+    localizations_json: string | null;
   }>(
-    `SELECT id, tenant_id, version_id, language, title, description,
-            processing_purpose, withdrawal_impact, document_url, inline_content, created_at, updated_at
-     FROM consent_statement_localizations
-     WHERE tenant_id = ? AND version_id = ?`,
+    `SELECT localizations_json
+       FROM consent_statement_versions
+      WHERE tenant_id = ? AND id = ?`,
     [tenantId, versionId]
   );
 
   if (rows.length === 0) return null;
-
-  const fallbackChain = [userLanguage, tenantDefaultLanguage, 'en']
-    .map((lang) => lang?.trim())
-    .filter((lang): lang is string => Boolean(lang));
-  const seen = new Set<string>();
-
-  for (const lang of fallbackChain) {
-    if (seen.has(lang)) continue;
-    seen.add(lang);
-    const match = rows.find((r) => r.language === lang);
-    if (match) {
-      return {
-        ...match,
-        processing_purpose: match.processing_purpose ?? undefined,
-        withdrawal_impact: match.withdrawal_impact ?? undefined,
-        document_url: match.document_url ?? undefined,
-        inline_content: match.inline_content ?? undefined,
-        created_at: Number(match.created_at),
-        updated_at: Number(match.updated_at),
-      };
-    }
-  }
-
-  // Last resort: return first available
-  const first = rows[0];
-  return {
-    ...first,
-    processing_purpose: first.processing_purpose ?? undefined,
-    withdrawal_impact: first.withdrawal_impact ?? undefined,
-    document_url: first.document_url ?? undefined,
-    inline_content: first.inline_content ?? undefined,
-    created_at: Number(first.created_at),
-    updated_at: Number(first.updated_at),
-  };
+  return resolveConsentVersionLocalization(
+    tenantId,
+    versionId,
+    rows[0].localizations_json,
+    userLanguage,
+    tenantDefaultLanguage
+  );
 }
 
 // =============================================================================
 // Requirement Resolution
 // =============================================================================
+
+export function parseStoredTrustPolicyObject(raw: unknown): Record<string, unknown> | null {
+  let parsed: unknown = raw;
+  if (typeof raw === 'string') {
+    if (!raw.trim()) return null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (
+    !('is_active' in record) &&
+    !('trusted' in record) &&
+    !('first_party' in record) &&
+    !('skip_authorization_consent' in record)
+  ) {
+    return null;
+  }
+  return record;
+}
 
 export async function resolveClientTrustPolicy(
   adapter: DatabaseAdapter,
@@ -266,32 +362,61 @@ export async function resolveClientTrustPolicy(
   targetId: string
 ): Promise<ResolvedClientTrustPolicy | null> {
   try {
-    const rows = await adapter.query<{
-      target_type: string;
-      target_id: string;
-      first_party: number | string;
-      trusted: number | string;
-      skip_authorization_consent: number | string;
-    }>(
-      `SELECT target_type, target_id, first_party, trusted, skip_authorization_consent
-         FROM client_trust_policies
-        WHERE tenant_id = ?
-          AND is_active = 1
-          AND target_type = ?
-          AND target_id = ?
-        LIMIT 1`,
-      [tenantId, targetType, targetId]
-    );
+    if (targetType === 'oidc_client') {
+      const rows = await adapter.query<{
+        client_id: string;
+        trust_policy_json: string | null;
+      }>(
+        `SELECT client_id, trust_policy_json
+           FROM oauth_clients
+          WHERE tenant_id = ?
+            AND client_id = ?
+          LIMIT 1`,
+        [tenantId, targetId]
+      );
+      if (rows.length === 0) return null;
+      const policy = parseStoredTrustPolicyObject(rows[0].trust_policy_json);
+      if (!policy || !isOn(policy.is_active ?? 1)) return null;
+      return {
+        target_type: 'oidc_client',
+        target_id: targetId,
+        first_party: isOn(policy.first_party),
+        trusted: isOn(policy.trusted),
+        skip_authorization_consent: isOn(policy.skip_authorization_consent),
+      };
+    }
 
-    if (rows.length === 0) return null;
-    const row = rows[0];
+    const providers = await adapter.query<{
+      id: string;
+      entity_id: string | null;
+      config_json: string | null;
+      trust_policy_json: string | null;
+    }>(
+      `SELECT id, entity_id, config_json, trust_policy_json
+         FROM external_identity_providers
+        WHERE tenant_id = ?
+          AND provider_type = 'saml_sp'`,
+      [tenantId]
+    );
+    const match = providers.find((provider) => {
+      if (provider.id === targetId || provider.entity_id === targetId) return true;
+      if (typeof provider.config_json !== 'string' || !provider.config_json.trim()) return false;
+      try {
+        const parsed = JSON.parse(provider.config_json) as { entityId?: unknown };
+        return parsed?.entityId === targetId;
+      } catch {
+        return false;
+      }
+    });
+    if (!match) return null;
+    const policy = parseStoredTrustPolicyObject(match.trust_policy_json);
+    if (!policy || !isOn(policy.is_active ?? 1)) return null;
     return {
-      target_type: row.target_type as ResolvedClientTrustPolicy['target_type'],
-      target_id: row.target_id,
-      first_party: row.first_party === 1 || row.first_party === '1',
-      trusted: row.trusted === 1 || row.trusted === '1',
-      skip_authorization_consent:
-        row.skip_authorization_consent === 1 || row.skip_authorization_consent === '1',
+      target_type: 'saml_sp',
+      target_id: targetId,
+      first_party: isOn(policy.first_party),
+      trusted: isOn(policy.trusted),
+      skip_authorization_consent: isOn(policy.skip_authorization_consent),
     };
   } catch {
     return null;
@@ -304,25 +429,33 @@ export async function resolveSignInConfirmationPolicy(
 ): Promise<ResolvedSignInConfirmationPolicy | null> {
   try {
     const rows = await adapter.query<{
-      mode: string;
-      remember_duration_days: number;
-      show_application_context: number;
-      show_tenant_context: number;
+      sign_in_confirmation_policies_json: string | null;
     }>(
-      `SELECT mode, remember_duration_days, show_application_context, show_tenant_context
-         FROM sign_in_confirmation_policies
-        WHERE tenant_id = ? AND trigger_type = 'login' AND is_active = 1
+      `SELECT sign_in_confirmation_policies_json
+         FROM tenants
+        WHERE id = ?
         LIMIT 1`,
       [tenantId]
     );
 
     if (rows.length === 0) return null;
-    const row = rows[0];
+    const raw = rows[0].sign_in_confirmation_policies_json;
+    const parsed: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!Array.isArray(parsed)) return null;
+    const match = parsed.find(
+      (entry): entry is Record<string, unknown> =>
+        Boolean(entry) &&
+        typeof entry === 'object' &&
+        !Array.isArray(entry) &&
+        (entry.trigger_type ?? 'login') === 'login' &&
+        isOn((entry as Record<string, unknown>).is_active ?? 1)
+    );
+    if (!match || typeof match.mode !== 'string') return null;
     return {
-      mode: row.mode as ResolvedSignInConfirmationPolicy['mode'],
-      remember_duration_days: row.remember_duration_days,
-      show_application_context: row.show_application_context === 1,
-      show_tenant_context: row.show_tenant_context === 1,
+      mode: match.mode as ResolvedSignInConfirmationPolicy['mode'],
+      remember_duration_days: Number(match.remember_duration_days ?? 365),
+      show_application_context: isOn(match.show_application_context),
+      show_tenant_context: isOn(match.show_tenant_context),
     };
   } catch {
     return null;
@@ -626,8 +759,9 @@ export async function activateVersion(
     id: string;
     status: string;
     updated_at: number | string;
+    localizations_json: string | null;
   }>(
-    `SELECT id, status, updated_at FROM consent_statement_versions
+    `SELECT id, status, updated_at, localizations_json FROM consent_statement_versions
      WHERE id = ? AND statement_id = ? AND tenant_id = ?`,
     [versionId, statementId, tenantId]
   );
@@ -637,13 +771,9 @@ export async function activateVersion(
   if (options.onlyDraft && versionRows[0].status !== 'draft') return;
 
   // Validate: at least one localization exists (D8)
-  const locCount = await adapter.query<{ cnt: number | string }>(
-    `SELECT COUNT(*) as cnt
-       FROM consent_statement_localizations
-      WHERE tenant_id = ? AND version_id = ?`,
-    [tenantId, versionId]
-  );
-  const localizationCount = Number(locCount[0]?.cnt);
+  const localizationCount = Object.keys(
+    parseConsentVersionLocalizationsMap(versionRows[0].localizations_json)
+  ).length;
   if (!Number.isSafeInteger(localizationCount) || localizationCount < 1) {
     throw new Error('Cannot activate version without at least one localization');
   }
@@ -752,43 +882,31 @@ export async function computeContentHash(
   versionId: string,
   tenantId?: string
 ): Promise<string> {
-  // Get version to determine content_type
+  // Get version to determine content_type and localizations_json
   const versionWhere = tenantId ? 'id = ? AND tenant_id = ?' : 'id = ?';
   const versionParams = tenantId ? [versionId, tenantId] : [versionId];
-  const versionRows = await adapter.query<{ content_type: string }>(
-    `SELECT content_type FROM consent_statement_versions WHERE ${versionWhere}`,
+  const versionRows = await adapter.query<{
+    content_type: string;
+    localizations_json: string | null;
+  }>(
+    `SELECT content_type, localizations_json FROM consent_statement_versions WHERE ${versionWhere}`,
     versionParams
   );
   if (versionRows.length === 0) throw new Error('Version not found for content hash');
 
   const contentType = versionRows[0].content_type;
+  const localizations = parseConsentVersionLocalizationsMap(versionRows[0].localizations_json);
 
-  // Get all localizations ordered by language for deterministic hash
-  const localizationWhere = tenantId ? 'tenant_id = ? AND version_id = ?' : 'version_id = ?';
-  const localizationParams = tenantId ? [tenantId, versionId] : [versionId];
-  const locs = await adapter.query<{
-    language: string;
-    processing_purpose: string | null;
-    withdrawal_impact: string | null;
-    document_url: string | null;
-    inline_content: string | null;
-  }>(
-    `SELECT language, processing_purpose, withdrawal_impact, document_url, inline_content
-     FROM consent_statement_localizations
-     WHERE ${localizationWhere}
-     ORDER BY language ASC`,
-    localizationParams
-  );
-
-  // Build hash input
+  // Build hash input ordered by language for deterministic hash
   let hashInput = '';
-  for (const loc of locs) {
-    hashInput += `${loc.language}:purpose:${loc.processing_purpose ?? ''}\n`;
-    hashInput += `${loc.language}:withdrawal:${loc.withdrawal_impact ?? ''}\n`;
+  for (const language of Object.keys(localizations).sort()) {
+    const loc = localizations[language];
+    hashInput += `${language}:purpose:${loc.processing_purpose ?? ''}\n`;
+    hashInput += `${language}:withdrawal:${loc.withdrawal_impact ?? ''}\n`;
     if (contentType === 'url') {
-      hashInput += `${loc.language}:${loc.document_url ?? ''}\n`;
+      hashInput += `${language}:${loc.document_url ?? ''}\n`;
     } else {
-      hashInput += `${loc.language}:${loc.inline_content ?? ''}\n`;
+      hashInput += `${language}:${loc.inline_content ?? ''}\n`;
     }
   }
 

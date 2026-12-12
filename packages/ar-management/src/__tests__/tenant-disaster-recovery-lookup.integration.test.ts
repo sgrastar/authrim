@@ -1,9 +1,9 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database } from '@cloudflare/workers-types';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type {
   ControlTenantDisasterRecoveryLookupProgress,
   ControlTenantDisasterRecoveryLookupWork,
@@ -11,7 +11,7 @@ import type {
   Env,
 } from '@authrim/ar-lib-core';
 import { createLookupBlindIndexes } from '@authrim/ar-lib-core';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
   lookup: null as D1Database | null,
@@ -205,17 +205,17 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
       id TEXT PRIMARY KEY, tenant_id TEXT, lifecycle_state TEXT,
       directory_publication_state TEXT, account_route_generation INTEGER, created_at INTEGER
     );
-    CREATE TABLE account_routing_outbox (
-      outbox_id TEXT PRIMARY KEY, tenant_id TEXT, account_id TEXT, event_kind TEXT,
-      route_generation INTEGER, payload_json TEXT, status TEXT
+    CREATE TABLE core_event_outbox (
+      id TEXT PRIMARY KEY, tenant_id TEXT, outbox_kind TEXT, subject_id TEXT,
+      event_type TEXT, route_generation INTEGER, payload_json TEXT, status TEXT
     );
     CREATE TABLE passkeys (
       id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, rp_id TEXT,
       credential_id TEXT, created_at INTEGER
     );
-    CREATE TABLE guest_devices (
-      id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, resume_credential_hash TEXT,
-      is_active INTEGER, created_at INTEGER
+    CREATE TABLE guest_accounts (
+      id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, phase TEXT, primary_device_id TEXT,
+      primary_resume_credential_hash TEXT, created_at INTEGER
     );
   `);
   const [accountIndex] = await createLookupBlindIndexes('account_id', 'account:user-a', [
@@ -234,7 +234,7 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
     .run('account:user-a', 'tenant-a');
   users
     .prepare(
-      `INSERT INTO account_routing_outbox VALUES (?, ?, ?, 'account_created', 1, ?, 'succeeded')`
+      `INSERT INTO core_event_outbox VALUES (?, ?, 'account_routing', ?, 'account_created', 1, ?, 'succeeded')`
     )
     .run('outbox-a', 'tenant-a', 'account:user-a', JSON.stringify(publication));
   users
@@ -244,9 +244,10 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
     .run();
 
   pii.exec(`
-    CREATE TABLE identity_sensitive_values (
-      id TEXT PRIMARY KEY, tenant_id TEXT, owner_id TEXT, owner_type TEXT,
-      value_key TEXT, value_json TEXT, lifecycle_state TEXT, created_at INTEGER
+    CREATE TABLE account_pii_records (
+      tenant_id TEXT NOT NULL, account_id TEXT NOT NULL, user_id TEXT NOT NULL,
+      subject_id TEXT NOT NULL, email TEXT, lifecycle_state TEXT, created_at INTEGER,
+      PRIMARY KEY (tenant_id, account_id)
     );
     CREATE TABLE linked_identities (
       id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, provider_id TEXT,
@@ -255,11 +256,11 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
   `);
   pii
     .prepare(
-      `INSERT INTO identity_sensitive_values VALUES (
-      'email-a', 'tenant-a', 'user-a', 'runtime_user', 'email', ?, 'active', 12
+      `INSERT INTO account_pii_records VALUES (
+      'tenant-a', 'account:user-a', 'user-a', 'subject:user-a', ?, 'active', 12
     )`
     )
-    .run(JSON.stringify('user@example.com'));
+    .run('user@example.com');
   pii
     .prepare(
       `INSERT INTO linked_identities VALUES (
@@ -292,13 +293,20 @@ describe('tenant disaster recovery Lookup reprojection', () => {
     lookup = new DatabaseSync(':memory:');
     users = new DatabaseSync(':memory:');
     pii = new DatabaseSync(':memory:');
-    lookup.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      lookup.exec(sql);
+    }
+    lookup.exec('PRAGMA foreign_keys = ON;');
+    users.exec('PRAGMA foreign_keys = ON;');
+    pii.exec('PRAGMA foreign_keys = ON;');
     await seedSources(users, pii);
     mocks.lookup = d1(lookup);
+  });
+
+  afterEach(() => {
+    lookup.close();
+    users.close();
+    pii.close();
   });
 
   it('rebuilds account, email, passkey, and linked-subject routes with bounded checkpoints', async () => {
@@ -372,26 +380,28 @@ describe('tenant disaster recovery Lookup reprojection', () => {
     expect(
       lookup
         .prepare(
-          `SELECT COUNT(*) AS count FROM lookup_identifier_reservations WHERE tenant_id = 'tenant-a' AND reservation_state = 'committed'`
+          `SELECT COUNT(*) AS count FROM lookup_identifier_claims
+            WHERE claim_kind = 'reservation' AND tenant_id = 'tenant-a' AND claim_state = 'committed'`
         )
         .get()
     ).toEqual({ count: 3 });
     expect(
       lookup
         .prepare(
-          `SELECT COUNT(*) AS count FROM lookup_identifier_replacements WHERE tenant_id = 'tenant-a'`
+          `SELECT COUNT(*) AS count FROM lookup_identifier_claims
+            WHERE claim_kind = 'replacement' AND tenant_id = 'tenant-a'`
         )
         .get()
     ).toEqual({ count: 0 });
   });
 
   it('rejects an authoritative route that points at a different physical shard', async () => {
-    const row = users.prepare(`SELECT payload_json FROM account_routing_outbox`).get() as {
+    const row = users.prepare(`SELECT payload_json FROM core_event_outbox`).get() as {
       payload_json: string;
     };
     const value = JSON.parse(row.payload_json) as { routeProjection: ReturnType<typeof route> };
     value.routeProjection.targets[0].bindingRef = 'USERS_WRONG';
-    users.prepare(`UPDATE account_routing_outbox SET payload_json = ?`).run(JSON.stringify(value));
+    users.prepare(`UPDATE core_event_outbox SET payload_json = ?`).run(JSON.stringify(value));
 
     const state = progress();
     state.stage = 'account_id';

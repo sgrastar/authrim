@@ -57,78 +57,71 @@ export function calculateDynamicPluginVersionDigest(input: {
   );
 }
 
-function hookPolicySql(
-  source: AggregatedExternalCapabilitySource,
-  versionDigest: string,
-  now: number
-): string {
-  const capabilities = source.pluginPolicy?.capabilities ?? [];
-  const statements: string[] = [];
-  for (const capability of capabilities) {
-    const asynchronous = capability.execution === 'async';
-    statements.push(
-      `INSERT OR IGNORE INTO plugin_runner_dynamic_worker_hook_policies (
-         plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-         async_retry_budget_seconds, circuit_breaker_threshold,
-         circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES (
-         ${sqlText(source.sourceId)}, ${sqlText(versionDigest)}, ${sqlText(capability.name)},
-         ${capability.timeoutMs},
-         ${sqlText(capability.failurePolicy)}, ${asynchronous ? 8 : 1},
-         ${asynchronous ? 86_400 : 60}, 5, 60, ${now}
-       );`
-    );
-  }
-  return statements.join('\n');
+function buildHookPoliciesJson(source: AggregatedExternalCapabilitySource, now: number): string {
+  const capabilities = [...(source.pluginPolicy?.capabilities ?? [])].sort((left, right) =>
+    left.name.localeCompare(right.name)
+  );
+  return JSON.stringify(
+    capabilities.map((capability) => {
+      const asynchronous = capability.execution === 'async';
+      return {
+        capability: capability.name,
+        timeout_ms: capability.timeoutMs,
+        failure_policy: capability.failurePolicy,
+        max_attempts: asynchronous ? 8 : 1,
+        async_retry_budget_seconds: asynchronous ? 86_400 : 60,
+        circuit_breaker_threshold: 5,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: now,
+      };
+    })
+  );
 }
 
-function egressPolicySql(
+function buildEgressAllowedHostsJson(
   source: AggregatedExternalCapabilitySource,
-  versionDigest: string,
   now: number
 ): string {
   const entries = [...(source.pluginPolicy?.egressAllowedHosts ?? [])].sort((left, right) =>
     JSON.stringify(left).localeCompare(JSON.stringify(right))
   );
-  const statements: string[] = [];
-  entries.forEach((entry, index) => {
-    statements.push(
-      `INSERT OR IGNORE INTO plugin_runner_dynamic_worker_egress_allowed_hosts (
-         plugin_id, version_digest, rule_id, match_kind, host_pattern, created_at
-       ) VALUES (
-         ${sqlText(source.sourceId)}, ${sqlText(versionDigest)},
-         ${sqlText(`manifest-${String(index).padStart(3, '0')}`)},
-         ${sqlText(entry.kind)},
-         ${sqlText(entry.kind === 'exact' ? entry.host : entry.suffix)}, ${now}
-       );`
-    );
-  });
-  return statements.join('\n');
+  return JSON.stringify(
+    entries.map((entry, index) => ({
+      rule_id: `manifest-${String(index).padStart(3, '0')}`,
+      match_kind: entry.kind,
+      host_pattern: entry.kind === 'exact' ? entry.host : entry.suffix,
+      created_at: now,
+    }))
+  );
 }
 
-function credentialPolicySql(
+function buildCredentialSlotsJson(
   source: AggregatedExternalCapabilitySource,
-  versionDigest: string,
   now: number
 ): string {
   const credentials = [...(source.pluginPolicy?.credentials ?? [])].sort((left, right) =>
     left.configKey.localeCompare(right.configKey)
   );
-  const statements: string[] = [];
-  for (const credential of credentials) {
-    statements.push(
-      `INSERT OR IGNORE INTO plugin_runner_dynamic_worker_credential_slots (
-         plugin_id, version_digest, config_key, required, destination_host, injection_kind,
-         injection_name, updated_at
-       ) VALUES (
-         ${sqlText(source.sourceId)}, ${sqlText(versionDigest)},
-         ${sqlText(credential.configKey)},
-         ${credential.required ? 1 : 0}, ${sqlText(credential.destinationHost)},
-         ${sqlText(credential.injectionKind)}, ${sqlText(credential.injectionName)}, ${now}
-       );`
-    );
+  return JSON.stringify(
+    credentials.map((credential) => ({
+      config_key: credential.configKey,
+      required: credential.required ? 1 : 0,
+      destination_host: credential.destinationHost,
+      injection_kind: credential.injectionKind,
+      injection_name: credential.injectionName,
+      updated_at: now,
+    }))
+  );
+}
+
+function parseArrayCount(raw: string | null | undefined): number {
+  if (typeof raw !== 'string') return -1;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.length : -1;
+  } catch {
+    return -1;
   }
-  return statements.join('\n');
 }
 
 export async function publishDynamicPluginWorkerBundles(input: {
@@ -215,19 +208,30 @@ export async function publishDynamicPluginWorkerBundles(input: {
       capabilityManifestDigest: source.capabilityManifestDigest,
       policy,
     });
+    const hookPoliciesJson = buildHookPoliciesJson(source, now);
+    const egressAllowedHostsJson = buildEgressAllowedHostsJson(source, now);
+    const credentialSlotsJson = buildCredentialSlotsJson(source, now);
     await execute(
       input.pluginRunnerDatabaseId,
-      `INSERT OR IGNORE INTO plugin_runner_dynamic_worker_releases (
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
+         capability_manifest_digest, policy_json, state,
+         hook_policies_json, egress_allowed_hosts_json, credential_slots_json,
+         published_at, updated_at
        ) VALUES (
          ${sqlText(source.sourceId)}, ${sqlText(versionDigest)}, ${sqlText(artifact.codeSha256)},
          ${sqlText(artifact.codeObjectKey)}, ${sqlText(source.sourceManifestHash)},
          ${sqlText(source.capabilityManifestDigest)}, ${sqlText(policyJson)},
-         'published', ${now}, ${now}
-       );
-       UPDATE plugin_runner_dynamic_worker_releases
-          SET state = 'published', updated_at = ${now}
+         'published', '[]', '[]', '[]', ${now}, ${now}
+       ) ON CONFLICT(plugin_id, version_digest) DO NOTHING;
+       UPDATE plugin_releases
+          SET manifest_state = NULL, manifest_updated_at = NULL
+        WHERE plugin_id = ${sqlText(source.sourceId)}
+          AND version_digest <> ${sqlText(versionDigest)}
+          AND manifest_state IS NOT NULL;
+       UPDATE plugin_releases
+          SET state = 'published', manifest_state = 'staging',
+              manifest_updated_at = ${now}, updated_at = ${now}
         WHERE plugin_id = ${sqlText(source.sourceId)}
           AND version_digest = ${sqlText(versionDigest)}
           AND code_sha256 = ${sqlText(artifact.codeSha256)}
@@ -235,21 +239,19 @@ export async function publishDynamicPluginWorkerBundles(input: {
           AND source_manifest_hash = ${sqlText(source.sourceManifestHash)}
           AND capability_manifest_digest = ${sqlText(source.capabilityManifestDigest)}
           AND policy_json = ${sqlText(policyJson)};
-       INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES (
-         ${sqlText(source.sourceId)}, ${sqlText(versionDigest)}, 'staging', ${now}
-       ) ON CONFLICT(plugin_id) DO UPDATE SET
-         active_version_digest = excluded.active_version_digest,
-         state = 'staging',
-         updated_at = excluded.updated_at;
-       ${hookPolicySql(source, versionDigest, now)}
-       ${egressPolicySql(source, versionDigest, now)}
-       ${credentialPolicySql(source, versionDigest, now)}
-       UPDATE plugin_runner_dynamic_worker_manifests
-          SET state = 'active', updated_at = ${now}
+       UPDATE plugin_releases
+          SET hook_policies_json = ${sqlText(hookPoliciesJson)},
+              egress_allowed_hosts_json = ${sqlText(egressAllowedHostsJson)},
+              credential_slots_json = ${sqlText(credentialSlotsJson)},
+              updated_at = ${now}
         WHERE plugin_id = ${sqlText(source.sourceId)}
-          AND active_version_digest = ${sqlText(versionDigest)};`
+          AND version_digest = ${sqlText(versionDigest)}
+          AND manifest_state = 'staging';
+       UPDATE plugin_releases
+          SET manifest_state = 'active', manifest_updated_at = ${now}, updated_at = ${now}
+        WHERE plugin_id = ${sqlText(source.sourceId)}
+          AND version_digest = ${sqlText(versionDigest)}
+          AND manifest_state = 'staging';`
     );
     const rows = await query<{
       plugin_id: string;
@@ -260,30 +262,18 @@ export async function publishDynamicPluginWorkerBundles(input: {
       source_manifest_hash: string;
       capability_manifest_digest: string;
       policy_json: string;
-      active_version_digest: string;
-      manifest_state: string;
-      hook_count: number | string;
-      egress_count: number | string;
-      credential_count: number | string;
+      hook_policies_json: string;
+      egress_allowed_hosts_json: string;
+      credential_slots_json: string;
+      manifest_state: string | null;
     }>(
       input.pluginRunnerDatabaseId,
       `SELECT release.plugin_id, release.version_digest, release.code_sha256,
               release.code_object_key, release.state, release.source_manifest_hash,
               release.capability_manifest_digest, release.policy_json,
-              manifest.active_version_digest,
-              manifest.state AS manifest_state,
-              (SELECT COUNT(*) FROM plugin_runner_dynamic_worker_hook_policies hook
-                WHERE hook.plugin_id = release.plugin_id
-                  AND hook.version_digest = release.version_digest) AS hook_count,
-              (SELECT COUNT(*) FROM plugin_runner_dynamic_worker_egress_allowed_hosts egress
-                WHERE egress.plugin_id = release.plugin_id
-                  AND egress.version_digest = release.version_digest) AS egress_count,
-              (SELECT COUNT(*) FROM plugin_runner_dynamic_worker_credential_slots slot
-                WHERE slot.plugin_id = release.plugin_id
-                  AND slot.version_digest = release.version_digest) AS credential_count
-         FROM plugin_runner_dynamic_worker_releases release
-         JOIN plugin_runner_dynamic_worker_manifests manifest
-           ON manifest.plugin_id = release.plugin_id
+              release.hook_policies_json, release.egress_allowed_hosts_json,
+              release.credential_slots_json, release.manifest_state
+         FROM plugin_releases release
         WHERE release.plugin_id = ${sqlText(source.sourceId)}
           AND release.version_digest = ${sqlText(versionDigest)}`
     );
@@ -297,11 +287,10 @@ export async function publishDynamicPluginWorkerBundles(input: {
       rows[0]?.source_manifest_hash !== source.sourceManifestHash ||
       rows[0]?.capability_manifest_digest !== source.capabilityManifestDigest ||
       rows[0]?.policy_json !== policyJson ||
-      rows[0]?.active_version_digest !== versionDigest ||
       rows[0]?.manifest_state !== 'active' ||
-      Number(rows[0]?.hook_count) !== policy.capabilities.length ||
-      Number(rows[0]?.egress_count) !== policy.egressAllowedHosts.length ||
-      Number(rows[0]?.credential_count) !== policy.credentials.length
+      parseArrayCount(rows[0]?.hook_policies_json) !== policy.capabilities.length ||
+      parseArrayCount(rows[0]?.egress_allowed_hosts_json) !== policy.egressAllowedHosts.length ||
+      parseArrayCount(rows[0]?.credential_slots_json) !== policy.credentials.length
     ) {
       throw new Error('dynamic_plugin_worker_publication_reflection_invalid');
     }

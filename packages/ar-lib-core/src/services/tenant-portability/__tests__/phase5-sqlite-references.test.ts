@@ -62,12 +62,12 @@ describe('Phase 5 SQL references', () => {
     });
     const profileTargets = (row: PortableSqliteRow) =>
       inspectPhase5SqliteReferences('core.flows', row, identity)
-        .filter(({ to }) => to.collection.endsWith('_profiles'))
+        .filter(({ to }) => to.collection === 'admin.settings_documents.settings')
         .map(({ to }) => [to.collection, to.id]);
     // The tenant's own are in the bundle; default and the platform's (pmp_/psp_) are not.
     expect(profileTargets(flow(nil))).toEqual([
-      ['admin.authentication_method_profiles', JSON.stringify([text('own-method')])],
-      ['admin.session_profiles', JSON.stringify([text('own-session')])],
+      ['admin.settings_documents.settings', JSON.stringify([text('own-method')])],
+      ['admin.settings_documents.settings', JSON.stringify([text('own-session')])],
     ]);
     // A deleted Flow, and a past version, are held to none.
     expect(profileTargets(flow(['integer', '1700000000']))).toEqual([]);
@@ -80,15 +80,15 @@ describe('Phase 5 SQL references', () => {
           editor_snapshot_json: nil,
         },
         { ...identity, collection: 'core.flow_versions' }
-      ).some(({ to }) => to.collection.endsWith('_profiles'))
+      ).some(({ to }) => to.collection === 'admin.settings_documents.settings')
     ).toBe(false);
   });
 
   it('maps every assignment target type to its installed dataset', () => {
     const cases = [
       ['oidc_client', 'client-a', 'core.oauth_clients'],
-      ['saml_sp', 'saml-a', 'core.identity_providers'],
-      ['credential_profile', 'credential-a', 'admin.credential_profiles'],
+      ['saml_sp', 'saml-a', 'core.external_identity_providers'],
+      ['credential_profile', 'credential-a', 'admin.mapping_profiles'],
     ] as const;
     for (const [targetType, targetId, collection] of cases) {
       const refs = inspectPhase5SqliteReferences(
@@ -123,18 +123,21 @@ describe('Phase 5 SQL references', () => {
     expect(phase5SqliteVerificationIgnoredColumns('core.webhook_configs')).toEqual([
       'secret_encrypted',
     ]);
-    expect(phase5SqliteRestoreOverrides('admin.credential_secret_bodies')).toEqual({
+    expect(phase5SqliteRestoreOverrides('admin.secret_key_vault')).toEqual({
       envelope_json: text('{}'),
     });
-  });
-
-  it('restores lookup retention before the tenant creation trigger installs its default', () => {
-    expect(phase5SqliteRestoreDependencies('core.tenants')).toContain(
-      'core.lookup_retention_policies'
-    );
+    expect(phase5SqliteVerificationIgnoredColumns('admin.secret_key_vault')).toEqual([
+      'envelope_json',
+    ]);
+    expect(phase5SqliteRestoreDependencies('admin.secret_key_vault')).toEqual([
+      'admin.admin_destinations',
+      'core.tenants',
+    ]);
   });
 
   it('accepts cumulative Phase 5 datasets added outside the grouped settings registry', () => {
-    expect(phase5SqliteRestoreDependencies('admin.tenant_runtime_cache_generations')).toEqual([]);
+    expect(phase5SqliteRestoreDependencies('admin.admin_coordination_state.tenant_state')).toEqual(
+      []
+    );
   });
 });

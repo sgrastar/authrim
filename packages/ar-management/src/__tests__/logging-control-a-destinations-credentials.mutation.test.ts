@@ -172,7 +172,7 @@ describe('credentials/prepare', () => {
       'dest_1',
       7,
     ]);
-    expect(sqls.some((s) => s.includes('INSERT INTO credential_secret_bodies'))).toBe(true);
+    expect(sqls.some((s) => s.includes('INSERT INTO secret_key_vault'))).toBe(true);
     const final = must(mockAdapter.execute.mock.calls.at(-1));
     expect(final[0]).toContain('next_credential_version = ? AND next_credential_ref IS NULL');
     expect(final[1]).toEqual([
@@ -498,7 +498,11 @@ describe('credentials/retire-previous', () => {
     expect(
       mockAdapter.execute.mock.calls
         .map(([s]) => String(s))
-        .some((s) => s.includes('credential_secret_metadata'))
+        .some(
+          (s) =>
+            s.includes('UPDATE secret_key_vault') &&
+            s.includes("vault_domain = 'credential_secret'")
+        )
     ).toBe(true);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),

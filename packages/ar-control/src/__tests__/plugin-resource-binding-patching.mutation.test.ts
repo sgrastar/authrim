@@ -16,20 +16,36 @@ const bound = { compatibility_date: '2026-08-01', bindings: [loader, ...planBind
 const recon = () =>
   h.database
     .prepare(
-      `SELECT state, last_error_code, expected_source_version_id AS expected,
+      `SELECT status AS state, last_error_code, expected_source_version_id AS expected,
               previous_deployment_id AS previous, patch_result_version_id AS patch_version,
               patch_result_deployment_id AS patch_deployment, previous_restore_settings_json AS restore
-         FROM control_plugin_resource_binding_reconciliations`
+         FROM control_operation_targets
+        WHERE target_kind = 'plugin_binding_reconciliation'`
     )
     .get() as Record<string, string | null>;
-const lease = () =>
-  h.database
+const lease = () => {
+  const raw = h.database
     .prepare(
-      `SELECT fencing_token, mutation_started, mutation_started_at, previous_deployment_id AS previous,
+      `SELECT fencing_token, mutation_started, checkpoint_json, previous_deployment_id AS previous,
               patch_result_version_id AS patch_version, patch_result_deployment_id AS patch_deployment,
-              expected_source_version_id AS expected FROM control_worker_deployment_leases`
+              expected_source_version_id AS expected
+         FROM control_leases
+        WHERE lease_kind = 'service_deployment'`
     )
-    .get();
+    .get() as Record<string, unknown> | undefined;
+  if (!raw) return undefined;
+  let mutationStartedAt: number | null = null;
+  if (typeof raw.checkpoint_json === 'string') {
+    try {
+      const parsed = JSON.parse(raw.checkpoint_json) as { mutationStartedAt?: unknown };
+      if (typeof parsed.mutationStartedAt === 'number')
+        mutationStartedAt = parsed.mutationStartedAt;
+    } catch {
+      mutationStartedAt = null;
+    }
+  }
+  return { ...raw, mutation_started_at: mutationStartedAt };
+};
 
 describe('plugin resource binding settings patch', () => {
   beforeEach(() => {
@@ -93,7 +109,7 @@ describe('plugin resource binding settings patch', () => {
 
   it('leaves all state untouched when the lease vanishes before an already-satisfied result is recorded', async () => {
     h.api.getWorkerSettings.mockImplementation(async () => {
-      h.database.exec('DELETE FROM control_worker_deployment_leases');
+      h.database.exec("DELETE FROM control_leases WHERE lease_kind = 'service_deployment'");
       return bound;
     });
     expect(await h.reconciler().reconcile()).toEqual({
@@ -108,7 +124,7 @@ describe('plugin resource binding settings patch', () => {
 
   it('leaves all state untouched when the lease vanishes before the patch intent is recorded', async () => {
     h.api.getWorkerSettings.mockImplementation(async () => {
-      h.database.exec('DELETE FROM control_worker_deployment_leases');
+      h.database.exec("DELETE FROM control_leases WHERE lease_kind = 'service_deployment'");
       return bare;
     });
     expect(await h.reconciler().reconcile()).toEqual({
@@ -129,7 +145,7 @@ describe('plugin resource binding settings patch', () => {
       .mockResolvedValueOnce([oldDeployment])
       .mockResolvedValueOnce([oldDeployment]);
     h.api.patchWorkerSettings.mockImplementation(async () => {
-      h.database.exec('DELETE FROM control_worker_deployment_leases');
+      h.database.exec("DELETE FROM control_leases WHERE lease_kind = 'service_deployment'");
       return {};
     });
     expect(await h.reconciler().reconcile()).toEqual({
@@ -217,13 +233,19 @@ describe('plugin resource binding settings patch', () => {
     function startedLease(startedAt: number, extra = '') {
       h.takeLease(OPERATION_ID, 5000);
       h.database.exec(
-        `UPDATE control_worker_deployment_leases SET mutation_started = 1,
-           mutation_started_at = ${startedAt}, previous_deployment_id = 'deployment-old',
-           expected_source_version_id = 'version-old'${extra}`
+        `UPDATE control_leases
+            SET mutation_started = 1,
+                checkpoint_json = '{"mutationStartedAt":${startedAt}}',
+                previous_deployment_id = 'deployment-old',
+                expected_source_version_id = 'version-old'${extra}
+          WHERE lease_kind = 'service_deployment'`
       );
       h.database.exec(
-        `UPDATE control_plugin_resource_binding_reconciliations SET previous_restore_settings_json = '${restore}',
-           expected_source_version_id = 'version-old', previous_deployment_id = 'deployment-old'`
+        `UPDATE control_operation_targets
+            SET previous_restore_settings_json = '${restore}',
+                expected_source_version_id = 'version-old',
+                previous_deployment_id = 'deployment-old'
+          WHERE target_kind = 'plugin_binding_reconciliation'`
       );
     }
 
@@ -272,7 +294,7 @@ describe('plugin resource binding settings patch', () => {
     it('blocks when the previous deployment is not directly behind the active one', async () => {
       startedLease(40);
       h.database.exec(
-        "UPDATE control_worker_deployment_leases SET previous_deployment_id = 'deployment-unknown'"
+        "UPDATE control_leases SET previous_deployment_id = 'deployment-unknown' WHERE lease_kind = 'service_deployment'"
       );
       h.api.listWorkerDeployments.mockResolvedValue([newDeployment, oldDeployment]);
       h.api.getWorkerSettings.mockResolvedValue(bound);
@@ -298,9 +320,10 @@ describe('plugin resource binding settings patch', () => {
   it('does not overwrite a newer run that advanced the reconciliation to rollback', async () => {
     h.api.getWorkerSettings.mockImplementation(async () => {
       h.database.exec(
-        `UPDATE control_plugin_resource_binding_reconciliations
-            SET state = 'rollback_required', expected_source_version_id = 'x',
-                previous_restore_settings_json = '{}'`
+        `UPDATE control_operation_targets
+            SET status = 'rollback_required', expected_source_version_id = 'x',
+                previous_restore_settings_json = '{}'
+          WHERE target_kind = 'plugin_binding_reconciliation'`
       );
       return bare;
     });
@@ -323,7 +346,9 @@ describe('plugin resource binding settings patch', () => {
       .mockResolvedValueOnce([newDeployment, oldDeployment]);
     h.api.patchWorkerSettings.mockImplementation(async () => {
       h.database.exec(
-        `UPDATE control_plugin_resource_binding_reconciliations SET state = 'rollback_required'`
+        `UPDATE control_operation_targets
+            SET status = 'rollback_required'
+          WHERE target_kind = 'plugin_binding_reconciliation'`
       );
       return {};
     });
@@ -338,7 +363,7 @@ describe('plugin resource binding settings patch', () => {
     h.api.patchWorkerSettings.mockImplementation(async () => {
       // A newer run takes over the lease while this one is still inside the patch call.
       h.database.exec(
-        `UPDATE control_worker_deployment_leases SET fencing_token = fencing_token + 1`
+        `UPDATE control_leases SET fencing_token = fencing_token + 1 WHERE lease_kind = 'service_deployment'`
       );
       throw new Error('worker_settings_binding_0_type_required');
     });

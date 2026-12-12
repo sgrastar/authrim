@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { icebergFixture } from './log-iceberg-test-fixture';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+  parseLogIcebergRetentionJobConfig,
+} from '../log-iceberg-retention-scope';
 import { logIcebergDigest } from '../log-iceberg-store';
 import {
   runLogIcebergPhysicalErasureStep,
@@ -27,33 +32,51 @@ describe('physical removal step entry validation', () => {
     capturing = new Set([tenantKey]);
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,?,?,?,?,?,?)`
       )
       .run(erasureId, 'tenant-a', tenantKey, 'pii.pii_log', subjectId, 'pending', 1, 1);
     const retention = f.db.prepare(
-      `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)`
+      `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) VALUES(?,?,?,'log_iceberg_retention',?,?,?,'[]','none',?,?)`
     );
     retention.run(
       retentionId,
-      f.config.tableUuid,
-      'g',
       'tenant-a',
       tenantKey,
-      'core.audit_log',
-      500,
       'pending',
+      encodeLogIcebergRetentionScopeKey({
+        tableUuid: f.config.tableUuid,
+        storageGeneration: 'g',
+        tenantKey,
+        sourceDataset: 'core.audit_log',
+      }),
+      encodeLogIcebergRetentionJobConfig({
+        table_uuid: f.config.tableUuid,
+        storage_generation: 'g',
+        source_dataset: 'core.audit_log',
+        cutoff: 500,
+        snapshot_id: null,
+      }),
       1,
       1
     );
     retention.run(
       '1'.repeat(64),
-      f.config.tableUuid,
-      'g',
       '',
       '__environment__',
-      'system.snapshot_gc',
-      700,
       'pending',
+      encodeLogIcebergRetentionScopeKey({
+        tableUuid: f.config.tableUuid,
+        storageGeneration: 'g',
+        tenantKey: '__environment__',
+        sourceDataset: 'system.snapshot_gc',
+      }),
+      encodeLogIcebergRetentionJobConfig({
+        table_uuid: f.config.tableUuid,
+        storage_generation: 'g',
+        source_dataset: 'system.snapshot_gc',
+        cutoff: 700,
+        snapshot_id: null,
+      }),
       1,
       1
     );
@@ -181,7 +204,11 @@ describe('physical removal step entry validation', () => {
     await expect(erase({ erasureId: 'a'.repeat(64) })).rejects.toThrow(scope);
     await expect(erase({ tenantKey: 'key-b' })).rejects.toThrow(scope);
     await expect(erase({ subjectId: 'other' })).rejects.toThrow(scope);
-    f.db.prepare(`UPDATE log_iceberg_subject_erasures SET source_dataset='core.audit_log'`).run();
+    f.db
+      .prepare(
+        `UPDATE log_iceberg_governance SET source_dataset='core.audit_log' WHERE governance_kind='subject_erasure'`
+      )
+      .run();
     await expect(erase()).rejects.toThrow(scope);
   });
 
@@ -264,13 +291,26 @@ describe('physical removal step entry validation', () => {
       );
     });
 
+    const updateRetentionConfig = (
+      id: string,
+      patch: Partial<{ table_uuid: string; source_dataset: string; cutoff: number }>
+    ) => {
+      const current = f.db
+        .prepare("SELECT config FROM admin_jobs WHERE id=? AND job_type='log_iceberg_retention'")
+        .get(id) as { config?: string } | undefined;
+      const parsed = parseLogIcebergRetentionJobConfig(current?.config)!;
+      f.db
+        .prepare("UPDATE admin_jobs SET config=? WHERE id=? AND job_type='log_iceberg_retention'")
+        .run(encodeLogIcebergRetentionJobConfig({ ...parsed, ...patch }), id);
+    };
+
     it('requires the retention job to match the dataset, cutoff and table', async () => {
       const scope = 'log_iceberg_gc_scope_invalid';
       await expect(retain({ cutoff: 501 })).rejects.toThrow(scope);
       await expect(retain({ sourceDataset: 'core.other' })).rejects.toThrow(scope);
       await expect(retain({ tenantKey: 'key-b' })).rejects.toThrow(scope);
       await expect(retain({ retentionId: 'a'.repeat(64) })).rejects.toThrow(scope);
-      f.db.prepare(`UPDATE log_iceberg_retention_jobs SET table_uuid='other'`).run();
+      updateRetentionConfig(retentionId, { table_uuid: 'other' });
       await expect(retain()).rejects.toThrow(scope);
     });
 
@@ -291,17 +331,11 @@ describe('physical removal step entry validation', () => {
         await expect(retain({ sourceDataset })).rejects.toThrow(scope);
       for (const cutoff of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])
         await expect(retain({ cutoff })).rejects.toThrow(scope);
-      f.db
-        .prepare(
-          `UPDATE log_iceberg_retention_jobs SET source_dataset='a-b.c_d', cutoff=0 WHERE id=?`
-        )
-        .run(retentionId);
+      updateRetentionConfig(retentionId, { source_dataset: 'a-b.c_d', cutoff: 0 });
       await expect(retain({ sourceDataset: 'a-b.c_d', cutoff: 0 })).resolves.toBeTruthy();
       const longName = `${'a'.repeat(254)}.b`;
       expect(longName).toHaveLength(256);
-      f.db
-        .prepare(`UPDATE log_iceberg_retention_jobs SET source_dataset=?, cutoff=0 WHERE id=?`)
-        .run(longName, retentionId);
+      updateRetentionConfig(retentionId, { source_dataset: longName, cutoff: 0 });
       await expect(retain({ sourceDataset: longName, cutoff: 0 })).resolves.toBeTruthy();
     });
   });
@@ -336,7 +370,14 @@ describe('physical removal step entry validation', () => {
     it('validates the cutoff', async () => {
       for (const cutoff of [-1, 1.5, Number.NaN])
         await expect(metadata({ cutoff })).rejects.toThrow('log_iceberg_gc_metadata_scope_invalid');
-      f.db.prepare(`UPDATE log_iceberg_retention_jobs SET cutoff=0 WHERE id=?`).run('1'.repeat(64));
+      const id = '1'.repeat(64);
+      const current = f.db
+        .prepare("SELECT config FROM admin_jobs WHERE id=? AND job_type='log_iceberg_retention'")
+        .get(id) as { config?: string } | undefined;
+      const parsed = parseLogIcebergRetentionJobConfig(current?.config)!;
+      f.db
+        .prepare("UPDATE admin_jobs SET config=? WHERE id=? AND job_type='log_iceberg_retention'")
+        .run(encodeLogIcebergRetentionJobConfig({ ...parsed, cutoff: 0 }), id);
       capturing = new Set(['unrelated']);
       await expect(metadata({ cutoff: 0 })).resolves.toBeTruthy();
     });

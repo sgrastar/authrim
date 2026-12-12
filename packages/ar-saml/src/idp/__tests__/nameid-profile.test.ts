@@ -22,10 +22,11 @@ describe('loadSAMLNameIdProfile', () => {
     expect(queryOne).toHaveBeenCalledTimes(1);
     const [sql, params] = queryOne.mock.calls[0] as unknown as [string, unknown[]];
     const normalized = sql.replace(/\s+/g, ' ');
-    expect(normalized).toContain('FROM destination_profiles p');
+    expect(normalized).toContain('FROM mapping_profiles p');
     expect(normalized).toContain('v.id = p.active_version_id');
     expect(normalized).toContain("p.tenant_id IN (?, 'platform')");
-    expect(normalized).toContain("p.destination_type = 'saml'");
+    expect(normalized).toContain("p.profile_kind = 'destination' AND p.profile_type = 'saml'");
+    expect(normalized).toContain("v.version_kind = 'destination_version'");
     expect(normalized).toContain("p.lifecycle_state = 'active' AND v.lifecycle_state = 'active'");
     expect(params).toEqual(['profile-1', 'tenant-a']);
   });

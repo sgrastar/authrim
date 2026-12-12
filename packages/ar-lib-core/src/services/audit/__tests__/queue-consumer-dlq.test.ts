@@ -119,7 +119,7 @@ describe('audit DLQ consumer', () => {
       })
     );
     expect(adminDb.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO logging_dlq_items'),
+      expect.stringContaining("'dlq_item'"),
       expect.arrayContaining(['audit_queue_message', 1, 'critical'])
     );
     expect(adminDb.execute).toHaveBeenCalledWith(

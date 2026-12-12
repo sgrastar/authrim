@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { TotpCredentialRepository } from '../core/totp-credential';
 
 const MIGRATIONS = new URL('../../../../../migrations/core/d1/', import.meta.url);
@@ -14,8 +14,8 @@ const values = (params: unknown[] = []) =>
 /** The executable D1 schema, so a statement naming a column the table lacks fails here. */
 function sqliteAdapter(): { db: DatabaseSync; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
-  for (const file of ['001_0_5_0_core_baseline.sql']) {
-    db.exec(renderPortableMigrationSql(readFileSync(new URL(file, MIGRATIONS), 'utf8'), 'sqlite'));
+  for (const sql of readCurrentStreamSql(fileURLToPath(MIGRATIONS))) {
+    db.exec(sql);
   }
   const run = (statement: PreparedStatement) => {
     const changes = Number(db.prepare(statement.sql).run(...values(statement.params)).changes);
@@ -50,21 +50,31 @@ describe('TotpCredentialRepository.delete', () => {
   let db: DatabaseSync;
   let repository: TotpCredentialRepository;
 
-  const count = (table: string) =>
-    Number((db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+  const count = (table: 'totp_credentials' | 'totp_backup_codes') => {
+    if (table === 'totp_backup_codes') {
+      const rows = db.prepare(`SELECT backup_codes_json FROM totp_credentials`).all() as Array<{
+        backup_codes_json: string;
+      }>;
+      return rows.reduce(
+        (sum, row) => sum + (JSON.parse(row.backup_codes_json || '[]') as unknown[]).length,
+        0
+      );
+    }
+    return Number((db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
+  };
 
   beforeEach(() => {
     let adapter: DatabaseAdapter;
     ({ db, adapter } = sqliteAdapter());
     repository = new TotpCredentialRepository(adapter, 'tenant-a');
     db.prepare(
-      `INSERT INTO totp_credentials (id, tenant_id, user_id, secret_encrypted, status, created_at)
-       VALUES ('totp-1', 'tenant-a', 'user-1', 'secret', 'pending', 1)`
-    ).run();
-    db.prepare(
-      `INSERT INTO totp_backup_codes
-         (id, tenant_id, user_id, credential_id, code_hash, code_prefix, created_at)
-       VALUES ('code-1', 'tenant-a', 'user-1', 'totp-1', 'hash', 'pre', 1)`
+      `INSERT INTO totp_credentials (
+         id, tenant_id, user_id, secret_encrypted, status, backup_codes_json, created_at
+       ) VALUES (
+         'totp-1', 'tenant-a', 'user-1', 'secret', 'pending',
+         '[{"id":"code-1","code_hash":"hash","code_prefix":"pre","created_at":1,"used_at":null}]',
+         1
+       )`
     ).run();
   });
 

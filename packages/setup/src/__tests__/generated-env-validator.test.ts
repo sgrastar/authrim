@@ -231,151 +231,194 @@ function mockLiveRuntimeSchema(
   options?: {
     missingPlatformCoreTables?: string[];
     missingPlatformPiiTables?: string[];
+    missingAdminTables?: string[];
     missingTenantDefaultTables?: string[];
     missingTenantCoreTables?: string[];
     missingTenantPiiTables?: string[];
-    legacyUserCustomFieldsFk?: boolean;
   }
 ) {
+  const consolidatedAdminTables = [
+    'admin_agent_grants',
+    'admin_agent_token_families',
+    'admin_audit_log',
+    'admin_config_history',
+    'admin_coordination_state',
+    'admin_credentials',
+    'admin_destinations',
+    'admin_event_outbox',
+    'admin_group_members',
+    'admin_group_role_grants',
+    'admin_groups',
+    'admin_idempotency_records',
+    'admin_invitations',
+    'admin_ip_allowlist',
+    'admin_jobs',
+    'admin_machine_assertion_jti',
+    'admin_machine_credentials',
+    'admin_machine_principals',
+    'admin_notice_channels',
+    'admin_notice_deliveries',
+    'admin_notices',
+    'admin_onboarding_progress',
+    'admin_policies',
+    'admin_relationships',
+    'admin_role_assignments',
+    'admin_roles',
+    'admin_search_projections',
+    'admin_second_factor_recoveries',
+    'admin_sessions',
+    'admin_setup_tokens',
+    'admin_snapshot_boundaries',
+    'admin_user_attributes',
+    'admin_users',
+    'agent_auth_sessions',
+    'agent_baseline_assignments',
+    'agent_bulk_tenant_executions',
+    'agent_execution_plans',
+    'agent_policy_definitions',
+    'agent_policy_versions',
+    'approval_requests',
+    'elevation_grants',
+    'external_database_connections',
+    'federation_saml_runtime_entities',
+    'federation_trust_sources',
+    'field_mapping_sets',
+    'field_mapping_versions',
+    'identity_mapping_reviews',
+    'internal_notification_events',
+    'internal_notification_routes',
+    'log_chunk_record_index',
+    'log_iceberg_governance',
+    'log_iceberg_outbox',
+    'log_iceberg_records',
+    'log_object_catalog',
+    'logging_delivery_events',
+    'logging_message_jobs',
+    'logging_usage_aggregates',
+    'mapped_identifiers',
+    'mapping_profile_versions',
+    'mapping_profiles',
+    'object_catalog',
+    'platform_launchers',
+    'schema_catalog_versions',
+    'schema_catalogs',
+    'secret_key_vault',
+    'settings_documents',
+    'storage_destinations',
+    'tenant_backup_artifacts',
+    'tenant_backup_operation_datasets',
+    'tenant_backup_operations',
+    'tenant_backup_replication_grants',
+    'tenant_database_registry',
+    'tenant_discovery_indexes',
+    'tenant_runtime_registry_snapshots',
+  ];
   const schemaTablesByDatabase = new Map<string, string[]>([
     [
       'db-core-id',
-      ['tenants', 'profile_registry', 'audit_log', 'event_log'].filter(
+      ['tenants', 'core_coordination_state', 'core_audit_events'].filter(
         (table) => !(options?.missingPlatformCoreTables ?? []).includes(table)
       ),
     ],
     [
       'db-pii-id',
-      ['audit_log_pii', 'user_anonymization_map', 'pii_log'].filter(
+      ['pii_erasure_tombstones', 'pii_audit_events'].filter(
         (table) => !(options?.missingPlatformPiiTables ?? []).includes(table)
       ),
     ],
-    ['db-admin-id', ['admin_users', 'admin_machine_principals', 'field_mapping_sets']],
+    [
+      'db-admin-id',
+      consolidatedAdminTables.filter(
+        (table) => !(options?.missingAdminTables ?? []).includes(table)
+      ),
+    ],
     [
       'db-control-id',
       [
-        'control_environments',
-        'control_operations',
-        'control_operation_steps',
-        'control_desired_resources',
-        'control_observed_resources',
-        'control_migration_release_catalog',
-        'control_operation_release_pins',
-        'control_tenant_database_migration_state',
-        'control_worker_deployment_leases',
-        'control_worker_binding_reconciliations',
-        'control_bootstrap_handoffs',
-        'control_bootstrap_worker_evidence',
-        'control_directory_rewrite_leases',
-        'control_environment_resource_policies',
-        'control_d1_create_budget_reservations',
-        'control_residency_partitions',
-        'control_tenant_shards',
-        'control_shard_capacity',
-        'control_tenant_shard_allocations',
-        'control_read_replication_policies',
-        'control_read_replication_rollouts',
-        'control_lookup_physical_shards',
-        'control_lookup_bucket_assignments',
-        'control_lookup_registry_publications',
-        'control_lookup_bucket_migrations',
-        'control_hmac_rotation_operations',
-        'control_lookup_hmac_key_states',
-        'control_lookup_hmac_key_state_publications',
-        'control_lookup_hmac_rotation_sources',
-        'control_lookup_hmac_rotation_verification_shards',
-        'control_lookup_hmac_candidate_verifications',
-        'control_route_projection_migrations',
-        'control_signing_key_metadata',
-        'control_signing_key_verifications',
-        'control_runtime_registry_publications',
-        'control_runtime_registry_routes',
-        'control_desired_worker_inventory',
-        'control_worker_inventory_change_events',
-        'control_worker_required_data_roles',
-        'control_worker_desired_bindings',
-        'control_worker_observed_bindings',
-        'control_worker_inventory_drift_findings',
-        'control_external_capability_sources',
-        'control_external_capability_bindings',
-        'control_plugin_desired_resources',
-        'control_plugin_dynamic_worker_bindings',
-        'control_plugin_runner_registry_publications',
-        'control_read_replication_rollout_targets',
-        'control_tenant_default_allocations',
         'control_audit_events',
+        'control_backup_boundaries',
+        'control_coordination_state',
+        'control_disaster_recovery_operations',
+        'control_environments',
+        'control_governance_projections',
+        'control_key_states',
+        'control_leases',
+        'control_lookup_bucket_assignments',
+        'control_lookup_shards',
+        'control_migration_release_catalog',
+        'control_operation_targets',
+        'control_operations',
+        'control_registry_publications',
+        'control_release_migration_rollouts',
+        'control_release_migration_targets',
+        'control_residency_partitions',
+        'control_resources',
+        'control_service_bindings',
+        'control_service_inventory',
+        'control_tenant_allocations',
+        'control_tenant_placement_migration_shards',
+        'control_tenant_placement_migrations',
+        'control_tenant_shard_assignments',
+        'control_tenant_shards',
       ],
     ],
     [
       'db-lookup-id',
       [
-        'lookup_schema_metadata',
+        'lookup_coordination_state',
         'lookup_identifiers',
         'lookup_tenant_aliases',
-        'lookup_identifier_reservations',
+        'lookup_identifier_claims',
         'lookup_bucket_counters',
         'lookup_discovery_otp_challenges',
-        'lookup_identifier_replacements',
-        'lookup_directory_job_cursors',
-        'lookup_migration_state',
+        'migration_metadata',
       ],
     ],
     [
       'db-plugin-runner-id',
       [
-        'plugin_runner_shard_cursors',
-        'plugin_runner_full_sweep_state',
-        'plugin_runner_hook_policies',
-        'plugin_runner_egress_allowed_hosts',
-        'plugin_runner_circuit_breakers',
-        'plugin_runner_migration_state',
+        'plugin_coordination_state',
+        'plugin_installations',
+        'plugin_releases',
+        'plugin_encrypted_configs',
+        'plugin_notification_routes',
+        'plugin_runtime_limits',
+        'plugin_egress_audit',
       ],
     ],
     [
       'bootstrap-default-core-id',
-      ['tenants', 'tenant_domain_mappings', 'oauth_clients', 'flows', 'profile_registry'].filter(
+      ['tenants', 'tenant_domains', 'oauth_clients', 'flows', 'core_coordination_state'].filter(
         (table) => !(options?.missingTenantDefaultTables ?? []).includes(table)
       ),
     ],
     [
       'bootstrap-users-core-id',
-      [
-        'identity_subjects',
-        'identity_accounts',
-        'profiles',
-        'contact_points',
-        'custom_claim_schemas',
-        'user_custom_fields',
-      ].filter((table) => !(options?.missingTenantCoreTables ?? []).includes(table)),
+      ['identity_subjects', 'identity_accounts', 'contact_points', 'custom_claim_schemas'].filter(
+        (table) => !(options?.missingTenantCoreTables ?? []).includes(table)
+      ),
     ],
     [
       'bootstrap-pii-id',
-      ['identity_sensitive_values', 'users_pii', 'users_pii_tombstone'].filter(
+      ['account_pii_records', 'pii_erasure_tombstones'].filter(
         (table) => !(options?.missingTenantPiiTables ?? []).includes(table)
       ),
     ],
   ]);
 
   queryD1RowsMock.mockImplementation((dbName: string, sql: string) => {
-    if (sql.includes("name = 'control_plugin_desired_resources'")) {
+    if (sql.includes("name = 'control_resources'")) {
       return Promise.resolve(
-        schemaTablesByDatabase.get(dbName)?.includes('control_plugin_desired_resources')
-          ? [{ name: 'control_plugin_desired_resources' }]
+        schemaTablesByDatabase.get(dbName)?.includes('control_resources')
+          ? [{ name: 'control_resources' }]
           : []
       );
     }
     if (sql.includes("sqlite_master WHERE type = 'table'")) {
       return Promise.resolve((schemaTablesByDatabase.get(dbName) ?? []).map((name) => ({ name })));
     }
-    if (sql.includes('PRAGMA foreign_key_list(user_custom_fields)')) {
-      return Promise.resolve(
-        options?.legacyUserCustomFieldsFk
-          ? [{ table: 'users_core', from: 'user_id', to: 'id' }]
-          : []
-      );
-    }
-    if (sql.includes('SELECT state FROM control_bootstrap_handoffs')) {
-      return Promise.resolve([{ state: 'accepted' }]);
+    if (sql.includes('SELECT bootstrap_handoff_state FROM control_environments')) {
+      return Promise.resolve([{ bootstrap_handoff_state: 'accepted' }]);
     }
     return Promise.resolve([]);
   });
@@ -960,11 +1003,12 @@ describe('validateGeneratedEnvironment', () => {
   it('fails live Cloudflare validation when runtime schema tables are missing', async () => {
     const { root, env } = await writeGeneratedEnvironment(await createFixtureRoot());
     mockLiveRuntimeSchema(env, {
-      missingPlatformCoreTables: ['event_log'],
-      missingPlatformPiiTables: ['audit_log_pii'],
+      missingPlatformCoreTables: ['core_audit_events'],
+      missingPlatformPiiTables: ['pii_audit_events'],
+      missingAdminTables: ['admin_credentials', 'settings_documents'],
       missingTenantDefaultTables: ['tenants'],
       missingTenantCoreTables: ['identity_accounts'],
-      missingTenantPiiTables: ['identity_sensitive_values'],
+      missingTenantPiiTables: ['account_pii_records'],
     });
     listD1DatabasesMock.mockResolvedValueOnce([
       { name: `${env}-authrim-core-db`, uuid: 'db-core-id' },
@@ -992,40 +1036,13 @@ describe('validateGeneratedEnvironment', () => {
       expect.arrayContaining([
         expect.stringContaining('missing fixed platform metadata and audit schema table(s)'),
         expect.stringContaining('missing fixed platform PII audit schema table(s)'),
+        expect.stringContaining(
+          'missing admin runtime schema table(s): admin_credentials, settings_documents'
+        ),
         expect.stringContaining('missing tenant default assignment schema table(s)'),
         expect.stringContaining('missing tenant account assignment schema table(s)'),
         expect.stringContaining('missing tenant PII assignment schema table(s)'),
       ])
-    );
-  });
-
-  it('fails live Cloudflare validation when custom fields still reference users_core', async () => {
-    const { root, env } = await writeGeneratedEnvironment(await createFixtureRoot());
-    mockLiveRuntimeSchema(env, { legacyUserCustomFieldsFk: true });
-    listD1DatabasesMock.mockResolvedValueOnce([
-      { name: `${env}-authrim-core-db`, uuid: 'db-core-id' },
-      { name: `${env}-authrim-pii-db`, uuid: 'db-pii-id' },
-      { name: `${env}-authrim-admin-db`, uuid: 'db-admin-id' },
-    ]);
-    listR2BucketsMock.mockResolvedValueOnce([
-      { name: `${env}-migration-releases` },
-      { name: `${env}-public-assets` },
-      { name: `${env}-plugin-bundles` },
-      { name: `${env}-diagnostic-logs` },
-      { name: `${env}-audit-archive` },
-      { name: `${env}-import-artifacts` },
-      { name: `${env}-export-artifacts` },
-      { name: `${env}-sensitive-details` },
-      { name: `${env}-log-archive` },
-    ]);
-
-    const result = await validateGeneratedEnvironment({ baseDir: root, env, liveCloudflare: true });
-    const schemaCheck = result.checks.find((check) => check.id === 'live-runtime-d1-schema');
-
-    expect(result.ok).toBe(false);
-    expect(schemaCheck?.status).toBe('fail');
-    expect(schemaCheck?.details).toEqual(
-      expect.arrayContaining([expect.stringContaining('references legacy users_core(id)')])
     );
   });
 
@@ -1074,7 +1091,7 @@ describe('validateGeneratedEnvironment', () => {
     );
     expect(queryD1RowsMock).toHaveBeenLastCalledWith(
       'db-control-id',
-      "SELECT state FROM control_bootstrap_handoffs WHERE environment_id = 'portable';"
+      "SELECT bootstrap_handoff_state FROM control_environments WHERE environment_id = 'portable';"
     );
   });
 });

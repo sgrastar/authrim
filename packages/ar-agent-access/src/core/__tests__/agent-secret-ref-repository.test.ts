@@ -53,6 +53,7 @@ describe('Agent secret reference repository', () => {
       'asr_1234567890abcdef',
       'oidc_client',
       'client-1',
+      'client-1',
       'client authentication',
       5_000,
     ]);
@@ -86,7 +87,8 @@ describe('Agent secret reference repository', () => {
     ).resolves.toBe(true);
     const statements = batch.mock.calls[0][0];
     expect(statements[0].sql).toContain("status = 'revoked'");
-    expect(statements[1].sql).toContain('FROM agent_secret_refs');
+    expect(statements[1].sql).toContain('FROM secret_key_vault');
+    expect(statements[1].sql).toContain("vault_domain = 'agent_secret'");
     expect(statements[1].params).toContain('audit-1');
   });
 });

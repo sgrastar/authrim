@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { ControlLookupBucketMigrationView } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { LookupBucketMigrationWorker } from '../lookup-bucket-migration-worker';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -109,14 +109,10 @@ describe('LookupBucketMigrationWorker', () => {
   beforeEach(() => {
     source = new DatabaseSync(':memory:');
     target = new DatabaseSync(':memory:');
-    const schema = readFileSync(
-      resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'),
-      'utf8'
-    )
-      .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-      .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-    source.exec(schema);
-    target.exec(schema);
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      source.exec(sql);
+      target.exec(sql);
+    }
     for (let index = 0; index < 105; index += 1) {
       const digest = index.toString(16).padStart(64, '0');
       source
@@ -136,28 +132,30 @@ describe('LookupBucketMigrationWorker', () => {
       `INSERT INTO lookup_tenant_aliases (
          virtual_bucket, alias_kind, alias_sha256_digest, tenant_id, route_schema_version,
          route_projection_json, tenant_lifecycle_state, runtime_route_status,
-         lifecycle_state, created_at, updated_at
+         lifecycle_state, created_at, updated_at, disabled_at
        ) VALUES (${BUCKET}, 'tenant_slug', '${'a'.repeat(64)}', 'tenant-a', 1, '{}',
-                 'active', 'active', 'active', 100, 100);
-       INSERT INTO lookup_identifier_reservations (
-         virtual_bucket, tenant_id, index_kind, normalization_version, hmac_key_generation,
-         identifier_blind_digest, account_id, reservation_state, operation_id,
-         lease_expires_at, created_at, updated_at
-       ) VALUES (${BUCKET}, 'tenant-a', 'email_exact', 1, 1, '${'b'.repeat(64)}',
-                 'account-000', 'committed', 'account-create-1', 1000, 100, 100);
-       INSERT INTO lookup_identifier_replacements (
-         replacement_id, tenant_id, account_id, index_kind, normalization_version,
-         hmac_key_generation, old_virtual_bucket, old_blind_digest,
-         new_virtual_bucket, new_blind_digest, gate_state, authoritative_checked_at,
-         created_at, completed_at, updated_at
-       ) VALUES ('replacement-1', 'tenant-a', 'account-000', 'email_exact',
-                 1, 1, ${BUCKET}, '${'e'.repeat(64)}', ${BUCKET}, '${'f'.repeat(64)}',
-                 'completed', 99, 100, 100, 100);`
+                 'active', 'active', 'active', 100, 100, NULL);
+       INSERT INTO lookup_identifier_claims (
+         claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+         hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, lease_expires_at, committed_at, created_at, updated_at
+       ) VALUES ('reservation', ${BUCKET}, 'tenant-a', 'email_exact', 1, 1, '${'b'.repeat(64)}',
+                 '', 'account-000', 'committed', 'account-create-1', 1000, 100, 100, 100);
+       INSERT INTO lookup_identifier_claims (
+         claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
+         hmac_key_generation, identifier_blind_digest, claim_id, account_id,
+         claim_state, operation_id, old_virtual_bucket, old_blind_digest,
+         authoritative_checked_at, completed_at, created_at, updated_at
+       ) VALUES ('replacement', ${BUCKET}, 'tenant-a', 'email_exact', 1, 1, '${'f'.repeat(64)}',
+                 'replacement-1', 'account-000', 'completed', 'replacement-1',
+                 ${BUCKET}, '${'e'.repeat(64)}', 99, 100, 100, 100);`
     );
     source
       .prepare(
         `UPDATE lookup_bucket_counters
-            SET successful_route_publication_count = 123,
+            SET estimated_active_identifier_count = 105,
+                estimated_active_alias_count = 1,
+                successful_route_publication_count = 123,
                 publication_counter_updated_at = 99
           WHERE virtual_bucket = ?`
       )
@@ -195,43 +193,33 @@ describe('LookupBucketMigrationWorker', () => {
     throw new Error('verification_did_not_complete');
   }
 
-  it('maintains active identifier and alias counters on every lifecycle mutation', () => {
+  it('reconciles exact active identifier and alias counters on trigger-free target copy', async () => {
     expect(
-      source
-        .prepare(
-          `SELECT estimated_active_identifier_count, estimated_active_alias_count
-             FROM lookup_bucket_counters WHERE virtual_bucket = ?`
-        )
-        .get(BUCKET)
-    ).toEqual({ estimated_active_identifier_count: 105, estimated_active_alias_count: 1 });
+      source.prepare(`SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'trigger'`).get()
+    ).toEqual({ count: 0 });
 
     source
       .prepare(
-        `UPDATE lookup_identifiers SET lifecycle_state = 'disabled', updated_at = 200
+        `UPDATE lookup_identifiers
+            SET lifecycle_state = 'disabled', disabled_at = 200, updated_at = 200
           WHERE virtual_bucket = ? AND account_id = 'account-000'`
       )
       .run(BUCKET);
     source
       .prepare(
-        `DELETE FROM lookup_identifiers
-          WHERE virtual_bucket = ? AND account_id = 'account-001'`
+        `INSERT INTO lookup_tenant_aliases (
+           virtual_bucket, alias_kind, alias_sha256_digest, tenant_id, route_schema_version,
+           route_projection_json, tenant_lifecycle_state, runtime_route_status,
+           lifecycle_state, created_at, updated_at, disabled_at
+         ) VALUES (?, 'client_id', ?, 'tenant-a', 1, '{}', 'disabled', 'disabled', 'disabled',
+                   100, 202, 202)`
       )
-      .run(BUCKET);
-    source
-      .prepare(
-        `UPDATE lookup_identifiers SET lifecycle_state = 'active', updated_at = 201
-          WHERE virtual_bucket = ? AND account_id = 'account-000'`
-      )
-      .run(BUCKET);
-    source
-      .prepare(
-        `UPDATE lookup_tenant_aliases SET lifecycle_state = 'disabled', updated_at = 202
-          WHERE virtual_bucket = ?`
-      )
-      .run(BUCKET);
+      .run(BUCKET, 'c'.repeat(64));
+
+    await copyAll();
 
     expect(
-      source
+      target
         .prepare(
           `SELECT estimated_active_identifier_count, estimated_active_alias_count,
                   reconciliation_cursor
@@ -240,9 +228,17 @@ describe('LookupBucketMigrationWorker', () => {
         .get(BUCKET)
     ).toEqual({
       estimated_active_identifier_count: 104,
-      estimated_active_alias_count: 0,
-      reconciliation_cursor: 'alias-trigger',
+      estimated_active_alias_count: 1,
+      reconciliation_cursor: 'migration-copy',
     });
+    expect(
+      target
+        .prepare(
+          `SELECT disabled_at FROM lookup_tenant_aliases
+            WHERE virtual_bucket = ? AND alias_kind = 'client_id'`
+        )
+        .get(BUCKET)
+    ).toEqual({ disabled_at: 202 });
   });
 
   it('copies in bounded keyset batches and verifies exact content', async () => {
@@ -268,8 +264,17 @@ describe('LookupBucketMigrationWorker', () => {
       publication_counter_updated_at: 99,
     });
     expect(
-      target.prepare(`SELECT COUNT(*) AS count FROM lookup_identifier_replacements`).get()
-    ).toEqual({ count: 1 });
+      target
+        .prepare(
+          `SELECT claim_kind, COUNT(*) AS count
+             FROM lookup_identifier_claims
+            GROUP BY claim_kind ORDER BY claim_kind`
+        )
+        .all()
+    ).toEqual([
+      { claim_kind: 'replacement', count: 1 },
+      { claim_kind: 'reservation', count: 1 },
+    ]);
     const verified = await verifyAll();
     expect(verified.sourceRowCount).toBe(108);
     expect(verified.targetRowCount).toBe(108);
@@ -474,6 +479,14 @@ describe('LookupBucketMigrationWorker', () => {
         )
         .get(BUCKET)
     ).toEqual({ count: 0 });
+    expect(
+      source
+        .prepare(
+          `SELECT lifecycle_state, disabled_at FROM lookup_tenant_aliases
+            WHERE virtual_bucket = ?`
+        )
+        .get(BUCKET)
+    ).toEqual({ lifecycle_state: 'disabled', disabled_at: 2_001 });
     expect(
       source
         .prepare(

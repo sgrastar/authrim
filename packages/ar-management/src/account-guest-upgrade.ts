@@ -3,6 +3,8 @@ import {
   CanonicalRuntimeUserStore,
   GuestLifecycleRepository,
   GuestUpgradeRepository,
+  parseGuestDevicesJson,
+  parseGuestUpgradesJson,
   commitGuestUpgrade,
   createAccountAuthContextFromHono,
   createPIIContextFromHono,
@@ -546,23 +548,94 @@ async function writeRegistration(
     userId: ctx.userId,
     accountAuthenticationEnv: c.env,
   });
-  await ctx.auth.coreAdapter.execute(
-    'UPDATE guest_devices SET is_active = FALSE WHERE tenant_id = ? AND user_id = ?',
-    [ctx.tenantId, ctx.userId]
-  );
-  // Durable, non-PII audit evidence is idempotent across a crash or competing retry.
-  await ctx.auth.coreAdapter.execute(
-    `INSERT INTO guest_account_upgrades (id, tenant_id, guest_user_id, upgraded_user_id, upgrade_method, provider_id, preserve_sub, upgraded_at, data_migrated)
-    VALUES (?, ?, ?, ?, ?, NULL, 1, ?, 0) ON CONFLICT (id) DO NOTHING`,
-    [
-      operation.operation_id,
-      ctx.tenantId,
-      ctx.userId,
-      ctx.userId,
-      operation.method,
-      operation.updated_at * 1000,
-    ]
-  );
+  // Durable, non-PII audit evidence and resume-credential deactivation on guest_accounts are idempotent across retries.
+  let upgradedRecorded = false;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const currentGuest = await ctx.auth.coreAdapter.queryOne<{
+      user_id: string;
+      upgrade_operation_id: string | null;
+      upgraded_user_id: string | null;
+      upgrade_method: string | null;
+      upgrade_provider_id: string | null;
+      preserve_sub: number;
+      upgraded_at: number | string | null;
+      data_migrated: number;
+      primary_device_id: string | null;
+      primary_resume_credential_hash: string | null;
+      devices_json: string;
+      upgrades_json: string;
+      created_at: number | string;
+      updated_at: number | string;
+    }>(
+      `SELECT user_id, upgrade_operation_id, upgraded_user_id, upgrade_method, upgrade_provider_id,
+              preserve_sub, upgraded_at, data_migrated, primary_device_id,
+              primary_resume_credential_hash, devices_json, upgrades_json, created_at, updated_at
+         FROM guest_accounts
+        WHERE tenant_id = ? AND user_id = ?`,
+      [ctx.tenantId, ctx.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!currentGuest) throw new Error('guest_upgrade_account_unavailable');
+    const deactivatedDevices = parseGuestDevicesJson(currentGuest.devices_json, currentGuest).map(
+      (device) => ({ ...device, is_active: 0 as const })
+    );
+    const existingUpgrades = parseGuestUpgradesJson(currentGuest.upgrades_json, currentGuest);
+    const nextUpgrades = existingUpgrades.some((entry) => entry.id === operation.operation_id)
+      ? existingUpgrades
+      : [
+          ...existingUpgrades,
+          {
+            id: operation.operation_id,
+            guest_user_id: ctx.userId,
+            upgraded_user_id: ctx.userId,
+            upgrade_method: operation.method,
+            provider_id: null,
+            preserve_sub: 1 as const,
+            upgraded_at: Number.isFinite(Number(operation.updated_at))
+              ? Number(operation.updated_at) * 1000
+              : Date.now(),
+            data_migrated: 0 as const,
+          },
+        ];
+    const prevPrimaryClause =
+      currentGuest.primary_resume_credential_hash === null
+        ? 'primary_resume_credential_hash IS NULL'
+        : 'primary_resume_credential_hash = ?';
+    const updated = await ctx.auth.coreAdapter.execute(
+      `UPDATE guest_accounts
+          SET primary_device_id = NULL,
+              primary_resume_credential_hash = NULL,
+              devices_json = ?,
+              upgraded_user_id = ?,
+              upgrade_method = ?,
+              upgrade_provider_id = NULL,
+              preserve_sub = 1,
+              data_migrated = 0,
+              upgrades_json = ?
+        WHERE tenant_id = ? AND user_id = ?
+          AND devices_json = ?
+          AND upgrades_json = ?
+          AND ${prevPrimaryClause}`,
+      [
+        JSON.stringify(deactivatedDevices),
+        ctx.userId,
+        operation.method,
+        JSON.stringify(nextUpgrades),
+        ctx.tenantId,
+        ctx.userId,
+        currentGuest.devices_json,
+        currentGuest.upgrades_json,
+        ...(currentGuest.primary_resume_credential_hash === null
+          ? []
+          : [currentGuest.primary_resume_credential_hash]),
+      ]
+    );
+    if (updated.rowsAffected === 1) {
+      upgradedRecorded = true;
+      break;
+    }
+  }
+  if (!upgradedRecorded) throw new Error('guest_upgrade_account_unavailable');
   await recordAccountOperation(c, {
     userId: ctx.userId,
     action: 'account.guest.upgraded',

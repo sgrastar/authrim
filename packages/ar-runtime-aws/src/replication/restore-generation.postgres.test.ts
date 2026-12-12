@@ -390,7 +390,7 @@ postgresIt(
         secretValues.get(generations[0]) ?? ''
       ) as AwsSamlDeploymentSecrets;
       for (const [connectionString, table] of [
-        [firstSecrets.piiDatabaseUrl, 'users_pii'],
+        [firstSecrets.piiDatabaseUrl, 'account_pii_records'],
         [firstSecrets.stateDatabaseUrl, 'authrim_aws_passkey_counters'],
         [firstSecrets.stateDatabaseUrl, 'authrim_aws_restore_activations'],
       ]) {

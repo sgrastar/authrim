@@ -36,13 +36,11 @@ function fixture() {
   const database = new Sqlite(':memory:');
   databases.push(database);
   database.exec(`
-    CREATE TABLE users_core(id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL);
     CREATE TABLE identity_accounts(id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, account_type TEXT,
-      legacy_user_id TEXT,lifecycle_state TEXT,directory_publication_state TEXT,account_route_generation INTEGER);
+      user_id TEXT,lifecycle_state TEXT,directory_publication_state TEXT,account_route_generation INTEGER);
     CREATE TABLE passkeys(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,user_id TEXT,credential_id TEXT,counter INTEGER,created_at INTEGER);
     CREATE TABLE oauth_clients(client_id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,description TEXT);
     CREATE TABLE web_origin_registry(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,client_id TEXT,origin TEXT);
-    INSERT INTO users_core VALUES ('user-a','tenant-a');
     INSERT INTO identity_accounts VALUES ('account:user-a','tenant-a','user','user-a','active','active',3);
     INSERT INTO passkeys VALUES ('passkey-a','tenant-a','user-a','credential-a',7,1);
     INSERT INTO oauth_clients VALUES ('login-ui','tenant-a','System-managed public OAuth client used by the built-in Authrim Login UI.');
@@ -132,7 +130,7 @@ describe('SAML DR existing SQL snapshot source', () => {
     });
     f.start();
     f.database.exec(
-      "UPDATE passkeys SET counter=9; UPDATE oauth_clients SET description='current'; INSERT INTO users_core VALUES ('later','tenant-a');"
+      "UPDATE passkeys SET counter=9; UPDATE oauth_clients SET description='current'; INSERT INTO identity_accounts VALUES ('account:later','tenant-a','user','later','active','active',1);"
     );
     await expect(
       assertSamlDrSqlInventoryFrozen(f.context, f.plan, captured)
@@ -183,7 +181,10 @@ describe('SAML DR existing SQL snapshot source', () => {
           user_id: ['text', 'other'],
         };
       if (kind === 'duplicate_user')
-        captured['core.users_core'].push(captured['core.users_core'][0]);
+        captured['core.identity_accounts'].push({
+          ...captured['core.identity_accounts'][0],
+          id: ['text', 'account:user-a-dup'],
+        });
       expect(() => samlDrAccountInventory('tenant-a', captured)).toThrow(
         'saml_dr_sql_source_invalid'
       );

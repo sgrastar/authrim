@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { beforeEach, afterEach, it, expect } from 'vitest';
@@ -15,13 +15,10 @@ let wrapping: { id: string; key: CryptoKey };
 beforeEach(async () => {
   db = new DatabaseSync(':memory:');
   db.exec('PRAGMA foreign_keys=ON');
-  for (const file of ['001_0_5_0_admin_baseline.sql'])
-    db.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../../../migrations/admin/d1/', import.meta.url),
-        file
-      )
-    );
+  for (const sql of readCurrentStreamSql(
+    new URL('../../../../../../migrations/admin/d1/', import.meta.url)
+  ))
+    db.exec(sql);
   adapter = {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T | undefined) ?? null;
@@ -174,7 +171,10 @@ it('removes the server-side content key as soon as an encrypted operation is rea
   );
   expect(released?.state).toBe('ready');
   expect(await store.cleanupPage(105)).toBe(1);
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_key_handoffs').get()?.n).toBe(0);
+  const handoffsRow = db
+    .prepare("SELECT key_handoffs_json FROM tenant_backup_operations WHERE id='operation-a'")
+    .get() as { key_handoffs_json: string };
+  expect(JSON.parse(handoffsRow.key_handoffs_json)).toEqual([]);
 });
 it('keeps tampered key material pending and authenticates encrypted private storage', async () => {
   const { offer, session } = await prepare();
@@ -191,10 +191,20 @@ it('keeps tampered key material pending and authenticates encrypted private stor
       102
     )
   ).rejects.toThrow();
-  expect(db.prepare('SELECT state FROM tenant_backup_key_handoffs').get()).toEqual({
-    state: 'pending',
-  });
-  db.prepare("UPDATE tenant_backup_key_handoffs SET encryption_key_id='different'").run();
+  const readHandoffs = () =>
+    JSON.parse(
+      (
+        db
+          .prepare("SELECT key_handoffs_json FROM tenant_backup_operations WHERE id='operation-a'")
+          .get() as { key_handoffs_json: string }
+      ).key_handoffs_json
+    ) as Array<Record<string, unknown>>;
+  expect(readHandoffs()[0]?.state).toBe('pending');
+  const tampered = readHandoffs();
+  tampered[0] = { ...tampered[0], encryption_key_id: 'different' };
+  db.prepare("UPDATE tenant_backup_operations SET key_handoffs_json=? WHERE id='operation-a'").run(
+    JSON.stringify(tampered)
+  );
   await expect(
     store.accept(
       'tenant-a',
@@ -212,7 +222,11 @@ it('rejects cancellation racing the final acceptance write', async () => {
   const racing = {
     ...adapter,
     async queryOne<T>(sql: string, params: unknown[] = []) {
-      if (sql.includes("SET state='accepted'"))
+      if (
+        sql.includes('SET key_handoffs_json=?') &&
+        typeof params[0] === 'string' &&
+        params[0].includes('"state":"accepted"')
+      )
         await operations.requestCancel('tenant-a', 'operation-a', 102);
       return adapter.queryOne<T>(sql, params);
     },
@@ -228,24 +242,41 @@ it('rejects cancellation racing the final acceptance write', async () => {
       102
     )
   ).rejects.toThrow();
-  expect(db.prepare('SELECT state FROM tenant_backup_key_handoffs').get()).toEqual({
-    state: 'pending',
-  });
+  const handoffs = JSON.parse(
+    (
+      db
+        .prepare("SELECT key_handoffs_json FROM tenant_backup_operations WHERE id='operation-a'")
+        .get() as { key_handoffs_json: string }
+    ).key_handoffs_json
+  ) as Array<{ state: string }>;
+  expect(handoffs[0]?.state).toBe('pending');
 });
 it('bounds active challenges per operation and allows replacement after submission expiry', async () => {
   const offer = await store.issue('tenant-a', 'operation-a', 'admin-a', 101);
-  for (let i = 0; i < 31; i++) {
-    db.prepare(
-      `INSERT INTO tenant_backup_key_handoffs
-      (id,tenant_id,operation_id,request_digest,encryption_key_id,private_ciphertext,created_at,submit_expires_at,key_expires_at)
-      SELECT ?,tenant_id,operation_id,request_digest,encryption_key_id,private_ciphertext,created_at,submit_expires_at,key_expires_at
-      FROM tenant_backup_key_handoffs WHERE id=?`
-    ).run('fixture-' + i, offer.context.challengeId);
-  }
+  const currentHandoffs = JSON.parse(
+    (
+      db
+        .prepare("SELECT key_handoffs_json FROM tenant_backup_operations WHERE id='operation-a'")
+        .get() as { key_handoffs_json: string }
+    ).key_handoffs_json
+  ) as Array<Record<string, unknown>>;
+  const seed = currentHandoffs.find((item) => item.id === offer.context.challengeId)!;
+  const expanded = [
+    ...currentHandoffs,
+    ...Array.from({ length: 31 }, (_, i) => ({ ...seed, id: 'fixture-' + i })),
+  ];
+  db.prepare("UPDATE tenant_backup_operations SET key_handoffs_json=? WHERE id='operation-a'").run(
+    JSON.stringify(expanded)
+  );
   await expect(store.issue('tenant-a', 'operation-a', 'admin-a', 102)).rejects.toThrow();
-  expect(db.prepare('SELECT count(*) AS n FROM tenant_backup_key_handoffs').get()).toEqual({
-    n: 32,
-  });
+  const afterBound = JSON.parse(
+    (
+      db
+        .prepare("SELECT key_handoffs_json FROM tenant_backup_operations WHERE id='operation-a'")
+        .get() as { key_handoffs_json: string }
+    ).key_handoffs_json
+  ) as unknown[];
+  expect(afterBound).toHaveLength(32);
   expect(
     (await store.issue('tenant-a', 'operation-a', 'admin-a', offer.submitExpiresAt)).context
       .challengeId
@@ -285,14 +316,25 @@ it('persists exact request intent atomically and protects retries and database u
   intent.selection.users = true;
   await expect(requests.create(input)).rejects.toThrow(/idempotency/);
   expect((await requests.load('tenant-a', created.id)).selection.users).toBe(false);
-  expect(() =>
-    db.prepare("UPDATE tenant_backup_operations SET request_json='{}' WHERE id=?").run(created.id)
-  ).toThrow(/immutable/);
-  expect(() =>
-    db
-      .prepare('UPDATE tenant_backup_operations SET request_digest=? WHERE id=?')
-      .run('cd'.repeat(32), created.id)
-  ).toThrow(/immutable/);
+  const savedRow = db
+    .prepare('SELECT request_json, request_digest FROM tenant_backup_operations WHERE id=?')
+    .get(created.id) as { request_json: string; request_digest: string };
+  db.prepare("UPDATE tenant_backup_operations SET request_json='{}' WHERE id=?").run(created.id);
+  await expect(requests.load('tenant-a', created.id)).rejects.toThrow(
+    'invalid_backup_request_intent'
+  );
+  db.prepare('UPDATE tenant_backup_operations SET request_json=?, request_digest=? WHERE id=?').run(
+    savedRow.request_json,
+    'cd'.repeat(32),
+    created.id
+  );
+  await expect(requests.load('tenant-a', created.id)).rejects.toThrow(
+    'invalid_backup_request_intent'
+  );
+  db.prepare('UPDATE tenant_backup_operations SET request_digest=? WHERE id=?').run(
+    savedRow.request_digest,
+    created.id
+  );
   await expect(
     requests.create({
       ...input,
@@ -407,7 +449,7 @@ it('atomically binds only an accepted operation key when leaving unlock', async 
     {
       ...adapter,
       async queryOne<T>(statement: string, params?: unknown[]) {
-        if (statement.includes('SELECT o.active_key_challenge_id') && ++reads === 2)
+        if (statement.includes('active_key_challenge_id') && ++reads === 2)
           await operations.requestCancel('tenant-a', operation.id, 107);
         return adapter.queryOne<T>(statement, params);
       },

@@ -1,76 +1,11 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { derivePluginInstallationId } from '@authrim/ar-lib-core';
 import { PluginResourceCleanupService } from '../plugin-resource-cleanup';
 import { handoffPluginResourceOperationsToSetup } from '../plugin-resource-operator-handoff';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 const FINGERPRINT = 'a'.repeat(64);
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async first<T>(): Promise<T | null> {
-    return (this.statement.get(...this.values) as T | undefined) ?? null;
-  }
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-    async batch(statements: BoundStatement[]) {
-      database.exec('BEGIN');
-      try {
-        const results = [];
-        for (const statement of statements) results.push(await statement.run());
-        database.exec('COMMIT');
-        return results;
-      } catch (error) {
-        database.exec('ROLLBACK');
-        throw error;
-      }
-    },
-  } as unknown as D1Database;
-}
 
 function notFound(): Error & { status: number } {
   return Object.assign(new Error('not_found'), { status: 404 });
@@ -91,13 +26,7 @@ describe('PluginResourceCleanupService', () => {
   }
 
   beforeEach(async () => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     installationId = await derivePluginInstallationId({
       environmentId: 'test',
       tenantId: 'tenant-a',
@@ -117,44 +46,57 @@ describe('PluginResourceCleanupService', () => {
       );
     `);
     const insertResource = database.prepare(
-      `INSERT INTO control_plugin_desired_resources (
-         plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-         tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-         provider_resource_id, provider_name, injection_policy_json, desired_spec_json,
-         status, updated_at, lifecycle_generation
-       ) VALUES (?, 'test', 'source-op', ?, 'tenant-a', ?, ?, ?, ?, ?, ?, '{}', ?, 'active', 1, 1)`
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, resource_scope,
+         logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+         ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+         provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+         provider_create_state, provider_resource_id, provider_name,
+         provider_identity_checkpointed_at, created_at, updated_at
+       ) VALUES (
+         ?, 'test', 'plugin', ?, 'tenant', ?, 'tenant-a', ?, ?, ?, ?, ?, 1, 'present',
+         'active', 'source-op', ?, '{}', ?, ?, ?, ?, 1, 1
+       )`
     );
     insertResource.run(
       'resource-managed',
-      installationId,
       'd1',
       'state',
+      installationId,
       'PLUGIN_STATE',
-      'managed',
-      'managed-d1-id',
       'managed-d1-name',
+      FINGERPRINT,
+      'managed',
       JSON.stringify({
         pluginId: 'plugin-a',
         ownershipFingerprint: FINGERPRINT,
         ownership: 'authrim_managed',
         deleteProviderResource: true,
-      })
+      }),
+      'identified',
+      'managed-d1-id',
+      'managed-d1-name',
+      1
     );
     insertResource.run(
       'resource-existing',
-      installationId,
       'kv_namespace',
       'cache',
+      installationId,
       'PLUGIN_CACHE',
-      'existing',
-      'external-kv-id',
       'external-kv-name',
+      'b'.repeat(64),
+      'existing',
       JSON.stringify({
         pluginId: 'plugin-a',
         ownershipFingerprint: 'b'.repeat(64),
         ownership: 'external_reference',
         deleteProviderResource: false,
-      })
+      }),
+      'not_started',
+      'external-kv-id',
+      'external-kv-name',
+      null
     );
     now = 100;
     managedD1 = { uuid: 'managed-d1-id', name: 'managed-d1-name' };
@@ -163,7 +105,7 @@ describe('PluginResourceCleanupService', () => {
     });
     deleteKv.mockReset();
     service = new PluginResourceCleanupService(
-      d1(database),
+      d1Over(database),
       {
         d1: {
           getD1Database: vi.fn(async () => {
@@ -205,6 +147,47 @@ describe('PluginResourceCleanupService', () => {
     });
   }
 
+  function seedRunnerAndBinding(resourceMap: string) {
+    database.exec(`
+      INSERT INTO control_service_inventory (
+        environment_id, record_kind, inventory_key, service_name, package_name,
+        deployment_target, capability_manifest_digest, source_manifest_path,
+        source_manifest_hash, generated_artifact_hash, source_kind, source_reference,
+        status, review_state, operation_id, actor_id, created_at, updated_at
+      ) VALUES (
+        'test', 'service', 'authrim-test-plugin-runner', 'authrim-test-plugin-runner',
+        '@authrim/ar-plugin-runner', 'test',
+        '${'c'.repeat(64)}', 'manifest.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
+        'core_manifest', '@authrim/ar-plugin-runner', 'active', 'auto_registered',
+        'source-op', 'test', 1, 1
+      );
+    `);
+    database
+      .prepare(
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           subject_id, status, expected_source_version_id, previous_deployment_id,
+           patch_result_version_id, patch_result_deployment_id, previous_restore_settings_json,
+           smoke_attempt_count, consecutive_smoke_successes, not_before_at,
+           payload_json, created_at, updated_at, completed_at
+         ) VALUES (
+           'source-op', 'plugin_binding_reconciliation', ?, 'test', 'authrim-test-plugin-runner',
+           ?, 'succeeded', 'version-old', 'deployment-old', 'version-bound', 'deployment-bound',
+           '{}', 3, 3, 1, ?, 1, 1, 1
+         )`
+      )
+      .run(
+        installationId,
+        installationId,
+        JSON.stringify({
+          tenantId: 'tenant-a',
+          desiredBindingsJson: '[]',
+          resourceMapJson: resourceMap,
+          bindingGeneration: 1,
+        })
+      );
+  }
+
   it('quarantines for 30 minutes, deletes only managed resources, and keeps a tombstone', async () => {
     const requested = await requestCleanup();
     expect(requested).toMatchObject({
@@ -238,16 +221,25 @@ describe('PluginResourceCleanupService', () => {
       }
     );
     expect(
-      database.prepare('SELECT COUNT(*) AS count FROM control_plugin_desired_resources').get()
+      database
+        .prepare(`SELECT COUNT(*) AS count FROM control_resources WHERE resource_class = 'plugin'`)
+        .get()
     ).toEqual({ count: 0 });
-    expect(
+    const items = (
       database
         .prepare(
-          `SELECT lifecycle_mode, state FROM control_plugin_resource_cleanup_items
-            ORDER BY lifecycle_mode`
+          `SELECT status AS state, payload_json
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_cleanup_item'`
         )
-        .all()
-    ).toEqual([
+        .all() as Array<{ state: string; payload_json: string }>
+    )
+      .map((item) => ({
+        lifecycle_mode: (JSON.parse(item.payload_json) as { lifecycleMode: string }).lifecycleMode,
+        state: item.state,
+      }))
+      .sort((a, b) => a.lifecycle_mode.localeCompare(b.lifecycle_mode));
+    expect(items).toEqual([
       { lifecycle_mode: 'existing', state: 'detached' },
       { lifecycle_mode: 'managed', state: 'deleted' },
     ]);
@@ -293,24 +285,26 @@ describe('PluginResourceCleanupService', () => {
 
   it('blocks without credential fallback when a resource-class token is unavailable', async () => {
     database.exec(`
-      DELETE FROM control_plugin_desired_resources WHERE plugin_resource_id = 'resource-managed';
-      INSERT INTO control_plugin_desired_resources (
-        plugin_resource_id, environment_id, operation_id, plugin_installation_id,
-        tenant_id, resource_kind, logical_resource_id, binding_name, lifecycle_mode,
-        provider_resource_id, provider_name, provider_create_state, provider_creation_date,
+      DELETE FROM control_resources WHERE resource_id = 'resource-managed';
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, resource_scope,
+        logical_id, tenant_id, plugin_installation_id, binding_name, deterministic_name,
+        ownership_fingerprint, lifecycle_mode, lifecycle_generation, desired_state,
+        provisioning_state, origin_operation_id, desired_spec_json, plugin_metadata_json,
+        provider_create_state, provider_resource_id, provider_name, provider_creation_date,
         provider_ownership_marker_key, provider_ownership_id,
-        provider_identity_checkpointed_at, injection_policy_json, desired_spec_json,
-        status, updated_at, lifecycle_generation
+        provider_identity_checkpointed_at, created_at, updated_at
       ) VALUES (
-        'resource-managed', 'test', 'source-op', '${installationId}', 'tenant-a', 'r2_bucket',
-        'state', 'PLUGIN_STATE', 'managed', 'managed-r2-name', 'managed-r2-name', 'identified',
-        '2026-08-01T00:00:00.000Z', '.authrim/ownership.json', '${FINGERPRINT}', 1,
-        '{}', '{"pluginId":"plugin-a","ownershipFingerprint":"${FINGERPRINT}",
-        "ownership":"authrim_managed","deleteProviderResource":true}', 'active', 1, 1
+        'resource-managed', 'test', 'plugin', 'r2_bucket', 'tenant',
+        'state', 'tenant-a', '${installationId}', 'PLUGIN_STATE', 'managed-r2-name',
+        '${FINGERPRINT}', 'managed', 1, 'present', 'active', 'source-op',
+        '{"pluginId":"plugin-a","ownershipFingerprint":"${FINGERPRINT}","ownership":"authrim_managed","deleteProviderResource":true}',
+        '{}', 'identified', 'managed-r2-name', 'managed-r2-name',
+        '2026-08-01T00:00:00.000Z', '.authrim/ownership.json', '${FINGERPRINT}', 1, 1, 1
       );
     `);
     service = new PluginResourceCleanupService(
-      d1(database),
+      d1Over(database),
       {
         d1: { getD1Database: vi.fn(), deleteD1Database: deleteD1 },
         kv: { listKvNamespaces: vi.fn(async () => []), deleteKvNamespace: deleteKv },
@@ -386,7 +380,7 @@ describe('PluginResourceCleanupService', () => {
   it('hands cleanup to the setup operator when Automatic provisioning is off', async () => {
     await requestCleanup();
 
-    await expect(handoffPluginResourceOperationsToSetup(d1(database), now)).resolves.toBe(1);
+    await expect(handoffPluginResourceOperationsToSetup(d1Over(database), now)).resolves.toBe(1);
 
     expect(
       database
@@ -399,11 +393,11 @@ describe('PluginResourceCleanupService', () => {
     expect(
       database
         .prepare(
-          `SELECT step_key, status FROM control_operation_steps
+          `SELECT target_key AS step_key, status FROM control_operation_targets
             WHERE operation_id = (
               SELECT operation_id FROM control_operations
                WHERE operation_kind = 'cleanup_plugin_resources'
-            ) AND status = 'blocked'`
+            ) AND target_kind = 'step' AND status = 'blocked'`
         )
         .get()
     ).toEqual({ step_key: 'remove_plugin_resource_bindings', status: 'blocked' });
@@ -419,35 +413,7 @@ describe('PluginResourceCleanupService', () => {
         { hostBindingRef: 'PRES_KV_BBBBBBBBBBBBBBBBBBBBBBBB' },
       ],
     });
-    database.exec(`
-      INSERT INTO control_desired_worker_inventory (
-        environment_id, worker_script_name, package_name, deployment_target,
-        capability_manifest_digest, source_manifest_path, source_manifest_hash,
-        generated_artifact_hash, source_kind, source_reference, registration_mode,
-        status, review_state, registered_by_operation_id, registered_by, registered_at
-      ) VALUES (
-        'test', 'authrim-test-plugin-runner', '@authrim/ar-plugin-runner', 'test',
-        '${'c'.repeat(64)}', 'manifest.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
-        'core_manifest', '@authrim/ar-plugin-runner', 'auto', 'active', 'auto_registered',
-        'source-op', 'test', 1
-      );
-    `);
-    database
-      .prepare(
-        `INSERT INTO control_plugin_resource_binding_reconciliations (
-           operation_id, environment_id, plugin_installation_id, tenant_id,
-           worker_script_name, desired_bindings_json, resource_map_json, state,
-           expected_source_version_id, previous_deployment_id, patch_result_version_id,
-           patch_result_deployment_id, previous_restore_settings_json,
-           smoke_attempt_count, consecutive_smoke_successes, stabilization_not_before,
-           created_at, updated_at, completed_at
-         ) VALUES (
-           'source-op', 'test', ?, 'tenant-a', 'authrim-test-plugin-runner', '[]', ?,
-           'succeeded', 'version-old', 'deployment-old', 'version-bound', 'deployment-bound',
-           '{}', 3, 3, 1, 1, 1, 1
-         )`
-      )
-      .run(installationId, resourceMap);
+    seedRunnerAndBinding(resourceMap);
 
     let settings = {
       compatibility_date: '2026-08-01',
@@ -471,7 +437,7 @@ describe('PluginResourceCleanupService', () => {
       throw new Error('response_lost');
     });
     service = new PluginResourceCleanupService(
-      d1(database),
+      d1Over(database),
       {
         d1: {
           getD1Database: vi.fn(async () => getManagedD1()),
@@ -519,7 +485,11 @@ describe('PluginResourceCleanupService', () => {
       { name: 'SETTINGS', type: 'kv_namespace', namespace_id: 'settings-id' },
     ]);
     expect(
-      database.prepare('SELECT COUNT(*) AS count FROM control_worker_deployment_leases').get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_leases WHERE lease_kind = 'service_deployment'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
@@ -533,38 +503,10 @@ describe('PluginResourceCleanupService', () => {
         { hostBindingRef: 'PRES_KV_BBBBBBBBBBBBBBBBBBBBBBBB' },
       ],
     });
-    database.exec(`
-      INSERT INTO control_desired_worker_inventory (
-        environment_id, worker_script_name, package_name, deployment_target,
-        capability_manifest_digest, source_manifest_path, source_manifest_hash,
-        generated_artifact_hash, source_kind, source_reference, registration_mode,
-        status, review_state, registered_by_operation_id, registered_by, registered_at
-      ) VALUES (
-        'test', 'authrim-test-plugin-runner', '@authrim/ar-plugin-runner', 'test',
-        '${'c'.repeat(64)}', 'manifest.json', '${'d'.repeat(64)}', '${'e'.repeat(64)}',
-        'core_manifest', '@authrim/ar-plugin-runner', 'auto', 'active', 'auto_registered',
-        'source-op', 'test', 1
-      );
-    `);
-    database
-      .prepare(
-        `INSERT INTO control_plugin_resource_binding_reconciliations (
-           operation_id, environment_id, plugin_installation_id, tenant_id,
-           worker_script_name, desired_bindings_json, resource_map_json, state,
-           expected_source_version_id, previous_deployment_id, patch_result_version_id,
-           patch_result_deployment_id, previous_restore_settings_json,
-           smoke_attempt_count, consecutive_smoke_successes, stabilization_not_before,
-           created_at, updated_at, completed_at
-         ) VALUES (
-           'source-op', 'test', ?, 'tenant-a', 'authrim-test-plugin-runner', '[]', ?,
-           'succeeded', 'version-old', 'deployment-old', 'version-bound', 'deployment-bound',
-           '{}', 3, 3, 1, 1, 1, 1
-         )`
-      )
-      .run(installationId, resourceMap);
+    seedRunnerAndBinding(resourceMap);
     const patchSettings = vi.fn();
     service = new PluginResourceCleanupService(
-      d1(database),
+      d1Over(database),
       {
         d1: { getD1Database: vi.fn(async () => getManagedD1()), deleteD1Database: deleteD1 },
         kv: { listKvNamespaces: vi.fn(async () => []), deleteKvNamespace: deleteKv },
@@ -624,7 +566,7 @@ describe('PluginResourceCleanupService', () => {
 
   it('blocks provider deletion when the destructive-operation kill switch is off', async () => {
     service = new PluginResourceCleanupService(
-      d1(database),
+      d1Over(database),
       {
         d1: {
           getD1Database: vi.fn(async () => getManagedD1()),

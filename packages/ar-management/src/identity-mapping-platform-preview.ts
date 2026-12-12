@@ -55,17 +55,45 @@ function invalid(c: PreviewContext) {
 
 /** Legacy scoped activations cannot be represented by one global structural default diff. */
 async function assertGlobalActivations(admin: DatabaseAdapter, setId: string) {
-  const row = await admin.queryOne<{ invalid: number }>(
-    `SELECT 1 AS invalid FROM field_mapping_activations
-      WHERE tenant_id = ? AND field_mapping_set_id = ? AND lifecycle_state = 'active'
-        AND CASE WHEN json_valid(activation_scope_json)
-          THEN CASE WHEN json_type(activation_scope_json) = 'object'
-            THEN EXISTS (SELECT 1 FROM json_each(activation_scope_json)) ELSE 1 END
-          ELSE 1 END
+  const row = await admin.queryOne<{ activations_json: string }>(
+    `SELECT activations_json
+       FROM field_mapping_sets
+      WHERE tenant_id = ? AND id = ? AND is_template = 0
       LIMIT 1`,
     [PLATFORM_MAPPING_TENANT_ID, setId]
   );
-  if (row) throw new Error('platform_mapping_scope_unavailable');
+  if (!row) return;
+  let activations: unknown;
+  try {
+    activations = JSON.parse(row.activations_json);
+  } catch {
+    throw new Error('platform_mapping_scope_unavailable');
+  }
+  if (!Array.isArray(activations)) {
+    throw new Error('platform_mapping_scope_unavailable');
+  }
+  for (const item of activations) {
+    if (!item || typeof item !== 'object') continue;
+    const activation = item as { lifecycle_state?: unknown; activation_scope_json?: unknown };
+    if (activation.lifecycle_state !== 'active') continue;
+    if (typeof activation.activation_scope_json !== 'string') {
+      throw new Error('platform_mapping_scope_unavailable');
+    }
+    let scope: unknown;
+    try {
+      scope = JSON.parse(activation.activation_scope_json);
+    } catch {
+      throw new Error('platform_mapping_scope_unavailable');
+    }
+    if (
+      !scope ||
+      typeof scope !== 'object' ||
+      Array.isArray(scope) ||
+      Object.keys(scope as Record<string, unknown>).length > 0
+    ) {
+      throw new Error('platform_mapping_scope_unavailable');
+    }
+  }
 }
 
 async function shapesFor(admin: DatabaseAdapter, value: unknown) {

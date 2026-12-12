@@ -129,6 +129,7 @@ interface TokenRefreshRunFinishInput {
   runId: string;
   triggerType: 'scheduled' | 'manual_tenant';
   requestedTenantId?: string | null;
+  actor?: Pick<AdminAuthContext, 'actorType' | 'actorId' | 'authMethod'> | null;
   config: TokenRefreshConfig;
   selectedTenants: string[];
   tenantResults: TokenRefreshTenantResult[];
@@ -195,6 +196,7 @@ export async function refreshExpiringTokensForTenantManual(
         runId,
         triggerType: 'manual_tenant',
         requestedTenantId: tenantId,
+        actor,
         config,
         selectedTenants: [tenantId],
         tenantResults,
@@ -220,6 +222,7 @@ export async function refreshExpiringTokensForTenantManual(
         runId,
         triggerType: 'manual_tenant',
         requestedTenantId: tenantId,
+        actor,
         config,
         selectedTenants: [tenantId],
         tenantResults,
@@ -631,11 +634,136 @@ export async function setTokenRefreshConfig(
   return normalized;
 }
 
+interface RawTokenRefreshRunQueryRow {
+  id: string;
+  trigger_type?: TokenRefreshRunSummary['trigger_type'];
+  status?: TokenRefreshRunSummary['status'];
+  run_status?: TokenRefreshRunSummary['status'];
+  requested_tenant_id: string | null;
+  actor_type?: string | null;
+  actor_id?: string | null;
+  selected_tenants_count?: number;
+  processed_tenants?: number;
+  failed_tenants?: number;
+  tokens_refreshed?: number;
+  cursor_before?: string | null;
+  cursor_after?: string | null;
+  cursor_json?: string | null;
+  run_result_json?: string | null;
+  detail_object_catalog_id: string | null;
+  error_message?: string | null;
+  run_error_message?: string | null;
+  started_at: number;
+  completed_at: number | null;
+  tenant_run_tenant_id?: string | null;
+  tenant_status?: 'completed' | 'failed' | null;
+  tenant_result_json?: string | null;
+  tenant_error_message?: string | null;
+}
+
+interface StoredTokenRefreshCursorMeta {
+  actorType?: string | null;
+  actorId?: string | null;
+  cursorBefore?: string | null;
+  cursorAfter?: string | null;
+}
+
+interface StoredTokenRefreshResultMeta {
+  selectedTenantsCount?: number;
+  processedTenants?: number;
+  failedTenants?: number;
+  tokensRefreshed?: number;
+}
+
+function parseJsonObject<T extends object>(raw: string | null | undefined): Partial<T> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Partial<T>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function mapTokenRefreshRunRow(
+  row: RawTokenRefreshRunQueryRow,
+  tenantId: string,
+  view: 'tenant' | 'platform'
+): TokenRefreshRunSummary {
+  if (row.run_status === undefined) {
+    return row as unknown as TokenRefreshRunSummary;
+  }
+  const cursorMeta = parseJsonObject<StoredTokenRefreshCursorMeta>(row.cursor_json);
+  const runResult = parseJsonObject<StoredTokenRefreshResultMeta>(row.run_result_json);
+  const tenantResult = parseJsonObject<{ tokensRefreshed?: number }>(row.tenant_result_json);
+
+  const triggerType = row.trigger_type ?? 'scheduled';
+  const actorType = cursorMeta.actorType ?? null;
+  const actorId = cursorMeta.actorId ?? null;
+  const selectedTenantsCount = runResult.selectedTenantsCount ?? 0;
+  const processedTenants = runResult.processedTenants ?? 0;
+  const failedTenants = runResult.failedTenants ?? 0;
+  const tokensRefreshed = runResult.tokensRefreshed ?? 0;
+
+  if (view === 'platform') {
+    return {
+      id: row.id,
+      trigger_type: triggerType,
+      status: row.run_status,
+      requested_tenant_id: row.requested_tenant_id,
+      actor_type: actorType,
+      actor_id: actorId,
+      selected_tenants_count: selectedTenantsCount,
+      processed_tenants: processedTenants,
+      failed_tenants: failedTenants,
+      tokens_refreshed: tokensRefreshed,
+      cursor_before: cursorMeta.cursorBefore ?? null,
+      cursor_after: cursorMeta.cursorAfter ?? null,
+      detail_object_catalog_id: row.detail_object_catalog_id ?? null,
+      error_message: row.run_error_message ?? null,
+      started_at: row.started_at,
+      completed_at: row.completed_at,
+    };
+  }
+
+  const isOwnManualRun = row.requested_tenant_id === tenantId;
+  return {
+    id: row.id,
+    trigger_type: triggerType,
+    status: isOwnManualRun
+      ? row.run_status
+      : row.tenant_status === 'failed'
+        ? 'failed'
+        : 'completed',
+    requested_tenant_id: row.requested_tenant_id,
+    actor_type: actorType,
+    actor_id: actorId,
+    selected_tenants_count: isOwnManualRun ? selectedTenantsCount : 1,
+    processed_tenants: isOwnManualRun
+      ? processedTenants
+      : row.tenant_status === 'completed'
+        ? 1
+        : 0,
+    failed_tenants: isOwnManualRun ? failedTenants : row.tenant_status === 'failed' ? 1 : 0,
+    tokens_refreshed: isOwnManualRun ? tokensRefreshed : (tenantResult.tokensRefreshed ?? 0),
+    cursor_before: null,
+    cursor_after: null,
+    detail_object_catalog_id: null,
+    error_message: isOwnManualRun
+      ? (row.run_error_message ?? null)
+      : (row.tenant_error_message ?? null),
+    started_at: row.started_at,
+    completed_at: row.completed_at,
+  };
+}
+
 /**
  * The runs that concern `tenantId`. A run is one pass over several tenants, so what a tenant sees
  * of it is its own part: with `view: 'tenant'` the cursors (they name other tenants), the
  * detail catalog and the totals of the whole pass are left out, and the counts are the tenant's.
- * The shared configuration the run recorded (`config_json`) is never returned.
+ * The shared configuration the run recorded (`config`) is never returned.
  */
 export async function listTokenRefreshRuns(
   env: Env,
@@ -648,39 +776,35 @@ export async function listTokenRefreshRuns(
     return [];
   }
   const safeLimit = Math.min(Math.max(Math.floor(limit), 1), 100);
-  const columns =
-    view === 'platform'
-      ? `r.id, r.trigger_type, r.status, r.requested_tenant_id, r.actor_type, r.actor_id,
-         r.selected_tenants_count, r.processed_tenants, r.failed_tenants, r.tokens_refreshed,
-         r.cursor_before, r.cursor_after, r.detail_object_catalog_id, r.error_message,
-         r.started_at, r.completed_at`
-      : `r.id, r.trigger_type,
-         CASE WHEN r.requested_tenant_id = ? THEN r.status
-              WHEN t.status = 'failed' THEN 'failed' ELSE 'completed' END AS status,
-         r.requested_tenant_id, r.actor_type, r.actor_id,
-         CASE WHEN r.requested_tenant_id = ? THEN r.selected_tenants_count ELSE 1 END AS selected_tenants_count,
-         CASE WHEN r.requested_tenant_id = ? THEN r.processed_tenants
-              WHEN t.status = 'completed' THEN 1 ELSE 0 END AS processed_tenants,
-         CASE WHEN r.requested_tenant_id = ? THEN r.failed_tenants
-              WHEN t.status = 'failed' THEN 1 ELSE 0 END AS failed_tenants,
-         CASE WHEN r.requested_tenant_id = ? THEN r.tokens_refreshed
-              ELSE COALESCE(t.tokens_refreshed, 0) END AS tokens_refreshed,
-         NULL AS cursor_before, NULL AS cursor_after, NULL AS detail_object_catalog_id,
-         CASE WHEN r.requested_tenant_id = ? THEN r.error_message ELSE t.error_message END AS error_message,
-         r.started_at, r.completed_at`;
-  const columnParams =
-    view === 'platform' ? [] : [tenantId, tenantId, tenantId, tenantId, tenantId, tenantId];
   try {
-    return await adapter.query<TokenRefreshRunSummary>(
-      `SELECT ${columns}
-       FROM admin_external_token_refresh_runs r
-       LEFT JOIN admin_external_token_refresh_tenant_runs t
-         ON t.run_id = r.id AND t.tenant_id = ?
-       WHERE r.requested_tenant_id = ? OR t.tenant_id IS NOT NULL
+    const rows = await adapter.query<RawTokenRefreshRunQueryRow>(
+      `SELECT
+         r.id,
+         r.current_step AS trigger_type,
+         r.status AS run_status,
+         r.tenant_key AS requested_tenant_id,
+         r.cursor_json,
+         r.result AS run_result_json,
+         r.object_catalog_id AS detail_object_catalog_id,
+         r.error_message AS run_error_message,
+         r.started_at,
+         r.completed_at,
+         t.tenant_id AS tenant_run_tenant_id,
+         t.status AS tenant_status,
+         t.result AS tenant_result_json,
+         t.error_message AS tenant_error_message
+       FROM admin_jobs r
+       LEFT JOIN admin_jobs t
+         ON t.control_operation_id = r.id
+        AND t.job_type = 'external_token_refresh_tenant_run'
+        AND t.tenant_id = ?
+       WHERE r.job_type = 'external_token_refresh_run'
+         AND (r.tenant_key = ? OR t.tenant_id IS NOT NULL)
        ORDER BY r.started_at DESC
        LIMIT ?`,
-      [...columnParams, tenantId, tenantId, safeLimit]
+      [tenantId, tenantId, safeLimit]
     );
+    return rows.map((row) => mapTokenRefreshRunRow(row, tenantId, view));
   } catch (error) {
     log.warn('Token refresh run history unavailable', {
       errorName: error instanceof Error ? error.name : 'UnknownError',
@@ -748,21 +872,30 @@ async function startTokenRefreshRun(
     input.actor?.actorType ??
     (input.actor?.authMethod === 'machine_access_token' ? 'machine' : null);
   const actorId = input.actor?.actorId ?? null;
+  const requestedTenantId = input.requestedTenantId ?? null;
+  const cursorJson = JSON.stringify({
+    actorType,
+    actorId,
+    cursorBefore: input.cursorBefore ?? null,
+    cursorAfter: null,
+  });
 
   try {
     await adapter.execute(
-      `INSERT INTO admin_external_token_refresh_runs (
-        id, trigger_type, status, requested_tenant_id, actor_type, actor_id,
-        config_json, cursor_before, started_at
-      ) VALUES (?, ?, 'running', ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO admin_jobs (
+        id, tenant_id, tenant_key, job_type, status, current_step,
+        config, cursor_json, created_by, created_at, updated_at, started_at
+      ) VALUES (?, ?, ?, 'external_token_refresh_run', 'running', ?, ?, ?, ?, ?, ?, ?)`,
       [
         runId,
+        requestedTenantId ?? 'platform',
+        requestedTenantId,
         input.triggerType,
-        input.requestedTenantId ?? null,
-        actorType,
-        actorId,
         JSON.stringify(input.config),
-        input.cursorBefore ?? null,
+        cursorJson,
+        actorId ?? actorType ?? 'system',
+        now,
+        now,
         now,
       ]
     );
@@ -790,19 +923,36 @@ async function finishTokenRefreshRun(env: Env, input: TokenRefreshRunFinishInput
       : input.tenantResults.some((result) => result.status === 'failed')
         ? 'partial_failure'
         : 'completed';
+  const actorType =
+    input.actor?.actorType ??
+    (input.actor?.authMethod === 'machine_access_token' ? 'machine' : null);
+  const actorId = input.actor?.actorId ?? null;
 
   try {
     for (const result of input.tenantResults) {
+      const tenantRunId = `${input.runId}:${result.tenantId}`;
       await adapter.execute(
-        `INSERT OR REPLACE INTO admin_external_token_refresh_tenant_runs (
-          run_id, tenant_id, status, tokens_refreshed, error_message, started_at, completed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO admin_jobs (
+          id, tenant_id, job_type, status, scope_key, control_operation_id,
+          result, error_message, created_by, created_at, updated_at, started_at, completed_at
+        ) VALUES (?, ?, 'external_token_refresh_tenant_run', ?, ?, ?, ?, ?, 'system', ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET
+          status = excluded.status,
+          result = excluded.result,
+          error_message = excluded.error_message,
+          started_at = excluded.started_at,
+          completed_at = excluded.completed_at,
+          updated_at = excluded.updated_at`,
         [
-          input.runId,
+          tenantRunId,
           result.tenantId,
           result.status,
-          result.tokensRefreshed,
+          tenantRunId,
+          input.runId,
+          JSON.stringify({ tokensRefreshed: result.tokensRefreshed }),
           result.errorMessage ?? null,
+          result.startedAt,
+          result.completedAt,
           result.startedAt,
           result.completedAt,
         ]
@@ -810,28 +960,40 @@ async function finishTokenRefreshRun(env: Env, input: TokenRefreshRunFinishInput
     }
 
     const detailObjectCatalogId = await writeTokenRefreshDetailArtifact(env, adapter, input);
+    const selectedTenantsCount = input.selectedTenants.length;
+    const processedTenants = input.tenantResults.filter(
+      (result) => result.status === 'completed'
+    ).length;
+    const failedTenants = input.tenantResults.filter((result) => result.status === 'failed').length;
 
     await adapter.execute(
-      `UPDATE admin_external_token_refresh_runs
+      `UPDATE admin_jobs
        SET status = ?,
-           selected_tenants_count = ?,
-           processed_tenants = ?,
-           failed_tenants = ?,
-           tokens_refreshed = ?,
-           cursor_after = ?,
-           detail_object_catalog_id = ?,
+           result = ?,
+           cursor_json = ?,
+           object_catalog_id = ?,
            error_message = ?,
-           completed_at = ?
-       WHERE id = ?`,
+           completed_at = ?,
+           updated_at = ?
+       WHERE id = ?
+         AND job_type = 'external_token_refresh_run'`,
       [
         status,
-        input.selectedTenants.length,
-        input.tenantResults.filter((result) => result.status === 'completed').length,
-        input.tenantResults.filter((result) => result.status === 'failed').length,
-        input.tokensRefreshed,
-        input.cursorAfter ?? null,
+        JSON.stringify({
+          selectedTenantsCount,
+          processedTenants,
+          failedTenants,
+          tokensRefreshed: input.tokensRefreshed,
+        }),
+        JSON.stringify({
+          actorType,
+          actorId,
+          cursorBefore: input.cursorBefore ?? null,
+          cursorAfter: input.cursorAfter ?? null,
+        }),
         detailObjectCatalogId,
         input.errorMessage ?? null,
+        completedAt,
         completedAt,
         input.runId,
       ]

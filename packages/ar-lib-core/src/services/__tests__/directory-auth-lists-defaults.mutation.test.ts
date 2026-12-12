@@ -86,15 +86,15 @@ describe('config history', () => {
       now: 77,
     });
     const [sql, params] = h.execute.mock.calls[0];
-    expect(sql).toContain('INSERT INTO directory_auth_config_history');
+    expect(sql).toContain('INSERT INTO config_change_history');
     expect(params[0]).toMatch(/^dach_/);
     expect(params.slice(1)).toStrictEqual([
       'tenant-a',
+      '',
+      'res',
+      'act',
       null,
       'cat',
-      'act',
-      'res',
-      null,
       '{}',
       '{}',
       77,
@@ -118,8 +118,8 @@ describe('config history', () => {
       now: 1,
     });
     const params = h.execute.mock.calls[0][1];
-    expect(params[2]).toBe('actor');
-    expect(params[6]).toBe('rid');
+    expect(params[5]).toBe('actor');
+    expect(params[2]).toBe('rid');
     expect(params[7]).toBe(JSON.stringify(exact));
     expect(params[8]).toBe('{"truncated":true}');
   });
@@ -143,17 +143,21 @@ describe('config history', () => {
     const rows = [{ id: 'h1' }];
     const h = makeAdapter({ query: () => rows });
     expect(await listDirectoryAuthConfigHistory(h.adapter, 'tenant-a')).toBe(rows);
-    expect(h.query.mock.calls[0][0]).toContain('WHERE tenant_id = ?');
-    expect(h.query.mock.calls[0][0]).not.toContain('category');
+    expect(h.query.mock.calls[0][0]).toContain(
+      "WHERE tenant_id = ? AND config_domain = 'directory_auth'"
+    );
+    expect(h.query.mock.calls[0][0]).not.toContain('change_source = ?');
     expect(h.query.mock.calls[0][0]).toContain('ORDER BY created_at DESC');
     expect(h.query.mock.calls[0][1]).toStrictEqual(['tenant-a', 50]);
 
     await listDirectoryAuthConfigHistory(h.adapter, 'tenant-a', { category: ' policy ', limit: 7 });
-    expect(h.query.mock.calls[1][0]).toContain('WHERE tenant_id = ? AND category = ?');
+    expect(h.query.mock.calls[1][0]).toContain(
+      "WHERE tenant_id = ? AND config_domain = 'directory_auth' AND change_source = ?"
+    );
     expect(h.query.mock.calls[1][1]).toStrictEqual(['tenant-a', 'policy', 7]);
 
     await listDirectoryAuthConfigHistory(h.adapter, 'tenant-a', { category: '   ' });
-    expect(h.query.mock.calls[2][0]).not.toContain('category');
+    expect(h.query.mock.calls[2][0]).not.toContain('change_source = ?');
     expect(h.query.mock.calls[2][1]).toStrictEqual(['tenant-a', 50]);
   });
 });
@@ -190,20 +194,28 @@ describe('list queries', () => {
     const rows = [{ id: 's1' }];
     const h = makeAdapter({ query: () => rows });
     expect(await listDirectoryAuthMigrationUserStates(h.adapter, 'tenant-a')).toBe(rows);
-    expect(h.query.mock.calls[0][0]).toContain('WHERE tenant_id = ?\n');
+    expect(h.query.mock.calls[0][0]).toContain(
+      "WHERE tenant_id = ? AND record_kind = 'user_state'\n"
+    );
     expect(h.query.mock.calls[0][0]).toContain('ORDER BY updated_at DESC');
     expect(h.query.mock.calls[0][1]).toStrictEqual(['tenant-a', 50]);
 
     await listDirectoryAuthMigrationUserStates(h.adapter, 'tenant-a', { state: 'blocked' });
-    expect(h.query.mock.calls[1][0]).toContain('WHERE tenant_id = ? AND state = ?');
+    expect(h.query.mock.calls[1][0]).toContain(
+      "WHERE tenant_id = ? AND record_kind = 'user_state' AND state = ?"
+    );
     expect(h.query.mock.calls[1][1]).toStrictEqual(['tenant-a', 'blocked', 50]);
 
     await listDirectoryAuthMigrationUserStates(h.adapter, 'tenant-a', { campaignId: 'c1' });
-    expect(h.query.mock.calls[2][0]).toContain('WHERE tenant_id = ? AND campaign_id = ?');
+    expect(h.query.mock.calls[2][0]).toContain(
+      "WHERE tenant_id = ? AND record_kind = 'user_state' AND campaign_id = ?"
+    );
     expect(h.query.mock.calls[2][1]).toStrictEqual(['tenant-a', 'c1', 50]);
 
     await listDirectoryAuthMigrationUserStates(h.adapter, 'tenant-a', { userId: 'u1' });
-    expect(h.query.mock.calls[3][0]).toContain('WHERE tenant_id = ? AND user_id = ?');
+    expect(h.query.mock.calls[3][0]).toContain(
+      "WHERE tenant_id = ? AND record_kind = 'user_state' AND user_id = ?"
+    );
     expect(h.query.mock.calls[3][1]).toStrictEqual(['tenant-a', 'u1', 50]);
 
     await listDirectoryAuthMigrationUserStates(h.adapter, 'tenant-a', {
@@ -213,7 +225,7 @@ describe('list queries', () => {
       limit: 5,
     });
     expect(h.query.mock.calls[4][0]).toContain(
-      'WHERE tenant_id = ? AND state = ? AND campaign_id = ? AND user_id = ?'
+      "WHERE tenant_id = ? AND record_kind = 'user_state' AND state = ? AND campaign_id = ? AND user_id = ?"
     );
     expect(h.query.mock.calls[4][1]).toStrictEqual(['tenant-a', 'enrolled', 'c1', 'u1', 5]);
   });
@@ -228,37 +240,49 @@ describe('list queries', () => {
   });
 
   it('lists and gets evidence exports and support bundles scoped to the tenant', async () => {
-    const h = makeAdapter({ query: () => [{ id: 'x' }], queryOne: () => ({ id: 'one' }) });
-    expect(await listDirectoryAuthEvidenceExports(h.adapter, 'tenant-a', 3)).toStrictEqual([
+    const h = makeAdapter({
+      query: () => [
+        { id: 'x', tenant_id: 'tenant-a', status: 'ready', created_at: 1, updated_at: 1 },
+      ],
+      queryOne: () => ({
+        id: 'one',
+        tenant_id: 'tenant-a',
+        status: 'ready',
+        created_at: 1,
+        updated_at: 1,
+      }),
+    });
+    expect(await listDirectoryAuthEvidenceExports(h.adapter, 'tenant-a', 3)).toMatchObject([
       { id: 'x' },
     ]);
-    expect(h.query.mock.calls[0][0]).toContain('FROM directory_auth_evidence_exports');
+    expect(h.query.mock.calls[0][0]).toContain('FROM admin_jobs');
+    expect(h.query.mock.calls[0][0]).toContain("job_type = 'directory_evidence_export'");
     expect(h.query.mock.calls[0][0]).toContain('ORDER BY created_at DESC');
     expect(h.query.mock.calls[0][1]).toStrictEqual(['tenant-a', 3]);
 
-    expect(await getDirectoryAuthEvidenceExport(h.adapter, 'tenant-a', 'e1')).toStrictEqual({
+    expect(await getDirectoryAuthEvidenceExport(h.adapter, 'tenant-a', 'e1')).toMatchObject({
       id: 'one',
     });
-    expect(h.queryOne.mock.calls[0][0]).toContain('FROM directory_auth_evidence_exports');
+    expect(h.queryOne.mock.calls[0][0]).toContain('FROM admin_jobs');
     expect(h.queryOne.mock.calls[0][1]).toStrictEqual(['tenant-a', 'e1']);
 
-    expect(await listDirectoryAuthSupportBundles(h.adapter, 'tenant-a')).toStrictEqual([
+    expect(await listDirectoryAuthSupportBundles(h.adapter, 'tenant-a')).toMatchObject([
       { id: 'x' },
     ]);
-    expect(h.query.mock.calls[1][0]).toContain('FROM directory_auth_support_bundles');
+    expect(h.query.mock.calls[1][0]).toContain("job_type = 'directory_support_bundle'");
     expect(h.query.mock.calls[1][1]).toStrictEqual(['tenant-a', 50]);
 
-    expect(await getDirectoryAuthSupportBundle(h.adapter, 'tenant-a', 'b1')).toStrictEqual({
+    expect(await getDirectoryAuthSupportBundle(h.adapter, 'tenant-a', 'b1')).toMatchObject({
       id: 'one',
     });
-    expect(h.queryOne.mock.calls[1][0]).toContain('FROM directory_auth_support_bundles');
+    expect(h.queryOne.mock.calls[1][0]).toContain("job_type = 'directory_support_bundle'");
     expect(h.queryOne.mock.calls[1][1]).toStrictEqual(['tenant-a', 'b1']);
   });
 
   it('lists release advisories for a channel (default stable)', async () => {
     const h = makeAdapter({ query: () => [{ id: 'a' }] });
     expect(await listDirectoryAuthReleaseAdvisories(h.adapter)).toStrictEqual([{ id: 'a' }]);
-    expect(h.query.mock.calls[0][0]).toContain('FROM directory_auth_release_advisories');
+    expect(h.query.mock.calls[0][0]).toContain('FROM directory_connectors');
     expect(h.query.mock.calls[0][0]).toContain('ORDER BY updated_at DESC');
     expect(h.query.mock.calls[0][1]).toStrictEqual(['stable', 50]);
     await listDirectoryAuthReleaseAdvisories(h.adapter, 'beta', 9);
@@ -266,15 +290,19 @@ describe('list queries', () => {
   });
 
   it('lists artifacts ready for hard delete past the grace window', async () => {
-    const h = makeAdapter({ query: () => [{ id: 'old' }] });
+    const h = makeAdapter({
+      query: () => [
+        { id: 'old', tenant_id: 'tenant-a', status: 'expired', created_at: 1, updated_at: 1 },
+      ],
+    });
     expect(
       await listDirectoryAuthEvidenceExportsReadyForHardDelete(h.adapter, 'tenant-a', {
         now: 1_000_000_000,
         graceHours: 2,
         limit: 4,
       })
-    ).toStrictEqual([{ id: 'old' }]);
-    expect(h.query.mock.calls[0][0]).toContain('directory_auth_evidence_exports');
+    ).toMatchObject([{ id: 'old' }]);
+    expect(h.query.mock.calls[0][0]).toContain("job_type = 'directory_evidence_export'");
     expect(h.query.mock.calls[0][0]).toContain("status = 'expired'");
     expect(h.query.mock.calls[0][0]).toContain('object_catalog_id IS NOT NULL');
     expect(h.query.mock.calls[0][1]).toStrictEqual(['tenant-a', 1_000_000_000 - 2 * HOUR, 4]);
@@ -289,7 +317,7 @@ describe('list queries', () => {
       graceHours: 0,
       limit: 1000,
     });
-    expect(h.query.mock.calls[2][0]).toContain('directory_auth_support_bundles');
+    expect(h.query.mock.calls[2][0]).toContain("job_type = 'directory_support_bundle'");
     expect(h.query.mock.calls[2][1]).toStrictEqual(['tenant-a', 1_000_000_000, 100]);
 
     await listDirectoryAuthSupportBundlesReadyForHardDelete(h.adapter, 'tenant-a', {
@@ -315,9 +343,19 @@ describe('list queries', () => {
 
 describe('defaults and template campaign', () => {
   it('ensureDirectoryAuthRetentionPolicy returns the existing policy without writing', async () => {
-    const existing = { tenant_id: 'tenant-a', authrim_audit_retention_days: 1 };
+    const existing = {
+      tenant_id: 'tenant-a',
+      authrim_audit_retention_days: 1,
+      wordwarden_local_retention_days: 14,
+      artifact_delete_grace_hours: 72,
+      updated_by: null,
+      created_at: 1,
+      updated_at: 1,
+    };
     const h = makeAdapter({ queryOne: () => existing });
-    expect(await ensureDirectoryAuthRetentionPolicy(h.adapter, 'tenant-a', 'a', 1)).toBe(existing);
+    expect(await ensureDirectoryAuthRetentionPolicy(h.adapter, 'tenant-a', 'a', 1)).toStrictEqual(
+      existing
+    );
     expect(h.execute).not.toHaveBeenCalled();
   });
 
@@ -333,12 +371,14 @@ describe('defaults and template campaign', () => {
       created_at: 1000,
       updated_at: 1000,
     });
-    expect(h.execute.mock.calls[0][0]).toContain('ON CONFLICT(tenant_id) DO NOTHING');
+    expect(h.execute.mock.calls[0][0]).toContain('ON CONFLICT (id) DO UPDATE SET');
     expect(h.execute.mock.calls[0][1]).toStrictEqual([
+      'tenant_policy:tenant-a',
       'tenant-a',
       365,
       14,
       72,
+      JSON.stringify({ updated_by: 'admin-1', created_at: 1000, updated_at: 1000 }),
       'admin-1',
       1000,
       1000,
@@ -348,14 +388,24 @@ describe('defaults and template campaign', () => {
   });
 
   it('ensureDirectoryAuthRetentionPolicy prefers the stored row after insert (race)', async () => {
-    const stored = { tenant_id: 'tenant-a', authrim_audit_retention_days: 5 };
+    const stored = {
+      tenant_id: 'tenant-a',
+      authrim_audit_retention_days: 5,
+      wordwarden_local_retention_days: 14,
+      artifact_delete_grace_hours: 72,
+      updated_by: null,
+      created_at: 1,
+      updated_at: 1,
+    };
     let calls = 0;
     const h = makeAdapter({ queryOne: () => (++calls === 1 ? null : stored) });
-    expect(await ensureDirectoryAuthRetentionPolicy(h.adapter, 'tenant-a', null, 1)).toBe(stored);
+    expect(await ensureDirectoryAuthRetentionPolicy(h.adapter, 'tenant-a', null, 1)).toStrictEqual(
+      stored
+    );
   });
 
   it('ensureDirectoryAuthDefaults skips every insert when everything exists', async () => {
-    const h = makeAdapter({ queryOne: () => ({ id: 'exists' }) });
+    const h = makeAdapter({ queryOne: () => ({ id: 'exists', tenant_id: 'tenant-a' }) });
     await ensureDirectoryAuthDefaults(h.adapter, 'tenant-a', 'admin-1', 1000);
     expect(h.execute).not.toHaveBeenCalled();
     expect(h.queryOne).toHaveBeenCalledTimes(3);
@@ -364,11 +414,28 @@ describe('defaults and template campaign', () => {
   it('ensureDirectoryAuthDefaults passes a null actor and now to each seed', async () => {
     const h = makeAdapter();
     await ensureDirectoryAuthDefaults(h.adapter, 'tenant-a', undefined, 1000);
-    const tenant = executeCalls(h, 'INSERT INTO directory_auth_tenant_policies')[0];
-    expect(tenant[1]).toStrictEqual(['tenant-a', 'migration_recovery', null, 1000, 1000]);
-    const retention = executeCalls(h, 'INSERT INTO directory_auth_retention_policies')[0];
-    expect(retention[1]).toStrictEqual(['tenant-a', 365, 14, 72, null, 1000, 1000]);
-    const campaign = executeCalls(h, 'INSERT INTO directory_auth_migration_campaigns')[0];
+    const connectorWrites = executeCalls(h, 'INSERT INTO directory_connectors');
+    expect(connectorWrites[0][1]).toStrictEqual([
+      'tenant_policy:tenant-a',
+      'tenant-a',
+      'migration_recovery',
+      JSON.stringify({ updated_by: null, created_at: 1000, updated_at: 1000 }),
+      null,
+      1000,
+      1000,
+    ]);
+    expect(connectorWrites[1][1]).toStrictEqual([
+      'tenant_policy:tenant-a',
+      'tenant-a',
+      365,
+      14,
+      72,
+      JSON.stringify({ updated_by: null, created_at: 1000, updated_at: 1000 }),
+      null,
+      1000,
+      1000,
+    ]);
+    const campaign = executeCalls(h, 'INSERT INTO directory_migration_campaigns')[0];
     expect(campaign[1][13]).toBeNull();
     expect(campaign[1][14]).toBe(1000);
   });

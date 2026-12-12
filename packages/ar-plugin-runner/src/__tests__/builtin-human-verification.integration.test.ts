@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -80,6 +80,7 @@ function d1(database: DatabaseSync): D1Database {
   return {
     prepare: (sql: string) => session.prepare(sql),
     withSession: () => session,
+    batch: (statements: BoundStatement[]) => session.batch(statements),
   } as unknown as D1Database;
 }
 
@@ -90,10 +91,8 @@ describe('built-in human-verification Runner execution', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
     env = {
       PLUGIN_RUNNER_DB: d1(database),

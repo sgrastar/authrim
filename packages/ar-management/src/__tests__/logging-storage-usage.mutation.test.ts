@@ -46,17 +46,30 @@ describe('scheduled usage aggregation and quota evaluation', () => {
     usageValue = null;
     notificationEvents.reset();
     mockAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM logging_quota_policies')) return policies;
       if (
-        sql.includes('FROM logging_delivery_event_aggregates') &&
+        sql.includes('FROM settings_documents') &&
+        sql.includes("doc_kind = 'logging_quota_policy'")
+      )
+        return policies;
+      if (
+        sql.includes('FROM logging_usage_aggregates') &&
+        sql.includes("aggregate_kind = 'delivery_bucket'") &&
         sql.includes('SUM(record_count)')
       )
         return rowsBySource.delivery ?? [];
       if (sql.includes('FROM log_object_catalog') && sql.includes('COUNT(*) AS object_count'))
         return rowsBySource.catalog ?? [];
-      if (sql.includes('FROM logging_dlq_items') && sql.includes('COUNT(*) AS item_count'))
+      if (
+        sql.includes('FROM logging_delivery_events') &&
+        sql.includes("record_kind = 'dlq_item'") &&
+        sql.includes('COUNT(*) AS item_count')
+      )
         return rowsBySource.dlq ?? [];
-      if (sql.includes('FROM sensitive_detail_chunk_index')) return rowsBySource.sensitive ?? [];
+      if (
+        sql.includes('FROM log_chunk_record_index') &&
+        sql.includes("index_kind = 'sensitive_detail'")
+      )
+        return rowsBySource.sensitive ?? [];
       if (sql.includes('FROM logging_message_jobs') && sql.includes('COUNT(*) AS job_count'))
         return rowsBySource.messageJobs ?? [];
       return [];
@@ -66,7 +79,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         return existingAggregateIds.has(String(params?.[0])) ? { id: params?.[0] } : null;
       }
       if (sql.includes('SELECT tenant_key FROM tenants')) return { tenant_key: 't_resolved' };
-      if (sql.includes('SELECT SUM(value) AS value')) return { value: usageValue };
+      if (sql.includes('SUM(value)') && sql.includes('AS value')) return { value: usageValue };
       const notification = notificationEvents.queryOne(sql, params);
       if (notification !== undefined) return notification;
       return null;
@@ -124,6 +137,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
       );
       expect(rec).toEqual([
         `uga:hour:${HOUR_START}:delivery_records:all:t_a:diagnostic:external_sink:bulk`,
+        `uga:hour:${HOUR_START}:delivery_records:all:t_a:diagnostic:external_sink:bulk`,
         null,
         't_a',
         'diagnostic',
@@ -134,7 +148,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         HOUR_START,
         HOUR_START + HOUR,
         12,
-        'logging_delivery_event_aggregates',
+        'logging_usage_aggregates',
         '{}',
         NOW,
         NOW,
@@ -143,15 +157,16 @@ describe('scheduled usage aggregation and quota evaluation', () => {
       expect(
         byId
           .get(`uga:day:${DAY_START}:delivery_bytes:all:t_a:diagnostic:external_sink:bulk`)
-          ?.slice(9, 12)
-      ).toEqual([DAY_START + DAY, 240, 'logging_delivery_event_aggregates']);
+          ?.slice(10, 13)
+      ).toEqual([DAY_START + DAY, 240, 'logging_usage_aggregates']);
       expect(
         byId.get(
           `uga:hour:${HOUR_START}:delivery_batches:all:t_a:diagnostic:external_sink:bulk`
-        )?.[10]
+        )?.[11]
       ).toBe(3);
 
       expect(byId.get(`uga:hour:${HOUR_START}:catalog_objects:all:t_a:audit:archive:all`)).toEqual([
+        `uga:hour:${HOUR_START}:catalog_objects:all:t_a:audit:archive:all`,
         `uga:hour:${HOUR_START}:catalog_objects:all:t_a:audit:archive:all`,
         null,
         't_a',
@@ -169,11 +184,12 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         NOW,
         NOW,
       ]);
-      expect(byId.get(`uga:hour:${HOUR_START}:catalog_bytes:all:t_a:audit:archive:all`)?.[10]).toBe(
+      expect(byId.get(`uga:hour:${HOUR_START}:catalog_bytes:all:t_a:audit:archive:all`)?.[11]).toBe(
         800
       );
 
       expect(byId.get(`uga:hour:${HOUR_START}:dlq_items:all:t_a:all:all:critical`)).toEqual([
+        `uga:hour:${HOUR_START}:dlq_items:all:t_a:all:all:critical`,
         `uga:hour:${HOUR_START}:dlq_items:all:t_a:all:all:critical`,
         null,
         't_a',
@@ -185,7 +201,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         HOUR_START,
         HOUR_START + HOUR,
         2,
-        'logging_dlq_items',
+        'logging_delivery_events',
         '{}',
         NOW,
         NOW,
@@ -198,6 +214,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         )
       ).toEqual([
         `uga:day:${DAY_START}:sensitive_detail_bytes:tenant-1:all:all:sensitive_detail:all`,
+        `uga:day:${DAY_START}:sensitive_detail_bytes:tenant-1:all:all:sensitive_detail:all`,
         'tenant-1',
         null,
         null,
@@ -208,7 +225,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
         DAY_START,
         DAY_START + DAY,
         77,
-        'sensitive_detail_chunk_index',
+        'log_chunk_record_index',
         JSON.stringify({ object_class: 'admin_audit_detail' }),
         NOW,
         NOW,
@@ -216,6 +233,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
       ]);
 
       expect(byId.get(`uga:hour:${HOUR_START}:message_jobs:all:t_a:all:all:bulk`)).toEqual([
+        `uga:hour:${HOUR_START}:message_jobs:all:t_a:all:all:bulk`,
         `uga:hour:${HOUR_START}:message_jobs:all:t_a:all:all:bulk`,
         null,
         't_a',
@@ -238,9 +256,9 @@ describe('scheduled usage aggregation and quota evaluation', () => {
     it('queries each source with the window bounds', async () => {
       await processLoggingStorageMaintenanceJobs({} as Env, log);
       for (const fragment of [
-        'FROM logging_delivery_event_aggregates',
+        "aggregate_kind = 'delivery_bucket'",
         'FROM log_object_catalog',
-        'FROM sensitive_detail_chunk_index',
+        "index_kind = 'sensitive_detail'",
       ]) {
         const calls = mockAdapter.query.mock.calls.filter(
           ([sql]) => String(sql).includes(fragment) && String(sql).includes('GROUP BY')
@@ -258,7 +276,7 @@ describe('scheduled usage aggregation and quota evaluation', () => {
       existingAggregateIds.add(id);
       await processLoggingStorageMaintenanceJobs({} as Env, log);
       expect(executed('UPDATE logging_usage_aggregates')).toEqual([
-        [9, 'logging_dlq_items', '{}', NOW, NOW, id],
+        [9, 'logging_delivery_events', '{}', NOW, NOW, id],
       ]);
       const inserted = executed('INSERT INTO logging_usage_aggregates').map((p) => p[0]);
       expect(inserted).toEqual([`uga:day:${DAY_START}:dlq_items:all:t_a:all:all:bulk`]);
@@ -281,11 +299,11 @@ describe('scheduled usage aggregation and quota evaluation', () => {
       const inserts = executed('INSERT INTO logging_usage_aggregates').filter((p) =>
         String(p[0]).startsWith('uga:hour')
       );
-      const delivery = inserts.filter((p) => p[11] === 'logging_delivery_event_aggregates');
-      expect(delivery.map((p) => p[10])).toEqual([0, 0, 0]);
-      const jobs = inserts.find((p) => p[11] === 'logging_message_jobs');
-      expect(jobs?.[2]).toBeNull();
-      expect(jobs?.[5]).toBeNull();
+      const delivery = inserts.filter((p) => p[12] === 'logging_usage_aggregates');
+      expect(delivery.map((p) => p[11])).toEqual([0, 0, 0]);
+      const jobs = inserts.find((p) => p[12] === 'logging_message_jobs');
+      expect(jobs?.[3]).toBeNull();
+      expect(jobs?.[6]).toBeNull();
       expect(jobs?.[0]).toBe(`uga:hour:${HOUR_START}:message_jobs:all:all:all:all:all`);
     });
 

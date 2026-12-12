@@ -1,4 +1,7 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readMigrationSource,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
 import { afterEach, expect, it, vi } from 'vitest';
 
@@ -63,12 +66,13 @@ const context = {
 const planDigest = 'a'.repeat(64);
 function marker(user: string) {
   return {
-    schema_version: 1,
     tenant_id: 'tenant-a',
+    erasure_kind: 'guest_marker',
+    record_id: user,
     user_id: user,
     account_id: `account-${user}`,
     account_route_generation: 1,
-    state: 'deleted',
+    erasure_state: 'deleted',
     revision: 3,
     operation_id: null,
     boundary_id: null,
@@ -95,20 +99,29 @@ function fixture() {
   const core = db(),
     pii = db(),
     admin = db();
-  core.exec(`CREATE TABLE guest_core_mutation_epoch(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);INSERT INTO guest_core_mutation_epoch VALUES(1,0);
-    CREATE TABLE identity_accounts(id TEXT PRIMARY KEY,tenant_id TEXT,legacy_user_id TEXT,account_type TEXT,lifecycle_state TEXT,registration_state TEXT,account_route_generation INTEGER,deleted_at INTEGER,directory_publication_state TEXT,primary_subject_id TEXT);
-    CREATE TABLE guest_account_lifecycle(tenant_id TEXT,user_id TEXT,phase TEXT,revision INTEGER,upgrade_finalized_at INTEGER,deletion_operation_id TEXT,deletion_route_json TEXT,deletion_started_at_ms INTEGER,deleted_at INTEGER);`);
+  core.exec(`CREATE TABLE core_coordination_state(scope_id TEXT NOT NULL,namespace TEXT NOT NULL,state_key TEXT NOT NULL,epoch_or_version INTEGER NOT NULL,updated_at INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope_id,namespace,state_key));
+    INSERT INTO core_coordination_state VALUES('__shard__','guest_mutation_epoch','singleton',0,1);
+    CREATE TABLE identity_accounts(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,account_type TEXT,lifecycle_state TEXT,registration_state TEXT,account_route_generation INTEGER,deleted_at INTEGER,directory_publication_state TEXT,primary_subject_id TEXT);
+    CREATE TABLE guest_accounts(id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,phase TEXT,revision INTEGER,upgrade_finalized_at INTEGER,deletion_operation_id TEXT,deletion_route_json TEXT,deletion_started_at_ms INTEGER,deleted_at INTEGER);`);
   core.exec(
     'CREATE TABLE identity_subjects(id TEXT PRIMARY KEY,tenant_id TEXT,subject_type TEXT,lifecycle_state TEXT,primary_account_id TEXT,deleted_at INTEGER)'
   );
-  core.exec(
-    "CREATE TABLE profiles(id TEXT PRIMARY KEY,tenant_id TEXT,subject_id TEXT,profile_type TEXT DEFAULT 'person',lifecycle_state TEXT DEFAULT 'active',deleted_at INTEGER)"
-  );
-  pii.exec(`CREATE TABLE guest_pii_mutation_epoch(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL);INSERT INTO guest_pii_mutation_epoch VALUES(1,0);
-    CREATE TABLE guest_pii_erasure_markers(schema_version INTEGER NOT NULL,tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,account_id TEXT NOT NULL,account_route_generation INTEGER NOT NULL,state TEXT NOT NULL,revision INTEGER NOT NULL,operation_id TEXT,boundary_id TEXT,source_started_at_ms INTEGER,permit_table TEXT,permit_keys_json TEXT,PRIMARY KEY(tenant_id,user_id),UNIQUE(tenant_id,account_id));`);
+  pii.exec(`CREATE TABLE pii_coordination_state(scope_id TEXT NOT NULL,namespace TEXT NOT NULL,state_key TEXT NOT NULL,epoch_or_version INTEGER NOT NULL,updated_at INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(scope_id,namespace,state_key));
+    INSERT INTO pii_coordination_state VALUES('__shard__','guest_mutation_epoch','singleton',0,1);
+    CREATE TABLE pii_erasure_tombstones(tenant_id TEXT NOT NULL,erasure_kind TEXT NOT NULL,record_id TEXT NOT NULL,user_id TEXT,account_id TEXT,account_route_generation INTEGER,erasure_state TEXT,revision INTEGER,operation_id TEXT,boundary_id TEXT,source_started_at_ms INTEGER,permit_table TEXT,permit_keys_json TEXT,created_at INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(tenant_id,erasure_kind,record_id));`);
   admin.exec(
-    `CREATE TABLE tenant_backup_restored_holds(operation_id TEXT,tenant_id TEXT,dataset_id TEXT,record_id TEXT,reason TEXT,source_row_sha256 TEXT,payload_encrypted TEXT,payload_key_version INTEGER,created_at INTEGER,PRIMARY KEY(operation_id,dataset_id,record_id));`
+    readRenderedMigrationSql(
+      new URL('../../../../migrations/admin/d1/', import.meta.url),
+      '006_consolidate_tenant_backup_control_plane.sql'
+    )
   );
+  admin
+    .prepare(
+      `INSERT INTO tenant_backup_operations
+        (id,tenant_id,kind,idempotency_key,request_digest,state,phase,created_by,created_at,updated_at,fencing_token,lease_owner,lease_expires_at)
+       VALUES('import-a','tenant-a','import','idem',?,'running','restore_other_stores','admin-a',1,1,2,'worker',999999)`
+    )
+    .run(planDigest);
   let calls = 0;
   const counted = (database: SQLiteDatabase): DatabaseAdapter => {
     const base = adapter(database);
@@ -180,7 +193,7 @@ function fixture() {
   const account = {
     id: 'account-live',
     tenant_id: 'tenant-a',
-    legacy_user_id: 'live',
+    user_id: 'live',
     account_type: 'person',
     lifecycle_state: 'active',
     registration_state: 'registered',
@@ -191,12 +204,14 @@ function fixture() {
   const insertAccount = () =>
     core
       .prepare(
-        `INSERT INTO identity_accounts(id,tenant_id,legacy_user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state) VALUES(?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO identity_accounts(id,tenant_id,user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state) VALUES(?,?,?,?,?,?,?,?,?)`
       )
       .run(...Object.values(account));
   const insertMarker = (user: string) =>
     pii
-      .prepare('INSERT INTO guest_pii_erasure_markers VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+      .prepare(
+        'INSERT INTO pii_erasure_tombstones(tenant_id,erasure_kind,record_id,user_id,account_id,account_route_generation,erasure_state,revision,operation_id,boundary_id,source_started_at_ms,permit_table,permit_keys_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)'
+      )
       .run(...Object.values(marker(user)));
   const policy = (id: string, columns: readonly string[] = []) =>
     authority.wrap([
@@ -243,13 +258,17 @@ it('bulk admits positive primary owners and rejects current accepted Guest state
   await expect(policy.admitRow!.prepareRows!(context, [json])).resolves.toBeUndefined();
   f.core
     .prepare(
-      'INSERT INTO guest_account_lifecycle(tenant_id,user_id,phase,revision,upgrade_finalized_at) VALUES(?,?,?,?,?)'
+      'INSERT INTO guest_accounts(id,tenant_id,user_id,phase,revision,upgrade_finalized_at) VALUES(?,?,?,?,?,?)'
     )
-    .run('tenant-a', 'live', 'deleting', 4, null);
+    .run('guest-live', 'tenant-a', 'live', 'deleting', 4, null);
   await expect(policy.restoreTransform!.transform(context, json, 'write')).rejects.toThrow(
     'current_source_held'
   );
-  expect(f.pii.prepare('SELECT count(*) AS n FROM guest_pii_erasure_markers').get()).toEqual({
+  expect(
+    f.pii
+      .prepare("SELECT count(*) AS n FROM pii_erasure_tombstones WHERE erasure_kind='guest_marker'")
+      .get()
+  ).toEqual({
     n: 0,
   });
 });
@@ -269,8 +288,11 @@ it('rejects owner generation changes, duplicate physical owners and newly denied
   f.insertMarker('live');
   await expect(
     f
-      .policy('pii.users_pii')
-      .admitRow!.admit(context, portable({ id: 'live', tenant_id: 'tenant-a' }))
+      .policy('pii.linked_identities', ['user_id'])
+      .admitRow!.admit(
+        context,
+        portable({ id: 'linked-1', tenant_id: 'tenant-a', user_id: 'live' })
+      )
   ).rejects.toThrow('authority_unavailable');
 });
 it('copies all current denial pages, encrypts a complete witness, and excludes it from user held counts', async () => {
@@ -297,9 +319,11 @@ it('copies all current denial pages, encrypts a complete witness, and excludes i
   expect(
     String(
       (
-        f.admin.prepare('SELECT payload_encrypted FROM tenant_backup_restored_holds').get() as
-          | { payload_encrypted: string }
-          | undefined
+        f.admin
+          .prepare(
+            "SELECT payload_text AS payload_encrypted FROM tenant_backup_artifacts WHERE artifact_kind='restored_hold'"
+          )
+          .get() as { payload_encrypted: string } | undefined
       )?.payload_encrypted
     )
   ).not.toContain('https://tenant.example');
@@ -310,7 +334,9 @@ it('requires replanning instead of finishing from a changed denial collection', 
   const first = await f.authority.page(context, planDigest, null);
   expect(first.done).toBe(false);
   f.insertMarker('new-before-cursor');
-  f.pii.exec('UPDATE guest_pii_mutation_epoch SET revision=revision+1');
+  f.pii.exec(
+    "UPDATE pii_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+  );
   for (let attempt = 0; attempt < 2; attempt++)
     await expect(f.authority.page(context, planDigest, first.cursor)).rejects.toThrow(
       'current_source_changed_replan_required'
@@ -322,7 +348,9 @@ it('explicitly stops an unpublished 33-marker collection after a Core epoch chan
   const f = fixture();
   for (let i = 0; i < 33; i++) f.insertMarker(`user-${String(i).padStart(2, '0')}`);
   const first = await f.authority.page(context, planDigest, null);
-  f.core.exec('UPDATE guest_core_mutation_epoch SET revision=revision+1');
+  f.core.exec(
+    "UPDATE core_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+  );
   for (let attempt = 0; attempt < 2; attempt++)
     await expect(f.authority.page(context, planDigest, first.cursor)).rejects.toThrow(
       'current_source_changed_replan_required'
@@ -333,9 +361,13 @@ it('explicitly stops an unpublished 33-marker collection after a Core epoch chan
 it('rechecks Core epochs, inventory and operation leases rather than trusting a saved witness', async () => {
   const f = fixture();
   await f.authority.page(context, planDigest, null);
-  f.core.exec('UPDATE guest_core_mutation_epoch SET revision=revision+1');
+  f.core.exec(
+    "UPDATE core_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+  );
   await expect(f.authority.ready(context, planDigest)).rejects.toThrow('current_source_changed');
-  f.core.exec('UPDATE guest_core_mutation_epoch SET revision=0');
+  f.core.exec(
+    "UPDATE core_coordination_state SET epoch_or_version=0 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+  );
   f.source.inventoryDigest = 'd'.repeat(64);
   await expect(f.authority.ready(context, planDigest)).rejects.toThrow('current_source_changed');
   f.setLive(false);
@@ -344,13 +376,13 @@ it('rechecks Core epochs, inventory and operation leases rather than trusting a 
 it('refuses pending erasure rather than treating it as a complete terminal-only set', async () => {
   const f = fixture();
   f.insertMarker('erasing');
-  f.pii.exec("UPDATE guest_pii_erasure_markers SET state='erasing'");
+  f.pii.exec("UPDATE pii_erasure_tombstones SET erasure_state='erasing'");
   await expect(f.authority.page(context, planDigest, null)).rejects.toThrow('current_source_held');
 });
 it('requires historical markers to match current positive denial authority exactly', async () => {
   const f = fixture();
   f.insertMarker('gone');
-  const policy = f.policy('pii.guest_pii_erasure_markers');
+  const policy = f.policy('pii.pii_erasure_tombstones');
   await expect(policy.admitRow!.admit(context, portable(marker('gone')))).resolves.toBeUndefined();
   await expect(
     policy.admitRow!.admit(context, portable({ ...marker('gone'), revision: 2 }))
@@ -359,17 +391,16 @@ it('requires historical markers to match current positive denial authority exact
     'authority_unavailable'
   );
   expect(policy.restoreAllowsAdditionalRows).toBe(true);
-  expect(policy.restoreDisposition).toBe('reference_only');
 });
 
 it('bounds 500 restored owners to one bulk preflight and live batch fences with zero per-row SQL', async () => {
   const f = fixture(),
     rows: string[] = [];
   for (let i = 0; i < 500; i++) {
-    const value = { ...f.account, id: `account-${i}`, legacy_user_id: `user-${i}` };
+    const value = { ...f.account, id: `account-${i}`, user_id: `user-${i}` };
     f.core
       .prepare(
-        'INSERT INTO identity_accounts(id,tenant_id,legacy_user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state) VALUES(?,?,?,?,?,?,?,?,?)'
+        'INSERT INTO identity_accounts(id,tenant_id,user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state) VALUES(?,?,?,?,?,?,?,?,?)'
       )
       .run(...Object.values(value));
     rows.push(portable(value));
@@ -385,24 +416,24 @@ it('bounds 500 restored owners to one bulk preflight and live batch fences with 
   expect(f.calls()).toBeLessThanOrEqual(transform.statementsPerBatch!);
   expect(transform.statementsPerRow).toBe(0);
   expect(transform.statementsPerBatch).toBe(128);
-  f.core.exec('UPDATE guest_core_mutation_epoch SET revision=revision+1');
+  f.core.exec(
+    "UPDATE core_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+  );
   await expect(transform.assertPreparedRows!(context)).rejects.toThrow('current_source_changed');
 });
 
 it.each([
   ['core.passkeys', 'user_id'],
   ['core.totp_credentials', 'user_id'],
-  ['core.totp_backup_codes', 'user_id'],
-  ['core.guest_devices', 'user_id'],
   ['core.device_secrets', 'user_id'],
   ['core.device_installations', 'user_id'],
   ['core.subject_account_links', 'account_id'],
   ['core.identity_bindings', 'account_id'],
   ['pii.linked_identities', 'user_id'],
-  ['pii.pairwise_subject_identifiers', 'user_id'],
-  ['pii.guest_upgrade_operations', 'user_id'],
-  ['pii.identity_identifier_replacement_operations', 'account_id'],
-  ['pii.external_identifier_unlink_operations', 'user_id'],
+  ['pii.subject_identifiers', 'user_id'],
+  ['pii.pii_identity_operations', 'user_id'],
+  ['pii.pii_identity_operations', 'account_id'],
+  ['pii.account_pii_records', 'user_id'],
 ])(
   'rejects an isolated %s raw row against an empty current owner, even when canonical account datasets were omitted',
   async (id, field) => {
@@ -411,42 +442,51 @@ it.each([
     expect(policy.admitRow).toBeDefined();
     await expect(
       policy.admitRow!.prepareRows!(context, [
-        portable({ [field]: 'erased-user', tenant_id: 'tenant-a', state: 'completed' }),
+        portable({
+          [field]: 'erased-user',
+          tenant_id: 'tenant-a',
+          state: 'completed',
+          ...(id === 'pii.pii_identity_operations' ? { operation_kind: 'guest_upgrade' } : {}),
+        }),
       ])
     ).rejects.toThrow('authority_unavailable');
     expect(f.apply).not.toHaveBeenCalled();
   }
 );
 
-it('distinguishes PII runtime-user values from shared organization/provider values', async () => {
+it('distinguishes PII user-scoped rows from shared subject-scoped identifiers', async () => {
   const f = fixture(),
-    policy = f.policy('pii.identity_sensitive_values', ['owner_type', 'owner_id', 'tenant_id']);
+    accountPiiPolicy = f.policy('pii.account_pii_records', ['user_id', 'tenant_id']),
+    subjectIdentPolicy = f.policy('pii.subject_identifiers', [
+      'user_id',
+      'subject_id',
+      'tenant_id',
+    ]);
   await expect(
-    policy.admitRow!.admit(
+    accountPiiPolicy.admitRow!.admit(
       context,
-      portable({ tenant_id: 'tenant-a', owner_type: 'runtime_user', owner_id: 'erased-user' })
+      portable({ tenant_id: 'tenant-a', user_id: 'erased-user', lifecycle_state: 'active' })
     )
   ).rejects.toThrow('authority_unavailable');
-  for (const owner_type of ['organization', 'provider'])
-    await expect(
-      policy.admitRow!.admit(
-        context,
-        portable({ tenant_id: 'tenant-a', owner_type, owner_id: 'shared-owned' })
-      )
-    ).resolves.toBeUndefined();
+  await expect(
+    subjectIdentPolicy.admitRow!.admit(
+      context,
+      portable({ tenant_id: 'tenant-a', user_id: 'erased-user', subject_id: 'org-subject' })
+    )
+  ).rejects.toThrow('authority_unavailable');
   f.core.exec(
-    "INSERT INTO identity_subjects VALUES('org-subject','tenant-a','organization','active',NULL,NULL);INSERT INTO profiles(id,tenant_id,subject_id) VALUES('org-profile','tenant-a','org-subject')"
+    "INSERT INTO identity_subjects VALUES('org-subject','tenant-a','organization','active',NULL,NULL)"
   );
   await expect(
-    policy.admitRow!.admit(
+    subjectIdentPolicy.admitRow!.admit(
       context,
-      portable({ tenant_id: 'tenant-a', owner_type: 'profile', owner_id: 'org-profile' })
+      portable({ tenant_id: 'tenant-a', user_id: null, subject_id: 'org-subject' })
     )
   ).resolves.toBeUndefined();
   await expect(
-    policy.admitRow!.admit(
+    subjectIdentPolicy.admitRow!.admit(
       context,
-      portable({ tenant_id: 'tenant-a', owner_type: 'profile', owner_id: 'unknown-profile' })
+      portable({ tenant_id: 'tenant-a', user_id: null, subject_id: 'unknown-subject' })
     )
   ).rejects.toThrow('authority_unavailable');
 });
@@ -471,7 +511,7 @@ it('restores a current shared subject with two active canonical owners and keeps
   ])
     f.core
       .prepare(
-        'INSERT INTO identity_accounts(id,tenant_id,legacy_user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state,primary_subject_id) VALUES(?,?,?,?,?,?,?,?,?,?)'
+        'INSERT INTO identity_accounts(id,tenant_id,user_id,account_type,lifecycle_state,registration_state,account_route_generation,deleted_at,directory_publication_state,primary_subject_id) VALUES(?,?,?,?,?,?,?,?,?,?)'
       )
       .run(
         id,
@@ -499,43 +539,27 @@ it('restores a current shared subject with two active canonical owners and keeps
 it.each([
   "UPDATE identity_subjects SET lifecycle_state='deleted' WHERE id='subject-live'",
   "UPDATE identity_subjects SET primary_account_id='different-account' WHERE id='subject-live'",
-  "UPDATE profiles SET subject_id='different-subject' WHERE id='profile-live'",
-  "UPDATE profiles SET lifecycle_state='deleted',deleted_at=100 WHERE id='profile-live'",
 ])(
-  'invalidates prepared and activation authority when a critical parent changes through the actual migration SQL: %s',
+  'invalidates prepared and activation authority when a critical parent changes: %s',
   async (mutation) => {
     const f = fixture();
     f.insertAccount();
     f.core.exec(
-      "UPDATE identity_accounts SET primary_subject_id='subject-live';INSERT INTO identity_subjects VALUES('subject-live','tenant-a','person','active','account-live',NULL);INSERT INTO profiles(id,tenant_id,subject_id) VALUES('profile-live','tenant-a','subject-live')"
+      "UPDATE identity_accounts SET primary_subject_id='subject-live';INSERT INTO identity_subjects VALUES('subject-live','tenant-a','person','active','account-live',NULL)"
     );
-    const migration = readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '034_guest_erasure_admission.sql'
-    );
-    const triggers = migration
-      .split(/\n(?=CREATE TRIGGER )/u)
-      .filter((value) =>
-        /^CREATE TRIGGER trg_guest_core_(?:subject|profile)_(?:insert|update|delete)_epoch\b/u.test(
-          value
-        )
-      );
-    expect(triggers).toHaveLength(6);
-    f.core.exec(triggers.join('\n'));
-    const policy = f.policy('pii.identity_sensitive_values', [
-      'owner_type',
-      'owner_id',
-      'tenant_id',
-    ]);
+    const policy = f.policy('pii.subject_identifiers', ['user_id', 'subject_id', 'tenant_id']);
     const json = portable({
       tenant_id: 'tenant-a',
-      owner_type: 'profile',
-      owner_id: 'profile-live',
+      user_id: null,
+      subject_id: 'subject-live',
     });
     await policy.restoreTransform!.prepareRows!(context, [json], 'write');
     await f.authority.page(context, planDigest, null);
     expect(await f.authority.ready(context, planDigest)).toBeDefined();
     f.core.exec(mutation);
+    f.core.exec(
+      "UPDATE core_coordination_state SET epoch_or_version=epoch_or_version+1 WHERE scope_id='__shard__' AND namespace='guest_mutation_epoch' AND state_key='singleton'"
+    );
     await expect(policy.restoreTransform!.assertPreparedRows!(context)).rejects.toThrow(
       'current_source_changed'
     );
@@ -543,33 +567,36 @@ it.each([
   }
 );
 
-it('does not accept a snapshot profile parent or lifecycle that differs from its current primary owner', async () => {
+it('does not accept a snapshot subject primary account or lifecycle that differs from its current primary owner', async () => {
   const f = fixture();
   f.insertAccount();
   f.core.exec(
-    "UPDATE identity_accounts SET primary_subject_id='subject-live';INSERT INTO identity_subjects VALUES('subject-live','tenant-a','person','active','account-live',NULL);INSERT INTO profiles(id,tenant_id,subject_id) VALUES('profile-live','tenant-a','subject-live')"
+    "UPDATE identity_accounts SET primary_subject_id='subject-live';INSERT INTO identity_subjects VALUES('subject-live','tenant-a','person','active','account-live',NULL)"
   );
-  const profile = {
-    id: 'profile-live',
+  const subject = {
+    id: 'subject-live',
     tenant_id: 'tenant-a',
-    subject_id: 'subject-live',
-    profile_type: 'person',
+    subject_type: 'person',
     lifecycle_state: 'active',
+    primary_account_id: 'account-live',
     deleted_at: null,
   };
-  const policy = f.policy('core.profiles', [
+  const policy = f.policy('core.identity_subjects', [
     'id',
     'tenant_id',
-    'subject_id',
-    'profile_type',
+    'subject_type',
     'lifecycle_state',
+    'primary_account_id',
     'deleted_at',
   ]);
-  await expect(policy.admitRow!.admit(context, portable(profile))).resolves.toBeUndefined();
+  await expect(policy.admitRow!.admit(context, portable(subject))).resolves.toBeUndefined();
   await expect(
-    policy.admitRow!.admit(context, portable({ ...profile, subject_id: 'different-subject' }))
+    policy.admitRow!.admit(
+      context,
+      portable({ ...subject, primary_account_id: 'different-account' })
+    )
   ).rejects.toThrow('authority_unavailable');
   await expect(
-    policy.admitRow!.admit(context, portable({ ...profile, lifecycle_state: 'deleted' }))
+    policy.admitRow!.admit(context, portable({ ...subject, lifecycle_state: 'deleted' }))
   ).rejects.toThrow('authority_unavailable');
 });

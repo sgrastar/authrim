@@ -508,13 +508,19 @@ export async function runQueueRow(
         throw new Error('matrix_ingest_plaintext_body_sent');
     }
     if (
-      storage.db.prepare('SELECT COUNT(*) AS n FROM event_log').get()?.n !== 0 ||
+      storage.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n !== 0 ||
       ledger
         .ofKind('d1.execute')
-        .some((event) => /INSERT INTO (?:event_log|pii_log)\b/i.test(event.target))
+        .some((event) =>
+          /INSERT INTO (?:event_log|core_audit_events|pii_log|pii_audit_events)\b/i.test(event.target)
+        )
     )
       throw new Error('matrix_ingest_legacy_primary_write');
-    if (storage.adminDb.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n !== 0)
+    if (
+      storage.adminDb
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.n !== 0
+    )
       throw new Error('matrix_pipeline_query_body_written_to_database');
   }
   void options;
@@ -663,7 +669,8 @@ export async function buildQueueObservation(
         }
         if (
           entry.kind === 'd1.execute' &&
-          entry.target.includes('INSERT INTO pii_log') &&
+          (entry.target.includes('INSERT INTO pii_log') ||
+            entry.target.includes('INSERT INTO pii_audit_events')) &&
           entry.detail
         ) {
           const params = (entry.detail as { params?: unknown[] }).params ?? [];

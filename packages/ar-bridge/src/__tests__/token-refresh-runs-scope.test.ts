@@ -25,27 +25,72 @@ import { listTokenRefreshRuns } from '../services/token-refresh';
 function database() {
   const db = new DatabaseSync(':memory:');
   db.exec(`
-    CREATE TABLE admin_external_token_refresh_runs (
-      id TEXT PRIMARY KEY, trigger_type TEXT NOT NULL, status TEXT NOT NULL,
-      requested_tenant_id TEXT, actor_type TEXT, actor_id TEXT, config_json TEXT NOT NULL,
-      selected_tenants_count INTEGER NOT NULL DEFAULT 0, processed_tenants INTEGER NOT NULL DEFAULT 0,
-      failed_tenants INTEGER NOT NULL DEFAULT 0, tokens_refreshed INTEGER NOT NULL DEFAULT 0,
-      cursor_before TEXT, cursor_after TEXT, detail_object_catalog_id TEXT, error_message TEXT,
-      started_at INTEGER NOT NULL, completed_at INTEGER);
-    CREATE TABLE admin_external_token_refresh_tenant_runs (
-      run_id TEXT NOT NULL, tenant_id TEXT NOT NULL, status TEXT NOT NULL,
-      tokens_refreshed INTEGER NOT NULL DEFAULT 0, error_message TEXT,
-      started_at INTEGER NOT NULL, completed_at INTEGER NOT NULL, PRIMARY KEY (run_id, tenant_id));
-    INSERT INTO admin_external_token_refresh_runs VALUES
-      ('scheduled', 'scheduled', 'partial_failure', NULL, NULL, NULL, '{"secret":"shared"}',
-       3, 3, 1, 12, 'tenant-a', 'tenant-z', 'detail-1', NULL, 100, 200),
-      ('manual-a', 'manual_tenant', 'completed', 'tenant-a', 'admin', 'u1', '{"secret":"shared"}',
-       1, 1, 0, 4, NULL, NULL, 'detail-2', NULL, 300, 400),
-      ('manual-b', 'manual_tenant', 'completed', 'tenant-b', 'admin', 'u2', '{"secret":"shared"}',
-       1, 1, 0, 9, NULL, NULL, NULL, NULL, 500, 600);
-    INSERT INTO admin_external_token_refresh_tenant_runs VALUES
-      ('scheduled', 'tenant-a', 'completed', 5, NULL, 100, 150),
-      ('scheduled', 'tenant-b', 'failed', 7, 'boom', 100, 160);
+    CREATE TABLE admin_jobs (
+      id TEXT PRIMARY KEY NOT NULL,
+      tenant_id TEXT NOT NULL DEFAULT 'platform',
+      tenant_key TEXT,
+      environment_id TEXT,
+      job_type TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      current_step TEXT,
+      active_job_key TEXT,
+      scope_key TEXT,
+      control_operation_id TEXT,
+      idempotency_key TEXT,
+      request_hash TEXT,
+      progress TEXT,
+      config TEXT,
+      cursor_json TEXT,
+      steps_json TEXT,
+      result TEXT,
+      input_object_key TEXT,
+      result_object_key TEXT,
+      object_catalog_id TEXT,
+      error_code TEXT,
+      error_message TEXT,
+      attempt_count INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 3,
+      next_run_at INTEGER,
+      estimated_completion INTEGER,
+      lease_owner TEXT,
+      lease_expires_at INTEGER,
+      fencing_token INTEGER NOT NULL DEFAULT 0,
+      purge_state TEXT NOT NULL DEFAULT 'none',
+      created_by TEXT NOT NULL DEFAULT 'system',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      started_at INTEGER,
+      completed_at INTEGER,
+      expires_at INTEGER,
+      dead_lettered_at INTEGER
+    );
+    INSERT INTO admin_jobs (
+      id, tenant_id, tenant_key, job_type, status, current_step, config, cursor_json,
+      result, object_catalog_id, error_message, created_at, updated_at, started_at, completed_at
+    ) VALUES
+      ('scheduled', 'platform', NULL, 'external_token_refresh_run', 'partial_failure', 'scheduled',
+       '{"secret":"shared"}',
+       '{"actorType":null,"actorId":null,"cursorBefore":"tenant-a","cursorAfter":"tenant-z"}',
+       '{"selectedTenantsCount":3,"processedTenants":3,"failedTenants":1,"tokensRefreshed":12}',
+       'detail-1', NULL, 100, 200, 100, 200),
+      ('manual-a', 'tenant-a', 'tenant-a', 'external_token_refresh_run', 'completed', 'manual_tenant',
+       '{"secret":"shared"}',
+       '{"actorType":"admin","actorId":"u1","cursorBefore":null,"cursorAfter":null}',
+       '{"selectedTenantsCount":1,"processedTenants":1,"failedTenants":0,"tokensRefreshed":4}',
+       'detail-2', NULL, 300, 400, 300, 400),
+      ('manual-b', 'tenant-b', 'tenant-b', 'external_token_refresh_run', 'completed', 'manual_tenant',
+       '{"secret":"shared"}',
+       '{"actorType":"admin","actorId":"u2","cursorBefore":null,"cursorAfter":null}',
+       '{"selectedTenantsCount":1,"processedTenants":1,"failedTenants":0,"tokensRefreshed":9}',
+       NULL, NULL, 500, 600, 500, 600);
+    INSERT INTO admin_jobs (
+      id, tenant_id, job_type, status, scope_key, control_operation_id, result, error_message,
+      created_at, updated_at, started_at, completed_at
+    ) VALUES
+      ('scheduled:tenant-a', 'tenant-a', 'external_token_refresh_tenant_run', 'completed',
+       'scheduled:tenant-a', 'scheduled', '{"tokensRefreshed":5}', NULL, 100, 150, 100, 150),
+      ('scheduled:tenant-b', 'tenant-b', 'external_token_refresh_tenant_run', 'failed',
+       'scheduled:tenant-b', 'scheduled', '{"tokensRefreshed":7}', 'boom', 100, 160, 100, 160);
   `);
   holder.adapter = {
     async query(sql: string, params: unknown[] = []) {

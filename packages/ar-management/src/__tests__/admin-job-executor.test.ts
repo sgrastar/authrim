@@ -546,12 +546,7 @@ describe('generic admin job executor', () => {
           policy: 'deletion_before_purge',
           tables: {
             core: ['identity_accounts'],
-            pii: [
-              'identity_sensitive_values',
-              'subject_identifiers',
-              'pairwise_subject_identifiers',
-              'audit_log_pii',
-            ],
+            pii: ['account_pii_records', 'subject_identifiers', 'linked_identities'],
           },
           reason: 'tenant deletion pre-purge backup',
         }),
@@ -594,7 +589,7 @@ describe('generic admin job executor', () => {
       ['tenant-a', 50001]
     );
     expect(mockTenantPiiAdapter.query).toHaveBeenCalledWith(
-      'SELECT * FROM identity_sensitive_values WHERE tenant_id = ? LIMIT ?',
+      'SELECT * FROM account_pii_records WHERE tenant_id = ? LIMIT ?',
       ['tenant-a', 50001]
     );
     expect(mockTenantPiiAdapter.query).toHaveBeenCalledWith(
@@ -602,13 +597,7 @@ describe('generic admin job executor', () => {
       ['tenant-a', 50001]
     );
     expect(mockTenantPiiAdapter.query).toHaveBeenCalledWith(
-      `SELECT scoped.* FROM pairwise_subject_identifiers AS scoped
-           INNER JOIN users_pii AS tenant_parent ON tenant_parent.id = scoped.user_id
-           WHERE scoped.tenant_id = ? AND tenant_parent.tenant_id = ? LIMIT ?`,
-      ['tenant-a', 'tenant-a', 50001]
-    );
-    expect(mockTenantPiiAdapter.query).toHaveBeenCalledWith(
-      'SELECT * FROM audit_log_pii WHERE tenant_id = ? LIMIT ?',
+      'SELECT * FROM linked_identities WHERE tenant_id = ? LIMIT ?',
       ['tenant-a', 50001]
     );
     expect(put).toHaveBeenCalledWith(
@@ -617,7 +606,7 @@ describe('generic admin job executor', () => {
       expect.any(Object)
     );
     expect(put).toHaveBeenCalledWith(
-      'exports/tenant-a/tenant-backup/job-backup/pii/pii-0/identity_sensitive_values.jsonl',
+      'exports/tenant-a/tenant-backup/job-backup/pii/pii-0/account_pii_records.jsonl',
       expect.any(String),
       expect.any(Object)
     );
@@ -630,8 +619,8 @@ describe('generic admin job executor', () => {
     const resultJson = (finalUpdate?.[1] as unknown[])[2] as string;
     expect(JSON.parse(resultJson)).toMatchObject({
       summary: {
-        total_tables: 5,
-        total_rows: 5,
+        total_tables: 4,
+        total_rows: 4,
         policy: 'deletion_before_purge',
         consistency: 'maintenance_read_only',
       },
@@ -640,14 +629,9 @@ describe('generic admin job executor', () => {
       },
       table_artifacts: [
         expect.objectContaining({ plane: 'core', table: 'identity_accounts', row_count: 1 }),
-        expect.objectContaining({ plane: 'pii', table: 'identity_sensitive_values', row_count: 1 }),
+        expect.objectContaining({ plane: 'pii', table: 'account_pii_records', row_count: 1 }),
         expect.objectContaining({ plane: 'pii', table: 'subject_identifiers', row_count: 1 }),
-        expect.objectContaining({
-          plane: 'pii',
-          table: 'pairwise_subject_identifiers',
-          row_count: 1,
-        }),
-        expect.objectContaining({ plane: 'pii', table: 'audit_log_pii', row_count: 1 }),
+        expect.objectContaining({ plane: 'pii', table: 'linked_identities', row_count: 1 }),
       ],
     });
   });
@@ -1119,7 +1103,7 @@ describe('generic admin job executor', () => {
     expect(statements[0].sql).toContain('SET lifecycle_state = ?');
     // An account being deleted, or deleted, is never set otherwise.
     expect(statements[0].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
-    expect(statements[0].sql).toContain("'$.lifecycle_operation_id', ? || legacy_user_id");
+    expect(statements[0].sql).toContain("'$.lifecycle_operation_id', ? || user_id");
     expect(statements[0].params).toEqual(
       expect.arrayContaining(['suspended', 1000, 'bulk-job:job-1:', 'tenant-a', 'user-1'])
     );
@@ -1318,7 +1302,7 @@ describe('generic admin job executor', () => {
     ]);
     mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }]);
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT legacy_user_id AS id') ? [{ id: 'user-1', version: 1000 }] : []
+      sql.includes('SELECT user_id AS id') ? [{ id: 'user-1', version: 1000 }] : []
     );
     mockAdapter.queryOne.mockResolvedValue({ count: 1 });
     mockTransition.mockResolvedValue({ lifecycle: 'active' });
@@ -1392,7 +1376,7 @@ describe('generic admin job executor', () => {
     // Both accounts take it; user-2's authentication state holds a newer transition, so its
     // sign-in stays refused (activating it again settles it) and it counts as failed.
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT legacy_user_id AS id')
+      sql.includes('SELECT user_id AS id')
         ? [
             { id: 'user-1', version: 1_800_000_000_123 },
             { id: 'user-2', version: 1_800_000_000_123 },
@@ -1541,7 +1525,7 @@ describe('generic admin job executor', () => {
     // The account took this job's activation in an earlier attempt, at version 5000 (a job made
     // before versions were stored), and no longer matches the filter.
     mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT legacy_user_id AS id') ? [{ id: 'user-1', version: 5000 }] : []
+      sql.includes('SELECT user_id AS id') ? [{ id: 'user-1', version: 5000 }] : []
     );
     mockTransition.mockResolvedValue({ lifecycle: 'active' });
 

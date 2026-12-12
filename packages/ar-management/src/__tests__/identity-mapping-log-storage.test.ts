@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { IdentityMappingControlPlaneRepository } from '../identity-mapping-control-plane';
@@ -12,25 +11,6 @@ afterEach(() => {
 async function fixture(mode: 'scheduled' | 'pipeline') {
   const f = await logProducerFixture(mode, { separateAdmin: true });
   close.push(f.close);
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '015_end_user_groups.sql'
-    )
-  );
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '017_service_group_scim_membership_inputs.sql'
-    )
-  );
-  // The delegation guard reads relationships.from_relation (ReBAC usersets, 020).
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '020_relationship_userset_relation.sql'
-    )
-  );
   f.db
     .exec(`INSERT INTO identity_subjects(id,tenant_id,subject_type,lifecycle_state,created_at,updated_at) VALUES('subject','tenant-a','person','active',1,1);
  INSERT INTO "groups"(id,tenant_id,group_key,display_name,lifecycle_state,created_at,updated_at) VALUES('group','tenant-a','group','Group','active',1,1);`);
@@ -49,11 +29,11 @@ async function fixture(mode: 'scheduled' | 'pipeline') {
       const subjectId =
         id.subjectId ??
         (
-          await shard.adapter.queryOne<{ legacy_user_id: string }>(
-            'SELECT legacy_user_id FROM identity_accounts WHERE id=?',
+          await shard.adapter.queryOne<{ user_id: string }>(
+            'SELECT user_id FROM identity_accounts WHERE id=?',
             [id.accountId]
           )
-        )?.legacy_user_id;
+        )?.user_id;
       return subjectId
         ? { subjectId, accountId: id.accountId ?? `account:${subjectId}`, account: shard.adapter }
         : null;
@@ -72,7 +52,7 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
   it('resolves an account-only provisioning input to the routable subject and keeps its rule ID', async () => {
     const f = await fixture(mode);
     f.shard
-      .exec(`INSERT INTO identity_accounts(id,tenant_id,account_type,legacy_user_id,created_at,updated_at)
+      .exec(`INSERT INTO identity_accounts(id,tenant_id,account_type,user_id,created_at,updated_at)
       VALUES('account:one','tenant-a','user','routable-user',1,1)`);
     await f.repo.evaluateProvisioningAssignmentRule('tenant-a', f.rule.id, {
       eventType: 'jit',
@@ -96,15 +76,30 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
       f.shard.prepare('SELECT lifecycle_state FROM group_memberships').get()?.lifecycle_state
     ).toBe('active');
     expect(f.db.prepare('SELECT count(*) n FROM group_memberships').get()?.n).toBe(0);
-    expect(f.db.prepare('SELECT count(*) n FROM provisioning_assignment_ownership').get()?.n).toBe(
-      1
-    );
-    expect(f.db.prepare('SELECT count(*) n FROM provisioning_assignment_events').get()?.n).toBe(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT count(*) n FROM role_assignments WHERE scope_type='provisioning_ownership'"
+        )
+        .get()?.n
+    ).toBe(1);
+    expect(
+      f.db
+        .prepare(
+          "SELECT count(*) n FROM core_audit_events WHERE event_category='provisioning_assignment'"
+        )
+        .get()?.n
+    ).toBe(0);
     expect(
       f.adminDb.prepare("SELECT name FROM sqlite_master WHERE name='group_memberships'").get()
     ).toBeUndefined();
-    expect(await f.rows('core.provisioning_assignment_events')).toEqual([
-      expect.objectContaining({ rule_id: f.rule.id, outcome: 'assigned', subject_id: 'subject' }),
+    expect(await f.rows('core.core_audit_events')).toEqual([
+      expect.objectContaining({
+        event_category: 'provisioning_assignment',
+        result: 'assigned',
+        subject_id: 'subject',
+        payload_json: expect.stringContaining(f.rule.id),
+      }),
     ]);
     if (mode === 'pipeline')
       expect(f.adminDb.prepare('SELECT count(*) n FROM log_iceberg_records').get()?.n).toBe(0);
@@ -112,7 +107,7 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
   it('keeps failed business batches and losing rule predicates unpublished', async () => {
     const f = await fixture(mode);
     f.db.exec(
-      "CREATE TRIGGER fail_ownership BEFORE INSERT ON provisioning_assignment_ownership BEGIN SELECT RAISE(ABORT,'ownership failed'); END"
+      "CREATE TRIGGER fail_ownership BEFORE INSERT ON role_assignments WHEN NEW.scope_type='provisioning_ownership' BEGIN SELECT RAISE(ABORT,'ownership failed'); END"
     );
     await expect(
       f.repo.evaluateProvisioningAssignmentRule('tenant-a', f.rule.id, input)
@@ -123,14 +118,14 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
         .prepare("SELECT count(*) n FROM group_memberships WHERE lifecycle_state='active'")
         .get()?.n
     ).toBe(0);
-    expect(await f.rows('core.provisioning_assignment_events')).toHaveLength(0);
+    expect(await f.rows('core.core_audit_events')).toHaveLength(0);
     f.db.exec('DROP TRIGGER fail_ownership');
     const writer = f.env.LOG_ARCHIVE_WRITER!;
     const original = writer.prepareCorePublication.bind(writer);
     vi.spyOn(writer, 'prepareCorePublication').mockImplementationOnce(async (request) => {
       await original(request);
       f.db
-        .prepare("UPDATE provisioning_assignment_rules SET lifecycle_state='retired' WHERE id=?")
+        .prepare("UPDATE role_assignment_rules SET lifecycle_state='retired' WHERE id=?")
         .run(f.rule.id);
     });
     await expect(
@@ -142,7 +137,7 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
         .get()?.n
     ).toBe(0);
     expect(f.shard.prepare('SELECT count(*) n FROM group_memberships').get()?.n).toBe(1);
-    expect(await f.rows('core.provisioning_assignment_events')).toHaveLength(0);
+    expect(await f.rows('core.core_audit_events')).toHaveLength(0);
   });
   it('retains source commit after a dispatch failure and publishes through metadata-only recovery', async () => {
     const f = await fixture(mode);
@@ -156,12 +151,12 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
         .prepare("SELECT count(*) n FROM group_memberships WHERE lifecycle_state='active'")
         .get()?.n
     ).toBe(1);
-    expect(await f.rows('core.provisioning_assignment_events')).toHaveLength(0);
+    expect(await f.rows('core.core_audit_events')).toHaveLength(0);
     const pub = f.db
-      .prepare("SELECT id FROM log_iceberg_core_publications WHERE state='committed'")
+      .prepare("SELECT id FROM core_audit_events WHERE iceberg_state='committed'")
       .get();
     await writer.publishCorePublication({ tenantId: 'tenant-a', publicationId: String(pub?.id) });
-    expect(await f.rows('core.provisioning_assignment_events')).toHaveLength(1);
+    expect(await f.rows('core.core_audit_events')).toHaveLength(1);
   });
   it('records dry runs without granting and commits source-owned revocation with its audit', async () => {
     const f = await fixture(mode);
@@ -174,7 +169,9 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
     const membership = f.shard.prepare('SELECT id FROM group_memberships').get() as
       | { id: string }
       | undefined;
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const signal = {
       sourceType: 'scim',
       sourceId: 'source',
@@ -191,20 +188,39 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
       f.shard.prepare('SELECT lifecycle_state FROM group_memberships').get()?.lifecycle_state
     ).toBe('revoked');
     expect(
-      f.db.prepare('SELECT subject_id FROM external_lifecycle_signal_decisions').get()?.subject_id
+      f.db
+        .prepare(
+          "SELECT subject_id FROM external_lifecycle_signals WHERE record_kind='signal_event'"
+        )
+        .get()?.subject_id
     ).toBe('subject');
     expect(
-      f.db.prepare('SELECT processing_state FROM external_lifecycle_signal_events').get()
-        ?.processing_state
+      f.db
+        .prepare(
+          "SELECT processing_state FROM external_lifecycle_signals WHERE record_kind='signal_event'"
+        )
+        .get()?.processing_state
     ).toBe('processed');
-    expect(f.db.prepare('SELECT count(*) n FROM provisioning_revocation_events').get()?.n).toBe(0);
-    expect(await f.rows('core.provisioning_revocation_events')).toEqual([
-      expect.objectContaining({ decision: 'revoke', target_id: membership?.id }),
-    ]);
+    expect(
+      f.db
+        .prepare(
+          "SELECT count(*) n FROM core_audit_events WHERE event_category='provisioning_revocation'"
+        )
+        .get()?.n
+    ).toBe(0);
+    expect(
+      (await f.rows('core.core_audit_events')).filter(
+        (r) => r.event_category === 'provisioning_revocation'
+      )
+    ).toEqual([expect.objectContaining({ result: 'revoke', resource_id: membership?.id })]);
     await expect(f.repo.recordExternalLifecycleSignal('tenant-a', signal)).resolves.toMatchObject({
       idempotent: true,
     });
-    expect(await f.rows('core.provisioning_revocation_events')).toHaveLength(1);
+    expect(
+      (await f.rows('core.core_audit_events')).filter(
+        (r) => r.event_category === 'provisioning_revocation'
+      )
+    ).toHaveLength(1);
   });
   it('refuses an ownership change made while the log body is prepared', async () => {
     const f = await fixture(mode);
@@ -212,13 +228,15 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
     const membership = f.shard.prepare('SELECT id FROM group_memberships').get() as
       | { id: string }
       | undefined;
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const writer = f.env.LOG_ARCHIVE_WRITER!,
       original = writer.prepareCorePublication.bind(writer);
     vi.spyOn(writer, 'prepareCorePublication').mockImplementationOnce(async (request) => {
       await original(request);
       f.db.exec(
-        "UPDATE provisioning_assignment_ownership SET ownership_policy='manual',updated_at=updated_at+1"
+        "UPDATE role_assignments SET ownership_policy='manual',updated_at=updated_at+1 WHERE scope_type='provisioning_ownership'"
       );
     });
     await expect(
@@ -236,10 +254,18 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
     expect(
       f.shard.prepare('SELECT lifecycle_state FROM group_memberships').get()?.lifecycle_state
     ).toBe('active');
-    expect(f.db.prepare('SELECT count(*) n FROM external_lifecycle_signal_events').get()?.n).toBe(
-      0
-    );
-    expect(await f.rows('core.provisioning_revocation_events')).toHaveLength(0);
+    expect(
+      f.db
+        .prepare(
+          "SELECT count(*) n FROM external_lifecycle_signals WHERE record_kind='signal_event'"
+        )
+        .get()?.n
+    ).toBe(0);
+    expect(
+      (await f.rows('core.core_audit_events')).filter(
+        (r) => r.event_category === 'provisioning_revocation'
+      )
+    ).toHaveLength(0);
   });
   it('commits Admin key mutations and encrypted audit in the same actual SQL batch', async () => {
     const f = await fixture(mode);
@@ -250,8 +276,14 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
       backendType: 'external_kms',
       materialRef: 'kms://test/key',
     });
-    expect(f.adminDb.prepare('SELECT count(*) n FROM key_registries').get()?.n).toBe(1);
-    expect(f.adminDb.prepare('SELECT count(*) n FROM key_access_events').get()?.n).toBe(0);
+    expect(
+      f.adminDb
+        .prepare("SELECT count(*) n FROM secret_key_vault WHERE vault_domain='key_registry'")
+        .get()?.n
+    ).toBe(1);
+    expect(
+      f.adminDb.prepare("SELECT name FROM sqlite_master WHERE name='key_access_events'").get()
+    ).toBeUndefined();
     expect(await f.rows('admin.key_access_events')).toEqual([
       expect.objectContaining({ key_registry_id: created.id, access_type: 'registry.create' }),
     ]);
@@ -268,7 +300,11 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
         materialRef: 'kms://test/key2',
       })
     ).rejects.toThrow('missing_table');
-    expect(f.adminDb.prepare('SELECT count(*) n FROM key_registries').get()?.n).toBe(1);
+    expect(
+      f.adminDb
+        .prepare("SELECT count(*) n FROM secret_key_vault WHERE vault_domain='key_registry'")
+        .get()?.n
+    ).toBe(1);
     expect(await f.rows('admin.key_access_events')).toHaveLength(1);
   });
 });

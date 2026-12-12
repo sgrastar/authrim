@@ -120,7 +120,7 @@ async function listTombstonesForScope(
   const now = Date.now();
 
   // Build query
-  const conditions: string[] = [];
+  const conditions: string[] = ["erasure_kind = 'tombstone'"];
   const params: unknown[] = [];
 
   if (tenantId) {
@@ -145,14 +145,14 @@ async function listTombstonesForScope(
 
   try {
     // Count total
-    const countSql = `SELECT COUNT(*) as count FROM users_pii_tombstone ${whereClause}`;
+    const countSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${whereClause}`;
     const countResults = await Promise.all(
       adapters.map((adapter) => adapter.queryOne<{ count: number }>(countSql, params))
     );
     const total = countResults.reduce((sum, row) => sum + (row?.count ?? 0), 0);
 
     // Get items
-    const dataSql = `SELECT * FROM users_pii_tombstone ${whereClause} ORDER BY deleted_at DESC LIMIT ? OFFSET ?`;
+    const dataSql = `SELECT record_id AS id, tenant_id, email_blind_index, deleted_at, deleted_by, deletion_reason, retention_until, deletion_metadata_json AS deletion_metadata, created_at, updated_at FROM pii_erasure_tombstones ${whereClause} ORDER BY deleted_at DESC LIMIT ? OFFSET ?`;
     const shardRows = await Promise.all(
       adapters.map((adapter) =>
         adapter.query<TombstoneRecord>(dataSql, [...params, limit + offset, 0])
@@ -206,7 +206,7 @@ async function listTombstonesForScope(
         hasNext: false,
         hasPrev: false,
       },
-      note: 'users_pii_tombstone table may not exist yet. Run migrations first.',
+      note: 'pii_erasure_tombstones table may not exist yet. Run migrations first.',
     });
   }
 }
@@ -255,7 +255,7 @@ async function getTombstoneForScope(
       await Promise.all(
         adapters.map((adapter) =>
           adapter.queryOne<TombstoneRecord>(
-            'SELECT * FROM users_pii_tombstone WHERE id = ? AND tenant_id = ?',
+            "SELECT record_id AS id, tenant_id, email_blind_index, deleted_at, deleted_by, deletion_reason, retention_until, deletion_metadata_json AS deletion_metadata, created_at, updated_at FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND record_id = ? AND tenant_id = ?",
             [id, tenantId]
           )
         )
@@ -330,27 +330,27 @@ async function getTombstoneStatsForScope(
 
   try {
     // Build base WHERE clause
-    const baseCondition = 'WHERE tenant_id = ?';
+    const baseCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ?";
     const baseParams = [tenantId];
 
     // Total count
-    const totalSql = `SELECT COUNT(*) as count FROM users_pii_tombstone ${baseCondition}`;
+    const totalSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${baseCondition}`;
     const totalResults = await Promise.all(
       adapters.map((adapter) => adapter.queryOne<{ count: number }>(totalSql, baseParams))
     );
     const total = totalResults.reduce((sum, row) => sum + (row?.count ?? 0), 0);
 
     // Expired count
-    const expiredCondition = 'WHERE tenant_id = ? AND retention_until < ?';
+    const expiredCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const expiredParams = [tenantId, now];
-    const expiredSql = `SELECT COUNT(*) as count FROM users_pii_tombstone ${expiredCondition}`;
+    const expiredSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${expiredCondition}`;
     const expiredResults = await Promise.all(
       adapters.map((adapter) => adapter.queryOne<{ count: number }>(expiredSql, expiredParams))
     );
     const expired = expiredResults.reduce((sum, row) => sum + (row?.count ?? 0), 0);
 
     // By reason
-    const byReasonSql = `SELECT deletion_reason, COUNT(*) as count FROM users_pii_tombstone ${baseCondition} GROUP BY deletion_reason`;
+    const byReasonSql = `SELECT deletion_reason, COUNT(*) as count FROM pii_erasure_tombstones ${baseCondition} GROUP BY deletion_reason`;
     const byReasonResult = (
       await Promise.all(
         adapters.map((adapter) =>
@@ -369,9 +369,9 @@ async function getTombstoneStatsForScope(
 
     // Recent deletions (last 30 days)
     const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
-    const recentCondition = 'WHERE tenant_id = ? AND deleted_at >= ?';
+    const recentCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND deleted_at >= ?";
     const recentParams = [tenantId, thirtyDaysAgo];
-    const recentSql = `SELECT COUNT(*) as count FROM users_pii_tombstone ${recentCondition}`;
+    const recentSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${recentCondition}`;
     const recentResults = await Promise.all(
       adapters.map((adapter) => adapter.queryOne<{ count: number }>(recentSql, recentParams))
     );
@@ -395,7 +395,7 @@ async function getTombstoneStatsForScope(
       recentDeletions: 0,
       byReason: {},
       byTenant: null,
-      note: 'users_pii_tombstone table may not exist yet. Run migrations first.',
+      note: 'pii_erasure_tombstones table may not exist yet. Run migrations first.',
     });
   }
 }
@@ -448,9 +448,9 @@ async function cleanupTombstonesForScope(
 
   try {
     // Count expired tombstones
-    const countCondition = 'WHERE tenant_id = ? AND retention_until < ?';
+    const countCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const countParams = [tenantId, now];
-    const countSql = `SELECT COUNT(*) as count FROM users_pii_tombstone ${countCondition}`;
+    const countSql = `SELECT COUNT(*) as count FROM pii_erasure_tombstones ${countCondition}`;
     const countResults = await Promise.all(
       adapters.map((adapter) => adapter.queryOne<{ count: number }>(countSql, countParams))
     );
@@ -475,9 +475,9 @@ async function cleanupTombstonesForScope(
     }
 
     // Delete expired tombstones
-    const deleteCondition = 'WHERE tenant_id = ? AND retention_until < ?';
+    const deleteCondition = "WHERE erasure_kind = 'tombstone' AND tenant_id = ? AND retention_until < ?";
     const deleteParams = [tenantId, now];
-    const deleteSql = `DELETE FROM users_pii_tombstone ${deleteCondition}`;
+    const deleteSql = `DELETE FROM pii_erasure_tombstones ${deleteCondition}`;
     await samlDrAll(adapters.map((adapter) => adapter.execute(deleteSql, deleteParams)));
 
     return c.json({
@@ -539,7 +539,7 @@ async function deleteTombstoneForScope(
         adapters.map(async (adapter) => ({
           adapter,
           row: await adapter.queryOne<{ id: string }>(
-            'SELECT id FROM users_pii_tombstone WHERE id = ? AND tenant_id = ?',
+            "SELECT record_id AS id FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND record_id = ? AND tenant_id = ?",
             [id, tenantId]
           ),
         }))
@@ -553,7 +553,7 @@ async function deleteTombstoneForScope(
 
     // Delete
     await matches[0].adapter.execute(
-      'DELETE FROM users_pii_tombstone WHERE id = ? AND tenant_id = ?',
+      "DELETE FROM pii_erasure_tombstones WHERE erasure_kind = 'tombstone' AND record_id = ? AND tenant_id = ?",
       [id, tenantId]
     );
 

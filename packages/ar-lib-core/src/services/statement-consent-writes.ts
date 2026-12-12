@@ -11,6 +11,9 @@ import type { StatementConsentStores } from './statement-consent-stores';
 import {
   applyStatementConsentTransition,
   STATEMENT_CONSENT_RECORD_COLUMNS,
+  STATEMENT_CONSENT_TENANT_GUARD_KEY,
+  statementConsentGuardCorrelationId,
+  statementConsentGuardKey,
   statementConsentHistoryId,
   type StatementConsentRawRecord,
   type StatementConsentRawHistory,
@@ -57,13 +60,94 @@ export async function statementConsentOperationTtl(env?: Env): Promise<number> {
   return value;
 }
 
-interface GuardRow {
+export interface StatementConsentGuardRow {
   account_id: string;
   physical_id: string;
   restore_epoch: string;
   mode: string;
-  definition_generation: number | string;
-  closed_generation: number | string;
+  definition_generation: number;
+  closed_generation: number;
+}
+
+interface RawCoordinationGuardRow {
+  status: string | null;
+  epoch_or_version: number | string;
+  fencing_token: number | string;
+  correlation_id: string | null;
+  value_json: string | null;
+}
+
+export function decodeStatementConsentGuardRow(
+  row: RawCoordinationGuardRow | null
+): StatementConsentGuardRow | null {
+  if (!row || !row.status) return null;
+  let accountId = '';
+  let physicalId = '';
+  let restoreEpoch = '';
+  if (typeof row.value_json === 'string' && row.value_json.trim()) {
+    try {
+      const parsed = JSON.parse(row.value_json) as Record<string, unknown>;
+      if (
+        typeof parsed.account_id === 'string' &&
+        typeof parsed.physical_id === 'string' &&
+        typeof parsed.restore_epoch === 'string'
+      ) {
+        accountId = parsed.account_id;
+        physicalId = parsed.physical_id;
+        restoreEpoch = parsed.restore_epoch;
+      }
+    } catch {
+      return null;
+    }
+  }
+  if ((!accountId || !physicalId || !restoreEpoch) && typeof row.correlation_id === 'string') {
+    try {
+      const tuple: unknown = JSON.parse(row.correlation_id);
+      if (
+        Array.isArray(tuple) &&
+        tuple.length === 3 &&
+        typeof tuple[0] === 'string' &&
+        typeof tuple[1] === 'string' &&
+        typeof tuple[2] === 'string'
+      ) {
+        accountId = tuple[0];
+        physicalId = tuple[1];
+        restoreEpoch = tuple[2];
+      }
+    } catch {
+      return null;
+    }
+  }
+  if (!accountId || !physicalId || !restoreEpoch) return null;
+  const expectedCorrelation = statementConsentGuardCorrelationId(
+    accountId,
+    physicalId,
+    restoreEpoch
+  );
+  if (row.correlation_id !== expectedCorrelation) return null;
+  return {
+    account_id: accountId,
+    physical_id: physicalId,
+    restore_epoch: restoreEpoch,
+    mode: row.status,
+    definition_generation: Number(row.epoch_or_version ?? 0),
+    closed_generation: Number(row.fencing_token ?? 0),
+  };
+}
+
+export async function readStatementConsentGuard(
+  account: DatabaseAdapter,
+  tenantId: string,
+  stateKey: string
+): Promise<StatementConsentGuardRow | null> {
+  const row = await account.queryOne<RawCoordinationGuardRow>(
+    `SELECT status, epoch_or_version, fencing_token, correlation_id, value_json
+       FROM core_coordination_state
+      WHERE scope_id = ? AND namespace = 'schema_metadata' AND state_key = ?`,
+    [tenantId, stateKey],
+    { consistencyClass: 'primary_required' }
+  );
+  return decodeStatementConsentGuardRow(row);
 }
 
 /** A concurrent insert or lost acknowledgement is recoverable only by a matching primary row. */
@@ -92,30 +176,67 @@ export async function ensureStatementConsentTenantGuard(
   account: DatabaseAdapter,
   tenantId: string,
   now = Date.now()
-): Promise<GuardRow> {
+): Promise<StatementConsentGuardRow> {
+  const fenced = await account.queryOne<{ fenced: number }>(
+    `SELECT 1 AS fenced
+       FROM core_snapshot_boundaries
+      WHERE tenant_id = ?
+        AND (
+          (boundary_kind = 'restore_target' AND state IN ('loading', 'invalid'))
+          OR (boundary_kind = 'placement_capture' AND state IN ('write_fenced', 'cutover_committed'))
+        )
+      LIMIT 1`,
+    [tenantId],
+    { consistencyClass: 'primary_required' }
+  );
+  if (fenced) throw new Error('statement_consent_restore_rebind_required');
+
   const read = () =>
-    account.queryOne<GuardRow>(
-      "SELECT * FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='tenant' AND scope_key=''",
-      [tenantId],
-      { consistencyClass: 'primary_required' }
-    );
+    readStatementConsentGuard(account, tenantId, STATEMENT_CONSENT_TENANT_GUARD_KEY);
   let guard = await read();
   if (!guard) {
     const existing = await account.queryOne<{ present: number }>(
-      'SELECT 1 AS present FROM statement_consent_key_states WHERE tenant_id=? UNION ALL SELECT 1 AS present FROM statement_consent_operations WHERE tenant_id=? UNION ALL SELECT 1 AS present FROM statement_consent_admissions WHERE tenant_id=? LIMIT 1',
-      [tenantId, tenantId, tenantId],
+      `SELECT 1 AS present
+         FROM idempotency_records
+        WHERE tenant_id = ? AND scope = 'statement_consent'
+       UNION ALL
+       SELECT 1 AS present
+         FROM user_consent_records
+        WHERE tenant_id = ? AND record_kind = 'statement' AND account_id IS NOT NULL
+       UNION ALL
+       SELECT 1 AS present
+         FROM core_coordination_state
+        WHERE scope_id = ? AND namespace = 'schema_metadata'
+          AND state_key <> ? AND lease_owner IS NULL AND correlation_id IS NOT NULL
+       LIMIT 1`,
+      [tenantId, tenantId, tenantId, STATEMENT_CONSENT_TENANT_GUARD_KEY],
       { consistencyClass: 'primary_required' }
     );
     if (existing) throw new Error('statement_consent_restore_rebind_required');
+    const accountId = crypto.randomUUID();
+    const physicalId = crypto.randomUUID();
+    const restoreEpoch = crypto.randomUUID();
+    const correlationId = statementConsentGuardCorrelationId(accountId, physicalId, restoreEpoch);
+    const valueJson = JSON.stringify({
+      account_id: accountId,
+      physical_id: physicalId,
+      restore_epoch: restoreEpoch,
+    });
     guard = await bootstrapRow(
       account,
-      `INSERT INTO statement_consent_guards(tenant_id,scope_kind,scope_key,mode,account_id,physical_id,restore_epoch,created_at,updated_at)
-       SELECT ?,'tenant','','enforced',?,?,?,?,? WHERE NOT EXISTS
-       (SELECT 1 FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='tenant' AND scope_key='')`,
-      [tenantId, crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), now, now, tenantId],
+      `INSERT INTO core_coordination_state (
+         scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+         correlation_id, value_json, created_at, updated_at
+       )
+       VALUES (?, 'schema_metadata', ?, 'enforced', 0, 0, ?, ?, ?, ?)
+       ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+      [tenantId, STATEMENT_CONSENT_TENANT_GUARD_KEY, correlationId, valueJson, now, now],
       read,
       (row) =>
-        !!row.account_id && !!row.physical_id && !!row.restore_epoch && row.mode === 'enforced'
+        Boolean(row.account_id) &&
+        Boolean(row.physical_id) &&
+        Boolean(row.restore_epoch) &&
+        row.mode === 'enforced'
     );
   }
   if (
@@ -197,13 +318,27 @@ export async function readStatementConsentRecord(
   userId: string,
   statementId: string
 ): Promise<StatementConsentRawRecord | null> {
-  const row = await account.queryOne<StatementConsentRawRecord>(
-    'SELECT * FROM user_consent_records WHERE tenant_id=? AND user_id=? AND statement_id=?',
+  const row = await account.queryOne<
+    StatementConsentRawRecord & {
+      revision?: number | string;
+      withdrawal_generation?: number | string;
+      history_json?: string | null;
+      account_id?: string | null;
+    }
+  >(
+    `SELECT * FROM user_consent_records
+      WHERE tenant_id = ? AND user_id = ? AND statement_id = ? AND record_kind = 'statement'`,
     [tenantId, userId, statementId],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return null;
-  const normalized = { ...row };
+  const normalized: StatementConsentRawRecord = {
+    ...row,
+    account_id: row.account_id ?? null,
+    revision: Number(row.revision ?? 1),
+    withdrawal_generation: Number(row.withdrawal_generation ?? 0),
+    history_json: typeof row.history_json === 'string' ? row.history_json : '[]',
+  };
   // node-postgres returns BIGINT as strings. Never let a string enter projections or arithmetic.
   for (const column of STATEMENT_CONSENT_RECORD_COLUMNS) {
     if (column.endsWith('_at') || column.endsWith('_until') || column.endsWith('_days_snapshot')) {
@@ -223,12 +358,15 @@ export async function readStatementConsentDefinition(
   const row = await metadata.queryOne<
     StatementConsentDefinition & { withdrawal_allowed: number | boolean | null }
   >(
-    `SELECT d.tenant_id,d.id AS statement_id,v.id AS version_id,v.version,v.content_hash,
-       d.definition_generation,d.closed_generation,CASE WHEN d.retired_at IS NOT NULL THEN 0 ELSE d.is_active END AS is_active,v.status AS version_status,
-       d.record_retention_days,d.reconsent_interval_days,d.withdrawal_allowed,
-       d.required_consent_version
-     FROM consent_statements d JOIN consent_statement_versions v ON v.statement_id=d.id AND v.tenant_id=d.tenant_id
-     WHERE d.tenant_id=? AND d.id=? AND ${versionId ? 'v.id=?' : 'v.is_current=1'}`,
+    `SELECT d.tenant_id, d.id AS statement_id, v.id AS version_id, v.version, v.content_hash,
+            d.definition_generation, d.closed_generation,
+            CASE WHEN d.retired_at IS NOT NULL THEN 0 ELSE d.is_active END AS is_active,
+            v.status AS version_status,
+            d.record_retention_days, d.reconsent_interval_days, d.withdrawal_allowed,
+            d.required_consent_version
+       FROM consent_statements d
+       JOIN consent_statement_versions v ON v.statement_id = d.id AND v.tenant_id = d.tenant_id
+      WHERE d.tenant_id = ? AND d.id = ? AND ${versionId ? 'v.id = ?' : 'v.is_current = 1'}`,
     versionId ? [tenantId, statementId, versionId] : [tenantId, statementId],
     { consistencyClass: 'primary_required' }
   );
@@ -250,7 +388,7 @@ export async function readStatementConsentDefinition(
     : null;
 }
 
-/** Bootstrap revision zero, then let the native batch compare the complete before image. */
+/** Ensure account guard state, then execute the single-batch CAS transition. */
 export async function writeStatementConsentDecision(
   stores: StatementConsentStores,
   tenantId: string,
@@ -283,77 +421,88 @@ export async function writeStatementConsentDecision(
   // refusal of the version asked now, which ends the earlier agreement).
   const keepBeforeVersion = withdraw && before !== null && sameVersion;
   const tenant = await ensureStatementConsentTenantGuard(stores.account, tenantId, now);
-  await bootstrapRow(
-    stores.account,
-    `INSERT INTO statement_consent_guards(tenant_id,scope_kind,scope_key,mode,account_id,definition_generation,closed_generation,physical_id,restore_epoch,created_at,updated_at)
-     SELECT ?,'statement',?,'enforced',?,?,?,?,?,?,? WHERE NOT EXISTS
-       (SELECT 1 FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='statement' AND scope_key=?)`,
-    [
-      tenantId,
-      statementId,
-      tenant.account_id,
-      definition.definition_generation,
-      definition.closed_generation,
-      tenant.physical_id,
-      tenant.restore_epoch,
-      now,
-      now,
-      tenantId,
-      statementId,
-    ],
-    () =>
-      stores.account.queryOne<GuardRow>(
-        "SELECT * FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='statement' AND scope_key=?",
-        [tenantId, statementId],
-        { consistencyClass: 'primary_required' }
-      ),
-    (row) =>
-      row.account_id === tenant.account_id &&
-      row.physical_id === tenant.physical_id &&
-      row.restore_epoch === tenant.restore_epoch
-  );
-  const key = await bootstrapRow(
-    stores.account,
-    `INSERT INTO statement_consent_key_states(tenant_id,user_id,statement_id,account_id,physical_id,restore_epoch,revision,withdrawal_generation,updated_at)
-     SELECT ?,?,?,?,?,?,0,0,? WHERE NOT EXISTS
-       (SELECT 1 FROM statement_consent_key_states WHERE tenant_id=? AND user_id=? AND statement_id=?)`,
-    [
-      tenantId,
-      userId,
-      statementId,
-      tenant.account_id,
-      tenant.physical_id,
-      tenant.restore_epoch,
-      now,
-      tenantId,
-      userId,
-      statementId,
-    ],
-    () =>
-      stores.account.queryOne<{
-        revision: number | string;
-        withdrawal_generation: number | string;
-        account_id: string;
-        physical_id: string;
-        restore_epoch: string;
-      }>(
-        'SELECT * FROM statement_consent_key_states WHERE tenant_id=? AND user_id=? AND statement_id=?',
-        [tenantId, userId, statementId],
-        { consistencyClass: 'primary_required' }
-      ),
-    (row) =>
-      row.account_id === tenant.account_id &&
-      row.physical_id === tenant.physical_id &&
-      row.restore_epoch === tenant.restore_epoch
-  );
-  if (
-    !key ||
-    key.account_id !== tenant.account_id ||
-    key.physical_id !== tenant.physical_id ||
-    key.restore_epoch !== tenant.restore_epoch
-  ) {
+  if (before?.account_id && before.account_id !== tenant.account_id) {
     throw new Error('statement_consent_restore_rebind_required');
   }
+
+  const guardKey = statementConsentGuardKey(statementId);
+  const correlationId = statementConsentGuardCorrelationId(
+    tenant.account_id,
+    tenant.physical_id,
+    tenant.restore_epoch
+  );
+  const guardValueJson = JSON.stringify({
+    account_id: tenant.account_id,
+    physical_id: tenant.physical_id,
+    restore_epoch: tenant.restore_epoch,
+  });
+  let statementGuard = await bootstrapRow(
+    stores.account,
+    `INSERT INTO core_coordination_state (
+       scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+       correlation_id, value_json, created_at, updated_at
+     )
+     VALUES (?, 'schema_metadata', ?, 'enforced', ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (scope_id, namespace, state_key) DO NOTHING`,
+    [
+      tenantId,
+      guardKey,
+      definition.definition_generation,
+      definition.closed_generation,
+      correlationId,
+      guardValueJson,
+      now,
+      now,
+    ],
+    () => readStatementConsentGuard(stores.account, tenantId, guardKey),
+    (row) =>
+      row.account_id === tenant.account_id &&
+      row.physical_id === tenant.physical_id &&
+      row.restore_epoch === tenant.restore_epoch
+  );
+
+  // If metadata activated a newer generation before background projection ran, advance monotonically.
+  if (
+    statementGuard.definition_generation < definition.definition_generation &&
+    statementGuard.closed_generation <= definition.closed_generation
+  ) {
+    const nextMode = definition.is_active === 1 ? 'enforced' : 'closed';
+    await stores.account.execute(
+      `UPDATE core_coordination_state
+          SET status = ?,
+              epoch_or_version = ?,
+              fencing_token = ?,
+              updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+        WHERE scope_id = ?
+          AND namespace = 'schema_metadata'
+          AND state_key = ?
+          AND correlation_id = ?
+          AND epoch_or_version <= ?
+          AND fencing_token <= ?
+          AND (status <> 'closed' OR ? = 'closed' OR epoch_or_version < ?)`,
+      [
+        nextMode,
+        definition.definition_generation,
+        definition.closed_generation,
+        now,
+        now,
+        tenantId,
+        guardKey,
+        correlationId,
+        definition.definition_generation,
+        definition.closed_generation,
+        nextMode,
+        definition.definition_generation,
+      ]
+    );
+    const refreshed = await readStatementConsentGuard(stores.account, tenantId, guardKey);
+    if (refreshed) statementGuard = refreshed;
+  }
+
+  const expectedRevision = before === null ? 0 : Number(before.revision ?? 1);
+  const expectedWithdrawalGeneration =
+    before === null ? 0 : Number(before.withdrawal_generation ?? 0);
+
   const operationId =
     crypto.randomUUID().replaceAll('-', '') + crypto.randomUUID().replaceAll('-', '');
   const retention = {
@@ -441,8 +590,8 @@ export async function writeStatementConsentDecision(
       restoreEpoch: tenant.restore_epoch,
     },
     expected: {
-      revision: Number(key.revision),
-      withdrawalGeneration: Number(key.withdrawal_generation),
+      revision: expectedRevision,
+      withdrawalGeneration: expectedWithdrawalGeneration,
       definitionGeneration: definition.definition_generation,
       closedGeneration: definition.closed_generation,
     },
@@ -483,7 +632,7 @@ export async function withdrawStatementConsent(
     record_retention_days: number | string | null;
     reconsent_interval_days: number | string | null;
   }>(
-    'SELECT definition_generation,closed_generation,withdrawal_allowed,record_retention_days,reconsent_interval_days FROM consent_statements WHERE tenant_id=? AND id=?',
+    'SELECT definition_generation, closed_generation, withdrawal_allowed, record_retention_days, reconsent_interval_days FROM consent_statements WHERE tenant_id = ? AND id = ?',
     [tenantId, statementId],
     { consistencyClass: 'primary_required' }
   );
@@ -491,10 +640,10 @@ export async function withdrawStatementConsent(
     return 'withdrawal_forbidden';
   const projected = settings
     ? null
-    : await stores.account.queryOne<GuardRow>(
-        "SELECT * FROM statement_consent_guards WHERE tenant_id=? AND scope_kind='statement' AND scope_key=?",
-        [tenantId, statementId],
-        { consistencyClass: 'primary_required' }
+    : await readStatementConsentGuard(
+        stores.account,
+        tenantId,
+        statementConsentGuardKey(statementId)
       );
   await writeStatementConsentDecision(
     stores,

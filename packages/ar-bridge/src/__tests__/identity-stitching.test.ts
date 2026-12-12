@@ -102,19 +102,19 @@ const {
   class CanonicalRuntimeUserStoreClass {
     async findByEmail(email: string) {
       const piiRow = await piiQueryOneMock(
-        `SELECT owner_id
-           FROM identity_sensitive_values
-          WHERE value_key = 'email'`,
+        `SELECT user_id
+           FROM account_pii_records
+          WHERE lower(email) = lower(?) AND lifecycle_state = 'active'`,
         [email]
       );
       if (!piiRow) {
         return null;
       }
-      const userId = piiRow.owner_id ?? piiRow.id;
+      const userId = piiRow.user_id ?? piiRow.owner_id ?? piiRow.id;
       const coreRow = await coreQueryOneMock(
         `SELECT *
            FROM identity_accounts
-          WHERE legacy_user_id = ?`,
+          WHERE user_id = ?`,
         [userId]
       );
       if (!coreRow) {

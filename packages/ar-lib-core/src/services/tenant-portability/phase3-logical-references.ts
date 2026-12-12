@@ -6,7 +6,7 @@ const MAX_FIELDS_PER_GROUP = 1024;
 
 interface AttributeGroupRow {
   protocol: unknown;
-  field_keys_json: unknown;
+  schema_json: unknown;
 }
 
 interface AttributeFieldRow {
@@ -46,17 +46,19 @@ export async function verifyPhase3LogicalReferences(input: {
   if (!/^[A-Za-z0-9._:-]{1,128}$/.test(input.tenantId)) invalid();
   const [groups, fields] = await Promise.all([
     input.admin.query<AttributeGroupRow>(
-      `SELECT protocol, field_keys_json
-         FROM attribute_group_registry
+      `SELECT protocol, schema_json
+         FROM schema_catalogs
         WHERE tenant_id = ?
+          AND catalog_kind = 'attribute_group'
         ORDER BY id ASC
         LIMIT ?`,
       [input.tenantId, MAX_GROUPS + 1]
     ),
     input.admin.query<AttributeFieldRow>(
       `SELECT protocol, field_key
-         FROM attribute_field_registry
+         FROM schema_catalog_versions
         WHERE tenant_id IN (?, 'platform')
+          AND version_kind = 'attribute_field'
         ORDER BY id ASC
         LIMIT ?`,
       [input.tenantId, MAX_FIELDS + 1]
@@ -77,7 +79,7 @@ export async function verifyPhase3LogicalReferences(input: {
   }
   for (const group of groups) {
     if (typeof group.protocol !== 'string' || !group.protocol) invalid();
-    for (const fieldKey of parseFieldKeys(group.field_keys_json)) {
+    for (const fieldKey of parseFieldKeys(group.schema_json)) {
       if (!installed.has(`${group.protocol}\u0000${fieldKey}`))
         throw new Error('backup_phase3_semantic_reference_missing');
     }

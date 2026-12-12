@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -24,6 +24,14 @@ class BoundStatement {
 
   async first<T>(): Promise<T | null> {
     return (this.statement.get(...this.values) as T | undefined) ?? null;
+  }
+
+  async all<T>() {
+    return {
+      success: true,
+      results: this.statement.all(...this.values) as T[],
+      meta: {},
+    };
   }
 
   async run() {
@@ -60,6 +68,19 @@ class Session {
         ),
     };
   }
+
+  async batch(statements: BoundStatement[]) {
+    this.database.exec('BEGIN IMMEDIATE');
+    try {
+      const results = [];
+      for (const statement of statements) results.push(await statement.run());
+      this.database.exec('COMMIT');
+      return results;
+    } catch (error) {
+      if (this.database.isTransaction) this.database.exec('ROLLBACK');
+      throw error;
+    }
+  }
 }
 
 function d1(database: DatabaseSync, beforeRun?: (sql: string) => void): D1Database {
@@ -67,6 +88,7 @@ function d1(database: DatabaseSync, beforeRun?: (sql: string) => void): D1Databa
   return {
     prepare: (sql: string) => session.prepare(sql),
     withSession: () => session,
+    batch: (statements: BoundStatement[]) => session.batch(statements),
   } as unknown as D1Database;
 }
 
@@ -286,54 +308,71 @@ describe('SyncHookService circuit breaker', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      database.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    database.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      database.exec(sql);
     }
+    const hookPoliciesJson = JSON.stringify([
+      {
+        capability: 'human_verification.verify',
+        timeout_ms: 1000,
+        failure_policy: 'fail_closed',
+        max_attempts: 1,
+        async_retry_budget_seconds: 60,
+        circuit_breaker_threshold: 2,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: 1,
+      },
+    ]);
+    database
+      .prepare(
+        `INSERT INTO plugin_releases (
+           plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
+           capability_manifest_digest, policy_json, hook_policies_json,
+           manifest_state, manifest_updated_at, state, published_at, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, '{}', ?, 'active', 1, 'published', 1, 1)`
+      )
+      .run(
+        'human-plugin',
+        'a'.repeat(64),
+        'b'.repeat(64),
+        `plugins/human-plugin/${'b'.repeat(64)}.json`,
+        'c'.repeat(64),
+        'd'.repeat(64),
+        hookPoliciesJson
+      );
     database.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1);
-       INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
-         state, config_version, created_at, updated_at
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
        ) VALUES (
-         'installation-a', 'tenant-a', 'human-plugin', 'dynamic_worker', 'human-plugin',
-         'enabled', 1, 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_releases (
-         plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES (
-         'human-plugin', '${'a'.repeat(64)}', '${'b'.repeat(64)}',
-         'plugins/human-plugin/${'b'.repeat(64)}.json', '${'c'.repeat(64)}',
-         '${'d'.repeat(64)}', '{}', 'published', 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('human-plugin', '${'a'.repeat(64)}', 'active', 1);
-       INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest,
-         state, activated_at, updated_at
-       ) VALUES (
-         'human-artifact-a', 'installation-a', 'human-plugin', '${'a'.repeat(64)}',
-         'active', 1, 1
-       );
-       INSERT INTO plugin_runner_dynamic_worker_hook_policies (
-         plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-         async_retry_budget_seconds, circuit_breaker_threshold,
-         circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES (
-         'human-plugin', '${'a'.repeat(64)}', 'human_verification.verify',
-         1000, 'fail_closed', 1, 60, 2, 60, 1
-       );
-       INSERT INTO plugin_runner_hook_policies (
-         plugin_id, capability, timeout_ms, failure_policy, max_attempts,
-         circuit_breaker_threshold, circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES (
-         'human-plugin', 'human_verification.verify', 1000, 'fail_closed', 1, 2, 60, 1
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
        );`
     );
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, hook_policies_json, created_at, updated_at
+         ) VALUES (
+           'plugin-policy:human-plugin', 'plugin_policy', '__platform__', 'human-plugin',
+           'in_process', NULL, 'enabled', 1, ?, 1, 1
+         )`
+      )
+      .run(hookPoliciesJson);
+    database
+      .prepare(
+        `INSERT INTO plugin_installations (
+           installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+           state, config_version, pinned_version_digest, pinned_activated_at,
+           created_at, updated_at
+         ) VALUES (
+           'installation-a', 'installation', 'tenant-a', 'human-plugin', 'dynamic_worker', 'human-plugin',
+           'enabled', 1, ?, 1, 1, 1
+         )`
+      )
+      .run('a'.repeat(64));
     now = 1_000;
     responses = [];
     fetch = vi.fn(async () => {
@@ -359,8 +398,8 @@ describe('SyncHookService circuit breaker', () => {
     expect(
       database
         .prepare(
-          `SELECT state, failure_count, retry_after, probe_token
-             FROM plugin_runner_circuit_breakers`
+          `SELECT breaker_state AS state, failure_count, retry_after, probe_token
+             FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
         )
         .get()
     ).toEqual({ state: 'closed', failure_count: 0, retry_after: null, probe_token: null });
@@ -368,7 +407,7 @@ describe('SyncHookService circuit breaker', () => {
 
   it('refuses an external installation while the tenant gate for external plugin code is closed', async () => {
     database.exec(
-      `UPDATE plugin_runner_tenant_external_gates SET allowed = 0 WHERE tenant_id = 'tenant-a'`
+      `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'tenant-gate:tenant-a'`
     );
 
     await expect(service.runHumanVerification(humanInput)).resolves.toEqual({
@@ -377,11 +416,15 @@ describe('SyncHookService circuit breaker', () => {
     });
     expect(fetch).not.toHaveBeenCalled();
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_circuit_breakers`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
+        )
+        .get()
     ).toEqual({ count: 0 });
 
     database.exec(
-      `UPDATE plugin_runner_tenant_external_gates SET allowed = 1 WHERE tenant_id = 'tenant-a'`
+      `UPDATE plugin_installations SET state = 'enabled' WHERE installation_id = 'tenant-gate:tenant-a'`
     );
     await expect(service.runHumanVerification(humanInput)).resolves.toEqual({
       decision: 'allow',
@@ -392,9 +435,10 @@ describe('SyncHookService circuit breaker', () => {
 
   it('runs an in-process installation whatever the tenant gate says', async () => {
     database.exec(
-      `UPDATE plugin_runner_tenant_external_gates SET allowed = 0 WHERE tenant_id = 'tenant-a';
-       UPDATE plugin_runner_installations
-          SET backend_kind = 'in_process', script_name = NULL
+      `UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'tenant-gate:tenant-a';
+       UPDATE plugin_installations
+          SET backend_kind = 'in_process', script_name = NULL,
+              pinned_version_digest = NULL, pinned_activated_at = NULL
         WHERE installation_id = 'installation-a'`
     );
     const handler = vi.fn(async () => ({ decision: 'allow', reasonCode: 'verified' }));
@@ -418,8 +462,9 @@ describe('SyncHookService circuit breaker', () => {
 
   it('routes an in-process installation through the same policy and breaker state', async () => {
     database.exec(
-      `UPDATE plugin_runner_installations
-          SET backend_kind = 'in_process', script_name = NULL
+      `UPDATE plugin_installations
+          SET backend_kind = 'in_process', script_name = NULL,
+              pinned_version_digest = NULL, pinned_activated_at = NULL
         WHERE installation_id = 'installation-a'`
     );
     const handler = vi.fn(async () => ({ decision: 'allow', reasonCode: 'verified' }));
@@ -441,7 +486,12 @@ describe('SyncHookService circuit breaker', () => {
     expect(handler).toHaveBeenCalledTimes(1);
     expect(fetch).not.toHaveBeenCalled();
     expect(
-      database.prepare(`SELECT state, failure_count FROM plugin_runner_circuit_breakers`).get()
+      database
+        .prepare(
+          `SELECT breaker_state AS state, failure_count
+             FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
+        )
+        .get()
     ).toEqual({ state: 'closed', failure_count: 0 });
   });
 
@@ -449,7 +499,7 @@ describe('SyncHookService circuit breaker', () => {
     let breakerWrites = 0;
     service = new SyncHookService(
       d1(database, (sql) => {
-        if (!sql.includes('INSERT INTO plugin_runner_circuit_breakers')) return;
+        if (!sql.includes('INSERT INTO plugin_runtime_limits')) return;
         breakerWrites += 1;
         throw new Error('d1_response_lost');
       }),
@@ -464,7 +514,11 @@ describe('SyncHookService circuit breaker', () => {
     expect(fetch).toHaveBeenCalledTimes(1);
     expect(breakerWrites).toBe(1);
     expect(
-      database.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_circuit_breakers`).get()
+      database
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
@@ -481,7 +535,10 @@ describe('SyncHookService circuit breaker', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     expect(
       database
-        .prepare(`SELECT state, failure_count, retry_after FROM plugin_runner_circuit_breakers`)
+        .prepare(
+          `SELECT breaker_state AS state, failure_count, retry_after
+             FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
+        )
         .get()
     ).toEqual({ state: 'open', failure_count: 2, retry_after: 1060 });
 
@@ -499,8 +556,8 @@ describe('SyncHookService circuit breaker', () => {
     expect(
       database
         .prepare(
-          `SELECT state, failure_count, retry_after, probe_token
-             FROM plugin_runner_circuit_breakers`
+          `SELECT breaker_state AS state, failure_count, retry_after, probe_token
+             FROM plugin_runtime_limits WHERE limit_kind = 'circuit_breaker'`
         )
         .get()
     ).toEqual({ state: 'closed', failure_count: 0, retry_after: null, probe_token: null });
@@ -514,11 +571,21 @@ describe('SyncHookService circuit breaker', () => {
   });
 
   it('rejects a weakened sync failure policy and returns the fixed safe deny', async () => {
-    database.exec(
-      `UPDATE plugin_runner_dynamic_worker_hook_policies
-          SET failure_policy = 'fail_open'
-        WHERE plugin_id = 'human-plugin' AND capability = 'human_verification.verify'`
-    );
+    const weakenedJson = JSON.stringify([
+      {
+        capability: 'human_verification.verify',
+        timeout_ms: 1000,
+        failure_policy: 'fail_open',
+        max_attempts: 1,
+        async_retry_budget_seconds: 60,
+        circuit_breaker_threshold: 2,
+        circuit_breaker_cooldown_seconds: 60,
+        updated_at: 1,
+      },
+    ]);
+    database
+      .prepare(`UPDATE plugin_releases SET hook_policies_json = ? WHERE plugin_id = 'human-plugin'`)
+      .run(weakenedJson);
 
     await expect(service.runHumanVerification(humanInput)).resolves.toEqual({
       decision: 'deny',

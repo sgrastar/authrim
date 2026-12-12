@@ -1,8 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   buildExternalCapabilityRegistrationPlan,
   registerExternalCapabilities,
@@ -85,9 +85,10 @@ function plugin(): AggregatedExternalCapabilitySource {
 
 function controlDatabase(): DatabaseSync {
   const database = new DatabaseSync(':memory:');
-  database.exec(
-    readFileSync(resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+    database.exec(sql);
+  }
+  database.exec('PRAGMA foreign_keys = ON');
   database.exec(
     `INSERT INTO control_environments (
        environment_id, environment_name, issuer, created_at, updated_at
@@ -114,8 +115,10 @@ describe('external capability registration', () => {
     expect(
       database
         .prepare(
-          `SELECT source_kind, source_id, review_state, status
-             FROM control_external_capability_sources ORDER BY source_kind`
+          `SELECT source_kind, source_reference AS source_id, review_state, status
+             FROM control_service_inventory
+            WHERE record_kind = 'external_source'
+            ORDER BY source_kind`
         )
         .all()
     ).toEqual([
@@ -133,14 +136,33 @@ describe('external capability registration', () => {
       },
     ]);
     expect(
-      database.prepare(`SELECT worker_script_name FROM control_desired_worker_inventory`).all()
+      database
+        .prepare(
+          `SELECT service_name AS worker_script_name
+             FROM control_service_inventory
+            WHERE record_kind = 'service'`
+        )
+        .all()
     ).toEqual([{ worker_script_name: 'test-example-extension' }]);
     expect(
-      database.prepare(`SELECT binding_name FROM control_external_capability_bindings`).all()
+      database
+        .prepare(
+          `SELECT binding_name
+             FROM control_service_bindings
+            WHERE binding_scope = 'external_capability'
+            ORDER BY binding_name`
+        )
+        .all()
     ).toEqual([{ binding_name: 'EXAMPLE_API_KEY' }, { binding_name: 'PLUGIN_ACCESS' }]);
     expect(
       JSON.stringify(
-        database.prepare(`SELECT aggregate_json FROM control_external_capability_sources`).all()
+        database
+          .prepare(
+            `SELECT payload_json AS aggregate_json
+               FROM control_service_inventory
+              WHERE record_kind = 'external_source'`
+          )
+          .all()
       )
     ).not.toContain('secretValue');
     database.close();
@@ -156,9 +178,9 @@ describe('external capability registration', () => {
     });
     database.exec(first.sql);
     database.exec(
-      `UPDATE control_external_capability_sources
+      `UPDATE control_service_inventory
           SET review_state = 'approved', reviewed_by = 'reviewer', reviewed_at = 110
-        WHERE source_id = 'example.extension';`
+        WHERE record_kind = 'external_source' AND source_reference = 'example.extension';`
     );
     const same = buildExternalCapabilityRegistrationPlan({
       environmentId: 'env-test',
@@ -168,7 +190,11 @@ describe('external capability registration', () => {
     });
     database.exec(same.sql);
     expect(
-      database.prepare(`SELECT review_state FROM control_external_capability_sources`).get()
+      database
+        .prepare(
+          `SELECT review_state FROM control_service_inventory WHERE record_kind = 'external_source'`
+        )
+        .get()
     ).toEqual({ review_state: 'approved' });
 
     const changed = buildExternalCapabilityRegistrationPlan({
@@ -179,7 +205,11 @@ describe('external capability registration', () => {
     });
     database.exec(changed.sql);
     expect(
-      database.prepare(`SELECT review_state FROM control_external_capability_sources`).get()
+      database
+        .prepare(
+          `SELECT review_state FROM control_service_inventory WHERE record_kind = 'external_source'`
+        )
+        .get()
     ).toEqual({ review_state: 'auto_registered' });
 
     const removed = buildExternalCapabilityRegistrationPlan({
@@ -190,9 +220,15 @@ describe('external capability registration', () => {
     });
     database.exec(removed.sql);
     expect(
-      database.prepare(`SELECT status FROM control_external_capability_sources`).get()
+      database
+        .prepare(`SELECT status FROM control_service_inventory WHERE record_kind = 'external_source'`)
+        .get()
     ).toEqual({ status: 'disabled' });
-    expect(database.prepare(`SELECT status FROM control_desired_worker_inventory`).get()).toEqual({
+    expect(
+      database
+        .prepare(`SELECT status FROM control_service_inventory WHERE record_kind = 'service'`)
+        .get()
+    ).toEqual({
       status: 'disabled',
     });
     database.close();

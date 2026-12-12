@@ -17,10 +17,26 @@ const SAFE_BINDING_REF = /^[A-Z][A-Z0-9_]{0,127}$/u;
 const DEFAULT_PAGE_SIZE = 100;
 const MAX_PAGE_SIZE = 250;
 const MAX_EMPTY_RANGES_PER_PAGE = 16;
+const REFLECTION_CHUNK_SIZE = 15;
+
+interface LookupRouteKey {
+  virtualBucket: number;
+  indexKind: 'email_exact' | 'external_subject' | 'account_id';
+  normalizationVersion: number;
+  hmacKeyGeneration: number;
+  identifierBlindDigest: string;
+  tenantId: string;
+  accountId: string;
+}
 
 interface LookupRouteRow {
-  row_id: number | string;
   virtual_bucket: number | string;
+  index_kind: 'email_exact' | 'external_subject' | 'account_id';
+  normalization_version: number | string;
+  hmac_key_generation: number | string;
+  identifier_blind_digest: string;
+  tenant_id: string;
+  account_id: string;
   account_route_generation: number | string;
   route_projection_json: string;
   tenant_lifecycle_state: string;
@@ -46,10 +62,60 @@ interface TenantPlacementLookupCutoverDependencies {
   resolveBinding?: (bindingRef: string) => D1Database;
 }
 
+function nonNegativeInteger(value: unknown, code: string): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) throw new Error(code);
+  return parsed;
+}
+
 function positiveInteger(value: unknown, code: string): number {
   const parsed = typeof value === 'number' ? value : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1) throw new Error(code);
   return parsed;
+}
+
+function routeKeyFromRow(row: LookupRouteRow): LookupRouteKey {
+  const virtualBucket = nonNegativeInteger(
+    row.virtual_bucket,
+    'tenant_placement_lookup_row_invalid'
+  );
+  if (
+    virtualBucket > LOOKUP_MAX_VIRTUAL_BUCKET ||
+    !['email_exact', 'external_subject', 'account_id'].includes(row.index_kind) ||
+    typeof row.identifier_blind_digest !== 'string' ||
+    row.identifier_blind_digest.length === 0 ||
+    !SAFE_ID.test(row.tenant_id) ||
+    !SAFE_ID.test(row.account_id)
+  ) {
+    throw new Error('tenant_placement_lookup_row_invalid');
+  }
+  return {
+    virtualBucket,
+    indexKind: row.index_kind,
+    normalizationVersion: positiveInteger(
+      row.normalization_version,
+      'tenant_placement_lookup_row_invalid'
+    ),
+    hmacKeyGeneration: positiveInteger(
+      row.hmac_key_generation,
+      'tenant_placement_lookup_row_invalid'
+    ),
+    identifierBlindDigest: row.identifier_blind_digest,
+    tenantId: row.tenant_id,
+    accountId: row.account_id,
+  };
+}
+
+function sameRouteKey(left: LookupRouteKey, right: LookupRouteKey): boolean {
+  return (
+    left.virtualBucket === right.virtualBucket &&
+    left.indexKind === right.indexKind &&
+    left.normalizationVersion === right.normalizationVersion &&
+    left.hmacKeyGeneration === right.hmacKeyGeneration &&
+    left.identifierBlindDigest === right.identifierBlindDigest &&
+    left.tenantId === right.tenantId &&
+    left.accountId === right.accountId
+  );
 }
 
 function binding(env: Env, bindingRef: string): D1Database {
@@ -174,19 +240,45 @@ function replaceProjection(
 
 async function reflectedRows(
   session: D1DatabaseSession,
-  rowIds: number[]
+  tenantId: string,
+  keys: LookupRouteKey[]
 ): Promise<LookupRouteRow[]> {
-  if (rowIds.length === 0) return [];
-  const placeholders = rowIds.map(() => '?').join(', ');
-  const reflected = await session
-    .prepare(
-      `SELECT rowid AS row_id, virtual_bucket, account_route_generation,
-              route_projection_json, tenant_lifecycle_state, runtime_route_status, lifecycle_state
-         FROM lookup_identifiers WHERE rowid IN (${placeholders}) ORDER BY rowid`
-    )
-    .bind(...rowIds)
-    .all<LookupRouteRow>();
-  return reflected.results;
+  if (keys.length === 0) return [];
+  const results: LookupRouteRow[] = [];
+  for (let offset = 0; offset < keys.length; offset += REFLECTION_CHUNK_SIZE) {
+    const chunk = keys.slice(offset, offset + REFLECTION_CHUNK_SIZE);
+    const predicates = chunk
+      .map(
+        () =>
+          `(virtual_bucket = ? AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ? AND identifier_blind_digest = ? AND account_id = ?)`
+      )
+      .join(' OR ');
+    const params: unknown[] = [tenantId];
+    for (const key of chunk) {
+      params.push(
+        key.virtualBucket,
+        key.indexKind,
+        key.normalizationVersion,
+        key.hmacKeyGeneration,
+        key.identifierBlindDigest,
+        key.accountId
+      );
+    }
+    const reflected = await session
+      .prepare(
+        `SELECT virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+                identifier_blind_digest, tenant_id, account_id, account_route_generation,
+                route_projection_json, tenant_lifecycle_state, runtime_route_status, lifecycle_state
+           FROM lookup_identifiers
+          WHERE tenant_id = ? AND (${predicates})
+          ORDER BY virtual_bucket, index_kind, normalization_version,
+                   hmac_key_generation, identifier_blind_digest, account_id`
+      )
+      .bind(...params)
+      .all<LookupRouteRow>();
+    results.push(...reflected.results);
+  }
+  return results;
 }
 
 export async function processTenantPlacementLookupCutoverPage(
@@ -252,13 +344,16 @@ export async function processTenantPlacementLookupCutoverPage(
     const session = database.withSession('first-primary');
     const page = await session
       .prepare(
-        `SELECT rowid AS row_id, virtual_bucket, account_route_generation,
+        `SELECT virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+                identifier_blind_digest, tenant_id, account_id, account_route_generation,
                 route_projection_json, tenant_lifecycle_state, runtime_route_status, lifecycle_state
            FROM lookup_identifiers
-          WHERE tenant_id = ? AND virtual_bucket BETWEEN ? AND ? AND rowid > ?
-          ORDER BY rowid LIMIT ?`
+          WHERE tenant_id = ? AND virtual_bucket BETWEEN ? AND ?
+          ORDER BY virtual_bucket, index_kind, normalization_version,
+                   hmac_key_generation, identifier_blind_digest, account_id
+          LIMIT ? OFFSET ?`
       )
-      .bind(input.tenantId, range.startBucket, range.endBucket, rowId, limit)
+      .bind(input.tenantId, range.startBucket, range.endBucket, limit, rowId)
       .all<LookupRouteRow>();
     if (page.results.length === 0) {
       rangeIndex += 1;
@@ -276,7 +371,7 @@ export async function processTenantPlacementLookupCutoverPage(
     }
 
     const expected = page.results.map((row) => {
-      const id = positiveInteger(row.row_id, 'tenant_placement_lookup_row_invalid');
+      const key = routeKeyFromRow(row);
       const accountRouteGeneration = positiveInteger(
         row.account_route_generation,
         'tenant_placement_lookup_route_generation_invalid'
@@ -285,52 +380,113 @@ export async function processTenantPlacementLookupCutoverPage(
       if (projection.accountRouteGeneration !== accountRouteGeneration) {
         throw new Error('tenant_placement_lookup_route_generation_mismatch');
       }
-      return { id, projection, projectionJson: JSON.stringify(projection) };
+      return { key, projection, projectionJson: JSON.stringify(projection) };
     });
 
     if (input.phase !== 'verify') {
-      const statements = expected.map(({ id, projection, projectionJson }) => {
+      const now = Math.floor(Date.now() / 1000);
+      const statements = expected.flatMap(({ key, projection, projectionJson }) => {
+        const pkParams = [
+          key.virtualBucket,
+          key.indexKind,
+          key.normalizationVersion,
+          key.hmacKeyGeneration,
+          key.identifierBlindDigest,
+          input.tenantId,
+          key.accountId,
+        ];
         if (input.phase === 'prepare') {
-          return session
+          return [
+            session
+              .prepare(
+                `UPDATE lookup_bucket_counters
+                    SET estimated_active_identifier_count = CASE
+                          WHEN estimated_active_identifier_count > 0
+                          THEN estimated_active_identifier_count - 1
+                          ELSE 0
+                        END,
+                        reconciliation_cursor = 'identifier-batch',
+                        reconciliation_error_code = NULL,
+                        updated_at = ?
+                  WHERE virtual_bucket = ?
+                    AND EXISTS (
+                      SELECT 1 FROM lookup_identifiers
+                       WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                         AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                         AND tenant_id = ? AND account_id = ?
+                         AND account_route_generation = ? AND lifecycle_state = 'active'
+                    )`
+              )
+              .bind(now, key.virtualBucket, ...pkParams, projection.accountRouteGeneration),
+            session
+              .prepare(
+                `UPDATE lookup_identifiers
+                    SET required_binding_route_generation = ?, route_projection_json = ?,
+                        tenant_lifecycle_state = 'active', runtime_route_status = 'pending',
+                        lifecycle_state = 'pending', updated_at = ?
+                  WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                    AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                    AND tenant_id = ? AND account_id = ?
+                    AND account_route_generation = ?
+                    AND lifecycle_state IN ('active', 'pending')`
+              )
+              .bind(
+                Math.max(
+                  ...projection.targets.map((target) => target.requiredBindingRouteGeneration)
+                ),
+                projectionJson,
+                now,
+                ...pkParams,
+                projection.accountRouteGeneration
+              ),
+          ];
+        }
+        return [
+          session
             .prepare(
-              `UPDATE lookup_identifiers
-                  SET required_binding_route_generation = ?, route_projection_json = ?,
-                      tenant_lifecycle_state = 'active', runtime_route_status = 'pending',
-                      lifecycle_state = 'pending', updated_at = ?
-                WHERE rowid = ? AND tenant_id = ? AND account_route_generation = ?
-                  AND lifecycle_state IN ('active', 'pending')`
+              `UPDATE lookup_bucket_counters
+                  SET estimated_active_identifier_count = estimated_active_identifier_count + 1,
+                      reconciliation_cursor = 'identifier-batch',
+                      reconciliation_error_code = NULL,
+                      updated_at = ?
+                WHERE virtual_bucket = ?
+                  AND EXISTS (
+                    SELECT 1 FROM lookup_identifiers
+                     WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                       AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                       AND tenant_id = ? AND account_id = ?
+                       AND account_route_generation = ? AND route_projection_json = ?
+                       AND lifecycle_state = 'pending'
+                  )`
             )
             .bind(
-              Math.max(
-                ...projection.targets.map((target) => target.requiredBindingRouteGeneration)
-              ),
-              projectionJson,
-              Math.floor(Date.now() / 1000),
-              id,
-              input.tenantId,
-              projection.accountRouteGeneration
-            );
-        }
-        return session
-          .prepare(
-            `UPDATE lookup_identifiers
-                SET tenant_lifecycle_state = 'active', runtime_route_status = 'active',
-                    lifecycle_state = 'active', updated_at = ?
-              WHERE rowid = ? AND tenant_id = ? AND account_route_generation = ?
-                AND route_projection_json = ? AND lifecycle_state IN ('pending', 'active')`
-          )
-          .bind(
-            Math.floor(Date.now() / 1000),
-            id,
-            input.tenantId,
-            projection.accountRouteGeneration,
-            projectionJson
-          );
+              now,
+              key.virtualBucket,
+              ...pkParams,
+              projection.accountRouteGeneration,
+              projectionJson
+            ),
+          session
+            .prepare(
+              `UPDATE lookup_identifiers
+                  SET tenant_lifecycle_state = 'active', runtime_route_status = 'active',
+                      lifecycle_state = 'active', updated_at = ?
+                WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                  AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                  AND tenant_id = ? AND account_id = ?
+                  AND account_route_generation = ?
+                  AND route_projection_json = ? AND lifecycle_state IN ('pending', 'active')`
+            )
+            .bind(now, ...pkParams, projection.accountRouteGeneration, projectionJson),
+        ];
       });
       const results = await session.batch(statements);
       if (
         results.length !== statements.length ||
-        results.some((result) => !result.success || Number(result.meta.changes) !== 1)
+        results.some(
+          (result, index) =>
+            !result.success || (index % 2 === 1 && Number(result.meta.changes) !== 1)
+        )
       ) {
         throw new Error('tenant_placement_lookup_write_failed');
       }
@@ -338,7 +494,8 @@ export async function processTenantPlacementLookupCutoverPage(
 
     const reflected = await reflectedRows(
       session,
-      expected.map(({ id }) => id)
+      input.tenantId,
+      expected.map(({ key }) => key)
     );
     if (reflected.length !== expected.length) {
       throw new Error('tenant_placement_lookup_reflection_failed');
@@ -349,7 +506,7 @@ export async function processTenantPlacementLookupCutoverPage(
       const expectedState = input.phase === 'prepare' ? 'pending' : 'active';
       const expectedRuntime = input.phase === 'prepare' ? 'pending' : 'active';
       if (
-        positiveInteger(row.row_id, 'tenant_placement_lookup_row_invalid') !== target.id ||
+        !sameRouteKey(routeKeyFromRow(row), target.key) ||
         row.route_projection_json !== target.projectionJson ||
         row.tenant_lifecycle_state !== 'active' ||
         row.runtime_route_status !== expectedRuntime ||
@@ -359,10 +516,10 @@ export async function processTenantPlacementLookupCutoverPage(
       }
     }
 
-    const lastRowId = expected.at(-1)!.id;
+    const nextOffset = rowId + expected.length;
     const completeRange = page.results.length < limit;
     const nextRangeIndex = completeRange ? rangeIndex + 1 : rangeIndex;
-    const nextRowId = completeRange ? 0 : lastRowId;
+    const nextRowId = completeRange ? 0 : nextOffset;
     return {
       phase: input.phase,
       processedRows: expected.length,

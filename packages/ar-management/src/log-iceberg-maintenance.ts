@@ -17,6 +17,10 @@ import {
   runLogIcebergRetention,
   runLogIcebergSnapshotMaintenance,
 } from '@authrim/ar-lib-core/services/log-iceberg-retention';
+import {
+  logIcebergRetentionScopeKeyRange,
+  parseLogIcebergRetentionJobConfig,
+} from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
 import { eraseLogIcebergSubject } from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
 import { resolveTenantAssignedDatabaseSourcesFromRegistry } from '@authrim/ar-lib-core';
 import { createAuditService } from '@authrim/ar-lib-core/services/audit/index';
@@ -67,6 +71,20 @@ interface Scope {
   id: string;
   tenant_id: string;
   source_dataset: string;
+}
+
+function extractRetentionScopeDataset(row: {
+  config?: string | null;
+  scope_key?: string | null;
+  source_dataset?: string | null;
+}): string | null {
+  const cfg = parseLogIcebergRetentionJobConfig(row.config);
+  if (cfg) return cfg.source_dataset;
+  if (typeof row.scope_key === 'string') {
+    const parts = row.scope_key.split('\t');
+    if (parts.length === 4 && parts[3]) return parts[3];
+  }
+  return typeof row.source_dataset === 'string' && row.source_dataset ? row.source_dataset : null;
 }
 
 /** The existing minute tick owns recovery and lifecycle for both modes. Only
@@ -144,11 +162,26 @@ export async function runLogIcebergScheduledMaintenance(
   const after = (await env.AUTHRIM_CONFIG.get(key)) ?? '';
   if (after !== '' && !/^[a-f0-9]{64}$/.test(after))
     throw new Error('log_iceberg_maintenance_cursor_invalid');
-  const scopes = await admin.query<Scope>(
-    `SELECT id,tenant_id,source_dataset FROM log_iceberg_retention_jobs WHERE table_uuid=? AND storage_generation=? AND source_dataset!='system.snapshot_gc' AND id>? ORDER BY id LIMIT ?`,
-    [config.tableUuid, config.generation, after, PAGE_SIZE],
+  const retentionRange = logIcebergRetentionScopeKeyRange(config.tableUuid, config.generation);
+  const rawScopes = await admin.query<{
+    id: string;
+    tenant_id: string;
+    scope_key?: string | null;
+    config?: string | null;
+    source_dataset?: string | null;
+  }>(
+    `SELECT id,tenant_id,scope_key,config FROM admin_jobs
+     WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key NOT LIKE ? ESCAPE '!' AND id>?
+     ORDER BY id LIMIT ?`,
+    [retentionRange.lower, retentionRange.upper, '%\tsystem.snapshot!_gc', after, PAGE_SIZE],
     { consistencyClass: 'primary_required' }
   );
+  const scopes: Scope[] = rawScopes.flatMap((row) => {
+    const sourceDataset = extractRetentionScopeDataset(row);
+    return sourceDataset
+      ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
+      : [];
+  });
   const deadline = Date.now() + 10000;
   let visited = 0;
   let nextCursor = after;
@@ -177,7 +210,9 @@ export async function runLogIcebergScheduledMaintenance(
   if (erasureAfter !== '' && !/^[a-f0-9]{64}$/.test(erasureAfter))
     throw new Error('log_iceberg_maintenance_cursor_invalid');
   const erasures = await admin.query<{ id: string; tenant_id: string; subject_id: string }>(
-    `SELECT id,tenant_id,subject_id FROM log_iceberg_subject_erasures WHERE source_dataset='pii.pii_log' AND state!='completed' AND id>? ORDER BY id LIMIT ?`,
+    `SELECT id,tenant_id,subject_id FROM log_iceberg_governance
+     WHERE governance_kind='subject_erasure' AND source_dataset='pii.pii_log' AND state<>'completed' AND id>?
+     ORDER BY id LIMIT ?`,
     [erasureAfter, PAGE_SIZE],
     { consistencyClass: 'primary_required' }
   );
@@ -218,11 +253,25 @@ export async function runLogIcebergScheduledMaintenance(
   const purgeAfter = (await env.AUTHRIM_CONFIG.get(purgeKey)) ?? '';
   if (purgeAfter !== '' && !/^[a-f0-9]{64}$/.test(purgeAfter))
     throw new Error('log_iceberg_maintenance_cursor_invalid');
-  const purgeScopes = await admin.query<Scope>(
-    "SELECT id,tenant_id,source_dataset FROM log_iceberg_retention_jobs WHERE table_uuid=? AND storage_generation=? AND source_dataset='pii.pii_log' AND id>? ORDER BY id LIMIT ?",
-    [config.tableUuid, config.generation, purgeAfter, PAGE_SIZE],
+  const rawPurgeScopes = await admin.query<{
+    id: string;
+    tenant_id: string;
+    scope_key?: string | null;
+    config?: string | null;
+    source_dataset?: string | null;
+  }>(
+    `SELECT id,tenant_id,scope_key,config FROM admin_jobs
+     WHERE job_type='log_iceberg_retention' AND scope_key>=? AND scope_key<? AND scope_key LIKE ? ESCAPE '!' AND id>?
+     ORDER BY id LIMIT ?`,
+    [retentionRange.lower, retentionRange.upper, '%\tpii.pii!_log', purgeAfter, PAGE_SIZE],
     { consistencyClass: 'primary_required' }
   );
+  const purgeScopes: Scope[] = rawPurgeScopes.flatMap((row) => {
+    const sourceDataset = extractRetentionScopeDataset(row);
+    return sourceDataset
+      ? [{ id: row.id, tenant_id: row.tenant_id, source_dataset: sourceDataset }]
+      : [];
+  });
   const purgeDeadline = Date.now() + 10000;
   let purgeVisited = 0,
     nextPurge = purgeAfter;
@@ -288,7 +337,11 @@ export async function resumePendingPiiPurges(
   }
   const pii = ensureDatabaseAdapter(store.source, 'log-iceberg-pii-purge-resume');
   const rows = await pii.query<{ id: string; user_id: string; created_at: number }>(
-    'SELECT id,user_id,created_at FROM pii_log_purge_operations WHERE tenant_id=? AND (created_at>? OR (created_at=? AND id>?)) ORDER BY created_at,id LIMIT 4',
+    `SELECT correlation_id AS id,state_key AS user_id,updated_at AS created_at
+     FROM pii_coordination_state
+     WHERE scope_id=? AND namespace='pii_log_purge' AND correlation_id IS NOT NULL
+       AND (updated_at>? OR (updated_at=? AND correlation_id>?))
+     ORDER BY updated_at,correlation_id LIMIT 4`,
     [tenantId, afterTime, afterTime, afterId],
     { consistencyClass: 'primary_required' }
   );

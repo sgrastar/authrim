@@ -99,8 +99,9 @@ async function findType(
   resourceType: string
 ): Promise<CheckResourceTypeRow | null> {
   return adapter.queryOne<CheckResourceTypeRow>(
-    `SELECT tenant_id, resource_type, relations_json, row_token, revision, created_at, updated_at
-       FROM check_resource_types WHERE tenant_id = ? AND resource_type = ?`,
+    `SELECT tenant_id, resource_type, COALESCE(relations_json, '{}') AS relations_json, row_token, revision, created_at, updated_at
+       FROM check_resources
+      WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_type = ? AND resource_id = '__type__'`,
     [tenantId, resourceType]
   );
 }
@@ -122,9 +123,9 @@ export async function adminCheckResourceTypesListHandler(c: AdminContext) {
   try {
     const { tenantId, adapter } = tenantAdapter(c);
     const rows = await adapter.query<CheckResourceTypeRow>(
-      `SELECT tenant_id, resource_type, relations_json, created_at, updated_at
-         FROM check_resource_types
-        WHERE tenant_id = ?${after ? ' AND resource_type > ?' : ''}
+      `SELECT tenant_id, resource_type, COALESCE(relations_json, '{}') AS relations_json, created_at, updated_at
+         FROM check_resources
+        WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_id = '__type__'${after ? ' AND resource_type > ?' : ''}
         ORDER BY resource_type
         LIMIT ?`,
       [tenantId, ...(after ?? []), limit + 1]
@@ -330,17 +331,17 @@ export async function adminCheckResourceTypePutHandler(c: AdminContext) {
       resourceType,
       before
         ? {
-            sql: `UPDATE check_resource_types
+            sql: `UPDATE check_resources
                      SET relations_json = ?, revision = revision + 1, updated_at = ?
-                   WHERE tenant_id = ? AND resource_type = ? AND row_token = ? AND revision = ?`,
+                   WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_type = ? AND resource_id = '__type__' AND row_token = ? AND revision = ?`,
             params: [written, now, tenantId, resourceType, rowToken, revision],
           }
         : {
-            sql: `INSERT INTO check_resource_types
-                    (tenant_id, resource_type, relations_json, row_token, revision, created_at,
-                     updated_at)
-                  VALUES (?, ?, ?, ?, 0, ?, ?)
-                  ON CONFLICT (tenant_id, resource_type) DO NOTHING`,
+            sql: `INSERT INTO check_resources
+                    (tenant_id, entry_kind, resource_type, resource_id, relations_json, row_token,
+                     revision, created_at, updated_at)
+                  VALUES (?, 'resource_type', ?, '__type__', ?, ?, 0, ?, ?)
+                  ON CONFLICT (tenant_id, entry_kind, resource_type, resource_id) DO NOTHING`,
             params: [tenantId, resourceType, written, rowToken, now, now],
           },
       { rowToken, revision: before ? revision + 1 : 0, relationsJson: written }
@@ -393,8 +394,8 @@ export async function adminCheckResourceTypeDeleteHandler(c: AdminContext) {
       tenantId,
       resourceType,
       {
-        sql: `DELETE FROM check_resource_types
-               WHERE tenant_id = ? AND resource_type = ? AND row_token = ? AND revision = ?`,
+        sql: `DELETE FROM check_resources
+               WHERE tenant_id = ? AND entry_kind = 'resource_type' AND resource_type = ? AND resource_id = '__type__' AND row_token = ? AND revision = ?`,
         params: [tenantId, resourceType, before.row_token, Number(before.revision ?? 0)],
       },
       null
@@ -438,7 +439,7 @@ export async function adminCheckResourcesListHandler(c: AdminContext) {
 
   try {
     const { tenantId, adapter } = tenantAdapter(c);
-    const where = ['tenant_id = ?'];
+    const where = ['tenant_id = ?', "entry_kind = 'resource'"];
     const params: unknown[] = [tenantId];
     if (resourceType !== undefined) {
       where.push('resource_type = ?');

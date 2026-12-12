@@ -15,6 +15,22 @@ const REFRESH_WINDOW_SECONDS = 10 * 60;
 const MAX_ENVIRONMENTS_PER_RUN = 100;
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 
+interface RawStateRow {
+  environment_id: string;
+  row_count: number | null;
+  payload_json: string;
+  rotation_state: LookupHmacRotationState;
+  write_mode: LookupHmacWriteMode;
+  current_key_generation: number;
+  current_key_id: string;
+  current_key_slot: LookupHmacKeySlot;
+  current_key_fingerprint: string;
+  previous_key_generation: number | null;
+  previous_key_id: string | null;
+  previous_key_slot: LookupHmacKeySlot | null;
+  previous_key_fingerprint: string | null;
+}
+
 interface StateRow {
   environment_id: string;
   state_revision: number;
@@ -101,9 +117,13 @@ export class LookupHmacKeyStatePublisher {
     }
     const rows = await this.env.CONTROL_DB.prepare(
       `SELECT state.environment_id
-         FROM control_lookup_hmac_key_states state
-         LEFT JOIN control_lookup_hmac_key_state_publications publication
+         FROM control_key_states state
+         LEFT JOIN control_registry_publications publication
            ON publication.environment_id = state.environment_id
+          AND publication.publication_kind = 'lookup_hmac_key_state'
+          AND publication.subject_key = 'singleton'
+        WHERE state.record_kind = 'lookup_hmac_state'
+          AND state.state_key = 'singleton'
         ORDER BY CASE
                    WHEN publication.environment_id IS NULL THEN 0
                    WHEN publication.status = 'publishing' THEN 1
@@ -180,18 +200,27 @@ export class LookupHmacKeyStatePublisher {
       },
       privateJwk: runtimeRegistryPrivateJwk(this.env),
     });
+    const objectKey = buildLookupHmacKeyStateSnapshotKey(environmentId);
+    const signingKeyId = this.env.TENANT_RUNTIME_REGISTRY_SIGNING_KEY_ID ?? null;
     if (existing) {
       const updated = await this.env.CONTROL_DB.prepare(
-        `UPDATE control_lookup_hmac_key_state_publications
-            SET publication_generation = ?, state_revision = ?, state_digest = ?,
+        `UPDATE control_registry_publications
+            SET generation = ?, secondary_generation = ?, content_digest = ?,
+                registry_object_key = ?, signing_key_id = ?,
                 snapshot_jws = ?, issued_at = ?, expires_at = ?, status = 'publishing',
                 updated_at = ?
-          WHERE environment_id = ? AND publication_generation = ? AND status = ?`
+          WHERE environment_id = ?
+            AND publication_kind = 'lookup_hmac_key_state'
+            AND subject_key = 'singleton'
+            AND generation = ?
+            AND status = ?`
       )
         .bind(
           generation,
           desired.state_revision,
           digest,
+          objectKey,
+          signingKeyId,
           snapshot,
           issuedAt,
           expiresAt,
@@ -206,17 +235,21 @@ export class LookupHmacKeyStatePublisher {
       }
     } else {
       const inserted = await this.env.CONTROL_DB.prepare(
-        `INSERT OR IGNORE INTO control_lookup_hmac_key_state_publications (
-           environment_id, publication_generation, state_revision, state_digest,
-           snapshot_jws, issued_at, expires_at, status, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?)`
+        `INSERT INTO control_registry_publications (
+           environment_id, publication_kind, subject_key, generation, secondary_generation,
+           status, registry_object_key, content_digest, snapshot_jws, signing_key_id,
+           issued_at, expires_at, updated_at
+         ) VALUES (?, 'lookup_hmac_key_state', 'singleton', ?, ?, 'publishing', ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(environment_id, publication_kind, subject_key) DO NOTHING`
       )
         .bind(
           environmentId,
           generation,
           desired.state_revision,
+          objectKey,
           digest,
           snapshot,
+          signingKeyId,
           issuedAt,
           expiresAt,
           now
@@ -238,22 +271,69 @@ export class LookupHmacKeyStatePublisher {
   }
 
   private async state(environmentId: string): Promise<StateRow | null> {
-    return this.env.CONTROL_DB.prepare(
-      `SELECT environment_id, state_revision, rotation_state, write_mode,
-              current_key_generation, current_key_id, current_key_slot,
-              current_key_fingerprint, previous_key_generation, previous_key_id,
-              previous_key_slot, previous_key_fingerprint
-         FROM control_lookup_hmac_key_states WHERE environment_id = ?`
+    const row = await this.env.CONTROL_DB.prepare(
+      `SELECT environment_id, row_count, payload_json,
+              state AS rotation_state, write_mode,
+              key_generation AS current_key_generation,
+              key_id AS current_key_id,
+              slot AS current_key_slot,
+              key_fingerprint AS current_key_fingerprint,
+              secondary_key_generation AS previous_key_generation,
+              secondary_key_id AS previous_key_id,
+              secondary_slot AS previous_key_slot,
+              secondary_key_fingerprint AS previous_key_fingerprint
+         FROM control_key_states
+        WHERE environment_id = ?
+          AND record_kind = 'lookup_hmac_state'
+          AND state_key = 'singleton'`
     )
       .bind(environmentId)
-      .first<StateRow>();
+      .first<RawStateRow>();
+    if (!row) return null;
+    let stateRevision = row.row_count !== null ? Number(row.row_count) : null;
+    if (stateRevision === null) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(row.payload_json) as unknown;
+      } catch {
+        throw new Error('lookup_hmac_key_state_row_invalid');
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('lookup_hmac_key_state_row_invalid');
+      }
+      const candidate = (parsed as { stateRevision?: unknown }).stateRevision;
+      stateRevision = candidate === undefined ? 1 : Number(candidate);
+    }
+    if (!Number.isSafeInteger(stateRevision) || stateRevision < 1) {
+      throw new Error('lookup_hmac_key_state_row_invalid');
+    }
+    return {
+      environment_id: row.environment_id,
+      state_revision: stateRevision,
+      rotation_state: row.rotation_state,
+      write_mode: row.write_mode,
+      current_key_generation: row.current_key_generation,
+      current_key_id: row.current_key_id,
+      current_key_slot: row.current_key_slot,
+      current_key_fingerprint: row.current_key_fingerprint,
+      previous_key_generation: row.previous_key_generation,
+      previous_key_id: row.previous_key_id,
+      previous_key_slot: row.previous_key_slot,
+      previous_key_fingerprint: row.previous_key_fingerprint,
+    };
   }
 
   private async publication(environmentId: string): Promise<PublicationRow | null> {
     return this.env.CONTROL_DB.prepare(
-      `SELECT environment_id, publication_generation, state_revision, state_digest,
+      `SELECT environment_id,
+              generation AS publication_generation,
+              secondary_generation AS state_revision,
+              content_digest AS state_digest,
               snapshot_jws, issued_at, expires_at, status
-         FROM control_lookup_hmac_key_state_publications WHERE environment_id = ?`
+         FROM control_registry_publications
+        WHERE environment_id = ?
+          AND publication_kind = 'lookup_hmac_key_state'
+          AND subject_key = 'singleton'`
     )
       .bind(environmentId)
       .first<PublicationRow>();
@@ -268,13 +348,21 @@ export class LookupHmacKeyStatePublisher {
     if (!(await this.isReflected(state, store))) {
       throw new Error('lookup_hmac_key_state_publication_reflection_failed');
     }
+    const now = this.now();
     const completed = await this.env.CONTROL_DB.prepare(
-      `UPDATE control_lookup_hmac_key_state_publications SET status = 'active', updated_at = ?
-        WHERE environment_id = ? AND publication_generation = ? AND state_revision = ?
-          AND status = 'publishing' AND snapshot_jws = ?`
+      `UPDATE control_registry_publications
+          SET status = 'active', published_at = ?, updated_at = ?
+        WHERE environment_id = ?
+          AND publication_kind = 'lookup_hmac_key_state'
+          AND subject_key = 'singleton'
+          AND generation = ?
+          AND secondary_generation = ?
+          AND status = 'publishing'
+          AND snapshot_jws = ?`
     )
       .bind(
-        this.now(),
+        now,
+        now,
         state.environment_id,
         state.publication_generation,
         state.state_revision,

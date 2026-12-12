@@ -63,15 +63,17 @@ export interface AdminRebacDefinitionUpdateInput {
 export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDefinitionEntity> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
-      tableName: 'admin_rebac_definitions',
+      tableName: 'admin_policies',
       primaryKey: 'id',
       softDelete: false,
       allowedFields: [
         'tenant_id',
-        'relation_name',
+        'policy_kind',
+        'name',
         'display_name',
         'description',
         'priority',
+        'resource_pattern',
         'is_system',
       ],
     });
@@ -97,10 +99,11 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     };
 
     const sql = `
-      INSERT INTO admin_rebac_definitions (
-        id, tenant_id, relation_name, display_name, description,
-        priority, is_system, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO admin_policies (
+        id, tenant_id, policy_kind, name, display_name, description,
+        effect, priority, resource_pattern, actions_json, conditions_json,
+        is_active, is_system, created_at, updated_at
+      ) VALUES (?, ?, 'rebac_definition', ?, ?, ?, 'allow', ?, NULL, '["*"]', '{}', 1, ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
@@ -123,7 +126,7 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
    */
   async getDefinition(id: string): Promise<AdminRebacDefinition | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_rebac_definitions WHERE id = ?',
+      "SELECT * FROM admin_policies WHERE id = ? AND policy_kind = 'rebac_definition'",
       [id]
     );
     return row ? this.rowToDefinition(row) : null;
@@ -137,7 +140,7 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     relationName: string
   ): Promise<AdminRebacDefinition | null> {
     const row = await this.adapter.queryOne<Record<string, unknown>>(
-      'SELECT * FROM admin_rebac_definitions WHERE tenant_id = ? AND relation_name = ?',
+      "SELECT * FROM admin_policies WHERE tenant_id = ? AND policy_kind = 'rebac_definition' AND name = ?",
       [tenantId, relationName]
     );
     return row ? this.rowToDefinition(row) : null;
@@ -154,12 +157,14 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     const params: unknown[] = [tenantId];
 
     if (options?.includeSystem) {
-      sql = 'SELECT * FROM admin_rebac_definitions WHERE (tenant_id = ? OR is_system = 1)';
+      sql =
+        "SELECT * FROM admin_policies WHERE (tenant_id = ? OR is_system = 1) AND policy_kind = 'rebac_definition'";
     } else {
-      sql = 'SELECT * FROM admin_rebac_definitions WHERE tenant_id = ? AND is_system = 0';
+      sql =
+        "SELECT * FROM admin_policies WHERE tenant_id = ? AND is_system = 0 AND policy_kind = 'rebac_definition'";
     }
 
-    sql += ' ORDER BY priority DESC, relation_name ASC';
+    sql += ' ORDER BY priority DESC, name ASC';
 
     if (options?.limit) {
       sql += ' LIMIT ?';
@@ -171,7 +176,9 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     }
 
     const rows = await this.adapter.query<Record<string, unknown>>(sql, params);
-    return rows.map((row) => this.rowToDefinition(row));
+    return rows
+      .filter((row) => !row.policy_kind || row.policy_kind === 'rebac_definition')
+      .map((row) => this.rowToDefinition(row));
   }
 
   /**
@@ -181,7 +188,7 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     id: string,
     input: AdminRebacDefinitionUpdateInput
   ): Promise<AdminRebacDefinition | null> {
-    const existing = await this.findById(id);
+    const existing = await this.getDefinition(id);
     if (!existing) {
       return null;
     }
@@ -208,25 +215,24 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     }
 
     if (updates.length === 0) {
-      return this.entityToDefinition(existing);
+      return existing;
     }
 
     updates.push('updated_at = ?');
     values.push(getCurrentTimestamp());
     values.push(id);
 
-    const sql = `UPDATE admin_rebac_definitions SET ${updates.join(', ')} WHERE id = ?`;
+    const sql = `UPDATE admin_policies SET ${updates.join(', ')} WHERE id = ? AND policy_kind = 'rebac_definition'`;
     await this.adapter.execute(sql, values);
 
-    const updated = await this.findById(id);
-    return updated ? this.entityToDefinition(updated) : null;
+    return this.getDefinition(id);
   }
 
   /**
    * Delete definition
    */
   async deleteDefinition(id: string): Promise<boolean> {
-    const existing = await this.findById(id);
+    const existing = await this.getDefinition(id);
     if (!existing) {
       return false;
     }
@@ -236,9 +242,10 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
       throw new Error('Cannot delete system ReBAC definition');
     }
 
-    const result = await this.adapter.execute('DELETE FROM admin_rebac_definitions WHERE id = ?', [
-      id,
-    ]);
+    const result = await this.adapter.execute(
+      "DELETE FROM admin_policies WHERE id = ? AND policy_kind = 'rebac_definition'",
+      [id]
+    );
     return result.rowsAffected > 0;
   }
 
@@ -249,13 +256,13 @@ export class AdminRebacDefinitionRepository extends BaseRepository<AdminRebacDef
     return {
       id: row.id as string,
       tenant_id: row.tenant_id as string,
-      relation_name: row.relation_name as string,
+      relation_name: (row.name ?? row.relation_name) as string,
       display_name: row.display_name as string | null,
       description: row.description as string | null,
-      priority: (row.priority as number) ?? 0,
+      priority: Number(row.priority ?? 0),
       is_system: dbFlag(row.is_system),
-      created_at: row.created_at as number,
-      updated_at: row.updated_at as number,
+      created_at: Number(row.created_at),
+      updated_at: Number(row.updated_at),
     };
   }
 

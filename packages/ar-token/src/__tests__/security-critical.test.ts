@@ -549,7 +549,7 @@ function resetAllMocks() {
     id: `account-${userId}`,
     tenant_id: 'default',
     subject_id: `subject-${userId}`,
-    legacy_user_id: userId,
+    user_id: userId,
     account_type: 'end_user',
     lifecycle_state: 'active',
     display_label: null,

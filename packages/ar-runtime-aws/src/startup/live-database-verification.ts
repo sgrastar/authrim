@@ -12,8 +12,8 @@ import { verifyActivatedLoginProjections } from './live-login-projections';
 const MUTABLE_DATASETS = [
   'core.identity_accounts',
   'core.passkeys',
-  'core.service_group_inputs',
-  'core.account_webhook_outbox',
+  'core.dynamic_group_evaluations',
+  'core.core_event_outbox',
 ] as const;
 const ACCOUNT_COLUMNS =
   POSTGRES_RESTORE_TABLE_CONTRACTS.find((spec) => spec.datasetId === 'core.identity_accounts')

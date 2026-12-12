@@ -69,7 +69,9 @@ describe('plugin resource binding plan parsing', () => {
     expect(
       database
         .prepare(
-          'SELECT state, last_error_code, updated_at FROM control_plugin_resource_binding_reconciliations'
+          `SELECT status AS state, last_error_code, updated_at
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_binding_reconciliation'`
         )
         .get()
     ).toEqual({ state, last_error_code: code, updated_at: 100 });
@@ -224,7 +226,9 @@ describe('plugin resource binding plan parsing', () => {
     expect(
       database
         .prepare(
-          'SELECT state, last_error_code FROM control_plugin_resource_binding_reconciliations'
+          `SELECT status AS state, last_error_code
+             FROM control_operation_targets
+            WHERE target_kind = 'plugin_binding_reconciliation'`
         )
         .get()
     ).toEqual({ state: 'pending', last_error_code: 'plugin_resource_binding_smoke_unavailable' });
@@ -256,7 +260,12 @@ describe('plugin resource binding plan parsing', () => {
     seedTarget(database, { map: '[]' });
     await reconcile();
     expect(
-      database.prepare('SELECT state FROM control_plugin_resource_binding_reconciliations').get()
+      database
+        .prepare(
+          `SELECT status AS state FROM control_operation_targets
+            WHERE target_kind = 'plugin_binding_reconciliation'`
+        )
+        .get()
     ).toEqual({ state: 'pending' });
     // The blocked operation is no longer due, so the unpatched target is not retried.
     expect(await reconcile()).toMatchObject({ attempted: 0 });
@@ -281,7 +290,9 @@ describe('plugin resource binding plan parsing', () => {
         bindings: JSON.stringify([{ name, type: 'd1', database_id: 'x' }]),
       });
       await expectBlocked('plugin_resource_binding_plan_invalid');
-      database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+      database.exec(
+        "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+      );
       database.exec("UPDATE control_operations SET status = 'running', last_error_code = NULL");
     }
   });
@@ -292,7 +303,9 @@ describe('plugin resource binding plan parsing', () => {
         map: mapWith([resourceEntry(0, { ownershipFingerprint: fingerprint })]),
       });
       await expectBlocked('plugin_resource_binding_map_invalid');
-      database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+      database.exec(
+        "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+      );
       database.exec("UPDATE control_operations SET status = 'running', last_error_code = NULL");
     }
     seedTarget(database, { map: mapJson({ capabilityManifestDigest: `z${'9'.repeat(64)}` }) });
@@ -348,7 +361,9 @@ describe('plugin resource binding plan parsing', () => {
     for (const [, patch] of variants) {
       seedTarget(database, { map: mapJson(patch) });
       await expectBlocked('plugin_resource_binding_map_invalid');
-      database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+      database.exec(
+        "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+      );
       database.exec("UPDATE control_operations SET status = 'running', last_error_code = NULL");
     }
     for (const patch of [
@@ -359,7 +374,9 @@ describe('plugin resource binding plan parsing', () => {
     ]) {
       seedTarget(database, { map: mapWith([resourceEntry(0, patch)]) });
       await expectBlocked('plugin_resource_binding_map_invalid');
-      database.exec('DELETE FROM control_plugin_resource_binding_reconciliations');
+      database.exec(
+        "DELETE FROM control_operation_targets WHERE target_kind = 'plugin_binding_reconciliation'"
+      );
       database.exec("UPDATE control_operations SET status = 'running', last_error_code = NULL");
     }
   });

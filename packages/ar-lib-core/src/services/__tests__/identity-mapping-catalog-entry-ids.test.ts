@@ -13,6 +13,12 @@ import {
 } from '../identity-mapping-runtime-resolver';
 import { loadMappingBindingBySetId } from '../identity-mapping-set-binding';
 import {
+  parseStoredAuthoringGraph,
+  parseStoredJsonArray,
+  type StoredAuthoringGraph,
+  type StoredCatalogEntry,
+} from '../mapping-graph-snapshot';
+import {
   openAdminDatabase,
   seedDestinationProfile,
   seedMapping,
@@ -21,28 +27,76 @@ import {
 
 type Database = ReturnType<typeof openAdminDatabase>;
 
+function mutateAuthoringGraph(
+  db: Database,
+  owner: string,
+  mutator: (graph: StoredAuthoringGraph) => void
+): void {
+  const row = db
+    .prepare(
+      `SELECT authoring_graph_json FROM field_mapping_versions WHERE tenant_id = ? AND id = 'ver-x'`
+    )
+    .get(owner) as { authoring_graph_json: string };
+  const graph = parseStoredAuthoringGraph(row.authoring_graph_json);
+  mutator(graph);
+  db.prepare(
+    `UPDATE field_mapping_versions SET authoring_graph_json = ? WHERE tenant_id = ? AND id = 'ver-x'`
+  ).run(JSON.stringify(graph), owner);
+}
+
 /** A set whose catalog has `email` (pii) and `account_id` (internal), and one edge reading email. */
 function seed(owner: string, source: Record<string, unknown>): Database {
   const db = openAdminDatabase();
   seed.rows(db, owner);
-  db.prepare('UPDATE mapping_rule_edges SET source_ref_json = ?').run(
-    JSON.stringify({ side: 'source', ...source })
-  );
+  mutateAuthoringGraph(db, owner, (graph) => {
+    graph.rules[0].edges[0].source_ref_json = JSON.stringify({ side: 'source', ...source });
+  });
   return db;
 }
 seed.rows = (db: Database, owner: string) => {
   seedMapping(db, { owner, id: 'x' });
   seedDestinationProfile(db, { owner, id: 'profile-x' });
+  const catalogRow = db
+    .prepare(
+      `SELECT entries_json FROM schema_catalog_versions
+        WHERE tenant_id = ? AND id = 'catalog-x' AND version_kind = 'catalog_version'`
+    )
+    .get(owner) as { entries_json: string };
+  const entries = parseStoredJsonArray<StoredCatalogEntry>(catalogRow.entries_json);
   // Row ID `entry-internal`, stable ID `field.internal.account`: another place, not sensitive.
-  db.prepare(
-    `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, classification, created_at, updated_at)
-     VALUES ('entry-internal', ?, 'catalog-x', 'field.internal.account', 'authrim.profile', 'account_id', 'canonical', 'string', 'internal', 1, 1)`
-  ).run(owner);
+  entries.push({
+    id: 'entry-internal',
+    stable_field_id: 'field.internal.account',
+    namespace: 'authrim.profile',
+    path: 'account_id',
+    target_taxonomy: 'canonical',
+    value_type: 'string',
+    cardinality: 'single',
+    classification: 'internal',
+    aliases_json: null,
+    validation_json: null,
+    created_at: 1,
+    updated_at: 1,
+  });
   // An entry that describes what is released, not what is read.
+  entries.push({
+    id: 'entry-claim',
+    stable_field_id: 'field.oidc.email',
+    namespace: 'oidc.claim',
+    path: 'email',
+    target_taxonomy: 'destination',
+    value_type: 'string',
+    cardinality: 'single',
+    classification: 'pii',
+    aliases_json: null,
+    validation_json: null,
+    created_at: 1,
+    updated_at: 1,
+  });
   db.prepare(
-    `INSERT INTO field_catalog_entries (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, classification, created_at, updated_at)
-     VALUES ('entry-claim', ?, 'catalog-x', 'field.oidc.email', 'oidc.claim', 'email', 'destination', 'string', 'pii', 1, 1)`
-  ).run(owner);
+    `UPDATE schema_catalog_versions SET entries_json = ?
+      WHERE tenant_id = ? AND id = 'catalog-x' AND version_kind = 'catalog_version'`
+  ).run(JSON.stringify(entries), owner);
 };
 
 const OIDC = { protocol: 'oidc', role: 'op' } as const;
@@ -258,18 +312,21 @@ describe('the destination of a platform-owned Mapping Set that names a catalog e
   /** The edge reads email and releases it under `claim`, naming `catalogEntryId` for the claim. */
   function seedClaim(claim: string, catalogEntryId: string): Database {
     const db = seed(P, { namespace: 'authrim.profile', path: 'email' });
-    db.prepare('UPDATE mapping_rules SET target_ref_json = ?').run(
-      JSON.stringify({ side: 'destination', namespace: 'oidc.claim', path: claim, catalogEntryId })
-    );
-    db.prepare('UPDATE mapping_rule_edges SET target_ref_json = ?').run(
-      JSON.stringify({
+    mutateAuthoringGraph(db, P, (graph) => {
+      graph.rules[0].target_ref_json = JSON.stringify({
+        side: 'destination',
+        namespace: 'oidc.claim',
+        path: claim,
+        catalogEntryId,
+      });
+      graph.rules[0].edges[0].target_ref_json = JSON.stringify({
         side: 'destination',
         namespace: 'oidc.claim',
         path: claim,
         profileId: 'profile-x',
         catalogEntryId,
-      })
-    );
+      });
+    });
     return db;
   }
 
@@ -318,15 +375,15 @@ describe('the destination of a platform-owned Mapping Set that names a catalog e
 
   it('is read as stored in a set a tenant owns', async () => {
     const db = seed('tenant-a', { namespace: 'authrim.profile', path: 'email' });
-    db.prepare('UPDATE mapping_rule_edges SET target_ref_json = ?').run(
-      JSON.stringify({
+    mutateAuthoringGraph(db, 'tenant-a', (graph) => {
+      graph.rules[0].edges[0].target_ref_json = JSON.stringify({
         side: 'destination',
         namespace: 'oidc.claim',
         path: 'mail',
         profileId: 'profile-x',
         catalogEntryId: 'entry-x',
-      })
-    );
+      });
+    });
 
     const binding = await load(db, 'tenant-a');
 
@@ -381,15 +438,15 @@ describe('the shared resolver for another protocol', () => {
 
   it('leaves the target reference of a SAML mapping as stored', async () => {
     const db = seed('tenant-a', { namespace: 'authrim.profile', path: 'email' });
-    db.prepare('UPDATE mapping_rule_edges SET target_ref_json = ?').run(
-      JSON.stringify({
+    mutateAuthoringGraph(db, 'tenant-a', (graph) => {
+      graph.rules[0].edges[0].target_ref_json = JSON.stringify({
         side: 'destination',
         namespace: 'saml.attribute',
         path: 'email',
         profileId: 'profile-x',
         catalogEntryId: 'entry-x',
-      })
-    );
+      });
+    });
 
     const binding = await resolveRuntimeIdentityMappingBinding(sqliteAdapter(db), {
       tenantId: 'tenant-a',

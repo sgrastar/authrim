@@ -151,14 +151,9 @@ function tenantLevelStatements(tenantId: string): PreparedStatement[] {
       params: [tenantId],
     },
     {
-      sql: 'DELETE FROM admin_agent_login_handoffs WHERE target_tenant_id = ?',
+      sql: "DELETE FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND tenant_id = ?",
       params: [tenantId],
     },
-    {
-      sql: 'DELETE FROM admin_invitation_enrollments WHERE invitation_id IN (SELECT id FROM admin_invitations WHERE tenant_id = ?)',
-      params: [tenantId],
-    },
-    { sql: 'DELETE FROM admin_invitation_groups WHERE tenant_id = ?', params: [tenantId] },
     { sql: 'DELETE FROM admin_invitations WHERE tenant_id = ?', params: [tenantId] },
   ];
 }
@@ -240,12 +235,12 @@ async function referencedElsewhere(
     })),
     {
       reason: 'agent_reference_outside_tenant',
-      sql: `SELECT DISTINCT user_id AS id FROM agent_consents WHERE tenant_id <> ? AND user_id IN (${list})`,
+      sql: `SELECT DISTINCT user_id AS id FROM agent_baseline_assignments WHERE record_kind = 'agent_consent' AND tenant_id <> ? AND user_id IN (${list})`,
       params: [tenantId, ...ids],
     },
     {
       reason: 'agent_reference_outside_tenant',
-      sql: `SELECT DISTINCT user_id AS id FROM agent_elevation_challenges WHERE tenant_id <> ? AND user_id IN (${list})`,
+      sql: `SELECT DISTINCT user_id AS id FROM agent_auth_sessions WHERE session_kind = 'elevation_challenge' AND tenant_id <> ? AND user_id IN (${list})`,
       params: [tenantId, ...ids],
     },
     {
@@ -258,21 +253,35 @@ async function referencedElsewhere(
       reason: 'agent_reference_outside_tenant',
       sql: `SELECT DISTINCT g.grantor_id AS id
               FROM admin_agent_grants g
-              JOIN agent_bulk_plans p ON p.grant_id = g.id
-             WHERE g.tenant_id = ? AND p.control_tenant_id <> ? AND g.grantor_id IN (${list})`,
+              JOIN agent_execution_plans p ON p.id = g.id OR p.grant_id = g.id
+             WHERE p.plan_kind = 'bulk' AND g.tenant_id = ? AND p.tenant_id <> ? AND g.grantor_id IN (${list})`,
       params: [tenantId, tenantId, ...ids],
-    },
-    {
-      // Restore mappings are immutable once approved (a trigger refuses their deletion).
-      reason: 'backup_admin_mapping',
-      sql: `SELECT DISTINCT target_admin_id AS id FROM tenant_backup_admin_mappings WHERE target_admin_id IN (${list})`,
-      params: [...ids],
     },
   ];
   const kept = new Map<string, TenantAdminKeptReason>();
   for (const probe of probes) {
     const rows = await adapter.query<{ id: string }>(probe.sql, probe.params);
     for (const row of rows) if (!kept.has(row.id)) kept.set(row.id, probe.reason);
+  }
+  const idSet = new Set(ids);
+  const mappingOps = await adapter.query<{ admin_mapping_json: string | null }>(
+    `SELECT admin_mapping_json FROM tenant_backup_operations WHERE admin_mapping_json IS NOT NULL`
+  );
+  for (const row of mappingOps) {
+    if (!row.admin_mapping_json) continue;
+    try {
+      const parsed = JSON.parse(row.admin_mapping_json) as {
+        mappings?: Record<string, { target_admin_id?: unknown }>;
+      };
+      for (const entry of Object.values(parsed.mappings ?? {})) {
+        const targetId = entry?.target_admin_id;
+        if (typeof targetId === 'string' && idSet.has(targetId) && !kept.has(targetId)) {
+          kept.set(targetId, 'backup_admin_mapping');
+        }
+      }
+    } catch {
+      // Malformed mapping JSON cannot protect an arbitrary ID.
+    }
   }
   return kept;
 }
@@ -296,8 +305,7 @@ function adminDeactivateStatements(
     },
     ...[
       'admin_sessions',
-      'admin_passkeys',
-      'admin_second_factors',
+      'admin_credentials',
       'admin_second_factor_recoveries',
       'admin_setup_tokens',
     ].map((table) => ({
@@ -318,32 +326,23 @@ function adminBatchStatements(tenantId: string, ids: string[]): PreparedStatemen
     {
       sql: `DELETE FROM agent_bulk_tenant_executions
              WHERE EXISTS (
-               SELECT 1 FROM agent_bulk_plans p
-                WHERE p.id = agent_bulk_tenant_executions.bulk_plan_id
+               SELECT 1 FROM agent_execution_plans p
+                WHERE p.plan_kind = 'bulk'
+                  AND p.id = agent_bulk_tenant_executions.bulk_plan_id
                   AND p.version = agent_bulk_tenant_executions.bulk_plan_version
                   AND p.grant_id IN (${grants}))`,
       params: grantParams,
     },
-    { sql: `DELETE FROM agent_bulk_plans WHERE grant_id IN (${grants})`, params: grantParams },
     {
-      sql: `DELETE FROM agent_configuration_plan_steps
-             WHERE EXISTS (
-               SELECT 1 FROM agent_configuration_plans p
-                WHERE p.id = agent_configuration_plan_steps.plan_id
-                  AND p.version = agent_configuration_plan_steps.plan_version
-                  AND p.grant_id IN (${grants}))`,
+      sql: `DELETE FROM agent_execution_plans WHERE plan_kind IN ('bulk', 'configuration') AND grant_id IN (${grants})`,
       params: grantParams,
     },
     {
-      sql: `DELETE FROM agent_configuration_plans WHERE grant_id IN (${grants})`,
+      sql: `DELETE FROM agent_auth_sessions WHERE session_kind = 'delegation_jti' AND grant_id IN (${grants})`,
       params: grantParams,
     },
     {
-      sql: `DELETE FROM admin_agent_delegation_jtis WHERE grant_id IN (${grants})`,
-      params: grantParams,
-    },
-    {
-      sql: `DELETE FROM admin_agent_token_revocation_outbox WHERE grant_id IN (${grants})`,
+      sql: `DELETE FROM admin_event_outbox WHERE topic = 'agent.token_revocation' AND grant_id IN (${grants})`,
       params: grantParams,
     },
     {
@@ -352,17 +351,18 @@ function adminBatchStatements(tenantId: string, ids: string[]): PreparedStatemen
       params: [...ids, ...grantParams],
     },
     {
-      sql: `DELETE FROM agent_elevation_challenges
-             WHERE user_id IN (${list}) OR grant_id IN (${grants})`,
+      sql: `DELETE FROM agent_auth_sessions
+             WHERE session_kind = 'elevation_challenge' AND (user_id IN (${list}) OR grant_id IN (${grants}))`,
       params: [...ids, ...grantParams],
     },
     {
-      sql: `DELETE FROM agent_consents WHERE user_id IN (${list}) OR grant_id IN (${grants})`,
+      sql: `DELETE FROM agent_baseline_assignments
+             WHERE record_kind = 'agent_consent' AND (user_id IN (${list}) OR grant_id IN (${grants}))`,
       params: [...ids, ...grantParams],
     },
     { sql: `DELETE FROM admin_agent_grants WHERE id IN (${grants})`, params: grantParams },
     {
-      sql: `DELETE FROM admin_agent_login_handoffs WHERE admin_user_id IN (${list})`,
+      sql: `DELETE FROM agent_auth_sessions WHERE session_kind = 'login_handoff' AND user_id IN (${list})`,
       params: [...ids],
     },
     // Sessions, passkeys, second factors and their recoveries, setup tokens, attribute values,

@@ -88,7 +88,7 @@ function openAdminDatabase(): SQLiteDatabase {
 function insertAccount(db: SQLiteDatabase, userId: string, createdAt: number): void {
   db.prepare(
     `INSERT INTO identity_accounts (
-       id, tenant_id, account_type, lifecycle_state, legacy_user_id, metadata_json,
+       id, tenant_id, account_type, lifecycle_state, user_id, metadata_json,
        created_at, updated_at
      ) VALUES (?, 'tenant-a', 'person', 'active', ?, '{"status":"active"}', ?, ?)`
   ).run(`account-${userId}`, userId, createdAt, createdAt);
@@ -270,12 +270,12 @@ describe('admin jobs created through the admin API', () => {
     expect(
       core
         .prepare(
-          "SELECT legacy_user_id, json_extract(metadata_json, '$.status') AS status FROM identity_accounts ORDER BY legacy_user_id"
+          "SELECT user_id, json_extract(metadata_json, '$.status') AS status FROM identity_accounts ORDER BY user_id"
         )
         .all()
     ).toEqual([
-      { legacy_user_id: USER_A, status: 'suspended' },
-      { legacy_user_id: USER_B, status: 'suspended' },
+      { user_id: USER_A, status: 'suspended' },
+      { user_id: USER_B, status: 'suspended' },
     ]);
   });
 

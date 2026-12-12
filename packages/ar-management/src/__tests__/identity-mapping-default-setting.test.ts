@@ -183,7 +183,7 @@ describe('saving a tenant’s default Mapping Set', () => {
     expect((await t.get(cookie, TENANT_URL)).values[KEY]).toBe('set-plat');
     const history = t.db
       .prepare(
-        'SELECT tier,before_json,after_json,via,status,source_version,actor_id FROM identity_mapping_level_history ORDER BY created_at,id'
+        "SELECT tier_or_scope AS tier,before_json,after_json,via,status,source_version,actor_id FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY created_at,id"
       )
       .all() as Array<{ after_json: string; source_version: string }>;
     expect(history).toMatchObject([
@@ -206,7 +206,11 @@ describe('saving a tenant’s default Mapping Set', () => {
     expect(history[1].source_version).toBe(await t.version(cookie, TENANT_URL));
     expect((await t.patch(cookie, TENANT_URL, { set: { [KEY]: 'set-plat' } })).status).toBe(200);
     expect(
-      t.db.prepare('SELECT COUNT(*) AS count FROM identity_mapping_level_history').get()
+      t.db
+        .prepare(
+          "SELECT COUNT(*) AS count FROM admin_config_history WHERE resource_type='identity_mapping_level'"
+        )
+        .get()
     ).toEqual({ count: 2 });
   });
 
@@ -246,7 +250,7 @@ describe('saving a tenant’s default Mapping Set', () => {
     expect(
       t.db
         .prepare(
-          'SELECT before_json,after_json FROM identity_mapping_level_history ORDER BY created_at DESC,id DESC LIMIT 1'
+          "SELECT before_json,after_json FROM admin_config_history WHERE resource_type='identity_mapping_level' ORDER BY created_at DESC,id DESC LIMIT 1"
         )
         .get()
     ).toEqual({ before_json: '"set-own"', after_json: 'null' });
@@ -287,22 +291,22 @@ describe('saving a tenant’s default Mapping Set', () => {
     ],
     [
       'a set with no active activation',
-      "UPDATE field_mapping_activations SET lifecycle_state = 'inactive' WHERE id = 'act-own'",
+      "UPDATE field_mapping_sets SET active_version_id = NULL, activations_json = json_set(activations_json, '$[0].lifecycle_state', 'inactive') WHERE id = 'set-own'",
       'identity_mapping_set_inactive',
     ],
     [
       'a set with no active compiled snapshot',
-      "UPDATE compiled_mapping_snapshots SET lifecycle_state = 'superseded' WHERE id = 'snap-own'",
+      "UPDATE field_mapping_versions SET active_snapshot_id = NULL, compiled_snapshot_state = 'superseded', compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].lifecycle_state', 'superseded') WHERE id = 'ver-own'",
       'identity_mapping_set_inactive',
     ],
     [
       'a set whose Destination Profile is a SAML one',
-      "UPDATE destination_profiles SET destination_type = 'saml' WHERE id = 'profile-own'",
+      "UPDATE mapping_profiles SET profile_type = 'saml' WHERE profile_kind = 'destination' AND id = 'profile-own'",
       'identity_mapping_destination_profile_invalid',
     ],
     [
       'a set that releases into two Destination Profiles',
-      'INSERT INTO mapping_rule_edges (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at) VALUES (\'edge-2\', \'tenant-a\', \'rule-own\', \'{"side":"source","namespace":"authrim.profile","path":"email"}\', \'{"side":"destination","profileId":"profile-two","namespace":"oidc.claim","path":"email"}\', \'direct\', 1, 1, 1)',
+      `UPDATE field_mapping_versions SET authoring_graph_json = json_insert(authoring_graph_json, '$.rules[0].edges[#]', json('{"id":"edge-2","source_ref_json":"{\\"side\\":\\"source\\",\\"namespace\\":\\"authrim.profile\\",\\"path\\":\\"email\\"}","target_ref_json":"{\\"side\\":\\"destination\\",\\"profileId\\":\\"profile-two\\",\\"namespace\\":\\"oidc.claim\\",\\"path\\":\\"email\\"}","edge_kind":"direct","display_order":1,"created_at":1,"updated_at":1}')) WHERE id = 'ver-own'`,
       'identity_mapping_destination_profile_invalid',
     ],
   ])('refuses %s', async (_name, sql, reason) => {
@@ -323,7 +327,7 @@ describe('saving a tenant’s default Mapping Set', () => {
     const t = setup();
     const cookie = t.admin();
     t.db.exec(
-      `UPDATE mapping_rule_edges SET source_ref_json = '{"side":"source","namespace":"authrim.custom_claims","path":"tier"}' WHERE tenant_id = 'platform'`
+      `UPDATE field_mapping_versions SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].edges[0].source_ref_json', '{"side":"source","namespace":"authrim.custom_claims","path":"tier"}') WHERE tenant_id = 'platform'`
     );
 
     for (const url of [TENANT_URL, PLATFORM_URL]) {
@@ -544,7 +548,11 @@ describe('saving the platform’s default Mapping Set', () => {
 
 describe('platform preview guards', () => {
   const snapshot = (t: ReturnType<typeof setup>) => ({
-    canonical: t.db.prepare('SELECT * FROM platform_settings_documents').all(),
+    canonical: t.db
+      .prepare(
+        "SELECT * FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+      )
+      .all(),
     kv: [...t.settings.store],
     puts: t.settings.put.mock.calls.length,
   });
@@ -567,7 +575,11 @@ describe('platform preview guards', () => {
     const t = setup();
     const cookie = t.admin();
     const ifMatch = await t.version(cookie, PLATFORM_URL);
-    const before = t.db.prepare('SELECT * FROM platform_settings_documents').all();
+    const before = t.db
+      .prepare(
+        "SELECT * FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+      )
+      .all();
     const beforeKV = [...t.settings.store];
 
     const refused = await t.call(cookie, 'PATCH', PLATFORM_URL, {
@@ -577,7 +589,13 @@ describe('platform preview guards', () => {
     });
 
     expect(refused.status).toBe(400);
-    expect(t.db.prepare('SELECT * FROM platform_settings_documents').all()).toEqual(before);
+    expect(
+      t.db
+        .prepare(
+          "SELECT * FROM settings_documents WHERE doc_kind='settings_document' AND scope_kind='platform'"
+        )
+        .all()
+    ).toEqual(before);
     expect([...t.settings.store]).toEqual(beforeKV);
   });
 

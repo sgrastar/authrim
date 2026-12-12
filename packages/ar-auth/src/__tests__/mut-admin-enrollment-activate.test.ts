@@ -229,8 +229,9 @@ describe('activation batch', () => {
     expect(user.params![7]).toBe(tokenHash);
     expect(Number(user.params![0])).toBeGreaterThanOrEqual(before);
 
-    const passkey = stmt('INSERT INTO admin_passkeys');
-    expect(passkey.params!.slice(1, 8)).toEqual([
+    const passkey = stmt('INSERT INTO admin_credentials');
+    expect(passkey.params!.slice(1, 9)).toEqual([
+      'tenant_123',
       'admin_new',
       'credential-id',
       authState.authentication.publicKey,
@@ -242,7 +243,7 @@ describe('activation batch', () => {
 
     expect(stmt('INSERT INTO admin_role_assignments').params![2]).toBe('invitation_1');
     expect(batch().some((s) => s.sql.includes('invitation-conflict'))).toBe(false);
-    expect(stmt("SELECT 'invitation:'").params![1]).toBe('invitation_1');
+    expect(stmt('INSERT INTO admin_group_members').params![1]).toBe('invitation_1');
 
     const session = stmt('INSERT INTO admin_sessions');
     const sessionId = String(session.params![0]);
@@ -260,9 +261,10 @@ describe('activation batch', () => {
       '198.51.100.4',
       accepted.params![2],
       'invitation_1',
+      tokenHash,
+      accepted.params![5],
     ]);
     expect(batch().some((s) => s.sql === 'AUDIT_STATEMENT')).toBe(true);
-    expect(stmt('DELETE FROM admin_invitation_enrollments').params![0]).toBe(tokenHash);
 
     expect(result.cookie).toContain(`authrim_admin_session=${sessionId}`);
     expect(result.cookie).toMatch(/Max-Age=3600/);
@@ -344,7 +346,15 @@ describe('activation batch', () => {
       { admin_group_id: 'g3', name: 'Old', outcome: 'not_joined_deleted' },
       { admin_group_id: 'g4', name: 'Str', outcome: 'joined' },
     ]);
-    expect(stmt('invitation-conflict').params).toEqual(['invitation_1', 'g1', 'g4']);
+    expect(stmt('invitation-conflict').params).toEqual([
+      'ig-g1',
+      'g1',
+      2,
+      'ig-g4',
+      'g4',
+      5,
+      'invitation_1',
+    ]);
 
     expect(fx.noticeCreate).toHaveBeenCalledWith({
       scope_type: 'tenant',
@@ -362,13 +372,16 @@ describe('activation batch', () => {
       deduplication_key: 'admin-group-invitation:invitation_1',
     });
     const missedQuery = fx.adapter.query.mock.calls.find(([sql]) =>
-      String(sql).includes('m.id IS NULL')
+      String(sql).includes('FROM admin_group_members')
     );
-    expect(missedQuery?.[1]).toEqual(['admin_new', 'invitation_1']);
+    expect(missedQuery?.[1]).toEqual(['tenant_123', 'admin_new', 'g1', 'g2', 'g3', 'g4']);
   });
 
   it('still succeeds when audit dispatch or the notice fails', async () => {
     fx.auditDispatch.mockRejectedValueOnce(new Error('queue down'));
+    fx.state.namedGroups = [
+      { admin_group_id: 'g2', group_display_name: 'Sec', group_revision: 1, current_revision: 3 },
+    ];
     fx.state.missedGroups = [{ admin_group_id: 'g2', display_name: 'Sec' }];
     fx.noticeCreate.mockRejectedValueOnce(new Error('db down'));
     const result = await activate({}, {}, { ADMIN_COOKIE_SAME_SITE: 'Strict' });

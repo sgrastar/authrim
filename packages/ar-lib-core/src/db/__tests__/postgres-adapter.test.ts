@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
+import { types as pgTypes } from 'pg';
+import { D1Adapter } from '../adapters/d1-adapter';
 import { PostgresAdapter } from '../adapters/postgres-adapter';
+import {
+  POSTGRES_INT8_ARRAY_OID,
+  POSTGRES_INT8_OID,
+  createPostgresSafeInt8TypeParsers,
+} from '../adapters/postgres-types';
+import { sqlCountBigInt, sqlSumBigInt } from '../../migrations/sql-portability';
 import type { TransactionContext } from '../adapter';
 
 function signal() {
@@ -238,5 +246,155 @@ describe('PostgresAdapter', () => {
     proceed.resolve();
     await Promise.all([operation, close]);
     expect(calls).toEqual(['BEGIN', 'COMMIT', 'end']);
+  });
+
+  it('rolls back an atomic batch when expectedRowsAffected is not met and returns RETURNING rows on success', async () => {
+    const calls: string[] = [];
+    const adapter = new PostgresAdapter({
+      connectionString: 'postgres://synthetic',
+      clientFactory: () => ({
+        async query<T = unknown>(sql: string) {
+          calls.push(sql);
+          if (sql.startsWith('UPDATE anchor_fail')) {
+            return { rows: [] as T[], rowCount: 0 };
+          }
+          if (sql.startsWith('UPDATE anchor_ok')) {
+            return { rows: [{ version: 2 }] as T[], rowCount: 1 };
+          }
+          return { rows: [] as T[], rowCount: 1 };
+        },
+        async end() {},
+      }),
+    });
+
+    await expect(
+      adapter.batch([
+        {
+          sql: 'UPDATE anchor_fail SET version = version + 1 WHERE id = ?',
+          params: ['a1'],
+          expectedRowsAffected: 1,
+        },
+        { sql: 'INSERT INTO outbox (id) VALUES (?)', params: ['e1'] },
+      ])
+    ).rejects.toThrow('database_batch_rows_affected_mismatch');
+
+    expect(calls).toEqual([
+      'BEGIN',
+      'UPDATE anchor_fail SET version = version + 1 WHERE id = $1',
+      'ROLLBACK',
+    ]);
+
+    calls.length = 0;
+    const results = await adapter.batchWithResults<{ version: number }>([
+      {
+        sql: 'UPDATE anchor_ok SET version = version + 1 WHERE id = ? RETURNING version',
+        params: ['a1'],
+        expectedRowsAffected: 1,
+      },
+      { sql: 'INSERT INTO outbox (id) VALUES (?)', params: ['e1'], expectedRowsAffected: 1 },
+    ]);
+    expect(results[0]?.rows).toEqual([{ version: 2 }]);
+    expect(results[0]?.rowsAffected).toBe(1);
+    expect(results[1]?.rowsAffected).toBe(1);
+    expect(calls).toEqual([
+      'BEGIN',
+      'UPDATE anchor_ok SET version = version + 1 WHERE id = $1 RETURNING version',
+      'INSERT INTO outbox (id) VALUES ($1)',
+      'COMMIT',
+    ]);
+  });
+});
+
+describe('createPostgresSafeInt8TypeParsers & D1 non-retrying batch', () => {
+  it('normalizes BIGINT 0/1 flags, timestamps, and nested int8[] arrays to safe JS numbers without mutating pg.types', () => {
+    const parsers = createPostgresSafeInt8TypeParsers(pgTypes);
+    const parseInt8 = parsers.getTypeParser(POSTGRES_INT8_OID, 'text');
+    const parseInt8Array = parsers.getTypeParser(POSTGRES_INT8_ARRAY_OID, 'text');
+
+    expect(parseInt8('0')).toBe(0);
+    expect(Boolean(parseInt8('0'))).toBe(false);
+    expect(parseInt8('1')).toBe(1);
+    expect(Boolean(parseInt8('1'))).toBe(true);
+    expect(parseInt8('-9007199254740991')).toBe(Number.MIN_SAFE_INTEGER);
+    expect(parseInt8('9007199254740991')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(parseInt8Array('{0,1,NULL,-42}')).toEqual([0, 1, null, -42]);
+    expect(parseInt8Array('{{1,NULL},{0,7}}')).toEqual([
+      [1, null],
+      [0, 7],
+    ]);
+
+    // Unsafe integers and malformed inputs must fail closed.
+    expect(() => parseInt8('9007199254740992')).toThrow('postgres_bigint_exceeds_safe_integer');
+    expect(() => parseInt8('-9007199254740992')).toThrow('postgres_bigint_exceeds_safe_integer');
+    expect(() => parseInt8('12.34')).toThrow('postgres_bigint_invalid_syntax');
+    expect(() => parseInt8Array('{9007199254740992}')).toThrow(
+      'postgres_bigint_exceeds_safe_integer'
+    );
+
+    // Process-wide pgTypes must remain untouched (still returns strings by default).
+    expect(pgTypes.getTypeParser(POSTGRES_INT8_OID, 'text')('0')).toBe('0');
+    // NUMERIC (OID 1700) remains untouched; callers cast SUM to BIGINT in SQL.
+    expect(parsers.getTypeParser(1700, 'text')('12345')).toBe('12345');
+    expect(sqlSumBigInt('bytes_written')).toBe('CAST(COALESCE(SUM(bytes_written), 0) AS BIGINT)');
+    expect(sqlCountBigInt()).toBe('CAST(COUNT(*) AS BIGINT)');
+  });
+
+  it('disables automatic D1 retries when BatchOptions.retry is false and returns batch rows', async () => {
+    let attempts = 0;
+    const fakeD1 = {
+      prepare(sql: string) {
+        return {
+          sql,
+          bind(...params: unknown[]) {
+            return {
+              sql,
+              params,
+              first: async () => null,
+              run: async () => ({ success: true }),
+              all: async () => ({ success: true, results: [] }),
+              raw: async () => [],
+            };
+          },
+          first: async () => null,
+          run: async () => ({ success: true }),
+          all: async () => ({ success: true, results: [] }),
+          raw: async () => [],
+        };
+      },
+      async batch() {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error('D1_ERROR: database is locked');
+        }
+        return [{ success: true, results: [{ id: 'row-1' }], meta: { changes: 1 } }];
+      },
+      async exec() {
+        return { count: 0, duration: 0 };
+      },
+    };
+
+    const adapter = new D1Adapter({
+      db: fakeD1,
+      retryConfig: { maxRetries: 2, initialDelayMs: 1 },
+    });
+
+    await expect(
+      adapter.batch([{ sql: 'INSERT INTO t (id) VALUES (?)', params: ['row-1'] }], { retry: false })
+    ).rejects.toThrow('database is locked');
+    expect(attempts).toBe(1);
+
+    const results = await adapter.batchWithResults<{ id: string }>(
+      [
+        {
+          sql: 'INSERT INTO t (id) VALUES (?) RETURNING id',
+          params: ['row-1'],
+          expectedRowsAffected: 1,
+        },
+      ],
+      { retry: false }
+    );
+    expect(attempts).toBe(2);
+    expect(results[0]?.rows).toEqual([{ id: 'row-1' }]);
+    expect(results[0]?.rowsAffected).toBe(1);
   });
 });

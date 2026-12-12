@@ -1,7 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import { sqliteAdapter } from '../../../repositories/__tests__/sqlite-core-schema';
-import { resolveSubjectGroups } from '../../group-membership';
+import {
+  replaceSourceMemberships,
+  resolveSubjectGroups,
+  revokeGroupMembership,
+  upsertGroupMembership,
+} from '../../group-membership';
+import {
+  bumpDynamicGroupEpochStatement,
+  bumpGroupInputRevisionStatement,
+} from '../../../db/group-input-mutations';
 import { compileGroups } from '../engine';
 import { BUILTIN_GROUP_FIELDS, type Evaluation, type ServiceGroup } from '../model';
 import { DynamicGroupStore, type GroupInputReader, type InputVersion } from '../store';
@@ -88,16 +97,18 @@ describe('dynamic membership publication', () => {
     };
     meta.db
       .prepare(
-        `INSERT INTO service_group_results(tenant_id, user_id, generation, rule_version, core_version,
-          pii_version, metadata_version, epoch, result_json, evaluated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(tenant_id, user_id) DO UPDATE SET generation = excluded.generation,
+        `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, user_id,
+          input_revision, generation, rule_version, core_version, pii_version, metadata_version,
+          epoch, result_json, evaluated_at)
+         VALUES (?, 'user_evaluation', ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(tenant_id, eval_kind, eval_key) DO UPDATE SET generation = excluded.generation,
           rule_version = excluded.rule_version, result_json = excluded.result_json,
           core_version = excluded.core_version, pii_version = excluded.pii_version,
           metadata_version = excluded.metadata_version, epoch = excluded.epoch`
       )
       .run(
         TENANT,
+        USER,
         USER,
         generation,
         ruleVersion,
@@ -124,14 +135,19 @@ describe('dynamic membership publication', () => {
   const publication = () =>
     account.db
       .prepare(
-        `SELECT generation, invalidation_pending FROM dynamic_membership_publications
-          WHERE tenant_id = ? AND subject_id = ?`
+        `SELECT COALESCE(publication_generation, '') AS generation, invalidation_pending
+          FROM dynamic_group_evaluations
+          WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?
+            AND (publication_generation IS NOT NULL OR invalidation_pending <> 0)`
       )
       .get(TENANT, USER) as { generation: string; invalidation_pending: number } | undefined;
   const inputRevision = () =>
     (
       account.db
-        .prepare('SELECT revision FROM service_group_inputs WHERE tenant_id = ? AND user_id = ?')
+        .prepare(
+          `SELECT input_revision AS revision FROM dynamic_group_evaluations
+            WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?`
+        )
         .get(TENANT, USER) as { revision: number } | undefined
     )?.revision ?? 0;
 
@@ -145,7 +161,7 @@ describe('dynamic membership publication', () => {
     // The subject's account: publication is fenced by it being active.
     account.db
       .prepare(
-        `INSERT INTO identity_accounts(id, tenant_id, legacy_user_id, account_type, lifecycle_state,
+        `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state,
           registration_state, directory_publication_state, created_at, updated_at)
          VALUES ('acc', ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
       )
@@ -390,7 +406,9 @@ describe('dynamic membership publication', () => {
     // A newer generation recorded meanwhile (by another worker) stays pending.
     const put = vi.fn(async () => {
       account.db.exec(
-        `UPDATE dynamic_membership_publications SET generation = '${dynamicMembershipSourceRef(2, 1)}'`
+        `UPDATE dynamic_group_evaluations
+           SET publication_generation = '${dynamicMembershipSourceRef(2, 1)}'
+         WHERE eval_kind = 'user_evaluation' AND eval_key = '${USER}'`
       );
     });
     const cache = { put } as unknown as KVNamespace;
@@ -493,8 +511,9 @@ describe('dynamic membership publication', () => {
       'T',
     ]);
     // A role on R: R (which depends on the self-writable field through T) is left out.
-    meta.db
-      .exec(`INSERT INTO group_role_assignments(id, tenant_id, group_id, role_id, created_at, updated_at)
+    meta.db.exec(`INSERT INTO roles(id, tenant_id, name, permissions_json, created_at)
+      VALUES ('reader', '${TENANT}', 'Reader', '[]', 1) ON CONFLICT DO NOTHING;
+      INSERT INTO group_role_assignments(id, tenant_id, group_id, role_id, created_at, updated_at)
       VALUES ('g', '${TENANT}', 'R', 'reader', 1, 1)`);
     commit(
       2,
@@ -514,7 +533,12 @@ describe('dynamic membership publication', () => {
     ).toEqual(['A', 'T']);
     // The group left out on purpose is recorded as undecided (a reader treats it as unknown).
     expect(
-      account.db.prepare('SELECT unknown_groups_json FROM dynamic_membership_publications').get()
+      account.db
+        .prepare(
+          `SELECT unknown_groups_json FROM dynamic_group_evaluations
+            WHERE eval_kind = 'user_evaluation' AND eval_key = '${USER}'`
+        )
+        .get()
     ).toEqual({ unknown_groups_json: JSON.stringify(['R']) });
   });
 
@@ -562,7 +586,12 @@ describe('dynamic membership publication', () => {
     const result = await publishDynamicMemberships(store, reader, account.adapter);
     expect(result.groupIds).toEqual(['A']);
     expect(
-      account.db.prepare('SELECT unknown_groups_json FROM dynamic_membership_publications').get()
+      account.db
+        .prepare(
+          `SELECT unknown_groups_json FROM dynamic_group_evaluations
+            WHERE eval_kind = 'user_evaluation' AND eval_key = '${USER}'`
+        )
+        .get()
     ).toEqual({ unknown_groups_json: JSON.stringify(['B']) });
     // The same result again: current (nothing rewritten).
     await expect(publishDynamicMemberships(store, reader, account.adapter)).resolves.toMatchObject({
@@ -694,7 +723,10 @@ describe('dynamic membership publication', () => {
   it('retries a pending invalidation at the start of the next publication', async () => {
     commit(1, { A: { member: true, dynamic: true } });
     await publishDynamicMemberships(store, reader, account.adapter); // no cache: nothing to do
-    account.db.exec(`UPDATE dynamic_membership_publications SET invalidation_pending = 1`);
+    account.db.exec(
+      `UPDATE dynamic_group_evaluations SET invalidation_pending = 1
+        WHERE eval_kind = 'user_evaluation' AND eval_key = '${USER}'`
+    );
     const { cache, put } = kv();
     expect(
       (await publishDynamicMemberships(store, reader, account.adapter, { cache })).status
@@ -784,20 +816,28 @@ describe('dynamic membership publication', () => {
   });
 
   it('does not bump its own input revision; SCIM rows do', async () => {
+    meta.db.exec(
+      `INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
+       VALUES ('S', '${TENANT}', 'scim:S', 'Scim S', 'scim', 1, 1)`
+    );
     commit(1, { A: { member: true, dynamic: true } });
     const before = inputRevision();
     await publishDynamicMemberships(store, reader, account.adapter);
     await markDynamicMembershipsStale(account.adapter, TENANT, USER);
     expect(inputRevision()).toBe(before);
-    account.db
-      .prepare(
-        `INSERT INTO group_memberships(id, tenant_id, group_id, subject_id, assignment_source,
-          source_ref, created_at, updated_at) VALUES ('s1', ?, 'S', ?, 'scim', 'scim', 1, 1)`
-      )
-      .run(TENANT, USER);
+    const dbs = { metadata: meta.adapter, account: account.adapter };
+    await upsertGroupMembership(dbs, TENANT, USER, {
+      groupId: 'S',
+      source: 'scim',
+      sourceRef: 'scim',
+    });
     expect(inputRevision()).toBe(before + 1);
-    account.db.exec(`UPDATE group_memberships SET lifecycle_state = 'revoked' WHERE id = 's1'`);
-    account.db.exec(`DELETE FROM group_memberships WHERE id = 's1'`);
+    await revokeGroupMembership(dbs, TENANT, USER, {
+      groupId: 'S',
+      source: 'scim',
+      sourceRef: 'scim',
+    });
+    await replaceSourceMemberships(dbs, TENANT, USER, 'scim', 'scim', []);
     expect(inputRevision()).toBe(before + 3);
   });
 
@@ -908,8 +948,9 @@ describe('service groups as canonical groups', () => {
     await store.save([group('A'), group('B')], BUILTIN_GROUP_FIELDS, 0, 'actor');
     membership(shardA, 'm1', 'u1');
     membership(shardB, 'm2', 'u2');
-    meta.db
-      .exec(`INSERT INTO group_role_assignments(id, tenant_id, group_id, role_id, created_at, updated_at)
+    meta.db.exec(`INSERT INTO roles(id, tenant_id, name, permissions_json, created_at)
+      VALUES ('reader', '${TENANT}', 'Reader', '[]', 1) ON CONFLICT DO NOTHING;
+      INSERT INTO group_role_assignments(id, tenant_id, group_id, role_id, created_at, updated_at)
       VALUES ('g1', '${TENANT}', 'A', 'reader', 1, 1);
       INSERT INTO resource_permissions(id, tenant_id, subject_type, subject_id, resource_type,
         resource_id, actions_json, created_at, updated_at)
@@ -1008,7 +1049,7 @@ describe('SCIM link input from SCIM memberships', () => {
     instance = new SavedGroupInputReader(meta.adapter, core.adapter, pii.adapter, TENANT, USER);
     core.db
       .prepare(
-        `INSERT INTO identity_accounts(id, tenant_id, legacy_user_id, account_type, lifecycle_state,
+        `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state,
           registration_state, directory_publication_state, created_at, updated_at)
          VALUES ('acc', ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
       )
@@ -1022,22 +1063,27 @@ describe('SCIM link input from SCIM memberships', () => {
 
   it('reads SCIM-kind groups and the subject SCIM rows, and versions both', async () => {
     const epochBefore = (await instance.version()).epoch;
+    const bumpEpoch = async () => {
+      const stmt = bumpDynamicGroupEpochStatement(TENANT);
+      await meta.adapter.execute(stmt.sql, stmt.params);
+    };
     meta.db
       .exec(`INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
       VALUES ('scim-1', '${TENANT}', 'scim:scim-1', 'Engineers', 'scim', 1, 1),
              ('missing', '${TENANT}', 'static-x', 'Static', 'static', 1, 1)`);
+    await bumpEpoch();
     expect((await instance.version()).epoch).toBe(epochBefore + 1); // only the SCIM group
     expect((await instance.load(plan)).sources).toEqual({
       linked: { manual: false, scim: false },
       broken: { manual: false, scim: 'unknown' },
     });
     const coreBefore = (await instance.version()).core;
-    core.db
-      .prepare(
-        `INSERT INTO group_memberships(id, tenant_id, group_id, subject_id, assignment_source,
-          source_ref, created_at, updated_at) VALUES ('s1', ?, 'scim-1', ?, 'scim', 'scim', 1, 1)`
-      )
-      .run(TENANT, USER);
+    const dbs = { metadata: meta.adapter, account: core.adapter };
+    await upsertGroupMembership(dbs, TENANT, USER, {
+      groupId: 'scim-1',
+      source: 'scim',
+      sourceRef: 'scim',
+    });
     expect((await instance.version()).core).toBe(coreBefore + 1);
     expect((await instance.load(plan)).sources.linked).toEqual({ manual: false, scim: true });
     // Rows of other sources are not the SCIM link and do not change the input.
@@ -1050,28 +1096,42 @@ describe('SCIM link input from SCIM memberships', () => {
       .run(TENANT, USER);
     expect(await instance.version()).toEqual(afterScim);
     // A change that does not make the membership more or less effective does not either.
-    core.db.exec(`UPDATE group_memberships SET updated_at = 99 WHERE id = 's1'`);
+    core.db.exec(`UPDATE group_memberships SET updated_at = 99 WHERE assignment_source = 'scim'`);
     expect(await instance.version()).toEqual(afterScim);
     // An inactive SCIM group links nobody, and switching it bumps the epoch.
     meta.db.exec(`UPDATE "groups" SET lifecycle_state = 'inactive' WHERE id = 'scim-1'`);
+    await bumpEpoch();
     expect((await instance.version()).epoch).toBe(afterScim.epoch + 1);
     expect((await instance.load(plan)).sources.linked).toEqual({ manual: false, scim: false });
     meta.db.exec(`UPDATE "groups" SET lifecycle_state = 'active' WHERE id = 'scim-1'`);
-    core.db.exec(`UPDATE group_memberships SET lifecycle_state = 'revoked' WHERE id = 's1'`);
+    await revokeGroupMembership(dbs, TENANT, USER, {
+      groupId: 'scim-1',
+      source: 'scim',
+      sourceRef: 'scim',
+    });
     expect((await instance.load(plan)).sources.linked).toEqual({ manual: false, scim: false });
   });
 
   it('reads effective manual memberships as the manual input, and versions them', async () => {
+    meta.db.exec(
+      `INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
+       VALUES ('linked', '${TENANT}', 'static:linked', 'Linked', 'static', 1, 1),
+              ('broken', '${TENANT}', 'static:broken', 'Broken', 'static', 1, 1)`
+    );
+    const dbs = { metadata: meta.adapter, account: core.adapter };
     const before = await instance.version();
     const now = Math.floor(Date.now() / 1000);
-    const insert = core.db.prepare(
-      `INSERT INTO group_memberships(id, tenant_id, group_id, subject_id, assignment_source,
-        source_ref, starts_at, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'manual', '', ?, ?, 1, 1)`
-    );
     // Not yet started and already expired: not members.
-    insert.run('m-later', TENANT, 'linked', USER, now + 3600, null);
-    insert.run('m-ended', TENANT, 'broken', USER, null, now - 60);
+    await upsertGroupMembership(dbs, TENANT, USER, {
+      groupId: 'linked',
+      source: 'manual',
+      startsAt: now + 3600,
+    });
+    await upsertGroupMembership(dbs, TENANT, USER, {
+      groupId: 'broken',
+      source: 'manual',
+      expiresAt: now - 60,
+    });
     expect((await instance.version()).core).toBe(before.core + 2);
     const manual = async () =>
       Object.fromEntries(
@@ -1081,11 +1141,17 @@ describe('SCIM link input from SCIM memberships', () => {
         ])
       );
     expect(await manual()).toEqual({ linked: false, broken: false });
-    core.db.exec(`UPDATE group_memberships SET starts_at = NULL WHERE id = 'm-later'`);
+    await upsertGroupMembership(dbs, TENANT, USER, {
+      groupId: 'linked',
+      source: 'manual',
+    });
     expect((await instance.version()).core).toBe(before.core + 3);
     expect(await manual()).toEqual({ linked: true, broken: false });
     // Removing it is a change of the input too.
-    core.db.exec(`UPDATE group_memberships SET lifecycle_state = 'revoked' WHERE id = 'm-later'`);
+    await revokeGroupMembership(dbs, TENANT, USER, {
+      groupId: 'linked',
+      source: 'manual',
+    });
     expect((await instance.version()).core).toBe(before.core + 4);
     expect(await manual()).toEqual({ linked: false, broken: false });
   });
@@ -1129,41 +1195,58 @@ describe('SCIM link input from SCIM memberships', () => {
     await expect(instance.load(older)).rejects.toThrow('group_attribute_schema_changed');
   });
 
-  it('bumps both subjects when a SCIM row moves to another subject', () => {
+  it('bumps both subjects when a SCIM row moves to another subject', async () => {
+    meta.db.exec(
+      `INSERT INTO "groups"(id, tenant_id, group_key, display_name, kind, created_at, updated_at)
+       VALUES ('scim-1', '${TENANT}', 'scim:scim-1', 'Engineers', 'scim', 1, 1)`
+    );
+    const dbs = { metadata: meta.adapter, account: core.adapter };
     const revision = (user: string) =>
       (
         core.db
-          .prepare('SELECT revision FROM service_group_inputs WHERE tenant_id = ? AND user_id = ?')
+          .prepare(
+            `SELECT input_revision AS revision FROM dynamic_group_evaluations
+              WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?`
+          )
           .get(TENANT, user) as { revision: number } | undefined
       )?.revision ?? 0;
-    core.db
-      .prepare(
-        `INSERT INTO group_memberships(id, tenant_id, group_id, subject_id, assignment_source,
-          source_ref, created_at, updated_at) VALUES ('s1', ?, 'scim-1', 'a', 'scim', 'scim', 1, 1)`
-      )
-      .run(TENANT);
+    await upsertGroupMembership(dbs, TENANT, 'a', {
+      groupId: 'scim-1',
+      source: 'scim',
+      sourceRef: 'scim',
+    });
     const [a, b] = [revision('a'), revision('b')];
-    core.db.exec(`UPDATE group_memberships SET subject_id = 'b' WHERE id = 's1'`);
+    await core.adapter.batch([
+      {
+        sql: `UPDATE group_memberships SET subject_id = 'b' WHERE tenant_id = ? AND subject_id = 'a'`,
+        params: [TENANT],
+      },
+      bumpGroupInputRevisionStatement(TENANT, 'a'),
+      bumpGroupInputRevisionStatement(TENANT, 'b'),
+    ]);
     expect([revision('a'), revision('b')]).toEqual([a + 1, b + 1]);
   });
 
-  it('migration 017 makes results of every tenant with a catalog stale once', async () => {
-    const { readMigrationSource } =
-      await import('../../../../../../test/helpers/migration-source.mjs');
-    const sql = readMigrationSource(
-      new URL('../../../../../../migrations/core/d1/', import.meta.url),
-      '017_service_group_scim_membership_inputs.sql'
-    );
-    const bump = sql.slice(sql.lastIndexOf('END;') + 'END;'.length);
+  it('dynamic group epoch coordination bumps tenants with a catalog once', async () => {
     meta.db
-      .exec(`INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token)
-      VALUES ('with-catalog', 1, '{}', 1, ''), ('fresh-catalog', 1, '{}', 1, '');
-      INSERT INTO service_group_epoch(tenant_id, revision) VALUES ('with-catalog', 4), ('no-catalog', 7)`);
-    meta.db.exec(bump);
+      .exec(`INSERT INTO dynamic_group_rules(tenant_id, revision, plan_json, write_token, created_at, updated_at)
+      VALUES ('with-catalog', 1, '{}', '', 1, 1), ('fresh-catalog', 1, '{}', '', 1, 1);
+      INSERT INTO core_coordination_state(scope_id, namespace, state_key, epoch_or_version, created_at, updated_at)
+      VALUES ('with-catalog', 'dynamic_group_epoch', 'singleton', 4, 1, 1),
+             ('no-catalog', 'dynamic_group_epoch', 'singleton', 7, 1, 1)`);
+    for (const row of meta.db.prepare('SELECT tenant_id FROM dynamic_group_rules').all() as Array<{
+      tenant_id: string;
+    }>) {
+      const stmt = bumpDynamicGroupEpochStatement(row.tenant_id);
+      await meta.adapter.execute(stmt.sql, stmt.params);
+    }
     const epoch = (tenant: string) =>
       (
         meta.db
-          .prepare('SELECT revision FROM service_group_epoch WHERE tenant_id = ?')
+          .prepare(
+            `SELECT epoch_or_version AS revision FROM core_coordination_state
+              WHERE scope_id = ? AND namespace = 'dynamic_group_epoch' AND state_key = 'singleton'`
+          )
           .get(tenant) as { revision: number } | undefined
       )?.revision;
     expect([epoch('with-catalog'), epoch('fresh-catalog'), epoch('no-catalog')]).toEqual([5, 1, 7]);

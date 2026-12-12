@@ -89,7 +89,7 @@ it('handles a partial JSON index without evaluating malformed non-indexed JSON',
 });
 
 it('retains conflicts selected by the deployed conditional destination-profile index', () => {
-  const sql = `CREATE TABLE destination_profiles(
+  const sql = `CREATE TABLE mapping_profiles(
     id TEXT PRIMARY KEY NOT NULL,
     tenant_id TEXT NOT NULL,
     owner_scope_type TEXT NOT NULL,
@@ -98,8 +98,8 @@ it('retains conflicts selected by the deployed conditional destination-profile i
     profile_key TEXT NOT NULL,
     value TEXT NOT NULL
   );
-  CREATE UNIQUE INDEX ux_destination_profiles_active_resource_server_client
-    ON destination_profiles(
+  CREATE UNIQUE INDEX ux_mapping_profiles_active_resource_server_client
+    ON mapping_profiles(
       CASE WHEN destination_type = 'resource_server'
         AND owner_scope_type = 'client'
         AND profile_key = 'active'
@@ -117,7 +117,7 @@ it('retains conflicts selected by the deployed conditional destination-profile i
   try {
     db.exec(sql + SQLITE_SNAPSHOT_SCHEMA);
     db.exec(`PRAGMA recursive_triggers=OFF;
-      INSERT INTO destination_profiles VALUES
+      INSERT INTO mapping_profiles VALUES
         ('old','a','client',NULL,'resource_server','active','original'),
         ('other','b','client',NULL,'resource_server','active','private');`);
     db.exec(sqliteSnapshotTriggers(schema, 'json'));
@@ -125,7 +125,7 @@ it('retains conflicts selected by the deployed conditional destination-profile i
       "INSERT INTO tenant_backup_snapshots (id,tenant_id,state) VALUES ('s','a','capturing')"
     );
     db.exec(
-      "INSERT OR REPLACE INTO destination_profiles VALUES ('new','a','client','','resource_server','active','replacement')"
+      "INSERT OR REPLACE INTO mapping_profiles VALUES ('new','a','client','','resource_server','active','replacement')"
     );
     const records = db
       .prepare(sqliteSnapshotPageQuery(schema, 'json'))
@@ -133,9 +133,9 @@ it('retains conflicts selected by the deployed conditional destination-profile i
       .map((row) => JSON.parse(row.row_json as string));
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({ id: ['text', 'old'], value: ['text', 'original'] });
-    expect(
-      db.prepare("SELECT value FROM destination_profiles WHERE tenant_id='b'").get()?.value
-    ).toBe('private');
+    expect(db.prepare("SELECT value FROM mapping_profiles WHERE tenant_id='b'").get()?.value).toBe(
+      'private'
+    );
   } finally {
     db.close();
   }

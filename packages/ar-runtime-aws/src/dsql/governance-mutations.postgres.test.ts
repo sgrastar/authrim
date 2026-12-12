@@ -73,7 +73,7 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       );
       await pool.query(`CREATE SCHEMA "${schema}"; CREATE SCHEMA "${events}"`);
       await pool.query(`CREATE TABLE identity_accounts (
-      id TEXT PRIMARY KEY,tenant_id TEXT,legacy_user_id TEXT,account_type TEXT,lifecycle_state TEXT,
+      id TEXT PRIMARY KEY,tenant_id TEXT,user_id TEXT,account_type TEXT,lifecycle_state TEXT,
       directory_publication_state TEXT,registration_state TEXT,display_label TEXT,metadata_json TEXT,
       updated_at BIGINT,deleted_at BIGINT,primary_subject_id TEXT)`);
       for (const table of createDsqlIdentityProtectionSchemaPlan(schema).tables)

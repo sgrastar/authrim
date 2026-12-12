@@ -85,7 +85,12 @@ export interface DirectoryConnectorFleetPolicy {
   minimumVersion?: string | null;
 }
 
+interface DirectoryConnectorInstanceWithEpisodesRow extends DirectoryConnectorInstanceRow {
+  episodes_json?: string;
+}
+
 const MAX_JSON_BYTES = 16 * 1024;
+const MAX_STORED_EPISODES_PER_INSTANCE = 50;
 
 export async function recordDirectoryConnectorHeartbeat(
   adapter: DatabaseAdapter,
@@ -99,7 +104,7 @@ export async function recordDirectoryConnectorHeartbeat(
     input.instanceId
   );
   if (existing?.deactivated_at) {
-    await ensureDirectoryConnectorEpisode(adapter, {
+    const nextEpisodesJson = buildUpdatedEpisodesJson(existing.episodes_json, {
       tenantId: input.tenantId,
       connectorId: input.connectorId,
       instanceId: input.instanceId,
@@ -107,6 +112,16 @@ export async function recordDirectoryConnectorHeartbeat(
       reason: 'instance_deactivated',
       now,
     });
+    await adapter.execute(
+      `UPDATE directory_connectors
+          SET episodes_json = ?,
+              updated_at = ?
+        WHERE record_kind = 'instance'
+          AND tenant_id = ?
+          AND connector_id = ?
+          AND instance_id = ?`,
+      [nextEpisodesJson, now, input.tenantId, input.connectorId, input.instanceId]
+    );
     return { accepted: false, status: 'deactivated', reason: 'instance_deactivated' };
   }
 
@@ -114,16 +129,24 @@ export async function recordDirectoryConnectorHeartbeat(
     input.healthStatus === 'unhealthy' || input.healthStatus === 'degraded'
       ? 'unhealthy'
       : 'connected';
-  const instanceId = `dcinst_${crypto.randomUUID()}`;
+  const instanceRowId = `dcinst_${crypto.randomUUID()}`;
   const firstSeenAt = existing?.first_seen_at ?? now;
+  const nextEpisodesJson = buildUpdatedEpisodesJson(existing?.episodes_json, {
+    tenantId: input.tenantId,
+    connectorId: input.connectorId,
+    instanceId: input.instanceId,
+    status,
+    reason: input.healthStatus === 'healthy' ? null : input.healthStatus,
+    now,
+  });
   await adapter.execute(
-    `INSERT INTO directory_connector_instances (
-       id, tenant_id, connector_id, instance_id, display_name, transport, version, release_channel,
-       started_at, first_seen_at, last_seen_at, status, health_status,
+    `INSERT INTO directory_connectors (
+       id, record_kind, tenant_id, connector_id, instance_id, display_name, transport, version,
+       release_channel, started_at, first_seen_at, last_seen_at, status, health_status,
        health_summary_json, config_fingerprint, config_categories_json, drift_severity,
-       updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(tenant_id, connector_id, instance_id) DO UPDATE SET
+       episodes_json, created_at, updated_at
+     ) VALUES (?, 'instance', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (tenant_id, connector_id, instance_id) WHERE record_kind = 'instance' DO UPDATE SET
        display_name = excluded.display_name,
        transport = excluded.transport,
        version = excluded.version,
@@ -136,9 +159,10 @@ export async function recordDirectoryConnectorHeartbeat(
        config_fingerprint = excluded.config_fingerprint,
        config_categories_json = excluded.config_categories_json,
        drift_severity = excluded.drift_severity,
+       episodes_json = excluded.episodes_json,
        updated_at = excluded.updated_at`,
     [
-      instanceId,
+      instanceRowId,
       input.tenantId,
       input.connectorId,
       input.instanceId,
@@ -151,21 +175,15 @@ export async function recordDirectoryConnectorHeartbeat(
       now,
       status,
       input.healthStatus,
-      boundedJson(input.healthSummary ?? {}),
+      boundedJson(input.healthSummary ?? {}, '{}'),
       input.configFingerprint,
-      boundedJson(input.configCategories ?? []),
+      boundedJson(input.configCategories ?? [], '[]'),
       input.driftSeverity ?? 'none',
+      nextEpisodesJson,
+      firstSeenAt,
       now,
     ]
   );
-  await ensureDirectoryConnectorEpisode(adapter, {
-    tenantId: input.tenantId,
-    connectorId: input.connectorId,
-    instanceId: input.instanceId,
-    status,
-    reason: input.healthStatus === 'healthy' ? null : input.healthStatus,
-    now,
-  });
   return { accepted: true, status };
 }
 
@@ -175,13 +193,16 @@ export async function markDirectoryConnectorInstanceStatus(
 ): Promise<boolean> {
   const now = input.now ?? Date.now();
   const result = await adapter.execute(
-    `UPDATE directory_connector_instances
+    `UPDATE directory_connectors
         SET status = ?,
             updated_at = ?,
             deactivated_at = CASE WHEN ? = 'deactivated' THEN ? ELSE deactivated_at END,
             deactivated_by = CASE WHEN ? = 'deactivated' THEN ? ELSE deactivated_by END,
             deactivation_reason = CASE WHEN ? = 'deactivated' THEN ? ELSE deactivation_reason END
-      WHERE tenant_id = ? AND connector_id = ? AND instance_id = ?`,
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        AND connector_id = ?
+        AND instance_id = ?`,
     [
       input.status,
       now,
@@ -232,13 +253,16 @@ export async function reactivateDirectoryConnectorInstance(
 ): Promise<boolean> {
   const now = input.now ?? Date.now();
   const result = await adapter.execute(
-    `UPDATE directory_connector_instances
+    `UPDATE directory_connectors
         SET status = 'disconnected',
             deactivated_at = NULL,
             deactivated_by = NULL,
             deactivation_reason = NULL,
             updated_at = ?
-      WHERE tenant_id = ? AND connector_id = ? AND instance_id = ?`,
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        AND connector_id = ?
+        AND instance_id = ?`,
     [now, input.tenantId, input.connectorId, input.instanceId]
   );
   if (result.rowsAffected !== 1) return false;
@@ -256,13 +280,36 @@ export async function acknowledgeDirectoryConnectorEpisode(
   input: Omit<DirectoryConnectorFleetRecordInput, 'status'>
 ): Promise<boolean> {
   const now = input.now ?? Date.now();
+  const existing = await getDirectoryConnectorInstance(
+    adapter,
+    input.tenantId,
+    input.connectorId,
+    input.instanceId
+  );
+  if (!existing) return false;
+  const episodes = parseEpisodesJson(existing.episodes_json);
+  const openIndex = episodes.findIndex((episode) => episode.ended_at === null);
+  if (openIndex < 0) return false;
+
+  const updatedEpisodes = episodes.map((episode, index) =>
+    index === openIndex
+      ? {
+          ...episode,
+          acknowledged_at: now,
+          acknowledged_by: input.actorId ?? null,
+          updated_at: now,
+        }
+      : episode
+  );
   const result = await adapter.execute(
-    `UPDATE directory_connector_status_episodes
-        SET acknowledged_at = ?,
-            acknowledged_by = ?,
+    `UPDATE directory_connectors
+        SET episodes_json = ?,
             updated_at = ?
-      WHERE tenant_id = ? AND connector_id = ? AND instance_id = ? AND ended_at IS NULL`,
-    [now, input.actorId ?? null, now, input.tenantId, input.connectorId, input.instanceId]
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        AND connector_id = ?
+        AND instance_id = ?`,
+    [boundedEpisodesJson(updatedEpisodes), now, input.tenantId, input.connectorId, input.instanceId]
   );
   return result.rowsAffected === 1;
 }
@@ -281,8 +328,9 @@ export async function listDirectoryConnectorInstances(
             started_at, first_seen_at, last_seen_at, status, health_status,
             health_summary_json, config_fingerprint, config_categories_json, drift_severity,
             deactivated_at, deactivated_by, deactivation_reason, updated_at
-       FROM directory_connector_instances
-      WHERE tenant_id = ?
+       FROM directory_connectors
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
         ${connectorClause}
       ORDER BY connector_id ASC, last_seen_at DESC`,
     params
@@ -333,19 +381,20 @@ export async function listDirectoryConnectorEpisodes(
   if (connectorId) params.push(connectorId);
   const retentionDays = Math.max(1, Math.min(options.retentionDays ?? 14, 90));
   const cutoff = (options.now ?? Date.now()) - retentionDays * 24 * 60 * 60 * 1000;
-  params.push(cutoff);
-  params.push(options.limit ?? 100);
-  return adapter.query<DirectoryConnectorStatusEpisodeRow>(
-    `SELECT id, tenant_id, connector_id, instance_id, status, started_at, ended_at,
-            last_seen_at, reason, acknowledged_at, acknowledged_by, created_at, updated_at
-       FROM directory_connector_status_episodes
-      WHERE tenant_id = ?
-        ${connectorClause}
-        AND started_at >= ?
-      ORDER BY started_at DESC
-      LIMIT ?`,
+  const limit = Math.max(1, options.limit ?? 100);
+  const rows = await adapter.query<{ episodes_json?: string }>(
+    `SELECT episodes_json
+       FROM directory_connectors
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        ${connectorClause}`,
     params
   );
+  return rows
+    .flatMap((row) => parseEpisodesJson(row.episodes_json))
+    .filter((episode) => episode.started_at >= cutoff)
+    .sort((left, right) => right.started_at - left.started_at)
+    .slice(0, limit);
 }
 
 async function getDirectoryConnectorInstance(
@@ -353,15 +402,18 @@ async function getDirectoryConnectorInstance(
   tenantId: string,
   connectorId: string,
   instanceId: string
-): Promise<DirectoryConnectorInstanceRow | null> {
-  return adapter.queryOne<DirectoryConnectorInstanceRow>(
+): Promise<DirectoryConnectorInstanceWithEpisodesRow | null> {
+  return adapter.queryOne<DirectoryConnectorInstanceWithEpisodesRow>(
     `SELECT id, tenant_id, connector_id, instance_id, display_name, transport, version,
             COALESCE(release_channel, 'stable') AS release_channel,
             started_at, first_seen_at, last_seen_at, status, health_status,
             health_summary_json, config_fingerprint, config_categories_json, drift_severity,
-            deactivated_at, deactivated_by, deactivation_reason, updated_at
-       FROM directory_connector_instances
-      WHERE tenant_id = ? AND connector_id = ? AND instance_id = ?`,
+            deactivated_at, deactivated_by, deactivation_reason, episodes_json, updated_at
+       FROM directory_connectors
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        AND connector_id = ?
+        AND instance_id = ?`,
     [tenantId, connectorId, instanceId]
   );
 }
@@ -371,55 +423,101 @@ async function ensureDirectoryConnectorEpisode(
   input: DirectoryConnectorFleetRecordInput
 ): Promise<void> {
   const now = input.now ?? Date.now();
-  const current = await adapter.queryOne<DirectoryConnectorStatusEpisodeRow>(
-    `SELECT id, tenant_id, connector_id, instance_id, status, started_at, ended_at,
-            last_seen_at, reason, acknowledged_at, acknowledged_by, created_at, updated_at
-       FROM directory_connector_status_episodes
-      WHERE tenant_id = ? AND connector_id = ? AND instance_id = ? AND ended_at IS NULL
-      ORDER BY started_at DESC
-      LIMIT 1`,
-    [input.tenantId, input.connectorId, input.instanceId]
+  const existing = await getDirectoryConnectorInstance(
+    adapter,
+    input.tenantId,
+    input.connectorId,
+    input.instanceId
   );
-  if (current?.status === input.status) {
-    await adapter.execute(
-      `UPDATE directory_connector_status_episodes
-          SET last_seen_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
-      [now, now, input.tenantId, current.id]
-    );
-    return;
-  }
-  if (current) {
-    await adapter.execute(
-      `UPDATE directory_connector_status_episodes
-          SET ended_at = ?, last_seen_at = ?, updated_at = ?
-        WHERE tenant_id = ? AND id = ?`,
-      [now, now, now, input.tenantId, current.id]
-    );
-  }
+  const nextEpisodesJson = buildUpdatedEpisodesJson(existing?.episodes_json, {
+    ...input,
+    now,
+  });
   await adapter.execute(
-    `INSERT INTO directory_connector_status_episodes (
-       id, tenant_id, connector_id, instance_id, status, started_at, ended_at,
-       last_seen_at, reason, acknowledged_at, acknowledged_by, created_at, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL, NULL, ?, ?)`,
-    [
-      `dcepi_${crypto.randomUUID()}`,
-      input.tenantId,
-      input.connectorId,
-      input.instanceId,
-      input.status,
-      now,
-      now,
-      input.reason ?? null,
-      now,
-      now,
-    ]
+    `UPDATE directory_connectors
+        SET episodes_json = ?,
+            updated_at = ?
+      WHERE record_kind = 'instance'
+        AND tenant_id = ?
+        AND connector_id = ?
+        AND instance_id = ?`,
+    [nextEpisodesJson, now, input.tenantId, input.connectorId, input.instanceId]
   );
 }
 
-function boundedJson(value: unknown): string {
+function buildUpdatedEpisodesJson(
+  rawEpisodesJson: string | undefined,
+  input: DirectoryConnectorFleetRecordInput
+): string {
+  const now = input.now ?? Date.now();
+  const episodes = parseEpisodesJson(rawEpisodesJson);
+  const openIndex = episodes.findIndex((episode) => episode.ended_at === null);
+  const current = openIndex >= 0 ? episodes[openIndex] : null;
+  if (current && current.status === input.status) {
+    episodes[openIndex] = {
+      ...current,
+      last_seen_at: now,
+      updated_at: now,
+    };
+    return boundedEpisodesJson(episodes);
+  }
+  if (current) {
+    episodes[openIndex] = {
+      ...current,
+      ended_at: now,
+      last_seen_at: now,
+      updated_at: now,
+    };
+  }
+  const nextEpisode: DirectoryConnectorStatusEpisodeRow = {
+    id: `dcepi_${crypto.randomUUID()}`,
+    tenant_id: input.tenantId,
+    connector_id: input.connectorId,
+    instance_id: input.instanceId,
+    status: input.status,
+    started_at: now,
+    ended_at: null,
+    last_seen_at: now,
+    reason: input.reason ?? null,
+    acknowledged_at: null,
+    acknowledged_by: null,
+    created_at: now,
+    updated_at: now,
+  };
+  return boundedEpisodesJson([nextEpisode, ...episodes]);
+}
+
+function parseEpisodesJson(raw: string | undefined): DirectoryConnectorStatusEpisodeRow[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is DirectoryConnectorStatusEpisodeRow =>
+        Boolean(item) && typeof item === 'object' && !Array.isArray(item)
+    );
+  } catch {
+    return [];
+  }
+}
+
+function boundedEpisodesJson(episodes: DirectoryConnectorStatusEpisodeRow[]): string {
+  const trimmed = episodes
+    .slice()
+    .sort((left, right) => right.started_at - left.started_at)
+    .slice(0, MAX_STORED_EPISODES_PER_INSTANCE);
+  for (let count = trimmed.length; count > 0; count -= 1) {
+    const json = JSON.stringify(trimmed.slice(0, count));
+    if (new TextEncoder().encode(json).byteLength <= MAX_JSON_BYTES) {
+      return json;
+    }
+  }
+  return '[]';
+}
+
+function boundedJson(value: unknown, fallback: '{}' | '[]'): string {
   const json = JSON.stringify(value);
-  return new TextEncoder().encode(json).byteLength <= MAX_JSON_BYTES ? json : '{}';
+  return new TextEncoder().encode(json).byteLength <= MAX_JSON_BYTES ? json : fallback;
 }
 
 function normalizeVersion(value: string | null | undefined): string {

@@ -19,20 +19,47 @@ import { createAuthContextFromHono, getTenantIdFromContext, getLogger } from '@a
 // Types
 // =============================================================================
 
-interface PermissionCheckAuditRow {
+interface CorePermissionCheckAuditRow {
   id: string;
   tenant_id: string;
-  subject_id: string;
-  permission: string;
-  permission_json: string | null;
-  allowed: number;
-  resolved_via_json: string;
-  final_decision: string;
-  reason: string | null;
-  api_key_id: string | null;
+  event_category: string;
+  event_type: string;
+  result: string | null;
+  actor_id: string | null;
+  subject_id: string | null;
   client_id: string | null;
-  checked_at: number;
+  method: string | null;
+  reason_code: string | null;
+  payload_json: string | null;
+  created_at: number;
 }
+
+interface PermissionCheckPayload {
+  permission?: string;
+  permission_parsed?: unknown;
+  allowed?: boolean | number;
+  resolved_via?: unknown;
+  final_decision?: string;
+  reason?: string | null;
+  api_key_id?: string | null;
+}
+
+const PERMISSION_CHECK_LOG_COLUMNS = [
+  'id',
+  'tenant_id',
+  'event_category',
+  'event_type',
+  'result',
+  'actor_id',
+  'subject_id',
+  'client_id',
+  'request_id',
+  'method',
+  'reason_code',
+  'payload_json',
+  'event_at',
+  'created_at',
+] as const;
 
 // =============================================================================
 // Helper Functions
@@ -47,30 +74,39 @@ function parseJson<T>(value: string | null, defaultValue: T): T {
   }
 }
 
-function rowToAccessTrace(row: PermissionCheckAuditRow) {
+function rowToAccessTrace(row: CorePermissionCheckAuditRow) {
+  const payload = parseJson<PermissionCheckPayload>(row.payload_json, {});
+  const allowed =
+    typeof payload.allowed === 'boolean'
+      ? payload.allowed
+      : typeof payload.allowed === 'number'
+        ? payload.allowed === 1
+        : row.result === 'allow';
+  const resolvedVia = Array.isArray(payload.resolved_via) ? (payload.resolved_via as string[]) : [];
   return {
     id: row.id,
-    subject_id: row.subject_id,
-    permission: row.permission,
-    permission_parsed: parseJson(row.permission_json, null),
-    allowed: row.allowed === 1,
-    resolved_via: parseJson<string[]>(row.resolved_via_json, []),
-    final_decision: row.final_decision,
-    reason: row.reason,
-    api_key_id: row.api_key_id,
+    subject_id: row.subject_id ?? '',
+    permission: payload.permission ?? row.event_type,
+    permission_parsed: payload.permission_parsed ?? null,
+    allowed,
+    resolved_via: resolvedVia,
+    final_decision: payload.final_decision ?? row.method ?? (allowed ? 'allow' : 'deny'),
+    reason: payload.reason !== undefined ? payload.reason : row.reason_code,
+    api_key_id: payload.api_key_id !== undefined ? payload.api_key_id : row.actor_id,
     client_id: row.client_id,
-    checked_at: row.checked_at,
+    checked_at: Number(row.created_at),
   };
 }
 
-function aggregateResolvedVia(rows: Array<{ resolved_via_json: string | null }>): Array<{
+function aggregateResolvedVia(rows: Array<{ payload_json: string | null }>): Array<{
   resolved_via: string;
   count: number;
 }> {
   const counts = new Map<string, number>();
 
   for (const row of rows) {
-    const parsed = parseJson<unknown>(row.resolved_via_json, []);
+    const payload = parseJson<PermissionCheckPayload>(row.payload_json, {});
+    const parsed = payload.resolved_via;
     const values = Array.isArray(parsed) ? parsed : parsed ? [parsed] : [];
 
     for (const value of values) {
@@ -97,7 +133,10 @@ export async function adminAccessTraceListHandler(c: Context<{ Bindings: Env }>)
     const logRead = createLogReadAdapter({
       env: c.env,
       tenantId,
-      dataset: 'core.permission_check_audit',
+      dataset: 'core.core_audit_events',
+      columns: PERMISSION_CHECK_LOG_COLUMNS,
+      timestamp: { column: 'created_at', unit: 'seconds' },
+      excludeRow: (row) => row.event_category !== 'permission_check',
       onCoverage: logCoverageHeaders(c),
       adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
       page: logPageRequest(
@@ -123,7 +162,7 @@ export async function adminAccessTraceListHandler(c: Context<{ Bindings: Env }>)
     const limitNum = Math.min(200, Math.max(1, parseInt(limit)));
     const offset = (pageNum - 1) * limitNum;
 
-    const whereClauses: string[] = ['tenant_id = ?'];
+    const whereClauses: string[] = ['tenant_id = ?', "event_category = 'permission_check'"];
     const params: unknown[] = [tenantId];
 
     if (subject_id) {
@@ -132,27 +171,27 @@ export async function adminAccessTraceListHandler(c: Context<{ Bindings: Env }>)
     }
 
     if (permission) {
-      whereClauses.push('permission LIKE ?');
+      whereClauses.push('event_type LIKE ?');
       params.push(`%${permission}%`);
     }
 
     if (allowed !== undefined) {
-      whereClauses.push('allowed = ?');
-      params.push(allowed === 'true' ? 1 : 0);
+      whereClauses.push('result = ?');
+      params.push(allowed === 'true' ? 'allow' : 'deny');
     }
 
     if (final_decision) {
-      whereClauses.push('final_decision = ?');
+      whereClauses.push('method = ?');
       params.push(final_decision);
     }
 
     if (start_time) {
-      whereClauses.push('checked_at >= ?');
+      whereClauses.push('created_at >= ?');
       params.push(parseInt(start_time));
     }
 
     if (end_time) {
-      whereClauses.push('checked_at <= ?');
+      whereClauses.push('created_at <= ?');
       params.push(parseInt(end_time));
     }
 
@@ -160,14 +199,14 @@ export async function adminAccessTraceListHandler(c: Context<{ Bindings: Env }>)
 
     // Get total count
     const countResult = await db.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM permission_check_audit ${whereClause}`,
+      `SELECT COUNT(*) as count FROM core_audit_events ${whereClause}`,
       params
     );
     const total = countResult?.count || 0;
 
     // Get entries
-    const rows = await db.query<PermissionCheckAuditRow>(
-      `SELECT * FROM permission_check_audit ${whereClause} ORDER BY checked_at DESC LIMIT ? OFFSET ?`,
+    const rows = await db.query<CorePermissionCheckAuditRow>(
+      `SELECT * FROM core_audit_events ${whereClause} ORDER BY created_at DESC LIMIT ? OFFSET ?`,
       [...params, limitNum, offset]
     );
 
@@ -209,7 +248,10 @@ export async function adminAccessTraceGetHandler(c: Context<{ Bindings: Env }>) 
     const logRead = createLogReadAdapter({
       env: c.env,
       tenantId,
-      dataset: 'core.permission_check_audit',
+      dataset: 'core.core_audit_events',
+      columns: PERMISSION_CHECK_LOG_COLUMNS,
+      timestamp: { column: 'created_at', unit: 'seconds' },
+      excludeRow: (row) => row.event_category !== 'permission_check',
       onCoverage: logCoverageHeaders(c),
       adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
       ...logDetailWindow(c),
@@ -217,8 +259,8 @@ export async function adminAccessTraceGetHandler(c: Context<{ Bindings: Env }>) 
     const db = logRead.adapter;
     const entryId = c.req.param('id')!;
 
-    const row = await db.queryOne<PermissionCheckAuditRow>(
-      'SELECT * FROM permission_check_audit WHERE tenant_id = ? AND id = ?',
+    const row = await db.queryOne<CorePermissionCheckAuditRow>(
+      "SELECT * FROM core_audit_events WHERE tenant_id = ? AND event_category = 'permission_check' AND id = ?",
       [tenantId, entryId]
     );
 
@@ -260,7 +302,10 @@ export async function adminAccessTraceStatsHandler(c: Context<{ Bindings: Env }>
     const logRead = createLogReadAdapter({
       env: c.env,
       tenantId,
-      dataset: 'core.permission_check_audit',
+      dataset: 'core.core_audit_events',
+      columns: PERMISSION_CHECK_LOG_COLUMNS,
+      timestamp: { column: 'created_at', unit: 'seconds' },
+      excludeRow: (row) => row.event_category !== 'permission_check',
       onCoverage: logCoverageHeaders(c),
       adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
     });
@@ -300,19 +345,19 @@ export async function adminAccessTraceStatsHandler(c: Context<{ Bindings: Env }>
     }>(
       `SELECT
         COUNT(*) as total,
-        SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
-        SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
-      FROM permission_check_audit
-      WHERE tenant_id = ? AND checked_at >= ?`,
+        SUM(CASE WHEN result = 'allow' THEN 1 ELSE 0 END) as allowed,
+        SUM(CASE WHEN result = 'deny' THEN 1 ELSE 0 END) as denied
+      FROM core_audit_events
+      WHERE tenant_id = ? AND event_category = 'permission_check' AND created_at >= ?`,
       [tenantId, cutoffTime]
     );
 
     // Get top denied permissions
     const topDenied = await db.query<{ permission: string; count: number }>(
-      `SELECT permission, COUNT(*) as count
-       FROM permission_check_audit
-       WHERE tenant_id = ? AND checked_at >= ? AND allowed = 0
-       GROUP BY permission
+      `SELECT event_type as permission, COUNT(*) as count
+       FROM core_audit_events
+       WHERE tenant_id = ? AND event_category = 'permission_check' AND created_at >= ? AND result = 'deny'
+       GROUP BY event_type
        ORDER BY count DESC
        LIMIT 10`,
       [tenantId, cutoffTime]
@@ -321,8 +366,8 @@ export async function adminAccessTraceStatsHandler(c: Context<{ Bindings: Env }>
     // Get top subjects with denials
     const topDeniedSubjects = await db.query<{ subject_id: string; count: number }>(
       `SELECT subject_id, COUNT(*) as count
-       FROM permission_check_audit
-       WHERE tenant_id = ? AND checked_at >= ? AND allowed = 0
+       FROM core_audit_events
+       WHERE tenant_id = ? AND event_category = 'permission_check' AND created_at >= ? AND result = 'deny'
        GROUP BY subject_id
        ORDER BY count DESC
        LIMIT 10`,
@@ -330,10 +375,10 @@ export async function adminAccessTraceStatsHandler(c: Context<{ Bindings: Env }>
     );
 
     // Get resolution method distribution
-    const resolutionRows = await db.query<{ resolved_via_json: string | null }>(
-      `SELECT resolved_via_json
-       FROM permission_check_audit
-       WHERE tenant_id = ? AND checked_at >= ?`,
+    const resolutionRows = await db.query<{ payload_json: string | null }>(
+      `SELECT payload_json
+       FROM core_audit_events
+       WHERE tenant_id = ? AND event_category = 'permission_check' AND created_at >= ?`,
       [tenantId, cutoffTime]
     );
     const resolutionStats = aggregateResolvedVia(resolutionRows);
@@ -375,7 +420,10 @@ export async function adminAccessTraceTimelineHandler(c: Context<{ Bindings: Env
     const logRead = createLogReadAdapter({
       env: c.env,
       tenantId,
-      dataset: 'core.permission_check_audit',
+      dataset: 'core.core_audit_events',
+      columns: PERMISSION_CHECK_LOG_COLUMNS,
+      timestamp: { column: 'created_at', unit: 'seconds' },
+      excludeRow: (row) => row.event_category !== 'permission_check',
       onCoverage: logCoverageHeaders(c),
       adapter: createAuthContextFromHono(c, tenantId).coreAdapter,
     });
@@ -423,12 +471,12 @@ export async function adminAccessTraceTimelineHandler(c: Context<{ Bindings: Env
       denied: number;
     }>(
       `SELECT
-        FLOOR(checked_at / ?) * ? as bucket,
+        FLOOR(created_at / ?) * ? as bucket,
         COUNT(*) as total,
-        SUM(CASE WHEN allowed = 1 THEN 1 ELSE 0 END) as allowed,
-        SUM(CASE WHEN allowed = 0 THEN 1 ELSE 0 END) as denied
-      FROM permission_check_audit
-      WHERE tenant_id = ? AND checked_at >= ?
+        SUM(CASE WHEN result = 'allow' THEN 1 ELSE 0 END) as allowed,
+        SUM(CASE WHEN result = 'deny' THEN 1 ELSE 0 END) as denied
+      FROM core_audit_events
+      WHERE tenant_id = ? AND event_category = 'permission_check' AND created_at >= ?
       GROUP BY bucket
       ORDER BY bucket ASC`,
       [bucketSize, bucketSize, tenantId, cutoffTime]

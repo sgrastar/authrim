@@ -75,8 +75,10 @@ version whose tag is reachable from remote `main`.
 | `migrations/plugin-runner/d1/*.sql`   | `plugin-runner-d1`   | Plugin registry, activation, runtime resources, and delivery controls.                                                                |
 | `migrations/core/postgresql/*.sql`    | `core-postgresql`    | PostgreSQL core, custom-claim, and policy schema.                                                                                     |
 | `migrations/pii/postgresql/*.sql`     | `pii-postgresql`     | PostgreSQL PII schema.                                                                                                                |
-| `migrations/control/postgresql/*.sql` | `control-postgresql` | PostgreSQL Control schema (rollout status tables only so far; no fresh-install baseline until the next x.y.0).                        |
-| `migrations/admin/postgresql/*.sql`   | `admin-postgresql`   | PostgreSQL Admin schema (admin sign-in, session and console-boot tables only so far; no fresh-install baseline until the next x.y.0). |
+| `migrations/control/postgresql/*.sql`       | `control-postgresql`       | PostgreSQL Control schema (no fresh-install baseline until the next x.y.0).                                                           |
+| `migrations/admin/postgresql/*.sql`         | `admin-postgresql`         | PostgreSQL Admin schema (no fresh-install baseline until the next x.y.0).                                                             |
+| `migrations/lookup/postgresql/*.sql`        | `lookup-postgresql`        | PostgreSQL Lookup directory schema (1:1 trigger-free mirror of `lookup-d1`; no fresh-install baseline until the next x.y.0).          |
+| `migrations/plugin-runner/postgresql/*.sql` | `plugin-runner-postgresql` | PostgreSQL Plugin Runner schema (1:1 trigger-free mirror of `plugin-runner-d1`; no fresh-install baseline until the next x.y.0).      |
 
 The schema family is always the first path component. `external` is an execution/profile property,
 not a schema identity. Release manifest format 2 records `schemaFamily`, `dialect`, `targetKind`, and

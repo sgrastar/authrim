@@ -33,12 +33,12 @@ export function createDsqlGovernanceMutations(
   const qualify = (statement: PreparedStatement): PreparedStatement => ({
     ...statement,
     sql: statement.sql.replace(
-      /\b(legal_holds|legal_hold_events|legal_hold_projection_outbox|account_legal_hold_states|account_support_contexts|identity_accounts)\b/gu,
-      (name) => `"${name === 'legal_hold_events' ? eventSchema : coreSchema}"."${name}"`
+      /\b(legal_holds|core_audit_events|core_event_outbox|identity_accounts)\b/gu,
+      (name) => `"${name === 'core_audit_events' ? eventSchema : coreSchema}"."${name}"`
     ),
   });
   const none = (): ExecuteResult[] =>
-    Array.from({ length: 3 }, () => ({ success: true, rowsAffected: 0 }));
+    Array.from({ length: 4 }, () => ({ success: true, rowsAffected: 0 }));
   async function mutate(
     kind: 'create' | 'release',
     input: CreateLegalHoldInput | ReleaseLegalHoldInput
@@ -61,14 +61,14 @@ export function createDsqlGovernanceMutations(
       'expiresAt' in input ? input.expiresAt : null,
     ]);
     const sha = createHash('sha256').update(source).digest('hex');
-    type Receipt = { input_sha256: string; source_json: string; applied: boolean };
+    type Receipt = { input_sha256: string; source_json: string; applied: number | string };
     const read = (reader: TransactionContext) =>
       reader.queryOne<Receipt>(
         `SELECT input_sha256,source_json,applied FROM ${receipts} WHERE tenant_id=$1 AND operation_id=$2`,
         [input.tenantId, input.operationId]
       );
     const replay = (row: Receipt) => {
-      if (row.input_sha256 !== sha || row.source_json !== source || row.applied !== true)
+      if (row.input_sha256 !== sha || row.source_json !== source || Number(row.applied) !== 1)
         throw new Error('account_governance_operation_conflict');
       return none();
     };
@@ -87,8 +87,8 @@ export function createDsqlGovernanceMutations(
           kind === 'create'
             ? qualify(legalHoldGuardStatement(input.tenantId, input.accountId, input.now))
             : {
-                sql: `UPDATE ${core('account_legal_hold_states')} SET updated_at=CASE WHEN updated_at >= $1 THEN updated_at+1 ELSE $1 END
-            WHERE tenant_id=$2 AND account_id=$3 AND active_hold_id=$4 AND projection_state='active'`,
+                sql: `UPDATE ${core('identity_accounts')} SET updated_at=CASE WHEN updated_at >= $1 THEN updated_at+1 ELSE $1 END
+            WHERE tenant_id=$2 AND id=$3 AND active_legal_hold_id=$4 AND legal_hold_state='active'`,
                 params: [input.now, input.tenantId, input.accountId, input.holdId],
               };
         const guarded = await tx.execute(guard.sql, guard.params);
@@ -97,23 +97,6 @@ export function createDsqlGovernanceMutations(
         const mutation = await tx.execute(plan[0].sql, plan[0].params);
         if (!mutation.success) throw new Error('dsql_governance_write_failed');
         if (mutation.rowsAffected !== 1) return none();
-        const projection = await tx.execute(
-          `UPDATE ${core('account_legal_hold_states')} SET active_hold_id=$1,projection_state=$2,
-             projection_generation=projection_generation+1,updated_at=$3
-           WHERE tenant_id=$4 AND account_id=$5 AND projection_state=$6
-             AND ${kind === 'create' ? 'active_hold_id IS NULL' : 'active_hold_id=$7'}`,
-          [
-            kind === 'create' ? input.holdId : null,
-            kind === 'create' ? 'active' : 'inactive',
-            input.now,
-            input.tenantId,
-            input.accountId,
-            kind === 'create' ? 'inactive' : 'active',
-            ...(kind === 'create' ? [] : [input.holdId]),
-          ]
-        );
-        if (!projection.success || projection.rowsAffected !== 1)
-          throw new Error('dsql_governance_projection_failed');
         const effects = [];
         for (const statement of plan.slice(1)) {
           const result = await tx.execute(statement.sql, statement.params);
@@ -123,7 +106,7 @@ export function createDsqlGovernanceMutations(
         }
         const receipt = await tx.execute(
           `INSERT INTO ${receipts} (tenant_id,operation_id,input_sha256,source_json,applied,created_at)
-          VALUES ($1,$2,$3,$4,TRUE,$5)`,
+          VALUES ($1,$2,$3,$4,1,$5)`,
           [input.tenantId, input.operationId, sha, source, input.now]
         );
         if (!receipt.success || receipt.rowsAffected !== 1)
@@ -150,12 +133,12 @@ export function createDsqlGovernanceMutations(
         if (!guard.success) throw new Error('dsql_governance_guard_failed');
         if (guard.rowsAffected !== 1) return false;
         const account = await tx.queryOne<{
-          legacy_user_id: string | null;
+          user_id: string | null;
           account_type: string;
           registration_state: string;
           lifecycle_state: string;
         }>(
-          `SELECT legacy_user_id,account_type,registration_state,lifecycle_state FROM ${core('identity_accounts')} WHERE tenant_id=$1 AND id=$2`,
+          `SELECT user_id,account_type,registration_state,lifecycle_state FROM ${core('identity_accounts')} WHERE tenant_id=$1 AND id=$2`,
           [input.tenantId, input.accountId]
         );
         if (!account) return false;
@@ -164,11 +147,12 @@ export function createDsqlGovernanceMutations(
         const changed = await tx.execute(statements[1].sql, statements[1].params);
         if (!changed.success || changed.rowsAffected !== 1)
           throw new Error('dsql_governance_write_failed');
-        if (account.legacy_user_id !== null) {
+        if (account.user_id !== null) {
           const revision = await tx.execute(
-            `INSERT INTO ${core('service_group_inputs')} (tenant_id,user_id,revision) VALUES ($1,$2,1)
-            ON CONFLICT(tenant_id,user_id) DO UPDATE SET revision=${core('service_group_inputs')}.revision+1`,
-            [input.tenantId, account.legacy_user_id]
+            `INSERT INTO ${core('dynamic_group_evaluations')} (tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at)
+            VALUES ($1,'user_evaluation',$2,$2,1,$3)
+            ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(${core('dynamic_group_evaluations')}.user_id,excluded.user_id),input_revision=${core('dynamic_group_evaluations')}.input_revision+1,updated_at=excluded.updated_at`,
+            [input.tenantId, account.user_id, input.now]
           );
           if (!revision.success || revision.rowsAffected !== 1)
             throw new Error('dsql_governance_write_failed');
@@ -176,17 +160,18 @@ export function createDsqlGovernanceMutations(
             const eventId = `evt_${createHash('sha256')
               .update(JSON.stringify(['account-deleted-v1', input.tenantId, input.accountId]))
               .digest('hex')}`;
+            const payloadJson = JSON.stringify({
+              event_type: 'account.deleted',
+              registration_state: account.registration_state,
+              previous_registration_state: null,
+              changed_field: null,
+              occurred_at: input.now,
+            });
             const outbox = await tx.execute(
-              `INSERT INTO ${core('account_webhook_outbox')}
-              (id,tenant_id,user_id,event_type,registration_state,previous_registration_state,changed_field,occurred_at)
-              VALUES ($1,$2,$3,'account.deleted',$4,NULL,NULL,$5)`,
-              [
-                eventId,
-                input.tenantId,
-                account.legacy_user_id,
-                account.registration_state,
-                input.now,
-              ]
+              `INSERT INTO ${core('core_event_outbox')}
+              (id,tenant_id,outbox_kind,topic,event_type,subject_type,subject_id,status,attempt_count,next_attempt_at,payload_json,created_at,updated_at)
+              VALUES ($1,$2,'account_webhook','account.webhook','account.deleted','user',$3,'pending',0,0,$4,$5,$5)`,
+              [eventId, input.tenantId, account.user_id, payloadJson, input.now]
             );
             if (!outbox.success || outbox.rowsAffected !== 1)
               throw new Error('dsql_governance_write_failed');

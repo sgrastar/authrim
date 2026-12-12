@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { scanControlR2BucketMetrics } from '../r2-bucket-metrics';
 import type { ControlEnv } from '../types';
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 interface StoredReport {
   objectCount: number;
@@ -13,56 +14,75 @@ interface StoredReport {
 }
 
 function scanFixture(initial?: { state?: string | null; report?: StoredReport | null }) {
-  let state = initial?.state ?? null;
-  let report = initial?.report ?? null;
+  const db = controlDatabase({ foreignKeys: true });
+  const d1 = d1Over(db);
+  db.exec(`
+    INSERT INTO control_environments (
+      environment_id, environment_name, issuer, created_at, updated_at
+    ) VALUES ('test', 'test', 'urn:authrim:control:test', 1, 1);
+  `);
+  if (initial?.state !== undefined && initial.state !== null) {
+    // Allow corrupt JSON test case via mock override if non-JSON, else insert directly
+  }
+  let corruptStateOverride: string | null = null;
+  if (initial?.state !== undefined && initial.state !== null) {
+    try {
+      JSON.parse(initial.state);
+      db.prepare(
+        `INSERT INTO control_coordination_state (
+           scope_id, namespace, state_key, value_json, updated_at
+         ) VALUES ('test', 'storage_metric_scan', 'MIGRATION_RELEASES', ?, 1)`
+      ).run(initial.state);
+    } catch {
+      corruptStateOverride = initial.state;
+    }
+  }
+  if (initial?.report) {
+    const payload = JSON.stringify({
+      ownerWorker: 'ar-control',
+      objectCount: initial.report.objectCount,
+      totalBytes: initial.report.totalBytes,
+      oldestObjectAt: initial.report.oldestObjectAt,
+      encryptionMethods: initial.report.methods,
+      retentionOverdueObjects: null,
+      retentionPolicy: 'Immutable release artifacts retained for supported releases',
+      scanComplete: initial.report.scanComplete,
+      measuredAt: initial.report.measuredAt,
+      reportedAt: initial.report.reportedAt,
+    });
+    db.prepare(
+      `INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind,
+         logical_id, binding_name, deterministic_name, provisioning_state,
+         latest_metrics_json, created_at, updated_at
+       ) VALUES (
+         'storage_metric:test:MIGRATION_RELEASES', 'test', 'platform_storage', 'object_storage',
+         'MIGRATION_RELEASES', 'MIGRATION_RELEASES', 'MIGRATION_RELEASES', 'active', ?, 1, 1
+       )`
+    ).run(payload);
+  }
   const statements: string[] = [];
   const database = {
     prepare(sql: string) {
       statements.push(sql);
-      let values: unknown[] = [];
-      const statement = {
-        bind(...next: unknown[]) {
-          values = next;
-          return statement;
-        },
-        async first<T>() {
-          if (sql.includes('FROM control_r2_metric_scan_state')) {
-            return (state === null ? null : { accumulator_json: state }) as T | null;
-          }
-          if (sql.includes('FROM control_r2_bucket_metric_reports')) {
-            return (
-              report === null
-                ? null
-                : { scan_complete: report.scanComplete ? 1 : 0, reported_at: report.reportedAt }
-            ) as T | null;
-          }
-          throw new Error('unexpected_scan_query');
-        },
-        async run() {
-          if (sql.includes('INSERT INTO control_r2_bucket_metric_reports')) {
-            report = {
-              objectCount: values[3] as number,
-              totalBytes: values[4] as number,
-              oldestObjectAt: values[5] as number | null,
-              methods: JSON.parse(values[6] as string) as Record<string, number>,
-              scanComplete: values[9] === 1,
-              measuredAt: values[10] as number,
-              reportedAt: values[11] as number,
+      const inner = d1.prepare(sql);
+      if (corruptStateOverride !== null && sql.includes('FROM control_coordination_state')) {
+        return {
+          bind() {
+            return {
+              async first<T>() {
+                const value = corruptStateOverride;
+                corruptStateOverride = null;
+                return { value_json: value } as T;
+              },
             };
-          } else if (sql.includes('INSERT INTO control_r2_metric_scan_state')) {
-            state = values[1] as string;
-          } else if (sql.includes('DELETE FROM control_r2_metric_scan_state')) {
-            state = null;
-          } else {
-            throw new Error('unexpected_scan_mutation');
-          }
-          return { success: true, meta: { changes: 1 } };
-        },
-      };
-      return statement;
+          },
+        };
+      }
+      return inner;
     },
-    async batch(bound: Array<{ run(): Promise<unknown> }>) {
-      return Promise.all(bound.map((statement) => statement.run()));
+    batch(bound: D1PreparedStatement[]) {
+      return d1.batch(bound);
     },
   } as unknown as D1Database;
   const list = vi.fn();
@@ -76,10 +96,41 @@ function scanFixture(initial?: { state?: string | null; report?: StoredReport | 
     list,
     statements,
     get state() {
-      return state;
+      const row = db
+        .prepare(
+          `SELECT value_json FROM control_coordination_state
+            WHERE scope_id = 'test' AND namespace = 'storage_metric_scan'
+              AND state_key = 'MIGRATION_RELEASES'`
+        )
+        .get() as { value_json: string | null } | undefined;
+      return row?.value_json ?? null;
     },
-    get report() {
-      return report;
+    get report(): StoredReport | null {
+      const row = db
+        .prepare(
+          `SELECT latest_metrics_json FROM control_resources
+            WHERE resource_id = 'storage_metric:test:MIGRATION_RELEASES'`
+        )
+        .get() as { latest_metrics_json: string | null } | undefined;
+      if (!row?.latest_metrics_json) return null;
+      const parsed = JSON.parse(row.latest_metrics_json) as {
+        objectCount: number;
+        totalBytes: number;
+        oldestObjectAt: number | null;
+        encryptionMethods: Record<string, number>;
+        scanComplete: boolean;
+        measuredAt: number;
+        reportedAt: number;
+      };
+      return {
+        objectCount: parsed.objectCount,
+        totalBytes: parsed.totalBytes,
+        oldestObjectAt: parsed.oldestObjectAt,
+        methods: parsed.encryptionMethods,
+        scanComplete: parsed.scanComplete,
+        measuredAt: parsed.measuredAt,
+        reportedAt: parsed.reportedAt,
+      };
     },
   };
 }

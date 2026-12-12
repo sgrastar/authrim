@@ -111,14 +111,18 @@ export function institutionBinding(edges: readonly object[]) {
 export function institutionCoreAdapter() {
   return {
     query: async (sql: string) =>
-      sql.includes('client_trust_policies')
+      sql.includes('external_identity_providers')
         ? [
             {
-              target_type: 'saml_sp',
-              target_id: PRODUCTION_SP_ENTITY_ID,
-              first_party: 0,
-              trusted: 1,
-              skip_authorization_consent: 0,
+              id: 'sp-institution',
+              entity_id: PRODUCTION_SP_ENTITY_ID,
+              config_json: JSON.stringify({ entityId: PRODUCTION_SP_ENTITY_ID }),
+              trust_policy_json: JSON.stringify({
+                is_active: 1,
+                first_party: 0,
+                trusted: 1,
+                skip_authorization_consent: 0,
+              }),
             },
           ]
         : [],

@@ -33,7 +33,10 @@ export interface TenantBackupBoundInput {
   digestSha256: string;
   boundAt: number;
 }
-type RequestOperation = TenantBackupOperation & { request_json: string | null };
+type RequestOperation = TenantBackupOperation & {
+  request_json: string | null;
+  inputs_json?: string | null;
+};
 
 function invalid(): never {
   throw new Error('invalid_backup_import_request');
@@ -42,8 +45,17 @@ function identifier(value: string): string {
   if (!/^[A-Za-z0-9_.:-]{1,256}$/.test(value)) invalid();
   return value;
 }
+function parseInputs(raw: string | null | undefined): BoundInput[] {
+  try {
+    const parsed = JSON.parse(raw ?? '[]') as unknown;
+    if (!Array.isArray(parsed)) invalid();
+    return [...(parsed as BoundInput[])].sort((a, b) => a.ordinal - b.ordinal);
+  } catch {
+    return invalid();
+  }
+}
 
-/** Atomically create an import operation and pin every verified R2 object identity. */
+/** Atomically create an import operation and pin every verified object identity. */
 export class TenantBackupImportRequestStore {
   constructor(private readonly database: Database) {}
 
@@ -86,10 +98,12 @@ export class TenantBackupImportRequestStore {
 
     const placeholders = uploadIds.map(() => '?').join(',');
     const rows = await this.database.query<UploadedInput>(
-      `SELECT id,object_key,object_version,object_etag,expected_bytes,verified_sha256
-       FROM tenant_backup_uploads WHERE tenant_id=? AND created_by=? AND state='uploaded'
-       AND completed_at IS NOT NULL AND completed_at<=? AND expires_at>? AND id IN (${placeholders})`,
-      [input.tenantId, input.actorId, input.now, input.now, ...uploadIds]
+      `SELECT id,object_key,object_version,object_etag,byte_count AS expected_bytes,verified_sha256
+       FROM tenant_backup_artifacts
+       WHERE artifact_kind='upload' AND tenant_id=? AND created_by=? AND state='uploaded'
+         AND completed_at IS NOT NULL AND completed_at<=? AND created_at<=? AND expires_at>?
+         AND id IN (${placeholders})`,
+      [input.tenantId, input.actorId, input.now, input.now, input.now, ...uploadIds]
     );
     const byId = new Map(rows.map((row) => [row.id, row]));
     const ordered = uploadIds.map((id) => byId.get(id));
@@ -100,6 +114,8 @@ export class TenantBackupImportRequestStore {
           !row?.object_key ||
           !row.object_version ||
           !row.object_etag ||
+          !Number.isSafeInteger(row.expected_bytes) ||
+          row.expected_bytes < 174 ||
           !/^[a-f0-9]{64}$/.test(row.verified_sha256)
       )
     )
@@ -117,40 +133,47 @@ export class TenantBackupImportRequestStore {
       authority: input.authority,
     });
     if (encoded.intent.source.tenantId !== input.tenantId) invalid();
+    const boundInputs: BoundInput[] = uploads.map((upload, ordinal) => ({
+      ordinal,
+      upload_id: upload.id,
+      object_key: upload.object_key,
+      object_version: upload.object_version,
+      object_etag: upload.object_etag,
+      size_bytes: upload.expected_bytes,
+      digest_sha256: upload.verified_sha256,
+      bound_at: input.now,
+    }));
+    const inputsJson = JSON.stringify(boundInputs);
     const statements = [
       {
         sql: `INSERT INTO tenant_backup_operations
-          (id,tenant_id,kind,idempotency_key,request_digest,created_by,created_at,updated_at,request_json,state,phase)
-          VALUES (?,?,?,?,?,?,?,?,?,'waiting','unlock')`,
+          (id,tenant_id,kind,idempotency_key,request_digest,created_by,created_at,updated_at,request_json,inputs_json,state,phase)
+          SELECT ?,?,'import',?,?,?,?,?,?,?,'waiting','unlock'
+          WHERE (
+            SELECT count(*) FROM tenant_backup_artifacts u
+            WHERE u.artifact_kind='upload' AND u.tenant_id=? AND u.created_by=? AND u.state='uploaded'
+              AND u.completed_at IS NOT NULL AND u.completed_at<=? AND u.created_at<=? AND u.expires_at>?
+              AND u.id IN (${placeholders})
+          )=?`,
         params: [
           input.id,
           input.tenantId,
-          'import',
           input.idempotencyKey,
           encoded.digest,
           input.actorId,
           input.now,
           input.now,
           encoded.json,
+          inputsJson,
+          input.tenantId,
+          input.actorId,
+          input.now,
+          input.now,
+          input.now,
+          ...uploadIds,
+          uploads.length,
         ],
       },
-      ...uploads.map((upload, ordinal) => ({
-        sql: `INSERT INTO tenant_backup_operation_inputs
-          (operation_id,tenant_id,ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at)
-          VALUES (?,?,?,?,?,?,?,?,?,?)`,
-        params: [
-          input.id,
-          input.tenantId,
-          ordinal,
-          upload.id,
-          upload.object_key,
-          upload.object_version,
-          upload.object_etag,
-          upload.expected_bytes,
-          upload.verified_sha256,
-          input.now,
-        ],
-      })),
     ];
     try {
       const results = await this.database.batch(statements);
@@ -186,11 +209,7 @@ export class TenantBackupImportRequestStore {
     uploadIds: string[],
     authority: TenantBackupImportAuthority
   ): Promise<TenantBackupOperation> {
-    const inputs = await this.database.query<BoundInput>(
-      `SELECT ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at
-       FROM tenant_backup_operation_inputs WHERE operation_id=? AND tenant_id=? ORDER BY ordinal`,
-      [operation.id, operation.tenant_id]
-    );
+    const inputs = parseInputs(operation.inputs_json);
     if (
       operation.kind !== 'import' ||
       operation.created_by !== actorId ||
@@ -238,7 +257,8 @@ export class TenantBackupImportRequestStore {
         !(await this.database.queryOne(
           `SELECT 1 AS live FROM tenant_backup_operations WHERE id=? AND tenant_id=? AND kind='import'
            AND state='running' AND lease_owner=? AND fencing_token=? AND revision=? AND phase=?
-           AND cursor_json IS ? AND lease_expires_at>? AND updated_at<=?`,
+           AND (cursor_json=? OR (cursor_json IS NULL AND ? IS NULL))
+           AND lease_expires_at>? AND updated_at<=?`,
           [
             lease.operationId,
             lease.tenantId,
@@ -246,6 +266,7 @@ export class TenantBackupImportRequestStore {
             lease.fencingToken,
             operation.revision,
             operation.phase,
+            operation.cursor_json,
             operation.cursor_json,
             timestamp,
             timestamp,
@@ -260,11 +281,7 @@ export class TenantBackupImportRequestStore {
       'SELECT * FROM tenant_backup_operations WHERE id=? AND tenant_id=?',
       [lease.operationId, lease.tenantId]
     );
-    const inputs = await this.database.query<BoundInput>(
-      `SELECT ordinal,upload_id,object_key,object_version,object_etag,size_bytes,digest_sha256,bound_at
-       FROM tenant_backup_operation_inputs WHERE operation_id=? AND tenant_id=? ORDER BY ordinal`,
-      [lease.operationId, lease.tenantId]
-    );
+    const inputs = parseInputs(saved?.inputs_json);
     if (!saved?.request_json || inputs.length < 1 || inputs.length > 32) invalid();
     let encoded: Awaited<ReturnType<typeof encodeTenantBackupRequestIntent>>;
     try {

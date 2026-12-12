@@ -16,6 +16,8 @@
  */
 
 import type {
+  BatchOptions,
+  BatchStatementResult,
   DatabaseAdapter,
   ExecuteResult,
   PreparedStatement,
@@ -398,7 +400,24 @@ export class D1Adapter implements DatabaseAdapter {
   /**
    * Execute multiple statements in a batch
    */
-  async batch(statements: PreparedStatement[]): Promise<ExecuteResult[]> {
+  async batch(statements: PreparedStatement[], options?: BatchOptions): Promise<ExecuteResult[]> {
+    const detailed = await this.batchWithResults(statements, options);
+    return detailed.map(({ rowsAffected, lastInsertRowid, success, durationMs }) => ({
+      rowsAffected,
+      lastInsertRowid,
+      success,
+      durationMs,
+    }));
+  }
+
+  /**
+   * Execute multiple statements in an atomic D1 batch and return rows (`RETURNING` / `SELECT`).
+   * Honors `options.retry === false` to prevent replaying non-idempotent batches.
+   */
+  async batchWithResults<T = Record<string, unknown>>(
+    statements: PreparedStatement[],
+    options?: BatchOptions
+  ): Promise<BatchStatementResult<T>[]> {
     const startTime = Date.now();
 
     if (statements.length === 0) {
@@ -410,11 +429,14 @@ export class D1Adapter implements DatabaseAdapter {
         stmt.params ? this.db.prepare(stmt.sql).bind(...stmt.params) : this.db.prepare(stmt.sql)
       );
 
-      const results = await retryD1Operation(
-        async () => this.withAdmission(() => this.db.batch(preparedStatements)),
-        `D1Adapter.batch[${this.partition}]`,
-        this.retryConfig
-      );
+      const results =
+        options?.retry === false
+          ? await this.withAdmission(() => this.db.batch<T>(preparedStatements))
+          : await retryD1Operation(
+              async () => this.withAdmission(() => this.db.batch<T>(preparedStatements)),
+              `D1Adapter.batch[${this.partition}]`,
+              this.retryConfig
+            );
 
       if (!results) {
         // Retry exhausted - throw error for consistent behavior
@@ -425,12 +447,20 @@ export class D1Adapter implements DatabaseAdapter {
         throw new Error('D1Adapter.batch failed after retries exhausted');
       }
 
-      const executeResults: ExecuteResult[] = results.map((result) => ({
-        rowsAffected: result.meta?.changes ?? 0,
-        lastInsertRowid: result.meta?.last_row_id,
-        success: result.success,
-        durationMs: result.meta?.duration,
-      }));
+      const executeResults: BatchStatementResult<T>[] = results.map((result, index) => {
+        const rowsAffected = result.meta?.changes ?? 0;
+        const expected = statements[index]?.expectedRowsAffected;
+        if (expected !== undefined && rowsAffected !== expected) {
+          throw new Error('database_batch_rows_affected_mismatch');
+        }
+        return {
+          rows: result.results ?? [],
+          rowsAffected,
+          lastInsertRowid: result.meta?.last_row_id,
+          success: result.success,
+          durationMs: result.meta?.duration,
+        };
+      });
 
       if (this.debug) {
         log.debug('D1Adapter.batch completed', {

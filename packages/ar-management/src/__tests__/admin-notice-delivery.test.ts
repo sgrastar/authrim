@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  listMigrationsAfterFreshBaseline,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
@@ -65,13 +68,7 @@ function database(): { db: Database; adapter: DatabaseAdapter } {
   const db = new DatabaseSync(':memory:');
   for (const file of [
     '001_0_5_0_admin_baseline.sql',
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '006_admin_notices.sql',
-    '007_admin_notice_indexes.sql',
-    '008_admin_notice_delivery.sql',
-    '012_admin_groups.sql',
+    ...listMigrationsAfterFreshBaseline(ADMIN_MIGRATIONS, '0.5.0'),
   ]) {
     db.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, file));
   }
@@ -99,6 +96,32 @@ function database(): { db: Database; adapter: DatabaseAdapter } {
     },
   } as unknown as DatabaseAdapter;
   return { db, adapter };
+}
+
+function setPref(
+  db: Database,
+  adminUserId: string,
+  emailEnabled: boolean,
+  minSeverity: 'critical' | 'high' | 'caution' | 'info'
+): void {
+  db.prepare(
+    `INSERT INTO admin_notice_channels (
+       id, record_kind, scope_type, tenant_id, admin_user_id, kind,
+       min_severity, enabled, preferences_json, created_at, updated_at
+     ) VALUES (?, 'user_preference', NULL, NULL, ?, 'email', ?, ?, ?, 1, 1)
+     ON CONFLICT (admin_user_id) WHERE record_kind = 'user_preference'
+     DO UPDATE SET
+       min_severity = excluded.min_severity,
+       enabled = excluded.enabled,
+       preferences_json = excluded.preferences_json,
+       updated_at = excluded.updated_at`
+  ).run(
+    `pref:${adminUserId}`,
+    adminUserId,
+    minSeverity,
+    emailEnabled ? 1 : 0,
+    JSON.stringify({ email_enabled: emailEnabled, email_min_severity: minSeverity })
+  );
 }
 
 const env = {
@@ -240,10 +263,7 @@ describe('admin notice delivery', () => {
       NOW
     );
     // The watcher wants no email at all.
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('watcher', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'watcher', false, 'info');
 
     expect(await planNoticeDeliveries(adapter, NOW + 1)).toMatchObject({ planned: 5 });
     // A platform admin can open any tenant, so hears about it too.
@@ -325,10 +345,9 @@ describe('admin notice delivery', () => {
 
   it('retries Slack with backoff, gives up on a refusal, and skips closed notices', async () => {
     await slackChannel('tenant-a');
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 0, 'info', 1), ('watcher', 0, 'info', 1), ('root', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', false, 'info');
+    setPref(db, 'watcher', false, 'info');
+    setPref(db, 'root', false, 'info');
     const item = await notices.create(
       {
         scope_type: 'tenant',
@@ -368,10 +387,7 @@ describe('admin notice delivery', () => {
   });
 
   it('stops retrying after the last attempt', async () => {
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 1, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', true, 'info');
     await notices.create(
       {
         scope_type: 'admin_user',
@@ -391,10 +407,7 @@ describe('admin notice delivery', () => {
   });
 
   it('keeps retrying, instead of dead-lettering, while the hourly e-mail quota is used up', async () => {
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 1, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', true, 'info');
     await notices.create(
       {
         scope_type: 'admin_user',
@@ -431,10 +444,8 @@ describe('admin notice delivery', () => {
     );
     await planNoticeDeliveries(adapter, NOW);
     db.prepare(`DELETE FROM admin_role_assignments WHERE admin_user_id = 'lead'`).run();
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('watcher', 1, 'critical', 1), ('root', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'watcher', true, 'critical');
+    setPref(db, 'root', false, 'info');
     expect(await sendDueNoticeDeliveries(env, adapter, NOW + 1, vi.fn())).toEqual({
       skipped: 2,
       sent: 1,
@@ -566,10 +577,9 @@ describe('admin notice delivery', () => {
 
   it('skips a Slack post whose channel minimum was raised after planning', async () => {
     await slackChannel('tenant-a', 'high');
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 0, 'info', 1), ('watcher', 0, 'info', 1), ('root', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', false, 'info');
+    setPref(db, 'watcher', false, 'info');
+    setPref(db, 'root', false, 'info');
     await notices.create(
       {
         scope_type: 'tenant',
@@ -582,7 +592,9 @@ describe('admin notice delivery', () => {
       NOW
     );
     await planNoticeDeliveries(adapter, NOW);
-    db.prepare(`UPDATE admin_notice_channels SET min_severity = 'critical'`).run();
+    db.prepare(
+      `UPDATE admin_notice_channels SET min_severity = 'critical' WHERE record_kind = 'channel'`
+    ).run();
     expect(await sendDueNoticeDeliveries(env, adapter, NOW + 1, vi.fn())).toEqual({ skipped: 1 });
   });
 
@@ -724,10 +736,8 @@ describe('admin notice delivery', () => {
          updated_at) VALUES ('ch-lead', 'tenant', 'tenant-a', 'slack', 'Lead', ?, 'hint', 'info',
          1, 'lead', 1, 1)`
     ).run(sealed.encrypted);
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 0, 'info', 1), ('root', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', false, 'info');
+    setPref(db, 'root', false, 'info');
     await notices.create(
       {
         scope_type: 'tenant',
@@ -749,10 +759,9 @@ describe('admin notice delivery', () => {
 
   it('keeps a network error of a Slack post as a code', async () => {
     await slackChannel('tenant-a', 'info');
-    db.prepare(
-      `INSERT INTO admin_notice_preferences (admin_user_id, email_enabled, email_min_severity,
-         updated_at) VALUES ('lead', 0, 'info', 1), ('watcher', 0, 'info', 1), ('root', 0, 'info', 1)`
-    ).run();
+    setPref(db, 'lead', false, 'info');
+    setPref(db, 'watcher', false, 'info');
+    setPref(db, 'root', false, 'info');
     await notices.create(
       {
         scope_type: 'tenant',

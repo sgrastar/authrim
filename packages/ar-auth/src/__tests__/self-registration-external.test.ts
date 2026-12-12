@@ -54,7 +54,8 @@ describe('isSelfRegistrationAvailable through an external provider', () => {
     query.mockResolvedValue([row()]);
     await isSelfRegistrationAvailable(envWith({ 'authentication-methods': noOwnMethods }), 't1');
     const [sql, params] = query.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('FROM upstream_providers');
+    expect(sql).toContain('FROM external_identity_providers');
+    expect(sql).toContain("protocol IN ('oidc', 'oauth2')");
     expect(sql).toContain('tenant_id = ?');
     expect(sql).toContain('enabled = 1');
     expect(sql).toContain('ORDER BY priority ASC, name ASC');

@@ -55,30 +55,24 @@ async function setup(exclude: string) {
     context.db
       .prepare(
         `INSERT INTO admin_machine_principals (id, client_id, display_name, principal_type, status,
-           default_audience, token_ttl_seconds, created_at, updated_at)
-         VALUES (?, ?, 'L', ?, 'active', 'authrim:admin-api', 600, ?, ?)`
+           default_audience, token_ttl_seconds, permissions_json, tenant_scopes_json, created_at, updated_at)
+         VALUES (?, ?, 'L', ?, 'active', 'authrim:admin-api', 600, ?, ?, ?, ?)`
       )
-      .run(id, `client-${id}`, type, now, now);
+      .run(
+        id,
+        `client-${id}`,
+        type,
+        JSON.stringify(permissions),
+        JSON.stringify([{ scope_mode: 'all', tenant_id: null }]),
+        now,
+        now
+      );
     context.db
       .prepare(
         `INSERT INTO admin_machine_credentials (id, principal_id, kid, public_jwk_json, alg, display_name,
            status, created_at, updated_at) VALUES (?, ?, ?, '{"kty":"EC"}', 'ES256', 'K', 'active', ?, ?)`
       )
       .run(`amk_${id}`, id, `kid-${id}`, now, now);
-    for (const permission of permissions) {
-      context.db
-        .prepare(
-          `INSERT INTO admin_machine_principal_permissions (principal_id, permission, created_at)
-           VALUES (?, ?, ?)`
-        )
-        .run(id, permission, now);
-    }
-    context.db
-      .prepare(
-        `INSERT INTO admin_machine_principal_tenant_scopes (principal_id, scope_mode, tenant_id, created_at)
-         VALUES (?, 'all', NULL, ?)`
-      )
-      .run(id, now);
     return kit.mint(context.db, `amk_${id}`, requested);
   };
   const notification = (id: string, tenantId: string) =>

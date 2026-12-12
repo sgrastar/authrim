@@ -623,17 +623,28 @@ describe('a comparison of two sets', () => {
       if (severity === null) continue;
       t.db
         .prepare(
-          `INSERT INTO mapping_validation_rules
-         (id, tenant_id, rule_id, target_ref_json, validation_kind, severity, parameters_json, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'required', ?, ?, 1, 1)`
+          `UPDATE field_mapping_versions
+              SET authoring_graph_json = json_set(authoring_graph_json, '$.rules[0].validation_rules', json(?))
+            WHERE id = ?`
         )
         .run(
-          `validation-${id}`,
-          TENANT,
-          `rule-${id}`,
-          JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'nickname' }),
-          severity,
-          JSON.stringify({ message: 'not returned by a comparison' })
+          JSON.stringify([
+            {
+              id: `validation-${id}`,
+              rule_id: `rule-${id}`,
+              target_ref_json: JSON.stringify({
+                side: 'source',
+                namespace: 'authrim.profile',
+                path: 'nickname',
+              }),
+              validation_kind: 'required',
+              severity,
+              parameters_json: JSON.stringify({ message: 'not returned by a comparison' }),
+              created_at: 1,
+              updated_at: 1,
+            },
+          ]),
+          `ver-${id}`
         );
     }
 
@@ -667,50 +678,83 @@ describe('a comparison of two sets', () => {
       ['a2', after],
     ] as const) {
       t.db
-        .prepare('UPDATE field_catalog_entries SET value_type = ? WHERE id = ?')
-        .run(types[0], `entry-${id}`);
-      t.db
         .prepare(
-          `INSERT INTO field_catalog_entries
-         (id, tenant_id, catalog_version_id, stable_field_id, namespace, path, target_taxonomy, value_type, classification, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'authrim.profile', 'nickname', 'canonical', ?, 'pii', 1, 1)`
-        )
-        .run(`entry-nickname-${id}`, TENANT, `catalog-${id}`, `field.nickname.${id}`, types[1]);
-      t.db
-        .prepare(
-          `INSERT INTO mapping_rule_edges
-         (id, tenant_id, rule_id, source_ref_json, target_ref_json, edge_kind, display_order, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'direct', 1, 1, 1)`
+          `UPDATE schema_catalog_versions
+              SET entries_json = json_insert(
+                json_set(entries_json, '$[0].value_type', ?),
+                '$[#]',
+                json(?)
+              )
+            WHERE version_kind = 'catalog_version' AND id = ?`
         )
         .run(
-          `edge-nickname-${id}`,
-          TENANT,
-          `rule-${id}`,
-          JSON.stringify({ side: 'source', namespace: 'authrim.profile', path: 'nickname' }),
+          types[0],
           JSON.stringify({
-            side: 'destination',
-            profileId: `profile-${id}`,
-            namespace: 'oidc.claim',
-            path: 'email',
-          })
+            id: `entry-nickname-${id}`,
+            stable_field_id: `field.nickname.${id}`,
+            namespace: 'authrim.profile',
+            path: 'nickname',
+            target_taxonomy: 'canonical',
+            value_type: types[1],
+            cardinality: 'single',
+            classification: 'pii',
+            aliases_json: null,
+            validation_json: null,
+            created_at: 1,
+            updated_at: 1,
+          }),
+          `catalog-${id}`
         );
-    }
-
-    for (const id of ['a', 'a2']) {
       t.db
         .prepare(
-          `INSERT INTO mapping_transform_steps (id,tenant_id,rule_id,step_order,operation,parameters_json,created_at,updated_at)
-        VALUES (?, ?, ?, 0, 'concat', '{}', 1, 1)`
+          `UPDATE field_mapping_versions
+              SET authoring_graph_json = json_set(
+                json_insert(authoring_graph_json, '$.rules[0].edges[#]', json(?)),
+                '$.rules[0].steps',
+                json(?),
+                '$.rules[0].output_edge_id',
+                NULL,
+                '$.rules[0].output_step_id',
+                ?
+              )
+            WHERE id = ?`
         )
-        .run(`concat-${id}`, TENANT, `rule-${id}`);
-      t.db
-        .prepare(
-          `INSERT INTO mapping_transform_step_inputs (tenant_id,step_id,position,edge_id) VALUES (?, ?, 0, ?), (?, ?, 1, ?)`
-        )
-        .run(TENANT, `concat-${id}`, `edge-${id}-0`, TENANT, `concat-${id}`, `edge-nickname-${id}`);
-      t.db
-        .prepare(`UPDATE mapping_rules SET output_edge_id=NULL,output_step_id=? WHERE id=?`)
-        .run(`concat-${id}`, `rule-${id}`);
+        .run(
+          JSON.stringify({
+            id: `edge-nickname-${id}`,
+            source_ref_json: JSON.stringify({
+              side: 'source',
+              namespace: 'authrim.profile',
+              path: 'nickname',
+            }),
+            target_ref_json: JSON.stringify({
+              side: 'destination',
+              profileId: `profile-${id}`,
+              namespace: 'oidc.claim',
+              path: 'email',
+            }),
+            edge_kind: 'direct',
+            display_order: 1,
+            created_at: 1,
+            updated_at: 1,
+          }),
+          JSON.stringify([
+            {
+              id: `concat-${id}`,
+              step_order: 0,
+              operation: 'concat',
+              parameters_json: '{}',
+              created_at: 1,
+              updated_at: 1,
+              inputs: [
+                { position: 0, edge_id: `edge-${id}-0`, input_step_id: null, name: null },
+                { position: 1, edge_id: `edge-nickname-${id}`, input_step_id: null, name: null },
+              ],
+            },
+          ]),
+          `concat-${id}`,
+          `ver-${id}`
+        );
     }
 
     const result = await compare(t, 'set-a', 'set-a2');
@@ -737,7 +781,11 @@ describe('a comparison of two sets', () => {
 
   it('compares the release scopes and surfaces of the profiles under each set owner', async () => {
     const t = setup();
-    t.db.prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE id = ?').run(
+    t.db
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND id = ?"
+      )
+      .run(
       JSON.stringify({
         destinationType: 'oidc',
         claims: [{ claimName: 'email', surfaces: ['userinfo'], requiredScopes: ['profile'] }],

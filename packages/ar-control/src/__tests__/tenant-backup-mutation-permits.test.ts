@@ -1,4 +1,6 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createTenantBackupBoundaryRpcClient } from '@authrim/ar-lib-core/services/tenant-portability/boundary-rpc-client';
 import { startTenantBackupSnapshotBoundary } from '@authrim/ar-lib-core/services/tenant-portability/snapshot-boundary';
 import { controlTenantBackupBoundary } from '../tenant-backup-boundary';
@@ -9,18 +11,17 @@ import type { ControlEnv } from '../types';
 import { controlTenantMutationPermit } from '../tenant-backup-mutation-permits';
 import { TENANT_BACKUP_MUTATION_PERMIT_LEASE_MS } from '@authrim/ar-lib-core/services/tenant-portability/mutation-admission';
 
+const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+
 it('scopes permits to the authenticated environment, tenant and caller and permits completion after metadata changes', async () => {
-  const sql = new DatabaseSync(':memory:');
+  const sql = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
   try {
-    sql.exec(
-      readRenderedMigrationSql(
-        new URL('../../../../migrations/control/d1/', import.meta.url),
-        '001_0_5_0_control_baseline.sql'
-      )
-    );
+    for (const ddl of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1')))
+      sql.exec(ddl);
+    sql.exec('PRAGMA foreign_keys = ON');
 
     sql.exec(
-      "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1),('env-b','b','urn:authrim:control:env-b',1,1); INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1),('env-b','tenant','shared_pool','op-b','key-b',1,1)"
+      "INSERT INTO control_environments(environment_id,environment_name,issuer,created_at,updated_at) VALUES ('env-a','a','urn:authrim:control:env-a',1,1),('env-b','b','urn:authrim:control:env-b',1,1); INSERT INTO control_tenant_shard_assignments(environment_id,record_kind,tenant_id,data_role,residency_partition,shard_id,assignment_generation,state,isolation_policy,residency_policy_id,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','default','op-a','key-a',1,1),('env-b','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','default','op-b','key-b',1,1)"
     );
     type BoundStatement = {
       statement: string;
@@ -89,14 +90,20 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     await controlTenantMutationPermit({ ...input, caller: 'another-worker', action: 'complete' });
     expect(
       sql
-        .prepare('SELECT count(*) n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL')
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
+        )
         .get()?.n
     ).toBe(2);
-    sql.exec("DELETE FROM control_tenant_placement_policies WHERE environment_id='env-a'");
+    sql.exec(
+      "DELETE FROM control_tenant_shard_assignments WHERE environment_id='env-a' AND record_kind='placement_policy'"
+    );
     await controlTenantMutationPermit({ ...input, action: 'complete', now: 101 });
     expect(
       sql
-        .prepare('SELECT count(*) n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL')
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
+        )
         .get()?.n
     ).toBe(1);
     await controlTenantMutationPermit({
@@ -107,7 +114,9 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     });
     expect(
       sql
-        .prepare('SELECT count(*) n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL')
+        .prepare(
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
+        )
         .get()?.n
     ).toBe(0);
     const sharedRequest = {
@@ -121,7 +130,7 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     expect(
       sql
         .prepare(
-          "SELECT count(*) n FROM tenant_backup_mutation_permits WHERE environment_id='env-a' AND scope='environment' AND completed_at IS NULL"
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND environment_id='env-a' AND scope='environment' AND completed_at IS NULL"
         )
         .get()?.n
     ).toBe(1);
@@ -140,7 +149,7 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     expect(
       sql
         .prepare(
-          "SELECT count(*) n FROM tenant_backup_mutation_permits WHERE scope='environment' AND completed_at IS NULL"
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND scope='environment' AND completed_at IS NULL"
         )
         .get()?.n
     ).toBe(1);
@@ -148,12 +157,12 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     expect(
       sql
         .prepare(
-          "SELECT count(*) n FROM tenant_backup_mutation_permits WHERE scope='environment' AND completed_at IS NULL"
+          "SELECT count(*) n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND scope='environment' AND completed_at IS NULL"
         )
         .get()?.n
     ).toBe(0);
     sql.exec(
-      "INSERT INTO control_tenant_placement_policies(environment_id,tenant_id,isolation_policy,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','tenant','shared_pool','op-a','key-a',1,1)"
+      "INSERT INTO control_tenant_shard_assignments(environment_id,record_kind,tenant_id,data_role,residency_partition,shard_id,assignment_generation,state,isolation_policy,residency_policy_id,source_operation_id,idempotency_key,created_at,updated_at) VALUES ('env-a','placement_policy','tenant','__policy__','default','__policy__',1,'active','shared_pool','default','op-a','key-a',1,1)"
     );
     const boundary = {
       tenantId: 'tenant',
@@ -392,9 +401,9 @@ it('scopes permits to the authenticated environment, tenant and caller and permi
     // Only explicit completion lets either held-boundary path proceed.
     sql
       .prepare(
-        'UPDATE tenant_backup_mutation_permits SET completed_at=? WHERE completed_at IS NULL'
+        "UPDATE control_backup_boundaries SET state='completed', completed_at=?, updated_at=? WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
       )
-      .run(strictNow);
+      .run(strictNow, strictNow);
     expect(
       (
         await controlTenantBackupBoundary({

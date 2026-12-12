@@ -807,6 +807,15 @@ describe('Passkey Handlers', () => {
 
     it('should return missing_required_fields when registration fields are required', async () => {
       const db = createMockDB({
+        firstResult: {
+          id: 'account:user-123',
+          account_type: 'user',
+          lifecycle_state: 'active',
+          registration_state: 'registered',
+          directory_publication_state: 'pending',
+          custom_fields_json: '{}',
+          version: 1,
+        },
         allResults: [
           {
             field_key: 'department',
@@ -1248,6 +1257,15 @@ describe('Passkey Handlers', () => {
     it('should verify registration and create session on success', async () => {
       const sessionStore = createMockSessionStore();
       const db = createMockDB({
+        firstResult: {
+          id: 'account:user-123',
+          account_type: 'user',
+          lifecycle_state: 'active',
+          registration_state: 'registered',
+          directory_publication_state: 'pending',
+          custom_fields_json: '{}',
+          version: 1,
+        },
         allResults: [
           {
             field_key: 'department',
@@ -1317,13 +1335,13 @@ describe('Passkey Handlers', () => {
         })
       );
       expect(db.prepare).toHaveBeenCalledWith(
-        expect.stringContaining('INSERT INTO user_custom_fields')
+        expect.stringContaining('SET custom_fields_json = ?')
       );
       expect(mockUserCoreRepository.updateLastLogin).toHaveBeenCalledWith('user-123');
       // Nothing else of the core is written but the unfinished sign-up's mark, cleared.
       expect(mockCoreAdapter.execute).toHaveBeenCalledTimes(1);
       expect(mockCoreAdapter.execute).toHaveBeenCalledWith(
-        'DELETE FROM account_registration_pending WHERE tenant_id = ? AND user_id = ?',
+        expect.stringContaining('SET registration_pending_flow = NULL'),
         [expect.any(String), 'user-123']
       );
     });

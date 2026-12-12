@@ -12,12 +12,16 @@ import { planLookupScaleOut } from './lookup-scale-out-planner';
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const CAPACITY_WEIGHT_SCALE = 1_000;
 
-interface PolicyRow {
-  lookup_forecast_horizon_seconds: number | string;
-  lookup_target_active_route_count: number | string;
-  lookup_scale_out_headroom_bps: number | string;
-  lookup_registration_ewma_alpha_bps: number | string;
-  lookup_scale_out_policy_generation: number | string;
+interface EnvironmentPolicyRow {
+  resource_policy_json: string;
+}
+
+interface ParsedPolicy {
+  policyGeneration: number;
+  forecastHorizonSeconds: number;
+  targetActiveRouteCount: number;
+  headroomBps: number;
+  ewmaAlphaBps: number;
 }
 
 interface AssignmentRow {
@@ -46,55 +50,57 @@ interface ResidencyRow {
   location_hint: string | null;
 }
 
-interface ForecastRow {
+interface RawProjectionRow {
+  environment_id: string;
+  projection_key: string;
+  status: 'warming' | 'stable' | 'provisioning' | 'blocked';
+  generation: number | string;
+  source_operation_id: string | null;
+  source_updated_at: number | string | null;
+  payload_json: string;
+  linked_operation_id?: string | null;
+  linked_operation_status?: string | null;
+  linked_operation_error_code?: string | null;
+  resource_policy_json?: string;
+}
+
+interface ForecastPayload {
+  residencyPolicyId: string;
+  residencyPartition: string;
+  policyGeneration: number;
+  observedAt: number;
+  observedActiveRouteCount: number;
+  observedSuccessfulPublicationCount: number;
+  sampleIntervalSeconds: number | null;
+  sampleRateMicrorowsPerSecond: number | null;
+  ewmaRateMicrorowsPerSecond: number;
+  forecastHorizonSeconds: number;
+  forecastNewRouteCount: number;
+  projectedActiveRouteCount: number;
+  usableCapacityRouteCount: number;
+  capacityUnitCount: number;
+  snapshotDigest: string;
+  capacityRequestIdempotencyKey: string | null;
+  lastErrorCode: string | null;
+}
+
+interface HydratedForecastRow {
   lookup_capacity_domain_id: string;
-  residency_policy_id: string;
-  residency_partition: string;
-  policy_generation: number | string;
-  observed_at: number | string;
-  observed_active_route_count: number | string;
-  observed_successful_publication_count: number | string;
-  ewma_rate_microrows_per_second: number | string;
-  capacity_unit_count: number | string;
-  decision_generation: number | string;
+  decision_generation: number;
   decision_state: 'warming' | 'stable' | 'provisioning' | 'blocked';
-  capacity_request_idempotency_key: string | null;
   requested_operation_id: string | null;
   reflected_operation_id: string | null;
-  last_error_code: string | null;
   requested_operation_status: string | null;
   requested_operation_error_code: string | null;
   requested_lookup_shard_status: string | null;
-}
-
-interface ProvisioningReconciliationRow {
-  environment_id: string;
-  lookup_capacity_domain_id: string;
-  residency_policy_id: string;
-  residency_partition: string;
-  policy_generation: number | string;
-  decision_generation: number | string;
-  projected_active_route_count: number | string;
-  requested_operation_id: string;
-  requested_operation_status: string;
-  requested_operation_error_code: string | null;
-  lookup_target_active_route_count: number | string;
-  lookup_scale_out_headroom_bps: number | string;
+  raw_payload_json: string;
+  payload: ForecastPayload;
 }
 
 interface ProvisioningCapacityRow {
   capacity_unit_count: number | string;
   capacity_weight_milliunits: number | string;
   reflected_target_count: number | string;
-}
-
-interface UnlinkedCapacityRequestRow {
-  environment_id: string;
-  lookup_capacity_domain_id: string;
-  residency_policy_id: string;
-  residency_partition: string;
-  capacity_request_idempotency_key: string;
-  decision_generation: number | string;
 }
 
 interface CapacityDomainObservation {
@@ -152,6 +158,139 @@ function safeProduct(left: number, right: number, code: string): number {
   return integer(left * right, 0, code);
 }
 
+function parsePolicy(resourcePolicyJson: string): ParsedPolicy {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(resourcePolicyJson) as unknown;
+  } catch {
+    throw new Error('lookup_scale_out_policy_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('lookup_scale_out_policy_invalid');
+  }
+  const raw = parsed as Record<string, unknown>;
+  const policyGeneration = integer(
+    raw.lookupScaleOutPolicyGeneration ?? raw.lookup_scale_out_policy_generation ?? 1,
+    1,
+    'lookup_scale_out_policy_invalid'
+  );
+  const forecastHorizonSeconds = integer(
+    raw.lookupForecastHorizonSeconds ?? raw.lookup_forecast_horizon_seconds ?? 86_400,
+    300,
+    'lookup_scale_out_policy_invalid'
+  );
+  if (forecastHorizonSeconds > 2_592_000) {
+    throw new Error('lookup_scale_out_policy_invalid');
+  }
+  const targetActiveRouteCount = integer(
+    raw.lookupTargetActiveRouteCount ?? raw.lookup_target_active_route_count ?? 100_000,
+    1,
+    'lookup_scale_out_policy_invalid'
+  );
+  const headroomBps = integer(
+    raw.lookupScaleOutHeadroomBps ?? raw.lookup_scale_out_headroom_bps ?? 2_000,
+    0,
+    'lookup_scale_out_policy_invalid'
+  );
+  if (headroomBps > 9_000) {
+    throw new Error('lookup_scale_out_policy_invalid');
+  }
+  const ewmaAlphaBps = integer(
+    raw.lookupRegistrationEwmaAlphaBps ?? raw.lookup_registration_ewma_alpha_bps ?? 2_500,
+    1,
+    'lookup_scale_out_policy_invalid'
+  );
+  if (ewmaAlphaBps > 10_000) {
+    throw new Error('lookup_scale_out_policy_invalid');
+  }
+  return {
+    policyGeneration,
+    forecastHorizonSeconds,
+    targetActiveRouteCount,
+    headroomBps,
+    ewmaAlphaBps,
+  };
+}
+
+function parseForecastPayload(raw: string): ForecastPayload {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error('lookup_scale_out_state_invalid');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('lookup_scale_out_state_invalid');
+  }
+  const record = parsed as Record<string, unknown>;
+  return {
+    residencyPolicyId: safeId(record.residencyPolicyId, 'lookup_scale_out_residency_invalid'),
+    residencyPartition: safeId(record.residencyPartition, 'lookup_scale_out_residency_invalid'),
+    policyGeneration: integer(record.policyGeneration, 1, 'lookup_scale_out_state_invalid'),
+    observedAt: integer(record.observedAt, 1, 'lookup_scale_out_state_invalid'),
+    observedActiveRouteCount: integer(
+      record.observedActiveRouteCount,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    observedSuccessfulPublicationCount: integer(
+      record.observedSuccessfulPublicationCount,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    sampleIntervalSeconds:
+      record.sampleIntervalSeconds === null || record.sampleIntervalSeconds === undefined
+        ? null
+        : integer(record.sampleIntervalSeconds, 0, 'lookup_scale_out_state_invalid'),
+    sampleRateMicrorowsPerSecond:
+      record.sampleRateMicrorowsPerSecond === null ||
+      record.sampleRateMicrorowsPerSecond === undefined
+        ? null
+        : integer(record.sampleRateMicrorowsPerSecond, 0, 'lookup_scale_out_state_invalid'),
+    ewmaRateMicrorowsPerSecond: integer(
+      record.ewmaRateMicrorowsPerSecond,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    forecastHorizonSeconds: integer(
+      record.forecastHorizonSeconds,
+      300,
+      'lookup_scale_out_state_invalid'
+    ),
+    forecastNewRouteCount: integer(
+      record.forecastNewRouteCount,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    projectedActiveRouteCount: integer(
+      record.projectedActiveRouteCount,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    usableCapacityRouteCount: integer(
+      record.usableCapacityRouteCount,
+      0,
+      'lookup_scale_out_state_invalid'
+    ),
+    capacityUnitCount: integer(record.capacityUnitCount, 0, 'lookup_scale_out_state_invalid'),
+    snapshotDigest:
+      typeof record.snapshotDigest === 'string' && /^[0-9a-f]{64}$/u.test(record.snapshotDigest)
+        ? record.snapshotDigest
+        : (() => {
+            throw new Error('lookup_scale_out_state_invalid');
+          })(),
+    capacityRequestIdempotencyKey:
+      record.capacityRequestIdempotencyKey === null ||
+      record.capacityRequestIdempotencyKey === undefined
+        ? null
+        : safeId(record.capacityRequestIdempotencyKey, 'lookup_scale_out_idempotency_key_invalid'),
+    lastErrorCode:
+      record.lastErrorCode === null || record.lastErrorCode === undefined
+        ? null
+        : safeId(record.lastErrorCode, 'lookup_scale_out_error_code_invalid'),
+  };
+}
+
 async function digest(value: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(JSON.stringify(value));
   const hash = await crypto.subtle.digest('SHA-256', bytes);
@@ -196,46 +335,37 @@ export class LookupScaleOutForecastService {
       await session.batch([
         session
           .prepare(
-            `SELECT lookup_forecast_horizon_seconds, lookup_target_active_route_count,
-                  lookup_scale_out_headroom_bps, lookup_registration_ewma_alpha_bps,
-                  lookup_scale_out_policy_generation
-             FROM control_environment_resource_policies WHERE environment_id = ?`
+            `SELECT resource_policy_json
+               FROM control_environments WHERE environment_id = ?`
           )
           .bind(environmentId),
         session
           .prepare(
             `SELECT virtual_bucket, lookup_shard_id, assignment_generation, state,
-                  target_lookup_shard_id
-             FROM control_lookup_bucket_assignments
-            WHERE environment_id = ? ORDER BY virtual_bucket`
+                    target_lookup_shard_id
+               FROM control_lookup_bucket_assignments
+              WHERE environment_id = ? ORDER BY virtual_bucket`
           )
           .bind(environmentId),
         session
           .prepare(
             `SELECT shard.lookup_shard_id,
-                    json_extract(desired.desired_spec_json, '$.residency_policy_id')
-                      AS residency_policy_id,
+                    shard.residency_policy_id,
                     shard.residency_partition,
-                    COALESCE(
-                      json_extract(desired.desired_spec_json, '$.lookup_capacity_domain_id'),
-                      residency.lookup_capacity_domain_id,
-                      'lookup:' || residency.residency_policy_id || ':' ||
-                        residency.residency_partition
-                    ) AS lookup_capacity_domain_id,
+                    shard.lookup_capacity_domain_id,
                     COALESCE(
                       residency.lookup_capacity_domain_id,
                       'lookup:' || residency.residency_policy_id || ':' ||
                         residency.residency_partition
                     ) AS residency_lookup_capacity_domain_id,
                     shard.status, shard.capacity_weight
-               FROM control_lookup_physical_shards shard
-               JOIN control_desired_resources desired
+               FROM control_lookup_shards shard
+               JOIN control_resources desired
                  ON desired.environment_id = shard.environment_id
-                AND desired.desired_resource_id = shard.d1_desired_resource_id
+                AND desired.resource_id = shard.desired_resource_id
                JOIN control_residency_partitions residency
                  ON residency.environment_id = shard.environment_id
-                AND residency.residency_policy_id =
-                    json_extract(desired.desired_spec_json, '$.residency_policy_id')
+                AND residency.residency_policy_id = shard.residency_policy_id
                 AND residency.residency_partition = shard.residency_partition
                 AND residency.status = 'active'
               WHERE shard.environment_id = ? ORDER BY shard.lookup_shard_id`
@@ -249,100 +379,62 @@ export class LookupScaleOutForecastService {
                       'lookup:' || residency_policy_id || ':' || residency_partition
                     ) AS lookup_capacity_domain_id,
                     jurisdiction, location_hint
-             FROM control_residency_partitions
-            WHERE environment_id = ? AND status = 'active'
-            ORDER BY residency_partition, residency_policy_id`
+               FROM control_residency_partitions
+              WHERE environment_id = ? AND status = 'active'
+              ORDER BY residency_partition, residency_policy_id`
           )
           .bind(environmentId),
         session
           .prepare(
-            `SELECT forecast.lookup_capacity_domain_id,
-                  forecast.residency_policy_id, forecast.residency_partition,
-                  forecast.policy_generation, forecast.observed_at,
-                  forecast.observed_active_route_count,
-                  forecast.observed_successful_publication_count,
-                  forecast.ewma_rate_microrows_per_second, forecast.capacity_unit_count,
-                  forecast.decision_generation, forecast.decision_state,
-                  forecast.capacity_request_idempotency_key,
-                  forecast.requested_operation_id, forecast.last_error_code,
-                  operation.operation_id AS reflected_operation_id,
-                  operation.status AS requested_operation_status,
-                  operation.last_error_code AS requested_operation_error_code,
-                  (
-                    SELECT lookup_shard.status
-                      FROM control_desired_resources desired
-                      JOIN control_lookup_physical_shards lookup_shard
-                        ON lookup_shard.environment_id = desired.environment_id
-                       AND lookup_shard.d1_desired_resource_id = desired.desired_resource_id
-                     WHERE desired.environment_id = forecast.environment_id
-                       AND desired.origin_operation_id = COALESCE(
-                         forecast.requested_operation_id, operation.operation_id
-                       )
-                     ORDER BY lookup_shard.lookup_shard_id
-                     LIMIT 1
-                  ) AS requested_lookup_shard_status
-             FROM control_lookup_scale_out_forecasts forecast
-             LEFT JOIN control_operations operation
-               ON operation.environment_id = forecast.environment_id
-              AND operation.operation_kind = 'provision_shard'
-              AND (
-                operation.operation_id = forecast.requested_operation_id
-                OR (
-                  forecast.requested_operation_id IS NULL
-                  AND operation.idempotency_key = forecast.capacity_request_idempotency_key
+            `SELECT forecast.environment_id,
+                    forecast.projection_key,
+                    forecast.status,
+                    forecast.generation,
+                    forecast.source_operation_id,
+                    forecast.source_updated_at,
+                    forecast.payload_json,
+                    operation.operation_id AS linked_operation_id,
+                    operation.status AS linked_operation_status,
+                    operation.last_error_code AS linked_operation_error_code
+               FROM control_governance_projections forecast
+               LEFT JOIN control_operations operation
+                 ON operation.environment_id = forecast.environment_id
+                AND operation.operation_kind = 'provision_shard'
+                AND operation.operation_id = forecast.source_operation_id
+              WHERE forecast.environment_id = ?
+                AND forecast.projection_kind = 'lookup_scale_out_forecast'
+                AND EXISTS (
+                  SELECT 1 FROM control_residency_partitions residency
+                   WHERE residency.environment_id = forecast.environment_id
+                     AND COALESCE(
+                       residency.lookup_capacity_domain_id,
+                       'lookup:' || residency.residency_policy_id || ':' ||
+                         residency.residency_partition
+                     ) = forecast.projection_key
+                     AND residency.status = 'active'
                 )
-              )
-            WHERE forecast.environment_id = ?
-              AND EXISTS (
-                SELECT 1 FROM control_residency_partitions residency
-                 WHERE residency.environment_id = forecast.environment_id
-                   AND COALESCE(
-                     residency.lookup_capacity_domain_id,
-                     'lookup:' || residency.residency_policy_id || ':' ||
-                       residency.residency_partition
-                   ) = forecast.lookup_capacity_domain_id
-                   AND residency.status = 'active'
-              )
-            ORDER BY forecast.lookup_capacity_domain_id`
+              ORDER BY forecast.projection_key`
           )
           .bind(environmentId),
       ]);
-    const policyRows = (policyResult?.results ?? []) as unknown as PolicyRow[];
+    const policyRows = (policyResult?.results ?? []) as unknown as EnvironmentPolicyRow[];
     const assignments = (assignmentResult?.results ?? []) as unknown as AssignmentRow[];
     const shards = (shardResult?.results ?? []) as unknown as ShardRow[];
     const residencies = (residencyResult?.results ?? []) as unknown as ResidencyRow[];
-    const previous = (previousResult?.results ?? []) as unknown as ForecastRow[];
-    const policy = policyRows.length === 1 ? policyRows[0] : null;
-    if (!policy) throw new Error('lookup_scale_out_policy_missing');
+    const rawPrevious = (previousResult?.results ?? []) as unknown as RawProjectionRow[];
+    const envPolicyRow = policyRows.length === 1 ? policyRows[0] : null;
+    if (!envPolicyRow) throw new Error('lookup_scale_out_policy_missing');
     if (assignments.length !== input.buckets.length) {
       throw new Error('lookup_scale_out_snapshot_incomplete');
     }
 
-    const policyGeneration = integer(
-      policy.lookup_scale_out_policy_generation,
-      1,
-      'lookup_scale_out_policy_invalid'
-    );
-    const forecastHorizonSeconds = integer(
-      policy.lookup_forecast_horizon_seconds,
-      300,
-      'lookup_scale_out_policy_invalid'
-    );
-    const targetActiveRouteCount = integer(
-      policy.lookup_target_active_route_count,
-      1,
-      'lookup_scale_out_policy_invalid'
-    );
-    const headroomBps = integer(
-      policy.lookup_scale_out_headroom_bps,
-      0,
-      'lookup_scale_out_policy_invalid'
-    );
-    const ewmaAlphaBps = integer(
-      policy.lookup_registration_ewma_alpha_bps,
-      1,
-      'lookup_scale_out_policy_invalid'
-    );
+    const {
+      policyGeneration,
+      forecastHorizonSeconds,
+      targetActiveRouteCount,
+      headroomBps,
+      ewmaAlphaBps,
+    } = parsePolicy(envPolicyRow.resource_policy_json);
 
     const domains = new Map<string, CapacityDomainObservation>();
     for (const row of residencies) {
@@ -478,17 +570,66 @@ export class LookupScaleOutForecastService {
       );
     }
 
-    const previousByDomain = new Map<string, ForecastRow>();
-    for (const row of previous) {
-      const lookupCapacityDomainId = safeId(
-        row.lookup_capacity_domain_id,
-        'lookup_scale_out_state_invalid'
-      );
+    const previousByDomain = new Map<string, HydratedForecastRow>();
+    for (const row of rawPrevious) {
+      const lookupCapacityDomainId = safeId(row.projection_key, 'lookup_scale_out_state_invalid');
       if (previousByDomain.has(lookupCapacityDomainId)) {
         throw new Error('lookup_scale_out_state_invalid');
       }
-      previousByDomain.set(lookupCapacityDomainId, row);
+      const payload = parseForecastPayload(row.payload_json);
+      let reflectedOperationId: string | null = row.linked_operation_id ?? null;
+      let requestedOperationStatus: string | null = row.linked_operation_status ?? null;
+      let requestedOperationErrorCode: string | null = row.linked_operation_error_code ?? null;
+      if (row.source_operation_id === null && payload.capacityRequestIdempotencyKey !== null) {
+        const adoptedOp = await session
+          .prepare(
+            `SELECT operation_id, status, last_error_code
+               FROM control_operations
+              WHERE environment_id = ?
+                AND operation_kind = 'provision_shard'
+                AND idempotency_key = ?`
+          )
+          .bind(environmentId, payload.capacityRequestIdempotencyKey)
+          .first<{ operation_id: string; status: string; last_error_code: string | null }>();
+        if (adoptedOp) {
+          reflectedOperationId = adoptedOp.operation_id;
+          requestedOperationStatus = adoptedOp.status;
+          requestedOperationErrorCode = adoptedOp.last_error_code;
+        }
+      }
+      const effectiveOperationId = row.source_operation_id ?? reflectedOperationId;
+      let requestedLookupShardStatus: string | null = null;
+      if (effectiveOperationId !== null) {
+        const shardRow = await session
+          .prepare(
+            `SELECT lookup_shard.status
+               FROM control_resources desired
+               JOIN control_lookup_shards lookup_shard
+                 ON lookup_shard.environment_id = desired.environment_id
+                AND lookup_shard.desired_resource_id = desired.resource_id
+              WHERE desired.environment_id = ?
+                AND desired.origin_operation_id = ?
+              ORDER BY lookup_shard.lookup_shard_id
+              LIMIT 1`
+          )
+          .bind(environmentId, effectiveOperationId)
+          .first<{ status: string }>();
+        requestedLookupShardStatus = shardRow?.status ?? null;
+      }
+      previousByDomain.set(lookupCapacityDomainId, {
+        lookup_capacity_domain_id: lookupCapacityDomainId,
+        decision_generation: integer(row.generation, 0, 'lookup_scale_out_state_invalid'),
+        decision_state: row.status,
+        requested_operation_id: row.source_operation_id,
+        reflected_operation_id: reflectedOperationId,
+        requested_operation_status: requestedOperationStatus,
+        requested_operation_error_code: requestedOperationErrorCode,
+        requested_lookup_shard_status: requestedLookupShardStatus,
+        raw_payload_json: row.payload_json,
+        payload,
+      });
     }
+
     const views: ControlLookupScaleOutForecastView[] = [];
     const upserts: D1PreparedStatement[] = [];
     let capacityRequest: LookupScaleOutCapacityRequest | null = null;
@@ -496,23 +637,17 @@ export class LookupScaleOutForecastService {
       left.lookupCapacityDomainId.localeCompare(right.lookupCapacityDomainId)
     )) {
       const prior = previousByDomain.get(partition.lookupCapacityDomainId);
-      const samePolicy = prior && Number(prior.policy_generation) === policyGeneration;
+      const samePolicy = prior && prior.payload.policyGeneration === policyGeneration;
       const plan = planLookupScaleOut({
         observedAt: input.observedAt,
         observedActiveRouteCount: partition.activeRouteCount,
         observedSuccessfulPublicationCount: partition.successfulPublicationCount,
-        previousObservedAt: samePolicy
-          ? integer(prior.observed_at, 1, 'lookup_scale_out_state_invalid')
-          : null,
+        previousObservedAt: samePolicy ? prior.payload.observedAt : null,
         previousSuccessfulPublicationCount: samePolicy
-          ? integer(
-              prior.observed_successful_publication_count,
-              0,
-              'lookup_scale_out_state_invalid'
-            )
+          ? prior.payload.observedSuccessfulPublicationCount
           : null,
         previousEwmaRateMicrorowsPerSecond: samePolicy
-          ? integer(prior.ewma_rate_microrows_per_second, 0, 'lookup_scale_out_state_invalid')
+          ? prior.payload.ewmaRateMicrorowsPerSecond
           : null,
         forecastHorizonSeconds,
         ewmaAlphaBps,
@@ -555,27 +690,25 @@ export class LookupScaleOutForecastService {
         plan.shouldProvision &&
         samePolicy &&
         prior?.decision_state === 'blocked' &&
-        Number(prior?.capacity_unit_count) === partition.capacityUnitCount;
+        prior.payload.capacityUnitCount === partition.capacityUnitCount;
       const reuseUnlinkedPendingDecision =
         linkedOperationId === null &&
         plan.shouldProvision &&
         samePolicy &&
         prior?.decision_state === 'provisioning' &&
-        Number(prior?.capacity_unit_count) === partition.capacityUnitCount;
+        prior.payload.capacityUnitCount === partition.capacityUnitCount;
       const reuseDecision =
         retainLinkedOperation || reuseUnlinkedBlockedDecision || reuseUnlinkedPendingDecision;
       const linkedOperationErrorCode = linkedOperationTerminalFailure
         ? (prior?.requested_operation_error_code ??
-          prior?.last_error_code ??
+          prior?.payload.lastErrorCode ??
           'lookup_scale_out_capacity_operation_blocked')
         : linkedCapacityReflectionMissing
           ? 'lookup_scale_out_capacity_reflection_missing'
           : reuseUnlinkedBlockedDecision
-            ? (prior?.last_error_code ?? 'lookup_scale_out_capacity_request_blocked')
+            ? (prior?.payload.lastErrorCode ?? 'lookup_scale_out_capacity_request_blocked')
             : null;
-      const priorDecisionGeneration = prior
-        ? integer(prior.decision_generation, 0, 'lookup_scale_out_state_invalid')
-        : 0;
+      const priorDecisionGeneration = prior ? prior.decision_generation : 0;
       const decisionGeneration = reuseDecision
         ? priorDecisionGeneration
         : plan.shouldProvision
@@ -593,9 +726,9 @@ export class LookupScaleOutForecastService {
               ? 'stable'
               : 'warming';
       const capacityRequestIdempotencyKey = plan.shouldProvision
-        ? reuseDecision && prior?.capacity_request_idempotency_key
+        ? reuseDecision && prior?.payload.capacityRequestIdempotencyKey
           ? safeId(
-              prior.capacity_request_idempotency_key,
+              prior.payload.capacityRequestIdempotencyKey,
               'lookup_scale_out_idempotency_key_invalid'
             )
           : await idempotencyKey({
@@ -616,77 +749,71 @@ export class LookupScaleOutForecastService {
       });
       const requestedOperationId = retainLinkedOperation ? linkedOperationId : null;
       const lastErrorCode = status === 'blocked' ? linkedOperationErrorCode : null;
+      if (prior) {
+        const strictlyNewer = input.observedAt > prior.payload.observedAt;
+        const exactSameReplay =
+          input.observedAt === prior.payload.observedAt &&
+          snapshotDigest === prior.payload.snapshotDigest &&
+          status === prior.decision_state &&
+          (requestedOperationId ?? '') === (prior.requested_operation_id ?? '');
+        if (!strictlyNewer && !exactSameReplay) {
+          throw new Error('lookup_scale_out_observation_stale');
+        }
+      }
+      const nextPayload: ForecastPayload = {
+        residencyPolicyId: partition.residencyPolicyId,
+        residencyPartition: partition.residencyPartition,
+        policyGeneration,
+        observedAt: input.observedAt,
+        observedActiveRouteCount: partition.activeRouteCount,
+        observedSuccessfulPublicationCount: partition.successfulPublicationCount,
+        sampleIntervalSeconds: plan.sampleIntervalSeconds,
+        sampleRateMicrorowsPerSecond: plan.sampleRateMicrorowsPerSecond,
+        ewmaRateMicrorowsPerSecond: plan.ewmaRateMicrorowsPerSecond,
+        forecastHorizonSeconds,
+        forecastNewRouteCount: plan.forecastNewRouteCount,
+        projectedActiveRouteCount: plan.projectedActiveRouteCount,
+        usableCapacityRouteCount: plan.usableCapacityRouteCount,
+        capacityUnitCount: partition.capacityUnitCount,
+        snapshotDigest,
+        capacityRequestIdempotencyKey,
+        lastErrorCode,
+      };
       upserts.push(
         session
           .prepare(
-            `INSERT INTO control_lookup_scale_out_forecasts (
-             environment_id, lookup_capacity_domain_id,
-             residency_policy_id, residency_partition, policy_generation,
-             observed_at, observed_active_route_count, observed_successful_publication_count,
-             sample_interval_seconds, sample_rate_microrows_per_second,
-             ewma_rate_microrows_per_second, forecast_horizon_seconds,
-             forecast_new_route_count, projected_active_route_count,
-             usable_capacity_route_count, capacity_unit_count, decision_generation,
-             decision_state, snapshot_digest, capacity_request_idempotency_key,
-             requested_operation_id, last_error_code,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(environment_id, lookup_capacity_domain_id) DO UPDATE SET
-             residency_policy_id = excluded.residency_policy_id,
-             residency_partition = excluded.residency_partition,
-             policy_generation = excluded.policy_generation,
-             observed_at = excluded.observed_at,
-             observed_active_route_count = excluded.observed_active_route_count,
-             observed_successful_publication_count = excluded.observed_successful_publication_count,
-             sample_interval_seconds = excluded.sample_interval_seconds,
-             sample_rate_microrows_per_second = excluded.sample_rate_microrows_per_second,
-             ewma_rate_microrows_per_second = excluded.ewma_rate_microrows_per_second,
-             forecast_horizon_seconds = excluded.forecast_horizon_seconds,
-             forecast_new_route_count = excluded.forecast_new_route_count,
-             projected_active_route_count = excluded.projected_active_route_count,
-             usable_capacity_route_count = excluded.usable_capacity_route_count,
-             capacity_unit_count = excluded.capacity_unit_count,
-             decision_generation = excluded.decision_generation,
-             decision_state = excluded.decision_state,
-             snapshot_digest = excluded.snapshot_digest,
-             capacity_request_idempotency_key = excluded.capacity_request_idempotency_key,
-             requested_operation_id = excluded.requested_operation_id,
-             last_error_code = excluded.last_error_code,
-             updated_at = excluded.updated_at
-           WHERE excluded.observed_at > control_lookup_scale_out_forecasts.observed_at
-              OR (
-                excluded.observed_at = control_lookup_scale_out_forecasts.observed_at
-                AND excluded.snapshot_digest = control_lookup_scale_out_forecasts.snapshot_digest
-                AND excluded.decision_state = control_lookup_scale_out_forecasts.decision_state
-                AND COALESCE(excluded.requested_operation_id, '') =
-                    COALESCE(control_lookup_scale_out_forecasts.requested_operation_id, '')
-              )`
+            `INSERT INTO control_governance_projections (
+               environment_id, projection_kind, projection_key, status,
+               generation, source_operation_id, source_updated_at,
+               payload_json, created_at, updated_at
+             ) VALUES (?, 'lookup_scale_out_forecast', ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(environment_id, projection_kind, projection_key) DO UPDATE SET
+               status = excluded.status,
+               generation = excluded.generation,
+               source_operation_id = excluded.source_operation_id,
+               source_updated_at = excluded.source_updated_at,
+               payload_json = excluded.payload_json,
+               updated_at = excluded.updated_at
+             WHERE excluded.source_updated_at > control_governance_projections.source_updated_at
+                OR (
+                  excluded.source_updated_at = control_governance_projections.source_updated_at
+                  AND control_governance_projections.payload_json = ?
+                  AND excluded.status = control_governance_projections.status
+                  AND COALESCE(excluded.source_operation_id, '') =
+                      COALESCE(control_governance_projections.source_operation_id, '')
+                )`
           )
           .bind(
             environmentId,
             partition.lookupCapacityDomainId,
-            partition.residencyPolicyId,
-            partition.residencyPartition,
-            policyGeneration,
-            input.observedAt,
-            partition.activeRouteCount,
-            partition.successfulPublicationCount,
-            plan.sampleIntervalSeconds,
-            plan.sampleRateMicrorowsPerSecond,
-            plan.ewmaRateMicrorowsPerSecond,
-            forecastHorizonSeconds,
-            plan.forecastNewRouteCount,
-            plan.projectedActiveRouteCount,
-            plan.usableCapacityRouteCount,
-            partition.capacityUnitCount,
-            decisionGeneration,
             status,
-            snapshotDigest,
-            capacityRequestIdempotencyKey,
+            decisionGeneration,
             requestedOperationId,
-            lastErrorCode,
+            input.observedAt,
+            JSON.stringify(nextPayload),
             now,
-            now
+            now,
+            prior ? prior.raw_payload_json : ''
           )
       );
       const view: ControlLookupScaleOutForecastView = {
@@ -741,62 +868,58 @@ export class LookupScaleOutForecastService {
     const [unlinkedResult, candidateResult] = await Promise.all([
       session
         .prepare(
-          `SELECT environment_id, lookup_capacity_domain_id, residency_policy_id,
-                  residency_partition, capacity_request_idempotency_key,
-                  decision_generation
-             FROM control_lookup_scale_out_forecasts
-            WHERE decision_state = 'provisioning'
-              AND requested_operation_id IS NULL
-              AND capacity_request_idempotency_key IS NOT NULL
-            ORDER BY updated_at, environment_id, lookup_capacity_domain_id
+          `SELECT environment_id, projection_key, status, generation,
+                  source_operation_id, source_updated_at, payload_json
+             FROM control_governance_projections
+            WHERE projection_kind = 'lookup_scale_out_forecast'
+              AND status = 'provisioning'
+              AND source_operation_id IS NULL
+            ORDER BY updated_at, environment_id, projection_key
             LIMIT 8`
         )
         .bind()
-        .all<UnlinkedCapacityRequestRow>(),
+        .all<RawProjectionRow>(),
       session
         .prepare(
-          `SELECT forecast.environment_id, forecast.lookup_capacity_domain_id,
-                forecast.residency_policy_id, forecast.residency_partition,
-                forecast.policy_generation,
-                forecast.decision_generation, forecast.projected_active_route_count,
-                forecast.requested_operation_id,
-                operation.status AS requested_operation_status,
-                operation.last_error_code AS requested_operation_error_code,
-                policy.lookup_target_active_route_count,
-                policy.lookup_scale_out_headroom_bps
-           FROM control_lookup_scale_out_forecasts forecast
-           JOIN control_operations operation
-             ON operation.environment_id = forecast.environment_id
-            AND operation.operation_id = forecast.requested_operation_id
-            AND operation.operation_kind = 'provision_shard'
-           JOIN control_environment_resource_policies policy
-             ON policy.environment_id = forecast.environment_id
-          WHERE forecast.decision_state = 'provisioning'
-            AND forecast.requested_operation_id IS NOT NULL
-            AND operation.status IN ('succeeded', 'blocked', 'canceled')
-          ORDER BY forecast.updated_at, forecast.environment_id,
-                   forecast.lookup_capacity_domain_id
-          LIMIT 8`
+          `SELECT forecast.environment_id, forecast.projection_key, forecast.status,
+                  forecast.generation, forecast.source_operation_id,
+                  forecast.source_updated_at, forecast.payload_json,
+                  operation.status AS linked_operation_status,
+                  operation.last_error_code AS linked_operation_error_code,
+                  environment.resource_policy_json
+             FROM control_governance_projections forecast
+             JOIN control_operations operation
+               ON operation.environment_id = forecast.environment_id
+              AND operation.operation_id = forecast.source_operation_id
+              AND operation.operation_kind = 'provision_shard'
+             JOIN control_environments environment
+               ON environment.environment_id = forecast.environment_id
+            WHERE forecast.projection_kind = 'lookup_scale_out_forecast'
+              AND forecast.status = 'provisioning'
+              AND forecast.source_operation_id IS NOT NULL
+              AND operation.status IN ('succeeded', 'blocked', 'canceled')
+            ORDER BY forecast.updated_at, forecast.environment_id, forecast.projection_key
+            LIMIT 8`
         )
         .bind()
-        .all<ProvisioningReconciliationRow>(),
+        .all<RawProjectionRow>(),
     ]);
-    const unlinked = unlinkedResult.results;
+    const pendingCapacityRequests: Array<
+      LookupScaleOutCapacityRequest & { environmentId: string }
+    > = [];
+    for (const row of unlinkedResult.results) {
+      const payload = parseForecastPayload(row.payload_json);
+      if (payload.capacityRequestIdempotencyKey === null) continue;
+      pendingCapacityRequests.push({
+        environmentId: safeId(row.environment_id, 'lookup_scale_out_environment_invalid'),
+        lookupCapacityDomainId: safeId(row.projection_key, 'lookup_scale_out_state_invalid'),
+        residencyPolicyId: payload.residencyPolicyId,
+        residencyPartition: payload.residencyPartition,
+        idempotencyKey: payload.capacityRequestIdempotencyKey,
+        decisionGeneration: integer(row.generation, 0, 'lookup_scale_out_state_invalid'),
+      });
+    }
     const candidates = candidateResult.results;
-    const pendingCapacityRequests = unlinked.map((row) => ({
-      environmentId: safeId(row.environment_id, 'lookup_scale_out_environment_invalid'),
-      lookupCapacityDomainId: safeId(
-        row.lookup_capacity_domain_id,
-        'lookup_scale_out_state_invalid'
-      ),
-      residencyPolicyId: safeId(row.residency_policy_id, 'lookup_scale_out_residency_invalid'),
-      residencyPartition: safeId(row.residency_partition, 'lookup_scale_out_residency_invalid'),
-      idempotencyKey: safeId(
-        row.capacity_request_idempotency_key,
-        'lookup_scale_out_idempotency_key_invalid'
-      ),
-      decisionGeneration: integer(row.decision_generation, 0, 'lookup_scale_out_state_invalid'),
-    }));
     if (candidates.length === 0) {
       return { settledCount: 0, blockedCount: 0, capacityRequests: pendingCapacityRequests };
     }
@@ -812,29 +935,23 @@ export class LookupScaleOutForecastService {
                       WHEN desired.origin_operation_id = ? AND shard.status = 'active' THEN 1
                       ELSE 0
                     END), 0) AS reflected_target_count
-               FROM control_lookup_physical_shards shard
-               JOIN control_desired_resources desired
+               FROM control_lookup_shards shard
+               JOIN control_resources desired
                  ON desired.environment_id = shard.environment_id
-                AND desired.desired_resource_id = shard.d1_desired_resource_id
+                AND desired.resource_id = shard.desired_resource_id
                JOIN control_residency_partitions residency
                  ON residency.environment_id = shard.environment_id
-                AND residency.residency_policy_id =
-                    json_extract(desired.desired_spec_json, '$.residency_policy_id')
+                AND residency.residency_policy_id = shard.residency_policy_id
                 AND residency.residency_partition = shard.residency_partition
               WHERE shard.environment_id = ?
                 AND shard.status IN ('requested', 'provisioning', 'ready', 'active')
-                AND COALESCE(
-                      json_extract(desired.desired_spec_json, '$.lookup_capacity_domain_id'),
-                      residency.lookup_capacity_domain_id,
-                      'lookup:' || residency.residency_policy_id || ':' ||
-                        residency.residency_partition
-                    ) = ?`
+                AND shard.lookup_capacity_domain_id = ?`
           )
           .bind(
             CAPACITY_WEIGHT_SCALE,
-            candidate.requested_operation_id,
+            candidate.source_operation_id,
             candidate.environment_id,
-            candidate.lookup_capacity_domain_id
+            candidate.projection_key
           )
       )
     );
@@ -851,31 +968,16 @@ export class LookupScaleOutForecastService {
         'lookup_scale_out_environment_invalid'
       );
       const lookupCapacityDomainId = safeId(
-        candidate.lookup_capacity_domain_id,
+        candidate.projection_key,
         'lookup_scale_out_state_invalid'
       );
-      const residencyPolicyId = safeId(
-        candidate.residency_policy_id,
-        'lookup_scale_out_residency_invalid'
-      );
-      const residencyPartition = safeId(
-        candidate.residency_partition,
-        'lookup_scale_out_residency_invalid'
-      );
+      const payload = parseForecastPayload(candidate.payload_json);
+      const { residencyPolicyId, residencyPartition, policyGeneration } = payload;
       const operationId = safeId(
-        candidate.requested_operation_id,
+        candidate.source_operation_id,
         'lookup_scale_out_operation_invalid'
       );
-      const decisionGeneration = integer(
-        candidate.decision_generation,
-        0,
-        'lookup_scale_out_state_invalid'
-      );
-      const policyGeneration = integer(
-        candidate.policy_generation,
-        1,
-        'lookup_scale_out_policy_invalid'
-      );
+      const decisionGeneration = integer(candidate.generation, 0, 'lookup_scale_out_state_invalid');
       const capacity = capacityResults[index]?.results[0];
       if (!capacity) throw new Error('lookup_scale_out_capacity_invalid');
       const capacityUnitCount = integer(
@@ -893,21 +995,11 @@ export class LookupScaleOutForecastService {
         0,
         'lookup_scale_out_capacity_invalid'
       );
-      const targetActiveRouteCount = integer(
-        candidate.lookup_target_active_route_count,
-        1,
-        'lookup_scale_out_policy_invalid'
-      );
-      const headroomBps = integer(
-        candidate.lookup_scale_out_headroom_bps,
-        0,
-        'lookup_scale_out_policy_invalid'
-      );
-      if (headroomBps > 9_000) throw new Error('lookup_scale_out_policy_invalid');
+      const policy = parsePolicy(candidate.resource_policy_json ?? '{}');
       const usablePerStandardUnit = Math.floor(
         safeProduct(
-          targetActiveRouteCount,
-          10_000 - headroomBps,
+          policy.targetActiveRouteCount,
+          10_000 - policy.headroomBps,
           'lookup_scale_out_capacity_invalid'
         ) / 10_000
       );
@@ -920,66 +1012,86 @@ export class LookupScaleOutForecastService {
       );
 
       const terminalFailure =
-        candidate.requested_operation_status === 'blocked' ||
-        candidate.requested_operation_status === 'canceled';
+        candidate.linked_operation_status === 'blocked' ||
+        candidate.linked_operation_status === 'canceled';
       if (terminalFailure || reflectedTargetCount === 0) {
         const errorCode = terminalFailure
-          ? candidate.requested_operation_error_code &&
-            SAFE_ID.test(candidate.requested_operation_error_code)
-            ? candidate.requested_operation_error_code
+          ? candidate.linked_operation_error_code &&
+            SAFE_ID.test(candidate.linked_operation_error_code)
+            ? candidate.linked_operation_error_code
             : 'lookup_scale_out_capacity_operation_blocked'
           : 'lookup_scale_out_capacity_reflection_missing';
+        const nextPayloadJson = JSON.stringify({
+          ...payload,
+          capacityUnitCount,
+          usableCapacityRouteCount,
+          lastErrorCode: errorCode,
+        });
         updates.push({
           outcome: 'blocked',
           statement: session
             .prepare(
-              `UPDATE control_lookup_scale_out_forecasts
-                  SET decision_state = 'blocked', last_error_code = ?,
-                      capacity_unit_count = ?, usable_capacity_route_count = ?, updated_at = ?
-                WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-                  AND decision_generation = ? AND decision_state = 'provisioning'
-                  AND requested_operation_id = ?`
+              `UPDATE control_governance_projections
+                  SET status = 'blocked', payload_json = ?, updated_at = ?
+                WHERE environment_id = ?
+                  AND projection_kind = 'lookup_scale_out_forecast'
+                  AND projection_key = ?
+                  AND generation = ?
+                  AND status = 'provisioning'
+                  AND source_operation_id = ?
+                  AND payload_json = ?`
             )
             .bind(
-              errorCode,
-              capacityUnitCount,
-              usableCapacityRouteCount,
+              nextPayloadJson,
               now,
               environmentId,
               lookupCapacityDomainId,
               decisionGeneration,
-              operationId
+              operationId,
+              candidate.payload_json
             ),
         });
         continue;
       }
 
       const projectedActiveRouteCount = integer(
-        candidate.projected_active_route_count,
+        payload.projectedActiveRouteCount,
         0,
         'lookup_scale_out_forecast_overflow'
       );
       if (projectedActiveRouteCount <= usableCapacityRouteCount) {
+        const nextPayloadJson = JSON.stringify({
+          ...payload,
+          capacityUnitCount,
+          usableCapacityRouteCount,
+          capacityRequestIdempotencyKey: null,
+          lastErrorCode: null,
+        });
         updates.push({
           outcome: 'settled',
           statement: session
             .prepare(
-              `UPDATE control_lookup_scale_out_forecasts
-                  SET decision_state = 'stable', capacity_request_idempotency_key = NULL,
-                      requested_operation_id = NULL, last_error_code = NULL,
-                      capacity_unit_count = ?, usable_capacity_route_count = ?, updated_at = ?
-                WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-                  AND decision_generation = ? AND decision_state = 'provisioning'
-                  AND requested_operation_id = ?`
+              `UPDATE control_governance_projections
+                  SET status = 'stable',
+                      source_operation_id = NULL,
+                      payload_json = ?,
+                      updated_at = ?
+                WHERE environment_id = ?
+                  AND projection_kind = 'lookup_scale_out_forecast'
+                  AND projection_key = ?
+                  AND generation = ?
+                  AND status = 'provisioning'
+                  AND source_operation_id = ?
+                  AND payload_json = ?`
             )
             .bind(
-              capacityUnitCount,
-              usableCapacityRouteCount,
+              nextPayloadJson,
               now,
               environmentId,
               lookupCapacityDomainId,
               decisionGeneration,
-              operationId
+              operationId,
+              candidate.payload_json
             ),
         });
         continue;
@@ -999,29 +1111,40 @@ export class LookupScaleOutForecastService {
         idempotencyKey: nextIdempotencyKey,
         decisionGeneration: nextDecisionGeneration,
       };
+      const nextPayloadJson = JSON.stringify({
+        ...payload,
+        capacityUnitCount,
+        usableCapacityRouteCount,
+        capacityRequestIdempotencyKey: nextIdempotencyKey,
+        lastErrorCode: null,
+      });
       updates.push({
         outcome: 'request',
         request,
         statement: session
           .prepare(
-            `UPDATE control_lookup_scale_out_forecasts
-                SET decision_generation = ?, capacity_request_idempotency_key = ?,
-                    requested_operation_id = NULL, last_error_code = NULL,
-                    capacity_unit_count = ?, usable_capacity_route_count = ?, updated_at = ?
-              WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-                AND decision_generation = ? AND decision_state = 'provisioning'
-                AND requested_operation_id = ?`
+            `UPDATE control_governance_projections
+                SET generation = ?,
+                    source_operation_id = NULL,
+                    payload_json = ?,
+                    updated_at = ?
+              WHERE environment_id = ?
+                AND projection_kind = 'lookup_scale_out_forecast'
+                AND projection_key = ?
+                AND generation = ?
+                AND status = 'provisioning'
+                AND source_operation_id = ?
+                AND payload_json = ?`
           )
           .bind(
             nextDecisionGeneration,
-            nextIdempotencyKey,
-            capacityUnitCount,
-            usableCapacityRouteCount,
+            nextPayloadJson,
             now,
             environmentId,
             lookupCapacityDomainId,
             decisionGeneration,
-            operationId
+            operationId,
+            candidate.payload_json
           ),
       });
     }
@@ -1063,26 +1186,62 @@ export class LookupScaleOutForecastService {
         : 'lookup_scale_out_capacity_operation_blocked'
       : null;
     const decisionState = blocked ? 'blocked' : 'provisioning';
-    const result = await primary(this.db)
+    const session = primary(this.db);
+    const existing = await session
       .prepare(
-        `UPDATE control_lookup_scale_out_forecasts
-            SET requested_operation_id = ?, decision_state = ?,
-                last_error_code = ?, updated_at = ?
-          WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-            AND decision_generation = ?
+        `SELECT status, source_operation_id, payload_json
+           FROM control_governance_projections
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
             AND (
-              decision_state = 'provisioning'
-              OR (requested_operation_id = ? AND decision_state = ?)
+              status = 'provisioning'
+              OR (source_operation_id = ? AND status = ?)
+            )`
+      )
+      .bind(
+        environmentId,
+        request.lookupCapacityDomainId,
+        request.decisionGeneration,
+        operationId,
+        decisionState
+      )
+      .first<{ status: string; source_operation_id: string | null; payload_json: string }>();
+    if (!existing) {
+      throw new Error('lookup_scale_out_decision_stale');
+    }
+    const payload = parseForecastPayload(existing.payload_json);
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      lastErrorCode: errorCode,
+    });
+    const result = await session
+      .prepare(
+        `UPDATE control_governance_projections
+            SET source_operation_id = ?,
+                status = ?,
+                payload_json = ?,
+                updated_at = ?
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
+            AND payload_json = ?
+            AND (
+              status = 'provisioning'
+              OR (source_operation_id = ? AND status = ?)
             )`
       )
       .bind(
         operationId,
         decisionState,
-        errorCode,
+        nextPayloadJson,
         this.now(),
         environmentId,
         request.lookupCapacityDomainId,
         request.decisionGeneration,
+        existing.payload_json,
         operationId,
         decisionState
       )
@@ -1099,20 +1258,45 @@ export class LookupScaleOutForecastService {
   ): Promise<void> {
     const environmentId = safeId(environmentIdValue, 'lookup_scale_out_environment_invalid');
     const code = safeId(errorCode, 'lookup_scale_out_error_code_invalid');
-    await primary(this.db)
+    const session = primary(this.db);
+    const existing = await session
       .prepare(
-        `UPDATE control_lookup_scale_out_forecasts
-            SET decision_state = 'provisioning', last_error_code = ?, updated_at = ?
-          WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-            AND decision_generation = ? AND decision_state = 'provisioning'
-            AND requested_operation_id IS NULL`
+        `SELECT payload_json
+           FROM control_governance_projections
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
+            AND status = 'provisioning'
+            AND source_operation_id IS NULL`
+      )
+      .bind(environmentId, request.lookupCapacityDomainId, request.decisionGeneration)
+      .first<{ payload_json: string }>();
+    if (!existing) return;
+    const payload = parseForecastPayload(existing.payload_json);
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      lastErrorCode: code,
+    });
+    await session
+      .prepare(
+        `UPDATE control_governance_projections
+            SET status = 'provisioning', payload_json = ?, updated_at = ?
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
+            AND status = 'provisioning'
+            AND source_operation_id IS NULL
+            AND payload_json = ?`
       )
       .bind(
-        code,
+        nextPayloadJson,
         this.now(),
         environmentId,
         request.lookupCapacityDomainId,
-        request.decisionGeneration
+        request.decisionGeneration,
+        existing.payload_json
       )
       .run();
   }
@@ -1124,20 +1308,47 @@ export class LookupScaleOutForecastService {
   ): Promise<void> {
     const environmentId = safeId(environmentIdValue, 'lookup_scale_out_environment_invalid');
     const code = safeId(errorCode, 'lookup_scale_out_error_code_invalid');
-    const result = await primary(this.db)
+    const session = primary(this.db);
+    const existing = await session
       .prepare(
-        `UPDATE control_lookup_scale_out_forecasts
-            SET decision_state = 'blocked', last_error_code = ?, updated_at = ?
-          WHERE environment_id = ? AND lookup_capacity_domain_id = ?
-            AND decision_generation = ? AND decision_state = 'provisioning'
-            AND requested_operation_id IS NULL`
+        `SELECT payload_json
+           FROM control_governance_projections
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
+            AND status = 'provisioning'
+            AND source_operation_id IS NULL`
+      )
+      .bind(environmentId, request.lookupCapacityDomainId, request.decisionGeneration)
+      .first<{ payload_json: string }>();
+    if (!existing) {
+      throw new Error('lookup_scale_out_decision_stale');
+    }
+    const payload = parseForecastPayload(existing.payload_json);
+    const nextPayloadJson = JSON.stringify({
+      ...payload,
+      lastErrorCode: code,
+    });
+    const result = await session
+      .prepare(
+        `UPDATE control_governance_projections
+            SET status = 'blocked', payload_json = ?, updated_at = ?
+          WHERE environment_id = ?
+            AND projection_kind = 'lookup_scale_out_forecast'
+            AND projection_key = ?
+            AND generation = ?
+            AND status = 'provisioning'
+            AND source_operation_id IS NULL
+            AND payload_json = ?`
       )
       .bind(
-        code,
+        nextPayloadJson,
         this.now(),
         environmentId,
         request.lookupCapacityDomainId,
-        request.decisionGeneration
+        request.decisionGeneration,
+        existing.payload_json
       )
       .run();
     if ((result.meta.changes ?? 0) !== 1) {

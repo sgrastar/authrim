@@ -747,7 +747,7 @@ describe('Consent Handlers', () => {
       await expect(response.json()).resolves.toMatchObject({ error: 'access_denied' });
       expect(challengeStore._challenges.has('session-bound-consent')).toBe(true);
       expect(c._mockDB.prepare).not.toHaveBeenCalledWith(
-        expect.stringContaining('oauth_client_consents')
+        expect.stringContaining('INSERT INTO protocol_release_consents')
       );
     });
 
@@ -1089,18 +1089,21 @@ describe('Consent Handlers', () => {
           );
         }
         vi.mocked(mockDB.prepare).mockImplementation((sql: string) => {
-          if (sql.includes('SELECT generation, revoked_at FROM oauth_client_consent_revocations')) {
+          if (
+            sql.includes('SELECT revocation_generation, revoked_at FROM protocol_release_consents')
+          ) {
             return {
               ...statement,
               bind: vi.fn().mockReturnThis(),
               first: vi.fn(async () => {
                 if (options.readFails?.()) throw new Error('D1_ERROR: no such table');
-                return { generation: 4, revoked_at: 1 };
+                return { revocation_generation: 4, revoked_at: 1 };
               }),
             } as never;
           }
           if (
-            sql.includes('INSERT INTO oauth_client_consents') &&
+            (sql.includes('INSERT INTO protocol_release_consents') ||
+              sql.includes('UPDATE protocol_release_consents')) &&
             options.consentWrites !== undefined
           ) {
             return {
@@ -1216,7 +1219,9 @@ describe('Consent Handlers', () => {
       const response = await consentPostHandler(c);
 
       // Should save consent to database
-      expect(mockDB.prepare).toHaveBeenCalledWith(expect.stringContaining('oauth_client_consents'));
+      expect(mockDB.prepare).toHaveBeenCalledWith(
+        expect.stringContaining('protocol_release_consents')
+      );
       const jsonBody = c.json.mock.calls[0][0] as { redirect_url: string };
       const redirectUrl = new URL(jsonBody.redirect_url, 'https://example.com');
       const confirmationChallenge = redirectUrl.searchParams.get('_consent_confirmation_challenge');
@@ -1324,7 +1329,7 @@ describe('Consent Handlers', () => {
         'default'
       );
       expect(mockDB.prepare).not.toHaveBeenCalledWith(
-        expect.stringContaining('oauth_client_consents')
+        expect.stringContaining('INSERT INTO protocol_release_consents')
       );
     });
 
@@ -1488,7 +1493,7 @@ describe('Consent Handlers', () => {
       );
       expect(processConsentItemDecisions).not.toHaveBeenCalled();
       expect(mockDB.prepare).not.toHaveBeenCalledWith(
-        expect.stringContaining('oauth_client_consents')
+        expect.stringContaining('INSERT INTO protocol_release_consents')
       );
     });
 
@@ -1821,7 +1826,9 @@ describe('Consent Handlers', () => {
       await consentPostHandler(c);
 
       // Should save consent
-      expect(mockDB.prepare).toHaveBeenCalledWith(expect.stringContaining('oauth_client_consents'));
+      expect(mockDB.prepare).toHaveBeenCalledWith(
+        expect.stringContaining('protocol_release_consents')
+      );
     });
 
     it('rejects granular scope approval that removes the mandatory openid scope', async () => {
@@ -2026,8 +2033,8 @@ describe('Consent Handlers', () => {
       });
       // The consent write and its history are one batch (nothing recorded without the other).
       const sqls = vi.mocked(mockDB.prepare).mock.calls.map(([sql]) => sql);
-      expect(sqls.some((sql) => sql.includes('INSERT INTO oauth_client_consents'))).toBe(true);
-      expect(sqls.some((sql) => sql.includes('INSERT INTO consent_history'))).toBe(true);
+      expect(sqls.some((sql) => sql.includes('INSERT INTO protocol_release_consents'))).toBe(true);
+      expect(sqls.some((sql) => sql.includes('INSERT INTO core_audit_events'))).toBe(true);
       expect(mockDB.batch).toHaveBeenCalledTimes(1);
       const bound = JSON.stringify(
         (mockDB as unknown as { _mockStatement: { bind: { mock: { calls: unknown[] } } } })

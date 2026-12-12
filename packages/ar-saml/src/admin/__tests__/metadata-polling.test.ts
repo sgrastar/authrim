@@ -85,6 +85,28 @@ function createAdapter() {
   };
 }
 
+function trustSourceRow(overrides: Record<string, unknown> = {}) {
+  return {
+    id: 'source-a',
+    tenant_id: 'tenant-a',
+    source_type: 'saml_aggregate',
+    updated_at: 10,
+    active_snapshot_hash: 'trust-hash-a',
+    snapshots_json: JSON.stringify([
+      {
+        id: 'snap-a',
+        snapshot_hash: 'trust-hash-a',
+        lifecycle_state: 'active',
+        created_at: 1,
+        activated_at: 1,
+      },
+    ]),
+    active_metadata_document_id: null,
+    metadata_documents_json: '[]',
+    ...overrides,
+  };
+}
+
 describe('SAML federation metadata polling', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -110,7 +132,12 @@ describe('SAML federation metadata polling', () => {
         ],
         validUntil: '2030-01-01T00:00:00Z',
       },
-      verification: { status: 'verified', policy: 'strict', trustProfileId: 'source-a' },
+      verification: {
+        status: 'verified',
+        policy: 'strict',
+        trustProfileId: 'source-a',
+        trustContextSnapshotHash: 'trust-hash-a',
+      },
     });
     mocks.extract.mockReturnValue(
       new Map([['https://idp.example.test/entity', '<md:EntityDescriptor/>']])
@@ -186,15 +213,12 @@ describe('SAML federation metadata polling', () => {
   it('verifies one aggregate and reconciles its activated providers', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
               polling: { mode: 'automatic', intervalSeconds: 21_600 },
             }),
-          }
+          })
         : null
     );
     mocks.core!.query.mockResolvedValue([
@@ -252,38 +276,33 @@ describe('SAML federation metadata polling', () => {
     );
     expect(runtimeStatement).toBeDefined();
     const pollingWrite = mocks.admin!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('json_set')
+      String(sql).includes('SET protocol_payload_json = ?')
     );
-    expect(String(pollingWrite?.[0])).toContain('$.polling.lastAttemptAt');
-    expect(pollingWrite?.[1]?.at(-1)).toBe(1_000);
+    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
+      lastAttemptAt: 1_000,
+    });
     // The finished job keeps the verification result, so the Admin API can show it later.
     const jobFinish = mocks.admin!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('UPDATE federation_metadata_refresh_jobs')
+      String(sql).includes('UPDATE admin_jobs')
     );
     const cursor = JSON.parse(String(jobFinish?.[1]?.[1])) as Record<string, unknown>;
     expect(cursor).toMatchObject({ entityCount: 1, verificationStatus: 'verified' });
+    expect(jobFinish?.[1]?.[2]).toBe('verified');
     // Trimming the retained jobs never drops the latest one that recorded a verification.
     const retention = mocks.admin!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('DELETE FROM federation_metadata_refresh_jobs')
+      String(sql).includes('DELETE FROM admin_jobs')
     );
-    expect(String(retention?.[0])).toContain(
-      "json_extract(cursor_json, '$.verificationStatus') IS NOT NULL"
-    );
+    expect(String(retention?.[0])).toContain('AND result IS NOT NULL');
   });
 
   it('binds runtime rows to the trust snapshot used for aggregate verification', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            trust_context_snapshot_hash: 'trust-hash-a',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -312,9 +331,12 @@ describe('SAML federation metadata polling', () => {
       sql: string;
       params?: unknown[];
     }>;
-    const runtimeInsert = statements.find((statement) =>
-      statement.sql.includes('INSERT OR IGNORE INTO federation_saml_runtime_entities')
+    const runtimeInsert = statements.find(
+      (statement) =>
+        statement.sql.includes('INSERT INTO federation_saml_runtime_entities') &&
+        statement.sql.includes("'runtime_entity'")
     );
+    expect(runtimeInsert?.sql).toContain('ON CONFLICT DO NOTHING');
     expect(runtimeInsert?.sql).toContain('trust_context_snapshot_hash');
     expect(runtimeInsert?.params).toContain('trust-hash-a');
   });
@@ -322,16 +344,21 @@ describe('SAML federation metadata polling', () => {
   it('rejects a refresh verified under a different trust generation', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            trust_context_snapshot_hash: 'trust-hash-current',
+        ? trustSourceRow({
+            active_snapshot_hash: 'trust-hash-current',
+            snapshots_json: JSON.stringify([
+              {
+                id: 'snap-current',
+                snapshot_hash: 'trust-hash-current',
+                lifecycle_state: 'active',
+                created_at: 1,
+                activated_at: 1,
+              },
+            ]),
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -355,17 +382,13 @@ describe('SAML federation metadata polling', () => {
   });
 
   it('rejects a refresh that cannot acquire the source lease before side effects', async () => {
-    mocks.admin!.queryOne.mockResolvedValue({
-      id: 'source-a',
-      tenant_id: 'tenant-a',
-      source_type: 'saml_aggregate',
-      updated_at: 10,
-      active_metadata_document_id: null,
-      trust_context_snapshot_hash: 'trust-hash-a',
-      protocol_payload_json: JSON.stringify({
-        metadataUrl: 'https://metadata.example.test/federation.xml',
-      }),
-    });
+    mocks.admin!.queryOne.mockResolvedValue(
+      trustSourceRow({
+        protocol_payload_json: JSON.stringify({
+          metadataUrl: 'https://metadata.example.test/federation.xml',
+        }),
+      })
+    );
     mocks.admin!.execute.mockImplementation(async (sql: string) => ({
       rowsAffected: sql.includes('SET refresh_operation_token = ?') ? 0 : 1,
       insertId: undefined,
@@ -386,17 +409,11 @@ describe('SAML federation metadata polling', () => {
   it('revalidates the source lease before persisting linked provider changes', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            active_metadata_document_id: null,
-            trust_context_snapshot_hash: 'trust-hash-a',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -436,17 +453,11 @@ describe('SAML federation metadata polling', () => {
   it('renews the lease again for each linked provider mutation', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            active_metadata_document_id: null,
-            trust_context_snapshot_hash: 'trust-hash-a',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -506,17 +517,11 @@ describe('SAML federation metadata polling', () => {
   it('bounds automatic provider reconciliation and persists its continuation cursor', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            active_metadata_document_id: null,
-            trust_context_snapshot_hash: 'trust-hash-a',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -550,9 +555,7 @@ describe('SAML federation metadata polling', () => {
       26,
     ]);
     const completedJobWrite = mocks.admin!.execute.mock.calls.find(
-      ([sql, params]) =>
-        String(sql).includes('UPDATE federation_metadata_refresh_jobs') &&
-        params?.[0] === 'completed'
+      ([sql, params]) => String(sql).includes('UPDATE admin_jobs') && params?.[0] === 'completed'
     );
     expect(JSON.parse(String(completedJobWrite?.[1]?.[1]))).toMatchObject({
       providerCursor: 'provider-24',
@@ -616,14 +619,11 @@ describe('SAML federation metadata polling', () => {
     };
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.core!.query.mockImplementation(async () => [provider]);
@@ -651,10 +651,7 @@ describe('SAML federation metadata polling', () => {
   it('does not send cached HTTP validators for an explicit manual federation refresh', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
               polling: {
@@ -664,7 +661,7 @@ describe('SAML federation metadata polling', () => {
                 validatorSourceUrl: 'https://metadata.example.test/federation.xml',
               },
             }),
-          }
+          })
         : null
     );
 
@@ -678,17 +675,12 @@ describe('SAML federation metadata polling', () => {
   it('rejects an unsolicited 304 when no conditional validator was sent', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
-            updated_at: 10,
-            trust_context_snapshot_hash: 'trust-hash-a',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
               polling: { mode: 'automatic', intervalSeconds: 21_600 },
             }),
-          }
+          })
         : null
     );
     mocks.safeFetch.mockResolvedValue(new Response(null, { status: 304 }));
@@ -702,12 +694,8 @@ describe('SAML federation metadata polling', () => {
   it('drops obsolete validators after a modified response and advances source OCC time', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             updated_at: 1_000,
-            trust_context_snapshot_hash: 'trust-hash-a',
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
               polling: {
@@ -718,7 +706,7 @@ describe('SAML federation metadata polling', () => {
                 validatorSourceUrl: 'https://metadata.example.test/federation.xml',
               },
             }),
-          }
+          })
         : null
     );
     mocks.safeFetch.mockResolvedValue(new Response('<md:EntitiesDescriptor/>', { status: 200 }));
@@ -739,9 +727,11 @@ describe('SAML federation metadata polling', () => {
     await refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000);
 
     const pollingWrite = mocks.admin!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('json_set')
+      String(sql).includes('SET protocol_payload_json = ?')
     );
-    const persisted = JSON.parse(String(pollingWrite?.[1]?.[0])) as SAMLMetadataRefreshPolicy;
+    const persisted = (
+      JSON.parse(String(pollingWrite?.[1]?.[0])) as { polling: SAMLMetadataRefreshPolicy }
+    ).polling;
     expect(persisted.etag).toBeUndefined();
     expect(persisted.lastModified).toBeUndefined();
     expect(Number(pollingWrite?.[1]?.[2])).toBeGreaterThan(1_001);
@@ -750,10 +740,7 @@ describe('SAML federation metadata polling', () => {
   it('fails a 304 response after the last accepted federation document expires', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
               polling: {
@@ -764,7 +751,7 @@ describe('SAML federation metadata polling', () => {
                 acceptedValidUntil: '1970-01-01T00:00:01Z',
               },
             }),
-          }
+          })
         : null
     );
     mocks.safeFetch.mockResolvedValue(
@@ -776,20 +763,20 @@ describe('SAML federation metadata polling', () => {
     ).rejects.toThrow('metadata_expired');
 
     const pollingWrite = mocks.admin!.execute.mock.calls.find(([sql]) =>
-      String(sql).includes('json_set')
+      String(sql).includes('SET protocol_payload_json = ?')
     );
-    expect(JSON.parse(String(pollingWrite?.[1]?.[0]))).toMatchObject({
+    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
       sourceState: 'expired',
       lastErrorCode: 'metadata_expired',
     });
     expect(
       mocks.admin!.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('DELETE FROM federation_metadata_validation_events')
+        String(sql).includes('DELETE FROM admin_audit_log')
       )
     ).toBe(true);
     expect(
       mocks.admin!.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('DELETE FROM federation_metadata_refresh_jobs')
+        String(sql).includes('DELETE FROM admin_jobs')
       )
     ).toBe(true);
   });
@@ -797,14 +784,11 @@ describe('SAML federation metadata polling', () => {
   it('does not attach new HTTP validators to an expired provider candidate', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.core!.query.mockResolvedValue([
@@ -894,14 +878,11 @@ describe('SAML federation metadata polling', () => {
     };
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.core!.query.mockResolvedValue([provider]);
@@ -924,17 +905,14 @@ describe('SAML federation metadata polling', () => {
     });
   });
 
-  it('records large entity inventories with bounded set-based D1 statements', async () => {
+  it('records large entity inventories with bounded multi-row portable SQL statements', async () => {
     mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
       sql.includes('FROM federation_trust_sources')
-        ? {
-            id: 'source-a',
-            tenant_id: 'tenant-a',
-            source_type: 'saml_aggregate',
+        ? trustSourceRow({
             protocol_payload_json: JSON.stringify({
               metadataUrl: 'https://metadata.example.test/federation.xml',
             }),
-          }
+          })
         : null
     );
     mocks.verify.mockResolvedValueOnce({
@@ -947,42 +925,12 @@ describe('SAML federation metadata polling', () => {
         })),
         validUntil: '2030-01-01T00:00:00Z',
       },
-      verification: { status: 'verified', policy: 'strict', trustProfileId: 'source-a' },
-    });
-
-    await refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000);
-
-    const statements = mocks.admin!.batch.mock.calls[0]?.[0] as Array<{ sql: string }>;
-    expect(statements).toHaveLength(10);
-    expect(statements.filter((statement) => statement.sql.includes('json_each'))).toHaveLength(3);
-    expect(statements.filter((statement) => statement.sql.includes('DELETE FROM'))).toHaveLength(5);
-    expect(
-      statements
-        .filter((statement) => statement.sql.includes('DELETE FROM'))
-        .every((statement) => statement.sql.includes('document_type'))
-    ).toBe(true);
-    const documentInsert = statements.find((statement) =>
-      statement.sql.includes('INSERT OR IGNORE INTO federation_metadata_documents')
-    ) as { params?: unknown[] } | undefined;
-    expect(documentInsert?.params?.[3]).toBe('saml_aggregate_runtime_snapshot');
-  });
-
-  it('creates a fresh document observation when aggregate content returns from B to A', async () => {
-    mocks.admin!.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM federation_trust_sources')) {
-        return {
-          id: 'source-a',
-          tenant_id: 'tenant-a',
-          source_type: 'saml_aggregate',
-          protocol_payload_json: JSON.stringify({
-            metadataUrl: 'https://metadata.example.test/federation.xml',
-          }),
-        };
-      }
-      if (sql.includes('FROM federation_metadata_documents')) {
-        return { id: 'samlmd_previous-b', document_hash: 'hash-of-b' };
-      }
-      return null;
+      verification: {
+        status: 'verified',
+        policy: 'strict',
+        trustProfileId: 'source-a',
+        trustContextSnapshotHash: 'trust-hash-a',
+      },
     });
 
     await refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000);
@@ -991,74 +939,143 @@ describe('SAML federation metadata polling', () => {
       sql: string;
       params?: unknown[];
     }>;
-    const insert = statements.find((statement) =>
-      statement.sql.includes('INSERT OR IGNORE INTO federation_metadata_documents')
+    // 1,200 entity summaries / 9 rows per statement = 134 multi-row INSERTs, plus 1 source UPDATE,
+    // 1 validation event INSERT, and 2 retention DELETEs.
+    expect(statements).toHaveLength(138);
+    expect(statements.some((statement) => statement.sql.includes('json_each'))).toBe(false);
+    expect(statements.some((statement) => statement.sql.includes('INSERT OR IGNORE'))).toBe(false);
+    expect(statements.every((statement) => (statement.params?.length ?? 0) <= 90)).toBe(true);
+    const summaryInserts = statements.filter(
+      (statement) =>
+        statement.sql.includes('INSERT INTO federation_saml_runtime_entities') &&
+        statement.sql.includes("'entity_summary'")
     );
-    expect(insert?.params?.[0]).toMatch(
+    expect(summaryInserts).toHaveLength(134);
+    const documentUpdate = statements.find(
+      (statement) =>
+        statement.sql.includes('UPDATE federation_trust_sources') &&
+        statement.sql.includes('metadata_documents_json = ?')
+    );
+    const storedDocs = JSON.parse(String(documentUpdate?.params?.[0])) as Array<{
+      id: string;
+      document_type: string;
+    }>;
+    expect(storedDocs[0]?.document_type).toBe('saml_aggregate_runtime_snapshot');
+  });
+
+  it('creates a fresh document observation when aggregate content returns from B to A', async () => {
+    mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes('FROM federation_trust_sources')
+        ? trustSourceRow({
+            active_metadata_document_id: 'samlmd_previous-b',
+            metadata_documents_json: JSON.stringify([
+              {
+                id: 'samlmd_previous-b',
+                document_type: 'saml_aggregate_runtime_snapshot',
+                source_url: 'https://metadata.example.test/federation.xml',
+                document_hash: 'hash-of-b',
+                document_ref: 'job-b',
+                fetched_at: 500,
+                validated_at: 500,
+                validation_state: 'valid',
+                created_at: 500,
+                updated_at: 500,
+              },
+            ]),
+            protocol_payload_json: JSON.stringify({
+              metadataUrl: 'https://metadata.example.test/federation.xml',
+            }),
+          })
+        : null
+    );
+
+    await refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000);
+
+    const statements = mocks.admin!.batch.mock.calls[0]?.[0] as Array<{
+      sql: string;
+      params?: unknown[];
+    }>;
+    const documentUpdate = statements.find(
+      (statement) =>
+        statement.sql.includes('UPDATE federation_trust_sources') &&
+        statement.sql.includes('metadata_documents_json = ?')
+    );
+    const storedDocs = JSON.parse(String(documentUpdate?.params?.[0])) as Array<{ id: string }>;
+    expect(storedDocs[0]?.id).toMatch(
       /^samlmd_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
     );
-    expect(insert?.params?.[0]).not.toBe('samlmd_previous-b');
+    expect(storedDocs[0]?.id).not.toBe('samlmd_previous-b');
   });
 
   it('does not let an older refresh rewrite a newer document observation', async () => {
-    mocks.admin!.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM federation_trust_sources')) {
-        return {
-          id: 'source-a',
-          tenant_id: 'tenant-a',
-          source_type: 'saml_aggregate',
-          protocol_payload_json: JSON.stringify({
-            metadataUrl: 'https://metadata.example.test/federation.xml',
-          }),
-        };
-      }
-      if (sql.includes('FROM federation_metadata_documents')) {
-        return {
-          id: 'samlmd_newer',
-          document_hash: 'newer-hash',
-          source_url: 'https://metadata.example.test/federation.xml',
-          fetched_at: 2_000,
-        };
-      }
-      return null;
-    });
+    mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes('FROM federation_trust_sources')
+        ? trustSourceRow({
+            active_metadata_document_id: 'samlmd_newer',
+            metadata_documents_json: JSON.stringify([
+              {
+                id: 'samlmd_newer',
+                document_type: 'saml_aggregate_runtime_snapshot',
+                source_url: 'https://metadata.example.test/federation.xml',
+                document_hash: 'newer-hash',
+                document_ref: 'job-newer',
+                fetched_at: 2_000,
+                validated_at: 2_000,
+                validation_state: 'valid',
+                created_at: 2_000,
+                updated_at: 2_000,
+              },
+            ]),
+            protocol_payload_json: JSON.stringify({
+              metadataUrl: 'https://metadata.example.test/federation.xml',
+            }),
+          })
+        : null
+    );
 
     await expect(
       refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000)
     ).rejects.toThrow('metadata_refresh_superseded');
     expect(mocks.admin!.batch).not.toHaveBeenCalled();
-    expect(mocks.admin!.execute.mock.calls.some(([sql]) => String(sql).includes('json_set'))).toBe(
-      false
-    );
+    expect(
+      mocks.admin!.execute.mock.calls.some(([sql]) =>
+        String(sql).includes('SET protocol_payload_json = ?')
+      )
+    ).toBe(false);
   });
 
   it('records a fresh fenced observation for identical bytes and source URL', async () => {
-    mocks.admin!.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM federation_trust_sources')) {
-        return {
-          id: 'source-a',
-          tenant_id: 'tenant-a',
-          source_type: 'saml_aggregate',
-          protocol_payload_json: JSON.stringify({
-            metadataUrl: 'https://metadata.example.test/federation.xml',
-          }),
-        };
-      }
-      if (sql.includes('FROM federation_metadata_documents')) {
-        const digest = await crypto.subtle.digest(
-          'SHA-256',
-          new TextEncoder().encode('<md:EntitiesDescriptor/>')
-        );
-        return {
-          id: 'samlmd_latest-a',
-          document_hash: [...new Uint8Array(digest)]
-            .map((byte) => byte.toString(16).padStart(2, '0'))
-            .join(''),
-          source_url: 'https://metadata.example.test/federation.xml',
-        };
-      }
-      return null;
-    });
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode('<md:EntitiesDescriptor/>')
+    );
+    const currentHash = [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes('FROM federation_trust_sources')
+        ? trustSourceRow({
+            active_metadata_document_id: 'samlmd_latest-a',
+            metadata_documents_json: JSON.stringify([
+              {
+                id: 'samlmd_latest-a',
+                document_type: 'saml_aggregate_runtime_snapshot',
+                source_url: 'https://metadata.example.test/federation.xml',
+                document_hash: currentHash,
+                document_ref: 'job-latest',
+                fetched_at: 500,
+                validated_at: 500,
+                validation_state: 'valid',
+                created_at: 500,
+                updated_at: 500,
+              },
+            ]),
+            protocol_payload_json: JSON.stringify({
+              metadataUrl: 'https://metadata.example.test/federation.xml',
+            }),
+          })
+        : null
+    );
 
     const result = await refreshFederationMetadataSource(
       {} as never,
@@ -1073,47 +1090,77 @@ describe('SAML federation metadata polling', () => {
       sql: string;
       params?: unknown[];
     }>;
-    expect(
-      statements.some((statement) =>
-        statement.sql.includes('INSERT OR IGNORE INTO federation_metadata_documents')
-      )
-    ).toBe(true);
-    expect(statements[0]?.params?.[6]).toEqual(expect.any(String));
+    const documentUpdate = statements.find(
+      (statement) =>
+        statement.sql.includes('UPDATE federation_trust_sources') &&
+        statement.sql.includes('metadata_documents_json = ?')
+    );
+    const storedDocs = JSON.parse(String(documentUpdate?.params?.[0])) as Array<{
+      id: string;
+      document_ref: string;
+    }>;
+    expect(storedDocs[0]?.document_ref).toEqual(expect.any(String));
   });
 
-  it('creates a fresh observation when a source URL returns to previously seen bytes', async () => {
-    mocks.admin!.queryOne.mockImplementation(async (sql: string) => {
-      if (sql.includes('FROM federation_trust_sources')) {
-        return {
-          id: 'source-a',
-          tenant_id: 'tenant-a',
-          source_type: 'saml_aggregate',
-          protocol_payload_json: JSON.stringify({
-            metadataUrl: 'https://metadata.example.test/source-a.xml',
-          }),
-        };
-      }
-      if (sql.includes('FROM federation_metadata_documents')) {
-        const bytes = new TextEncoder().encode('<md:EntitiesDescriptor/>');
-        const digest = await crypto.subtle.digest('SHA-256', bytes);
-        const documentHash = [...new Uint8Array(digest)]
-          .map((byte) => byte.toString(16).padStart(2, '0'))
-          .join('');
-        return {
-          id: 'samlmd_historical-a',
-          document_hash: documentHash,
-          source_url: 'https://metadata.example.test/source-b.xml',
-        };
-      }
-      return null;
-    });
+  it('creates a fresh observation when a source URL returns to previously seen bytes and prunes stale documents', async () => {
+    const bytes = new TextEncoder().encode('<md:EntitiesDescriptor/>');
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const documentHash = [...new Uint8Array(digest)]
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+    const historicalDocs = Array.from({ length: 9 }, (_, index) => ({
+      id: index === 0 ? 'samlmd_historical-a' : `samlmd_old-${index}`,
+      document_type: 'saml_aggregate_runtime_snapshot',
+      source_url: 'https://metadata.example.test/source-b.xml',
+      document_hash: documentHash,
+      document_ref: `job-${index}`,
+      fetched_at: 900 - index * 10,
+      validated_at: 900 - index * 10,
+      validation_state: 'valid',
+      created_at: 900 - index * 10,
+      updated_at: 900 - index * 10,
+    }));
+    mocks.admin!.queryOne.mockImplementation(async (sql: string) =>
+      sql.includes('FROM federation_trust_sources')
+        ? trustSourceRow({
+            active_metadata_document_id: 'samlmd_historical-a',
+            metadata_documents_json: JSON.stringify(historicalDocs),
+            protocol_payload_json: JSON.stringify({
+              metadataUrl: 'https://metadata.example.test/source-a.xml',
+            }),
+          })
+        : null
+    );
 
     await refreshFederationMetadataSource({} as never, 'source-a', 'tenant-a', 'automatic', 1_000);
 
-    const statements = mocks.admin!.batch.mock.calls[0]?.[0] as Array<{ sql: string }>;
+    const statements = mocks.admin!.batch.mock.calls[0]?.[0] as Array<{
+      sql: string;
+      params?: unknown[];
+    }>;
+    const documentUpdate = statements.find(
+      (statement) =>
+        statement.sql.includes('UPDATE federation_trust_sources') &&
+        statement.sql.includes('metadata_documents_json = ?')
+    );
+    const storedDocs = JSON.parse(String(documentUpdate?.params?.[0])) as Array<{ id: string }>;
+    // 8 retained non-active documents (including the newly fetched one) + the active document = 9;
+    // the oldest non-active document (`samlmd_old-8`) is evicted and its validation events deleted.
+    expect(storedDocs).toHaveLength(9);
+    expect(storedDocs.map((doc) => doc.id)).toContain('samlmd_historical-a');
+    expect(storedDocs.map((doc) => doc.id)).not.toContain('samlmd_old-8');
     expect(
-      statements.some((statement) =>
-        statement.sql.includes('INSERT OR IGNORE INTO federation_metadata_documents')
+      statements.some(
+        (statement) =>
+          statement.sql.includes('DELETE FROM federation_saml_runtime_entities') &&
+          statement.sql.includes('metadata_document_id NOT IN')
+      )
+    ).toBe(true);
+    expect(
+      statements.some(
+        (statement) =>
+          statement.sql.includes('DELETE FROM admin_audit_log') &&
+          statement.params?.includes('samlmd_old-8')
       )
     ).toBe(true);
   });

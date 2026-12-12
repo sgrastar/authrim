@@ -326,11 +326,11 @@ describe('commit', () => {
       NOW,
     ]);
     expect(norm(outbox.sql)).toBe(
-      norm(`INSERT INTO plugin_hook_outbox (
-           outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-           event_version, idempotency_key, payload_json, payload_class,
-           status, attempt_no, created_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'reference_v1', 'queued', 0, ?, ?)`)
+      norm(`INSERT INTO core_event_outbox (
+           id, tenant_id, plugin_installation_id, outbox_kind, topic, event_type,
+           event_version, dedupe_key, payload_json, subject_type, subject_id,
+           operation_id, metadata_json, status, attempt_count, created_at, updated_at
+         ) VALUES (?, ?, ?, 'plugin_hook', ?, ?, ?, 'notifier.send:' || ?, ?, 'notification_intent', ?, ?, ?, 'queued', 0, ?, ?)`)
     );
     expect(outbox.args).toEqual([
       'outbox-1',
@@ -341,6 +341,9 @@ describe('commit', () => {
       1,
       'idem-1',
       '{"tenantId":"tenant-1","intentId":"intent-1","eventType":"notification.delivery.requested","eventVersion":1}',
+      'intent-1',
+      'intent-1',
+      '{"idempotency_key":"idem-1","payload_class":"reference_v1"}',
       NOW,
       NOW,
     ]);
@@ -358,10 +361,10 @@ describe('commit', () => {
     );
     expect(reads[0].args).toEqual(['intent-1', 'tenant-1']);
     expect(norm(reads[1].sql)).toBe(
-      norm(`SELECT outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-                event_version, idempotency_key, payload_json, payload_class, status
-           FROM plugin_hook_outbox
-          WHERE outbox_id = ? AND tenant_id = ?`)
+      norm(`SELECT id AS outbox_id, tenant_id, plugin_installation_id, topic AS capability,
+                event_type, event_version, payload_json, metadata_json, status
+           FROM core_event_outbox
+          WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook'`)
     );
     expect(reads[1].args).toEqual(['outbox-1', 'tenant-1']);
     expect(ref).toEqual({

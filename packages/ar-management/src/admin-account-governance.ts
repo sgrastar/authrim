@@ -39,10 +39,10 @@ interface SupportContextDocument {
 interface SupportContextRow {
   context_json: unknown;
   version: number | string;
-  created_by: string;
-  updated_by: string;
-  created_at: number | string;
-  updated_at: number | string;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: number | string | null;
+  updated_at: number | string | null;
 }
 
 interface LegalHoldRow {
@@ -62,12 +62,12 @@ interface LegalHoldRow {
 }
 
 interface LegalHoldProjectionOutboxRow {
+  id: string;
   tenant_id: string;
-  hold_id: string;
-  account_id: string;
-  projection_generation: number | string;
-  hold_version: number | string;
-  projection_state: 'active' | 'inactive';
+  subject_id: string | null;
+  sequence_number: number | string | null;
+  event_version: number | string | null;
+  payload_json: string;
   updated_at: number | string;
 }
 
@@ -152,7 +152,8 @@ function parsedStoredSupportContext(value: unknown): SupportContextDocument {
 }
 
 function supportContextView(row: SupportContextRow | null) {
-  if (!row) {
+  const version = row ? integer(row.version, 'account_support_context_storage_invalid') : 0;
+  if (!row || version === 0 || row.context_json === null || row.context_json === undefined) {
     return {
       context: { schema_version: 1, external_references: [] } satisfies SupportContextDocument,
       version: 0,
@@ -164,11 +165,11 @@ function supportContextView(row: SupportContextRow | null) {
   }
   return {
     context: parsedStoredSupportContext(row.context_json),
-    version: integer(row.version, 'account_support_context_storage_invalid'),
+    version,
     created_by: row.created_by,
     updated_by: row.updated_by,
-    created_at: integer(row.created_at, 'account_support_context_storage_invalid'),
-    updated_at: integer(row.updated_at, 'account_support_context_storage_invalid'),
+    created_at: optionalInteger(row.created_at, 'account_support_context_storage_invalid'),
+    updated_at: optionalInteger(row.updated_at, 'account_support_context_storage_invalid'),
   };
 }
 
@@ -204,43 +205,67 @@ async function attemptLegalHoldProjection(
   const control = c.env.CONTROL;
   if (!control?.applyAccountLegalHoldProjection) return;
   const row = await adapter.queryOne<LegalHoldProjectionOutboxRow>(
-    `SELECT tenant_id, hold_id, account_id, projection_generation, hold_version,
-            projection_state, updated_at
-       FROM legal_hold_projection_outbox
-      WHERE operation_id = ? AND status <> 'succeeded'`,
+    `SELECT id, tenant_id, subject_id, sequence_number, event_version, payload_json, updated_at
+       FROM core_event_outbox
+      WHERE outbox_kind = 'legal_hold_projection'
+        AND operation_id = ?
+        AND status <> 'succeeded'`,
     [operationId],
     { consistencyClass: 'primary_required' }
   );
   if (!row) return;
   const now = Date.now();
   try {
+    const parsed = JSON.parse(row.payload_json) as Record<string, unknown>;
+    const holdId = typeof parsed.hold_id === 'string' ? parsed.hold_id : '';
+    const projectionState =
+      parsed.projection_state === 'active' || parsed.projection_state === 'inactive'
+        ? parsed.projection_state
+        : null;
+    const holdVersionRaw =
+      typeof parsed.hold_version === 'number' || typeof parsed.hold_version === 'string'
+        ? parsed.hold_version
+        : row.event_version;
+    if (
+      !holdId ||
+      !projectionState ||
+      !row.subject_id ||
+      row.sequence_number === null ||
+      holdVersionRaw === null
+    ) {
+      throw new Error('account_legal_hold_projection_outbox_invalid');
+    }
     await control.applyAccountLegalHoldProjection({
       tenantId: row.tenant_id,
-      accountId: row.account_id,
-      holdId: row.hold_id,
+      accountId: row.subject_id,
+      holdId,
       projectionGeneration: integer(
-        row.projection_generation,
+        row.sequence_number,
         'account_legal_hold_projection_outbox_invalid'
       ),
-      holdVersion: integer(row.hold_version, 'account_legal_hold_projection_outbox_invalid'),
-      projectionState: row.projection_state,
+      holdVersion: integer(holdVersionRaw, 'account_legal_hold_projection_outbox_invalid'),
+      projectionState,
       sourceOperationId: operationId,
       sourceUpdatedAt: integer(row.updated_at, 'account_legal_hold_projection_outbox_invalid'),
     });
     await adapter.execute(
-      `UPDATE legal_hold_projection_outbox
+      `UPDATE core_event_outbox
           SET status = 'succeeded', completed_at = ?, updated_at = ?,
               lease_owner = NULL, lease_expires_at = NULL, last_error_code = NULL
-        WHERE operation_id = ? AND status <> 'succeeded'`,
+        WHERE outbox_kind = 'legal_hold_projection'
+          AND operation_id = ?
+          AND status <> 'succeeded'`,
       [now, now, operationId]
     );
   } catch {
     await adapter.execute(
-      `UPDATE legal_hold_projection_outbox
+      `UPDATE core_event_outbox
           SET status = 'pending', attempt_count = attempt_count + 1,
               next_attempt_at = ?, updated_at = ?, lease_owner = NULL,
               lease_expires_at = NULL, last_error_code = 'control_projection_failed'
-        WHERE operation_id = ? AND status <> 'succeeded'`,
+        WHERE outbox_kind = 'legal_hold_projection'
+          AND operation_id = ?
+          AND status <> 'succeeded'`,
       [now + 60_000, now, operationId]
     );
   }
@@ -263,7 +288,7 @@ async function accountScope(c: Context<{ Bindings: Env }>): Promise<{
   const adapter = createAccountAuthContextFromHono(c, tenantId).coreAdapter;
   const account = await adapter.queryOne<CanonicalAccountRow>(
     `SELECT id FROM identity_accounts
-      WHERE tenant_id = ? AND (legacy_user_id = ? OR id = ?)
+      WHERE tenant_id = ? AND (user_id = ? OR id = ?)
       LIMIT 1`,
     [tenantId, requestedId, requestedId],
     { consistencyClass: 'primary_required' }
@@ -291,9 +316,14 @@ export async function adminAccountSupportContextGetHandler(c: Context<{ Bindings
   try {
     const { tenantId, accountId, adapter } = await accountScope(c);
     const row = await adapter.queryOne<SupportContextRow>(
-      `SELECT context_json, version, created_by, updated_by, created_at, updated_at
-         FROM account_support_contexts
-        WHERE tenant_id = ? AND account_id = ?`,
+      `SELECT support_context_json AS context_json,
+              support_context_version AS version,
+              support_context_created_by AS created_by,
+              support_context_updated_by AS updated_by,
+              support_context_created_at AS created_at,
+              support_context_updated_at AS updated_at
+         FROM identity_accounts
+        WHERE tenant_id = ? AND id = ?`,
       [tenantId, accountId],
       { consistencyClass: 'primary_required' }
     );
@@ -338,9 +368,14 @@ export async function adminAccountSupportContextPutHandler(c: Context<{ Bindings
       return conflict(c, 'Support context was modified by another request');
     }
     const row = await adapter.queryOne<SupportContextRow>(
-      `SELECT context_json, version, created_by, updated_by, created_at, updated_at
-         FROM account_support_contexts
-        WHERE tenant_id = ? AND account_id = ?`,
+      `SELECT support_context_json AS context_json,
+              support_context_version AS version,
+              support_context_created_by AS created_by,
+              support_context_updated_by AS updated_by,
+              support_context_created_at AS created_at,
+              support_context_updated_at AS updated_at
+         FROM identity_accounts
+        WHERE tenant_id = ? AND id = ?`,
       [tenantId, accountId],
       { consistencyClass: 'primary_required' }
     );
@@ -568,9 +603,10 @@ export async function adminAccountLegalHoldReleaseHandler(c: Context<{ Bindings:
       results[0]?.rowsAffected === 0 &&
       row?.state === 'released' &&
       integer(row.version, 'account_legal_hold_storage_invalid') === expectedVersion + 1 &&
-      (await adapter.queryOne<{ event_id: string }>(
-        `SELECT event_id FROM legal_hold_events
-          WHERE event_id = ? AND hold_id = ? AND hold_version = ? AND event_type = 'released'`,
+      (await adapter.queryOne<{ id: string }>(
+        `SELECT id FROM core_audit_events
+          WHERE id = ? AND event_category = 'legal_hold'
+            AND resource_id = ? AND hold_version = ? AND event_type = 'released'`,
         [eventId, holdId, expectedVersion + 1],
         { consistencyClass: 'primary_required' }
       )) !== null;

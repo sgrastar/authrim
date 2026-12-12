@@ -1,8 +1,13 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { Context } from 'hono';
-import { GuestLifecycleRepository, type DatabaseAdapter, type Env } from '@authrim/ar-lib-core';
+import {
+  GuestLifecycleRepository,
+  type DatabaseAdapter,
+  type Env,
+  type PreparedStatement,
+} from '@authrim/ar-lib-core';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
 const mocks = vi.hoisted(() => ({
   sources: vi.fn(),
@@ -45,26 +50,55 @@ describe('existing guest retention preview and apply', () => {
     vi.setSystemTime(200000000);
     store = new Map();
     db = new DatabaseSync(':memory:');
-    db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, legacy_user_id TEXT, account_type TEXT, deleted_at INTEGER, registration_state TEXT, updated_at INTEGER);
-    INSERT INTO identity_accounts VALUES ('tenant', 'a', 'user', NULL, 'guest', 0), ('tenant', 'b', 'user', NULL, 'guest', 0), ('other', 'a', 'user', NULL, 'guest', 0);`);
-    db.exec(
-      readMigrationSource(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '002_guest_account_lifecycle.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(
+      new URL('../../../../migrations/core/d1/', import.meta.url)
+    )) {
+      db.exec(sql);
+    }
+    db.exec(`
+      INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+        VALUES ('tenant', 'tenant', 'key:tenant', 'Tenant', 1, 1),
+               ('other', 'other', 'key:other', 'Other', 1, 1);
+      INSERT INTO identity_accounts (
+        id, tenant_id, user_id, account_type, lifecycle_state, directory_publication_state,
+        deleted_at, registration_state, created_at, updated_at
+      ) VALUES
+        ('tenant:a', 'tenant', 'a', 'user', 'active', 'active', NULL, 'guest', 0, 0),
+        ('tenant:b', 'tenant', 'b', 'user', 'active', 'active', NULL, 'guest', 0, 0),
+        ('other:a', 'other', 'a', 'user', 'active', 'active', NULL, 'guest', 0, 0);
+    `);
+    const run = (sql: string, params: unknown[] = []) => ({
+      success: true,
+      rowsAffected: Number(
+        db.prepare(sql).run(...params.map((p) => (p === undefined ? null : (p as SQLInputValue))))
+          .changes
+      ),
+    });
     adapter = {
       async query<T>(sql: string, params: unknown[] = []) {
-        return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
+        return db
+          .prepare(sql)
+          .all(...params.map((p) => (p === undefined ? null : (p as SQLInputValue)))) as T[];
       },
       async queryOne<T>(sql: string, params: unknown[] = []) {
-        return (db.prepare(sql).get(...(params as SQLInputValue[])) ?? null) as T | null;
+        return (db
+          .prepare(sql)
+          .get(...params.map((p) => (p === undefined ? null : (p as SQLInputValue)))) ??
+          null) as T | null;
       },
       async execute(sql: string, params: unknown[] = []) {
-        return {
-          success: true,
-          rowsAffected: Number(db.prepare(sql).run(...(params as SQLInputValue[])).changes),
-        };
+        return run(sql, params);
+      },
+      async batch(statements: PreparedStatement[]) {
+        db.exec('BEGIN');
+        try {
+          const results = statements.map((s) => run(s.sql, s.params));
+          db.exec('COMMIT');
+          return results;
+        } catch (error) {
+          db.exec('ROLLBACK');
+          throw error;
+        }
       },
     } as DatabaseAdapter;
     lifecycle = new GuestLifecycleRepository(adapter, 'tenant');
@@ -197,7 +231,7 @@ describe('existing guest retention preview and apply', () => {
   );
   it('inspects all phases, retry status and overdue time without changing records', async () => {
     db.exec(
-      "UPDATE guest_account_lifecycle SET phase = 'deleting', deletion_due_at = 100 WHERE tenant_id = 'tenant' AND user_id = 'a'"
+      "UPDATE guest_accounts SET phase = 'deleting', deletion_due_at = 100 WHERE tenant_id = 'tenant' AND user_id = 'a'"
     );
     store.set(
       'guest-maintenance-status:tenant:a',

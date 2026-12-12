@@ -120,8 +120,7 @@ async function fixture() {
       tenant_id: text('tenant-a'),
       secret_encrypted: ['null', null],
     }),
-    'admin.credential_secret_bodies': JSON.stringify({ envelope_json: text('{}') }),
-    'admin.logging_key_material_bodies': JSON.stringify({ envelope_json: text('{}') }),
+    'admin.secret_key_vault': JSON.stringify({ envelope_json: text('{}') }),
     'flows-ui.public_assets': decode(
       await encodePortablePublicAsset({
         tenantId: 'tenant-a',
@@ -154,11 +153,7 @@ async function fixture() {
   const source = (datasetId: keyof typeof phase5Rows): Omit<Phase3OtherStoreSource, 'target'> => ({
     policy: {
       dataset: { id: datasetId },
-      ...([
-        'core.webhook_configs',
-        'admin.credential_secret_bodies',
-        'admin.logging_key_material_bodies',
-      ].includes(datasetId)
+      ...(['core.webhook_configs', 'admin.secret_key_vault'].includes(datasetId)
         ? {
             verificationIgnoredColumns:
               datasetId === 'core.webhook_configs' ? ['secret_encrypted'] : ['envelope_json'],
@@ -211,18 +206,18 @@ it('restores and verifies Phase 4 plus all Phase 5 sidecars in stable resumable 
   const handlers = createPhase5OtherStoreHandlers({}, ports);
   await expect(
     complete((cursor) => handlers.restoreOtherStores(context, 'ab'.repeat(32), cursor))
-  ).resolves.toBe(22);
+  ).resolves.toBe(20);
   await expect(
     complete((cursor) => handlers.verifyOtherStores(context, 'ab'.repeat(32), cursor))
-  ).resolves.toBe(22);
+  ).resolves.toBe(20);
   expect(ports.importAsset).toHaveBeenCalledOnce();
   expect(ports.verifyAsset).toHaveBeenCalledOnce();
   expect(ports.importPlugin).toHaveBeenCalledOnce();
   expect(ports.verifyPlugin).toHaveBeenCalledOnce();
   expect(ports.prepareLogicalTarget).toHaveBeenCalledOnce();
   expect(ports.verifyLogicalTarget).toHaveBeenCalledOnce();
-  expect(ports.restoreAdminEnvelope).toHaveBeenCalledTimes(2);
-  expect(ports.verifyAdminEnvelope).toHaveBeenCalledTimes(2);
+  expect(ports.restoreAdminEnvelope).toHaveBeenCalledOnce();
+  expect(ports.verifyAdminEnvelope).toHaveBeenCalledOnce();
 });
 
 it('rejects a restore cursor reused for verification', async () => {

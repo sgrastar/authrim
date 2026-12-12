@@ -814,7 +814,7 @@ describe('per-key persistent contracts', () => {
       false
     );
     expect(c.restoreTarget(key)).toMatchObject({
-      table: 'tenant_settings_documents',
+      table: 'settings_documents',
       category: 'saml',
     });
   });

@@ -11,8 +11,7 @@ describe('Phase 5 row transform', () => {
     expect(PHASE5_TRANSFORMED_SQLITE_DATASETS).toEqual([
       'core.oauth_clients',
       'core.upstream_providers',
-      'admin.credential_secret_bodies',
-      'admin.logging_key_material_bodies',
+      'admin.secret_key_vault',
       'core.webhook_configs',
     ]);
     const key = '11'.repeat(32);
@@ -32,8 +31,8 @@ describe('Phase 5 row transform', () => {
     } as never);
     expect(portableWebhookSecret(JSON.parse(transformed)).plaintext).toBe('webhook-secret');
     await expect(
-      transform({ datasetId: 'admin.credential_secret_bodies', rowJson: '{}' } as never)
+      transform({ datasetId: 'admin.secret_key_vault', rowJson: '{}' } as never)
     ).resolves.toBe('portable-admin-row');
-    expect(transformAdminEnvelope).toHaveBeenCalledWith('admin.credential_secret_bodies', '{}');
+    expect(transformAdminEnvelope).toHaveBeenCalledWith('admin.secret_key_vault', '{}');
   });
 });

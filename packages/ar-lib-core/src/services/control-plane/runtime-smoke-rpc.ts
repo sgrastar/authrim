@@ -6,6 +6,10 @@ import {
   type CryptoKey,
   type JWK,
 } from 'jose';
+import {
+  buildReadShardMetadataQuery,
+  parseShardMetadataCoordinationRow,
+} from './coordination-state';
 
 export const RUNTIME_SMOKE_JWS_TYPE = 'authrim-smoke-rpc+jws';
 export const RUNTIME_SMOKE_TTL_SECONDS = 30;
@@ -100,10 +104,6 @@ export interface RuntimeSmokeMetadataRow extends Record<string, unknown> {
   manifest_digest: string;
   expected_file_count: number;
   last_filename: string;
-}
-
-interface RuntimeSmokeLookupMetadataRow extends Record<string, unknown> {
-  metadata_value: string;
 }
 
 export interface RuntimeSmokeVersionMetadata {
@@ -464,23 +464,29 @@ export async function inspectRuntimeSmokeBinding(input: {
     throw new Error('runtime_smoke_version_metadata_invalid');
   }
   let metadata: RuntimeSmokeMetadataRow | null;
-  if (input.claims.dataRole === 'lookup') {
-    let row: RuntimeSmokeLookupMetadataRow | null;
+  const metadataQuery = buildReadShardMetadataQuery(input.claims.dataRole);
+  if (metadataQuery.consolidated) {
+    let coordinationRow: {
+      epoch_or_version: number | string;
+      value_json: string | null;
+      updated_at: number | string;
+    } | null;
     try {
-      row = await database
-        .prepare(
-          `SELECT metadata_value
-             FROM lookup_schema_metadata
-            WHERE metadata_key = ?`
-        )
-        .bind(RUNTIME_SMOKE_LOOKUP_METADATA_KEY)
-        .first<RuntimeSmokeLookupMetadataRow>();
+      coordinationRow = await database
+        .prepare(metadataQuery.sql)
+        .bind(...metadataQuery.params)
+        .first<{
+          epoch_or_version: number | string;
+          value_json: string | null;
+          updated_at: number | string;
+        }>();
     } catch {
       throw new Error('runtime_smoke_metadata_query_failed');
     }
-    if (!row) throw new Error('runtime_smoke_metadata_missing');
+    if (!coordinationRow) throw new Error('runtime_smoke_metadata_missing');
+    if (!coordinationRow.value_json) throw new Error('runtime_smoke_metadata_invalid');
     try {
-      const parsed = JSON.parse(row.metadata_value) as unknown;
+      const parsed = JSON.parse(coordinationRow.value_json) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         throw new Error('runtime_smoke_metadata_invalid');
       }
@@ -491,10 +497,13 @@ export async function inspectRuntimeSmokeBinding(input: {
       ) {
         throw new Error('runtime_smoke_metadata_invalid');
       }
-      metadata = parsed as RuntimeSmokeMetadataRow;
     } catch {
       throw new Error('runtime_smoke_metadata_invalid');
     }
+    const parsedMetadata = parseShardMetadataCoordinationRow(coordinationRow);
+    metadata = parsedMetadata
+      ? ({ ...parsedMetadata } as unknown as RuntimeSmokeMetadataRow)
+      : null;
   } else {
     try {
       metadata = await database

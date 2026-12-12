@@ -133,7 +133,7 @@ describe('AWS setup browser workflow', () => {
       ...view('blocked', dsqlPlan),
       result: {
         checks: [{ name: 'native-uniqueness-enforced', passed: true }],
-        restoredRows: { 'core.users_core': 1001 },
+        restoredRows: { 'core.identity_accounts': 1001 },
         cleanup: 'complete',
         configurationReport: {
           checks: [{ name: 'native-foreign-key-enforced', passed: false }],

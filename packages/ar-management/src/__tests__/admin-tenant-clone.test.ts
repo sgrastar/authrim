@@ -254,19 +254,17 @@ describe('admin tenant clone', () => {
   it('keeps the cloned OAuth client fields aligned with the current schema', () => {
     const migrationsUrl = new URL('../../../../migrations/', import.meta.url);
     const migration = readFileSync(
-      new URL('core/d1/001_0_4_0_core_baseline.sql', migrationsUrl),
+      new URL('core/d1/008_consolidate_core_schema.sql', migrationsUrl),
       'utf8'
     );
-    const definition = migration.match(
-      /CREATE TABLE oauth_clients \(([\s\S]*?)\);\nCREATE TABLE web_origin_registry/u
-    )?.[1];
+    const definition = migration.match(/CREATE TABLE oauth_clients \(([\s\S]*?)\n\);/u)?.[1];
     expect(definition).toBeDefined();
 
     const schemaColumns = definition!
       .replace(/--.*$/gm, '')
-      .split(',')
-      .map((part) =>
-        part
+      .split('\n')
+      .map((line) =>
+        line
           .trim()
           .match(/^([a-z_][a-z0-9_]*)\s/i)?.[1]
           ?.toLowerCase()
@@ -274,9 +272,16 @@ describe('admin tenant clone', () => {
       .filter((column): column is string => Boolean(column))
       .filter(
         (column) =>
-          !['tenant_id', 'created_at', 'updated_at', 'primary', 'foreign', 'unique'].includes(
-            column
-          )
+          ![
+            'tenant_id',
+            'created_at',
+            'updated_at',
+            'primary',
+            'foreign',
+            'unique',
+            'check',
+            'constraint',
+          ].includes(column)
       );
     // Columns added after the baseline.
     const addedColumns = readdirSync(new URL('core/d1/', migrationsUrl))
@@ -704,7 +709,8 @@ describe('admin tenant clone', () => {
       );
     const inserts = () =>
       mocks.target.execute.mock.calls.filter(
-        ([sql]) => typeof sql === 'string' && sql.includes('INSERT INTO identity_providers')
+        ([sql]) =>
+          typeof sql === 'string' && sql.includes('INSERT INTO external_identity_providers')
       );
 
     it('copies SP and IdP peer settings as disabled drafts with fresh timestamps and no source authority', async () => {
@@ -718,16 +724,16 @@ describe('admin tenant clone', () => {
       });
       expect(inserts()).toHaveLength(2);
       for (const [sql, values] of inserts()) {
-        expect(sql).toContain('VALUES (?, ?, ?, ?, ?, 0, ?, ?)');
+        expect(sql).toContain('VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)');
         const params: unknown = values;
         if (!Array.isArray(params)) throw new Error('Missing cloned provider values');
         expect(params[1]).toBe('destination');
         expect(params[0]).not.toBe(params[2]);
-        expect(params[5]).toBeGreaterThan(20);
-        expect(params[6]).toBe(params[5]);
-        const cloned: unknown = JSON.parse(String(params[4]));
+        expect(params[7]).toBeGreaterThan(20);
+        expect(params[8]).toBe(params[7]);
+        const cloned: unknown = JSON.parse(String(params[6]));
         expect(cloned).toEqual({
-          entityId: params[3] === 'saml_sp' ? 'urn:source:sp' : 'urn:source:idp',
+          entityId: params[4] === 'saml_sp' ? 'urn:source:sp' : 'urn:source:idp',
           acsUrl: config.acsUrl,
           ssoUrl: config.ssoUrl,
           certificate: config.certificate,
@@ -769,9 +775,9 @@ describe('admin tenant clone', () => {
         const roles = inserts().map(([, values]) => {
           const params: unknown = values;
           if (!Array.isArray(params)) throw new Error('Missing cloned provider values');
-          const cloned: unknown = JSON.parse(String(params[4]));
+          const cloned: unknown = JSON.parse(String(params[6]));
           expect(cloned).toMatchObject({ entityId: 'urn:shared' });
-          return String(params[3]);
+          return String(params[4]);
         });
         expect(roles).toEqual([firstRole, secondRole]);
       }
@@ -832,7 +838,7 @@ describe('admin tenant clone', () => {
         warnings: duplicateWarnings,
       });
       expect(mocks.target.execute).not.toHaveBeenCalledWith(
-        expect.stringContaining('DELETE FROM identity_providers'),
+        expect.stringContaining('DELETE FROM external_identity_providers'),
         expect.anything()
       );
     });
@@ -843,7 +849,7 @@ describe('admin tenant clone', () => {
       const params: unknown = inserts()[0]?.[1];
       if (!Array.isArray(params)) throw new Error('Missing cloned draft');
       mocks.target.query.mockResolvedValue([
-        { id: String(params[0]), provider_type: 'saml_sp', config_json: String(params[4]) },
+        { id: String(params[0]), provider_type: 'saml_sp', config_json: String(params[6]) },
       ]);
       mocks.target.execute.mockClear();
       expect((await adminTenantCloneHandler(request())).status).toBe(201);
@@ -869,11 +875,12 @@ describe('admin tenant clone', () => {
       const params: unknown = inserts()[0]?.[1];
       if (!Array.isArray(params)) throw new Error('Missing inserted draft');
       const removed = mocks.target.execute.mock.calls.filter(
-        ([sql]) => typeof sql === 'string' && sql.includes('DELETE FROM identity_providers')
+        ([sql]) =>
+          typeof sql === 'string' && sql.includes('DELETE FROM external_identity_providers')
       );
       expect(removed).toEqual([
         [
-          'DELETE FROM identity_providers WHERE tenant_id = ? AND id IN (?)',
+          'DELETE FROM external_identity_providers WHERE tenant_id = ? AND id IN (?)',
           ['destination', params[0]],
         ],
       ]);
@@ -1586,7 +1593,18 @@ describe('admin tenant clone', () => {
   it('copies complete client configuration and normalizes Client Contract lineage', async () => {
     mocks.source.query.mockImplementation(async (sql: string) => {
       if (sql.includes('FROM oauth_clients')) {
-        return [{ client_id: 'client-one', client_name: 'Client One' }];
+        return [
+          {
+            client_id: 'client-one',
+            client_name: 'Client One',
+            trust_policy_json: JSON.stringify({
+              name: 'first-party-client',
+              first_party: 1,
+              trusted: 1,
+              skip_authorization_consent: 1,
+            }),
+          },
+        ];
       }
       if (sql.includes('FROM web_origin_registry')) {
         return [
@@ -1677,8 +1695,11 @@ describe('admin tenant clone', () => {
       )
     ).toBe(true);
     expect(
-      mocks.target.execute.mock.calls.some(([sql]) =>
-        String(sql).includes('INSERT INTO client_trust_policies')
+      mocks.target.execute.mock.calls.some(
+        ([sql, params]) =>
+          String(sql).includes('INSERT INTO oauth_clients') &&
+          Array.isArray(params) &&
+          params.some((value) => typeof value === 'string' && value.includes('first-party-client'))
       )
     ).toBe(true);
   });

@@ -10,13 +10,15 @@ import {
   identityMappingLevelHistoryChoicesEqual,
   identityMappingLevelHistoryInsertStatement,
   prepareIdentityMappingLevelHistoryLog,
+  readIdentityMappingLevelHistory,
   type IdentityMappingLevelHistoryInput,
-  type IdentityMappingLevelHistoryRow,
 } from './identity-mapping-level-history';
 import type { LogIcebergRuntimeEnv } from './log-iceberg-runtime';
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute'> &
   Partial<Pick<DatabaseAdapter, 'batch'>>;
+
+const VERSION_HASH_PATTERN = /^sha256:[0-9a-f]{16}$/;
 
 export interface PendingSettingsProjection {
   /** Null for a platform document. */
@@ -29,12 +31,12 @@ export interface PendingSettingsProjection {
 }
 
 interface StoredRow {
+  scope_kind: 'tenant' | 'client' | 'platform';
   tenant_id: string;
-  scope_type: 'tenant' | 'client' | 'platform';
   scope_id: string;
-  category: string;
+  category_or_key: string;
   document_json: string;
-  version: string;
+  version_hash: string | null;
 }
 
 function invalid(): never {
@@ -42,46 +44,42 @@ function invalid(): never {
 }
 
 /**
- * Where a document is kept: tenant and client documents in tenant_settings_documents, keyed by
- * tenant, scope and category; platform documents in platform_settings_documents, by category.
- * `where`/`params` select the one row.
+ * Where a canonical settings document is kept in `settings_documents`
+ * (`doc_kind = 'settings_document'`). `where`/`params` select the exact single row.
  */
 function identity(category: string, scope: SettingScope) {
   const storageKey = settingsStorageKey(category, scope);
   if (scope.type === 'platform') {
     return {
-      table: 'platform_settings_documents',
-      tenantId: null,
-      scopeType: 'platform' as const,
-      scopeId: '',
+      id: `settings:platform:${category}`,
+      publicTenantId: null as string | null,
+      dbTenantId: 'platform',
+      scopeKind: 'platform' as const,
+      dbScopeId: 'platform',
       category,
       storageKey,
-      where: 'category=?',
-      params: [category] as string[],
+      where:
+        "doc_kind='settings_document' AND scope_kind=? AND tenant_id=? AND scope_id=? AND category_or_key=?",
+      params: ['platform', 'platform', 'platform', category] as string[],
     };
   }
   const tenantId = scope.type === 'tenant' ? scope.id : scope.tenantId;
   return {
-    table: 'tenant_settings_documents',
-    tenantId,
-    scopeType: scope.type,
-    scopeId: scope.id,
+    id: `settings:${scope.type}:${tenantId}:${scope.id}:${category}`,
+    publicTenantId: tenantId,
+    dbTenantId: tenantId,
+    scopeKind: scope.type,
+    dbScopeId: scope.id,
     category,
     storageKey,
-    where: 'tenant_id=? AND scope_type=? AND scope_id=? AND category=?',
-    params: [tenantId, scope.type, scope.id, category],
+    where:
+      "doc_kind='settings_document' AND scope_kind=? AND tenant_id=? AND scope_id=? AND category_or_key=?",
+    params: [scope.type, tenantId, scope.id, category] as string[],
   };
 }
 
-/** Both tables as one row set, for the listings the scheduled projection works through. */
-function allDocuments(columns: string, where: string): string {
-  return `SELECT tenant_id,scope_type,scope_id,${columns} FROM tenant_settings_documents ${where}
-    UNION ALL
-    SELECT '' AS tenant_id,'platform' AS scope_type,'' AS scope_id,${columns}
-    FROM platform_settings_documents ${where}`;
-}
-
 function document(value: CanonicalSettingsDocument): { json: string; version: string } {
+  if (!VERSION_HASH_PATTERN.test(value.version)) invalid();
   if (!value.data || typeof value.data !== 'object' || Array.isArray(value.data)) invalid();
   const data = sanitizeObject(value.data);
   const json = JSON.stringify(data);
@@ -94,6 +92,7 @@ function document(value: CanonicalSettingsDocument): { json: string; version: st
 }
 
 function decode(row: StoredRow): CanonicalSettingsDocument {
+  if (!row.version_hash || !VERSION_HASH_PATTERN.test(row.version_hash)) invalid();
   if (new TextEncoder().encode(row.document_json).byteLength > 1048576) invalid();
   let parsed: unknown;
   try {
@@ -103,25 +102,32 @@ function decode(row: StoredRow): CanonicalSettingsDocument {
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) invalid();
   const data = sanitizeObject(parsed);
-  if (generateVersion(data) !== row.version) invalid();
-  return { data, version: row.version };
+  if (generateVersion(data) !== row.version_hash) invalid();
+  return { data, version: row.version_hash };
 }
 
 function toProjection(row: StoredRow): PendingSettingsProjection {
   const scope: SettingScope =
-    row.scope_type === 'platform'
+    row.scope_kind === 'platform'
       ? { type: 'platform' }
-      : row.scope_type === 'tenant'
+      : row.scope_kind === 'tenant'
         ? { type: 'tenant', id: row.scope_id }
-        : { type: 'client', tenantId: row.tenant_id, id: row.scope_id };
-  const key = identity(row.category, scope);
-  if ((key.tenantId ?? '') !== row.tenant_id) invalid();
-  decode(row);
+        : row.scope_kind === 'client'
+          ? { type: 'client', tenantId: row.tenant_id, id: row.scope_id }
+          : invalid();
+  const key = identity(row.category_or_key, scope);
+  if (
+    key.dbTenantId !== row.tenant_id ||
+    key.dbScopeId !== row.scope_id ||
+    key.scopeKind !== row.scope_kind
+  )
+    invalid();
+  const decoded = decode(row);
   return {
-    tenantId: key.tenantId,
+    tenantId: key.publicTenantId,
     scope,
-    category: row.category,
-    version: row.version,
+    category: row.category_or_key,
+    version: decoded.version,
     documentJson: row.document_json,
     storageKey: key.storageKey,
   };
@@ -167,25 +173,27 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     return value;
   }
 
-  async load(category: string, scope: SettingScope): Promise<CanonicalSettingsDocument | null> {
-    const key = identity(category, scope);
+  private async loadByIdentity(
+    key: ReturnType<typeof identity>
+  ): Promise<CanonicalSettingsDocument | null> {
     const row = await this.database.queryOne<StoredRow>(
-      key.scopeType === 'platform'
-        ? `SELECT '' AS tenant_id,'platform' AS scope_type,'' AS scope_id,category,document_json,
-            version FROM platform_settings_documents WHERE ${key.where}`
-        : `SELECT tenant_id,scope_type,scope_id,category,document_json,version
-            FROM tenant_settings_documents WHERE ${key.where}`,
+      `SELECT scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash
+         FROM settings_documents WHERE ${key.where}`,
       key.params
     );
     if (!row) return null;
     if (
-      row.tenant_id !== (key.tenantId ?? '') ||
-      row.scope_type !== key.scopeType ||
-      row.scope_id !== key.scopeId ||
-      row.category !== key.category
+      row.scope_kind !== key.scopeKind ||
+      row.tenant_id !== key.dbTenantId ||
+      row.scope_id !== key.dbScopeId ||
+      row.category_or_key !== key.category
     )
       invalid();
     return decode(row);
+  }
+
+  async load(category: string, scope: SettingScope): Promise<CanonicalSettingsDocument | null> {
+    return this.loadByIdentity(identity(category, scope));
   }
 
   /**
@@ -206,25 +214,32 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       categories.map((category) => [category, null])
     );
     if (keys.length === 0) return { documents, platformPending: [] };
-    const { tenantId, scopeType, scopeId } = keys[0];
+    const { dbTenantId, scopeKind, dbScopeId } = keys[0];
     const list = keys.map(() => '?').join(',');
     const names = keys.map((key) => key.category);
     const rows = await this.database.query<{
       layer: 'own' | 'platform';
       category: string;
-      version: string;
-      projection_state: 'pending' | 'applied';
+      version: string | null;
+      projection_state: 'pending' | 'applied' | null;
     }>(
-      `SELECT 'own' AS layer,category,version,projection_state FROM tenant_settings_documents
-        WHERE tenant_id=? AND scope_type=? AND scope_id=? AND category IN (${list})
-        UNION ALL
-        SELECT 'platform' AS layer,category,version,projection_state
-        FROM platform_settings_documents WHERE category IN (${list})`,
-      [tenantId!, scopeType, scopeId, ...names, ...names]
+      `SELECT CASE WHEN scope_kind='platform' THEN 'platform' ELSE 'own' END AS layer,
+              category_or_key AS category,
+              version_hash AS version,
+              projection_state
+         FROM settings_documents
+        WHERE doc_kind='settings_document'
+          AND (
+            (scope_kind=? AND tenant_id=? AND scope_id=? AND category_or_key IN (${list}))
+            OR (scope_kind='platform' AND tenant_id='platform' AND scope_id='platform' AND category_or_key IN (${list}))
+          )`,
+      [scopeKind, dbTenantId, dbScopeId, ...names, ...names]
     );
     const platformPending: string[] = [];
     for (const row of rows) {
       if (!documents.has(row.category)) invalid();
+      if (!row.version || !VERSION_HASH_PATTERN.test(row.version)) invalid();
+      if (row.projection_state !== 'pending' && row.projection_state !== 'applied') invalid();
       const pending = row.projection_state === 'pending';
       if (row.layer === 'platform') {
         if (pending) platformPending.push(row.category);
@@ -245,18 +260,29 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     const now = this.timestamp();
     // New documents queue behind existing ones for reconciliation (reconciled_at = now).
     await this.database.execute(
-      key.scopeType === 'platform'
-        ? `INSERT INTO platform_settings_documents
-          (category,document_json,version,revision,projection_state,updated_at,projected_at,reconciled_at)
-          VALUES(?,?,?,1,'pending',?,NULL,?)
-          ON CONFLICT(category) DO NOTHING`
-        : `INSERT INTO tenant_settings_documents
-          (tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at,projected_at,reconciled_at)
-          VALUES(?,?,?,?,?,?,1,'pending',?,NULL,?)
-          ON CONFLICT(tenant_id,scope_type,scope_id,category) DO NOTHING`,
-      [...key.params, saved.json, saved.version, now, now]
+      `INSERT INTO settings_documents (
+         id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+         document_json, version_hash, revision, projection_state,
+         projected_at, reconciled_at, created_at, updated_at
+       )
+       VALUES (?, 'settings_document', ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, ?, ?, ?)
+       ON CONFLICT (scope_kind, tenant_id, scope_id, category_or_key)
+         WHERE doc_kind = 'settings_document'
+         DO NOTHING`,
+      [
+        key.id,
+        key.scopeKind,
+        key.dbTenantId,
+        key.dbScopeId,
+        key.category,
+        saved.json,
+        saved.version,
+        now,
+        now,
+        now,
+      ]
     );
-    const current = await this.load(category, scope);
+    const current = await this.loadByIdentity(key);
     if (!current) invalid();
     return current;
   }
@@ -268,7 +294,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     value: CanonicalSettingsDocument,
     history?: IdentityMappingLevelHistoryInput
   ): Promise<boolean> {
-    if (!/^sha256:[0-9a-f]{16}$/.test(expectedVersion)) invalid();
+    if (!VERSION_HASH_PATTERN.test(expectedVersion)) invalid();
     const key = identity(category, scope);
     const saved = document(value);
     if (history) {
@@ -288,38 +314,11 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
         invalid();
       if (!this.historyLogging)
         throw new Error('identity_mapping_history_log_environment_required');
-      const previous = await this.database.queryOne<{ stamp: number | null }>(
-        'SELECT MAX(created_at) AS stamp FROM identity_mapping_level_history WHERE tenant_id=? AND tier=? AND client_id IS ?',
-        [history.tenantId, history.tier, history.clientId ?? null],
-        { consistencyClass: 'primary_required' }
-      );
-      const previousStamp = Number(previous?.stamp ?? -1);
-      if (!Number.isSafeInteger(previousStamp) || previousStamp < -1) invalid();
-      const now = Math.max(this.timestamp(), previousStamp + 1);
-      const guardParams = [
-        ...key.params,
-        expectedVersion,
-        '$."identity_mapping.oidc_default_set_id"',
-        history.before,
-        ...(history.expectedLatestHistoryId === undefined
-          ? []
-          : [history.tenantId, history.expectedLatestHistoryId]),
-      ];
-      const insert = identityMappingLevelHistoryInsertStatement({ ...history, now }, 'committed', {
-        sql: `EXISTS (SELECT 1 FROM ${key.table} WHERE ${key.where} AND version=? AND json_extract(document_json,?) IS ?)${
-          history.expectedLatestHistoryId === undefined
-            ? ''
-            : ` AND (SELECT id FROM identity_mapping_level_history
-                 WHERE tenant_id=? AND tier='tenant_default' AND status='committed'
-                 ORDER BY created_at DESC,id DESC LIMIT 1)=?`
-        } AND NOT EXISTS(SELECT 1 FROM identity_mapping_level_history WHERE tenant_id=? AND tier=? AND client_id IS ? AND created_at>=?)`,
-        params: [...guardParams, history.tenantId, history.tier, history.clientId ?? null, now],
-      });
       const confirmed = async () => {
-        const row = await this.database.queryOne<IdentityMappingLevelHistoryRow>(
-          'SELECT * FROM identity_mapping_level_history WHERE tenant_id=? AND id=?',
-          [history.tenantId, history.id],
-          { consistencyClass: 'primary_required' }
+        const row = await readIdentityMappingLevelHistory(
+          this.database,
+          history.tenantId,
+          history.id
         );
         return (
           row?.status === 'committed' &&
@@ -343,6 +342,49 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
         );
       };
       if (await confirmed()) return true;
+      const existing = await this.loadByIdentity(key);
+      if (
+        !existing ||
+        existing.version !== expectedVersion ||
+        !identityMappingLevelHistoryChoicesEqual(
+          'tenant_default',
+          history.before,
+          existing.data['identity_mapping.oidc_default_set_id']
+        )
+      ) {
+        return false;
+      }
+      const clientId = history.clientId ?? null;
+      const clientClause = clientId === null ? 'client_id IS NULL' : 'client_id=?';
+      const clientParams = clientId === null ? [] : [clientId];
+      const previous = await this.database.queryOne<{ stamp: number | null }>(
+        `SELECT MAX(created_at) AS stamp
+           FROM admin_config_history
+          WHERE tenant_id=? AND resource_type='identity_mapping_level' AND tier_or_scope=? AND ${clientClause}`,
+        [history.tenantId, history.tier, ...clientParams],
+        { consistencyClass: 'primary_required' }
+      );
+      const previousStamp = Number(previous?.stamp ?? -1);
+      if (!Number.isSafeInteger(previousStamp) || previousStamp < -1) invalid();
+      const now = Math.max(this.timestamp(), previousStamp + 1);
+      const guardParams = [
+        ...key.params,
+        expectedVersion,
+        ...(history.expectedLatestHistoryId === undefined
+          ? []
+          : [history.tenantId, history.expectedLatestHistoryId]),
+      ];
+      const insert = identityMappingLevelHistoryInsertStatement({ ...history, now }, 'committed', {
+        sql: `EXISTS (SELECT 1 FROM settings_documents WHERE ${key.where} AND version_hash=?)${
+          history.expectedLatestHistoryId === undefined
+            ? ''
+            : ` AND (SELECT id FROM admin_config_history
+                 WHERE tenant_id=? AND resource_type='identity_mapping_level'
+                   AND tier_or_scope='tenant_default' AND status='committed'
+                 ORDER BY created_at DESC,id DESC LIMIT 1)=?`
+        } AND NOT EXISTS(SELECT 1 FROM admin_config_history WHERE tenant_id=? AND resource_type='identity_mapping_level' AND tier_or_scope=? AND ${clientClause} AND created_at>=?)`,
+        params: [...guardParams, history.tenantId, history.tier, ...clientParams, now],
+      });
       const prepared = await prepareIdentityMappingLevelHistoryLog(
         this.historyLogging.env,
         this.historyLogging.adapter,
@@ -350,7 +392,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
           id: history.id,
           tenant_id: history.tenantId,
           tier: history.tier,
-          client_id: history.clientId ?? null,
+          client_id: clientId,
           before_json: JSON.stringify(history.before),
           after_json: JSON.stringify(history.after),
           actor_id: history.actorId,
@@ -370,10 +412,10 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
         const results = await this.database.batch([
           insert,
           {
-            sql: `UPDATE ${key.table}
-              SET document_json=?,version=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
-              WHERE ${key.where} AND version=? AND EXISTS
-                (SELECT 1 FROM identity_mapping_level_history WHERE id=? AND tenant_id=? AND status='committed')`,
+            sql: `UPDATE settings_documents
+              SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+              WHERE ${key.where} AND version_hash=? AND EXISTS
+                (SELECT 1 FROM admin_config_history WHERE id=? AND tenant_id=? AND resource_type='identity_mapping_level' AND status='committed')`,
             params: [
               saved.json,
               saved.version,
@@ -404,9 +446,9 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       return committed;
     }
     const result = await this.database.execute(
-      `UPDATE ${key.table}
-      SET document_json=?,version=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
-      WHERE ${key.where} AND version=?`,
+      `UPDATE settings_documents
+      SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+      WHERE ${key.where} AND version_hash=?`,
       [saved.json, saved.version, this.timestamp(), ...key.params, expectedVersion]
     );
     return result.success && result.rowsAffected === 1;
@@ -433,7 +475,7 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     if (!this.database.batch) throw new Error('settings_canonical_batch_required');
     if (writes.length === 0) return true;
     const items = writes.map((write) => {
-      if (!/^sha256:[0-9a-f]{16}$/.test(write.expectedVersion)) invalid();
+      if (!VERSION_HASH_PATTERN.test(write.expectedVersion)) invalid();
       return {
         key: identity(write.category, write.scope),
         expected: write.expectedVersion,
@@ -444,21 +486,21 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     if (new Set(names).size !== names.length) invalid();
     const now = this.timestamp();
     const updates = items.map((item) => ({
-      sql: `UPDATE ${item.key.table}
-        SET document_json=?,version=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
-        WHERE ${item.key.where} AND version=?`,
+      sql: `UPDATE settings_documents
+        SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+        WHERE ${item.key.where} AND version_hash=?`,
       params: [item.saved.json, item.saved.version, now, ...item.key.params, item.expected],
     }));
     const allSaved = items.map((item) => ({
-      sql: `EXISTS (SELECT 1 FROM ${item.key.table} WHERE ${item.key.where} AND version=?)`,
+      sql: `EXISTS (SELECT 1 FROM settings_documents WHERE ${item.key.where} AND version_hash=?)`,
       params: [...item.key.params, item.saved.version],
     }));
     const saved = allSaved.map((part) => part.sql).join(' AND ');
     const savedParams = allSaved.flatMap((part) => part.params);
-    // A row with no key breaks the table's NOT NULL constraints, whatever rows exist: when not
-    // every document holds this save's version, this fails the batch and rolls all of it back.
+    // A row with NULL primary key breaks the table's NOT NULL constraint, whatever rows exist:
+    // when not every document holds this save's version, this fails the batch and rolls all back.
     const check = {
-      sql: `INSERT INTO tenant_settings_documents (tenant_id) SELECT NULL WHERE NOT (${saved})`,
+      sql: `INSERT INTO settings_documents (id, doc_kind, scope_kind, category_or_key, created_at, updated_at) SELECT NULL, 'settings_document', 'tenant', '', 0, 0 WHERE NOT (${saved})`,
       params: savedParams,
     };
     try {
@@ -492,41 +534,57 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     const saved = document(value);
     const now = this.timestamp();
     await this.database.execute(
-      `INSERT INTO tenant_settings_documents
-      (tenant_id,scope_type,scope_id,category,document_json,version,revision,projection_state,updated_at,projected_at,reconciled_at)
-      VALUES(?,?,?,?,?,?,1,'pending',?,NULL,?)
-      ON CONFLICT(tenant_id,scope_type,scope_id,category) DO UPDATE SET
-        document_json=excluded.document_json,
-        version=excluded.version,
-        revision=tenant_settings_documents.revision+1,
-        projection_state='pending',
-        updated_at=excluded.updated_at,
-        projected_at=NULL`,
-      [key.tenantId, key.scopeType, key.scopeId, key.category, saved.json, saved.version, now, now]
+      `INSERT INTO settings_documents (
+         id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+         document_json, version_hash, revision, projection_state,
+         projected_at, reconciled_at, created_at, updated_at
+       )
+       VALUES (?, 'settings_document', ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, ?, ?, ?)
+       ON CONFLICT (scope_kind, tenant_id, scope_id, category_or_key)
+         WHERE doc_kind = 'settings_document'
+         DO UPDATE SET
+           document_json = excluded.document_json,
+           version_hash = excluded.version_hash,
+           revision = settings_documents.revision + 1,
+           projection_state = 'pending',
+           updated_at = excluded.updated_at,
+           projected_at = NULL`,
+      [
+        key.id,
+        key.scopeKind,
+        key.dbTenantId,
+        key.dbScopeId,
+        key.category,
+        saved.json,
+        saved.version,
+        now,
+        now,
+        now,
+      ]
     );
     return { data: sanitizeObject(value.data), version: saved.version };
   }
 
   async markProjected(category: string, scope: SettingScope, version: string): Promise<void> {
-    if (!/^sha256:[0-9a-f]{16}$/.test(version)) invalid();
+    if (!VERSION_HASH_PATTERN.test(version)) invalid();
     const key = identity(category, scope);
     const projectedAt = this.timestamp();
     const result = await this.database.execute(
-      `UPDATE ${key.table} SET projection_state='applied',
+      `UPDATE settings_documents SET projection_state='applied',
         projected_at=CASE WHEN ?>=updated_at THEN ? ELSE updated_at END
-      WHERE ${key.where} AND version=?`,
+      WHERE ${key.where} AND version_hash=?`,
       [projectedAt, projectedAt, ...key.params, version]
     );
     if (!result.success || result.rowsAffected !== 1) invalid();
   }
 
   async markPending(category: string, scope: SettingScope, version: string): Promise<void> {
-    if (!/^sha256:[0-9a-f]{16}$/.test(version)) invalid();
+    if (!VERSION_HASH_PATTERN.test(version)) invalid();
     const key = identity(category, scope);
     // Only the given version: a newer save projects itself and must not be reset here.
     const result = await this.database.execute(
-      `UPDATE ${key.table} SET projection_state='pending', projected_at=NULL
-      WHERE ${key.where} AND version=?`,
+      `UPDATE settings_documents SET projection_state='pending', projected_at=NULL
+      WHERE ${key.where} AND version_hash=?`,
       [...key.params, version]
     );
     if (!result.success) invalid();
@@ -535,8 +593,10 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
   async pending(limit = 25): Promise<PendingSettingsProjection[]> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) invalid();
     const rows = await this.database.query<StoredRow>(
-      `${allDocuments('category,document_json,version,updated_at', "WHERE projection_state='pending'")}
-      ORDER BY updated_at,tenant_id,scope_type,scope_id,category LIMIT ?`,
+      `SELECT scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,updated_at
+         FROM settings_documents
+        WHERE doc_kind='settings_document' AND projection_state='pending'
+        ORDER BY updated_at,tenant_id,scope_kind,scope_id,category_or_key LIMIT ?`,
       [limit]
     );
     return rows.map(toProjection);
@@ -551,12 +611,11 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     if (!Number.isSafeInteger(since) || since < 0) invalid();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) invalid();
     const rows = await this.database.query<StoredRow>(
-      `${allDocuments(
-        'category,document_json,version,updated_at',
-        "WHERE projection_state='applied' AND updated_at>=?"
-      )}
-      ORDER BY updated_at DESC,tenant_id,scope_type,scope_id,category LIMIT ?`,
-      [since, since, limit]
+      `SELECT scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,updated_at
+         FROM settings_documents
+        WHERE doc_kind='settings_document' AND projection_state='applied' AND updated_at>=?
+        ORDER BY updated_at DESC,tenant_id,scope_kind,scope_id,category_or_key LIMIT ?`,
+      [since, limit]
     );
     return rows.map(toProjection);
   }
@@ -571,20 +630,30 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     limit = 25
   ): Promise<Array<PendingSettingsProjection & { projectionState: 'pending' | 'applied' }>> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) invalid();
-    const rows = await this.database.query<StoredRow & { projection_state: 'pending' | 'applied' }>(
-      `${allDocuments('category,document_json,version,projection_state,reconciled_at', '')}
-      ORDER BY reconciled_at,tenant_id,scope_type,scope_id,category LIMIT ?`,
+    const rows = await this.database.query<
+      StoredRow & { projection_state: 'pending' | 'applied' | null }
+    >(
+      `SELECT scope_kind,tenant_id,scope_id,category_or_key,document_json,version_hash,projection_state,reconciled_at
+         FROM settings_documents
+        WHERE doc_kind='settings_document'
+        ORDER BY reconciled_at,tenant_id,scope_kind,scope_id,category_or_key LIMIT ?`,
       [limit]
     );
-    return rows.map((row) => ({ ...toProjection(row), projectionState: row.projection_state }));
+    return rows.map((row) => {
+      if (row.projection_state !== 'pending' && row.projection_state !== 'applied') invalid();
+      return { ...toProjection(row), projectionState: row.projection_state };
+    });
   }
 
   /** Record that a document was compared with KV (or handed to the pending retry) now. */
   async markReconciled(category: string, scope: SettingScope): Promise<void> {
     const key = identity(category, scope);
+    const now = this.timestamp();
     const result = await this.database.execute(
-      `UPDATE ${key.table} SET reconciled_at=max(reconciled_at,?) WHERE ${key.where}`,
-      [this.timestamp(), ...key.params]
+      `UPDATE settings_documents
+          SET reconciled_at=CASE WHEN ?>=reconciled_at THEN ? ELSE reconciled_at END
+        WHERE ${key.where}`,
+      [now, now, ...key.params]
     );
     if (!result.success) invalid();
   }

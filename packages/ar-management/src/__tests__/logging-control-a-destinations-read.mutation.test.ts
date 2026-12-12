@@ -48,7 +48,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { ADMIN_PERMISSIONS } from '@authrim/ar-lib-core';
 import { createApp, destinationRow, resetAdapter, routeSql } from './logging-control-a-harness';
-import { must } from './helpers/must';
 
 const P = ADMIN_PERMISSIONS;
 type Body = Record<string, any>;
@@ -73,17 +72,22 @@ async function call(
 }
 
 function world(row: Record<string, unknown> | null, assigned = true) {
+  const effectiveRow =
+    row === null
+      ? null
+      : {
+          capabilities_json: JSON.stringify({
+            archive_write: { source: 'provider_default', enabled: 1 },
+          }),
+          ...row,
+          ...(!assigned &&
+          (row.scope_type === 'platform' || row.scope_type === 'shared') &&
+          !row.allowed_tenant_ids
+            ? { allowed_tenant_ids: JSON.stringify(['other-tenant']) }
+            : {}),
+        };
   routeSql(mockAdapter, {
-    one: [
-      { match: /FROM storage_destination_assignments/, result: assigned ? { id: 'sda' } : null },
-      { match: /FROM admin_destinations/, result: row },
-    ],
-    many: [
-      {
-        match: /FROM admin_destination_capabilities/,
-        result: [{ capability: 'archive_write', source: 'provider_default', enabled: 1 }],
-      },
-    ],
+    one: [{ match: /FROM admin_destinations/, result: effectiveRow }],
   });
 }
 
@@ -147,7 +151,7 @@ describe('GET /:id visibility', () => {
       destinationRow({
         scope_type: 'shared',
         credential_ref: 'd1secret://x#v2',
-        allowed_tenant_ids: '["t1"]',
+        allowed_tenant_ids: '["tenant-a"]',
       })
     );
     const res = await get();
@@ -162,22 +166,11 @@ describe('GET /:id visibility', () => {
     ]) {
       expect(res.body.item).not.toHaveProperty(key);
     }
-    const probe = must(
-      mockAdapter.queryOne.mock.calls.find(([s]) =>
-        String(s).includes('storage_destination_assignments')
-      )
-    );
-    expect(probe[1]).toEqual(['dest_1', 'tenant-a', 'tenant-a', null, null, null, null]);
   });
 
   it('lets tenant admins read their own tenant destinations without an assignment probe', async () => {
     world(destinationRow({ scope_type: 'tenant', scope_id: 'tenant-a' }), false);
     expect((await get()).status).toBe(200);
-    expect(
-      mockAdapter.queryOne.mock.calls.some(([s]) =>
-        String(s).includes('storage_destination_assignments')
-      )
-    ).toBe(false);
     world(destinationRow({ scope_type: 'tenant', scope_id: 'tenant-b' }));
     expect((await get()).status).toBe(404);
   });
@@ -254,6 +247,9 @@ describe('small destination edge cases', () => {
       allowed_tenant_ids: 'not json',
       allowed_log_types: '{"a":1}',
       allowed_planes: '[1,"a",null]',
+      capabilities_json: JSON.stringify({
+        archive_write: { source: 'provider_default', enabled: 1 },
+      }),
       version: 2,
     });
     routeSql(mockAdapter, { one: [{ match: /FROM admin_destinations/, result: stored }] });

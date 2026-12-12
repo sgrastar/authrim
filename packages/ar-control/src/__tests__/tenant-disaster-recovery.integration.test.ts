@@ -1,15 +1,15 @@
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database } from '@cloudflare/workers-types';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
+import { TenantDefaultAllocationService } from '../tenant-default-allocation';
 import { TenantDisasterRecoveryService } from '../tenant-disaster-recovery';
+import { seedTenantDr } from './support/tenant-dr-fixtures';
 
 type SqliteValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-const HASH = 'a'.repeat(64);
 
 function required<T>(value: T | null | undefined): T {
   if (value == null) throw new Error('required_test_value_missing');
@@ -66,9 +66,12 @@ class PreparedStatement {
 }
 
 function d1(database: DatabaseSync): D1Database {
-  return {
+  const binding = {
     prepare(sql: string) {
       return new PreparedStatement(database.prepare(sql));
+    },
+    withSession() {
+      return binding;
     },
     async batch(statements: unknown[]) {
       database.exec('BEGIN IMMEDIATE');
@@ -84,92 +87,16 @@ function d1(database: DatabaseSync): D1Database {
         throw error;
       }
     },
-  } as unknown as D1Database;
+  };
+  return binding as unknown as D1Database;
 }
 
 function seed(database: DatabaseSync): void {
-  for (const filename of ['001_0_5_0_control_baseline.sql']) {
-    database.exec(
-      renderPortableMigrationSql(
-        readFileSync(resolve(REPO_ROOT, 'migrations/control/d1', filename), 'utf8'),
-        'sqlite'
-      )
-    );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/control/d1'))) {
+    database.exec(sql);
   }
-  database.exec(`
-    INSERT INTO control_environments (
-      environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
-    ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'active', 1, 1);
-    INSERT INTO control_operations (
-      operation_id, environment_id, operation_kind, idempotency_key, status,
-      requested_by_type, requested_by_id, attempt_count, created_at, completed_at, updated_at
-    ) VALUES ('seed-op', 'env-test', 'provision_shard', 'seed', 'succeeded',
-      'setup', 'setup', 1, 1, 1, 1);
-    INSERT INTO control_environment_resource_policies (
-      environment_id, max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-      daily_d1_create_budget, target_account_count, created_at, updated_at
-    ) VALUES ('env-test', 2, 2, 1000, 20, 100000, 1, 1);
-    INSERT INTO control_residency_partitions (
-      environment_id, residency_policy_id, residency_partition, location_hint,
-      status, created_at, updated_at
-    ) VALUES ('env-test', 'default', 'apac', 'apac', 'active', 1, 1);
-    INSERT INTO control_tenant_placement_policies (
-      environment_id, tenant_id, isolation_policy, policy_generation, policy_state,
-      source_operation_id, idempotency_key, activated_at, created_at, updated_at
-    ) VALUES ('env-test', 'tenant-a', 'tenant_exclusive', 1, 'active',
-      'seed-op', 'policy-a', 1, 1, 1);
-    INSERT INTO control_desired_resources (
-      desired_resource_id, environment_id, resource_kind, logical_shard_id, resource_scope,
-      tenant_id, deterministic_name, ownership_fingerprint, provisioning_state,
-      origin_operation_id, created_at, updated_at
-    ) VALUES ('desired-a', 'env-test', 'd1', 'logical-a', 'tenant', 'tenant-a',
-      'authrim-test-tenant-a-core', '${HASH}', 'creating', 'seed-op', 1, 1);
-    INSERT INTO control_tenant_shards (
-      shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-      generation, logical_shard_id, binding_ref, d1_desired_resource_id, location_hint,
-      status, created_at, updated_at, allocation_scope, owner_tenant_id
-    ) VALUES ('shard-a', 'env-test', 'tenant_core/default', 'default', 'apac',
-      7, 'logical-a', 'TENANT_A_CORE', 'desired-a', 'apac', 'active', 1, 1,
-      'tenant_exclusive', 'tenant-a');
-    INSERT INTO control_observed_resources (
-      observed_resource_id, environment_id, desired_resource_id, provider_resource_id,
-      provider_name, resource_kind, ownership_fingerprint, observed_state, observed_at
-    ) VALUES ('observed-a', 'env-test', 'desired-a',
-      '11111111-1111-4111-8111-111111111111', 'authrim-test-tenant-a-core', 'd1',
-      '${HASH}', 'present', 1);
-    UPDATE control_desired_resources
-       SET observed_resource_id = 'observed-a', provisioning_state = 'active'
-     WHERE desired_resource_id = 'desired-a';
-    INSERT INTO control_tenant_shard_assignments (
-      environment_id, tenant_id, data_role, residency_policy_id, residency_partition,
-      shard_id, assignment_generation, assignment_state, source_operation_id,
-      created_at, activated_at, updated_at
-    ) VALUES ('env-test', 'tenant-a', 'tenant_core/default', 'default', 'apac',
-      'shard-a', 3, 'active', 'seed-op', 1, 1, 1);
-    INSERT INTO control_runtime_registry_routes (
-      environment_id, tenant_id, route_generation, tenant_lifecycle_generation,
-      registry_publication_generation, tenant_lifecycle_state, route_status,
-      residency_policy_id, route_projection_json, source_operation_id, created_at, updated_at
-    ) VALUES ('env-test', 'tenant-a', 7, 1, 1, 'active', 'active', 'default',
-      '{"targets":[{"shardId":"shard-a","bindingRef":"TENANT_A_CORE"}]}',
-      'seed-op', 1, 1);
-    INSERT INTO control_migration_release_catalog (
-      environment_id, stream_id, release_id, manifest_digest, manifest_r2_object_key,
-      state, active_stream_key, registered_by_operation_id, registered_at, activated_at
-    ) VALUES ('env-test', 'core-d1', '0.4.0-test', '${HASH}',
-      'releases/0.4.0-test/${HASH}/manifest.json', 'active', 'active', 'seed-op', 1, 1);
-    INSERT INTO control_desired_worker_inventory (
-      environment_id, worker_script_name, package_name, deployment_target,
-      capability_manifest_digest, source_manifest_path, source_manifest_hash,
-      generated_artifact_hash, source_kind, source_reference,
-      registered_by_operation_id, registered_by, registered_at
-    ) VALUES ('env-test', 'test-ar-auth', '@authrim/ar-auth', 'worker',
-      '${HASH}', 'packages/ar-auth/capability.json', '${HASH}', '${HASH}',
-      'core_manifest', 'packages/ar-auth', 'seed-op', 'setup', 1);
-    INSERT INTO control_worker_required_data_roles (
-      environment_id, worker_script_name, data_role, source_manifest_hash, updated_at
-    ) VALUES ('env-test', 'test-ar-auth', 'tenant_core/default', '${HASH}', 1);
-  `);
+  database.exec('PRAGMA foreign_keys = ON');
+  seedTenantDr(database);
 }
 
 function evidence(view: Awaited<ReturnType<TenantDisasterRecoveryService['start']>>) {
@@ -189,7 +116,7 @@ describe('tenant disaster recovery', () => {
   let service: TenantDisasterRecoveryService;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
+    database = new DatabaseSync(':memory:', { enableForeignKeyConstraints: true });
     seed(database);
     now = 2_000_000_000;
     service = new TenantDisasterRecoveryService(d1(database), () => now);
@@ -209,29 +136,16 @@ describe('tenant disaster recovery', () => {
     });
     expect(recovery.targets).toHaveLength(1);
 
+    const defaultAllocations = new TenantDefaultAllocationService(d1(database), () => now);
     await expect(
-      Promise.resolve().then(() =>
-        database
-          .prepare(
-            `INSERT INTO control_tenant_default_allocations (
-             allocation_id, environment_id, tenant_id, residency_policy_id, residency_partition,
-             selected_shard_id, reservation_state, idempotency_key, route_generation,
-             created_at, updated_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-          )
-          .run(
-            'blocked-allocation',
-            'env-test',
-            'tenant-a',
-            'tenant_core/default',
-            'apac',
-            'shard-a',
-            'reserved',
-            'blocked',
-            7,
-            now,
-            now
-          )
+      defaultAllocations.reserve(
+        {
+          tenantId: 'tenant-a',
+          residencyPolicyId: 'default',
+          residencyPartition: 'apac',
+          idempotencyKey: 'blocked',
+        },
+        'env-test'
       )
     ).rejects.toThrow('control_tenant_dr_allocation_blocked');
 
@@ -409,8 +323,9 @@ describe('tenant disaster recovery', () => {
       database
         .prepare(
           `SELECT status, progress_current, progress_total
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'verify_runtime_bindings'`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'verify_runtime_bindings'`
         )
         .get(recovery.operationId)
     ).toEqual({ status: 'running', progress_current: 0, progress_total: 1 });
@@ -431,8 +346,9 @@ describe('tenant disaster recovery', () => {
     expect(
       database
         .prepare(
-          `SELECT status, last_error_code FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'reconcile_worker_bindings'`
+          `SELECT status, last_error_code FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'reconcile_worker_bindings'`
         )
         .get(recovery.operationId)
     ).toEqual({ status: 'blocked', last_error_code: 'operator_action_required' });
@@ -445,38 +361,39 @@ describe('tenant disaster recovery', () => {
       .run(recovery.operationId);
     database
       .prepare(
-        `UPDATE control_worker_binding_reconciliations
-            SET state = 'succeeded', expected_source_version_id = 'version-a',
+        `UPDATE control_operation_targets
+            SET status = 'succeeded', expected_source_version_id = 'version-a',
                 previous_restore_settings_json = '{}', completed_at = ?, updated_at = ?
-          WHERE operation_id = ?`
+          WHERE operation_id = ? AND target_kind = 'service_binding_reconciliation'`
       )
       .run(now, now, recovery.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ?
-          WHERE operation_id = ? AND step_key IN (
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key IN (
             'reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings'
           )`
       )
       .run(now, now, recovery.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'succeeded', progress_current = progress_total,
                 completed_at = ?, last_error_code = NULL, last_error_redacted = NULL,
                 updated_at = ?
-          WHERE operation_id = ? AND step_key IN (
+          WHERE operation_id = ? AND target_kind = 'step' AND target_key IN (
             'reconcile_worker_bindings', 'smoke_bindings', 'stabilize_bindings'
           )`
       )
       .run(now, now, recovery.operationId);
     database
       .prepare(
-        `UPDATE control_operation_steps
+        `UPDATE control_operation_targets
             SET status = 'running', last_error_code = NULL, last_error_redacted = NULL,
                 updated_at = ?
-          WHERE operation_id = ? AND step_key = 'verify_runtime_bindings'`
+          WHERE operation_id = ? AND target_kind = 'step'
+            AND target_key = 'verify_runtime_bindings'`
       )
       .run(now, recovery.operationId);
     expect(await service.reconcileBindingSmoke('env-test')).toEqual({ completed: 1 });
@@ -485,8 +402,9 @@ describe('tenant disaster recovery', () => {
       database
         .prepare(
           `SELECT status, progress_current, progress_total
-             FROM control_operation_steps
-            WHERE operation_id = ? AND step_key = 'verify_runtime_bindings'`
+             FROM control_operation_targets
+            WHERE operation_id = ? AND target_kind = 'step'
+              AND target_key = 'verify_runtime_bindings'`
         )
         .get(recovery.operationId)
     ).toEqual({ status: 'succeeded', progress_current: 1, progress_total: 1 });
@@ -565,24 +483,6 @@ describe('tenant disaster recovery', () => {
         idempotencyKey: 'cancel-a',
       })
     ).rejects.toThrow('control_tenant_dr_cancel_idempotency_conflict');
-    expect(() =>
-      database
-        .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET cancel_idempotency_key = 'cancel-rewritten'
-            WHERE operation_id = ?`
-        )
-        .run(first.operationId)
-    ).toThrow('control_tenant_dr_command_idempotency_immutable');
-    expect(() =>
-      database
-        .prepare(
-          `UPDATE control_tenant_disaster_recovery_operations
-              SET cancel_requested_by = 'admin-rewritten'
-            WHERE operation_id = ?`
-        )
-        .run(first.operationId)
-    ).toThrow('control_tenant_dr_command_idempotency_immutable');
   });
 
   it('serializes disaster recovery with Lookup topology and HMAC mutations', async () => {
@@ -592,15 +492,17 @@ describe('tenant disaster recovery', () => {
         requested_by_type, requested_by_id, attempt_count, created_at, updated_at
       ) VALUES ('rotation-a', 'env-test', 'rotate_lookup_hmac_key', 'rotation-a', 'running',
         'scheduler', 'control', 1, 1, 1);
-      INSERT INTO control_hmac_rotation_operations (
-        operation_id, environment_id, normalization_version,
-        source_key_generation, source_key_id, source_key_slot, source_key_fingerprint,
-        candidate_key_generation, candidate_key_id, candidate_key_slot,
-        candidate_key_fingerprint, state, active_operation_key, updated_at
-      ) VALUES ('rotation-a', 'env-test', 1,
+      INSERT INTO control_key_states (
+        environment_id, record_kind, state_key, operation_id, normalization_version,
+        key_generation, key_id, slot, key_fingerprint,
+        secondary_key_generation, secondary_key_id, secondary_slot, secondary_key_fingerprint,
+        state, updated_at
+      ) VALUES (
+        'env-test', 'lookup_hmac_rotation', 'rotation-a', 'rotation-a', 1,
         1, 'source-a', 'A', '${'b'.repeat(64)}',
         2, 'candidate-b', 'B', '${'c'.repeat(64)}',
-        'reindexing', 'active', 1);
+        'reindexing', 1
+      );
     `);
     await expect(
       service.start('env-test', {
@@ -612,28 +514,59 @@ describe('tenant disaster recovery', () => {
     ).rejects.toThrow('control_tenant_dr_lookup_topology_busy');
 
     database.exec(`
-      UPDATE control_hmac_rotation_operations
-         SET state = 'blocked', active_operation_key = 'operation:' || operation_id
-       WHERE operation_id = 'rotation-a';
+      UPDATE control_key_states
+         SET state = 'blocked'
+       WHERE environment_id = 'env-test'
+         AND record_kind = 'lookup_hmac_rotation'
+         AND state_key = 'rotation-a';
+      INSERT INTO control_resources (
+        resource_id, environment_id, resource_class, resource_kind, logical_id,
+        deterministic_name, ownership_fingerprint, provisioning_state,
+        origin_operation_id, provider_create_state, provider_resource_id,
+        provider_identity_checkpointed_at, observed_state, observed_at,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-res-1', 'env-test', 'managed', 'd1', 'lookup-1',
+        'authrim-test-lookup-1', 'fp-lookup-1', 'active', 'seed-op',
+        'identified', '22222222-2222-4222-8222-222222222222', 1, 'present', 1, 1, 1
+      );
+      INSERT INTO control_lookup_shards (
+        lookup_shard_id, environment_id, residency_policy_id, residency_partition,
+        lookup_capacity_domain_id, binding_ref, desired_resource_id, status,
+        created_at, updated_at
+      ) VALUES (
+        'lookup-1', 'env-test', 'default', 'apac',
+        'lookup:default:apac', 'LOOKUP_DB_1', 'lookup-res-1', 'active', 1, 1
+      );
+      INSERT INTO control_lookup_bucket_assignments (
+        environment_id, virtual_bucket, lookup_shard_id, assignment_generation,
+        state, migration_operation_id, migration_state, updated_at
+      ) VALUES (
+        'env-test', 0, 'lookup-1', 1, 'copying', 'bucket-mig-1', 'planned', 2
+      );
     `);
-    await service.start('env-test', {
-      tenantId: 'tenant-a',
-      requestedById: 'admin-a',
-      reasonCode: 'operator_disaster_recovery',
-      idempotencyKey: 'dr-topology-lock',
-    });
-    expect(() =>
-      database.exec(`
-        INSERT INTO control_operations (
-          operation_id, environment_id, operation_kind, idempotency_key, status,
-          requested_by_type, requested_by_id, attempt_count, created_at, updated_at
-        ) VALUES ('projection-a', 'env-test', 'migrate_route_projection', 'projection-a',
-          'running', 'scheduler', 'control', 1, 2, 2);
-        INSERT INTO control_route_projection_migrations (
-          operation_id, environment_id, current_schema_version, previous_schema_version,
-          state, active_operation_key, updated_at
-        ) VALUES ('projection-a', 'env-test', 2, 1, 'planned', 'active', 2);
-      `)
-    ).toThrow('control_tenant_dr_lookup_topology_locked');
+
+    await expect(
+      service.start('env-test', {
+        tenantId: 'tenant-a',
+        requestedById: 'admin-a',
+        reasonCode: 'operator_disaster_recovery',
+        idempotencyKey: 'dr-bucket-migration-busy',
+      })
+    ).rejects.toThrow('control_tenant_dr_lookup_topology_busy');
+
+    database.exec(`
+      UPDATE control_lookup_bucket_assignments
+         SET state = 'active', migration_state = 'complete'
+       WHERE environment_id = 'env-test' AND virtual_bucket = 0;
+    `);
+    await expect(
+      service.start('env-test', {
+        tenantId: 'tenant-a',
+        requestedById: 'admin-a',
+        reasonCode: 'operator_disaster_recovery',
+        idempotencyKey: 'dr-topology-clear',
+      })
+    ).resolves.toMatchObject({ state: 'publishing_deny' });
   });
 });

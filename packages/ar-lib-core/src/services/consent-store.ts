@@ -4,7 +4,10 @@ import {
   automaticReleaseApproval,
   readInformationReleaseConsentSetting,
 } from './information-release-consent';
-import { resolveSignInConfirmationPolicy } from '../utils/consent-statements';
+import {
+  parseStoredTrustPolicyObject,
+  resolveSignInConfirmationPolicy,
+} from '../utils/consent-statements';
 
 /** The information release decision written with the scope consent (claim names only). */
 export interface OAuthClientReleaseDecision {
@@ -15,7 +18,7 @@ export interface OAuthClientReleaseDecision {
   basis: ReleaseApprovalBasis;
 }
 
-/** The history entry written in the same atomic operation as the consent (`consent_history`). */
+/** The history entry written in the same atomic operation as the consent (`core_audit_events`). */
 export interface OAuthClientConsentHistoryEntry {
   action: 'granted' | 'updated' | 'scopes_updated';
   scopesBefore?: string[] | null;
@@ -62,16 +65,6 @@ export function isOAuthClientConsentGenerationChanged(error: unknown): boolean {
   return error instanceof Error && error.message === OAUTH_CLIENT_CONSENT_GENERATION_CHANGED;
 }
 
-/** The condition that the user's withdrawal generation for the client is still `?`. */
-const CURRENT_GENERATION_CONDITION = `COALESCE((
-         SELECT generation FROM oauth_client_consent_revocations
-          WHERE tenant_id = ? AND user_id = ? AND client_id = ?
-       ), 0) = ?`;
-
-function currentGenerationParams(input: UpsertOAuthClientConsentInput): unknown[] {
-  return [input.tenantId, input.userId, input.clientId, input.consentGeneration];
-}
-
 export interface UpsertOAuthClientConsentResult {
   id: string;
   consentVersion: number;
@@ -99,33 +92,32 @@ function isUniqueConstraintError(error: unknown): boolean {
   return false;
 }
 
+interface ExistingConsentRow {
+  id: string;
+  status: string;
+  created_at: number | string;
+  consent_version: number | string | null;
+}
+
 async function findOAuthClientConsent(
   adapter: DatabaseAdapter,
   input: UpsertOAuthClientConsentInput
-): Promise<{
-  id: string;
-  created_at: number | string;
-  consent_version: number | null;
-} | null> {
-  return adapter.queryOne<{
-    id: string;
-    created_at: number | string;
-    consent_version: number | null;
-  }>(
-    `SELECT id, created_at, consent_version
-       FROM oauth_client_consents
-      WHERE tenant_id = ? AND user_id = ? AND client_id = ?`,
+): Promise<ExistingConsentRow | null> {
+  return adapter.queryOne<ExistingConsentRow>(
+    `SELECT id, status, created_at, consent_version
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?`,
     [input.tenantId, input.userId, input.clientId]
   );
 }
 
 const RELEASE_UPDATE_COLUMNS = `,
-            release_presented_json = ?,
-            release_approved_json = ?,
-            release_declined_json = ?,
+            presented_json = ?,
+            approved_json = ?,
+            declined_json = ?,
             release_mode = ?,
             release_basis = ?,
-            release_decided_at = ?`;
+            decided_at = ?`;
 
 const NO_RELEASE_PARAMS = [null, null, null, null, null, null];
 
@@ -147,7 +139,8 @@ function releaseParams(release: OAuthClientReleaseDecision, now: number): unknow
 /**
  * Run the consent's statement, with its history entry when there is one. The entry is written in
  * the same batch (all or nothing), and only if the consent row now carries this write (its
- * consent_version and updated_at), so a write the generation condition refused leaves no history.
+ * consent_version, updated_at, and active generation), so a write the generation condition refused
+ * leaves no history.
  */
 async function executeWithHistory(
   adapter: DatabaseAdapter,
@@ -158,49 +151,62 @@ async function executeWithHistory(
 ): Promise<{ rowsAffected: number }> {
   if (!input.history) return adapter.execute(sql, params);
   const history = input.history;
+  const metadata = {
+    ...(history.metadata ?? {}),
+    ...(input.release
+      ? {
+          release: {
+            presented: [...input.release.presented].sort(),
+            approved: [...input.release.approved].sort(),
+            declined: [...input.release.declined].sort(),
+            mode: input.release.mode,
+            basis: input.release.basis,
+          },
+        }
+      : {}),
+  };
   const statements: PreparedStatement[] = [
     { sql, params },
     {
-      sql: `INSERT INTO consent_history (
-              id, tenant_id, user_id, client_id, action, scopes_before, scopes_after,
-              ip_address_hash, user_agent, created_at, metadata_json
+      sql: `INSERT INTO core_audit_events (
+              id, tenant_id, event_category, event_type,
+              actor_type, actor_id, subject_id, subject_type,
+              client_id, resource_type, resource_id,
+              ip_address_hash, user_agent, payload_json, created_at
             )
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            SELECT ?, ?, 'consent', ?,
+                   'user', ?, ?, 'user',
+                   ?, 'oauth_client', ?,
+                   ?, ?, ?, ?
              WHERE EXISTS (
-               SELECT 1 FROM oauth_client_consents
-                WHERE tenant_id = ? AND user_id = ? AND client_id = ?
-                  AND consent_version = ? AND updated_at = ? AND consent_generation = ?
+               SELECT 1 FROM protocol_release_consents
+                WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+                  AND status = 'active'
+                  AND consent_version = ? AND updated_at = ?
+                  AND consent_generation = ? AND revocation_generation = ?
              )`,
       params: [
         crypto.randomUUID(),
         input.tenantId,
+        history.action,
+        input.userId,
         input.userId,
         input.clientId,
-        history.action,
-        history.scopesBefore ? JSON.stringify(history.scopesBefore) : null,
-        JSON.stringify(history.scopesAfter),
+        input.clientId,
         history.ipAddressHash ?? null,
         history.userAgent ?? null,
-        input.now,
         JSON.stringify({
-          ...(history.metadata ?? {}),
-          ...(input.release
-            ? {
-                release: {
-                  presented: [...input.release.presented].sort(),
-                  approved: [...input.release.approved].sort(),
-                  declined: [...input.release.declined].sort(),
-                  mode: input.release.mode,
-                  basis: input.release.basis,
-                },
-              }
-            : {}),
+          scopes_before: history.scopesBefore ?? null,
+          scopes_after: history.scopesAfter,
+          metadata,
         }),
+        input.now,
         input.tenantId,
         input.userId,
         input.clientId,
         consentVersion,
         input.now,
+        input.consentGeneration,
         input.consentGeneration,
       ],
     },
@@ -212,16 +218,61 @@ async function executeWithHistory(
 async function updateOAuthClientConsent(
   adapter: DatabaseAdapter,
   input: UpsertOAuthClientConsentInput,
-  existing: {
-    id: string;
-    created_at: number | string;
-    consent_version: number | null;
-  }
+  existing: ExistingConsentRow
 ): Promise<UpsertOAuthClientConsentResult> {
-  const nextConsentVersion = (existing.consent_version ?? 0) + 1;
+  if (existing.status === 'revoked') {
+    const result = await executeWithHistory(
+      adapter,
+      `UPDATE protocol_release_consents
+          SET id = ?,
+              status = 'active',
+              scope = ?,
+              selected_scopes = ?,
+              granted_at = ?,
+              expires_at = ?,
+              privacy_policy_version = ?,
+              tos_version = ?,
+              consent_version = 1,
+              consent_generation = ?,
+              created_at = ?,
+              updated_at = ?${RELEASE_UPDATE_COLUMNS}
+        WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+          AND status = 'revoked'
+          AND revocation_generation = ?`,
+      [
+        input.consentId,
+        input.scope,
+        input.selectedScopesJson ?? null,
+        input.grantedAt,
+        input.expiresAt ?? null,
+        input.privacyPolicyVersion ?? null,
+        input.tosVersion ?? null,
+        input.consentGeneration,
+        input.now,
+        input.now,
+        ...(input.release ? releaseParams(input.release, input.now) : NO_RELEASE_PARAMS),
+        input.tenantId,
+        input.userId,
+        input.clientId,
+        input.consentGeneration,
+      ],
+      input,
+      1
+    );
+    if (result.rowsAffected === 0) throw new Error(OAUTH_CLIENT_CONSENT_GENERATION_CHANGED);
+    return {
+      id: input.consentId,
+      consentVersion: 1,
+      createdAt: input.now,
+      updatedAt: input.now,
+      inserted: true,
+    };
+  }
+
+  const nextConsentVersion = Number(existing.consent_version ?? 0) + 1;
   const result = await executeWithHistory(
     adapter,
-    `UPDATE oauth_client_consents
+    `UPDATE protocol_release_consents
         SET scope = ?,
             selected_scopes = ?,
             granted_at = ?,
@@ -231,8 +282,9 @@ async function updateOAuthClientConsent(
             consent_version = ?,
             consent_generation = ?,
             updated_at = ?${input.release ? RELEASE_UPDATE_COLUMNS : ''}
-      WHERE tenant_id = ? AND user_id = ? AND client_id = ?
-        AND ${CURRENT_GENERATION_CONDITION}`,
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ? AND target_id = ?
+        AND status = 'active'
+        AND revocation_generation = ?`,
     [
       input.scope,
       input.selectedScopesJson ?? null,
@@ -247,12 +299,12 @@ async function updateOAuthClientConsent(
       input.tenantId,
       input.userId,
       input.clientId,
-      ...currentGenerationParams(input),
+      input.consentGeneration,
     ],
     input,
     nextConsentVersion
   );
-  // No row: withdrawn meanwhile (the withdrawal deletes the consent and moves the generation on).
+  // No row: withdrawn meanwhile (the withdrawal moves revocation_generation on).
   if (result.rowsAffected === 0) throw new Error(OAUTH_CLIENT_CONSENT_GENERATION_CHANGED);
 
   return {
@@ -265,11 +317,10 @@ async function updateOAuthClientConsent(
 }
 
 /**
- * Portable upsert for oauth_client_consents.
+ * Portable upsert for OAuth2 consents in `protocol_release_consents`.
  *
- * Row-replacement upsert idioms change the row identity and do not map
- * cleanly to PostgreSQL/MySQL. We preserve the existing row and bump the
- * logical consent_version on update.
+ * Preserves the single `(tenant_id, 'oauth2', user_id, client_id)` row across grants, updates, and
+ * withdrawals so `revocation_generation` and `revoked_at` watermarks live atomically on the row.
  */
 export async function upsertOAuthClientConsent(
   adapter: DatabaseAdapter,
@@ -281,16 +332,24 @@ export async function upsertOAuthClientConsent(
     try {
       const result = await executeWithHistory(
         adapter,
-        `INSERT INTO oauth_client_consents (
-           id, user_id, client_id, scope, selected_scopes, granted_at, expires_at,
-           privacy_policy_version, tos_version, consent_version, created_at, updated_at, tenant_id,
-           consent_generation, release_presented_json, release_approved_json,
-           release_declined_json, release_mode, release_basis, release_decided_at
+        `INSERT INTO protocol_release_consents (
+           id, tenant_id, protocol, user_id, target_id, status,
+           scope, selected_scopes, granted_at, expires_at,
+           privacy_policy_version, tos_version, consent_version,
+           created_at, updated_at, consent_generation, revocation_generation,
+           presented_json, approved_json, declined_json,
+           release_mode, release_basis, decided_at
          )
-         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-          WHERE ${CURRENT_GENERATION_CONDITION}`,
+         SELECT ?, ?, 'oauth2', ?, ?, 'active',
+                ?, ?, ?, ?,
+                ?, ?, 1,
+                ?, ?, ?, 0,
+                ?, ?, ?,
+                ?, ?, ?
+          WHERE ? = 0`,
         [
           input.consentId,
+          input.tenantId,
           input.userId,
           input.clientId,
           input.scope,
@@ -299,13 +358,11 @@ export async function upsertOAuthClientConsent(
           input.expiresAt ?? null,
           input.privacyPolicyVersion ?? null,
           input.tosVersion ?? null,
-          1,
           input.now,
           input.now,
-          input.tenantId,
           input.consentGeneration,
           ...(input.release ? releaseParams(input.release, input.now) : NO_RELEASE_PARAMS),
-          ...currentGenerationParams(input),
+          input.consentGeneration,
         ],
         input,
         1
@@ -322,8 +379,8 @@ export async function upsertOAuthClientConsent(
     } catch (error) {
       if (!isUniqueConstraintError(error)) throw error;
 
-      // Another request won the insert race. Re-read the row and continue through
-      // the portable update path so callers do not need a database-specific upsert.
+      // Another request won the insert race (or inserted a revocation row). Re-read and continue
+      // through the portable update path, which enforces revocation_generation = consentGeneration.
       existing = await findOAuthClientConsent(adapter, input);
       if (!existing) throw error;
     }
@@ -358,6 +415,8 @@ export interface OAuthClientConsentListRow {
 // D1 accepts at most 100 bound parameters per statement; one is the tenant ID.
 const CLIENT_LOOKUP_CHUNK_SIZE = 90;
 
+const isOn = (value: unknown): boolean => value === true || Number(value) === 1;
+
 /**
  * List a user's OAuth client consents, newest first, with each client's display name and logo.
  *
@@ -373,11 +432,16 @@ export async function listOAuthClientConsentsWithClients(input: {
   const consents = await input.accountCore.query<
     Omit<OAuthClientConsentListRow, 'client_name' | 'logo_uri' | 'release_current_basis'>
   >(
-    `SELECT id, client_id, scope, selected_scopes, granted_at, expires_at,
+    `SELECT id, target_id AS client_id, scope, selected_scopes, granted_at, expires_at,
             privacy_policy_version, tos_version, consent_version,
-            release_approved_json, release_declined_json, release_basis, release_decided_at
-       FROM oauth_client_consents
-      WHERE tenant_id = ? AND user_id = ?
+            approved_json AS release_approved_json,
+            declined_json AS release_declined_json,
+            release_basis,
+            decided_at AS release_decided_at
+       FROM protocol_release_consents
+      WHERE tenant_id = ? AND protocol = 'oauth2' AND user_id = ?
+        AND status = 'active'
+        AND consent_generation = revocation_generation
       ORDER BY granted_at DESC`,
     [input.tenantId, input.userId]
   );
@@ -390,30 +454,29 @@ export async function listOAuthClientConsentsWithClients(input: {
   for (let offset = 0; offset < clientIds.length; offset += CLIENT_LOOKUP_CHUNK_SIZE) {
     const chunk = clientIds.slice(offset, offset + CLIENT_LOOKUP_CHUNK_SIZE);
     const placeholders = chunk.map(() => '?').join(', ');
-    const [rows, trustRows] = await Promise.all([
-      input.tenantMetadata.query<{
-        client_id: string;
-        client_name: string | null;
-        logo_uri: string | null;
-        information_release_consent: unknown;
-      }>(
-        `SELECT client_id, client_name, logo_uri, information_release_consent
-           FROM oauth_clients
-          WHERE tenant_id = ? AND client_id IN (${placeholders})`,
-        [input.tenantId, ...chunk]
-      ),
-      // The same trust /authorize applies (an active policy that skips the consent screen).
-      input.tenantMetadata.query<{ target_id: string }>(
-        `SELECT target_id
-           FROM client_trust_policies
-          WHERE tenant_id = ? AND is_active = 1 AND target_type = 'oidc_client'
-            AND (trusted = 1 OR skip_authorization_consent = 1)
-            AND target_id IN (${placeholders})`,
-        [input.tenantId, ...chunk]
-      ),
-    ]);
-    for (const row of rows) clients.set(row.client_id, row);
-    for (const row of trustRows) trusted.add(row.target_id);
+    const rows = await input.tenantMetadata.query<{
+      client_id: string;
+      client_name: string | null;
+      logo_uri: string | null;
+      information_release_consent: unknown;
+      trust_policy_json?: string | null;
+    }>(
+      `SELECT client_id, client_name, logo_uri, information_release_consent, trust_policy_json
+         FROM oauth_clients
+        WHERE tenant_id = ? AND client_id IN (${placeholders})`,
+      [input.tenantId, ...chunk]
+    );
+    for (const row of rows) {
+      clients.set(row.client_id, row);
+      const policy = parseStoredTrustPolicyObject(row.trust_policy_json);
+      if (
+        policy &&
+        isOn(policy.is_active ?? 1) &&
+        (isOn(policy.trusted) || isOn(policy.skip_authorization_consent))
+      ) {
+        trusted.add(row.client_id);
+      }
+    }
   }
   // A sign-in confirmation asked every time puts every client through the consent screen.
   const confirmEveryTime =
@@ -430,6 +493,10 @@ export async function listOAuthClientConsentsWithClients(input: {
       : null;
     return {
       ...row,
+      granted_at: Number(row.granted_at),
+      expires_at: row.expires_at == null ? null : Number(row.expires_at),
+      consent_version: row.consent_version == null ? null : Number(row.consent_version),
+      release_decided_at: row.release_decided_at == null ? null : Number(row.release_decided_at),
       release_current_basis: automatic?.basis ?? null,
       client_name: client?.client_name ?? null,
       logo_uri: client?.logo_uri ?? null,

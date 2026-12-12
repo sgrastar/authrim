@@ -144,122 +144,163 @@ const LIVE_RUNTIME_D1_SCHEMA_REQUIREMENTS: Array<{
   {
     binding: 'DB',
     label: 'fixed platform metadata and audit schema',
-    tables: ['tenants', 'profile_registry', 'audit_log', 'event_log'],
+    tables: ['tenants', 'core_coordination_state', 'core_audit_events'],
   },
   {
     binding: 'DB_PII',
     label: 'fixed platform PII audit schema',
-    tables: ['audit_log_pii', 'user_anonymization_map', 'pii_log'],
+    tables: ['pii_erasure_tombstones', 'pii_audit_events'],
   },
   {
     binding: 'DB_ADMIN',
     label: 'admin runtime schema',
-    tables: ['admin_users', 'admin_machine_principals', 'field_mapping_sets'],
+    tables: [
+      'admin_agent_grants',
+      'admin_agent_token_families',
+      'admin_audit_log',
+      'admin_config_history',
+      'admin_coordination_state',
+      'admin_credentials',
+      'admin_destinations',
+      'admin_event_outbox',
+      'admin_group_members',
+      'admin_group_role_grants',
+      'admin_groups',
+      'admin_idempotency_records',
+      'admin_invitations',
+      'admin_ip_allowlist',
+      'admin_jobs',
+      'admin_machine_assertion_jti',
+      'admin_machine_credentials',
+      'admin_machine_principals',
+      'admin_notice_channels',
+      'admin_notice_deliveries',
+      'admin_notices',
+      'admin_onboarding_progress',
+      'admin_policies',
+      'admin_relationships',
+      'admin_role_assignments',
+      'admin_roles',
+      'admin_search_projections',
+      'admin_second_factor_recoveries',
+      'admin_sessions',
+      'admin_setup_tokens',
+      'admin_snapshot_boundaries',
+      'admin_user_attributes',
+      'admin_users',
+      'agent_auth_sessions',
+      'agent_baseline_assignments',
+      'agent_bulk_tenant_executions',
+      'agent_execution_plans',
+      'agent_policy_definitions',
+      'agent_policy_versions',
+      'approval_requests',
+      'elevation_grants',
+      'external_database_connections',
+      'federation_saml_runtime_entities',
+      'federation_trust_sources',
+      'field_mapping_sets',
+      'field_mapping_versions',
+      'identity_mapping_reviews',
+      'internal_notification_events',
+      'internal_notification_routes',
+      'log_chunk_record_index',
+      'log_iceberg_governance',
+      'log_iceberg_outbox',
+      'log_iceberg_records',
+      'log_object_catalog',
+      'logging_delivery_events',
+      'logging_message_jobs',
+      'logging_usage_aggregates',
+      'mapped_identifiers',
+      'mapping_profile_versions',
+      'mapping_profiles',
+      'object_catalog',
+      'platform_launchers',
+      'schema_catalog_versions',
+      'schema_catalogs',
+      'secret_key_vault',
+      'settings_documents',
+      'storage_destinations',
+      'tenant_backup_artifacts',
+      'tenant_backup_operation_datasets',
+      'tenant_backup_operations',
+      'tenant_backup_replication_grants',
+      'tenant_database_registry',
+      'tenant_discovery_indexes',
+      'tenant_runtime_registry_snapshots',
+    ],
   },
   {
     binding: 'CONTROL_DB',
     label: 'control-plane schema',
     tables: [
-      'control_environments',
-      'control_operations',
-      'control_operation_steps',
-      'control_desired_resources',
-      'control_observed_resources',
-      'control_migration_release_catalog',
-      'control_operation_release_pins',
-      'control_tenant_database_migration_state',
-      'control_worker_deployment_leases',
-      'control_worker_binding_reconciliations',
-      'control_bootstrap_handoffs',
-      'control_bootstrap_worker_evidence',
-      'control_directory_rewrite_leases',
-      'control_environment_resource_policies',
-      'control_d1_create_budget_reservations',
-      'control_residency_partitions',
-      'control_tenant_shards',
-      'control_shard_capacity',
-      'control_tenant_shard_allocations',
-      'control_read_replication_policies',
-      'control_read_replication_rollouts',
-      'control_lookup_physical_shards',
-      'control_lookup_bucket_assignments',
-      'control_lookup_registry_publications',
-      'control_lookup_bucket_migrations',
-      'control_hmac_rotation_operations',
-      'control_lookup_hmac_key_states',
-      'control_lookup_hmac_key_state_publications',
-      'control_lookup_hmac_rotation_sources',
-      'control_lookup_hmac_rotation_verification_shards',
-      'control_lookup_hmac_candidate_verifications',
-      'control_route_projection_migrations',
-      'control_signing_key_metadata',
-      'control_signing_key_verifications',
-      'control_runtime_registry_publications',
-      'control_runtime_registry_routes',
-      'control_desired_worker_inventory',
-      'control_worker_inventory_change_events',
-      'control_worker_required_data_roles',
-      'control_worker_desired_bindings',
-      'control_worker_observed_bindings',
-      'control_worker_inventory_drift_findings',
-      'control_external_capability_sources',
-      'control_external_capability_bindings',
-      'control_plugin_desired_resources',
-      'control_plugin_dynamic_worker_bindings',
-      'control_plugin_runner_registry_publications',
-      'control_read_replication_rollout_targets',
-      'control_tenant_default_allocations',
       'control_audit_events',
+      'control_backup_boundaries',
+      'control_coordination_state',
+      'control_disaster_recovery_operations',
+      'control_environments',
+      'control_governance_projections',
+      'control_key_states',
+      'control_leases',
+      'control_lookup_bucket_assignments',
+      'control_lookup_shards',
+      'control_migration_release_catalog',
+      'control_operation_targets',
+      'control_operations',
+      'control_registry_publications',
+      'control_release_migration_rollouts',
+      'control_release_migration_targets',
+      'control_residency_partitions',
+      'control_resources',
+      'control_service_bindings',
+      'control_service_inventory',
+      'control_tenant_allocations',
+      'control_tenant_placement_migration_shards',
+      'control_tenant_placement_migrations',
+      'control_tenant_shard_assignments',
+      'control_tenant_shards',
     ],
   },
   {
     binding: 'LOOKUP_DB',
     label: 'lookup-directory schema',
     tables: [
-      'lookup_schema_metadata',
+      'lookup_coordination_state',
       'lookup_identifiers',
       'lookup_tenant_aliases',
-      'lookup_identifier_reservations',
+      'lookup_identifier_claims',
       'lookup_bucket_counters',
       'lookup_discovery_otp_challenges',
-      'lookup_identifier_replacements',
-      'lookup_directory_job_cursors',
-      'lookup_migration_state',
     ],
   },
   {
     binding: 'PLUGIN_RUNNER_DB',
     label: 'plugin-runner schema',
     tables: [
-      'plugin_runner_shard_cursors',
-      'plugin_runner_full_sweep_state',
-      'plugin_runner_hook_policies',
-      'plugin_runner_egress_allowed_hosts',
-      'plugin_runner_circuit_breakers',
-      'plugin_runner_migration_state',
+      'plugin_coordination_state',
+      'plugin_installations',
+      'plugin_releases',
+      'plugin_encrypted_configs',
+      'plugin_notification_routes',
+      'plugin_runtime_limits',
+      'plugin_egress_audit',
     ],
   },
   {
     binding: '__BOOTSTRAP_DEFAULT__',
     label: 'tenant default assignment schema',
-    tables: ['tenants', 'tenant_domain_mappings', 'oauth_clients', 'flows', 'profile_registry'],
+    tables: ['tenants', 'tenant_domains', 'oauth_clients', 'flows', 'core_coordination_state'],
   },
   {
     binding: '__BOOTSTRAP_USERS__',
     label: 'tenant account assignment schema',
-    tables: [
-      'identity_subjects',
-      'identity_accounts',
-      'profiles',
-      'contact_points',
-      'custom_claim_schemas',
-      'user_custom_fields',
-    ],
+    tables: ['identity_subjects', 'identity_accounts', 'contact_points', 'custom_claim_schemas'],
   },
   {
     binding: '__BOOTSTRAP_PII__',
     label: 'tenant PII assignment schema',
-    tables: ['identity_sensitive_values', 'users_pii', 'users_pii_tombstone'],
+    tables: ['account_pii_records', 'pii_erasure_tombstones'],
   },
 ];
 
@@ -1406,12 +1447,16 @@ async function validateLiveControlPlaneBootstrap(
   }
 
   try {
-    const rows = await queryD1Rows<{ state: string }>(
+    const rows = await queryD1Rows<{ bootstrap_handoff_state: string }>(
       controlDb.id,
-      `SELECT state FROM control_bootstrap_handoffs WHERE environment_id = ${sqlString(config.environment.prefix)};`
+      `SELECT bootstrap_handoff_state FROM control_environments WHERE environment_id = ${sqlString(config.environment.prefix)};`
     );
-    if (rows[0]?.state !== 'accepted') {
-      pushDetail(check, 'fail', `bootstrap handoff state: ${rows[0]?.state ?? 'missing'}`);
+    if (rows[0]?.bootstrap_handoff_state !== 'accepted') {
+      pushDetail(
+        check,
+        'fail',
+        `bootstrap handoff state: ${rows[0]?.bootstrap_handoff_state ?? 'missing'}`
+      );
     } else {
       pushDetail(check, 'pass', 'bootstrap handoff state: accepted');
     }
@@ -1474,39 +1519,6 @@ async function validateLiveRuntimeD1Schema(
         check,
         'fail',
         `${requirement.binding} (${database.name}) schema query failed: ${error instanceof Error ? error.message : String(error)}`
-      );
-    }
-  }
-
-  const usersBootstrapBinding = bootstrapBindingForRole(env, 'users');
-  const coreDatabase = lock.d1[usersBootstrapBinding];
-  if (coreDatabase?.id) {
-    try {
-      const foreignKeys = await queryD1Rows<{ table?: string; from?: string; to?: string }>(
-        coreDatabase.id,
-        'PRAGMA foreign_key_list(user_custom_fields);'
-      );
-      const legacyUsersCoreReferences = foreignKeys.filter(
-        (row) => row.table === 'users_core' && row.from === 'user_id'
-      );
-      if (legacyUsersCoreReferences.length > 0) {
-        pushDetail(
-          check,
-          'fail',
-          `${usersBootstrapBinding} (${coreDatabase.name}) user_custom_fields still references legacy users_core(id)`
-        );
-      } else {
-        pushDetail(
-          check,
-          'pass',
-          `${usersBootstrapBinding} (${coreDatabase.name}) user_custom_fields has no legacy users_core FK`
-        );
-      }
-    } catch (error) {
-      pushDetail(
-        check,
-        'fail',
-        `${usersBootstrapBinding} (${coreDatabase.name}) user_custom_fields FK query failed: ${error instanceof Error ? error.message : String(error)}`
       );
     }
   }

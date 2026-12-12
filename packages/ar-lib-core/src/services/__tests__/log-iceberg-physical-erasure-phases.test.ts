@@ -1,7 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { icebergFixture } from './log-iceberg-test-fixture';
+import { encodeIcebergExportBatchMetadata } from '../log-iceberg-export';
+import {
+  encodeLogIcebergRetentionJobConfig,
+  encodeLogIcebergRetentionScopeKey,
+} from '../log-iceberg-retention-scope';
 import { logIcebergDigest } from '../log-iceberg-store';
 import {
+  logIcebergArtifactGovernanceId,
   runLogIcebergPhysicalErasureStep,
   runLogIcebergPhysicalMetadataStep,
   type LogIcebergPhysicalErasurePorts,
@@ -33,12 +39,12 @@ describe('physical removal phases', () => {
     pages = [];
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_subject_erasures(id,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at) VALUES(?,'subject_erasure',?,?,?,?,?,?,?)`
       )
       .run(erasureId, 'tenant-a', tenantKey, 'pii.pii_log', subjectId, 'pending', 1, 1);
     f.db
       .prepare(
-        `INSERT INTO scheduled_task_leases(task_id,lease_token,lease_until,updated_at) VALUES(?,?,?,?)`
+        `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at) VALUES('__platform__','scheduled_task_lease',?,?,?,?)`
       )
       .run(`log_iceberg:${f.config.tableUuid}`, token, Date.now() + 3_600_000, Date.now());
     gc = {
@@ -112,7 +118,7 @@ describe('physical removal phases', () => {
   const ledger = () =>
     f.db
       .prepare(
-        'SELECT path,origin,owner_identity,operation_id,witness_snapshot_id,state FROM log_iceberg_erasure_artifacts ORDER BY path'
+        "SELECT object_path AS path,origin,owner_identity,operation_id,witness_snapshot_id,state FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' ORDER BY object_path"
       )
       .all() as Array<{
       path: string;
@@ -125,11 +131,18 @@ describe('physical removal phases', () => {
   async function artifact(name: string, state = 'found', operation: string | null = null) {
     const path = `${base()}/data/${name}`;
     const digest = await logIcebergDigest(path);
+    const id = logIcebergArtifactGovernanceId(
+      'erasure_artifact',
+      erasureId,
+      f.config.tableUuid,
+      digest
+    );
     f.db
       .prepare(
-        `INSERT INTO log_iceberg_erasure_artifacts(erasure_id,table_uuid,path_digest,path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO log_iceberg_governance(id,governance_kind,parent_id,table_uuid,path_digest,object_path,origin,owner_identity,operation_id,witness_snapshot_id,state,created_at,updated_at) VALUES(?,'erasure_artifact',?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
+        id,
         erasureId,
         f.config.tableUuid,
         digest,
@@ -302,7 +315,7 @@ describe('physical removal phases', () => {
     function batch(id: string, cp: unknown, overrides: Json = {}) {
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_export_batches(id,storage_generation,tenant_id,tenant_key,source_dataset,record_ids_json,checkpoint_json,state,last_error_code,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)`
+          `INSERT INTO log_object_catalog(id,object_kind,storage_generation,tenant_id,tenant_key,source_dataset,status,last_error_code,metadata_json,created_at,updated_at) VALUES(?,'iceberg_batch',?,?,?,?,?,?,?,?,?)`
         )
         .run(
           id,
@@ -310,10 +323,13 @@ describe('physical removal phases', () => {
           'tenant-a',
           (overrides.tenantKey as string) ?? tenantKey,
           (overrides.sourceDataset as string) ?? 'pii.pii_log',
-          '[]',
-          cp === null ? null : JSON.stringify(cp),
           (overrides.state as string) ?? 'selected',
           (overrides.code as string) ?? `log_iceberg_erasure_${erasureId}`,
+          encodeIcebergExportBatchMetadata({
+            record_ids_json: '[]',
+            checkpoint_json: cp === null ? null : JSON.stringify(cp),
+            receipt_json: null,
+          }),
           1,
           1
         );
@@ -463,10 +479,20 @@ describe('physical removal phases', () => {
         cases.push([`missing ${key}`, missing]);
       }
       for (const [name, cp] of cases) {
-        f.db.exec('DELETE FROM log_iceberg_export_batches');
+        f.db.exec("DELETE FROM log_object_catalog WHERE object_kind='iceberg_batch'");
         batch('batch-1', cp === 'null' ? 'null' : cp);
         if (cp === 'null')
-          f.db.prepare(`UPDATE log_iceberg_export_batches SET checkpoint_json='null'`).run();
+          f.db
+            .prepare(
+              `UPDATE log_object_catalog SET metadata_json=? WHERE object_kind='iceberg_batch'`
+            )
+            .run(
+              encodeIcebergExportBatchMetadata({
+                record_ids_json: '[]',
+                checkpoint_json: 'null',
+                receipt_json: null,
+              })
+            );
         await expect(step('owned'), name).rejects.toThrow(CHECKPOINT_INVALID);
       }
       expect(ledger()).toEqual([]);
@@ -586,7 +612,9 @@ describe('physical removal phases', () => {
   function stateOfRow(digest: string) {
     return (
       f.db
-        .prepare('SELECT state FROM log_iceberg_erasure_artifacts WHERE path_digest=?')
+        .prepare(
+          "SELECT state FROM log_iceberg_governance WHERE governance_kind='erasure_artifact' AND path_digest=?"
+        )
         .get(digest) as { state: string }
     ).state;
   }
@@ -815,27 +843,53 @@ describe('physical removal phases', () => {
     async function metadataStep(state: Json) {
       const path = `${base()}/data/metadata-job.parquet`;
       const digest = await logIcebergDigest(path);
+      const artifactRowId = logIcebergArtifactGovernanceId(
+        'retention_artifact',
+        metadataId,
+        f.config.tableUuid,
+        digest
+      );
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_retention_jobs(id,table_uuid,storage_generation,tenant_id,tenant_key,source_dataset,cutoff,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`
+          `INSERT INTO admin_jobs(id,tenant_id,tenant_key,job_type,status,scope_key,config,steps_json,purge_state,created_at,updated_at) VALUES(?,?,?,'log_iceberg_retention',?,?,?,'[]','none',?,?) ON CONFLICT(id) DO NOTHING`
         )
         .run(
           metadataId,
-          f.config.tableUuid,
-          'g',
           '__environment__',
           '__environment__',
-          'system.snapshot_gc',
-          cutoff,
           'sweeping',
+          encodeLogIcebergRetentionScopeKey({
+            tableUuid: f.config.tableUuid,
+            storageGeneration: 'g',
+            tenantKey: '__environment__',
+            sourceDataset: 'system.snapshot_gc',
+          }),
+          encodeLogIcebergRetentionJobConfig({
+            table_uuid: f.config.tableUuid,
+            storage_generation: 'g',
+            source_dataset: 'system.snapshot_gc',
+            cutoff,
+            snapshot_id: null,
+          }),
           1,
           1
         );
       f.db
         .prepare(
-          `INSERT INTO log_iceberg_retention_artifacts(retention_id,table_uuid,path_digest,path,origin,witness_snapshot_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING`
+          `INSERT INTO log_iceberg_governance(id,governance_kind,parent_id,table_uuid,path_digest,object_path,origin,witness_snapshot_id,state,created_at,updated_at) VALUES(?,'retention_artifact',?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING`
         )
-        .run(metadataId, f.config.tableUuid, digest, path, 'committed', '1', 'found', 1, 1);
+        .run(
+          artifactRowId,
+          metadataId,
+          f.config.tableUuid,
+          digest,
+          path,
+          'committed',
+          '1',
+          'found',
+          1,
+          1
+        );
       const result = await runLogIcebergPhysicalMetadataStep(
         f.config,
         gc,

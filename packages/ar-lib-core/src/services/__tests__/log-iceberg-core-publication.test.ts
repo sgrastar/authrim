@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readRenderedMigrationSql,
+} from '../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { TenantBackupMutationAdmission } from '../tenant-portability/mutation-admission';
@@ -68,13 +71,10 @@ async function fixture(mode: 'pipeline' | 'scheduled', actualControl = false, sa
   };
   const controlDb = new DatabaseSync(':memory:');
   close.push(() => controlDb.close());
-  for (const file of ['001_0_5_0_control_baseline.sql'])
-    controlDb.exec(
-      readRenderedMigrationSql(
-        new URL(`../../../../../migrations/control/d1/`, import.meta.url),
-        `${file}`
-      )
-    );
+  for (const ddl of readCurrentStreamSql(
+    new URL(`../../../../../migrations/control/d1/`, import.meta.url)
+  ))
+    controlDb.exec(ddl);
   const admission = new TenantBackupMutationAdmission(
     {
       async queryOne<T>(sql: string, params: unknown[] = []) {
@@ -262,7 +262,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       control.acquireEnvironmentBackupMutationPermit = async (input) => {
         const result = await acquire(input);
         const source = f.core.db
-          .prepare('SELECT source_token FROM log_iceberg_core_publications')
+          .prepare('SELECT iceberg_source_token AS source_token FROM core_audit_events')
           .get();
         if (
           !lost &&
@@ -280,7 +280,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.controlDb
           .prepare(
-            'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(2);
@@ -289,7 +289,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.controlDb
           .prepare(
-            'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(0);
@@ -318,13 +318,14 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(authority).toHaveBeenCalledOnce();
         expect(f.put).not.toHaveBeenCalled();
         expect(
-          f.core.db.prepare('SELECT body_prepared FROM log_iceberg_core_publications').get()
-            ?.body_prepared
+          f.core.db
+            .prepare('SELECT iceberg_body_prepared AS body_prepared FROM core_audit_events')
+            .get()?.body_prepared
         ).toBe(0);
         expect(
           f.controlDb
             .prepare(
-              'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(2);
@@ -344,7 +345,9 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       };
       vi.spyOn(f.port, 'prepareCorePublication').mockImplementationOnce(async (input) => {
         const permits = f.controlDb
-          .prepare('SELECT id,scope FROM tenant_backup_mutation_permits WHERE completed_at IS NULL')
+          .prepare(
+            "SELECT resource_id AS id,scope FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
+          )
           .all();
         expect(permits).toHaveLength(2);
         expect(permits.map((row) => row.scope).sort()).toEqual(['environment', 'tenant']);
@@ -364,13 +367,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.controlDb
           .prepare(
-            'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(0);
       expect(await f.admission.hold(boundary.tenantId, boundary.id, Date.now())).not.toBeNull();
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('published');
     });
     it.each(['before', 'after'] as const)(
@@ -403,7 +406,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         if (lost === 'before') {
           expect(await f.admission.hold(boundary.tenantId, boundary.id, Date.now())).toBeNull();
           expect(
-            f.db.prepare('SELECT finalized FROM log_iceberg_publications').get()?.finalized
+            f.db
+              .prepare(
+                "SELECT finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+              )
+              .get()?.finalized
           ).toBe(0);
           await f.port.reconcileCorePublications();
         } else {
@@ -412,14 +419,16 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(
           f.controlDb
             .prepare(
-              'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(0);
         expect(
           f.db
             .prepare(
-              `SELECT COUNT(*) AS n FROM ${mode === 'pipeline' ? 'log_iceberg_outbox' : 'log_iceberg_event_receipts'}`
+              mode === 'pipeline'
+                ? 'SELECT COUNT(*) AS n FROM log_iceberg_outbox'
+                : "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'"
             )
             .get()?.n
         ).toBe(1);
@@ -427,7 +436,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(
           f.controlDb
             .prepare(
-              "SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE scope='environment' AND completed_at IS NOT NULL"
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND scope='environment' AND completed_at IS NOT NULL"
             )
             .get()?.n
         ).toBeGreaterThanOrEqual(2);
@@ -451,12 +460,12 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         );
         await f.port.reconcileCorePublications();
         expect(
-          f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+          f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
         ).toBe('aborted');
         expect(
           f.controlDb
             .prepare(
-              'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(0);
@@ -484,7 +493,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         const result = await execute(sql, params);
         if (
           !blocked &&
-          sql.startsWith('UPDATE log_iceberg_core_publications SET admission_completed_at=')
+          sql.startsWith('UPDATE core_audit_events SET iceberg_admission_completed_at=')
         ) {
           blocked = true;
           entered();
@@ -515,7 +524,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(
           f.controlDb
             .prepare(
-              "SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE scope='environment' AND completed_at IS NULL"
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND scope='environment' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(1);
@@ -536,7 +545,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(
         f.controlDb
           .prepare(
-            "SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE scope='environment' AND completed_at IS NULL"
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND scope='environment' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(1);
@@ -555,12 +564,12 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       );
       await f.port.reconcileCorePublications();
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('aborted');
       expect(
         f.controlDb
           .prepare(
-            'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(0);
@@ -576,20 +585,20 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         now: Date.now(),
       });
       await expect(f.prepare()).rejects.toThrow('backup_mutation_unavailable');
-      expect(
-        f.core.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_core_publications').get()?.n
-      ).toBe(0);
+      expect(f.core.db.prepare('SELECT COUNT(*) AS n FROM core_audit_events').get()?.n).toBe(0);
       expect(f.put).not.toHaveBeenCalled();
     });
     it('keeps its durable permit while a backup drains and closes it only after source publication', async () => {
       const f = await fixture(mode, true),
         prepared = await f.prepare();
       const source = f.core.db
-        .prepare('SELECT source_token FROM log_iceberg_core_publications')
+        .prepare('SELECT iceberg_source_token AS source_token FROM core_audit_events')
         .get();
       expect(
         f.controlDb
-          .prepare('SELECT completed_at FROM tenant_backup_mutation_permits WHERE id=?')
+          .prepare(
+            "SELECT completed_at FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND resource_id=?"
+          )
           .get(String(source?.source_token))?.completed_at
       ).toBeNull();
       const boundary = {
@@ -605,7 +614,9 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       await prepared.dispatch();
       expect(
         typeof f.controlDb
-          .prepare('SELECT completed_at FROM tenant_backup_mutation_permits WHERE id=?')
+          .prepare(
+            "SELECT completed_at FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND resource_id=?"
+          )
           .get(String(source?.source_token))?.completed_at
       ).toBe('number');
       expect(await f.admission.hold(boundary.tenantId, boundary.id, Date.now())).not.toBeNull();
@@ -621,11 +632,16 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       });
       await expect(f.prepare()).rejects.toThrow('log_core_publication_admission_expired');
       expect(f.put).not.toHaveBeenCalled();
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_record_parts').get()?.n).toBe(0);
+      expect(
+        f.db
+          .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+          .get()?.n
+      ).toBe(0);
       expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_outbox').get()?.n).toBe(0);
       expect(
-        f.core.db.prepare('SELECT body_prepared FROM log_iceberg_core_publications').get()
-          ?.body_prepared
+        f.core.db
+          .prepare('SELECT iceberg_body_prepared AS body_prepared FROM core_audit_events')
+          .get()?.body_prepared
       ).toBe(0);
     });
     it('aborts an expired admission before release and rejects late batches even after Control tombstone cleanup', async () => {
@@ -640,16 +656,18 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(f.core.db.prepare('SELECT value FROM business_state').get()?.value).toBe(0);
       await f.port.reconcileCorePublications();
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('aborted');
       expect(
         f.controlDb
           .prepare(
-            'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+            "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
           )
           .get()?.n
       ).toBe(0);
-      f.controlDb.exec('DELETE FROM tenant_backup_mutation_permits');
+      f.controlDb.exec(
+        "DELETE FROM control_backup_boundaries WHERE boundary_kind='mutation_permit'"
+      );
       await expect(
         f.core.adapter.batch(prepared.wrapBusinessBatch([f.business], f.predicate))
       ).rejects.toThrow();
@@ -680,7 +698,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         expect(
           f.controlDb
             .prepare(
-              'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(strict ? 2 : 1);
@@ -695,19 +713,27 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         };
         await expect(prepared.dispatch()).rejects.toThrow('lost complete ACK');
         expect(
-          f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+          f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
         ).toBe('published');
         expect(
-          f.db.prepare('SELECT finalized FROM log_iceberg_publications').get()?.finalized
+          f.db
+            .prepare(
+              "SELECT finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+            )
+            .get()?.finalized
         ).toBe(0);
         await f.port.reconcileCorePublications();
         expect(
-          f.db.prepare('SELECT finalized FROM log_iceberg_publications').get()?.finalized
+          f.db
+            .prepare(
+              "SELECT finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+            )
+            .get()?.finalized
         ).toBe(1);
         expect(
           f.controlDb
             .prepare(
-              'SELECT COUNT(*) AS n FROM tenant_backup_mutation_permits WHERE completed_at IS NULL'
+              "SELECT COUNT(*) AS n FROM control_backup_boundaries WHERE boundary_kind='mutation_permit' AND completed_at IS NULL"
             )
             .get()?.n
         ).toBe(0);
@@ -722,14 +748,20 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       );
       expect(f.send).not.toHaveBeenCalled();
       expect(
-        f.core.db.prepare('SELECT state,body_prepared FROM log_iceberg_core_publications').get()
+        f.core.db
+          .prepare(
+            'SELECT iceberg_state AS state,iceberg_body_prepared AS body_prepared FROM core_audit_events'
+          )
+          .get()
       ).toMatchObject({ state: 'prepared', body_prepared: 1 });
       expect(
-        JSON.stringify(f.core.db.prepare('SELECT * FROM log_iceberg_core_publications').all())
+        JSON.stringify(f.core.db.prepare('SELECT * FROM core_audit_events').all())
       ).not.toContain('private detail');
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(
-        mode === 'scheduled' ? 1 : 0
-      );
+      expect(
+        f.db
+          .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+          .get()?.n
+      ).toBe(mode === 'scheduled' ? 1 : 0);
       expect(f.put).toHaveBeenCalledTimes(mode === 'pipeline' ? 1 : 0);
       await f.core.adapter.batch(prepared.wrapBusinessBatch([f.business], f.predicate));
       expect(await f.visible()).toEqual([]);
@@ -745,11 +777,15 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       expect(await f.visible()).toHaveLength(mode === 'scheduled' ? 1 : 0);
       expect(f.send).toHaveBeenCalledTimes(mode === 'pipeline' ? 1 : 0);
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('published');
-      expect(f.db.prepare('SELECT finalized FROM log_iceberg_publications').get()?.finalized).toBe(
-        1
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.finalized
+      ).toBe(1);
     });
     it('does not publish a CAS0 or rolled-back business mutation', async () => {
       const f = await fixture(mode),
@@ -758,9 +794,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         prepared.wrapBusinessBatch([{ sql: 'SELECT 1', params: [] }], f.predicate)
       );
       await prepared.dispatch();
-      expect(f.db.prepare('SELECT state FROM log_iceberg_publications').get()?.state).toBe(
-        'prepared'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.state
+      ).toBe('prepared');
       expect(f.send).not.toHaveBeenCalled();
       await expect(
         f.core.adapter.batch(
@@ -775,7 +815,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       ).rejects.toThrow();
       expect(f.core.db.prepare('SELECT value FROM business_state').get()?.value).toBe(0);
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('prepared');
       expect(await f.visible()).toEqual([]);
     });
@@ -787,13 +827,17 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         { published: 0, aborted: 1, retained: 0 }
       );
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('aborted');
       await expect(
         f.core.adapter.batch(prepared.wrapBusinessBatch([f.business], f.predicate))
       ).rejects.toThrow();
       expect(f.core.db.prepare('SELECT value FROM business_state').get()?.value).toBe(0);
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+      expect(
+        f.db
+          .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+          .get()?.n
+      ).toBe(0);
       expect(f.send).not.toHaveBeenCalled();
       if (mode === 'pipeline') {
         expect(f.objects.get(key)?.text).toBe('');
@@ -813,7 +857,11 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         { published: 0, aborted: 0, retained: 1 }
       );
       expect(
-        f.db.prepare('SELECT state,finalized FROM log_iceberg_publications').get()
+        f.db
+          .prepare(
+            "SELECT status AS state,finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()
       ).toMatchObject({ state: 'prepared', finalized: 0 });
       expect(await filterPublishedCoreLogRecords(f.adapter, 'tenant-a', [prepared.record])).toEqual(
         []
@@ -824,14 +872,18 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       const f = await fixture(mode),
         first = await f.prepare(),
         original = [...f.objects.values()][0]?.text;
-      const head = f.db.prepare('SELECT header_json FROM log_iceberg_records').get()?.header_json;
+      const head = f.db
+        .prepare("SELECT header_json FROM log_iceberg_records WHERE record_kind='record'")
+        .get()?.header_json;
       const again = await f.prepare();
       expect(again.publicationId).toBe(first.publicationId);
       if (mode === 'pipeline') expect([...f.objects.values()][0]?.text).toBe(original);
       else
-        expect(f.db.prepare('SELECT header_json FROM log_iceberg_records').get()?.header_json).toBe(
-          head
-        );
+        expect(
+          f.db
+            .prepare("SELECT header_json FROM log_iceberg_records WHERE record_kind='record'")
+            .get()?.header_json
+        ).toBe(head);
       await expect(f.prepare('audit-1', 'changed detail')).rejects.toThrow();
       expect(f.send).not.toHaveBeenCalled();
     });
@@ -841,7 +893,7 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         originalExecute = f.core.adapter.execute.bind(f.core.adapter);
       let crash = true;
       f.core.adapter.execute = async (sql, params) => {
-        if (crash && sql.includes('SET body_prepared=1')) {
+        if (crash && sql.includes('SET iceberg_body_prepared=1')) {
           crash = false;
           throw new Error('crash before body-ready ACK');
         }
@@ -849,33 +901,42 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       };
       await expect(f.prepare()).rejects.toThrow('crash before body-ready ACK');
       expect(
-        f.core.db.prepare('SELECT body_prepared FROM log_iceberg_core_publications').get()
-          ?.body_prepared
+        f.core.db
+          .prepare('SELECT iceberg_body_prepared AS body_prepared FROM core_audit_events')
+          .get()?.body_prepared
       ).toBe(0);
       const first =
         mode === 'pipeline'
           ? [...f.objects.values()][0]?.text
-          : f.db.prepare('SELECT header_json FROM log_iceberg_records').get()?.header_json;
+          : f.db
+              .prepare("SELECT header_json FROM log_iceberg_records WHERE record_kind='record'")
+              .get()?.header_json;
       expect(await f.visible()).toEqual([]);
       const prepared = await f.prepare();
       const after =
         mode === 'pipeline'
           ? [...f.objects.values()][0]?.text
-          : f.db.prepare('SELECT header_json FROM log_iceberg_records').get()?.header_json;
+          : f.db
+              .prepare("SELECT header_json FROM log_iceberg_records WHERE record_kind='record'")
+              .get()?.header_json;
       expect(after).toBe(first);
       await f.core.adapter.batch(prepared.wrapBusinessBatch([f.business], f.predicate));
       await prepared.dispatch();
-      expect(f.db.prepare('SELECT state FROM log_iceberg_publications').get()?.state).toBe(
-        'published'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.state
+      ).toBe('published');
     });
     it('creates an aborted source tombstone before deleting an orphan whose source row disappeared', async () => {
       const f = await fixture(mode),
         prepared = await f.prepare();
-      f.core.db.exec('DELETE FROM log_iceberg_core_publications');
+      f.core.db.exec('DELETE FROM core_audit_events');
       await f.port.reconcileCorePublications({ orphanBefore: Date.now() + 100000 });
       expect(
-        f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+        f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
       ).toBe('aborted');
       await expect(
         f.core.adapter.batch(prepared.wrapBusinessBatch([f.business], f.predicate))
@@ -890,20 +951,30 @@ for (const mode of ['scheduled', 'pipeline'] as const)
       if (!originalResolve) throw new Error('missing fixture resolver');
       f.resolver.mockImplementation(async (source) => {
         const core = await originalResolve(source);
-        f.db.exec('UPDATE scheduled_task_leases SET lease_until=0');
+        f.db.exec(
+          "UPDATE admin_coordination_state SET lease_expires_at=0 WHERE namespace='scheduled_task_lease'"
+        );
         return core;
       });
       await expect(prepared.dispatch()).rejects.toThrow('log_iceberg_stale_fence');
-      expect(f.db.prepare('SELECT state FROM log_iceberg_publications').get()?.state).toBe(
-        'prepared'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.state
+      ).toBe('prepared');
       expect(f.send).not.toHaveBeenCalled();
       expect(await f.visible()).toEqual([]);
       f.resolver.mockImplementation(originalResolve);
       await prepared.dispatch();
-      expect(f.db.prepare('SELECT state FROM log_iceberg_publications').get()?.state).toBe(
-        'published'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.state
+      ).toBe('published');
     });
     it.each([false, true])(
       'retains physical prepared data during an active DR capture after installing the abort fence (strict=%s)',
@@ -912,25 +983,41 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         await f.prepare();
         f.db
           .prepare(
-            "INSERT INTO tenant_backup_snapshots(id,tenant_id,tenant_key,state) VALUES('snapshot','tenant-a','key-a','capturing')"
+            `INSERT INTO core_snapshot_boundaries (
+               boundary_id, tenant_id, boundary_kind, state, boundary_clock,
+               tenant_key, metadata_json, fencing_token, created_at, updated_at
+             ) VALUES ('snapshot', 'tenant-a', 'backup_snapshot', 'capturing', 100, 'key-a', '{}', 0, 100, 100)`
           )
           .run();
         await f.port.reconcileCorePublications({ orphanBefore: Date.now() + 100000 });
         expect(
-          f.db.prepare('SELECT state,finalized FROM log_iceberg_publications').get()
+          f.db
+            .prepare(
+              "SELECT status AS state,finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+            )
+            .get()
         ).toMatchObject({ state: 'aborted', finalized: 0 });
         expect(
-          f.core.db.prepare('SELECT state FROM log_iceberg_core_publications').get()?.state
+          f.core.db.prepare('SELECT iceberg_state AS state FROM core_audit_events').get()?.state
         ).toBe('aborted');
         if (mode === 'pipeline') expect([...f.objects.values()][0]?.text.length).toBeGreaterThan(0);
-        else expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+        else
+          expect(
+            f.db
+              .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'")
+              .get()?.n
+          ).toBe(1);
         expect(await f.visible()).toEqual([]);
         f.db.exec(
-          "UPDATE tenant_backup_snapshots SET state='sealed'; UPDATE log_iceberg_publications SET next_attempt_at=0"
+          "UPDATE core_snapshot_boundaries SET state='sealed' WHERE boundary_kind='backup_snapshot'; UPDATE log_object_catalog SET next_attempt_at=0 WHERE object_kind='iceberg_publication'"
         );
         await f.port.reconcileCorePublications({ orphanBefore: Date.now() + 100000 });
         expect(
-          f.db.prepare('SELECT finalized FROM log_iceberg_publications').get()?.finalized
+          f.db
+            .prepare(
+              "SELECT finalized FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+            )
+            .get()?.finalized
         ).toBe(1);
       }
     );
@@ -957,7 +1044,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
         records: [record],
       });
       await expect(f.prepare()).rejects.toThrow('log_core_publication_admin_missing');
-      expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_publications').get()?.n).toBe(0);
+      expect(
+        f.db
+          .prepare(
+            "SELECT COUNT(*) AS n FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.n
+      ).toBe(0);
       expect(await filterPublishedCoreLogRecords(f.adapter, 'tenant-a', [record])).toEqual([
         record,
       ]);
@@ -972,9 +1065,13 @@ for (const mode of ['scheduled', 'pipeline'] as const)
           records: [prepared.record],
         })
       ).rejects.toThrow();
-      expect(f.db.prepare('SELECT state FROM log_iceberg_publications').get()?.state).toBe(
-        'prepared'
-      );
+      expect(
+        f.db
+          .prepare(
+            "SELECT status AS state FROM log_object_catalog WHERE object_kind='iceberg_publication'"
+          )
+          .get()?.state
+      ).toBe('prepared');
       expect(f.send).not.toHaveBeenCalled();
     });
   });
@@ -989,7 +1086,10 @@ describe('Core preparation export visibility', () => {
     await prepared.dispatch();
     expect(await exportLogIcebergBatch(f.config, f.ports)).toMatchObject({ moved: 1 });
     expect(f.store.objects.size).toBeGreaterThan(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
   });
 });
 

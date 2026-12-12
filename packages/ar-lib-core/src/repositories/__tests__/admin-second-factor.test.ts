@@ -1,8 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter } from '../../db/adapter';
-import { renderPortableMigrationSql } from '../../migrations/sql-portability';
 import { AdminPasskeyRepository } from '../admin/admin-passkey';
 import { AdminSessionRepository } from '../admin/admin-session';
 import {
@@ -12,23 +10,8 @@ import {
 } from '../admin/admin-second-factor';
 import { sqliteAdapter } from './sqlite-core-schema';
 
-const ADMIN_MIGRATIONS = new URL('../../../../../migrations/admin/d1/', import.meta.url);
-
 function adminSchema(): { db: DatabaseSync; adapter: DatabaseAdapter } {
-  const fixture = sqliteAdapter('admin');
-  for (const file of [
-    '003_admin_session_passkey_evidence.sql',
-    '004_admin_second_factors.sql',
-    '005_admin_second_factor_recoveries.sql',
-    '010_keyring_second_factor_recoveries.sql',
-    '011_admin_second_factor_reenroll_window.sql',
-    '027_admin_totp_second_factor.sql',
-  ]) {
-    fixture.db.exec(
-      renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-    );
-  }
-  return fixture;
+  return sqliteAdapter('admin');
 }
 
 function addAdmin(db: DatabaseSync, id: string, createdAt = Date.now()): void {
@@ -94,7 +77,7 @@ describe('AdminSecondFactorRepository in the real admin schema', () => {
     ).toBe(true);
   });
 
-  it('aborts a raw insert of the same credential into the other table, rolling back its batch', async () => {
+  it('aborts a raw insert of the same credential across factor roles, rolling back its batch', async () => {
     await repo.insertWebAuthn(key('cred-factor'), { firstOnly: false });
     await expect(
       adapter.batch([
@@ -103,27 +86,33 @@ describe('AdminSecondFactorRepository in the real admin schema', () => {
                 VALUES ('admin-invited', 'default', 'invited@example.com', 1, 1)`,
         },
         {
-          sql: `INSERT INTO admin_passkeys (id, admin_user_id, credential_id, public_key, created_at)
-                VALUES ('pk-1', 'admin-invited', 'cred-factor', 'cGs=', 1)`,
+          sql: `INSERT INTO admin_credentials (
+                  id, tenant_id, admin_user_id, factor_role, status,
+                  credential_id, public_key, created_at, updated_at
+                ) VALUES ('pk-1', 'default', 'admin-invited', 'primary_passkey', 'active', 'cred-factor', 'cGs=', 1, 1)`,
         },
       ])
-    ).rejects.toThrow('second factor');
+    ).rejects.toThrow(/UNIQUE constraint failed/u);
     expect(
       db.prepare("SELECT id FROM admin_users WHERE id = 'admin-invited'").get()
     ).toBeUndefined();
 
     db.prepare(
-      `INSERT INTO admin_passkeys (id, admin_user_id, credential_id, public_key, created_at)
-       VALUES ('pk-2', 'admin-1', 'cred-login', 'cGs=', 1)`
+      `INSERT INTO admin_credentials (
+         id, tenant_id, admin_user_id, factor_role, status,
+         credential_id, public_key, created_at, updated_at
+       ) VALUES ('pk-2', 'default', 'admin-1', 'primary_passkey', 'active', 'cred-login', 'cGs=', 1, 1)`
     ).run();
     expect(() =>
       db
         .prepare(
-          `INSERT INTO admin_second_factors (id, admin_user_id, kind, credential_id, created_at)
-           VALUES ('sf-x', 'admin-1', 'webauthn_credential', 'cred-login', 1)`
+          `INSERT INTO admin_credentials (
+             id, tenant_id, admin_user_id, factor_role, status,
+             credential_id, public_key, created_at, updated_at
+           ) VALUES ('sf-x', 'default', 'admin-1', 'second_factor_webauthn', 'active', 'cred-login', 'cGs=', 1, 1)`
         )
         .run()
-    ).toThrow('admin passkey');
+    ).toThrow(/UNIQUE constraint failed/u);
   });
 
   it('adds more factors outside first enrollment', async () => {
@@ -604,25 +593,20 @@ describe('AdminSecondFactorRepository in the real admin schema', () => {
     expect(await repo.getEnrollmentGraceEndsAt('missing')).toBeNull();
   });
 
-  it('gives accounts that existed at the migration a window from the migration', () => {
+  it('uses an explicit second_factor_grace_started_at window start when present', async () => {
     const row = db
       .prepare('SELECT second_factor_grace_started_at AS started FROM admin_users WHERE id = ?')
       .get('admin-1') as { started: number | null } | undefined;
-    // admin-1 was inserted after the migration ran, so it has no migration start of its own.
     expect(row?.started ?? null).toBeNull();
 
-    const fresh = sqliteAdapter('admin');
-    addAdmin(fresh.db, 'existing', 1_000);
-    const before = Date.now();
-    for (const file of ['003_admin_session_passkey_evidence.sql', '004_admin_second_factors.sql']) {
-      fresh.db.exec(
-        renderPortableMigrationSql(readMigrationSource(ADMIN_MIGRATIONS, file), 'sqlite')
-      );
-    }
-    const migrated = fresh.db
-      .prepare('SELECT second_factor_grace_started_at AS started FROM admin_users WHERE id = ?')
-      .get('existing') as { started: number };
-    expect(migrated.started).toBeGreaterThanOrEqual(Math.floor(before / 1000) * 1000);
+    addAdmin(db, 'existing', 1_000);
+    db.prepare('UPDATE admin_users SET second_factor_grace_started_at = ? WHERE id = ?').run(
+      50_000,
+      'existing'
+    );
+    expect(await repo.getEnrollmentGraceEndsAt('existing')).toBe(
+      50_000 + ADMIN_SECOND_FACTOR_ENROLLMENT_GRACE_MS
+    );
   });
 });
 

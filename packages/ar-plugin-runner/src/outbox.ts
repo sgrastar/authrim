@@ -9,17 +9,42 @@ const SAFE_ERROR = /^[a-z][a-z0-9_:-]{0,127}$/u;
 const LEASE_SECONDS = 60;
 const SUCCEEDED_RETENTION_SECONDS = 7 * 24 * 60 * 60;
 const DEAD_LETTER_RETENTION_SECONDS = 90 * 24 * 60 * 60;
+const SAFE_PROVIDER_JSON_CHARS =
+  'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-",[] ';
+
+function intentActiveProviderColumnEquals(intentAlias: string, columnSql: string): string {
+  const ids = `${intentAlias}.provider_installation_ids_json`;
+  const idx = `${intentAlias}.active_provider_index`;
+  const prefix = `RTRIM(REPLACE(',' || SUBSTR(${ids}, 2, LENGTH(${ids}) - 2) || ',', ',"' || ${columnSql} || '",', '#,'), '${SAFE_PROVIDER_JSON_CHARS}')`;
+  return `(${columnSql} IS NOT NULL
+    AND LENGTH(${ids}) >= 4
+    AND SUBSTR(${ids}, 1, 1) = '['
+    AND SUBSTR(${ids}, LENGTH(${ids}), 1) = ']'
+    AND RTRIM(${ids}, '${SAFE_PROVIDER_JSON_CHARS}') = ''
+    AND ${prefix} LIKE '%#'
+    AND LENGTH(${prefix}) - LENGTH(REPLACE(${prefix}, ',', '')) = ${idx})`;
+}
+
+function intentActiveProviderParamEquals(intentAlias: string): string {
+  return `EXISTS (
+    SELECT 1
+      FROM (SELECT CAST(? AS TEXT) AS target) AS target_arg
+     WHERE ${intentActiveProviderColumnEquals(intentAlias, 'target_arg.target')}
+  )`;
+}
 
 interface PluginHookOutboxRow {
   outbox_id: string;
   tenant_id: string;
-  plugin_installation_id: string;
+  plugin_installation_id: string | null;
   capability: string;
   event_type: string;
   event_version: number | string;
-  idempotency_key: string;
+  idempotency_key?: string;
   payload_json: string;
-  payload_class: string;
+  payload_class?: string;
+  metadata_json?: string | null;
+  operation_id?: string | null;
   status: string;
   attempt_no: number | string;
   claim_owner: string | null;
@@ -27,9 +52,85 @@ interface PluginHookOutboxRow {
   lease_until: number | string | null;
   next_attempt_at: number | string | null;
   intent_state?: string | null;
+  intent_provider_installation_ids_json?: string | null;
+  intent_active_provider_index?: number | string | null;
   intent_active_provider?: string | null;
   provider_started_at?: number | string | null;
   created_at: number | string;
+}
+
+function resolveOutboxMeta(row: PluginHookOutboxRow): {
+  idempotencyKey: string | null;
+  payloadClass: string | null;
+} {
+  let parsedIdempotencyKey: string | null = null;
+  let parsedPayloadClass: string | null = null;
+  if (typeof row.metadata_json === 'string') {
+    try {
+      const parsed = JSON.parse(row.metadata_json) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const record = parsed as Record<string, unknown>;
+        if (typeof record.idempotency_key === 'string') {
+          parsedIdempotencyKey = record.idempotency_key;
+        }
+        if (typeof record.payload_class === 'string') {
+          parsedPayloadClass = record.payload_class;
+        }
+      }
+    } catch {
+      parsedIdempotencyKey = null;
+      parsedPayloadClass = null;
+    }
+  }
+  return {
+    idempotencyKey:
+      row.idempotency_key !== undefined
+        ? typeof row.idempotency_key === 'string'
+          ? row.idempotency_key
+          : null
+        : parsedIdempotencyKey,
+    payloadClass:
+      row.payload_class !== undefined
+        ? typeof row.payload_class === 'string'
+          ? row.payload_class
+          : null
+        : parsedPayloadClass,
+  };
+}
+
+function resolveIntentActiveProvider(row: PluginHookOutboxRow): string | null {
+  if (row.intent_active_provider !== undefined) {
+    return row.intent_active_provider;
+  }
+  if (
+    typeof row.intent_provider_installation_ids_json !== 'string' ||
+    row.intent_active_provider_index === null ||
+    row.intent_active_provider_index === undefined
+  ) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.intent_provider_installation_ids_json);
+  } catch {
+    return null;
+  }
+  const index =
+    typeof row.intent_active_provider_index === 'number'
+      ? row.intent_active_provider_index
+      : Number(row.intent_active_provider_index);
+  if (
+    !Array.isArray(parsed) ||
+    parsed.length < 1 ||
+    parsed.length > 8 ||
+    !Number.isSafeInteger(index) ||
+    index < 0 ||
+    index >= parsed.length
+  ) {
+    return null;
+  }
+  const provider = parsed[index];
+  return typeof provider === 'string' && SAFE_ID.test(provider) ? provider : null;
 }
 
 interface NotificationProviderStateRow {
@@ -138,14 +239,17 @@ function referencePayload(value: string, row: PluginHookOutboxRow): PluginHookRe
 }
 
 function decodeClaim(row: PluginHookOutboxRow): ClaimedPluginHook {
+  const meta = resolveOutboxMeta(row);
   if (
     !SAFE_ID.test(row.outbox_id) ||
     !SAFE_ID.test(row.tenant_id) ||
+    !row.plugin_installation_id ||
     !SAFE_ID.test(row.plugin_installation_id) ||
     !SAFE_CAPABILITY.test(row.capability) ||
     !SAFE_CAPABILITY.test(row.event_type) ||
-    !SAFE_IDEMPOTENCY_KEY.test(row.idempotency_key) ||
-    row.payload_class !== 'reference_v1' ||
+    !meta.idempotencyKey ||
+    !SAFE_IDEMPOTENCY_KEY.test(meta.idempotencyKey) ||
+    meta.payloadClass !== 'reference_v1' ||
     row.status !== 'locked' ||
     !row.claim_owner ||
     !SAFE_ID.test(row.claim_owner) ||
@@ -161,7 +265,7 @@ function decodeClaim(row: PluginHookOutboxRow): ClaimedPluginHook {
     'intentId' in payload
       ? integer(row.provider_started_at ?? null, 'plugin_outbox_provider_started_at_invalid', 1)
       : createdAt;
-  if ('intentId' in payload && row.intent_active_provider !== row.plugin_installation_id) {
+  if ('intentId' in payload && resolveIntentActiveProvider(row) !== row.plugin_installation_id) {
     throw new Error('plugin_outbox_active_provider_invalid');
   }
   return {
@@ -178,7 +282,7 @@ function decodeClaim(row: PluginHookOutboxRow): ClaimedPluginHook {
       capability: row.capability,
       eventType: row.event_type,
       eventVersion,
-      idempotencyKey: row.idempotency_key,
+      idempotencyKey: meta.idempotencyKey,
       payload,
     },
   };
@@ -190,11 +294,12 @@ function decodeClaim(row: PluginHookOutboxRow): ClaimedPluginHook {
  * the fenced outbox statement matches nothing. Bind order matches `claimFence`.
  */
 const INTENT_CLAIM_FENCE = `AND EXISTS (
-                SELECT 1 FROM plugin_hook_outbox claimed
-                 WHERE claimed.outbox_id = ? AND claimed.tenant_id = ?
+                SELECT 1 FROM core_event_outbox claimed
+                 WHERE claimed.id = ? AND claimed.tenant_id = ?
+                   AND claimed.outbox_kind = 'plugin_hook'
                    AND claimed.plugin_installation_id = ? AND claimed.status = 'locked'
-                   AND claimed.claim_owner = ? AND claimed.claim_token = ?
-                   AND claimed.attempt_no = ?
+                   AND claimed.lease_owner = ? AND claimed.claim_token = ?
+                   AND claimed.attempt_count = ?
               )`;
 
 function claimFence(claim: ClaimedPluginHook): [string, string, string, string, string, number] {
@@ -230,14 +335,15 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     const session = primary(this.db);
     const candidate = await session
       .prepare(
-        `SELECT outbox_id
-           FROM plugin_hook_outbox
-          WHERE (
-            status = 'queued' OR
-            (status = 'waiting_retry' AND next_attempt_at <= ?) OR
-            (status = 'locked' AND lease_until <= ?)
-          )
-          ORDER BY COALESCE(next_attempt_at, created_at), created_at, outbox_id
+        `SELECT id AS outbox_id
+           FROM core_event_outbox
+          WHERE outbox_kind = 'plugin_hook'
+            AND (
+              status = 'queued' OR
+              (status = 'waiting_retry' AND next_attempt_at <= ?) OR
+              (status = 'locked' AND lease_expires_at <= ?)
+            )
+          ORDER BY COALESCE(next_attempt_at, created_at), created_at, id
           LIMIT 1`
       )
       .bind(input.now, input.now)
@@ -248,15 +354,16 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     const leaseUntil = input.now + LEASE_SECONDS;
     const claimed = await session
       .prepare(
-        `UPDATE plugin_hook_outbox
-            SET status = 'locked', attempt_no = attempt_no + 1,
-                claim_owner = ?, claim_token = ?, lease_until = ?, next_attempt_at = NULL,
+        `UPDATE core_event_outbox
+            SET status = 'locked', attempt_count = attempt_count + 1,
+                lease_owner = ?, claim_token = ?, lease_expires_at = ?, next_attempt_at = NULL,
                 updated_at = ?
-          WHERE outbox_id = ? AND (
-            status = 'queued' OR
-            (status = 'waiting_retry' AND next_attempt_at <= ?) OR
-            (status = 'locked' AND lease_until <= ?)
-          )`
+          WHERE id = ? AND outbox_kind = 'plugin_hook'
+            AND (
+              status = 'queued' OR
+              (status = 'waiting_retry' AND next_attempt_at <= ?) OR
+              (status = 'locked' AND lease_expires_at <= ?)
+            )`
       )
       .bind(
         input.ownerId,
@@ -271,29 +378,27 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     if ((claimed.meta.changes ?? 0) !== 1) return null;
     const reflected = await session
       .prepare(
-        `SELECT outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-                event_version, idempotency_key, payload_json, payload_class, status,
-                attempt_no, claim_owner, claim_token, lease_until, next_attempt_at, created_at,
-                (SELECT provider_started_at
-                   FROM notification_delivery_intents intent
-                  WHERE intent.intent_id = json_extract(plugin_hook_outbox.payload_json, '$.intentId')
-                    AND intent.tenant_id = plugin_hook_outbox.tenant_id
-                    AND plugin_hook_outbox.capability = 'notifier.send'
-                    AND plugin_hook_outbox.event_type = 'notification.delivery.requested')
-                  AS provider_started_at,
-                (SELECT json_extract(
-                          provider_installation_ids_json,
-                          '$[' || active_provider_index || ']'
-                        )
-                   FROM notification_delivery_intents intent
-                  WHERE intent.intent_id = json_extract(plugin_hook_outbox.payload_json, '$.intentId')
-                    AND intent.tenant_id = plugin_hook_outbox.tenant_id
-                    AND plugin_hook_outbox.capability = 'notifier.send'
-                    AND plugin_hook_outbox.event_type = 'notification.delivery.requested')
-                  AS intent_active_provider
-           FROM plugin_hook_outbox
-          WHERE outbox_id = ? AND status = 'locked'
-            AND claim_owner = ? AND claim_token = ?`
+        `SELECT outbox.id AS outbox_id, outbox.tenant_id, outbox.plugin_installation_id,
+                outbox.topic AS capability, outbox.event_type, outbox.event_version,
+                outbox.payload_json, outbox.metadata_json, outbox.operation_id, outbox.status,
+                outbox.attempt_count AS attempt_no, outbox.lease_owner AS claim_owner,
+                outbox.claim_token, outbox.lease_expires_at AS lease_until,
+                outbox.next_attempt_at, outbox.created_at,
+                intent.provider_started_at AS provider_started_at,
+                intent.provider_installation_ids_json AS intent_provider_installation_ids_json,
+                intent.active_provider_index AS intent_active_provider_index
+           FROM core_event_outbox outbox
+           LEFT JOIN notification_delivery_intents intent
+             ON outbox.topic = 'notifier.send'
+            AND outbox.event_type = 'notification.delivery.requested'
+            AND intent.tenant_id = outbox.tenant_id
+            AND (outbox.operation_id IS NULL OR intent.intent_id = outbox.operation_id)
+            AND LENGTH(outbox.payload_json) <> LENGTH(
+              REPLACE(outbox.payload_json, '"intentId":"' || intent.intent_id || '"', '')
+            )
+          WHERE outbox.id = ? AND outbox.outbox_kind = 'plugin_hook'
+            AND outbox.status = 'locked'
+            AND outbox.lease_owner = ? AND outbox.claim_token = ?`
       )
       .bind(candidate.outbox_id, input.ownerId, claimToken)
       .first<PluginHookOutboxRow>();
@@ -338,30 +443,32 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     const load = () =>
       session
         .prepare(
-          `SELECT outbox.outbox_id, outbox.tenant_id, outbox.plugin_installation_id,
-                  outbox.capability, outbox.event_type, outbox.event_version,
-                  outbox.idempotency_key, outbox.payload_json, outbox.payload_class,
-                  outbox.status, outbox.attempt_no, outbox.claim_owner, outbox.claim_token,
-                  outbox.lease_until, outbox.next_attempt_at, outbox.created_at,
+          `SELECT outbox.id AS outbox_id, outbox.tenant_id, outbox.plugin_installation_id,
+                  outbox.topic AS capability, outbox.event_type, outbox.event_version,
+                  outbox.payload_json, outbox.metadata_json, outbox.operation_id,
+                  outbox.status, outbox.attempt_count AS attempt_no,
+                  outbox.lease_owner AS claim_owner, outbox.claim_token,
+                  outbox.lease_expires_at AS lease_until, outbox.next_attempt_at,
+                  outbox.created_at,
                   intent.state AS intent_state,
                   intent.provider_started_at AS provider_started_at,
-                  json_extract(
-                    intent.provider_installation_ids_json,
-                    '$[' || intent.active_provider_index || ']'
-                  ) AS intent_active_provider
-             FROM plugin_hook_outbox outbox
+                  intent.provider_installation_ids_json AS intent_provider_installation_ids_json,
+                  intent.active_provider_index AS intent_active_provider_index
+             FROM core_event_outbox outbox
              JOIN notification_delivery_intents intent
                ON intent.intent_id = ? AND intent.tenant_id = ?
               AND intent.plugin_installation_id = ?
-              AND outbox.plugin_installation_id = json_extract(
-                    intent.provider_installation_ids_json,
-                    '$[' || intent.active_provider_index || ']'
-                  )
-            WHERE outbox.outbox_id = ? AND outbox.tenant_id = ?
-              AND outbox.capability = 'notifier.send'
+              AND ${intentActiveProviderColumnEquals('intent', 'outbox.plugin_installation_id')}
+            WHERE outbox.id = ? AND outbox.tenant_id = ?
+              AND outbox.outbox_kind = 'plugin_hook'
+              AND outbox.topic = 'notifier.send'
               AND outbox.event_type = 'notification.delivery.requested'
               AND outbox.event_version = 1
-              AND outbox.payload_class = 'reference_v1' AND outbox.payload_json = ?`
+              AND outbox.metadata_json IS NOT NULL
+              AND LENGTH(outbox.metadata_json) <> LENGTH(
+                REPLACE(outbox.metadata_json, '"payload_class":"reference_v1"', '')
+              )
+              AND outbox.payload_json = ?`
         )
         .bind(
           input.intentId,
@@ -381,27 +488,29 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     const leaseUntil = input.now + LEASE_SECONDS;
     const claimed = await session
       .prepare(
-        `UPDATE plugin_hook_outbox
-            SET status = 'locked', attempt_no = attempt_no + 1,
-                claim_owner = ?, claim_token = ?, lease_until = ?, next_attempt_at = NULL,
+        `UPDATE core_event_outbox
+            SET status = 'locked', attempt_count = attempt_count + 1,
+                lease_owner = ?, claim_token = ?, lease_expires_at = ?, next_attempt_at = NULL,
                 updated_at = ?
-          WHERE outbox_id = ? AND tenant_id = ? AND plugin_installation_id = ?
-            AND capability = 'notifier.send'
+          WHERE id = ? AND tenant_id = ? AND plugin_installation_id = ?
+            AND outbox_kind = 'plugin_hook'
+            AND topic = 'notifier.send'
             AND event_type = 'notification.delivery.requested' AND event_version = 1
-            AND payload_class = 'reference_v1' AND payload_json = ?
+            AND metadata_json IS NOT NULL
+            AND LENGTH(metadata_json) <> LENGTH(
+              REPLACE(metadata_json, '"payload_class":"reference_v1"', '')
+            )
+            AND payload_json = ?
             AND EXISTS (
               SELECT 1 FROM notification_delivery_intents intent
                WHERE intent.intent_id = ? AND intent.tenant_id = ?
                  AND intent.plugin_installation_id = ?
-                 AND plugin_hook_outbox.plugin_installation_id = json_extract(
-                       intent.provider_installation_ids_json,
-                       '$[' || intent.active_provider_index || ']'
-                     )
+                 AND ${intentActiveProviderColumnEquals('intent', 'core_event_outbox.plugin_installation_id')}
             )
             AND (
               status = 'queued' OR
               (status = 'waiting_retry' AND next_attempt_at <= ?) OR
-              (status = 'locked' AND lease_until <= ?)
+              (status = 'locked' AND lease_expires_at <= ?)
             )`
       )
       .bind(
@@ -506,13 +615,14 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
                   intent.active_provider_index, intent.provider_started_at,
                   outbox.status AS outbox_status,
                   outbox.plugin_installation_id AS outbox_plugin_installation_id,
-                  outbox.attempt_no AS outbox_attempt_no,
-                  outbox.claim_owner AS outbox_claim_owner,
+                  outbox.attempt_count AS outbox_attempt_no,
+                  outbox.lease_owner AS outbox_claim_owner,
                   outbox.claim_token AS outbox_claim_token,
                   outbox.next_attempt_at AS outbox_next_attempt_at
              FROM notification_delivery_intents intent
-             JOIN plugin_hook_outbox outbox
-               ON outbox.outbox_id = ? AND outbox.tenant_id = intent.tenant_id
+             JOIN core_event_outbox outbox
+               ON outbox.id = ? AND outbox.tenant_id = intent.tenant_id
+              AND outbox.outbox_kind = 'plugin_hook'
             WHERE intent.intent_id = ? AND intent.tenant_id = ?`
         )
         .bind(claim.outboxId, intentId, claim.invocation.tenantId)
@@ -549,10 +659,7 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
                   attempt_count = attempt_count + 1, last_error_code = ?, updated_at = ?
             WHERE intent_id = ? AND tenant_id = ? AND state = 'pending'
               AND active_provider_index = ?
-              AND json_extract(
-                    provider_installation_ids_json,
-                    '$[' || active_provider_index || ']'
-                  ) = ?
+              AND ${intentActiveProviderParamEquals('notification_delivery_intents')}
               ${INTENT_CLAIM_FENCE}`
         )
         .bind(
@@ -568,22 +675,20 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
         ),
       session
         .prepare(
-          `UPDATE plugin_hook_outbox
-              SET plugin_installation_id = ?, status = 'waiting_retry', attempt_no = 0,
-                  claim_owner = NULL, claim_token = NULL, lease_until = NULL,
+          `UPDATE core_event_outbox
+              SET plugin_installation_id = ?, status = 'waiting_retry', attempt_count = 0,
+                  lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
                   next_attempt_at = ?, last_error_code = ?, updated_at = ?
-            WHERE outbox_id = ? AND tenant_id = ? AND plugin_installation_id = ?
-              AND status = 'locked' AND claim_owner = ? AND claim_token = ?
-              AND attempt_no = ?
+            WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook'
+              AND plugin_installation_id = ?
+              AND status = 'locked' AND lease_owner = ? AND claim_token = ?
+              AND attempt_count = ?
               AND EXISTS (
                 SELECT 1 FROM notification_delivery_intents intent
                  WHERE intent.intent_id = ? AND intent.tenant_id = ?
                    AND intent.state = 'pending' AND intent.active_provider_index = ?
                    AND intent.provider_started_at = ?
-                   AND json_extract(
-                         intent.provider_installation_ids_json,
-                         '$[' || intent.active_provider_index || ']'
-                       ) = ?
+                   AND ${intentActiveProviderParamEquals('intent')}
               )`
         )
         .bind(
@@ -668,15 +773,15 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     const session = primary(this.db);
     const outboxStatement = session
       .prepare(
-        `UPDATE plugin_hook_outbox
-            SET status = ?, claim_owner = NULL, claim_token = NULL, lease_until = NULL,
+        `UPDATE core_event_outbox
+            SET status = ?, lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
                 next_attempt_at = ?, last_error_code = ?,
-                succeeded_at = CASE WHEN ? = 'succeeded' THEN ? ELSE succeeded_at END,
+                completed_at = CASE WHEN ? = 'succeeded' THEN ? ELSE completed_at END,
                 dead_lettered_at = CASE WHEN ? = 'dead_letter' THEN ? ELSE dead_lettered_at END,
                 delete_after = ?, updated_at = ?
-          WHERE outbox_id = ? AND tenant_id = ? AND status = 'locked'
+          WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook' AND status = 'locked'
             AND plugin_installation_id = ?
-            AND claim_owner = ? AND claim_token = ? AND attempt_no = ?`
+            AND lease_owner = ? AND claim_token = ? AND attempt_count = ?`
       )
       .bind(
         input.status,
@@ -698,21 +803,19 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
     if (input.status === 'dead_letter' && 'intentId' in claim.invocation.payload) {
       const notificationOutboxStatement = session
         .prepare(
-          `UPDATE plugin_hook_outbox
-              SET status = 'dead_letter', claim_owner = NULL, claim_token = NULL,
-                  lease_until = NULL, next_attempt_at = NULL, last_error_code = ?,
+          `UPDATE core_event_outbox
+              SET status = 'dead_letter', lease_owner = NULL, claim_token = NULL,
+                  lease_expires_at = NULL, next_attempt_at = NULL, last_error_code = ?,
                   dead_lettered_at = ?, delete_after = ?, updated_at = ?
-            WHERE outbox_id = ? AND tenant_id = ? AND plugin_installation_id = ?
-              AND status = 'locked' AND claim_owner = ? AND claim_token = ?
-              AND attempt_no = ?
+            WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook'
+              AND plugin_installation_id = ?
+              AND status = 'locked' AND lease_owner = ? AND claim_token = ?
+              AND attempt_count = ?
               AND EXISTS (
                 SELECT 1 FROM notification_delivery_intents intent
                  WHERE intent.intent_id = ? AND intent.tenant_id = ?
                    AND intent.state = 'dead_letter'
-                   AND json_extract(
-                         intent.provider_installation_ids_json,
-                         '$[' || intent.active_provider_index || ']'
-                       ) = plugin_hook_outbox.plugin_installation_id
+                   AND ${intentActiveProviderColumnEquals('intent', 'core_event_outbox.plugin_installation_id')}
               )`
         )
         .bind(
@@ -739,10 +842,7 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
                     attempt_count = attempt_count + 1, last_error_code = ?,
                     delete_after = ?, updated_at = ?
               WHERE intent_id = ? AND tenant_id = ?
-                AND json_extract(
-                      provider_installation_ids_json,
-                      '$[' || active_provider_index || ']'
-                    ) = ?
+                AND ${intentActiveProviderParamEquals('notification_delivery_intents')}
                 AND state = 'pending'
                 ${INTENT_CLAIM_FENCE}`
           )
@@ -826,16 +926,17 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
 
   private async quarantine(row: PluginHookOutboxRow, now: number): Promise<void> {
     if (!row.claim_owner || !row.claim_token) throw new Error('plugin_outbox_quarantine_stale');
+    const meta = resolveOutboxMeta(row);
     const session = primary(this.db);
     const outboxStatement = session
       .prepare(
-        `UPDATE plugin_hook_outbox
-            SET status = 'dead_letter', claim_owner = NULL, claim_token = NULL,
-                lease_until = NULL, next_attempt_at = NULL,
+        `UPDATE core_event_outbox
+            SET status = 'dead_letter', lease_owner = NULL, claim_token = NULL,
+                lease_expires_at = NULL, next_attempt_at = NULL,
                 last_error_code = 'plugin_outbox_payload_invalid',
                 dead_lettered_at = ?, delete_after = ?, updated_at = ?
-          WHERE outbox_id = ? AND tenant_id = ? AND status = 'locked'
-            AND claim_owner = ? AND claim_token = ?`
+          WHERE id = ? AND tenant_id = ? AND outbox_kind = 'plugin_hook' AND status = 'locked'
+            AND lease_owner = ? AND claim_token = ?`
       )
       .bind(
         now,
@@ -861,10 +962,7 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
                     last_error_code = 'plugin_outbox_payload_invalid',
                     delete_after = ?, updated_at = ?
               WHERE tenant_id = ? AND idempotency_key = ?
-                AND json_extract(
-                      provider_installation_ids_json,
-                      '$[' || active_provider_index || ']'
-                    ) = ?
+                AND ${intentActiveProviderParamEquals('notification_delivery_intents')}
                 AND state = 'pending'`
           )
           .bind(
@@ -873,8 +971,8 @@ export class D1PluginHookOutboxStore implements PluginHookOutboxStore {
             now + DEAD_LETTER_RETENTION_SECONDS,
             now,
             row.tenant_id,
-            row.idempotency_key,
-            row.plugin_installation_id
+            meta.idempotencyKey ?? '',
+            row.plugin_installation_id ?? ''
           ),
         outboxStatement,
       ]);

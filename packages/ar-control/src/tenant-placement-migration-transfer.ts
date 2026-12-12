@@ -29,14 +29,17 @@ export interface TenantMigrationOutboxRecord {
 }
 
 interface OutboxRow extends Record<string, unknown> {
-  source_sequence: number;
+  source_sequence?: number;
+  sequence_number?: number;
   operation_id: string;
   tenant_id: string;
-  table_name: string;
-  mutation_kind: string;
-  mutation_key_json: string;
-  row_json: string | null;
-  capture_fencing_token: number;
+  table_name?: string;
+  mutation_kind?: string;
+  mutation_key_json?: string;
+  row_json?: string | null;
+  capture_fencing_token?: number;
+  fencing_token?: number;
+  payload_json?: string;
 }
 
 function sqlIdentifier(value: string): string {
@@ -108,6 +111,21 @@ function exactObject(
   return Object.fromEntries(expectedKeys.map((key) => [key, decodeValue(value[key])]));
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function parseJsonOrObject(value: unknown, code: string): Record<string, unknown> {
+  if (typeof value === 'string') return parseJsonObject(value, code);
+  if (isPlainObject(value)) {
+    if (new TextEncoder().encode(JSON.stringify(value)).byteLength > MAX_OUTBOX_JSON_BYTES) {
+      throw new Error(code);
+    }
+    return value;
+  }
+  throw new Error(code);
+}
+
 export function decodeTenantMigrationOutboxRows(
   values: readonly Record<string, unknown>[],
   expected: { operationId: string; tenantId: string; fencingToken: number; afterSequence: number }
@@ -116,38 +134,52 @@ export function decodeTenantMigrationOutboxRows(
   let previousSequence = expected.afterSequence;
   return values.map((value) => {
     const row = value as OutboxRow;
+    const isConsolidated = typeof row.payload_json === 'string';
+    const payload = isConsolidated
+      ? parseJsonObject(row.payload_json as string, 'tenant_migration_outbox_row_invalid')
+      : null;
+    const sequence = isConsolidated ? row.sequence_number : row.source_sequence;
+    const fencingToken = isConsolidated ? row.fencing_token : row.capture_fencing_token;
+    const tableName = isConsolidated ? payload?.table_name : row.table_name;
+    const mutationKind = isConsolidated ? payload?.mutation_kind : row.mutation_kind;
+    const mutationKeyRaw = isConsolidated ? payload?.mutation_key_json : row.mutation_key_json;
+    const rowRaw = isConsolidated ? (payload?.row_json ?? null) : row.row_json;
+    const validMutationKey =
+      typeof mutationKeyRaw === 'string' || (isConsolidated && isPlainObject(mutationKeyRaw));
+    const validRow =
+      rowRaw === null || typeof rowRaw === 'string' || (isConsolidated && isPlainObject(rowRaw));
     if (
-      !Number.isSafeInteger(row.source_sequence) ||
-      row.source_sequence <= previousSequence ||
+      !Number.isSafeInteger(sequence) ||
+      (sequence as number) <= previousSequence ||
       row.operation_id !== expected.operationId ||
       row.tenant_id !== expected.tenantId ||
-      row.capture_fencing_token !== expected.fencingToken ||
-      typeof row.table_name !== 'string' ||
-      !/^[a-z][a-z0-9_]{0,127}$/u.test(row.table_name) ||
-      (row.mutation_kind !== 'upsert' && row.mutation_kind !== 'delete') ||
-      typeof row.mutation_key_json !== 'string' ||
-      (row.row_json !== null && typeof row.row_json !== 'string') ||
-      (row.mutation_kind === 'upsert' && row.row_json === null) ||
-      (row.mutation_kind === 'delete' && row.row_json !== null)
+      fencingToken !== expected.fencingToken ||
+      typeof tableName !== 'string' ||
+      !/^[a-z][a-z0-9_]{0,127}$/u.test(tableName) ||
+      (mutationKind !== 'upsert' && mutationKind !== 'delete') ||
+      !validMutationKey ||
+      !validRow ||
+      (mutationKind === 'upsert' && rowRaw === null) ||
+      (mutationKind === 'delete' && rowRaw !== null)
     ) {
       throw new Error('tenant_migration_outbox_row_invalid');
     }
-    previousSequence = row.source_sequence;
+    previousSequence = sequence as number;
     return {
-      sourceSequence: row.source_sequence,
+      sourceSequence: sequence as number,
       operationId: row.operation_id,
       tenantId: row.tenant_id,
-      tableName: row.table_name,
-      mutationKind: row.mutation_kind,
-      mutationKey: parseJsonObject(
-        row.mutation_key_json,
+      tableName,
+      mutationKind,
+      mutationKey: parseJsonOrObject(
+        mutationKeyRaw,
         'tenant_migration_outbox_mutation_key_invalid'
       ),
       row:
-        row.row_json === null
+        rowRaw === null
           ? null
-          : parseJsonObject(row.row_json, 'tenant_migration_outbox_row_json_invalid'),
-      captureFencingToken: row.capture_fencing_token,
+          : parseJsonOrObject(rowRaw, 'tenant_migration_outbox_row_json_invalid'),
+      captureFencingToken: fencingToken,
     };
   });
 }
@@ -168,12 +200,12 @@ export async function readTenantMigrationOutboxBatch(input: {
   const values = resultRows(
     await input.executor.queryD1(
       input.sourceDatabaseId,
-      `SELECT source_sequence, operation_id, tenant_id, table_name, mutation_kind,
-              mutation_key_json, row_json, capture_fencing_token
-         FROM tenant_placement_migration_outbox
-        WHERE operation_id = ? AND tenant_id = ? AND capture_fencing_token = ?
-          AND delivery_state = 'pending' AND source_sequence > ?
-        ORDER BY source_sequence
+      `SELECT sequence_number, operation_id, tenant_id, fencing_token, payload_json
+         FROM core_event_outbox
+        WHERE outbox_kind = 'tenant_placement_migration'
+          AND operation_id = ? AND tenant_id = ? AND fencing_token = ?
+          AND status = 'pending' AND sequence_number > ?
+        ORDER BY sequence_number
         LIMIT ?`,
       [input.operationId, input.tenantId, input.fencingToken, input.afterSequence, limit]
     )
@@ -583,12 +615,13 @@ export async function applyTenantMigrationOutboxBatch(input: {
     const chunk = sequences.slice(offset, offset + OUTBOX_ACK_CHUNK);
     const acknowledgements = await input.executor.queryD1(
       input.sourceDatabaseId,
-      `UPDATE tenant_placement_migration_outbox
-          SET delivery_state = 'applied', applied_at = ?
-        WHERE operation_id = ? AND tenant_id = ? AND capture_fencing_token = ?
-          AND delivery_state = 'pending'
-          AND source_sequence IN (${chunk.map(() => '?').join(', ')})`,
-      [input.now, input.operationId, input.tenantId, input.fencingToken, ...chunk]
+      `UPDATE core_event_outbox
+          SET status = 'applied', completed_at = ?, updated_at = ?
+        WHERE outbox_kind = 'tenant_placement_migration'
+          AND operation_id = ? AND tenant_id = ? AND fencing_token = ?
+          AND status = 'pending'
+          AND sequence_number IN (${chunk.map(() => '?').join(', ')})`,
+      [input.now, input.now, input.operationId, input.tenantId, input.fencingToken, ...chunk]
     );
     if (acknowledgements.length !== 1 || acknowledgements[0]?.success !== true) {
       throw new Error('tenant_migration_outbox_source_ack_failed');

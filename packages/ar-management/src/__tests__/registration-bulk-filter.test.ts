@@ -8,7 +8,7 @@ const databases: DatabaseSync[] = [];
 function fixture(): DatabaseAdapter {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
-  db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, legacy_user_id TEXT, account_type TEXT, registration_state TEXT);
+  db.exec(`CREATE TABLE identity_accounts (tenant_id TEXT, user_id TEXT, account_type TEXT, registration_state TEXT);
     CREATE TABLE guest_account_lifecycle (tenant_id TEXT, user_id TEXT, phase TEXT);
     INSERT INTO identity_accounts VALUES ('a','regular','user','registered'), ('a','guest','user','guest'),
       ('a','staged','user','guest'), ('a','committed','user','registered'), ('a','admin','admin','registered'),

@@ -5,6 +5,7 @@ vi.mock('../../log-iceberg-core-publication', () => ({
   prepareCoreLogPublication: prepareMock,
 }));
 
+import type { DatabaseAdapter } from '../../../db';
 import { DynamicGroupStore, type InputVersion } from '../store';
 import { evaluateGroups } from '../engine';
 import {
@@ -12,18 +13,79 @@ import {
   TENANT,
   USER,
   V,
-  auditArgOf,
   makeAudit,
-  makeDb,
   makeReader,
   plan,
   publication,
+  type FakeState,
 } from './store.fixtures';
 
-const INSERT_SQL = `INSERT INTO service_group_results(tenant_id, user_id) VALUES (?, ?) ON CONFLICT(tenant_id, user_id) DO NOTHING`;
-const CLAIM_SQL = `UPDATE service_group_results SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND user_id = ? AND lease_until <= ?`;
+interface ConsolidatedAuditArg {
+  sourceDataset: string;
+  eventAt: number;
+  overview: { action: string; subject_id: string | null };
+  row: {
+    id: string;
+    tenant_id: string;
+    event_category: string;
+    event_type: string;
+    subject_id: string | null;
+    payload_json: string;
+    event_at: number;
+    created_at: number;
+  };
+}
+function auditArgOf(mock: { mock: { calls: unknown[][] } }, call = 0): ConsolidatedAuditArg {
+  return mock.mock.calls[call][2] as ConsolidatedAuditArg;
+}
+function makeDb(over: Partial<FakeState> = {}) {
+  const state: FakeState = {
+    catalogRow: { revision: 3, plan_json: JSON.stringify(plan) },
+    resultRow: null,
+    writeToken: 'echo',
+    publicationState: 'committed',
+    claimRows: 1,
+    batchRows: 1,
+    calls: [],
+    lastToken: null,
+    ...over,
+  };
+  const db = {
+    getType: () => 'd1',
+    queryOne: vi.fn(async (sql: string, params?: unknown[], options?: unknown) => {
+      state.calls.push({ kind: 'queryOne', sql, params, options });
+      if (sql.startsWith('SELECT revision, plan_json')) return state.catalogRow;
+      if (sql.includes("namespace = 'policy_rules_version'"))
+        return state.authorizationVersion == null ? null : { version: state.authorizationVersion };
+      if (sql.startsWith('SELECT write_token')) {
+        if (state.writeToken === 'echo') return { write_token: state.lastToken };
+        return state.writeToken === null ? null : { write_token: state.writeToken };
+      }
+      if (sql.startsWith('SELECT * FROM dynamic_group_evaluations')) return state.resultRow;
+      if (sql.startsWith('SELECT iceberg_state AS state FROM core_audit_events')) {
+        return state.publicationState === null ? null : { state: state.publicationState };
+      }
+      throw new Error(`unexpected queryOne: ${sql}`);
+    }),
+    execute: vi.fn(async (sql: string, params?: unknown[]) => {
+      state.calls.push({ kind: 'execute', sql, params });
+      if (sql.startsWith('UPDATE dynamic_group_evaluations SET lease_token')) {
+        return { rowsAffected: state.claimRows };
+      }
+      return { rowsAffected: 1 };
+    }),
+    batch: vi.fn(async (statements: Array<{ sql?: string; params?: unknown[] }>) => {
+      state.calls.push({ kind: 'batch', statements });
+      return statements.map(() => ({ rowsAffected: state.batchRows }));
+    }),
+  };
+  return { db: db as unknown as DatabaseAdapter, raw: db, state };
+}
+
+const INSERT_SQL = `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, user_id, input_revision) VALUES (?, 'user_evaluation', ?, ?, 0) ON CONFLICT(tenant_id, eval_kind, eval_key) DO NOTHING`;
+const CLAIM_SQL = `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ?`;
 const ERROR_SQL =
-  'UPDATE service_group_results SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND user_id = ? AND lease_token = ?';
+  "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ?";
 const input = { attributes: { email_domain: 'example.com' }, sources: {} };
 const expectedEvaluation = evaluateGroups(plan, input);
 
@@ -78,7 +140,7 @@ describe('evaluate', () => {
         new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader)
       ).rejects.toThrow('group_evaluation_busy');
       expect(state.calls).toEqual([
-        { kind: 'execute', sql: INSERT_SQL, params: [TENANT, USER] },
+        { kind: 'execute', sql: INSERT_SQL, params: [TENANT, USER, USER] },
         { kind: 'execute', sql: CLAIM_SQL, params: ['uuid-1', NOW + 60_000, TENANT, USER, NOW] },
       ]);
     }
@@ -148,7 +210,7 @@ describe('evaluate', () => {
     const { reader } = makeReader([V]);
     prepareMock.mockResolvedValue(makeAudit());
     await new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader);
-    expect(auditArgOf(prepareMock).row.generation).toBe(1);
+    expect(JSON.parse(auditArgOf(prepareMock).row.payload_json).generation).toBe(1);
   });
 
   it('maps unexpected failures to group_input_unavailable and keeps group_* codes', async () => {
@@ -191,16 +253,21 @@ describe('evaluate', () => {
 
     expect(prepareMock).toHaveBeenCalledTimes(1);
     const auditArg = auditArgOf(prepareMock);
+    expect(auditArg.sourceDataset).toBe('core.core_audit_events');
     expect(auditArg.eventAt).toBe(NOW);
     expect(auditArg.overview).toEqual({ action: 'evaluation', subject_id: USER });
     expect(auditArg.row).toMatchObject({
+      tenant_id: TENANT,
+      event_category: 'dynamic_group',
+      event_type: 'evaluation',
+      subject_id: USER,
+      event_at: NOW,
+      created_at: NOW,
+    });
+    expect(JSON.parse(auditArg.row.payload_json)).toEqual({
       user_id: USER,
       rule_version: 3,
       generation: 6,
-      event_type: 'evaluation',
-      created_at: NOW,
-    });
-    expect(JSON.parse(auditArg.row.detail_json)).toEqual({
       before: previous.groups,
       after: expectedEvaluation.groups,
       inputVersion: route,
@@ -209,10 +276,11 @@ describe('evaluate', () => {
     const [statements, guard] = audit.wrapBusinessBatch.mock.calls[0];
     expect(statements).toHaveLength(1);
     expect(statements[0].sql).toContain(
-      'UPDATE service_group_results SET generation = generation + 1'
+      'UPDATE dynamic_group_evaluations SET user_id = ?, generation = generation + 1'
     );
     expect(statements[0].sql).toContain('AND generation = ?');
     expect(statements[0].params).toEqual([
+      USER,
       3,
       1,
       2,
@@ -221,6 +289,7 @@ describe('evaluate', () => {
       JSON.stringify(expectedEvaluation),
       NOW,
       'rt',
+      NOW,
       TENANT,
       USER,
       'uuid-1',
@@ -235,7 +304,7 @@ describe('evaluate', () => {
       5,
     ]);
     expect(guard.where).toBe(
-      `EXISTS(SELECT 1 FROM service_group_results WHERE tenant_id=? AND user_id=? AND lease_token=? AND lease_until=0 AND error_code IS NULL AND generation=? AND rule_version=? AND route_version=? AND core_version=? AND pii_version=? AND metadata_version=? AND epoch=? AND evaluated_at=?)`
+      `EXISTS(SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND lease_token=? AND lease_until=0 AND error_code IS NULL AND generation=? AND rule_version=? AND route_version=? AND core_version=? AND pii_version=? AND metadata_version=? AND epoch=? AND evaluated_at=?)`
     );
     expect(guard.params).toEqual([TENANT, USER, 'uuid-1', 6, 3, 'rt', 1, 2, 3, 4, NOW]);
     expect(raw.batch).toHaveBeenCalledTimes(1);
@@ -255,7 +324,7 @@ describe('evaluate', () => {
     prepareMock.mockResolvedValue(audit);
     await new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader);
     const [statements] = audit.wrapBusinessBatch.mock.calls[0];
-    expect(JSON.parse(String(statements[0].params[5]))).toEqual({
+    expect(JSON.parse(String(statements[0].params[6]))).toEqual({
       ...expectedEvaluation,
       inputValidUntil: 12345,
     });
@@ -268,12 +337,11 @@ describe('evaluate', () => {
     prepareMock.mockResolvedValue(audit);
     await new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader);
     const [statements, guard] = audit.wrapBusinessBatch.mock.calls[0];
-    expect(statements[0].params[7]).toBe('');
-    expect(statements[0].params[12]).toBe('');
+    expect(statements[0].params[8]).toBe('');
+    expect(statements[0].params[14]).toBe('');
     expect(guard.params[5]).toBe('');
     const auditArg = auditArgOf(prepareMock);
-    expect(JSON.parse(auditArg.row.detail_json)).toMatchObject({ before: null });
-    expect(auditArg.row.generation).toBe(1);
+    expect(JSON.parse(auditArg.row.payload_json)).toMatchObject({ before: null, generation: 1 });
   });
 
   it('skips the business batch when the audit is already committed or published', async () => {

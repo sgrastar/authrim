@@ -13,16 +13,16 @@ describe('backup row ownership', () => {
   it('selects indirect children without importing another tenant or an orphan', () => {
     const db = new DatabaseSync(':memory:');
     try {
-      db.exec(`CREATE TABLE object_catalog (id TEXT PRIMARY KEY, tenant_id TEXT);
-        CREATE TABLE object_catalog_objects (id TEXT PRIMARY KEY, catalog_id TEXT);
-        INSERT INTO object_catalog VALUES ('a','tenant-a'),('b','tenant-b');
-        INSERT INTO object_catalog_objects VALUES ('owned','a'),('foreign','b'),('orphan','absent');`);
+      db.exec(`CREATE TABLE agent_execution_plans (id TEXT, version INTEGER, tenant_id TEXT, PRIMARY KEY (id,version));
+        CREATE TABLE agent_bulk_tenant_executions (id TEXT PRIMARY KEY, bulk_plan_id TEXT, bulk_plan_version INTEGER);
+        INSERT INTO agent_execution_plans VALUES ('a',1,'tenant-a'),('b',1,'tenant-b');
+        INSERT INTO agent_bulk_tenant_executions VALUES ('owned','a',1),('foreign','b',1),('orphan','absent',1);`);
       const predicate = backupOwnershipPredicate(
-        requireBackupOwnership('core', 'object_catalog_objects'),
+        requireBackupOwnership('admin', 'agent_bulk_tenant_executions'),
         identity
       );
       const rows = db
-        .prepare(`SELECT id FROM object_catalog_objects AS backup_row WHERE ${predicate.sql}`)
+        .prepare(`SELECT id FROM agent_bulk_tenant_executions AS backup_row WHERE ${predicate.sql}`)
         .all(...predicate.params);
       expect(rows).toEqual([{ id: 'owned' }]);
     } finally {
@@ -67,7 +67,7 @@ describe('backup row ownership', () => {
           ('foreign','tenant','tenant-b','opaque-b'), ('platform','platform','tenant-a',NULL);`);
       for (const rule of [
         requireBackupOwnership('admin', 'admin_destinations'),
-        requireBackupOwnership('core', 'log_object_catalog'),
+        requireBackupOwnership('admin', 'log_object_catalog'),
       ]) {
         const predicate = backupOwnershipPredicate(rule, identity);
         expect(
@@ -117,36 +117,39 @@ describe('backup row ownership', () => {
     expect(() => backupOwnershipPredicate(rule, identity)).toThrow('depth_exceeded');
   });
 
-  it('pins Phase 5 indirect and control-tenant settings ownership', () => {
-    expect(requireBackupOwnership('admin', 'agent_baseline_exceptions')).toMatchObject({
+  it('pins consolidated Admin indirect, scoped, and tenant-key ownership', () => {
+    expect(requireBackupOwnership('admin', 'agent_bulk_tenant_executions')).toMatchObject({
       kind: 'parent',
-      table: 'agent_baseline_assignments',
+      table: 'agent_execution_plans',
     });
-    for (const [table, column] of [
-      ['agent_baselines', 'control_tenant_id'],
-      ['agent_configuration_templates', 'source_tenant_id'],
-      ['agent_template_copies', 'target_tenant_id'],
+    expect(requireBackupOwnership('admin', 'admin_coordination_state')).toEqual({
+      kind: 'tenant',
+      column: 'scope_id',
+      identity: 'tenantId',
+    });
+    for (const table of [
+      'admin_destinations',
+      'internal_notification_routes',
+      'storage_destinations',
     ]) {
       expect(requireBackupOwnership('admin', table)).toEqual({
-        kind: 'tenant',
-        column,
-        identity: 'tenantId',
+        kind: 'scope',
+        typeColumn: 'scope_type',
+        idColumn: 'scope_id',
       });
     }
     for (const table of [
-      'admin_logging_critical_policies',
-      'admin_logging_sensitive_detail_policies',
+      'log_chunk_record_index',
+      'log_object_catalog',
+      'logging_delivery_events',
+      'logging_usage_aggregates',
     ]) {
-      expect(requireBackupOwnership('admin', table)).toMatchObject({
-        kind: 'parent',
-        table: 'admin_destinations',
+      expect(requireBackupOwnership('admin', table)).toEqual({
+        kind: 'tenant',
+        column: 'tenant_key',
+        identity: 'tenantKey',
       });
     }
-    expect(requireBackupOwnership('admin', 'logging_key_material_bodies')).toEqual({
-      kind: 'tenant',
-      column: 'tenant_key',
-      identity: 'tenantKey',
-    });
   });
 
   it('validates every registered selector against actual manifest-selected schemas', () => {

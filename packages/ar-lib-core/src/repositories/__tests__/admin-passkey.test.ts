@@ -44,8 +44,21 @@ describe('AdminPasskeyRepository', () => {
     await repository.createPasskey(input, { onlyIfFirst: true });
 
     const [sql, params] = adapter.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('NOT EXISTS (SELECT 1 FROM admin_passkeys WHERE admin_user_id = ?)');
+    expect(sql).toContain(
+      "NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active')"
+    );
     expect(params.at(-1)).toBe('admin-user-a');
+  });
+
+  it('updates only counter and last_used_at in updateCounter for standby column-grant compatibility', async () => {
+    const adapter = createAdapter(1);
+    const repository = new AdminPasskeyRepository(adapter);
+
+    await expect(repository.updateCounter('passkey-a', 5)).resolves.toBe(true);
+
+    const [sql] = adapter.execute.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('UPDATE admin_credentials SET counter = ?, last_used_at = ?');
+    expect(sql).not.toContain('updated_at');
   });
 
   it('reports a first-passkey insert that lost to another registration', async () => {

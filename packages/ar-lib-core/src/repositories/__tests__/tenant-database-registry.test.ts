@@ -223,22 +223,28 @@ describe('TenantDatabaseRegistryRepository', () => {
     });
 
     expect(pointer.runtime_generation).toBe(5);
-    expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE tenant_database_active_pointers'),
-      [
-        2,
-        1,
-        'none',
-        5,
-        'active',
-        expect.any(String),
-        null,
-        null,
-        'tenant-a',
-        'tenant_core',
-        'default',
-      ]
-    );
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('SET is_active_pointer = 0'), [
+      expect.any(String),
+      null,
+      'tenant-a',
+      'tenant_core',
+      'default',
+      2,
+    ]);
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('SET is_active_pointer = 1'), [
+      'active',
+      5,
+      1,
+      'none',
+      null,
+      expect.any(String),
+      null,
+      'tenant-a',
+      'tenant_core',
+      2,
+      'default',
+      0,
+    ]);
   });
 
   it('upserts tenant database stats for capacity warning jobs', async () => {
@@ -264,25 +270,16 @@ describe('TenantDatabaseRegistryRepository', () => {
 
     expect(saved).toBe(row);
     expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO tenant_database_stats'),
+      expect.stringContaining('UPDATE tenant_database_registry'),
       [
+        'warning',
+        expect.stringContaining('"account_count":700000'),
+        expect.any(String),
         'tenant-a',
         'tenant_core',
         1,
         'default',
         0,
-        700000,
-        650000,
-        675000,
-        8_000_000_000,
-        '2026-05-16T00:00:00.000Z',
-        'fresh',
-        null,
-        null,
-        'warning',
-        '["account_count_warning_threshold"]',
-        '2026-05-16T00:00:00.000Z',
-        expect.any(String),
       ]
     );
   });
@@ -320,10 +317,9 @@ describe('TenantDatabaseRegistryRepository', () => {
     const repo = new TenantDatabaseRegistryRepository(createAdapter({ query }));
 
     await expect(repo.listActivePointersForTenant('tenant-a')).resolves.toBe(pointers);
-    expect(query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM tenant_database_active_pointers'),
-      ['tenant-a']
-    );
+    expect(query).toHaveBeenCalledWith(expect.stringContaining('FROM tenant_database_registry'), [
+      'tenant-a',
+    ]);
   });
 
   it('upserts runtime cache generations for KV generation distribution', async () => {
@@ -348,8 +344,8 @@ describe('TenantDatabaseRegistryRepository', () => {
       })
     ).resolves.toBe(row);
     expect(execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO tenant_runtime_cache_generations'),
-      ['tenant-a', 'runtime_registry', 4, expect.any(String), 'system', null]
+      expect.stringContaining('INSERT INTO admin_coordination_state'),
+      ['tenant-a', 'runtime_registry', 4, expect.any(String), null, 'system', expect.any(Number)]
     );
   });
 
@@ -367,7 +363,7 @@ describe('TenantDatabaseRegistryRepository', () => {
 
     await expect(repo.getRuntimeCacheGeneration('tenant-a', 'runtime_registry')).resolves.toBe(row);
     expect(queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('FROM tenant_runtime_cache_generations'),
+      expect.stringContaining('FROM admin_coordination_state'),
       ['tenant-a', 'runtime_registry']
     );
   });
@@ -395,15 +391,17 @@ describe('TenantDatabaseRegistryRepository', () => {
         expected
       )
     ).resolves.toBe(true);
-    expect(execute).toHaveBeenCalledWith(expect.stringContaining('AND metadata_json IS ?'), [
+    expect(execute).toHaveBeenCalledWith(expect.stringContaining('AND value_json = ?'), [
       5,
       expect.any(String),
-      null,
       '{"route_status":"active","snapshot_key":"snapshot"}',
+      null,
+      expect.any(Number),
       'tenant-a',
       'runtime_registry',
       5,
       '2026-05-16T00:00:00.000Z',
+      Date.parse('2026-05-16T00:00:00.000Z'),
       '{"route_status":"active"}',
     ]);
   });
@@ -465,29 +463,63 @@ describe('TenantDatabaseRegistryRepository', () => {
   });
 
   it('lists stale tenant database stats by cutoff', async () => {
-    const rows = [createStatsRow()];
-    const query = vi.fn().mockResolvedValue(rows);
+    const staleRow = createStatsRow({ stats_checked_at: '2026-05-14T00:00:00.000Z' });
+    const freshRow = createStatsRow({
+      tenant_id: 'tenant-b',
+      stats_checked_at: '2026-05-16T00:00:00.000Z',
+    });
+    const query = vi.fn().mockResolvedValue([freshRow, staleRow]);
     const repo = new TenantDatabaseRegistryRepository(createAdapter({ query }));
 
-    await expect(repo.listStatsOlderThan('2026-05-15T00:00:00.000Z', 50)).resolves.toBe(rows);
-    expect(query).toHaveBeenCalledWith(expect.stringContaining('stats_checked_at < ?'), [
-      '2026-05-15T00:00:00.000Z',
-      50,
+    await expect(repo.listStatsOlderThan('2026-05-15T00:00:00.000Z', 50)).resolves.toEqual([
+      staleRow,
     ]);
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('FROM tenant_database_registry'),
+      []
+    );
   });
 
   it('summarizes active tenant database stats for Admin status surfaces', async () => {
-    const queryOne = vi.fn().mockResolvedValue({
-      active_tenant_core_databases: 3,
-      stats_rows: 2,
-      missing_stats_count: 1,
-      stale_stats_count: 1,
-      warning_count: 1,
-      strong_warning_count: 1,
-      stale_file_size_count: 1,
-      unavailable_file_size_count: 0,
-    });
-    const repo = new TenantDatabaseRegistryRepository(createAdapter({ queryOne }));
+    const query = vi.fn().mockResolvedValue([
+      {
+        tenant_id: 'tenant-a',
+        role: 'tenant_core',
+        generation: 1,
+        shard_group: 'default',
+        shard_index: 0,
+        warning_state: 'warning',
+        latest_stats_json: JSON.stringify({
+          d1_file_size_status: 'stale',
+          stats_checked_at: '2026-05-14T00:00:00.000Z',
+        }),
+        updated_at: '2026-05-14T00:00:00.000Z',
+      },
+      {
+        tenant_id: 'tenant-b',
+        role: 'tenant_core',
+        generation: 1,
+        shard_group: 'default',
+        shard_index: 0,
+        warning_state: 'strong_warning',
+        latest_stats_json: JSON.stringify({
+          d1_file_size_status: 'fresh',
+          stats_checked_at: '2026-05-16T00:00:00.000Z',
+        }),
+        updated_at: '2026-05-16T00:00:00.000Z',
+      },
+      {
+        tenant_id: 'tenant-c',
+        role: 'tenant_core',
+        generation: 1,
+        shard_group: 'default',
+        shard_index: 0,
+        warning_state: 'ok',
+        latest_stats_json: null,
+        updated_at: '2026-05-16T00:00:00.000Z',
+      },
+    ]);
+    const repo = new TenantDatabaseRegistryRepository(createAdapter({ query }));
 
     await expect(repo.getStatsSummary('2026-05-15T00:00:00.000Z')).resolves.toEqual({
       active_tenant_core_databases: 3,
@@ -499,9 +531,9 @@ describe('TenantDatabaseRegistryRepository', () => {
       stale_file_size_count: 1,
       unavailable_file_size_count: 0,
     });
-    expect(queryOne).toHaveBeenCalledWith(
-      expect.stringContaining('LEFT JOIN tenant_database_stats'),
-      ['2026-05-15T00:00:00.000Z']
+    expect(query).toHaveBeenCalledWith(
+      expect.stringContaining('JOIN tenant_database_registry r'),
+      []
     );
   });
 });

@@ -574,7 +574,7 @@ describe('KV Utilities', () => {
               tenant_id: 'tenant-a',
               account_type: 'user',
               lifecycle_state: 'active',
-              legacy_user_id: userId,
+              user_id: userId,
               primary_subject_id: `subject:${userId}`,
               display_label: null,
               metadata_json: null,
@@ -627,8 +627,24 @@ describe('KV Utilities', () => {
       const piiAdapter = {
         query: vi.fn().mockResolvedValue([]),
         queryOne: vi.fn().mockImplementation((sql: string) => {
-          if (sql.includes('FROM identity_sensitive_values')) {
-            return { value_json: JSON.stringify(email) };
+          if (sql.includes('FROM account_pii_records')) {
+            return {
+              tenant_id: 'tenant-a',
+              account_id: `account:${userId}`,
+              user_id: userId,
+              subject_id: `subject:${userId}`,
+              lifecycle_state: 'active',
+              email,
+              phone_number: null,
+              preferred_username: null,
+              display_name: null,
+              claims_json: '{}',
+              custom_attributes_json: '{}',
+              webhook_snapshot_json: null,
+              version: 1,
+              created_at: 123,
+              updated_at: 124,
+            };
           }
           return null;
         }),
@@ -811,7 +827,7 @@ describe('KV Utilities', () => {
         consent_generation: 2,
       });
       expect(coreAdapter.queryOne).toHaveBeenCalledWith(
-        expect.stringContaining('FROM oauth_client_consents'),
+        expect.stringContaining('FROM protocol_release_consents'),
         ['tenant-a', 'user-1', 'client-1']
       );
     });

@@ -43,16 +43,14 @@ describe('Phase 8 SQL restore target placement', () => {
     expect(placements).toHaveLength(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
     expect(Object.fromEntries(placements)).toMatchObject({
       'core.tenants': 'tenant_core/default',
-      'core.users': 'tenant_core/users',
+      'core.identity_accounts': 'tenant_core/users',
       'core.resource_permissions.users': 'tenant_core/users',
       'core.resource_permissions.settings': 'tenant_core/default',
       // Users data the runtime keeps in the tenant metadata database.
       'core.tenant_invitations': 'tenant_core/default',
       'core.tenant_invitation_redemptions': 'tenant_core/default',
-      'core.provisioning_revocation_receipts': 'tenant_core/default',
       'core.role_assignments': 'tenant_core/users',
-      'core.consent_item_history': 'tenant_core/users',
-      'pii.users_pii': 'tenant_pii',
+      'pii.account_pii_records': 'tenant_pii',
       'admin.admin_roles': 'admin',
     });
   });
@@ -60,13 +58,13 @@ describe('Phase 8 SQL restore target placement', () => {
   it('groups validated manifest/policy pairs without trusting source shard identity', () => {
     const selected = [
       PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
-        ({ dataset }) => dataset.id === 'core.users'
+        ({ dataset }) => dataset.id === 'core.identity_accounts'
       )!.dataset,
       PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
         ({ dataset }) => dataset.id === 'core.tenants'
       )!.dataset,
       PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
-        ({ dataset }) => dataset.id === 'pii.users_pii'
+        ({ dataset }) => dataset.id === 'pii.account_pii_records'
       )!.dataset,
       PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
         ({ dataset }) => dataset.id === 'admin.admin_roles'
@@ -89,18 +87,21 @@ describe('Phase 8 SQL restore target placement', () => {
       'tenant_pii',
     ]);
     expect(grouped.get('tenant_core/users')?.map(({ policy }) => policy.dataset.id)).toEqual([
-      'core.users',
+      'core.identity_accounts',
     ]);
   });
 
   it('rejects unknown families, non-SQL datasets, mismatched manifests and duplicates', () => {
-    const users = PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
-      ({ dataset }) => dataset.id === 'core.users'
+    const accounts = PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.find(
+      ({ dataset }) => dataset.id === 'core.identity_accounts'
     )!.dataset;
-    const input = manifest([users]);
+    const input = manifest([accounts]);
     const entry = {
       manifest: input,
-      policy: { dataset: users, schema: { table: 'users', columns: [], primaryKey: ['id'] } },
+      policy: {
+        dataset: accounts,
+        schema: { table: 'identity_accounts', columns: [], primaryKey: ['id'] },
+      },
     };
     expect(() => groupPhase8SqliteRestoreDatasets([entry, entry])).toThrow(
       'backup_phase8_restore_target_invalid'
@@ -109,14 +110,14 @@ describe('Phase 8 SQL restore target placement', () => {
       groupPhase8SqliteRestoreDatasets([
         {
           ...entry,
-          manifest: manifest([{ ...users, kind: 'settings' }]),
+          manifest: manifest([{ ...accounts, kind: 'settings' }]),
         },
       ])
     ).toThrow('backup_phase8_restore_target_invalid');
-    expect(() => phase8SqliteRestoreTargetRole({ ...users, store: 'object' })).toThrow(
+    expect(() => phase8SqliteRestoreTargetRole({ ...accounts, store: 'object' })).toThrow(
       'backup_phase8_restore_target_invalid'
     );
-    expect(() => phase8SqliteRestoreTargetRole({ ...users, id: 'lookup.users' })).toThrow(
+    expect(() => phase8SqliteRestoreTargetRole({ ...accounts, id: 'lookup.accounts' })).toThrow(
       'backup_phase8_restore_target_invalid'
     );
   });

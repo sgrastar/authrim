@@ -24,11 +24,9 @@ function store(options: D1Options = {}, now: () => number = () => NOW) {
 }
 const target = { tenantId: 'tenant-a', pluginId: 'plugin-a' };
 const installation = () =>
-  rows<Record<string, unknown>>(database, 'SELECT * FROM plugin_runner_installations');
-const artifacts = () =>
   rows<Record<string, unknown>>(
     database,
-    'SELECT * FROM plugin_runner_dynamic_worker_artifacts ORDER BY artifact_id'
+    "SELECT * FROM plugin_installations WHERE record_kind = 'installation'"
   );
 
 beforeEach(() => {
@@ -38,8 +36,6 @@ beforeEach(() => {
 
 describe('configure enabled', () => {
   const enable = (extra: Record<string, unknown> = {}) => ({ ...target, enabled: true, ...extra });
-  const expectedArtifact = async (version = VERSION_1) =>
-    artifactIdFor(await installationIdFor('tenant-a'), version);
 
   it('creates an enabled installation pinned to the active release', async () => {
     const installationId = await installationIdFor('tenant-a');
@@ -53,29 +49,22 @@ describe('configure enabled', () => {
     });
     expect(installation()).toMatchObject([
       {
+        installation_id: installationId,
+        plugin_id: 'plugin-a',
         state: 'enabled',
         config_version: 1,
         pending_activation_request_id: null,
+        pinned_version_digest: VERSION_1,
+        pinned_activated_at: NOW,
         platform_concurrency_cap: 4,
         platform_rate_per_minute: 60,
         created_at: NOW,
         updated_at: NOW,
       },
     ]);
-    expect(artifacts()).toEqual([
-      {
-        artifact_id: await expectedArtifact(),
-        installation_id: installationId,
-        plugin_id: 'plugin-a',
-        version_digest: VERSION_1,
-        state: 'active',
-        activated_at: NOW,
-        updated_at: NOW,
-      },
-    ]);
   });
 
-  it('commits the installation and artifact in one batch of two statements', async () => {
+  it('commits the installation and pin in one single-statement batch', async () => {
     const { store: s, calls } = store();
     await s.configure(enable());
     const batch = calls.filter((c) => c.kind === 'batch');
@@ -85,20 +74,18 @@ describe('configure enabled', () => {
       'tenant-a',
       'plugin-a',
       'plugin-a',
-      NOW,
-      NOW,
-      null,
-      null,
-      await expectedArtifact(),
-      await installationIdFor('tenant-a'),
-      'plugin-a',
       VERSION_1,
       NOW,
       NOW,
+      NOW,
+      'plugin-a',
+      VERSION_1,
+      null,
+      null,
     ]);
   });
 
-  it('re-enables a disabled installation on its pinned release without a second artifact', async () => {
+  it('re-enables a disabled installation on its pinned release without advancing the pin', async () => {
     const installationId = await seedInstallation(database, { state: 'disabled' });
     seedArtifact(database, installationId, VERSION_1);
     seedPlugin(database, { version: VERSION_2 });
@@ -107,9 +94,16 @@ describe('configure enabled', () => {
       state: 'enabled',
       pinnedVersionDigest: VERSION_1,
     });
-    expect(artifacts()).toHaveLength(1);
-    expect(calls.find((c) => c.kind === 'batch')?.values).toHaveLength(8);
-    expect(installation()).toMatchObject([{ state: 'enabled', created_at: 1, updated_at: 2_000 }]);
+    expect(calls.find((c) => c.kind === 'batch')?.values).toHaveLength(12);
+    expect(installation()).toMatchObject([
+      {
+        state: 'enabled',
+        pinned_version_digest: VERSION_1,
+        pinned_activated_at: 1,
+        created_at: 1,
+        updated_at: 2_000,
+      },
+    ]);
   });
 
   it('activates a staged request and clears its fence', async () => {
@@ -118,7 +112,7 @@ describe('configure enabled', () => {
       store().store.configure(enable({ activationRequestId: 'activation-1' }))
     ).resolves.toMatchObject({ state: 'enabled', pinnedVersionDigest: VERSION_1 });
     expect(installation()).toMatchObject([
-      { state: 'enabled', pending_activation_request_id: null },
+      { state: 'enabled', pending_activation_request_id: null, pinned_version_digest: VERSION_1 },
     ]);
   });
 
@@ -140,19 +134,25 @@ describe('configure enabled', () => {
     await expect(store().store.configure(input)).rejects.toThrow(
       /^plugin_dynamic_activation_request_mismatch$/u
     );
-    expect(artifacts()).toEqual([]);
+    expect(installation().every((row) => row.pinned_version_digest === null)).toBe(true);
   });
 
   it.each([
-    ['no manifest', () => database.exec('DELETE FROM plugin_runner_dynamic_worker_manifests')],
+    [
+      'no manifest',
+      () =>
+        database.exec(
+          'UPDATE plugin_releases SET manifest_state = NULL, manifest_updated_at = NULL'
+        ),
+    ],
     [
       'staging manifest',
-      () => database.exec("UPDATE plugin_runner_dynamic_worker_manifests SET state = 'staging'"),
+      () =>
+        database.exec(
+          "UPDATE plugin_releases SET manifest_state = 'staging', manifest_updated_at = 99 WHERE manifest_state IS NOT NULL"
+        ),
     ],
-    [
-      'revoked release',
-      () => database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'"),
-    ],
+    ['revoked release', () => database.exec("UPDATE plugin_releases SET state = 'revoked'")],
   ])('refuses with %s', async (_label, mutate) => {
     mutate();
     await expect(store().store.configure(enable())).rejects.toThrow(
@@ -165,7 +165,7 @@ describe('configure enabled', () => {
     seedArtifact(database, installationId, VERSION_1);
     seedPlugin(database, { version: VERSION_2 });
     database.exec(
-      `UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked' WHERE version_digest = '${VERSION_1}'`
+      `UPDATE plugin_releases SET state = 'revoked' WHERE version_digest = '${VERSION_1}'`
     );
     await expect(store().store.configure(enable())).rejects.toThrow(
       /^plugin_dynamic_installation_pinned_version_revoked$/u
@@ -198,8 +198,11 @@ describe('configure enabled', () => {
       const id = await seedInstallation(database, { state: 'disabled', configVersion: 1 });
       const { key, ...rest } = options as { key?: string };
       seedConfig(database, id, key ?? 'apiKey', rest);
-      if ('version' in rest)
-        database.exec('UPDATE plugin_runner_installations SET config_version = 1');
+      if ('version' in rest) {
+        database.exec(
+          "UPDATE plugin_installations SET config_version = 1 WHERE record_kind = 'installation'"
+        );
+      }
       await expect(store().store.configure(enable())).rejects.toThrow(
         /^plugin_dynamic_installation_credentials_missing$/u
       );
@@ -232,45 +235,79 @@ describe('configure enabled', () => {
       seedPlugin(database, { slots: [{ configKey: 'apiKey', required: false }] });
       await expect(store().store.configure(enable())).resolves.toMatchObject({ state: 'enabled' });
     });
-    it('fails closed on an unreadable required-count', async () => {
-      const { store: s } = store({
-        intercept: (call) =>
-          call.sql.includes('AS required_count') ? { value: { required_count: 17 } } : undefined,
-      });
-      await expect(s.configure(enable())).rejects.toThrow(
-        /^plugin_dynamic_installation_credential_policy_invalid$/u
+    it('fails closed on invalid or oversized credential slots JSON', async () => {
+      const seventeenSlots = JSON.stringify(
+        Array.from({ length: 17 }, (_, i) => ({
+          config_key: `k${i}`,
+          required: 1,
+          destination_host: `h${i}.example.com`,
+          injection_kind: 'bearer',
+          injection_name: 'Authorization',
+        }))
       );
-      for (const value of [{ required_count: -1 }, { required_count: 'x' }, null]) {
+      for (const slotsJson of [seventeenSlots, '{bad', '{}', '[{"config_key":"a","required":2}]']) {
         const intercepting = store({
-          intercept: (call) => (call.sql.includes('AS required_count') ? { value } : undefined),
+          rewrite: (call, value) =>
+            call.kind === 'first' && call.sql.includes('credential_slots_json') && value
+              ? { ...(value as Record<string, unknown>), credential_slots_json: slotsJson }
+              : value,
         });
         await expect(intercepting.store.configure(enable())).rejects.toThrow(
           /^plugin_dynamic_installation_credential_policy_invalid$/u
         );
       }
     });
-    it('accepts a required-count of exactly sixteen as present', async () => {
+    it('accepts sixteen credential slots and still enforces required ones', async () => {
+      const sixteenSlots = JSON.stringify(
+        Array.from({ length: 16 }, (_, i) => ({
+          config_key: `k${i}`,
+          required: 1,
+          destination_host: `h${i}.example.com`,
+          injection_kind: 'bearer',
+          injection_name: 'Authorization',
+        }))
+      );
       const { store: s } = store({
-        intercept: (call) =>
-          call.sql.includes('AS required_count') ? { value: { required_count: '16' } } : undefined,
+        rewrite: (call, value) =>
+          call.kind === 'first' && call.sql.includes('credential_slots_json') && value
+            ? { ...(value as Record<string, unknown>), credential_slots_json: sixteenSlots }
+            : value,
       });
       await expect(s.configure(enable())).rejects.toThrow(
         /^plugin_dynamic_installation_credentials_missing$/u
       );
     });
-    it('treats a missing-count row as a failure and a string zero as complete', async () => {
+    it('treats an empty encrypted-configs result as missing and a matching row as complete', async () => {
       await seedInstallation(database, { state: 'disabled' });
       const none = store({
-        intercept: (call) => (call.sql.includes('AS missing_count') ? { value: null } : undefined),
+        intercept: (call) =>
+          call.kind === 'all' && call.sql.includes('FROM plugin_encrypted_configs')
+            ? { value: { success: true, results: [], meta: {} } }
+            : undefined,
       });
       await expect(none.store.configure(enable())).rejects.toThrow(
         /^plugin_dynamic_installation_credentials_missing$/u
       );
-      const zero = store({
+      const present = store({
         intercept: (call) =>
-          call.sql.includes('AS missing_count') ? { value: { missing_count: '0' } } : undefined,
+          call.kind === 'all' && call.sql.includes('FROM plugin_encrypted_configs')
+            ? {
+                value: {
+                  success: true,
+                  results: [
+                    {
+                      config_key: 'apiKey',
+                      destination_host: 'api.example.com',
+                      injection_kind: 'bearer',
+                      injection_name: 'Authorization',
+                    },
+                  ],
+                  meta: {},
+                },
+              }
+            : undefined,
       });
-      await expect(zero.store.configure(enable())).resolves.toMatchObject({ state: 'enabled' });
+      await expect(present.store.configure(enable())).resolves.toMatchObject({ state: 'enabled' });
     });
   });
 
@@ -283,16 +320,18 @@ describe('configure enabled', () => {
         },
       });
       await expect(s.configure(enable())).resolves.toMatchObject({ state: 'enabled' });
-      expect(artifacts()).toHaveLength(1);
+      expect(installation()).toMatchObject([
+        { state: 'enabled', pinned_version_digest: VERSION_1 },
+      ]);
     });
     it.each([
-      ['a short batch', [ok]],
-      ['a long batch', [ok, ok, ok]],
-      ['a failed statement', [{ ...ok, success: false }, ok]],
-      ['a statement error', [{ ...ok, error: 'boom' }, ok]],
-      ['no change', [{ ...ok, meta: { changes: 0 } }, ok]],
-      ['two changes', [ok, { ...ok, meta: { changes: 2 } }]],
-      ['no meta changes', [ok, { ...ok, meta: {} }]],
+      ['an empty batch', []],
+      ['a long batch', [ok, ok]],
+      ['a failed statement', [{ ...ok, success: false }]],
+      ['a statement error', [{ ...ok, error: 'boom' }]],
+      ['no change', [{ ...ok, meta: { changes: 0 } }]],
+      ['two changes', [{ ...ok, meta: { changes: 2 } }]],
+      ['no meta changes', [{ ...ok, meta: {} }]],
     ])('reports %s when nothing is reflected', async (_label, results) => {
       const { store: s } = store({
         intercept: (call) => (call.kind === 'batch' ? { value: results } : undefined),
@@ -325,7 +364,7 @@ describe('configure enabled', () => {
       const id = await seedInstallation(database, { state: 'enabled' });
       seedArtifact(database, id, VERSION_1);
       const { store: s } = store({
-        intercept: (call) => (call.kind === 'batch' ? { value: [ok] } : undefined),
+        intercept: (call) => (call.kind === 'batch' ? { value: [] } : undefined),
       });
       await expect(s.configure(enable())).resolves.toMatchObject({
         state: 'enabled',
@@ -335,13 +374,12 @@ describe('configure enabled', () => {
     it.each([
       ['a still-fenced installation', { state: 'enabled' as const, pending: 'x' }, true],
       ['a disabled installation', { state: 'disabled' as const }, true],
-      ['an enabled installation with no artifact', { state: 'enabled' as const }, false],
+      ['an enabled installation with no pin', { state: 'enabled' as const }, false],
     ])('rejects a reflection with %s', async (_label, seed, withArtifact) => {
       const id = await seedInstallation(database, seed);
       if (withArtifact) seedArtifact(database, id, VERSION_1);
       const { store: s } = store({
-        intercept: (call) =>
-          call.kind === 'batch' ? { value: withArtifact ? [ok] : [ok, ok] } : undefined,
+        intercept: (call) => (call.kind === 'batch' ? { value: [ok] } : undefined),
       });
       await expect(
         s.configure(enable('pending' in seed ? { activationRequestId: 'x' } : {}))
@@ -353,7 +391,7 @@ describe('configure enabled', () => {
       const { store: s } = store({
         intercept: (call) => {
           if (call.kind !== 'batch') return undefined;
-          database.exec("UPDATE plugin_runner_dynamic_worker_releases SET state = 'revoked'");
+          database.exec("UPDATE plugin_releases SET state = 'revoked'");
           return { value: [ok] };
         },
       });

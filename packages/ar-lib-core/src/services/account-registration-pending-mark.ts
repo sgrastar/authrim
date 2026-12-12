@@ -40,8 +40,9 @@ export function isValidAccountRegistrationPendingMark(
 }
 
 /**
- * The statement that writes the mark (in the batch that writes its account). An account made
- * again by the same sign-up (a resumed provisioning) keeps the mark it had.
+ * The statement that writes the mark onto `identity_accounts` when an account already exists
+ * (resumed provisioning keeps any mark it already had). `createIdentityGraph` also writes the
+ * three columns directly in `INSERT INTO identity_accounts`.
  */
 export function accountRegistrationPendingInsertStatement(
   tenantId: string,
@@ -49,9 +50,11 @@ export function accountRegistrationPendingInsertStatement(
   mark: AccountRegistrationPendingMark
 ): { sql: string; params: unknown[] } {
   return {
-    sql: `INSERT INTO account_registration_pending (tenant_id, user_id, flow, created_at, expires_at)
-          VALUES (?, ?, ?, ?, ?)
-          ON CONFLICT (tenant_id, user_id) DO NOTHING`,
-    params: [tenantId, userId, mark.flow, mark.createdAt, mark.expiresAt],
+    sql: `UPDATE identity_accounts
+             SET registration_pending_flow = COALESCE(registration_pending_flow, ?),
+                 registration_pending_created_at = COALESCE(registration_pending_created_at, ?),
+                 registration_pending_expires_at = COALESCE(registration_pending_expires_at, ?)
+           WHERE tenant_id = ? AND user_id = ?`,
+    params: [mark.flow, mark.createdAt, mark.expiresAt, tenantId, userId],
   };
 }

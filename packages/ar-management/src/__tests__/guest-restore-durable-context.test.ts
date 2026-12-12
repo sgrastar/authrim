@@ -1,4 +1,7 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 
 import { afterEach, expect, it, vi } from 'vitest';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
@@ -57,18 +60,15 @@ it.each([false, true])(
     const admin = new DatabaseSync(':memory:'),
       target = new DatabaseSync(':memory:');
     databases.push(admin, target);
-    for (const file of ['001_0_5_0_admin_baseline.sql'])
-      admin.exec(
-        readRenderedMigrationSql(
-          new URL(`../../../../migrations/admin/d1/`, import.meta.url),
-          `${file}`
-        )
-      );
+    for (const sql of readCurrentStreamSql(
+      new URL(`../../../../migrations/admin/d1/`, import.meta.url)
+    ))
+      admin.exec(sql);
     target.exec(
       readRenderedMigrationSql(
-        new URL('../../../../migrations/core/d1/', import.meta.url),
-        '010_tenant_backup_restore_target.sql'
-      )
+        new URL('../../../../migrations/admin/d1/', import.meta.url),
+        '005_consolidate_snapshot_boundaries.sql'
+      ).replaceAll('admin_snapshot_boundaries', 'core_snapshot_boundaries')
     );
     target.exec('CREATE TABLE owners(id TEXT PRIMARY KEY NOT NULL,tenant_id TEXT NOT NULL)');
     const primary = adapter(admin),
@@ -110,15 +110,25 @@ it.each([false, true])(
     const inputHead = await inputInventory.head();
     await inputInventory.seal(inputHead.item_count, inputHead.chain_digest);
     admin
-      .prepare(
-        "INSERT INTO tenant_backup_validation_sessions(id,tenant_id,operation_id,fencing_token,state,created_at) VALUES('validated','tenant-a','import',?,'sealed',?)"
-      )
-      .run(durable.lease.fencingToken, now);
-    admin
-      .prepare(
-        "INSERT INTO tenant_backup_input_validations(operation_id,tenant_id,session_id,input_inventory_digest,examined_references,unresolved_provenance) VALUES('import','tenant-a','validated',?,0,0)"
-      )
-      .run(inputHead.chain_digest);
+      .prepare('UPDATE tenant_backup_operations SET validation_summary_json=? WHERE id=?')
+      .run(
+        JSON.stringify({
+          sessions: {
+            validated: {
+              fencing_token: durable.lease.fencingToken,
+              state: 'sealed',
+              created_at: now,
+            },
+          },
+          finalized: {
+            session_id: 'validated',
+            input_inventory_digest: inputHead.chain_digest,
+            examined_references: 0,
+            unresolved_provenance: 0,
+          },
+        }),
+        'import'
+      );
     admin.exec("UPDATE tenant_backup_operations SET phase='prepare_restore_plan'");
     const inventory = new DatabaseTenantBackupRestorePlanInventory(
       primary,

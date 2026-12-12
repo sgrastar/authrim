@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { Env } from '@authrim/ar-lib-core';
@@ -22,25 +21,6 @@ type Row = Record<string, unknown>;
 async function fixture() {
   const f = await logProducerFixture('scheduled', { separateAdmin: true });
   close.push(f.close);
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '015_end_user_groups.sql'
-    )
-  );
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '017_service_group_scim_membership_inputs.sql'
-    )
-  );
-  // The delegation guard reads relationships.from_relation (ReBAC usersets, 020).
-  f.db.exec(
-    readMigrationSource(
-      new URL('../../../../migrations/core/d1/', import.meta.url),
-      '020_relationship_userset_relation.sql'
-    )
-  );
   f.db.exec(
     `INSERT INTO "groups"(id,tenant_id,group_key,display_name,lifecycle_state,created_at,updated_at)
      VALUES('group','tenant-a','group','Group','active',1,1)`
@@ -149,7 +129,7 @@ describe('provisioning memberships on account databases', () => {
     expect(
       rows(
         f.db,
-        'SELECT assignment_type, assignment_id, source_id, ownership_policy FROM provisioning_assignment_ownership'
+        "SELECT scope_target AS assignment_type, subject_id AS assignment_id, source_id, ownership_policy FROM role_assignments WHERE scope_type = 'provisioning_ownership'"
       )
     ).toEqual([
       {
@@ -159,8 +139,12 @@ describe('provisioning memberships on account databases', () => {
         ownership_policy: 'source_owned',
       },
     ]);
-    expect(await f.rows('core.provisioning_assignment_events')).toEqual([
-      expect.objectContaining({ rule_id: f.rule.id, outcome: 'assigned' }),
+    expect(await f.rows('core.core_audit_events')).toEqual([
+      expect.objectContaining({
+        event_category: 'provisioning_assignment',
+        result: 'assigned',
+        payload_json: expect.stringContaining(f.rule.id),
+      }),
     ]);
     expect(f.subjectPuts('user-b')).toBe(1);
     expect(f.subjectPuts('user-a')).toBe(0);
@@ -177,14 +161,19 @@ describe('provisioning memberships on account databases', () => {
     ).rejects.toMatchObject({ status: 400 });
     expect(count(f.shardA, 'SELECT count(*) n FROM group_memberships')).toBe(0);
     expect(count(f.shardB, 'SELECT count(*) n FROM group_memberships')).toBe(0);
-    expect(count(f.db, 'SELECT count(*) n FROM provisioning_assignment_ownership')).toBe(0);
+    expect(
+      count(
+        f.db,
+        "SELECT count(*) n FROM role_assignments WHERE scope_type = 'provisioning_ownership'"
+      )
+    ).toBe(0);
   });
 
   it('keeps one membership row when a request is retried after its ownership step failed', async () => {
     const f = await fixture();
     const input = { eventType: 'jit', subjectId: 'user-b' } as const;
     f.db.exec(
-      "CREATE TRIGGER fail_ownership BEFORE INSERT ON provisioning_assignment_ownership BEGIN SELECT RAISE(ABORT,'ownership failed'); END"
+      "CREATE TRIGGER fail_ownership BEFORE INSERT ON role_assignments WHEN NEW.scope_type = 'provisioning_ownership' BEGIN SELECT RAISE(ABORT,'ownership failed'); END"
     );
     await expect(
       f.repo.evaluateProvisioningAssignmentRule('tenant-a', f.rule.id, input)
@@ -198,9 +187,12 @@ describe('provisioning memberships on account databases', () => {
     await f.repo.evaluateProvisioningAssignmentRule('tenant-a', f.rule.id, input);
     const written = rows(f.shardB, 'SELECT id, lifecycle_state FROM group_memberships');
     expect(written.map((row) => row.lifecycle_state)).toEqual(['active']);
-    expect(rows(f.db, 'SELECT assignment_id FROM provisioning_assignment_ownership')).toEqual([
-      { assignment_id: written[0]?.id },
-    ]);
+    expect(
+      rows(
+        f.db,
+        "SELECT subject_id AS assignment_id FROM role_assignments WHERE scope_type = 'provisioning_ownership'"
+      )
+    ).toEqual([{ assignment_id: written[0]?.id }]);
     // Every write of the row (made, taken back, made again, written again) dropped the claims.
     expect(f.subjectPuts('user-b')).toBe(4);
   });
@@ -217,7 +209,12 @@ describe('provisioning memberships on account databases', () => {
     expect(rows(f.shardB, 'SELECT lifecycle_state FROM group_memberships')).toEqual([
       { lifecycle_state: 'revoked' },
     ]);
-    expect(count(f.db, 'SELECT count(*) n FROM provisioning_assignment_ownership')).toBe(0);
+    expect(
+      count(
+        f.db,
+        "SELECT count(*) n FROM role_assignments WHERE scope_type = 'provisioning_ownership'"
+      )
+    ).toBe(0);
   });
 
   it('does not take back a row a later write stamped while this request failed', async () => {
@@ -242,7 +239,7 @@ describe('provisioning memberships on account databases', () => {
     const f = await fixture();
     const queryOne = f.adapter.queryOne.bind(f.adapter);
     vi.spyOn(f.adapter, 'queryOne').mockImplementation(async (sql, params, options) => {
-      if (sql === 'SELECT state FROM log_iceberg_core_publications WHERE id=?')
+      if (sql === 'SELECT iceberg_state AS state FROM core_audit_events WHERE id=?')
         throw new Error('metadata read failed');
       return queryOne(sql, params, options);
     });
@@ -267,7 +264,9 @@ describe('provisioning memberships on account databases', () => {
     const observed = Math.floor(f.now / 1000) - 5;
     f.shardB.exec(`UPDATE group_memberships SET updated_at = ${observed}`);
     const [membership] = rows(f.shardB, 'SELECT id FROM group_memberships');
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const signal = signalFor(String(membership?.id));
     const before = f.subjectPuts('user-b');
     await expect(f.repo.recordExternalLifecycleSignal('tenant-a', signal)).resolves.toMatchObject({
@@ -278,7 +277,7 @@ describe('provisioning memberships on account databases', () => {
     ]);
     const [decision] = rows(
       f.db,
-      'SELECT subject_id, account_id, decision, propagation_targets_json FROM external_lifecycle_signal_decisions'
+      "SELECT subject_id, account_id, decision, propagation_targets_json FROM external_lifecycle_signals WHERE record_kind = 'signal_event'"
     );
     expect(decision).toMatchObject({
       subject_id: 'user-b',
@@ -329,10 +328,14 @@ describe('provisioning memberships on account databases', () => {
       subjectId: 'user-b',
     });
     const [membership] = rows(f.shardB, 'SELECT id FROM group_memberships');
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const signal = signalFor(String(membership?.id));
     await f.repo.recordExternalLifecycleSignal('tenant-a', signal);
-    f.db.exec('UPDATE external_lifecycle_signal_decisions SET account_id = NULL');
+    f.db.exec(
+      "UPDATE external_lifecycle_signals SET account_id = NULL WHERE record_kind = 'signal_event'"
+    );
     await expect(f.repo.recordExternalLifecycleSignal('tenant-a', signal)).rejects.toMatchObject({
       status: 409,
       code: 'lifecycle_decision_incomplete',
@@ -346,7 +349,9 @@ describe('provisioning memberships on account databases', () => {
       subjectId: 'user-b',
     });
     const [membership] = rows(f.shardB, 'SELECT id FROM group_memberships');
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const signal = signalFor(String(membership?.id));
     await f.repo.recordExternalLifecycleSignal('tenant-a', signal);
     f.shards.delete('user-b');
@@ -363,7 +368,9 @@ describe('provisioning memberships on account databases', () => {
       subjectId: 'user-a',
     });
     const [membership] = rows(f.shardA, 'SELECT id FROM group_memberships');
-    f.db.exec("UPDATE provisioning_assignment_ownership SET revoke_policy='auto'");
+    f.db.exec(
+      "UPDATE role_assignments SET revoke_policy='auto' WHERE scope_type='provisioning_ownership'"
+    );
     const signal = { ...signalFor(String(membership?.id)), subjectId: undefined };
     await expect(f.repo.recordExternalLifecycleSignal('tenant-a', signal)).rejects.toMatchObject({
       status: 400,
@@ -383,6 +390,11 @@ describe('provisioning memberships on account databases', () => {
     expect(rows(f.shardA, 'SELECT lifecycle_state FROM group_memberships')).toEqual([
       { lifecycle_state: 'active' },
     ]);
-    expect(count(f.db, 'SELECT count(*) n FROM external_lifecycle_signal_events')).toBe(0);
+    expect(
+      count(
+        f.db,
+        "SELECT count(*) n FROM external_lifecycle_signals WHERE record_kind = 'signal_event'"
+      )
+    ).toBe(0);
   });
 });

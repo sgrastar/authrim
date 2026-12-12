@@ -30,7 +30,7 @@ describe('Phase 0c interrupted TOTP repair', () => {
     expect(source).toContain('phase0c_totp_repair_stage_${repairStage}_failed');
     expect(source).toContain('const MAX_REPAIR_USERS = 1_200');
     expect(source).toContain('const REPAIR_DELETE_CONCURRENCY = 8');
-    expect(source).not.toContain('DELETE FROM identity_sensitive_values');
+    expect(source).not.toContain('DELETE FROM account_pii_records');
     expect(source).not.toContain('console.log');
   });
 

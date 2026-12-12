@@ -204,9 +204,9 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
     const metadata = metadataToJson(input.metadata);
     const insert = await this.executor.execute(
       `INSERT INTO logging_delivery_events (
-        id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
+        id, record_kind, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
         error_class, object_catalog_id, created_at, updated_at, next_retry_at, metadata
-      ) VALUES (?, ?, ?, ?, ?, ?, 'retrying', ?, 'delivery_in_progress', ?, ?, ?, ?, ?)
+      ) VALUES (?, 'delivery_event', ?, ?, ?, ?, ?, 'retrying', ?, 'delivery_in_progress', ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO NOTHING`,
       [
         input.id,
@@ -233,6 +233,7 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
        SET tenant_key = ?, destination_id = ?, log_type = ?, plane = ?, lane = ?,
            attempt_count = ?, object_catalog_id = ?, updated_at = ?, next_retry_at = ?, metadata = ?
        WHERE id = ?
+         AND record_kind = 'delivery_event'
          AND status = 'retrying'
          AND error_class = 'delivery_in_progress'
          AND next_retry_at IS NOT NULL
@@ -264,6 +265,7 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
        SET status = 'delivered', attempt_count = ?, error_class = NULL,
            object_catalog_id = ?, updated_at = ?, next_retry_at = NULL, metadata = ?
        WHERE id = ?
+         AND record_kind = 'delivery_event'
          AND status = 'retrying'
          AND error_class = 'delivery_in_progress'`,
       [
@@ -295,7 +297,7 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
   async releaseClaim(id: string): Promise<void> {
     await this.executor.execute(
       `DELETE FROM logging_delivery_events
-       WHERE id = ? AND status = 'retrying' AND error_class = 'delivery_in_progress'`,
+       WHERE id = ? AND record_kind = 'delivery_event' AND status = 'retrying' AND error_class = 'delivery_in_progress'`,
       [id]
     );
   }
@@ -304,7 +306,7 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
     await this.executor.execute(
       `UPDATE logging_delivery_events
        SET error_class = 'delivery_emission_uncertain', updated_at = ?, next_retry_at = NULL
-       WHERE id = ? AND status = 'retrying' AND error_class = 'delivery_in_progress'`,
+       WHERE id = ? AND record_kind = 'delivery_event' AND status = 'retrying' AND error_class = 'delivery_in_progress'`,
       [now, id]
     );
   }
@@ -332,9 +334,9 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
     if (shouldPersistIndividualDeliveryEvent(record)) {
       const insert = await this.executor.execute(
         `INSERT INTO logging_delivery_events (
-          id, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
+          id, record_kind, tenant_key, destination_id, log_type, plane, lane, status, attempt_count,
           error_class, object_catalog_id, created_at, updated_at, next_retry_at, metadata
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, 'delivery_event', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO NOTHING`,
         [
           record.id,
@@ -405,16 +407,17 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
     const bucketEndAt = bucketStartAt + intervalMs;
 
     const update = await this.executor.execute(
-      `UPDATE logging_delivery_event_aggregates
-       SET bucket_end_at = ?,
+      `UPDATE logging_usage_aggregates
+       SET window_end_at = ?,
            batch_count = batch_count + ?,
            record_count = record_count + ?,
            byte_count = byte_count + ?,
            attempt_count_sum = attempt_count_sum + ?,
-           first_seen_at = CASE WHEN first_seen_at < ? THEN first_seen_at ELSE ? END,
-           last_seen_at = CASE WHEN last_seen_at > ? THEN last_seen_at ELSE ? END,
+           first_seen_at = CASE WHEN first_seen_at IS NULL OR first_seen_at > ? THEN ? ELSE first_seen_at END,
+           last_seen_at = CASE WHEN last_seen_at IS NULL OR last_seen_at < ? THEN ? ELSE last_seen_at END,
            updated_at = ?
-       WHERE bucket_start_at = ?
+       WHERE aggregate_kind = 'delivery_bucket'
+         AND window_start_at = ?
          AND bucket_shard = ?
          AND tenant_key = ?
          AND destination_id = ?
@@ -447,13 +450,36 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
       return;
     }
 
+    const id = createLoggingId('ldb', input.eventAt);
     await this.executor.execute(
-      `INSERT INTO logging_delivery_event_aggregates (
-        bucket_start_at, bucket_end_at, bucket_shard, tenant_key, destination_id, log_type, plane,
-        lane, status, batch_count, record_count, byte_count, attempt_count_sum,
-        first_seen_at, last_seen_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO logging_usage_aggregates (
+        id, aggregate_kind, window_start_at, window_end_at, bucket_shard, tenant_key, destination_id,
+        log_type, plane, lane, status, batch_count, record_count, byte_count, attempt_count_sum,
+        first_seen_at, last_seen_at, created_at, updated_at
+      ) VALUES (?, 'delivery_bucket', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (window_start_at, bucket_shard, tenant_key, destination_id, log_type, plane, lane, status)
+      WHERE aggregate_kind = 'delivery_bucket'
+      DO UPDATE SET
+        window_end_at = excluded.window_end_at,
+        batch_count = logging_usage_aggregates.batch_count + excluded.batch_count,
+        record_count = logging_usage_aggregates.record_count + excluded.record_count,
+        byte_count = logging_usage_aggregates.byte_count + excluded.byte_count,
+        attempt_count_sum = logging_usage_aggregates.attempt_count_sum + excluded.attempt_count_sum,
+        first_seen_at = CASE
+          WHEN logging_usage_aggregates.first_seen_at IS NULL
+            OR excluded.first_seen_at < logging_usage_aggregates.first_seen_at
+          THEN excluded.first_seen_at
+          ELSE logging_usage_aggregates.first_seen_at
+        END,
+        last_seen_at = CASE
+          WHEN logging_usage_aggregates.last_seen_at IS NULL
+            OR excluded.last_seen_at > logging_usage_aggregates.last_seen_at
+          THEN excluded.last_seen_at
+          ELSE logging_usage_aggregates.last_seen_at
+        END,
+        updated_at = excluded.updated_at`,
       [
+        id,
         bucketStartAt,
         bucketEndAt,
         bucketShard,
@@ -467,6 +493,7 @@ export class SqlLoggingDeliveryEventStore implements LoggingDeliveryEventStore {
         recordCount,
         byteCount,
         attemptCount,
+        input.eventAt,
         input.eventAt,
         input.eventAt,
         input.eventAt,

@@ -6,7 +6,7 @@ function database(options: { rowsAffected?: number; conflict?: boolean; rows?: u
   const adapter = {
     query: vi.fn(async (_sql: string, _params?: unknown[]) => options.rows ?? []),
     queryOne: vi.fn(async (_sql: string, _params?: unknown[]) =>
-      options.conflict ? { session_id: 'session-1' } : null
+      options.conflict ? { id: 'session-1' } : null
     ),
     execute: vi.fn(async (_sql: string, _params?: unknown[]) => ({
       success: true,
@@ -56,6 +56,7 @@ describe('CloudflareAgentMcpSessionRegistry register', () => {
       'client:client-1',
       1_000,
       1_000,
+      1_000,
       2_000,
       3_000,
       'tenant-1',
@@ -73,7 +74,7 @@ describe('CloudflareAgentMcpSessionRegistry register', () => {
       new CloudflareAgentMcpSessionRegistry(conflicting).register(registration)
     ).resolves.toBe('conflict');
     expect(conflicting.queryOne).toHaveBeenCalledWith(
-      'SELECT session_id FROM admin_agent_mcp_sessions WHERE session_id = ?',
+      'SELECT id FROM agent_auth_sessions WHERE id = ?',
       ['session-1']
     );
     const full = database({ rowsAffected: 0 });
@@ -124,6 +125,8 @@ describe('CloudflareAgentMcpSessionRegistry touch', () => {
     await expect(new CloudflareAgentMcpSessionRegistry(adapter).touch(touch)).resolves.toBe(true);
     expect(adapter.execute.mock.calls[0]?.[1]).toEqual([
       1_500,
+      1_500,
+      2_500,
       2_500,
       'session-1',
       'tenant-1',
@@ -171,7 +174,7 @@ describe('CloudflareAgentMcpSessionRegistry delete and listExpired', () => {
   it('deletes only the session bound to the same Grant and client', async () => {
     const adapter = database();
     await new CloudflareAgentMcpSessionRegistry(adapter).delete(touch);
-    expect(adapter.execute.mock.calls[0]?.[0]).toMatch(/^DELETE FROM admin_agent_mcp_sessions/u);
+    expect(adapter.execute.mock.calls[0]?.[0]).toMatch(/^DELETE FROM agent_auth_sessions/u);
     expect(adapter.execute.mock.calls[0]?.[1]).toEqual([
       'session-1',
       'tenant-1',
@@ -182,13 +185,13 @@ describe('CloudflareAgentMcpSessionRegistry delete and listExpired', () => {
 
   it('maps expired rows to session identities and binds the cutoff twice', async () => {
     const adapter = database({
-      rows: [{ session_id: 's-1', tenant_id: 't-1', grant_id: 'g-1', client_id: 'c-1' }],
+      rows: [{ id: 's-1', tenant_id: 't-1', grant_id: 'g-1', client_id: 'c-1' }],
     });
     await expect(
       new CloudflareAgentMcpSessionRegistry(adapter).listExpired(500, 10)
     ).resolves.toEqual([{ sessionId: 's-1', tenantId: 't-1', grantId: 'g-1', clientId: 'c-1' }]);
     expect(adapter.query.mock.calls[0]?.[0]).toMatch(
-      /SELECT session_id, tenant_id, grant_id, client_id[\s\S]+expires_at <= \?/u
+      /SELECT id, tenant_id, grant_id, client_id[\s\S]+expires_at <= \?/u
     );
     expect(adapter.query.mock.calls[0]?.[1]).toEqual([500, 500, 10]);
   });

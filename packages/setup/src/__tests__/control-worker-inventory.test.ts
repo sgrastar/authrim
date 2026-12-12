@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadControlGeneratedD1Bindings } from '../core/control-generated-state.js';
 import {
   buildControlWorkerInventoryRegistrationPlan,
   compileControlWorkerInventoryFromArtifacts,
@@ -24,12 +25,10 @@ describe('control worker desired inventory registration', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readRenderedMigrationSql(
-        resolve(ROOT_DIR, 'migrations/control/d1/'),
-        '001_0_5_0_control_baseline.sql'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(ROOT_DIR, 'migrations/control/d1/'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
   });
 
   afterEach(() => database.close());
@@ -70,21 +69,21 @@ describe('control worker desired inventory registration', () => {
       provisioning_capability_state: 'disabled',
     });
 
-    expect(
-      database
-        .prepare(
-          `SELECT max_concurrent_provisioning, max_ready_spares, max_d1_resources,
-                  daily_d1_create_budget, target_account_count
-             FROM control_environment_resource_policies
-            WHERE environment_id = 'env-test'`
-        )
-        .get()
-    ).toEqual({
-      max_concurrent_provisioning: 2,
-      max_ready_spares: 2,
-      max_d1_resources: 1000,
-      daily_d1_create_budget: 20,
-      target_account_count: 100000,
+    const resourcePolicy = JSON.parse(
+      (
+        database
+          .prepare(
+            `SELECT resource_policy_json FROM control_environments WHERE environment_id = 'env-test'`
+          )
+          .get() as { resource_policy_json: string }
+      ).resource_policy_json
+    ) as Record<string, unknown>;
+    expect(resourcePolicy).toMatchObject({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 2,
+      maxDbResources: 1000,
+      dailyDbCreateBudget: 20,
+      targetAccountCount: 100000,
     });
     expect(
       database
@@ -151,8 +150,10 @@ describe('control worker desired inventory registration', () => {
 
     const inventory = database
       .prepare(
-        `SELECT worker_script_name, package_name, status, review_state
-           FROM control_desired_worker_inventory ORDER BY worker_script_name`
+        `SELECT service_name AS worker_script_name, package_name, status, review_state
+           FROM control_service_inventory
+          WHERE record_kind = 'service'
+          ORDER BY service_name`
       )
       .all() as Array<Record<string, unknown>>;
     expect(inventory).toEqual([
@@ -171,9 +172,11 @@ describe('control worker desired inventory registration', () => {
     ]);
     const controlTokens = database
       .prepare(
-        `SELECT binding_name, secret_capability
-           FROM control_worker_desired_bindings
-          WHERE worker_script_name = 'test-ar-control' AND binding_kind = 'secret'
+        `SELECT binding_name, target_identifier AS secret_capability
+           FROM control_service_bindings
+          WHERE binding_scope = 'service'
+            AND service_key = 'test-ar-control'
+            AND binding_kind = 'secret'
           ORDER BY binding_name`
       )
       .all() as Array<Record<string, unknown>>;
@@ -191,9 +194,10 @@ describe('control worker desired inventory registration', () => {
     const managementLookupSecrets = database
       .prepare(
         `SELECT binding_name
-           FROM control_worker_desired_bindings
-          WHERE worker_script_name = 'test-ar-management'
-            AND secret_capability = 'lookup_blind_index'
+           FROM control_service_bindings
+          WHERE binding_scope = 'service'
+            AND service_key = 'test-ar-management'
+            AND target_identifier = 'lookup_blind_index'
           ORDER BY binding_name`
       )
       .all() as Array<Record<string, unknown>>;
@@ -201,64 +205,99 @@ describe('control worker desired inventory registration', () => {
       { binding_name: 'LOOKUP_HMAC_KEY_SLOT_A' },
       { binding_name: 'LOOKUP_HMAC_KEY_SLOT_B' },
     ]);
-    const dataRoles = database
+    const roleFlags = database
       .prepare(
-        `SELECT worker_script_name, data_role
-           FROM control_worker_required_data_roles
-          ORDER BY worker_script_name, data_role`
+        `SELECT service_name AS worker_script_name,
+                requires_tenant_core_default, requires_tenant_core_users,
+                requires_tenant_pii, requires_lookup, payload_json
+           FROM control_service_inventory
+          WHERE record_kind = 'service'
+          ORDER BY service_name`
       )
-      .all() as Array<Record<string, unknown>>;
-    expect(dataRoles).toEqual([
-      { worker_script_name: 'test-ar-control', data_role: 'control' },
-      { worker_script_name: 'test-ar-management', data_role: 'lookup' },
-      { worker_script_name: 'test-ar-management', data_role: 'tenant_core/default' },
-      { worker_script_name: 'test-ar-management', data_role: 'tenant_core/users' },
-      { worker_script_name: 'test-ar-management', data_role: 'tenant_pii' },
+      .all() as Array<{
+      worker_script_name: string;
+      requires_tenant_core_default: number;
+      requires_tenant_core_users: number;
+      requires_tenant_pii: number;
+      requires_lookup: number;
+      payload_json: string;
+    }>;
+    expect(
+      roleFlags.map((row) => ({
+        worker_script_name: row.worker_script_name,
+        requires_tenant_core_default: row.requires_tenant_core_default,
+        requires_tenant_core_users: row.requires_tenant_core_users,
+        requires_tenant_pii: row.requires_tenant_pii,
+        requires_lookup: row.requires_lookup,
+        requiredDataRoles: (JSON.parse(row.payload_json) as { requiredDataRoles: string[] })
+          .requiredDataRoles,
+      }))
+    ).toEqual([
+      {
+        worker_script_name: 'test-ar-control',
+        requires_tenant_core_default: 0,
+        requires_tenant_core_users: 0,
+        requires_tenant_pii: 0,
+        requires_lookup: 0,
+        requiredDataRoles: ['control'],
+      },
+      {
+        worker_script_name: 'test-ar-management',
+        requires_tenant_core_default: 1,
+        requires_tenant_core_users: 1,
+        requires_tenant_pii: 1,
+        requires_lookup: 1,
+        requiredDataRoles: [
+          'lookup',
+          'tenant_core/default',
+          'tenant_core/users',
+          'tenant_pii',
+        ],
+      },
     ]);
     database.exec(
       `INSERT INTO control_residency_partitions (
          environment_id, residency_policy_id, residency_partition, location_hint,
          status, created_at, updated_at
        ) VALUES ('env-test', 'default', 'jp', 'apac', 'active', 100, 100);
-       UPDATE control_environment_resource_policies
-          SET max_d1_resources = 100
-        WHERE environment_id = 'env-test';
-       INSERT INTO control_desired_resources (
-         desired_resource_id, environment_id, resource_kind, logical_shard_id,
+       INSERT INTO control_resources (
+         resource_id, environment_id, resource_class, resource_kind, logical_id,
          deterministic_name, ownership_fingerprint, provisioning_state,
          origin_operation_id, provider_create_state, provider_resource_id,
-         provider_identity_checkpointed_at, created_at, updated_at
+         observed_state, provider_identity_checkpointed_at, created_at, updated_at
        ) VALUES (
-         'resource-users-jp-1', 'env-test', 'd1', 'users:jp:1',
+         'resource-users-jp-1', 'env-test', 'managed', 'd1', 'users:jp:1',
          'authrim-test-users-jp-1', 'fingerprint-users-jp-1', 'ready',
-         '${plan.operationId}', 'identified', 'database-users-jp-1', 100, 100, 100
+         '${plan.operationId}', 'identified', '11111111-1111-1111-1111-111111111111',
+         'present', 100, 100, 100
        );
        INSERT INTO control_tenant_shards (
          shard_id, environment_id, data_role, residency_policy_id, residency_partition,
-         generation, logical_shard_id, binding_ref, d1_desired_resource_id,
+         generation, logical_shard_id, binding_ref, desired_resource_id,
          location_hint, status, created_at, updated_at
        ) VALUES (
          'shard-users-jp-1', 'env-test', 'tenant_core/users', 'default', 'jp',
-         1, 'users:jp:1', 'TDB_USERS_0001_CORE', 'resource-users-jp-1',
+         1, 'users:jp:1', 'ENV_TEST_TDB_USERS_0001_CORE', 'resource-users-jp-1',
          'apac', 'ready', 100, 100
        );`
     );
-    expect(
-      database
-        .prepare(
-          `SELECT worker_script_name, binding_name, data_role, logical_resource_id
-             FROM control_desired_worker_binding_export
-            WHERE binding_name = 'TDB_USERS_0001_CORE'`
-        )
-        .all()
-    ).toEqual([
-      {
-        worker_script_name: 'test-ar-management',
-        binding_name: 'TDB_USERS_0001_CORE',
-        data_role: 'tenant_core/users',
-        logical_resource_id: 'resource-users-jp-1',
-      },
-    ]);
+    await expect(
+      loadControlGeneratedD1Bindings({
+        controlDatabaseName: 'control-db',
+        environmentId: 'env-test',
+        query: async <T extends Record<string, unknown>>(_db: string, sql: string) =>
+          database.prepare(sql).all() as T[],
+      })
+    ).resolves.toEqual({
+      bindings: [
+        {
+          binding: 'ENV_TEST_TDB_USERS_0001_CORE',
+          name: 'authrim-test-users-jp-1',
+          id: '11111111-1111-1111-1111-111111111111',
+        },
+      ],
+      pending: [],
+    });
     const serialized = JSON.stringify({ plan, inventory, controlTokens });
     expect(serialized).not.toMatch(/BEGIN (?:RSA |EC )?PRIVATE KEY/u);
     expect(serialized).not.toContain('@example.com');
@@ -320,9 +359,17 @@ describe('control worker desired inventory registration', () => {
     });
     database.exec(first.bootstrapSql);
     database.exec(first.workerSql[0].sql);
+    const customizedPolicy = JSON.stringify({
+      maxConcurrentProvisioning: 2,
+      maxReadySpares: 2,
+      maxDbResources: 1000,
+      dailyDbCreateBudget: 20,
+      targetAccountCount: 43210,
+      updatedAt: 150,
+    });
     database.exec(
-      `UPDATE control_environment_resource_policies
-          SET target_account_count = 43210, updated_at = 150
+      `UPDATE control_environments
+          SET resource_policy_json = '${customizedPolicy}'
         WHERE environment_id = 'env-test';
        UPDATE control_residency_partitions
           SET status = 'disabled', updated_at = 150
@@ -331,15 +378,19 @@ describe('control worker desired inventory registration', () => {
     database.exec(first.bootstrapSql);
     database.exec(first.workerSql[0].sql);
 
-    expect(
-      database
-        .prepare(
-          `SELECT target_account_count, updated_at
-             FROM control_environment_resource_policies
-            WHERE environment_id = 'env-test'`
-        )
-        .get()
-    ).toEqual({ target_account_count: 43210, updated_at: 150 });
+    const preservedPolicy = JSON.parse(
+      (
+        database
+          .prepare(
+            `SELECT resource_policy_json FROM control_environments WHERE environment_id = 'env-test'`
+          )
+          .get() as { resource_policy_json: string }
+      ).resource_policy_json
+    ) as { targetAccountCount: number; updatedAt: number };
+    expect({
+      target_account_count: preservedPolicy.targetAccountCount,
+      updated_at: preservedPolicy.updatedAt,
+    }).toEqual({ target_account_count: 43210, updated_at: 150 });
     expect(
       database
         .prepare(
@@ -371,14 +422,26 @@ describe('control worker desired inventory registration', () => {
     database.exec(changed.bootstrapSql);
     database.exec(changed.workerSql[0].sql);
 
-    const events = database
-      .prepare(
-        `SELECT previous_manifest_hash, next_manifest_hash
-           FROM control_worker_inventory_change_events
-          WHERE worker_script_name = 'test-ar-control'
-          ORDER BY created_at`
-      )
-      .all() as Array<Record<string, unknown>>;
+    const events = (
+      database
+        .prepare(
+          `SELECT payload_json
+             FROM control_service_inventory
+            WHERE record_kind = 'change_event'
+              AND service_name = 'test-ar-control'
+            ORDER BY created_at`
+        )
+        .all() as Array<{ payload_json: string }>
+    ).map((row) => {
+      const parsed = JSON.parse(row.payload_json) as {
+        previous_manifest_hash: string | null;
+        next_manifest_hash: string;
+      };
+      return {
+        previous_manifest_hash: parsed.previous_manifest_hash,
+        next_manifest_hash: parsed.next_manifest_hash,
+      };
+    });
     expect(events).toEqual([
       { previous_manifest_hash: null, next_manifest_hash: firstRecords[0].sourceManifestHash },
       { previous_manifest_hash: firstRecords[0].sourceManifestHash, next_manifest_hash: HASH_B },
@@ -386,8 +449,8 @@ describe('control worker desired inventory registration', () => {
     expect(
       database
         .prepare(
-          `SELECT COUNT(*) AS count FROM control_worker_desired_bindings
-            WHERE worker_script_name = 'test-ar-control'`
+          `SELECT COUNT(*) AS count FROM control_service_bindings
+            WHERE binding_scope = 'service' AND service_key = 'test-ar-control'`
         )
         .get()
     ).toEqual({ count: firstRecords[0].bindings.length });
@@ -475,8 +538,8 @@ describe('control worker desired inventory registration', () => {
     expect(
       database
         .prepare(
-          `SELECT status FROM control_desired_worker_inventory
-            WHERE worker_script_name = 'test-ar-management'`
+          `SELECT status FROM control_service_inventory
+            WHERE record_kind = 'service' AND service_name = 'test-ar-management'`
         )
         .get()
     ).toEqual({ status: 'disabled' });
@@ -489,15 +552,26 @@ describe('control worker desired inventory registration', () => {
     for (const worker of reactivated.workerSql) database.exec(worker.sql);
     database.exec(reactivated.bootstrapSql);
     for (const worker of reactivated.workerSql) database.exec(worker.sql);
-    const statusEvents = database
-      .prepare(
-        `SELECT json_extract(diff_json, '$.previous_status') AS previous_status,
-                json_extract(diff_json, '$.next_status') AS next_status
-           FROM control_worker_inventory_change_events
-          WHERE worker_script_name = 'test-ar-management'
-          ORDER BY created_at`
-      )
-      .all() as Array<Record<string, unknown>>;
+    const statusEvents = (
+      database
+        .prepare(
+          `SELECT payload_json
+             FROM control_service_inventory
+            WHERE record_kind = 'change_event'
+              AND service_name = 'test-ar-management'
+            ORDER BY created_at`
+        )
+        .all() as Array<{ payload_json: string }>
+    ).map((row) => {
+      const parsed = JSON.parse(row.payload_json) as {
+        previous_status: string | null;
+        next_status: string;
+      };
+      return {
+        previous_status: parsed.previous_status,
+        next_status: parsed.next_status,
+      };
+    });
     expect(statusEvents).toEqual([
       { previous_status: null, next_status: 'active' },
       { previous_status: 'active', next_status: 'disabled' },
@@ -544,8 +618,10 @@ describe('control worker desired inventory registration', () => {
     expect(
       database
         .prepare(
-          `SELECT worker_script_name, status FROM control_desired_worker_inventory
-            ORDER BY worker_script_name`
+          `SELECT service_name AS worker_script_name, status
+             FROM control_service_inventory
+            WHERE record_kind = 'service'
+            ORDER BY service_name`
         )
         .all()
     ).toEqual([
@@ -564,8 +640,10 @@ describe('control worker desired inventory registration', () => {
     expect(
       database
         .prepare(
-          `SELECT worker_script_name, deployment_target, status
-             FROM control_desired_worker_inventory ORDER BY worker_script_name`
+          `SELECT service_name AS worker_script_name, deployment_target, status
+             FROM control_service_inventory
+            WHERE record_kind = 'service'
+            ORDER BY service_name`
         )
         .all()
     ).toEqual([

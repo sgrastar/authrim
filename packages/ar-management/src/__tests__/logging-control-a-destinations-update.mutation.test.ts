@@ -48,7 +48,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { ADMIN_PERMISSIONS } from '@authrim/ar-lib-core';
 import { createApp, destinationRow, resetAdapter, routeSql } from './logging-control-a-harness';
-import { must } from './helpers/must';
 
 const UPDATE = ADMIN_PERMISSIONS.STORAGE_DESTINATIONS_UPDATE;
 type Body = Record<string, any>;
@@ -107,24 +106,93 @@ const same = (extra: Record<string, unknown> = {}) => ({
 });
 
 function world(row: Record<string, unknown> | null, capabilities: string[] = ['archive_write']) {
+  const effectiveRow =
+    row === null
+      ? null
+      : {
+          capabilities_json: JSON.stringify(
+            Object.fromEntries(
+              capabilities.map((capability) => [capability, { source: 'manual', enabled: 1 }])
+            )
+          ),
+          overrides_json: JSON.stringify([
+            {
+              id: 'ov_1',
+              log_type: 'diagnostic',
+              plane: 'archive',
+              destination_id: 'dest_1',
+              enabled: 1,
+            },
+          ]),
+          ...row,
+        };
   routeSql(mockAdapter, {
-    one: [
-      {
-        match: /assignment_count/,
-        result: {
-          assignment_count: '2',
-          logging_override_count: 1,
-          fallback_policy_count: '3',
-          critical_policy_count: 4,
-          sensitive_detail_policy_count: 5,
-        },
-      },
-      { match: /FROM admin_destinations/, result: row },
-    ],
+    one: [{ match: /FROM admin_destinations/, result: effectiveRow }],
     many: [
       {
-        match: /FROM admin_destination_capabilities/,
-        result: capabilities.map((capability) => ({ capability })),
+        match: /FROM settings_documents/,
+        result: [
+          {
+            doc_kind: 'logging_fallback_policy',
+            status: 'active',
+            document_json: JSON.stringify({ fallback_destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_fallback_policy',
+            status: 'active',
+            document_json: JSON.stringify({ fallback_destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_fallback_policy',
+            status: 'active',
+            document_json: JSON.stringify({ fallback_destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_critical_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_critical_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_critical_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_critical_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_sensitive_detail_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_sensitive_detail_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_sensitive_detail_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_sensitive_detail_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+          {
+            doc_kind: 'logging_sensitive_detail_policy',
+            status: 'active',
+            document_json: JSON.stringify({ destination_id: 'dest_1' }),
+          },
+        ],
       },
     ],
   });
@@ -175,9 +243,6 @@ describe('POST /:id/diff-preview', () => {
       },
     });
     expect(typeof res.body.item.previewed_at).toBe('number');
-    expect(
-      must(mockAdapter.queryOne.mock.calls.find(([s]) => String(s).includes('assignment_count')))[1]
-    ).toEqual(['dest_1', 'dest_1', 'dest_1', 'dest_1', 'dest_1']);
     expect(mockAdapter.execute).not.toHaveBeenCalled();
   });
 
@@ -187,9 +252,14 @@ describe('POST /:id/diff-preview', () => {
     expect((await preview(same(), { 'if-match': '"v2"' })).body.item.expected_version).toBe(2);
   });
 
-  it('defaults affected counts to zero when the aggregate row is missing', async () => {
+  it('defaults affected counts to zero when the destination is inactive and has no policies', async () => {
     routeSql(mockAdapter, {
-      one: [{ match: /FROM admin_destinations/, result: current() }],
+      one: [
+        {
+          match: /FROM admin_destinations/,
+          result: current({ lifecycle_status: 'disabled', overrides_json: '[]' }),
+        },
+      ],
     });
     const res = await preview(same());
     expect(res.body.item.affected_assignments).toEqual({
@@ -352,7 +422,7 @@ describe('PATCH /:id', () => {
     expect(mockAdapter.queryOne).not.toHaveBeenCalled();
   });
 
-  it('applies a non-delivery change without step-up using one atomic batch', async () => {
+  it('applies a non-delivery change without step-up using one atomic CAS update', async () => {
     world(current());
     const res = await patch(same({ display_name: 'Pretty', description: 'new' }), {
       'if-match': '"v3"',
@@ -365,13 +435,10 @@ describe('PATCH /:id', () => {
     });
     expect(res.body.audit_id).toBe('audit_1');
     expect(stepUp).not.toHaveBeenCalled();
-    const statements = mockAdapter.batch.mock.calls[0][0] as Array<{
-      sql: string;
-      params: unknown[];
-    }>;
-    expect(statements[0].sql).toContain('UPDATE admin_destinations');
-    expect(statements[0].sql).toContain('version = version + 1');
-    expect(statements[0].params.slice(0, 6)).toEqual([
+    const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
+    expect(sql).toContain('UPDATE admin_destinations');
+    expect(sql).toContain('version = version + 1');
+    expect(params.slice(0, 6)).toEqual([
       'platform',
       'global',
       'object_storage',
@@ -379,9 +446,8 @@ describe('PATCH /:id', () => {
       'archive',
       'Pretty',
     ]);
-    expect(statements[0].params.at(-2)).toBe('dest_1');
-    expect(statements[0].params.at(-1)).toBe(3);
-    expect(statements.length).toBeGreaterThan(1);
+    expect(params.at(-2)).toBe('dest_1');
+    expect(params.at(-1)).toBe(3);
     expect(auditWrite).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -391,7 +457,7 @@ describe('PATCH /:id', () => {
         after: expect.objectContaining({ version: 4, name: 'archive' }),
       })
     );
-    expect(mockAdapter.batch).toHaveBeenCalledTimes(1);
+    expect(mockAdapter.execute).toHaveBeenCalledTimes(1);
   });
 
   it('audits info severity when neither side is critical', async () => {
@@ -461,13 +527,13 @@ describe('PATCH /:id', () => {
     world(current());
     stepUp.mockResolvedValueOnce(new Response('{}', { status: 428 }));
     expect((await patch(same({ region: 'us' }))).status).toBe(428);
-    expect(mockAdapter.batch).not.toHaveBeenCalled();
-    mockAdapter.batch.mockResolvedValue([{ rowsAffected: 0 }]);
+    expect(mockAdapter.execute).not.toHaveBeenCalled();
+    mockAdapter.execute.mockResolvedValue({ rowsAffected: 0 });
     const lost = await patch(same({ display_name: 'x' }));
     expect(lost.status).toBe(409);
     expect(lost.body.details.conflict).toEqual({ reason: 'concurrent_modification' });
     expect(auditWrite).not.toHaveBeenCalled();
-    mockAdapter.batch.mockResolvedValue(undefined);
+    mockAdapter.execute.mockResolvedValue(undefined);
     expect((await patch(same({ display_name: 'x' }))).status).toBe(409);
   });
 

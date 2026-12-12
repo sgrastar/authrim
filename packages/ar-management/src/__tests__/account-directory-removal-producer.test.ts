@@ -73,11 +73,11 @@ describe('account directory removal producer', () => {
     });
     core = {
       query: vi.fn(async (sql: string) => {
-        if (sql.includes("event_kind = 'account_deleted'")) return [];
+        if (sql.includes("event_type = 'account_deleted'")) return [];
         return [];
       }),
       queryOne: vi.fn(async (sql: string) => {
-        if (sql.includes("event_kind = 'account_created'")) {
+        if (sql.includes("event_type = 'account_created'")) {
           return {
             id: 'account:user-a',
             account_route_generation: 1,
@@ -93,7 +93,7 @@ describe('account directory removal producer', () => {
       healthCheck: vi.fn(async () => true),
     } as unknown as DatabaseAdapter;
     pii = {
-      queryOne: vi.fn(async () => ({ value_json: JSON.stringify('person@example.com') })),
+      queryOne: vi.fn(async () => ({ email: 'person@example.com' })),
       query: vi.fn(async () => []),
       execute: vi.fn(),
       batch: vi.fn(),
@@ -120,7 +120,9 @@ describe('account directory removal producer', () => {
       ['email_exact', 6],
       ['email_exact', 7],
     ]);
-    const insert = executed.find((entry) => entry.sql.includes('account_routing_outbox'));
+    const insert = executed.find(
+      (entry) => entry.sql.includes('core_event_outbox') && entry.sql.includes("'account_routing'")
+    );
     expect(insert).toBeDefined();
     expect(JSON.stringify(insert?.params)).not.toContain('person@example.com');
     expect(executed.some((entry) => entry.sql.includes("lifecycle_state = 'deleting'"))).toBe(true);
@@ -150,7 +152,7 @@ describe('account directory removal producer', () => {
 
     const routeQuery = vi
       .mocked(core.queryOne)
-      .mock.calls.find(([sql]) => sql.includes("event_kind = 'account_created'"))?.[0];
+      .mock.calls.find(([sql]) => sql.includes("event_type = 'account_created'"))?.[0];
     expect(routeQuery).toContain("account.lifecycle_state IN ('active', 'deprovisioned')");
     expect(routeQuery).toContain("account.directory_publication_state = 'active'");
     expect(routeQuery).not.toContain("outbox.status = 'succeeded'");
@@ -243,10 +245,8 @@ describe('account directory removal producer', () => {
       100
     );
 
-    expect(calls[0]).toBe(
-      'UPDATE guest_pii_mutation_epoch SET revision = revision + 1 WHERE id = 1'
-    );
-    expect(calls[1]).toContain('INSERT INTO account_pii_erasure_markers');
+    expect(calls[0]).toContain('UPDATE pii_coordination_state');
+    expect(calls[1]).toContain('INSERT INTO pii_erasure_tombstones');
   });
 
   it('runs the erasure again when PostgreSQL broke a deadlock with it, and only then', async () => {
@@ -307,38 +307,37 @@ describe('account directory removal producer', () => {
     );
 
     // The erasure fence first, in the same batch: no value is written back after it.
-    expect(calls[0].sql).toContain('INSERT INTO account_pii_erasure_markers');
-    expect(calls[0].params).toEqual(['tenant-a', 'user-a', 100]);
+    expect(calls[0].sql).toContain('INSERT INTO pii_erasure_tombstones');
+    expect(calls[0].params).toEqual(['tenant-a', 'user-a', 'user-a', 100, 100]);
     expect(calls[1]).toEqual({
-      sql: expect.stringContaining('UPDATE guest_upgrade_operations'),
-      params: [100, 'tenant-a', 'user-a'],
+      sql: expect.stringContaining('UPDATE pii_identity_operations'),
+      params: [100, 100, 'tenant-a', 'user-a'],
     });
-    expect(calls[2].sql).toContain('identity_identifier_replacement_operations');
+    expect(calls[2].sql).toContain('pii_identity_operations');
     expect(calls.map((call) => call.sql)).toEqual(
       expect.arrayContaining([
-        expect.stringContaining('proof_payload_json = NULL'),
+        expect.stringContaining('raw_payload_json = NULL'),
         expect.stringContaining('challenge_verifier = NULL'),
         expect.stringContaining('old_value_json = NULL'),
-        expect.stringContaining("normalized_value_json = 'null'"),
-        expect.stringContaining('value_json = NULL'),
+        expect.stringContaining("raw_payload_json = 'null'"),
+        expect.stringContaining("lifecycle_state = 'deleted'"),
         expect.stringContaining('DELETE FROM linked_identities'),
-        expect.stringContaining('DELETE FROM pairwise_subject_identifiers'),
         expect.stringContaining('DELETE FROM subject_identifiers'),
       ])
     );
-    const pairwiseSubjectDelete = calls.find((call) =>
-      call.sql.includes('DELETE FROM pairwise_subject_identifiers')
+    const subjectIdentifierDelete = calls.find((call) =>
+      call.sql.includes('DELETE FROM subject_identifiers')
     );
-    expect(pairwiseSubjectDelete).toEqual({
-      sql: expect.stringContaining('tenant_parent.tenant_id = ?'),
-      params: ['tenant-a', 'user-a', 'tenant-a'],
+    expect(subjectIdentifierDelete).toEqual({
+      sql: expect.stringContaining('DELETE FROM subject_identifiers'),
+      params: ['tenant-a', 'user-a', 'user-a'],
     });
     const subjectDelete = calls.find((call) =>
       call.sql.includes('DELETE FROM subject_identifiers')
     );
     expect(subjectDelete).toEqual({
-      sql: expect.stringContaining('tenant_id = ? AND subject_id = ?'),
-      params: ['tenant-a', 'user-a'],
+      sql: expect.stringContaining('tenant_id = ? AND (user_id = ? OR subject_id = ?)'),
+      params: ['tenant-a', 'user-a', 'user-a'],
     });
   });
 });

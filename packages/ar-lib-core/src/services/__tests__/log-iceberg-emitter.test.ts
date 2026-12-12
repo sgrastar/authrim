@@ -90,17 +90,29 @@ describe('explicit row producers and atomic business batches', () => {
       ])
     ).rejects.toThrow();
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM business_state').get()?.n).toBe(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(0);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_event_receipts').get()?.n).toBe(0);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(0);
+    expect(
+      f.db
+        .prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'")
+        .get()?.n
+    ).toBe(0);
     await f.adapter.batch([
       { sql: 'INSERT INTO business_state VALUES(?,?)', params: ['business-1', 'value'] },
       ...prepared.statements,
     ]);
     await prepared.dispatch();
     expect(f.db.prepare('SELECT COUNT(*) AS n FROM business_state').get()?.n).toBe(1);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
     expect(
-      JSON.stringify(f.db.prepare('SELECT * FROM log_iceberg_record_parts').all())
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(1);
+    expect(
+      JSON.stringify(
+        f.db.prepare("SELECT parts_json FROM log_iceberg_records WHERE record_kind='record'").all()
+      )
     ).not.toContain('secret');
   });
   it('captures identity, expiry, row and protected detail before asynchronous tenant resolution', async () => {
@@ -155,7 +167,10 @@ describe('explicit row producers and atomic business batches', () => {
     expect(first).toMatchObject({ id: 'admin-1', has_detail: true, created_at: f.now });
     expect(captured).toHaveLength(2);
     expect(captured[0].payload_hmac).toBe(captured[1].payload_hmac);
-    expect(f.db.prepare('SELECT COUNT(*) AS n FROM log_iceberg_records').get()?.n).toBe(1);
+    expect(
+      f.db.prepare("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record'").get()
+        ?.n
+    ).toBe(1);
     expect(JSON.stringify(captured)).not.toContain('operator_request');
     const body = await decryptLogIcebergRecord(
       captured[0],

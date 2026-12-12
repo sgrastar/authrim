@@ -35,7 +35,7 @@ function world(overrides: Rows = {}) {
           pg_stat_ssl: [{ ssl: true }],
           current_database: [{ database: name, username: name }],
           'FROM passkeys': [{ id: 'passkey-a', counter: '1' }],
-          flow_audit_events: [{ count: '1' }],
+          core_audit_events: [{ count: '1' }],
           authrim_aws_passkey_counters: [{ counter: '1' }],
           "kind='session'": [{ count: '1' }],
           "kind='challenge'": [{ outstanding: '0', consumed: '1' }],
@@ -57,7 +57,7 @@ describe('browser rehearsal snapshot count parsing', () => {
     const report = await read({
       'FROM passkeys': [{ id: 'passkey-a', counter: '4294967295' }],
       authrim_aws_passkey_counters: [{ counter: '4294967295' }],
-      flow_audit_events: [{ count: '12' }],
+      core_audit_events: [{ count: '12' }],
       "kind='session'": [{ count: '340' }],
       "kind='challenge'": [{ outstanding: '50', consumed: '600' }],
     });
@@ -74,7 +74,7 @@ describe('browser rehearsal snapshot count parsing', () => {
     const report = await read({
       'FROM passkeys': [{ id: 'passkey-a', counter: '0' }],
       authrim_aws_passkey_counters: [{ counter: '0' }],
-      flow_audit_events: [{ count: '0' }],
+      core_audit_events: [{ count: '0' }],
     });
     expect(report.corePasskeyCounter).toBe(0);
     expect(report.completedFlowAuditCount).toBe(0);
@@ -99,11 +99,11 @@ describe('browser rehearsal snapshot count parsing', () => {
     ).rejects.toThrow(failed);
   });
   it('rejects a numeric (non-string) count', async () => {
-    await expect(read({ flow_audit_events: [{ count: 1 }] })).rejects.toThrow(failed);
+    await expect(read({ core_audit_events: [{ count: 1 }] })).rejects.toThrow(failed);
   });
   it('rejects unsafe or malformed unbounded counts', async () => {
     for (const bad of ['9007199254740993', '1 ', '01', '-3']) {
-      await expect(read({ flow_audit_events: [{ count: bad }] })).rejects.toThrow(failed);
+      await expect(read({ core_audit_events: [{ count: bad }] })).rejects.toThrow(failed);
       await expect(read({ "kind='session'": [{ count: bad }] })).rejects.toThrow(failed);
       await expect(
         read({ "kind='challenge'": [{ outstanding: bad, consumed: '1' }] })
@@ -175,7 +175,7 @@ describe('browser rehearsal snapshot queries', () => {
     await readBrowserRehearsalSnapshot(targets(), fake.factory);
     const bound = (needle: string) => fake.calls.find((call) => call.sql.includes(needle));
     expect(bound('FROM passkeys')?.values).toEqual(['tenant-a', 'user-tenant-a']);
-    expect(bound('flow_audit_events')?.values).toEqual(['tenant-a', 'user-tenant-a']);
+    expect(bound('core_audit_events')?.values).toEqual(['tenant-a', 'user-tenant-a']);
     expect(bound('authrim_aws_passkey_counters')?.values).toEqual([
       'tenant-a',
       'user-tenant-a',
@@ -216,7 +216,7 @@ describe('browser rehearsal snapshot queries', () => {
     expect(report.corePasskeyCounter).toBe(1);
   });
   it('rejects ambiguous audit, state counter, session and request results', async () => {
-    await expect(read({ flow_audit_events: [{ count: '1' }, { count: '1' }] })).rejects.toThrow(
+    await expect(read({ core_audit_events: [{ count: '1' }, { count: '1' }] })).rejects.toThrow(
       failed
     );
     await expect(

@@ -82,27 +82,44 @@ function createMockCoreDb(state: {
   userCustomFields: Map<string, Record<string, string>>;
 }) {
   const boundaryWrite = mockBoundaryWrites();
+  const versions = new Map<string, number>();
   return {
-    query: vi.fn(async (sql: string, params?: unknown[]) => {
+    query: vi.fn(async (sql: string) => {
       if (sql.includes('FROM custom_claim_schemas')) {
         return state.schemas.filter(
           (schema) => schema.is_active === 1 && schema.operation_status === 'active'
         );
       }
 
-      if (sql.includes('FROM user_custom_fields')) {
-        const [_tenantId, userId, ...fieldNames] = params ?? [];
-        const values = state.userCustomFields.get(String(userId)) || {};
-        return Object.entries(values)
-          .filter(([fieldName]) => fieldNames.length === 0 || fieldNames.includes(fieldName))
-          .map(([field_name, field_value]) => ({ field_name, field_value }));
-      }
-
       return [];
     }),
     queryOne: vi.fn(async (sql: string, params?: unknown[]) => {
+      if (sql.includes('SELECT id, primary_subject_id, registration_state FROM identity_accounts'))
+        return {
+          id: `account:${String(params?.[1] ?? 'user-1')}`,
+          primary_subject_id: `subject:${String(params?.[1] ?? 'user-1')}`,
+          registration_state: 'registered',
+        };
       if (sql.includes('SELECT registration_state FROM identity_accounts'))
         return { registration_state: 'registered' };
+      if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
+        const [_tenantId, userId] = params ?? [];
+        const values = state.userCustomFields.get(String(userId));
+        return values ? { custom_fields_json: JSON.stringify(values) } : { custom_fields_json: '{}' };
+      }
+      if (sql.includes('custom_fields_json, version')) {
+        const [_tenantId, userId] = params ?? [];
+        const id = String(userId);
+        return {
+          id: `account:${id}`,
+          account_type: 'user',
+          lifecycle_state: 'active',
+          registration_state: 'registered',
+          directory_publication_state: 'pending',
+          custom_fields_json: JSON.stringify(state.userCustomFields.get(id) || {}),
+          version: versions.get(id) ?? 1,
+        };
+      }
       if (sql.includes('FROM custom_claim_schemas')) {
         const fieldKeys = (params ?? []).slice(1).map(String);
         return (
@@ -111,50 +128,52 @@ function createMockCoreDb(state: {
           ) ?? null
         );
       }
-      if (sql.includes('SELECT user_id FROM user_custom_fields')) {
-        const [userId, fieldName] = params ?? [];
-        const values = state.userCustomFields.get(String(userId)) || {};
-        return Object.prototype.hasOwnProperty.call(values, String(fieldName))
-          ? { user_id: userId as string }
-          : null;
-      }
 
       return null;
     }),
     execute: vi.fn(async (sql: string, params?: unknown[]) => {
       const boundary = boundaryWrite(sql, params);
       if (boundary) return boundary;
-      if (sql.includes('INSERT INTO user_custom_fields')) {
-        const [_tenantId, userId, fieldName, fieldValue] = params ?? [];
-        const values = state.userCustomFields.get(String(userId)) || {};
-        values[String(fieldName)] = String(fieldValue);
-        state.userCustomFields.set(String(userId), values);
-        return { success: true, rowsAffected: 1 };
-      }
-
-      if (sql.includes('UPDATE user_custom_fields SET')) {
-        const [fieldValue, _fieldType, _tenantId, userId, fieldName] = params ?? [];
-        const values = state.userCustomFields.get(String(userId)) || {};
-        if (!Object.prototype.hasOwnProperty.call(values, String(fieldName))) {
-          return { success: true, rowsAffected: 0 };
+      if (sql.includes('UPDATE identity_accounts') && sql.includes('SET custom_fields_json = ?')) {
+        const [nextSerialized, nextVersion, _tenantId, accountId] = params ?? [];
+        const userId = String(accountId).replace(/^account:/, '');
+        const parsed = JSON.parse(String(nextSerialized)) as Record<
+          string,
+          { value?: string } | string
+        >;
+        const plain: Record<string, string> = {};
+        for (const [k, v] of Object.entries(parsed)) {
+          plain[k] = typeof v === 'string' ? v : String(v.value ?? '');
         }
-        values[String(fieldName)] = String(fieldValue);
-        state.userCustomFields.set(String(userId), values);
-        return { success: true, rowsAffected: 1 };
-      }
-
-      if (sql.includes('DELETE FROM user_custom_fields')) {
-        const [_tenantId, userId, fieldName] = params ?? [];
-        const values = state.userCustomFields.get(String(userId)) || {};
-        delete values[String(fieldName)];
-        state.userCustomFields.set(String(userId), values);
+        state.userCustomFields.set(userId, plain);
+        versions.set(userId, Number(nextVersion));
         return { success: true, rowsAffected: 1 };
       }
 
       return { success: true, rowsAffected: 0 };
     }),
     transaction: vi.fn(),
-    batch: vi.fn(),
+    batch: vi.fn(async (statements: { sql: string; params?: unknown[] }[]) => {
+      const results = [];
+      for (const stmt of statements) {
+        if (stmt.sql.includes('UPDATE identity_accounts') && stmt.sql.includes('SET custom_fields_json = ?')) {
+          const [nextSerialized, nextVersion, _tenantId, accountId] = stmt.params ?? [];
+          const userId = String(accountId).replace(/^account:/, '');
+          const parsed = JSON.parse(String(nextSerialized)) as Record<
+            string,
+            { value?: string } | string
+          >;
+          const plain: Record<string, string> = {};
+          for (const [k, v] of Object.entries(parsed)) {
+            plain[k] = typeof v === 'string' ? v : String(v.value ?? '');
+          }
+          state.userCustomFields.set(userId, plain);
+          versions.set(userId, Number(nextVersion));
+        }
+        results.push({ success: true, rowsAffected: 1 });
+      }
+      return results;
+    }),
     isHealthy: vi.fn(),
     getType: vi.fn().mockReturnValue('mock'),
     close: vi.fn(),
@@ -162,26 +181,25 @@ function createMockCoreDb(state: {
 }
 
 function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<string, unknown>> }) {
-  const boundaryWrite = mockBoundaryWrites();
+  const versions = new Map<string, number>();
   const execute = vi.fn(async (sql: string, params?: unknown[]) => {
-    const boundary = boundaryWrite(sql, params);
-    if (boundary) return boundary;
-    if (sql.includes('INSERT INTO identity_sensitive_values')) {
-      const valueKey = sql.includes("'custom_attributes_json'")
-        ? 'custom_attributes_json'
-        : String(params?.[3]);
-      const userId = String(params?.[2]);
-      if (valueKey === 'custom_attributes_json') {
-        state.userCustomAttributes.set(userId, JSON.parse(String(params?.[3])));
-      }
+    if (sql.includes('INSERT INTO account_pii_records')) {
+      const [_tenantId, _accountId, userId, _subjectId, _email, _phone, _username, _name, _claims, customAttrsJson] =
+        params ?? [];
+      const uid = String(userId);
+      state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
+      versions.set(uid, 1);
       return { success: true, rowsAffected: 1 };
     }
-    if (sql.includes('DELETE FROM identity_sensitive_values')) {
-      const [_tenantId, userId, valueKey] = params ?? [];
-      const fieldKey = String(valueKey).replace(/^custom_attribute:/, '');
-      const values = state.userCustomAttributes.get(String(userId)) || {};
-      delete values[fieldKey];
-      state.userCustomAttributes.set(String(userId), values);
+    if (sql.includes('UPDATE account_pii_records')) {
+      const [_subjectId, _email, _phone, _username, _name, _claims, customAttrsJson, _snapshots, nextVersion, _now, _tenantId, accountId] =
+        params ?? [];
+      const uid = String(accountId).replace(/^account:/, '');
+      state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
+      versions.set(uid, Number(nextVersion));
+      return { success: true, rowsAffected: 1 };
+    }
+    if (sql.includes('INSERT INTO pii_event_outbox')) {
       return { success: true, rowsAffected: 1 };
     }
     return { success: true, rowsAffected: 0 };
@@ -189,11 +207,27 @@ function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<strin
   return {
     query: vi.fn(async () => []),
     queryOne: vi.fn(async (sql: string, params?: unknown[]) => {
-      if (sql.includes('FROM identity_sensitive_values')) {
+      if (sql.includes('FROM account_pii_records')) {
         const [_tenantId, userId] = params ?? [];
-        const attrs = state.userCustomAttributes.get(String(userId));
+        const uid = String(userId);
+        const attrs = state.userCustomAttributes.get(uid);
+        if (!attrs) return null;
         return {
-          value_json: attrs ? JSON.stringify(attrs) : null,
+          tenant_id: String(_tenantId),
+          account_id: `account:${uid}`,
+          user_id: uid,
+          subject_id: `subject:${uid}`,
+          lifecycle_state: 'active',
+          email: null,
+          phone_number: null,
+          preferred_username: null,
+          display_name: null,
+          claims_json: '{}',
+          custom_attributes_json: JSON.stringify(attrs),
+          webhook_snapshot_json: null,
+          version: versions.get(uid) ?? 1,
+          created_at: 1,
+          updated_at: 1,
         };
       }
       return null;
@@ -381,17 +415,18 @@ describe('write-validator', () => {
     expect(piiDb.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO account_webhook_outbox'),
+          sql: expect.stringContaining('INSERT INTO pii_event_outbox'),
           params: [
             expect.stringMatching(/^evt_[a-f0-9]+$/),
             'default',
             'user-1',
-            'account.updated',
-            'registered',
+            expect.stringContaining('"event_type":"account.updated"'),
+            expect.any(Number),
             expect.any(Number),
           ],
         }),
-      ])
+      ]),
+      { retry: false }
     );
     expect(coreDb.execute).not.toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO account_webhook_outbox'),
@@ -430,12 +465,12 @@ describe('write-validator', () => {
       ).toBe(true);
       const batch = vi.mocked(piiDb.batch).mock.calls[0][0];
       const notification = batch.find((statement) =>
-        statement.sql.includes('INSERT INTO account_webhook_outbox')
+        statement.sql.includes('INSERT INTO pii_event_outbox')
       );
-      expect(notification?.params).toContain('account.updated');
+      expect(JSON.stringify(notification?.params)).toContain('account.updated');
       expect(JSON.stringify(notification)).not.toContain('secret');
       expect(
-        batch.some((statement) => statement.sql.includes('INSERT INTO identity_sensitive_values'))
+        batch.some((statement) => statement.sql.includes('INSERT INTO account_pii_records'))
       ).toBe(true);
       vi.mocked(piiDb.batch).mockRejectedValueOnce(new Error('transaction rolled back'));
       await expect(persistCustomClaimWrite(params)).rejects.toThrow('transaction rolled back');

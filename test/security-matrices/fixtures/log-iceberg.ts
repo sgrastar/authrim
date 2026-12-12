@@ -74,7 +74,7 @@ export async function installSecurityMatrixLogStorage(
           let record: LogArchiveRecord | undefined;
           if (mode === 'scheduled') {
             const heads = await real.adapter.query<LogIcebergStagedHead>(
-              'SELECT * FROM log_iceberg_records WHERE id=? AND tenant_id=? AND payload_hmac=?',
+              "SELECT * FROM log_iceberg_records WHERE record_kind='record' AND id=? AND tenant_id=? AND payload_hmac=?",
               [recordId, request.tenantId, input.payload_hmac]
             );
             record = (await real.staging.read(heads))[0];

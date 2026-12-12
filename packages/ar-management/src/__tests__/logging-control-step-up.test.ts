@@ -63,7 +63,10 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 
 import { ADMIN_PERMISSIONS } from '@authrim/ar-lib-core';
-import { getDefaultDestinationCapabilities } from '@authrim/ar-lib-logging/destinations';
+import {
+  getDefaultDestinationCapabilities,
+  type DestinationProvider,
+} from '@authrim/ar-lib-logging/destinations';
 import {
   adminLoggingRouter,
   destinationsRouter,
@@ -134,12 +137,13 @@ function send(
 }
 
 function destinationRow(overrides: Record<string, unknown> = {}) {
+  const provider = String(overrides.provider ?? 'r2') as DestinationProvider;
   return {
     id: 'dest_1',
     scope_type: 'platform',
     scope_id: 'global',
     destination_kind: 'object_storage',
-    provider: 'r2',
+    provider,
     name: 'archive',
     display_name: 'Archive',
     description: null,
@@ -147,6 +151,14 @@ function destinationRow(overrides: Record<string, unknown> = {}) {
     health_status: 'configured',
     rotation_status: 'none',
     provider_config: JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE' }),
+    capabilities_json: JSON.stringify(
+      Object.fromEntries(
+        getDefaultDestinationCapabilities(provider).map((capability) => [
+          capability,
+          { source: 'provider_default', enabled: 1, created_at: 1000, updated_at: 1000 },
+        ])
+      )
+    ),
     credential_ref: null,
     credential_version: 0,
     next_credential_ref: null,
@@ -204,7 +216,19 @@ function overrideRow(overrides: Record<string, unknown> = {}) {
   };
 }
 
-/** Answers queryOne by the table the SQL reads; unmatched queries return the given default. */
+function mockStoredOverride(row: Record<string, unknown>) {
+  mockAdapter.query.mockImplementation(async (sql: string) =>
+    sql.includes('FROM admin_destinations')
+      ? [
+          tenantDestinationRow({
+            id: String(row.destination_id ?? 'dest_tenant'),
+            version: Number(row.version ?? 2),
+            overrides_json: JSON.stringify([row]),
+          }),
+        ]
+      : []
+  );
+}
 function routeQueryOne(
   routes: Array<[string, unknown]>,
   fallback: unknown = { id: 'sda_x', total: 0 }
@@ -337,7 +361,7 @@ describe('destinations: create and update', () => {
   it('inserts a health_status the admin_destinations CHECK accepts (real SQL against the migration)', async () => {
     const migration = readFileSync(
       fileURLToPath(
-        new URL('../../../../migrations/admin/d1/001_0_5_0_admin_baseline.sql', import.meta.url)
+        new URL('../../../../migrations/admin/d1/008_consolidate_admin_schema.sql', import.meta.url)
       ),
       'utf8'
     );
@@ -409,8 +433,7 @@ describe('destinations: create and update', () => {
       const response = await patch({ display_name: 'Renamed', description: 'new text' });
       expect(response.status).toBe(200);
       expect(gate).not.toHaveBeenCalled();
-      const [statements] = mockAdapter.batch.mock.calls[0] as [Array<{ sql: string }>];
-      expect(statements[0].sql).toContain('UPDATE admin_destinations');
+      expect(mockAdapter.execute.mock.calls[0]?.[0]).toContain('UPDATE admin_destinations');
     });
 
     it('does not gate a retention increase', async () => {
@@ -601,10 +624,8 @@ describe('logging policy assignments and fallbacks', () => {
   };
 
   beforeEach(() => {
-    routeQueryOne([
-      ['FROM logging_destination_overrides', overrideRow()],
-      ['FROM admin_destinations', tenantDestinationRow()],
-    ]);
+    mockStoredOverride(overrideRow());
+    routeQueryOne([['FROM admin_destinations', tenantDestinationRow()]]);
   });
 
   it('POST /assignments: refused writes nothing; allowed binds the resulting assignment', async () => {
@@ -643,10 +664,8 @@ describe('logging policy assignments and fallbacks', () => {
   });
 
   it('PATCH /rows/:id and /:id: gated when the destination changes', async () => {
-    routeQueryOne([
-      ['FROM logging_destination_overrides', overrideRow({ destination_id: 'dest_old' })],
-      ['FROM admin_destinations', tenantDestinationRow()],
-    ]);
+    mockStoredOverride(overrideRow({ destination_id: 'dest_old' }));
+    routeQueryOne([['FROM admin_destinations', tenantDestinationRow()]]);
     refuse();
     const body = { ...assignBody, expected_version: 2 };
     expect(
@@ -708,10 +727,8 @@ describe('logging policy assignments and fallbacks', () => {
     };
 
     it('is gated on both routes and writes nothing when refused', async () => {
-      routeQueryOne([
-        ['logging_destination_override_history', history],
-        ['FROM logging_destination_overrides', overrideRow()],
-      ]);
+      mockStoredOverride(overrideRow());
+      routeQueryOne([['FROM admin_config_history', history]]);
       for (const base of ['rows', 'overrides']) {
         gate.mockClear();
         mockAdapter.execute.mockClear();
@@ -729,12 +746,9 @@ describe('logging policy assignments and fallbacks', () => {
     });
 
     it('is not gated when the rollback restores the same delivery state', async () => {
+      mockStoredOverride(overrideRow());
       routeQueryOne([
-        [
-          'logging_destination_override_history',
-          { ...history, previous_destination_id: 'dest_tenant' },
-        ],
-        ['FROM logging_destination_overrides', overrideRow()],
+        ['FROM admin_config_history', { ...history, previous_destination_id: 'dest_tenant' }],
       ]);
       const response = await send(
         permissions,
@@ -772,7 +786,7 @@ describe('logging policy assignments and fallbacks', () => {
 
     it('POST /fallbacks: refused writes nothing; allowed binds the fallback', async () => {
       routeQueryOne([
-        ['SELECT id FROM logging_fallback_policies', null],
+        ['SELECT id FROM settings_documents', null],
         ['FROM admin_destinations', fbDestination],
       ]);
       refuse();
@@ -792,7 +806,7 @@ describe('logging policy assignments and fallbacks', () => {
 
     it('POST /fallbacks: a taken scope/log_type/plane is a 409 before the gate', async () => {
       routeQueryOne([
-        ['SELECT id FROM logging_fallback_policies', { id: 'fb_existing' }],
+        ['SELECT id FROM settings_documents', { id: 'fb_existing' }],
         ['FROM admin_destinations', fbDestination],
       ]);
       const response = await send(
@@ -808,9 +822,9 @@ describe('logging policy assignments and fallbacks', () => {
 
     it('PATCH /fallbacks/:id: moving onto a taken key is a 409 before the gate', async () => {
       routeQueryOne([
-        ['SELECT id FROM logging_fallback_policies', { id: 'fb_other' }],
+        ['SELECT id FROM settings_documents', { id: 'fb_other' }],
         [
-          'FROM logging_fallback_policies',
+          'FROM settings_documents',
           {
             id: 'fb_1',
             scope_type: 'platform',
@@ -865,7 +879,8 @@ describe('logging policy assignments and fallbacks', () => {
         version: 1,
       };
       routeQueryOne([
-        ['FROM logging_fallback_policies', current],
+        ['SELECT id FROM settings_documents', null],
+        ['FROM settings_documents', current],
         ['FROM admin_destinations', fbDestination],
       ]);
       const path = '/api/admin/logging-policies/fallbacks/fb_1';
@@ -879,7 +894,8 @@ describe('logging policy assignments and fallbacks', () => {
 
       gate.mockClear();
       routeQueryOne([
-        ['FROM logging_fallback_policies', { ...current, fallback_destination_id: 'dest_fb' }],
+        ['SELECT id FROM settings_documents', null],
+        ['FROM settings_documents', { ...current, fallback_destination_id: 'dest_fb' }],
         ['FROM admin_destinations', fbDestination],
       ]);
       expect((await send(fbPermissions, 'PATCH', path, fallbackBody)).status).toBe(200);
@@ -1090,8 +1106,8 @@ describe('DLQ delete and purge', () => {
   beforeEach(() => {
     // tenant-key access resolves through the (mocked) context; any tenant works for a platform role.
     routeQueryOne([
-      ['FROM logging_dlq_items', item],
-      ['tenant_backup_snapshots', null],
+      ["record_kind = 'dlq_item'", item],
+      ["state = 'capturing'", null],
     ]);
   });
 
@@ -1142,8 +1158,8 @@ describe('DLQ delete and purge', () => {
 
   it('purge: a capturing backup snapshot refuses before the gate', async () => {
     routeQueryOne([
-      ['FROM logging_dlq_items', item],
-      ['tenant_backup_snapshots', { id: 'snap' }],
+      ["record_kind = 'dlq_item'", item],
+      ["state = 'capturing'", { id: 'snap' }],
     ]);
     const response = await send(
       [ADMIN_PERMISSIONS.LOGGING_DLQ_PURGE],
@@ -1156,8 +1172,8 @@ describe('DLQ delete and purge', () => {
 
     // The same request with no backup capturing reaches the gate: the 400 above was the snapshot.
     routeQueryOne([
-      ['FROM logging_dlq_items', item],
-      ['tenant_backup_snapshots', null],
+      ["record_kind = 'dlq_item'", item],
+      ["state = 'capturing'", null],
     ]);
     await send(
       [ADMIN_PERMISSIONS.LOGGING_DLQ_PURGE],
@@ -1187,7 +1203,7 @@ describe('policy snapshot publishing', () => {
   it('drafts/:id/publish: refused writes no KV, R2 or row', async () => {
     routeQueryOne([
       [
-        'FROM logging_policy_snapshots',
+        "doc_kind = 'logging_policy_snapshot'",
         {
           id: 'snap_draft',
           scope_type: 'platform',
@@ -1324,7 +1340,7 @@ function executedSql(): string[] {
 }
 
 describe('compare-then-write races', () => {
-  describe('destination PATCH is one guarded batch', () => {
+  describe('destination PATCH is one guarded atomic CAS write', () => {
     const patchBody = (overrides: Record<string, unknown>) => ({
       scope_type: 'platform',
       scope_id: 'global',
@@ -1342,86 +1358,60 @@ describe('compare-then-write races', () => {
         '/api/admin/destinations/dest_1',
         patchBody(body)
       );
-    type Statement = { sql: string; params: unknown[] };
 
     beforeEach(() => {
       routeQueryOne([['FROM admin_destinations', destinationRow({ version: 4 })]]);
-      mockAdapter.query.mockResolvedValue(
-        getDefaultDestinationCapabilities('r2').map((capability) => ({ capability }))
-      );
     });
 
-    it('puts the version CAS and every guarded child statement in one batch, with no separate writes', async () => {
+    it('puts the version CAS and capabilities_json in one atomic UPDATE, with no separate writes', async () => {
       expect((await patch({ allowed_log_types: ['audit'] })).status).toBe(200);
-      expect(mockAdapter.execute).not.toHaveBeenCalled();
-      expect(mockAdapter.batch).toHaveBeenCalledTimes(1);
-      const statements = mockAdapter.batch.mock.calls[0][0] as Statement[];
-      expect(statements[0].sql).toContain('UPDATE admin_destinations');
-      expect(statements[0].sql).toContain('version = ?');
-      expect(statements[0].params.at(-1)).toBe(4);
-      const children = statements.slice(1);
-      expect(children.length).toBeGreaterThan(2);
-      for (const child of children) {
-        expect(child.sql).toContain('EXISTS (SELECT 1 FROM admin_destinations');
-        // the guard asks for the version this request writes (4 + 1) and its own actor
-        expect(child.params.slice(-7)).toEqual([
-          'dest_1',
-          5,
-          expect.any(Number),
-          'admin-1',
-          '',
-          JSON.stringify(['audit']),
-          '',
-        ]);
-      }
+      expect(mockAdapter.batch).not.toHaveBeenCalled();
+      expect(mockAdapter.execute).toHaveBeenCalledTimes(1);
+      const [sql, params] = mockAdapter.execute.mock.calls[0] as [string, unknown[]];
+      expect(sql).toContain('UPDATE admin_destinations');
+      expect(sql).toContain('capabilities_json = ?');
+      expect(sql).toContain('version = ?');
+      expect(params.at(-1)).toBe(4);
+      expect(params[10]).toBe(JSON.stringify(['audit']));
     });
 
     it('a lost CAS answers 409 and writes nothing else', async () => {
-      mockAdapter.batch.mockImplementation(async (statements: unknown[]) =>
-        statements.map((_, index) => ({ rowsAffected: index === 0 ? 0 : 0, success: true }))
-      );
+      loseRaceOn('UPDATE admin_destinations');
       const response = await patch({});
       expect(response.status).toBe(409);
       expect(gate).not.toHaveBeenCalled();
       expect(auditWrite).not.toHaveBeenCalled();
     });
 
-    it('interleaving: a second request that read the same version changes none of the children', async () => {
-      // A minimal store that applies each statement the way SQL would: the CAS on the parent, and
-      // child statements only when their guard matches the parent as it is at that moment.
-      const parent = { version: 4, updated_at: 1, updated_by: 'someone', allowed_log_types: '' };
-      const children: string[] = [];
-      mockAdapter.batch.mockImplementation(async (statements: Statement[]) => {
-        const results: Array<{ rowsAffected: number }> = [];
-        for (const { sql, params } of statements) {
-          if (sql.startsWith('UPDATE admin_destinations')) {
-            const expected = params.at(-1);
-            if (parent.version === expected) {
-              parent.version += 1;
-              parent.updated_at = params[params.length - 3] as number;
-              parent.updated_by = String(params[params.length - 4]);
-              parent.allowed_log_types = (params[9] as string | null) ?? '';
-              results.push({ rowsAffected: 1 });
-            } else results.push({ rowsAffected: 0 });
-            continue;
+    it('interleaving: a second request that read the same version changes nothing on the row', async () => {
+      const parent = {
+        version: 4,
+        updated_at: 1,
+        updated_by: 'someone',
+        allowed_log_types: '',
+        capabilities_json: '{}',
+      };
+      mockAdapter.execute.mockImplementation(async (sql: string, params: unknown[] = []) => {
+        if (sql.includes('UPDATE admin_destinations')) {
+          const expected = params.at(-1);
+          if (parent.version === expected) {
+            parent.version += 1;
+            parent.capabilities_json = String(params[8]);
+            parent.allowed_log_types = (params[10] as string | null) ?? '';
+            parent.updated_by = String(params[17]);
+            parent.updated_at = params[18] as number;
+            return { rowsAffected: 1 };
           }
-          const [, guardVersion, guardUpdatedAt, guardActor, , guardLogTypes] = params.slice(-7);
-          const holds =
-            parent.version === guardVersion &&
-            parent.updated_at === guardUpdatedAt &&
-            parent.updated_by === guardActor &&
-            parent.allowed_log_types === guardLogTypes;
-          if (holds) children.push(sql.split(' ')[0]);
-          results.push({ rowsAffected: holds ? 1 : 0 });
+          return { rowsAffected: 0 };
         }
-        return results;
+        return { rowsAffected: 1 };
       });
       const first = await patch({ allowed_log_types: ['audit'] });
-      const childrenAfterFirst = children.length;
+      const logTypesAfterFirst = parent.allowed_log_types;
       const second = await patch({ allowed_log_types: ['audit', 'webhook'] });
       expect(first.status).toBe(200);
       expect(second.status).toBe(409);
-      expect(children.length).toBe(childrenAfterFirst);
+      expect(parent.allowed_log_types).toBe(logTypesAfterFirst);
     });
   });
 
@@ -1441,11 +1431,9 @@ describe('compare-then-write races', () => {
   const tenantPermissions = [ADMIN_PERMISSIONS.LOGGING_TENANT_OVERRIDES_UPDATE];
 
   it('assignment PATCH: 409 and no history row on a lost race', async () => {
-    routeQueryOne([
-      ['FROM logging_destination_overrides', overrideRow({ destination_id: 'dest_old' })],
-      ['FROM admin_destinations', tenantDestinationRow()],
-    ]);
-    loseRaceOn('UPDATE logging_destination_overrides');
+    mockStoredOverride(overrideRow({ destination_id: 'dest_old' }));
+    routeQueryOne([['FROM admin_destinations', tenantDestinationRow()]]);
+    loseRaceOn('UPDATE admin_destinations');
     const response = await send(
       tenantPermissions,
       'PATCH',
@@ -1461,19 +1449,18 @@ describe('compare-then-write races', () => {
     );
     expect(response.status).toBe(409);
     const update = mockAdapter.execute.mock.calls.find((call) =>
-      String(call[0]).includes('UPDATE logging_destination_overrides')
+      String(call[0]).includes('UPDATE admin_destinations')
     );
     expect((update?.[1] as unknown[]).at(-1)).toBe(2);
-    expect(executedSql().some((sql) => sql.includes('logging_destination_override_history'))).toBe(
-      false
-    );
+    expect(executedSql().some((sql) => sql.includes('admin_config_history'))).toBe(false);
     expect(auditWrite).not.toHaveBeenCalled();
   });
 
   it('assignment rollback: 409 and no history row on a lost race', async () => {
+    mockStoredOverride(overrideRow());
     routeQueryOne([
       [
-        'logging_destination_override_history',
+        'FROM admin_config_history',
         {
           previous_destination_id: 'dest_old',
           previous_fallback_policy_id: null,
@@ -1484,9 +1471,8 @@ describe('compare-then-write races', () => {
           previous_version: 1,
         },
       ],
-      ['FROM logging_destination_overrides', overrideRow()],
     ]);
-    loseRaceOn('UPDATE logging_destination_overrides');
+    loseRaceOn('UPDATE admin_destinations');
     const response = await send(
       tenantPermissions,
       'POST',
@@ -1495,9 +1481,9 @@ describe('compare-then-write races', () => {
       ['ar_tenant_admin']
     );
     expect(response.status).toBe(409);
-    expect(
-      executedSql().some((sql) => sql.includes('INSERT INTO logging_destination_override_history'))
-    ).toBe(false);
+    expect(executedSql().some((sql) => sql.includes('INSERT INTO admin_config_history'))).toBe(
+      false
+    );
     expect(auditWrite).not.toHaveBeenCalled();
   });
 
@@ -1515,7 +1501,8 @@ describe('compare-then-write races', () => {
       version: 3,
     };
     routeQueryOne([
-      ['FROM logging_fallback_policies', current],
+      ['SELECT id FROM settings_documents', null],
+      ['FROM settings_documents', current],
       [
         'FROM admin_destinations',
         destinationRow({
@@ -1527,7 +1514,7 @@ describe('compare-then-write races', () => {
         }),
       ],
     ]);
-    loseRaceOn('UPDATE logging_fallback_policies');
+    loseRaceOn('UPDATE settings_documents');
     const response = await send(
       [
         ADMIN_PERMISSIONS.LOGGING_PLATFORM_DEFAULTS_UPDATE,
@@ -1547,7 +1534,7 @@ describe('compare-then-write races', () => {
     );
     expect(response.status).toBe(409);
     const update = mockAdapter.execute.mock.calls.find((call) =>
-      String(call[0]).includes('UPDATE logging_fallback_policies')
+      String(call[0]).includes('UPDATE settings_documents')
     );
     expect((update?.[1] as unknown[]).at(-1)).toBe(3);
     expect(auditWrite).not.toHaveBeenCalled();
@@ -1588,7 +1575,7 @@ describe('sensitive export download', () => {
   });
 
   it('a plain export downloads without the gate', async () => {
-    routeQueryOne([['FROM logging_export_jobs', exportRow()]]);
+    routeQueryOne([["job_type = 'logging_export'", exportRow()]]);
     expect((await download()).status).toBe(200);
     expect(gate).not.toHaveBeenCalled();
   });
@@ -1599,7 +1586,7 @@ describe('sensitive export download', () => {
     ['detail_scope full', { filter_json: JSON.stringify({ detail_scope: 'full' }) }],
     ['unreadable filter', { filter_json: '{not json' }],
   ])('%s: gated as log.sensitive.export, refusal reads nothing', async (_name, overrides) => {
-    routeQueryOne([['FROM logging_export_jobs', exportRow(overrides)]]);
+    routeQueryOne([["job_type = 'logging_export'", exportRow(overrides)]]);
     refuse();
     expect((await download()).status).toBe(403);
     expect(exportsBucket().get).not.toHaveBeenCalled();
@@ -1620,7 +1607,7 @@ describe('sensitive export download', () => {
   });
 
   it('a missing artifact object is a 404 before the gate', async () => {
-    routeQueryOne([['FROM logging_export_jobs', exportRow({ plane: 'sensitive_detail' })]]);
+    routeQueryOne([["job_type = 'logging_export'", exportRow({ plane: 'sensitive_detail' })]]);
     exportsBucket().head.mockResolvedValue(null);
     expect((await download()).status).toBe(404);
     expect(gate).not.toHaveBeenCalled();
@@ -1628,7 +1615,7 @@ describe('sensitive export download', () => {
   });
 
   it('an oversized artifact object is refused before the gate', async () => {
-    routeQueryOne([['FROM logging_export_jobs', exportRow({ plane: 'sensitive_detail' })]]);
+    routeQueryOne([["job_type = 'logging_export'", exportRow({ plane: 'sensitive_detail' })]]);
     exportsBucket().head.mockResolvedValue({ size: 1024 * 1024 * 1024 });
     expect((await download()).status).toBe(400);
     expect(gate).not.toHaveBeenCalled();
@@ -1637,7 +1624,7 @@ describe('sensitive export download', () => {
   it('an invalid object ref is refused before the gate', async () => {
     routeQueryOne([
       [
-        'FROM logging_export_jobs',
+        "job_type = 'logging_export'",
         exportRow({ plane: 'sensitive_detail', artifact_object_ref: 'elsewhere/x.csv' }),
       ],
     ]);
@@ -1689,7 +1676,7 @@ describe('receipt is not spent on a request that then fails', () => {
     };
     routeQueryOne([
       [
-        'FROM logging_policy_snapshots',
+        "doc_kind = 'logging_policy_snapshot'",
         {
           id: 'snap_d',
           scope_type: 'platform',
@@ -1850,19 +1837,19 @@ describe('manifest download validates before the gate', () => {
     );
 
   it('a malformed manifest is refused without spending a receipt', async () => {
-    routeQueryOne([['FROM logging_export_jobs', row()]]);
+    routeQueryOne([["job_type = 'logging_export'", row()]]);
     serveManifest('{not json');
     expect((await download()).status).toBe(400);
     expect(gate).not.toHaveBeenCalled();
   });
 
   it('a manifest with no parts, a foreign part ref, or a multi-part ZIP is refused first', async () => {
-    routeQueryOne([['FROM logging_export_jobs', row()]]);
+    routeQueryOne([["job_type = 'logging_export'", row()]]);
     serveManifest(JSON.stringify({ parts: [] }));
     expect((await download()).status).toBe(404);
     serveManifest(JSON.stringify({ parts: [{ object_ref: 'elsewhere/p.jsonl' }] }));
     expect((await download()).status).toBe(400);
-    routeQueryOne([['FROM logging_export_jobs', row({ format: 'zip' })]]);
+    routeQueryOne([["job_type = 'logging_export'", row({ format: 'zip' })]]);
     serveManifest(
       JSON.stringify({
         parts: [
@@ -1876,7 +1863,7 @@ describe('manifest download validates before the gate', () => {
   });
 
   it('a part that is missing is a 404 before the gate', async () => {
-    routeQueryOne([['FROM logging_export_jobs', row()]]);
+    routeQueryOne([["job_type = 'logging_export'", row()]]);
     serveManifest(
       JSON.stringify({
         parts: [
@@ -1894,7 +1881,7 @@ describe('manifest download validates before the gate', () => {
   });
 
   it('a valid manifest is gated before any part is read; refusal reads no part', async () => {
-    routeQueryOne([['FROM logging_export_jobs', row()]]);
+    routeQueryOne([["job_type = 'logging_export'", row()]]);
     serveManifest(
       JSON.stringify({ parts: [{ object_ref: 'logging-exports/v1/lexp_1/p1.jsonl' }] })
     );

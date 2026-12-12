@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import type { D1BatchExecutionResult, D1BatchStatement } from '../core/cloudflare.js';
 import {
   buildMigrationReleaseArtifactPlan,
@@ -119,9 +120,10 @@ function sqliteBatchExecutor(database: DatabaseSync) {
 
 function controlDatabase(): DatabaseSync {
   const database = new DatabaseSync(':memory:');
-  database.exec(
-    readFileSync(resolve(ROOT_DIR, 'migrations/control/d1/001_0_4_0_control_baseline.sql'), 'utf8')
-  );
+  for (const sql of readCurrentStreamSql(resolve(ROOT_DIR, 'migrations/control/d1'))) {
+    database.exec(sql);
+  }
+  database.exec('PRAGMA foreign_keys = ON');
   database.exec(`INSERT INTO control_environments (
     environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
   ) VALUES ('env-test', 'test', 'urn:authrim:control:env-test', 'creating', 1, 1)`);
@@ -216,7 +218,7 @@ describe('migration release artifact publication', () => {
                   stream_id: streamId,
                   release_id: expectedArtifact.releaseId,
                   manifest_digest: expectedArtifact.manifestDigest,
-                  manifest_r2_object_key: expectedArtifact.manifestObjectKey,
+                  manifest_object_key: expectedArtifact.manifestObjectKey,
                   state: 'active',
                   environment_id: 'env-test',
                   issuer: 'urn:authrim:control:env-test',
@@ -358,7 +360,7 @@ describe('migration release artifact publication', () => {
                     stream_id: streamId,
                     release_id: expectedArtifact.releaseId,
                     manifest_digest: expectedArtifact.manifestDigest,
-                    manifest_r2_object_key: expectedArtifact.manifestObjectKey,
+                    manifest_object_key: expectedArtifact.manifestObjectKey,
                     state: 'active',
                     environment_id: 'env-test',
                     issuer: 'urn:authrim:control:env-test',
@@ -462,12 +464,10 @@ describe('migration release catalog activation', () => {
 
   it('creates the minimum environment row before the first release registration', async () => {
     const database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(ROOT_DIR, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    for (const sql of readCurrentStreamSql(resolve(ROOT_DIR, 'migrations/control/d1'))) {
+      database.exec(sql);
+    }
+    database.exec('PRAGMA foreign_keys = ON');
     try {
       const plan = buildMigrationReleaseCatalogPlan({
         environmentId: 'fresh',
@@ -513,7 +513,7 @@ describe('migration release catalog activation', () => {
       });
 
       await expect(execute('database-id', replacement.statements)).rejects.toThrow(
-        'control_release_catalog_immutable'
+        /UNIQUE constraint failed/u
       );
       expect(
         database

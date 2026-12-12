@@ -130,7 +130,7 @@ export async function syncDynamicGroupCatalog(
   if (stale.length || deactivate.length) {
     await db.batch(
       canonicalDynamicGroupStatements(tenantId, stale, deactivate, catalog.revision, {
-        sql: 'EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ? AND revision = ?)',
+        sql: 'EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ? AND revision = ?)',
         params: [tenantId, catalog.revision],
       })
     );
@@ -157,7 +157,7 @@ export async function removeDynamicGroup(
   options: { bumpTenant?: boolean } = {}
 ): Promise<void> {
   const catalog = await metadata.queryOne<{ plan_json: string }>(
-    'SELECT plan_json FROM service_group_catalog WHERE tenant_id = ?',
+    'SELECT plan_json FROM dynamic_group_rules WHERE tenant_id = ?',
     [tenantId],
     primary
   );
@@ -190,7 +190,7 @@ export async function removeDynamicGroup(
   );
   // Resource permissions granted to the group go with it (a retry deletes what is left).
   await metadata.execute(
-    "DELETE FROM resource_permissions WHERE tenant_id = ? AND subject_type = 'group' AND subject_id = ?",
+    "DELETE FROM resource_permissions WHERE tenant_id = ? AND permission_kind = 'resource_permission' AND subject_type = 'group' AND subject_id = ?",
     [tenantId, groupId]
   );
   await metadata.execute(`DELETE FROM "groups" WHERE tenant_id = ? AND id = ? AND ${OWNED}`, [

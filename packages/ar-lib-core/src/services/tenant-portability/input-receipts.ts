@@ -15,6 +15,26 @@ const LIVE = `EXISTS (SELECT 1 FROM tenant_backup_operations o WHERE o.id=r.oper
 function fail(): never {
   throw new Error('backup_input_receipt_failed');
 }
+function inputReceiptRowId(operationId: string, bundleId: string, sequence: number): string {
+  return `input_receipt:${operationId}:${bundleId}:${sequence}`;
+}
+function boundaryKey(checkpoint: TenantBackupInputDecodeCheckpoint): string | null {
+  const content = checkpoint.content as unknown as {
+    phase?: unknown;
+    chunks?: unknown;
+    datasetIndex?: unknown;
+  };
+  if (
+    content &&
+    content.phase === 'datasets' &&
+    content.chunks === 0 &&
+    typeof content.datasetIndex === 'number' &&
+    Number.isSafeInteger(content.datasetIndex)
+  ) {
+    return `datasets:0:${content.datasetIndex}`;
+  }
+  return null;
+}
 async function digest(bytes: Uint8Array): Promise<string> {
   return [...new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(bytes)))]
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -35,11 +55,6 @@ async function eventHash(value: Result['event']): Promise<string> {
   return digest(new TextEncoder().encode(JSON.stringify(event)));
 }
 
-/**
- * Atomic checkpoint plus receipt for an immutable encrypted input range. The original R2 object
- * must remain pinned until restore/cleanup finishes. No plaintext is staged here; consumers replay
- * ranges through the authenticated decoder. Module validation has its own completion boundary.
- */
 export class TenantBackupInputReceipts {
   private readonly lease: TenantBackupLease;
   constructor(
@@ -73,7 +88,10 @@ export class TenantBackupInputReceipts {
     );
     if (!live) fail();
     const receipt = await this.database.queryOne<Receipt>(
-      `SELECT r.* FROM tenant_backup_input_receipts r WHERE operation_id=? AND tenant_id=? AND bundle_id=? AND ${LIVE} ORDER BY sequence DESC LIMIT 1`,
+      `SELECT r.ordinal AS sequence,r.payload_text AS checkpoint_json,r.checksum_sha256 AS event_sha256
+       FROM tenant_backup_artifacts r
+       WHERE r.artifact_kind='input_receipt' AND r.operation_id=? AND r.tenant_id=? AND r.bundle_id=?
+         AND ${LIVE} ORDER BY r.ordinal DESC LIMIT 1`,
       params
     );
     return receipt
@@ -94,11 +112,11 @@ export class TenantBackupInputReceipts {
     const latest = await this.latest(bundleId);
     if (!latest?.checkpoint.complete) fail();
     const boundary = await this.database.queryOne<{ sequence: number }>(
-      `SELECT r.sequence FROM tenant_backup_input_receipts r WHERE operation_id=? AND tenant_id=? AND bundle_id=? AND ${LIVE}
-      AND json_extract(checkpoint_json,'$.content.phase')='datasets'
-      AND json_extract(checkpoint_json,'$.content.chunks')=0
-      AND json_extract(checkpoint_json,'$.content.datasetIndex')=? ORDER BY sequence LIMIT 1`,
-      [...this.params(bundleId), datasetIndex]
+      `SELECT r.ordinal AS sequence FROM tenant_backup_artifacts r
+       WHERE r.artifact_kind='input_receipt' AND r.operation_id=? AND r.tenant_id=? AND r.bundle_id=?
+         AND ${LIVE} AND r.record_key=?
+       ORDER BY r.ordinal LIMIT 1`,
+      [...this.params(bundleId), `datasets:0:${datasetIndex}`]
     );
     if (!boundary || boundary.sequence >= latest.sequence) fail();
     const event = await this.replay(bundleId, boundary.sequence, input);
@@ -112,11 +130,6 @@ export class TenantBackupInputReceipts {
     return boundary.sequence + 1;
   }
 
-  /**
-   * Read-only replay of one committed event after transport/content validation has completed.
-   * This does not prove module/reference validation or authorize target writes. Keep the source
-   * object's retention reservation alive; a missing or replaced object must stop the restore.
-   */
   async replay(
     bundleId: string,
     sequence: number,
@@ -133,7 +146,10 @@ export class TenantBackupInputReceipts {
     if (!latest?.checkpoint.complete || sequence > latest.sequence) fail();
     const read = async (ordinal: number): Promise<Receipt> => {
       const receipt = await this.database.queryOne<Receipt>(
-        `SELECT r.* FROM tenant_backup_input_receipts r WHERE operation_id=? AND tenant_id=? AND bundle_id=? AND ${LIVE} AND sequence=?`,
+        `SELECT r.ordinal AS sequence,r.payload_text AS checkpoint_json,r.checksum_sha256 AS event_sha256
+         FROM tenant_backup_artifacts r
+         WHERE r.artifact_kind='input_receipt' AND r.operation_id=? AND r.tenant_id=? AND r.bundle_id=?
+           AND ${LIVE} AND r.ordinal=?`,
         [...this.params(bundleId), ordinal]
       );
       if (!receipt) fail();
@@ -190,18 +206,33 @@ export class TenantBackupInputReceipts {
       fail();
     const eventDigest = await eventHash(pinned.event);
     const params = this.params(bundleId);
+    const timestamp = params[5] as number;
     await this.database.queryOne(
-      `INSERT INTO tenant_backup_input_receipts(operation_id,tenant_id,bundle_id,sequence,checkpoint_json,event_sha256)
-      SELECT o.id,o.tenant_id,?,?,?,? FROM tenant_backup_operations o WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
-      AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
-      AND (?=0 OR EXISTS (SELECT 1 FROM tenant_backup_input_receipts p WHERE p.operation_id=o.id AND p.tenant_id=o.tenant_id AND p.bundle_id=? AND p.sequence=? AND p.checkpoint_json=?))
-      AND NOT EXISTS (SELECT 1 FROM tenant_backup_input_receipts p WHERE p.operation_id=o.id AND p.bundle_id=? AND p.sequence>=?)
-      ON CONFLICT(operation_id,bundle_id,sequence) DO NOTHING RETURNING sequence`,
+      `INSERT INTO tenant_backup_artifacts
+        (id,tenant_id,artifact_kind,operation_id,bundle_id,ordinal,record_key,payload_text,checksum_sha256,created_at,updated_at)
+      SELECT ?,o.tenant_id,'input_receipt',o.id,?,?,?,?,?,?,?
+      FROM tenant_backup_operations o
+      WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
+        AND o.lease_owner=? AND o.fencing_token=? AND o.lease_expires_at>? AND o.updated_at<=?
+        AND (?=0 OR EXISTS (
+          SELECT 1 FROM tenant_backup_artifacts p
+          WHERE p.artifact_kind='input_receipt' AND p.operation_id=o.id AND p.tenant_id=o.tenant_id
+            AND p.bundle_id=? AND p.ordinal=? AND p.payload_text=?
+        ))
+        AND NOT EXISTS (
+          SELECT 1 FROM tenant_backup_artifacts p
+          WHERE p.artifact_kind='input_receipt' AND p.operation_id=o.id AND p.bundle_id=? AND p.ordinal>=?
+        )
+      ON CONFLICT(id) DO NOTHING RETURNING ordinal AS sequence`,
       [
+        inputReceiptRowId(this.lease.operationId, bundleId, sequence),
         bundleId,
         sequence,
+        boundaryKey(pinned.checkpoint),
         checkpoint,
         eventDigest,
+        timestamp,
+        timestamp,
         params[0],
         params[1],
         ...params.slice(3),
@@ -214,7 +245,10 @@ export class TenantBackupInputReceipts {
       ]
     );
     const receipt = await this.database.queryOne<Receipt>(
-      `SELECT r.* FROM tenant_backup_input_receipts r WHERE operation_id=? AND tenant_id=? AND bundle_id=? AND ${LIVE} AND sequence=?`,
+      `SELECT r.ordinal AS sequence,r.payload_text AS checkpoint_json,r.checksum_sha256 AS event_sha256
+       FROM tenant_backup_artifacts r
+       WHERE r.artifact_kind='input_receipt' AND r.operation_id=? AND r.tenant_id=? AND r.bundle_id=?
+         AND ${LIVE} AND r.ordinal=?`,
       [...params, sequence]
     );
     if (!receipt || receipt.checkpoint_json !== checkpoint || receipt.event_sha256 !== eventDigest)

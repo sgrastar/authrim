@@ -52,7 +52,7 @@ function world() {
           if (settings.fail) throw new Error('private-test-password secret-row');
           rows = settings.missing ? [] : [{ id: 'passkey-a', counter: settings.coreCounter }];
           if (settings.duplicate) rows.push({ id: 'passkey-b', counter: settings.coreCounter });
-        } else if (query.includes('FROM flow_audit_events')) rows = [{ count: settings.audits }];
+        } else if (query.includes('FROM core_audit_events')) rows = [{ count: settings.audits }];
         else if (query.includes('FROM authrim_aws_passkey_counters')) {
           expect(values).toEqual(['tenant-a', 'user-tenant-a', 'passkey-a']);
           rows = [{ counter: settings.stateCounter }];

@@ -169,9 +169,8 @@ export class AdminSecondFactorRecoveryRepository {
               SELECT 1 FROM admin_second_factor_recoveries
                WHERE admin_user_id = ? AND ${PENDING_SQL}
             )
-            AND NOT EXISTS (SELECT 1 FROM admin_passkeys WHERE credential_id = ?)
-            AND NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE credential_id = ?)
-            AND NOT EXISTS (SELECT 1 FROM admin_second_factors WHERE holder_jkt = ?)
+            AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE credential_id = ?)
+            AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE holder_jkt = ?)
             -- The session that asked must still be the admin's: the last-resort recovery ends
             -- every session and cancels open requests, and a request in flight then must not
             -- land after it.
@@ -196,7 +195,6 @@ export class AdminSecondFactorRecoveryRepository {
           notBefore,
           expiresAt,
           input.admin_user_id,
-          credentialId,
           credentialId,
           holderJkt,
           input.requested_session_id,
@@ -303,23 +301,35 @@ export class AdminSecondFactorRecoveryRepository {
         params: [now, open.id, adminUserId, now, now],
       },
       {
-        sql: `UPDATE admin_second_factors SET revoked_at = ?
-          WHERE admin_user_id = ? AND revoked_at IS NULL AND ${completedHere}`,
-        params: [now, adminUserId, open.id, now],
+        sql: `UPDATE admin_credentials
+          SET status = 'revoked', revoked_at = ?, updated_at = ?
+          WHERE admin_user_id = ?
+            AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
+            AND status = 'active' AND revoked_at IS NULL
+            AND ${completedHere}`,
+        params: [now, now, adminUserId, open.id, now],
       },
       {
-        sql: `INSERT INTO admin_second_factors (
-            id, admin_user_id, kind, credential_id, holder_jkt, public_key, counter,
-            transports_json, aaguid, backup_eligible, backup_state, label, created_at
+        sql: `INSERT INTO admin_credentials (
+            id, tenant_id, admin_user_id, factor_role, status,
+            credential_id, holder_jkt, public_key, counter,
+            transports_json, aaguid, backup_eligible, backup_state,
+            device_name, created_at, updated_at
           )
-          SELECT ?, admin_user_id, kind, credential_id, holder_jkt, public_key, counter,
+          SELECT ?, tenant_id, admin_user_id,
+                 CASE kind
+                   WHEN 'keyring_holder_key' THEN 'second_factor_keyring'
+                   ELSE 'second_factor_webauthn'
+                 END,
+                 'active',
+                 credential_id, holder_jkt, public_key, counter,
                  transports_json, aaguid,
                  CASE kind WHEN 'webauthn_credential' THEN 0 END,
                  CASE kind WHEN 'webauthn_credential' THEN 0 END,
-                 label, ?
+                 label, ?, ?
             FROM admin_second_factor_recoveries
            WHERE id = ? AND status = 'completed' AND completed_at = ?`,
-        params: [factorId, now, open.id, now],
+        params: [factorId, now, now, open.id, now],
       },
       {
         sql: `DELETE FROM admin_sessions

@@ -3,7 +3,24 @@ import { z } from 'zod';
 import { GLOBAL_SUPER_ADMIN, signIn, TENANT } from './helpers/admin-authority-fixture';
 import { seedDestinationProfile } from './helpers/identity-mapping-seed';
 import { adminOpenApiSchemas, shapeErrors } from './helpers/openapi-shape';
-import { SETS, setup } from './helpers/saml-facade-fixture';
+import { SETS, setup as baseSetup } from './helpers/saml-facade-fixture';
+
+async function setup() {
+  const t = await baseSetup();
+  return {
+    ...t,
+    bind: (setId: string, id: string) => {
+      const sp = t.config(setId, `https://${id}.example.test`);
+      t.core
+        .prepare(
+          `INSERT INTO external_identity_providers (id, tenant_id, name, protocol, provider_type, config_json, enabled, created_at, updated_at)
+           VALUES (?, ?, ?, 'saml_sp', 'saml_sp', ?, 1, 1, 1)`
+        )
+        .run(id, TENANT, id, JSON.stringify(sp));
+      return sp;
+    },
+  };
+}
 
 describe('SAML facade review regressions', () => {
   it('binds a platform-owned set and releases its attributes and NameID in the calling tenant', async () => {
@@ -15,7 +32,9 @@ describe('SAML facade review regressions', () => {
       attributes: ['mail', 'subject', 'optional'],
     });
     t.db
-      .prepare('UPDATE destination_profile_versions SET schema_json = ? WHERE profile_id = ?')
+      .prepare(
+        "UPDATE mapping_profile_versions SET schema_json = ? WHERE version_kind = 'destination_version' AND profile_id = ?"
+      )
       .run(
         JSON.stringify({
           destinationType: 'saml',
@@ -83,7 +102,9 @@ describe('SAML facade review regressions', () => {
     }));
     const created = await t.create({ catalogVersionId: catalog.activeVersion.id, rules });
     t.db
-      .prepare('UPDATE identity_mapping_test_users SET attributes_json = ? WHERE tenant_id = ?')
+      .prepare(
+        "UPDATE identity_mapping_reviews SET payload_json = ? WHERE item_kind = 'test_fixture' AND tenant_id = ?"
+      )
       .run(JSON.stringify({ employee_code: 'staff-123' }), TENANT);
     const result = await t.explain(t.bind(created.id, 'custom-sp'));
     expect(result.json.after_consent, JSON.stringify(result.json)).toMatchObject({
@@ -138,14 +159,20 @@ describe('SAML facade review regressions', () => {
     );
     expect(changed.status, JSON.stringify(changed.json)).toBe(200);
     t.db
-      .prepare('UPDATE identity_mapping_test_users SET attributes_json = ? WHERE tenant_id = ?')
+      .prepare(
+        "UPDATE identity_mapping_reviews SET payload_json = ? WHERE item_kind = 'test_fixture' AND tenant_id = ?"
+      )
       .run(JSON.stringify({ email: 'fixture@example.test', assurance_ial: 'IAL3' }), TENANT);
     // Fixture claims never stand in for trusted account evidence, even for a NameID source.
     expect((await t.explain(sp)).json.after_consent).toMatchObject({
       status: 'failed',
       nameid: { status: 'failed' },
     });
-    expect(evidenceRead.mock.calls.some(([sql]) => sql.includes('assurance_evidence'))).toBe(false);
+    expect(
+      evidenceRead.mock.calls.some(
+        ([sql]) => sql.includes('assurance_evidence') || sql.includes('subject_verifications')
+      )
+    ).toBe(false);
   });
 
   it('marks federation-resolved SPs as unenumerated even when the reference scan is complete', async () => {

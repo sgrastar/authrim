@@ -8,7 +8,7 @@ function row(
   return {
     tenant_id: ['text', 'tenant-a'],
     id: ['text', 'account:user-a'],
-    legacy_user_id: ['text', 'user-a'],
+    user_id: ['text', 'user-a'],
     account_type: ['text', 'user'],
     lifecycle_state: ['text', 'active'],
     directory_publication_state: ['text', 'active'],
@@ -23,12 +23,12 @@ describe('trusted Core route generation extraction', () => {
       row(),
       row({
         id: ['text', 'account:user-b'],
-        legacy_user_id: ['text', 'user-b'],
+        user_id: ['text', 'user-b'],
         lifecycle_state: ['text', 'suspended'],
       }),
       row({
         id: ['text', 'account:user-c'],
-        legacy_user_id: ['text', 'user-c'],
+        user_id: ['text', 'user-c'],
         directory_publication_state: ['text', 'active_pending_directory'],
       }),
     ]);
@@ -54,7 +54,7 @@ describe('trusted Core route generation extraction', () => {
     }
     expect(() =>
       buildCoreAccountRouteGenerations('tenant-a', [
-        row({ legacy_user_id: ['text', 'different-user'] }),
+        row({ user_id: ['text', 'different-user'] }),
       ])
     ).toThrow('aws_snapshot_core_account_invalid');
   });

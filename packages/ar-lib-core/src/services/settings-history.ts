@@ -180,8 +180,8 @@ export class SettingsHistoryManager {
 
     // Get the next version number
     const lastVersion = await this.adapter.queryOne<{ version: number }>(
-      `SELECT MAX(version) as version FROM settings_history
-       WHERE tenant_id = ? AND category = ?`,
+      `SELECT MAX(version) as version FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?`,
       [this.tenantId, input.category]
     );
 
@@ -207,15 +207,18 @@ export class SettingsHistoryManager {
 
     // Insert into database
     await this.adapter.execute(
-      `INSERT INTO settings_history (
-        id, tenant_id, category, version, snapshot, changes,
+      `INSERT INTO config_change_history (
+        id, tenant_id, config_domain, target_key, version, operation,
+        before_json, after_json, changes_json,
         actor_id, actor_type, change_reason, change_source, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, 'settings', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entry.id,
         entry.tenantId,
         entry.category,
         entry.version,
+        input.changeSource === 'rollback' ? 'rollback' : 'update',
+        JSON.stringify(input.previousSnapshot),
         JSON.stringify(entry.snapshot),
         JSON.stringify(entry.changes),
         entry.actorId,
@@ -244,8 +247,8 @@ export class SettingsHistoryManager {
 
     // Get total count
     const countResult = await this.adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM settings_history
-       WHERE tenant_id = ? AND category = ?`,
+      `SELECT COUNT(*) as count FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?`,
       [this.tenantId, category]
     );
 
@@ -257,18 +260,20 @@ export class SettingsHistoryManager {
       actor_type: string | null;
       change_source: string | null;
       change_reason: string | null;
-      changes: string;
+      changes_json: string | null;
     }>(
-      `SELECT version, created_at, actor_id, actor_type, change_source, change_reason, changes
-       FROM settings_history
-       WHERE tenant_id = ? AND category = ?
+      `SELECT version, created_at, actor_id, actor_type, change_source, change_reason, changes_json
+       FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?
        ORDER BY version DESC
        LIMIT ? OFFSET ?`,
       [this.tenantId, category, limit, offset]
     );
 
     const versions = rows.map((row) => {
-      const changes = JSON.parse(row.changes) as SettingsChanges;
+      const changes = (
+        row.changes_json ? JSON.parse(row.changes_json) : { added: [], removed: [], modified: [] }
+      ) as SettingsChanges;
       return {
         version: row.version,
         createdAt: row.created_at,
@@ -297,18 +302,20 @@ export class SettingsHistoryManager {
     const row = await this.adapter.queryOne<{
       id: string;
       tenant_id: string;
-      category: string;
+      target_key: string;
       version: number;
-      snapshot: string;
-      changes: string;
+      after_json: string | null;
+      changes_json: string | null;
       actor_id: string | null;
       actor_type: string | null;
       change_reason: string | null;
       change_source: string | null;
       created_at: number;
     }>(
-      `SELECT * FROM settings_history
-       WHERE tenant_id = ? AND category = ? AND version = ?`,
+      `SELECT id, tenant_id, target_key, version, after_json, changes_json,
+              actor_id, actor_type, change_reason, change_source, created_at
+       FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ? AND version = ?`,
       [this.tenantId, category, version]
     );
 
@@ -319,10 +326,12 @@ export class SettingsHistoryManager {
     return {
       id: row.id,
       tenantId: row.tenant_id,
-      category: row.category,
+      category: row.target_key,
       version: row.version,
-      snapshot: JSON.parse(row.snapshot) as Record<string, unknown>,
-      changes: JSON.parse(row.changes) as SettingsChanges,
+      snapshot: (row.after_json ? JSON.parse(row.after_json) : {}) as Record<string, unknown>,
+      changes: (row.changes_json
+        ? JSON.parse(row.changes_json)
+        : { added: [], removed: [], modified: [] }) as SettingsChanges,
       actorId: row.actor_id,
       actorType: row.actor_type as 'user' | 'admin' | 'system' | 'api' | null,
       changeReason: row.change_reason,
@@ -341,8 +350,8 @@ export class SettingsHistoryManager {
    */
   async getLatestVersion(category: string): Promise<SettingsHistoryEntry | null> {
     const row = await this.adapter.queryOne<{ version: number }>(
-      `SELECT MAX(version) as version FROM settings_history
-       WHERE tenant_id = ? AND category = ?`,
+      `SELECT MAX(version) as version FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?`,
       [this.tenantId, category]
     );
 
@@ -420,7 +429,8 @@ export class SettingsHistoryManager {
    */
   private async deleteVersion(category: string, version: number): Promise<void> {
     await this.adapter.execute(
-      'DELETE FROM settings_history WHERE tenant_id = ? AND category = ? AND version = ?',
+      `DELETE FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ? AND version = ?`,
       [this.tenantId, category, version]
     );
   }
@@ -435,10 +445,10 @@ export class SettingsHistoryManager {
 
     // Delete versions beyond max count
     await this.adapter.execute(
-      `DELETE FROM settings_history
-       WHERE tenant_id = ? AND category = ? AND version NOT IN (
-         SELECT version FROM settings_history
-         WHERE tenant_id = ? AND category = ?
+      `DELETE FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ? AND version NOT IN (
+         SELECT version FROM config_change_history
+         WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?
          ORDER BY version DESC
          LIMIT ?
        )`,
@@ -447,10 +457,10 @@ export class SettingsHistoryManager {
 
     // Delete versions older than retention period (but keep at least 10)
     await this.adapter.execute(
-      `DELETE FROM settings_history
-       WHERE tenant_id = ? AND category = ? AND created_at < ? AND version NOT IN (
-         SELECT version FROM settings_history
-         WHERE tenant_id = ? AND category = ?
+      `DELETE FROM config_change_history
+       WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ? AND created_at < ? AND version NOT IN (
+         SELECT version FROM config_change_history
+         WHERE tenant_id = ? AND config_domain = 'settings' AND target_key = ?
          ORDER BY version DESC
          LIMIT 10
        )`,

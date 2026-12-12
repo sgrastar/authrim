@@ -128,10 +128,9 @@ describe('saved competing graph outputs at SAML release', () => {
         });
         if (!binding) throw new Error('Saved mapping was not loaded');
         expect(runtimeMappingSnapshotMatches(binding, snapshot.snapshotHash)).toBe(true);
-        db.prepare('UPDATE compiled_mapping_snapshots SET metadata_json=? WHERE id=?').run(
-          restoreMappingSnapshotMetadata(null),
-          snapshot.id
-        );
+        db.prepare(
+          "UPDATE field_mapping_versions SET compiled_snapshots_json = json_set(compiled_snapshots_json, '$[0].metadata_json', ?) WHERE id = ?"
+        ).run(restoreMappingSnapshotMetadata(null), version.id);
         db.prepare('UPDATE field_mapping_versions SET restore_id=? WHERE id=?').run(
           'destination-restore',
           version.id

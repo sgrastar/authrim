@@ -104,7 +104,7 @@ export async function accountStoreHolding(
       stores.map(async ({ adapter }) =>
         (await adapter.queryOne<{ id: string }>(
           `SELECT id FROM identity_accounts
-            WHERE tenant_id = ? AND legacy_user_id = ?${options.includeDeleted ? '' : " AND lifecycle_state <> 'deleted'"}
+            WHERE tenant_id = ? AND user_id = ?${options.includeDeleted ? '' : " AND lifecycle_state <> 'deleted'"}
             LIMIT 1`,
           [tenantId, userId]
         ))

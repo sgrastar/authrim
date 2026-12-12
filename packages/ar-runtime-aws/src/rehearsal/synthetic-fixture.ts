@@ -340,19 +340,23 @@ export async function seedSource(
   };
   await core.query(
     `INSERT INTO tenants (id,tenant_code,tenant_key,name,is_default,created_at,updated_at)
-     VALUES ($1,$1,$1,$1,FALSE,$2,$2)`,
+     VALUES ($1,$1,$1,$1,0,$2,$2)`,
     [TENANT, NOW]
   );
   await core.query(
-    `INSERT INTO identity_providers (id,tenant_id,name,provider_type,config_json,enabled,created_at,updated_at)
-     VALUES ('provider-a',$1,'SP','saml_sp',$2,1,$3,$3)`,
-    [TENANT, JSON.stringify(spConfig), NOW]
-  );
-  await core.query(
-    `INSERT INTO client_trust_policies
-      (id,tenant_id,name,display_name,target_type,target_id,trusted,skip_authorization_consent,is_active,created_at,updated_at)
-     VALUES ('trust-a',$1,'SP','SP','saml_sp',$2,1,1,1,$3,$3)`,
-    [TENANT, profile.spEntityId, NOW]
+    `INSERT INTO external_identity_providers (id,tenant_id,name,protocol,provider_type,entity_id,config_json,trust_policy_json,enabled,created_at,updated_at)
+     VALUES ('provider-a',$1,'SP','saml_sp','saml_sp',$2,$3,$4,1,$5,$5)`,
+    [
+      TENANT,
+      profile.spEntityId,
+      JSON.stringify(spConfig),
+      JSON.stringify({
+        trusted: true,
+        skip_authorization_consent: true,
+        is_active: true,
+      }),
+      NOW,
+    ]
   );
   await core.query(
     `INSERT INTO oauth_clients
@@ -382,14 +386,10 @@ export async function seedSource(
   );
   await core.query(
     `INSERT INTO identity_accounts
-      (id,tenant_id,account_type,lifecycle_state,legacy_user_id,primary_subject_id,
+      (id,tenant_id,account_type,lifecycle_state,user_id,primary_subject_id,
        directory_publication_state,account_route_generation,registration_state,created_at,updated_at)
      VALUES ($1,$2,'user','active',$3,$4,'active',1,'registered',$5,$5)`,
     [accountId, TENANT, userId, subjectId, NOW]
-  );
-  await core.query(
-    `INSERT INTO users_core (id,tenant_id,created_at,updated_at) VALUES ($1,$2,$3,$3)`,
-    [userId, TENANT, NOW]
   );
   await core.query(
     `INSERT INTO passkeys (id,tenant_id,user_id,credential_id,public_key,counter,created_at,rp_id)
@@ -397,20 +397,16 @@ export async function seedSource(
     [TENANT, userId, credential.id, base64url(credential.publicKey), NOW, profile.rpId]
   );
   await pii.query(
-    `INSERT INTO users_pii (id,tenant_id,email,created_at,updated_at) VALUES ($1,$2,$3,$4,$4)`,
-    [userId, TENANT, `${userId}@example.test`, NOW]
-  );
-  await pii.query(
-    `INSERT INTO identity_sensitive_values
-      (id,tenant_id,owner_type,owner_id,value_key,value_json,created_at,updated_at)
-     VALUES ('sensitive-a',$1,'runtime_user',$2,'email',$3::jsonb,$4,$4)`,
-    [TENANT, userId, JSON.stringify(`${userId}@example.test`), NOW]
+    `INSERT INTO account_pii_records
+      (tenant_id,account_id,user_id,subject_id,lifecycle_state,email,created_at,updated_at)
+     VALUES ($1,$2,$3,$4,'active',$5,$6,$6)`,
+    [TENANT, accountId, userId, subjectId, `${userId}@example.test`, NOW]
   );
   await core.query(
     `INSERT INTO contact_points
       (id,tenant_id,subject_id,account_id,contact_type,value_storage_ref,is_primary,
        verification_state,lifecycle_state,created_at,updated_at)
-     VALUES ('contact-a',$1,$2,$3,'email',$4,TRUE,'verified','active',$5,$5)`,
+     VALUES ('contact-a',$1,$2,$3,'email',$4,1,'verified','active',$5,$5)`,
     [
       TENANT,
       subjectId,
@@ -449,7 +445,7 @@ export async function seedSource(
   await core.query(
     `INSERT INTO flow_assignments
       (id,tenant_id,target_type,target_id,flow_kind,flow_id,enabled,created_at,updated_at)
-     VALUES ('assignment-a',$1,'saml_sp',$2,'login','flow-a',TRUE,$3,$3)`,
+     VALUES ('assignment-a',$1,'saml_sp',$2,'login','flow-a',1,$3,$3)`,
     [TENANT, profile.spEntityId, NOW]
   );
   return { userId, accountId };
@@ -491,24 +487,15 @@ async function portableTableRows(
 }
 
 export function sourceAdminRows(profile: ReturnType<typeof resolveSyntheticFixtureProfile>) {
-  const rows: Record<SnapshotAdminMappingTable | 'tenant_settings_documents', PortableSqliteRow[]> =
-    {
-      field_mapping_sets: [],
-      field_mapping_versions: [],
-      field_mapping_activations: [],
-      compiled_mapping_snapshots: [],
-      field_catalogs: [],
-      field_catalog_versions: [],
-      field_catalog_entries: [],
-      mapping_rules: [],
-      mapping_rule_edges: [],
-      mapping_transform_steps: [],
-      mapping_transform_step_inputs: [],
-      mapping_validation_rules: [],
-      destination_profiles: [],
-      destination_profile_versions: [],
-      tenant_settings_documents: [],
-    };
+  const rows: Record<SnapshotAdminMappingTable | 'settings_documents', PortableSqliteRow[]> = {
+    field_mapping_sets: [],
+    field_mapping_versions: [],
+    schema_catalogs: [],
+    schema_catalog_versions: [],
+    mapping_profiles: [],
+    mapping_profile_versions: [],
+    settings_documents: [],
+  };
   const put = (table: keyof typeof rows, values: Record<string, string | number | null>) =>
     rows[table].push(row(values));
   const targetRef = {
@@ -531,7 +518,33 @@ export function sourceAdminRows(profile: ReturnType<typeof resolveSyntheticFixtu
       },
     ],
   };
-  put('field_mapping_sets', { id: 'set-mail', tenant_id: TENANT, lifecycle_state: 'active' });
+  put('field_mapping_sets', {
+    id: 'set-mail',
+    tenant_id: TENANT,
+    is_template: 0,
+    active_version_id: 'version-mail',
+    activations_json: JSON.stringify([
+      {
+        id: 'activation-mail',
+        field_mapping_version_id: 'version-mail',
+        lifecycle_state: 'active',
+        activation_scope_json: JSON.stringify({
+          tenantId: TENANT,
+          protocol: 'saml',
+          role: 'idp',
+          localEntityId: `${profile.issuer}/saml/idp/metadata`,
+          partnerEntityId: profile.spEntityId,
+          destinationProfileId: 'profile-mail',
+        }),
+        active_from: NOW,
+        active_until: null,
+        activated_at: NOW,
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ]),
+    lifecycle_state: 'active',
+  });
   put('field_mapping_versions', {
     id: 'version-mail',
     tenant_id: TENANT,
@@ -539,108 +552,123 @@ export function sourceAdminRows(profile: ReturnType<typeof resolveSyntheticFixtu
     version_label: 'v1',
     field_mapping_hash: 'hash-mail',
     compatibility_range: '*',
-  });
-  put('field_mapping_activations', {
-    id: 'activation-mail',
-    tenant_id: TENANT,
-    field_mapping_set_id: 'set-mail',
-    field_mapping_version_id: 'version-mail',
-    lifecycle_state: 'active',
-    activation_scope_json: JSON.stringify({
-      tenantId: TENANT,
-      protocol: 'saml',
-      role: 'idp',
-      localEntityId: `${profile.issuer}/saml/idp/metadata`,
-      partnerEntityId: profile.spEntityId,
-      destinationProfileId: 'profile-mail',
+    authoring_graph_json: JSON.stringify({
+      rules: [
+        {
+          id: 'rule-mail',
+          rule_key: 'rule-mail',
+          rule_kind: 'direct',
+          action: 'allow',
+          target_ref_json: JSON.stringify(targetRef),
+          output_edge_id: 'edge-mail',
+          output_step_id: null,
+          priority: 0,
+          created_at: NOW,
+          updated_at: NOW,
+          scope_json: '{}',
+          condition_json: null,
+          metadata_json: '{}',
+          edges: [
+            {
+              id: 'edge-mail',
+              display_order: 0,
+              edge_kind: 'direct',
+              source_ref_json: JSON.stringify({
+                side: 'source',
+                namespace: 'authrim.profile',
+                path: 'email',
+                catalogEntryId: 'source.email',
+              }),
+              target_ref_json: JSON.stringify(targetRef),
+              created_at: NOW,
+              updated_at: NOW,
+            },
+          ],
+          steps: [],
+        },
+      ],
     }),
-    activated_at: NOW,
-    created_at: NOW,
-  });
-  put('compiled_mapping_snapshots', {
-    id: 'snapshot-mail',
-    tenant_id: TENANT,
-    field_mapping_version_id: 'version-mail',
+    compiled_snapshots_json: JSON.stringify([
+      {
+        id: 'snapshot-mail',
+        catalog_version_id: 'catalog-version-mail',
+        snapshot_hash: 'snapshot-hash-mail',
+        compatibility_range: '*',
+        artifact_ref: null,
+        lifecycle_state: 'active',
+        compiled_at: NOW,
+        activated_at: NOW,
+        expires_at: null,
+        metadata_json: null,
+      },
+    ]),
+    active_snapshot_id: 'snapshot-mail',
     catalog_version_id: 'catalog-version-mail',
-    snapshot_hash: 'snapshot-hash-mail',
+    compiled_snapshot_hash: 'snapshot-hash-mail',
+    compiled_snapshot_state: 'active',
+  });
+  put('schema_catalogs', {
+    id: 'catalog-mail',
+    tenant_id: TENANT,
+    catalog_kind: 'field_catalog',
     lifecycle_state: 'active',
   });
-  put('field_catalogs', { id: 'catalog-mail', tenant_id: TENANT, lifecycle_state: 'active' });
-  put('field_catalog_versions', {
+  put('schema_catalog_versions', {
     id: 'catalog-version-mail',
     tenant_id: TENANT,
+    version_kind: 'catalog_version',
     catalog_id: 'catalog-mail',
     version_label: 'v1',
     bundle_hash: 'bundle-mail',
     compatibility_range: '*',
+    entries_json: JSON.stringify([
+      {
+        id: 'source-mail',
+        stable_field_id: 'source.email',
+        namespace: 'authrim.profile',
+        path: 'email',
+        target_taxonomy: 'canonical',
+        value_type: 'string',
+        cardinality: 'single',
+        classification: 'pii',
+        aliases_json: '[]',
+        validation_json: '{}',
+        created_at: NOW,
+        updated_at: NOW,
+      },
+      {
+        id: 'destination-mail',
+        stable_field_id: 'destination.mail',
+        namespace: 'saml.attribute',
+        path: MAIL,
+        target_taxonomy: 'destination-only',
+        value_type: 'string',
+        cardinality: 'single',
+        classification: 'pii',
+        aliases_json: '[]',
+        validation_json: '{}',
+        created_at: NOW,
+        updated_at: NOW,
+      },
+    ]),
     lifecycle_state: 'active',
     created_at: NOW,
   });
-  put('field_catalog_entries', {
-    id: 'source-mail',
-    tenant_id: TENANT,
-    catalog_version_id: 'catalog-version-mail',
-    stable_field_id: 'source.email',
-    namespace: 'authrim.profile',
-    path: 'email',
-    target_taxonomy: 'canonical',
-    value_type: 'string',
-    cardinality: 'single',
-    classification: 'pii',
-    aliases_json: '[]',
-    validation_json: '{}',
-  });
-  put('field_catalog_entries', {
-    id: 'destination-mail',
-    tenant_id: TENANT,
-    catalog_version_id: 'catalog-version-mail',
-    stable_field_id: 'destination.mail',
-    namespace: 'saml.attribute',
-    path: MAIL,
-    target_taxonomy: 'destination-only',
-    value_type: 'string',
-    cardinality: 'single',
-    classification: 'pii',
-    aliases_json: '[]',
-    validation_json: '{}',
-  });
-  put('mapping_rules', {
-    id: 'rule-mail',
-    tenant_id: TENANT,
-    field_mapping_version_id: 'version-mail',
-    action: 'allow',
-    target_ref_json: JSON.stringify(targetRef),
-    output_edge_id: 'edge-mail',
-    output_step_id: null,
-    priority: 0,
-    created_at: NOW,
-    scope_json: '{}',
-    metadata_json: '{}',
-  });
-  put('mapping_rule_edges', {
-    id: 'edge-mail',
-    tenant_id: TENANT,
-    rule_id: 'rule-mail',
-    display_order: 0,
-    edge_kind: 'direct',
-    source_ref_json: JSON.stringify({
-      side: 'source',
-      namespace: 'authrim.profile',
-      path: 'email',
-      catalogEntryId: 'source.email',
-    }),
-    target_ref_json: JSON.stringify(targetRef),
-  });
-  put('destination_profiles', {
+  put('mapping_profiles', {
     id: 'profile-mail',
     tenant_id: TENANT,
+    profile_kind: 'destination',
+    profile_type: 'saml',
+    owner_scope_type: 'tenant',
+    owner_scope_id: null,
     active_version_id: 'profile-version-mail',
-    destination_type: 'saml',
     lifecycle_state: 'active',
+    updated_at: NOW,
   });
-  put('destination_profile_versions', {
+  put('mapping_profile_versions', {
     id: 'profile-version-mail',
     tenant_id: TENANT,
+    version_kind: 'destination_version',
     profile_id: 'profile-mail',
     schema_json: JSON.stringify(profileSchema),
     lifecycle_state: 'active',
@@ -656,13 +684,21 @@ export function sourceAdminRows(profile: ReturnType<typeof resolveSyntheticFixtu
     'authentication-methods.guest.login_enabled': false,
     'authentication-methods.external_provider_usage': [],
   };
-  put('tenant_settings_documents', {
+  put('settings_documents', {
+    id: `settings:tenant:${TENANT}:${TENANT}:authentication-methods`,
+    doc_kind: 'settings_document',
+    scope_kind: 'tenant',
     tenant_id: TENANT,
-    scope_type: 'tenant',
     scope_id: TENANT,
-    category: 'authentication-methods',
+    category_or_key: 'authentication-methods',
     document_json: JSON.stringify(methods),
-    version: generateVersion(methods),
+    version_hash: generateVersion(methods),
+    revision: 1,
+    projection_state: 'applied',
+    projected_at: NOW,
+    reconciled_at: NOW,
+    created_at: NOW,
+    updated_at: NOW,
   });
   return rows;
 }
@@ -737,7 +773,7 @@ export async function buildBackupFiles(input: {
           : 'tenant-runtime',
       kind:
         spec.datasetId.startsWith('pii.') ||
-        /identity_|users_core|passkeys|contact_points|profiles/.test(spec.datasetId)
+        /identity_|passkeys|contact_points/.test(spec.datasetId)
           ? 'users'
           : 'settings',
       store: 'database',

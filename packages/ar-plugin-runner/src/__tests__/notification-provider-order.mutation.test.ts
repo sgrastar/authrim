@@ -21,11 +21,25 @@ const order = (over: Record<string, unknown> = {}) => ({
   ...over,
 });
 const routeRows = () =>
-  rows<Record<string, unknown>>(database, 'SELECT * FROM plugin_runner_notification_route_sets');
+  rows<Record<string, unknown>>(database, 'SELECT * FROM plugin_notification_routes');
 const entryRows = () =>
-  rows<Record<string, unknown>>(
-    database,
-    'SELECT tenant_id, channel, config_version, priority, installation_id, created_at FROM plugin_runner_notification_route_entries ORDER BY priority'
+  routeRows().flatMap((route) =>
+    (
+      JSON.parse(String(route.entries_json ?? '[]')) as Array<{
+        priority: number;
+        installation_id: string;
+        created_at: number;
+      }>
+    )
+      .sort((left, right) => left.priority - right.priority)
+      .map((entry) => ({
+        tenant_id: route.tenant_id,
+        channel: route.channel,
+        config_version: route.config_version,
+        priority: entry.priority,
+        installation_id: entry.installation_id,
+        created_at: entry.created_at,
+      }))
   );
 
 beforeEach(async () => {
@@ -258,39 +272,11 @@ describe('replace', () => {
     expect(routeRows()).toEqual([]);
   });
   it.each([
-    ['a short batch', [{ success: true, results: [], meta: { changes: 1 } }]],
-    [
-      'an unsuccessful statement',
-      [
-        { success: false, results: [], meta: { changes: 1 } },
-        { success: true, results: [], meta: { changes: 1 } },
-        { success: true, results: [], meta: { changes: 1 } },
-      ],
-    ],
-    [
-      'a statement error',
-      [
-        { success: true, results: [], meta: { changes: 1 } },
-        { success: true, error: 'x', results: [], meta: { changes: 1 } },
-        { success: true, results: [], meta: { changes: 1 } },
-      ],
-    ],
-    [
-      'an unchanged statement',
-      [
-        { success: true, results: [], meta: { changes: 1 } },
-        { success: true, results: [], meta: { changes: 0 } },
-        { success: true, results: [], meta: { changes: 1 } },
-      ],
-    ],
-    [
-      'a statement without a count',
-      [
-        { success: true, results: [], meta: {} },
-        { success: true, results: [], meta: { changes: 1 } },
-        { success: true, results: [], meta: { changes: 1 } },
-      ],
-    ],
+    ['a short batch', []],
+    ['an unsuccessful statement', [{ success: false, results: [], meta: { changes: 1 } }]],
+    ['a statement error', [{ success: true, error: 'x', results: [], meta: { changes: 1 } }]],
+    ['an unchanged statement', [{ success: true, results: [], meta: { changes: 0 } }]],
+    ['a statement without a count', [{ success: true, results: [], meta: {} }]],
   ])('reports %s as a failed batch when nothing committed', async (_label, results) => {
     await expect(
       store({
@@ -338,14 +324,15 @@ describe('resolve', () => {
   it('refuses to resolve through a disabled provider installation', async () => {
     await store().store.replace(order());
     database.exec(
-      "UPDATE plugin_runner_installations SET state = 'disabled' WHERE installation_id = 'provider-b'"
+      "UPDATE plugin_installations SET state = 'disabled' WHERE installation_id = 'provider-b'"
     );
     await expect(resolve({ tenantId: 'tenant-a', channel: 'email' })).rejects.toThrow(REFLECTION);
   });
   describe('stored rows that are not credible', () => {
     const resolveWith = async (
       patchRoute: Record<string, unknown>,
-      patchEntries?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
+      patchEntries?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>,
+      patchInstallations?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>
     ) => {
       await store().store.replace(order());
       return resolve(
@@ -354,14 +341,20 @@ describe('resolve', () => {
           rewrite: (call, value) => {
             if (
               call.kind === 'first' &&
-              call.sql.includes('plugin_runner_notification_route_sets') &&
+              call.sql.includes('FROM plugin_notification_routes') &&
               value
-            )
-              return { ...value, ...patchRoute };
-            if (call.kind === 'all' && patchEntries)
+            ) {
+              const row = { ...(value as Record<string, unknown>), ...patchRoute };
+              if (patchEntries && typeof row.entries_json === 'string') {
+                const parsed = JSON.parse(row.entries_json) as Array<Record<string, unknown>>;
+                row.entries_json = JSON.stringify(patchEntries(parsed));
+              }
+              return row;
+            }
+            if (call.kind === 'all' && patchInstallations)
               return {
                 ...(value as { results: Array<Record<string, unknown>> }),
-                results: patchEntries(
+                results: patchInstallations(
                   (value as { results: Array<Record<string, unknown>> }).results
                 ),
               };
@@ -381,6 +374,8 @@ describe('resolve', () => {
       ['a zero creation time', { created_at: 0 }],
       ['a zero update time', { updated_at: 0 }],
       ['a disabled state with entries', { state: 'disabled' }],
+      ['malformed entries_json', { entries_json: '{bad' }],
+      ['non-object entry in entries_json', { entries_json: '[null]' }],
     ])('rejects a route with %s', async (_label, patch) => {
       await expect(resolveWith(patch)).rejects.toThrow(REFLECTION);
     });
@@ -388,65 +383,47 @@ describe('resolve', () => {
       [
         'a gap in priorities',
         (rs: Array<Record<string, unknown>>) => rs.map((row, i) => ({ ...row, priority: i + 1 })),
+        undefined,
       ],
       [
         'a non-numeric priority',
         (rs: Array<Record<string, unknown>>) => rs.map((row) => ({ ...row, priority: 'x' })),
+        undefined,
       ],
       [
         'a negative priority',
         (rs: Array<Record<string, unknown>>) => rs.map((row, i) => ({ ...row, priority: i - 1 })),
+        undefined,
       ],
       [
         'an unsafe installation',
         (rs: Array<Record<string, unknown>>) =>
           rs.map((row) => ({ ...row, installation_id: '-x' })),
+        undefined,
       ],
       [
         'an installation of another tenant',
+        undefined,
         (rs: Array<Record<string, unknown>>) =>
-          rs.map((row) => ({ ...row, installation_tenant_id: 'tenant-b' })),
+          rs.map((row) => ({ ...row, tenant_id: 'tenant-b' })),
       ],
       [
         'a disabled installation',
-        (rs: Array<Record<string, unknown>>) =>
-          rs.map((row) => ({ ...row, installation_state: 'disabled' })),
+        undefined,
+        (rs: Array<Record<string, unknown>>) => rs.map((row) => ({ ...row, state: 'disabled' })),
       ],
-      [
-        'a missing installation',
-        (rs: Array<Record<string, unknown>>) =>
-          rs.map((row) => ({ ...row, installation_tenant_id: null, installation_state: null })),
-      ],
+      ['a missing installation', undefined, () => []],
       [
         'nine entries',
         (rs: Array<Record<string, unknown>>) =>
           Array.from({ length: 9 }, (_, i) => ({ ...(rs[0] ?? {}), priority: i })),
+        undefined,
       ],
-    ])('rejects entries with %s', async (_label, patch) => {
-      await expect(resolveWith({}, patch)).rejects.toThrow(REFLECTION);
+    ])('rejects entries with %s', async (_label, patchEntries, patchInstallations) => {
+      await expect(resolveWith({}, patchEntries, patchInstallations)).rejects.toThrow(REFLECTION);
     });
-    it('rejects entries that exist without a route', async () => {
-      await expect(
-        resolve(
-          { tenantId: 'tenant-a', channel: 'email' },
-          {
-            rewrite: (call, value) =>
-              call.kind === 'all'
-                ? {
-                    ...(value as object),
-                    results: [
-                      {
-                        installation_id: 'provider-a',
-                        priority: 0,
-                        installation_tenant_id: 'tenant-a',
-                        installation_state: 'enabled',
-                      },
-                    ],
-                  }
-                : value,
-          }
-        )
-      ).rejects.toThrow(REFLECTION);
+    it('rejects a disabled route that still carries entries', async () => {
+      await expect(resolveWith({ state: 'disabled' })).rejects.toThrow(REFLECTION);
     });
     it('refuses an entry read that did not succeed', async () => {
       await store().store.replace(order());

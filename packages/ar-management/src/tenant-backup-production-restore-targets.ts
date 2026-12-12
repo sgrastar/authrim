@@ -12,6 +12,7 @@ import {
   type Phase8SqliteRestoreTargetRole,
 } from '@authrim/ar-lib-core/services/tenant-portability/phase8-restore-targets';
 import { readScopedSqliteRestoreSeedFingerprint } from '@authrim/ar-lib-core/services/tenant-portability/scoped-restore-seed';
+import { resolveSqliteSnapshotBoundaryBackend } from '@authrim/ar-lib-core/services/tenant-portability/snapshot-boundary-table';
 import type { TenantBackupStepContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-executor';
 import type { TenantBackupSqliteRestorePlanTarget } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-restore-plan-step';
 
@@ -156,6 +157,7 @@ export function createProductionTenantBackupRestoreTargets(input: { env: Env; te
       const targets = await resolve(context);
       const core = targets.get('tenant_core/default') ?? invalid();
       const users = targets.get('tenant_core/users') ?? invalid();
+      const usersBackend = await resolveSqliteSnapshotBoundaryBackend(users.database);
       const [platformRow, coreRow, receipt] = await Promise.all([
         platform.queryOne<{ lifecycle_state: string }>(
           'SELECT lifecycle_state FROM tenants WHERE id=?',
@@ -167,17 +169,38 @@ export function createProductionTenantBackupRestoreTargets(input: { env: Env; te
           [context.lease.tenantId],
           { consistencyClass: 'primary_required' }
         ),
-        users.database.queryOne(
-          `SELECT 1 AS owned FROM tenant_backup_restore_targets WHERE id=? AND tenant_id=? AND operation_id=? AND resource_id=? AND plan_digest=? AND state='sealed'`,
-          [
-            `${context.lease.operationId}:${users.resourceId}`,
-            context.lease.tenantId,
-            context.lease.operationId,
-            users.resourceId,
-            planDigest,
-          ],
-          { consistencyClass: 'primary_required' }
-        ),
+        usersBackend.mode === 'consolidated'
+          ? users.database
+              .queryOne<{ metadata_json: string }>(
+                `SELECT metadata_json FROM "${usersBackend.table}" WHERE boundary_id=? AND boundary_kind='restore_target' AND tenant_id=? AND operation_id=? AND resource_id=? AND state='sealed'`,
+                [
+                  `${context.lease.operationId}:${users.resourceId}`,
+                  context.lease.tenantId,
+                  context.lease.operationId,
+                  users.resourceId,
+                ],
+                { consistencyClass: 'primary_required' }
+              )
+              .then((row) => {
+                if (!row) return null;
+                try {
+                  const parsed = JSON.parse(row.metadata_json) as { plan_digest?: string };
+                  return parsed.plan_digest === planDigest ? { owned: 1 } : null;
+                } catch {
+                  return null;
+                }
+              })
+          : users.database.queryOne(
+              `SELECT 1 AS owned FROM tenant_backup_restore_targets WHERE id=? AND tenant_id=? AND operation_id=? AND resource_id=? AND plan_digest=? AND state='sealed'`,
+              [
+                `${context.lease.operationId}:${users.resourceId}`,
+                context.lease.tenantId,
+                context.lease.operationId,
+                users.resourceId,
+                planDigest,
+              ],
+              { consistencyClass: 'primary_required' }
+            ),
       ]);
       if (
         !receipt ||
@@ -219,11 +242,11 @@ export function createProductionTenantBackupRestoreTargets(input: { env: Env; te
         readSeedFingerprint: async (admission: () => Promise<void>) => {
           await admission();
           const rows = await admin.query<{ payload_json: string }>(
-            `SELECT i.payload_json FROM tenant_backup_restore_plan_inventory_items i
-                   JOIN tenant_backup_restore_plan_inventories h
-                     ON h.operation_id=i.operation_id AND h.tenant_id=i.tenant_id
-                   WHERE i.operation_id=? AND i.tenant_id=? AND h.state='sealed'
-                     AND i.item_id=?`,
+            `SELECT i.payload_json FROM tenant_backup_operation_datasets i
+                   JOIN tenant_backup_operation_datasets h
+                     ON h.entry_kind='restore_plan_head' AND h.operation_id=i.operation_id AND h.tenant_id=i.tenant_id
+                   WHERE i.entry_kind='restore_plan_item' AND i.operation_id=? AND i.tenant_id=?
+                     AND h.state='sealed' AND i.dataset_id=?`,
             [context.lease.operationId, context.lease.tenantId, `restore-target:${targetId}`]
           );
           if (rows.length !== 1) invalid();

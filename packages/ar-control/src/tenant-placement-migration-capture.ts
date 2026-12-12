@@ -114,17 +114,22 @@ function outboxInsert(input: {
           input.table.columns.map((column) => column.name)
         )
       : 'NULL';
-  return `INSERT INTO tenant_placement_migration_outbox (
-      operation_id, tenant_id, table_name, mutation_kind, mutation_key_json, row_json,
-      capture_fencing_token, created_at
+  const nextSeq = `COALESCE((SELECT MAX(sequence_number) FROM core_event_outbox WHERE outbox_kind = 'tenant_placement_migration' AND operation_id = capture.state_key), 0) + 1`;
+  const payloadJson = `json_object('table_name', ${sqlLiteral(input.table.table)}, 'mutation_kind', ${sqlLiteral(input.mutationKind)}, 'mutation_key_json', ${keyJson}, 'row_json', ${rowJson})`;
+  return `INSERT INTO core_event_outbox (
+      id, tenant_id, outbox_kind, topic, event_type, operation_id,
+      sequence_number, fencing_token, status, payload_json, created_at, updated_at
     )
-    SELECT capture.operation_id, capture.tenant_id, ${sqlLiteral(input.table.table)},
-           ${sqlLiteral(input.mutationKind)}, ${keyJson}, ${rowJson},
-           capture.fencing_token, unixepoch()
-      FROM tenant_placement_migration_captures capture
-     WHERE capture.operation_id = ${sqlLiteral(input.operationId)}
-       AND capture.tenant_id = ${sqlLiteral(input.tenantId)}
-       AND capture.capture_state = 'capturing'
+    SELECT capture.state_key || ':' || (${nextSeq}),
+           capture.scope_id, 'tenant_placement_migration', 'tenant.placement_migration',
+           ${sqlLiteral(input.mutationKind)}, capture.state_key,
+           (${nextSeq}), capture.fencing_token, 'pending', ${payloadJson},
+           unixepoch(), unixepoch()
+      FROM core_coordination_state capture
+     WHERE capture.scope_id = ${sqlLiteral(input.tenantId)}
+       AND capture.namespace = 'tenant_placement_capture'
+       AND capture.state_key = ${sqlLiteral(input.operationId)}
+       AND capture.status = 'capturing'
        AND (${input.predicate});`;
 }
 
@@ -175,23 +180,29 @@ export async function buildTenantMigrationCapturePlan(input: {
 
   const install: TenantMigrationCaptureQuery[] = [
     {
-      sql: `INSERT INTO tenant_placement_migration_captures (
-        operation_id, tenant_id, source_shard_id, migration_generation, capture_state,
-        fencing_token, installed_at, updated_at
-      ) VALUES (?, ?, ?, ?, 'capturing', ?, ?, ?)
-      ON CONFLICT(operation_id) DO UPDATE SET
+      sql: `INSERT INTO core_coordination_state (
+        scope_id, namespace, state_key, status, epoch_or_version, fencing_token,
+        correlation_id, value_json, created_at, updated_at
+      ) VALUES (?, 'tenant_placement_capture', ?, 'capturing', ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(scope_id, namespace, state_key) DO UPDATE SET
         fencing_token = excluded.fencing_token,
         updated_at = excluded.updated_at
-      WHERE tenant_placement_migration_captures.tenant_id = excluded.tenant_id
-        AND tenant_placement_migration_captures.source_shard_id = excluded.source_shard_id
-        AND tenant_placement_migration_captures.migration_generation = excluded.migration_generation
-        AND tenant_placement_migration_captures.capture_state = 'capturing'`,
+      WHERE core_coordination_state.correlation_id = excluded.correlation_id
+        AND core_coordination_state.epoch_or_version = excluded.epoch_or_version
+        AND core_coordination_state.status = 'capturing'`,
       params: [
-        input.operationId,
         input.tenantId,
-        input.sourceShardId,
+        input.operationId,
         input.migrationGeneration,
         input.fencingToken,
+        input.sourceShardId,
+        JSON.stringify({
+          source_shard_id: input.sourceShardId,
+          installed_at: input.now,
+          write_fenced_at: null,
+          cutover_committed_at: null,
+          canceled_at: null,
+        }),
         input.now,
         input.now,
       ],
@@ -224,9 +235,11 @@ export async function buildTenantMigrationCapturePlan(input: {
         event: 'INSERT',
         body: `SELECT RAISE(ABORT, 'tenant_placement_migration_write_fenced')
           WHERE (${newPredicate}) AND EXISTS (
-            SELECT 1 FROM tenant_placement_migration_captures capture
-             WHERE capture.operation_id = ${sqlLiteral(input.operationId)}
-               AND capture.capture_state IN ('write_fenced', 'cutover_committed')
+            SELECT 1 FROM core_coordination_state capture
+             WHERE capture.scope_id = ${sqlLiteral(input.tenantId)}
+               AND capture.namespace = 'tenant_placement_capture'
+               AND capture.state_key = ${sqlLiteral(input.operationId)}
+               AND capture.status IN ('write_fenced', 'cutover_committed')
           );`,
       },
       {
@@ -235,9 +248,11 @@ export async function buildTenantMigrationCapturePlan(input: {
         event: 'UPDATE',
         body: `SELECT RAISE(ABORT, 'tenant_placement_migration_write_fenced')
           WHERE ((${oldPredicate}) OR (${newPredicate})) AND EXISTS (
-            SELECT 1 FROM tenant_placement_migration_captures capture
-             WHERE capture.operation_id = ${sqlLiteral(input.operationId)}
-               AND capture.capture_state IN ('write_fenced', 'cutover_committed')
+            SELECT 1 FROM core_coordination_state capture
+             WHERE capture.scope_id = ${sqlLiteral(input.tenantId)}
+               AND capture.namespace = 'tenant_placement_capture'
+               AND capture.state_key = ${sqlLiteral(input.operationId)}
+               AND capture.status IN ('write_fenced', 'cutover_committed')
           );`,
       },
       {
@@ -246,9 +261,11 @@ export async function buildTenantMigrationCapturePlan(input: {
         event: 'DELETE',
         body: `SELECT RAISE(ABORT, 'tenant_placement_migration_write_fenced')
           WHERE (${oldPredicate}) AND EXISTS (
-            SELECT 1 FROM tenant_placement_migration_captures capture
-             WHERE capture.operation_id = ${sqlLiteral(input.operationId)}
-               AND capture.capture_state IN ('write_fenced', 'cutover_committed')
+            SELECT 1 FROM core_coordination_state capture
+             WHERE capture.scope_id = ${sqlLiteral(input.tenantId)}
+               AND capture.namespace = 'tenant_placement_capture'
+               AND capture.state_key = ${sqlLiteral(input.operationId)}
+               AND capture.status IN ('write_fenced', 'cutover_committed')
           );`,
       },
       {

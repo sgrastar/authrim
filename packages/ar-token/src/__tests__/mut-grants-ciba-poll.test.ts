@@ -285,23 +285,26 @@ describe('CIBA grant: polling and refusals', () => {
       });
     });
 
-    it.each([['oauth_client_consent_revocations'], ['oauth_client_consents']])(
-      'answers 503 and keeps the request when %s cannot be read',
-      async (table) => {
-        answerQueryOne({ [table]: new Error('db down') });
-        const fetch = useStore(metadata());
-        const result = await poll();
-        await expectRefusedBeforeReservation(fetch, result, 503, {
-          error: 'temporarily_unavailable',
-          error_description: 'Consent state is unavailable',
-        });
-      }
-    );
+    it.each([
+      ['SELECT revocation_generation, revoked_at FROM protocol_release_consents'],
+      ['SELECT presented_json, approved_json'],
+    ])('answers 503 and keeps the request when %s cannot be read', async (queryFragment) => {
+      answerQueryOne({ [queryFragment]: new Error('db down') });
+      const fetch = useStore(metadata());
+      const result = await poll();
+      await expectRefusedBeforeReservation(fetch, result, 503, {
+        error: 'temporarily_unavailable',
+        error_description: 'Consent state is unavailable',
+      });
+    });
 
     it('refuses a request made before the consent was withdrawn', async () => {
       const created = Date.now() - 10_000;
       answerQueryOne({
-        oauth_client_consent_revocations: { generation: 2, revoked_at: created + 1 },
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 2,
+          revoked_at: created + 1,
+        },
       });
       const fetch = useStore(metadata({ created_at: created, consent_generation: 2 }));
       const result = await poll();
@@ -314,7 +317,10 @@ describe('CIBA grant: polling and refusals', () => {
     it('issues for a request made and approved after an earlier withdrawal', async () => {
       const created = Date.now() - 10_000;
       answerQueryOne({
-        oauth_client_consent_revocations: { generation: 2, revoked_at: created - 1 },
+        'SELECT revocation_generation, revoked_at FROM protocol_release_consents': {
+          revocation_generation: 2,
+          revoked_at: created - 1,
+        },
       });
       useStore(metadata({ created_at: created, consent_generation: 2 }));
       const result = await poll();

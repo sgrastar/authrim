@@ -1,61 +1,11 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
-import { fileURLToPath } from 'node:url';
+import type { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   D1LookupHmacCandidateVerificationRepository,
   LOOKUP_HMAC_VERIFICATION_COMPONENTS,
   type DistributingLookupHmacRotation,
 } from '../lookup-hmac-candidate-verifier';
-
-type SqlValue = string | number | null | Uint8Array;
-const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
-
-class BoundStatement {
-  constructor(
-    private readonly statement: StatementSync,
-    private readonly values: SqlValue[]
-  ) {}
-
-  async all<T>() {
-    return { success: true, results: this.statement.all(...this.values) as T[], meta: {} };
-  }
-
-  async run() {
-    const result = this.statement.run(...this.values);
-    return { success: true, results: [], meta: { changes: Number(result.changes) } };
-  }
-}
-
-class PreparedStatement {
-  constructor(private readonly statement: StatementSync) {}
-
-  bind(...values: unknown[]): BoundStatement {
-    return new BoundStatement(
-      this.statement,
-      values.map((value) => {
-        if (
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          value === null ||
-          value instanceof Uint8Array
-        ) {
-          return value;
-        }
-        throw new Error('unsupported_test_sqlite_value');
-      })
-    );
-  }
-}
-
-function d1(database: DatabaseSync): D1Database {
-  return {
-    prepare(sql: string) {
-      return new PreparedStatement(database.prepare(sql));
-    },
-  } as unknown as D1Database;
-}
+import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const rotation: DistributingLookupHmacRotation = {
   environmentId: 'test',
@@ -79,13 +29,7 @@ describe('D1LookupHmacCandidateVerificationRepository', () => {
   let repository: D1LookupHmacCandidateVerificationRepository;
 
   beforeEach(() => {
-    database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(
-        resolve(REPO_ROOT, 'migrations/control/d1/001_0_4_0_control_baseline.sql'),
-        'utf8'
-      )
-    );
+    database = controlDatabase({ foreignKeys: true });
     database.exec(
       `INSERT INTO control_environments (
          environment_id, environment_name, issuer, lifecycle_state, created_at, updated_at
@@ -97,19 +41,19 @@ describe('D1LookupHmacCandidateVerificationRepository', () => {
          'hmac-rotation-1', 'test', 'rotate_lookup_hmac', 'lookup-hmac-v2', 'running',
          'setup', 1, 1, 1
        );
-       INSERT INTO control_hmac_rotation_operations (
-         operation_id, environment_id, normalization_version,
-         source_key_generation, source_key_id, source_key_slot, source_key_fingerprint,
-         candidate_key_generation, candidate_key_id, candidate_key_slot,
-         candidate_key_fingerprint, state, active_operation_key, updated_at
+       INSERT INTO control_key_states (
+         environment_id, record_kind, state_key, operation_id, normalization_version,
+         key_generation, key_id, slot, key_fingerprint,
+         secondary_key_generation, secondary_key_id, secondary_slot, secondary_key_fingerprint,
+         state, payload_json, updated_at
        ) VALUES (
-         'hmac-rotation-1', 'test', 1,
+         'test', 'lookup_hmac_rotation', 'hmac-rotation-1', 'hmac-rotation-1', 1,
          1, 'lookup-v1', 'A', '${'a'.repeat(64)}',
          2, 'lookup-v2', 'B', '${'b'.repeat(64)}',
-         'distributing', 'active', 1
+         'distributing', '{"authoritativeCheckpoint":{},"verificationResult":null,"verificationAttemptCount":0}', 1
        )`
     );
-    repository = new D1LookupHmacCandidateVerificationRepository(d1(database));
+    repository = new D1LookupHmacCandidateVerificationRepository(d1Over(database));
   });
 
   afterEach(() => database.close());
@@ -140,16 +84,23 @@ describe('D1LookupHmacCandidateVerificationRepository', () => {
       pending: [],
       complete: true,
     });
-    const row = database
+    const rows = database
       .prepare(
-        `SELECT COUNT(*) AS count,
-                MAX(length(current_digest)) AS current_length,
-                MAX(length(candidate_digest)) AS candidate_length
-           FROM control_lookup_hmac_candidate_verifications`
+        `SELECT payload_json
+           FROM control_operation_targets
+          WHERE target_kind = 'hmac_candidate_verification'`
       )
-      .get();
-    expect(row).toEqual({ count: 10, current_length: 64, candidate_length: 64 });
-    expect(JSON.stringify(row)).not.toContain('secret');
+      .all() as Array<{ payload_json: string }>;
+    expect(rows).toHaveLength(10);
+    for (const row of rows) {
+      const payload = JSON.parse(row.payload_json) as {
+        currentDigest: string;
+        candidateDigest: string;
+      };
+      expect(payload.currentDigest).toHaveLength(64);
+      expect(payload.candidateDigest).toHaveLength(64);
+      expect(row.payload_json).not.toContain('secret');
+    }
   });
 
   it('rejects unknown targets and malformed phase evidence before persistence', async () => {
@@ -187,7 +138,10 @@ describe('D1LookupHmacCandidateVerificationRepository', () => {
     ).rejects.toThrow('control_lookup_hmac_candidate_evidence_invalid');
     expect(
       database
-        .prepare('SELECT COUNT(*) AS count FROM control_lookup_hmac_candidate_verifications')
+        .prepare(
+          `SELECT COUNT(*) AS count FROM control_operation_targets
+            WHERE target_kind = 'hmac_candidate_verification'`
+        )
         .get()
     ).toEqual({ count: 0 });
   });
@@ -195,24 +149,25 @@ describe('D1LookupHmacCandidateVerificationRepository', () => {
   it('fails closed when persisted evidence contains an unexpected target', async () => {
     database
       .prepare(
-        `INSERT INTO control_lookup_hmac_candidate_verifications (
-           environment_id, operation_id, verification_phase, worker_script_name,
-           current_digest, candidate_digest, observed_state_revision, status,
-           last_error_code, verified_at, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO control_operation_targets (
+           operation_id, target_kind, target_key, environment_id, service_name,
+           secondary_key, status, attempt_count, last_error_code, payload_json,
+           created_at, updated_at
+         ) VALUES (?, 'hmac_candidate_verification', ?, 'test', ?, ?, 'succeeded', 1, NULL, ?, 100, 100)`
       )
       .run(
-        'test',
         rotation.operationId,
-        'distribution',
+        'distribution:test-unknown',
         'test-unknown',
-        'c'.repeat(64),
-        'd'.repeat(64),
-        null,
-        'succeeded',
-        null,
-        100,
-        100
+        'distribution',
+        JSON.stringify({
+          currentKeyGeneration: 1,
+          candidateKeyGeneration: 2,
+          currentDigest: 'c'.repeat(64),
+          candidateDigest: 'd'.repeat(64),
+          observedStateRevision: null,
+          verifiedAt: 100,
+        })
       );
 
     await expect(repository.status('test', rotation.operationId, 'distribution')).rejects.toThrow(

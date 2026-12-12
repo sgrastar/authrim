@@ -1,12 +1,50 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+  type DatabaseAdapter,
+  createAccountLegalHold,
+  putAccountSupportContext,
+  releaseAccountLegalHold,
+  transitionCanonicalAccountDeletion,
+} from '@authrim/ar-lib-core';
 import { validateAccountSupportContext } from '../admin-account-governance';
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
+
+function sqliteAdapter(database: DatabaseSync): DatabaseAdapter {
+  const execute = async (sql: string, params: unknown[] = []) => {
+    const result = database.prepare(sql).run(...(params as Array<string | number | null>));
+    const changes = Number(result.changes);
+    return { success: true, rowsAffected: changes, meta: { changes } };
+  };
+  return {
+    getType: () => 'd1',
+    query: async <T>(sql: string, params: unknown[] = []) =>
+      database.prepare(sql).all(...(params as Array<string | number | null>)) as T[],
+    queryOne: async <T>(sql: string, params: unknown[] = []) =>
+      (database.prepare(sql).get(...(params as Array<string | number | null>)) as T | undefined) ??
+      null,
+    execute,
+    batch: async (statements: Parameters<DatabaseAdapter['batch']>[0]) => {
+      database.exec('BEGIN IMMEDIATE');
+      try {
+        const results = [];
+        for (const statement of statements) {
+          results.push(await execute(statement.sql, statement.params));
+        }
+        database.exec('COMMIT');
+        return results;
+      } catch (error) {
+        if (database.isTransaction) database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  } as unknown as DatabaseAdapter;
+}
 
 describe('account governance schema', () => {
   let database: DatabaseSync;
@@ -14,14 +52,12 @@ describe('account governance schema', () => {
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
     database.exec('PRAGMA foreign_keys = ON');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/core/d1/001_0_4_0_core_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      database.exec(sql);
+    }
     database.exec(
       `INSERT INTO identity_accounts (
-         id, tenant_id, account_type, lifecycle_state, legacy_user_id, created_at, updated_at
+         id, tenant_id, account_type, lifecycle_state, user_id, created_at, updated_at
        ) VALUES
          ('account-a', 'tenant-a', 'person', 'active', 'user-a', 100, 100),
          ('account-b', 'tenant-b', 'person', 'active', 'user-b', 100, 100);`
@@ -31,144 +67,174 @@ describe('account governance schema', () => {
   afterEach(() => database.close());
 
   it('backfills and provisions the bounded default Lookup retention policy', () => {
-    expect(
-      database
-        .prepare(
-          `SELECT retention_days, policy_generation, updated_by
-             FROM lookup_retention_policies WHERE tenant_id = 'default'`
-        )
-        .get()
-    ).toEqual({ retention_days: 180, policy_generation: 1, updated_by: 'migration:051' });
-    expect(
-      database
-        .prepare(
-          `SELECT status, policy_generation, retention_days
-             FROM lookup_retention_policy_projection_outbox WHERE tenant_id = 'default'`
-        )
-        .get()
-    ).toEqual({ status: 'pending', policy_generation: 1, retention_days: 180 });
+    const defaultTenant = database
+      .prepare(`SELECT lookup_retention_policy_json FROM tenants WHERE id = 'default'`)
+      .get() as { lookup_retention_policy_json: string };
+    expect(JSON.parse(defaultTenant.lookup_retention_policy_json)).toMatchObject({
+      retention_days: 180,
+      policy_generation: 1,
+      updated_by: 'migration:051',
+    });
+    const defaultOutbox = database
+      .prepare(
+        `SELECT status, sequence_number AS policy_generation, payload_json
+           FROM core_event_outbox
+          WHERE tenant_id = 'default' AND outbox_kind = 'lookup_retention_projection'`
+      )
+      .get() as { status: string; policy_generation: number; payload_json: string };
+    expect(defaultOutbox).toMatchObject({ status: 'pending', policy_generation: 1 });
+    expect(JSON.parse(defaultOutbox.payload_json)).toMatchObject({
+      policy_generation: 1,
+      retention_days: 180,
+    });
 
     database.exec(
       `INSERT INTO tenants (
          id, tenant_code, tenant_key, name, created_at, updated_at
        ) VALUES ('tenant-new', 'tenant-new', 'tenant-key-new', 'Tenant New', 200, 200)`
     );
-    expect(
-      database
-        .prepare(
-          `SELECT policy.retention_days, policy.policy_generation, outbox.status
-             FROM lookup_retention_policies policy
-             JOIN lookup_retention_policy_projection_outbox outbox
-               ON outbox.tenant_id = policy.tenant_id
-              AND outbox.policy_generation = policy.policy_generation
-            WHERE policy.tenant_id = 'tenant-new'`
-        )
-        .get()
-    ).toEqual({ retention_days: 180, policy_generation: 1, status: 'pending' });
+    const newTenant = database
+      .prepare(`SELECT lookup_retention_policy_json FROM tenants WHERE id = 'tenant-new'`)
+      .get() as { lookup_retention_policy_json: string };
+    expect(JSON.parse(newTenant.lookup_retention_policy_json)).toEqual({
+      retention_days: 180,
+      policy_generation: 1,
+    });
   });
 
-  it('enforces tenant ownership and optimistic support-context versions', () => {
+  it('enforces tenant ownership and optimistic support-context versions', async () => {
+    const adapter = sqliteAdapter(database);
     const context = JSON.stringify({
       schema_version: 1,
       summary: 'Recovery assistance requested.',
       external_references: [{ system: 'zendesk', kind: 'ticket', reference: '12345' }],
     });
-    expect(() =>
-      database
-        .prepare(
-          `INSERT INTO account_support_contexts (
-             tenant_id, account_id, context_json, version, created_by, updated_by,
-             created_at, updated_at
-           ) VALUES ('tenant-a', 'account-b', ?, 1, 'admin-a', 'admin-a', 101, 101)`
-        )
-        .run(context)
-    ).toThrow(/account_support_context_account_not_found/u);
+    await expect(
+      putAccountSupportContext(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-b',
+        actor: 'admin-a',
+        expectedVersion: 0,
+        contextJson: context,
+        now: 101,
+      })
+    ).resolves.toMatchObject({ rowsAffected: 0 });
 
-    database
-      .prepare(
-        `INSERT INTO account_support_contexts (
-           tenant_id, account_id, context_json, version, created_by, updated_by,
-           created_at, updated_at
-         ) VALUES ('tenant-a', 'account-a', ?, 1, 'admin-a', 'admin-a', 101, 101)`
-      )
-      .run(context);
-    expect(() =>
-      database
-        .prepare(
-          `UPDATE account_support_contexts
-              SET context_json = ?, version = 3, updated_by = 'admin-b', updated_at = 102
-            WHERE tenant_id = 'tenant-a' AND account_id = 'account-a'`
-        )
-        .run(context)
-    ).toThrow(/account_support_context_version_invalid/u);
-    database
-      .prepare(
-        `UPDATE account_support_contexts
-            SET context_json = ?, version = 2, updated_by = 'admin-b', updated_at = 102
-          WHERE tenant_id = 'tenant-a' AND account_id = 'account-a'`
-      )
-      .run(context);
+    await expect(
+      putAccountSupportContext(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        actor: 'admin-a',
+        expectedVersion: 0,
+        contextJson: context,
+        now: 101,
+      })
+    ).resolves.toMatchObject({ rowsAffected: 1 });
+    await expect(
+      putAccountSupportContext(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        actor: 'admin-b',
+        expectedVersion: 2,
+        contextJson: context,
+        now: 102,
+      })
+    ).resolves.toMatchObject({ rowsAffected: 0 });
+    await expect(
+      putAccountSupportContext(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        actor: 'admin-b',
+        expectedVersion: 1,
+        contextJson: context,
+        now: 102,
+      })
+    ).resolves.toMatchObject({ rowsAffected: 1 });
     expect(
       database
         .prepare(
-          `SELECT version, updated_by FROM account_support_contexts
-            WHERE tenant_id = 'tenant-a' AND account_id = 'account-a'`
+          `SELECT support_context_version AS version, support_context_updated_by AS updated_by
+             FROM identity_accounts
+            WHERE tenant_id = 'tenant-a' AND id = 'account-a'`
         )
         .get()
     ).toEqual({ version: 2, updated_by: 'admin-b' });
   });
 
-  it('keeps an active hold fail-closed until an audited terminal transition', () => {
-    database.exec(
-      `INSERT INTO legal_holds (
-         id, tenant_id, subject_type, subject_id, state, reason_code, version,
-         created_by, created_at, updated_at
-       ) VALUES (
-         'hold-a', 'tenant-a', 'account', 'account-a', 'active', 'litigation', 1,
-         'admin-a', 100, 100
-       );
-       INSERT INTO legal_hold_events (
-         event_id, hold_id, tenant_id, account_id, event_type, hold_version,
-         projection_generation, actor_id, reason_code, effective_at, created_at
-       ) VALUES (
-         'event-a-1', 'hold-a', 'tenant-a', 'account-a', 'created', 1,
-         2, 'admin-a', 'litigation', 100, 100
-       );`
-    );
+  it('keeps an active hold fail-closed until an audited terminal transition', async () => {
+    const adapter = sqliteAdapter(database);
+    const created = await createAccountLegalHold(adapter, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      holdId: 'hold-a',
+      eventId: 'event-a-1',
+      operationId: 'op-hold-a-1',
+      actor: 'admin-a',
+      reasonCode: 'litigation',
+      caseReference: null,
+      expiresAt: null,
+      now: 100,
+    });
+    expect(created.every((r) => r.rowsAffected === 1)).toBe(true);
 
-    expect(() => database.exec(`DELETE FROM identity_accounts WHERE id = 'account-a'`)).toThrow(
-      /account_legal_hold_active/u
-    );
-    expect(() => database.exec(`DELETE FROM legal_holds WHERE id = 'hold-a'`)).toThrow(
-      /legal_hold_delete_forbidden/u
-    );
+    // Partial unique index prevents a second active hold on the same account.
     expect(() =>
       database.exec(
-        `UPDATE legal_hold_events SET reason_code = 'changed' WHERE event_id = 'event-a-1'`
+        `INSERT INTO legal_holds (
+           id, tenant_id, subject_type, subject_id, state, reason_code, version,
+           created_by, created_at, updated_at
+         ) VALUES (
+           'hold-a-dup', 'tenant-a', 'account', 'account-a', 'active', 'litigation', 1,
+           'admin-a', 101, 101
+         )`
       )
-    ).toThrow(/legal_hold_event_immutable/u);
+    ).toThrow(/UNIQUE constraint failed/u);
 
-    database.exec(
-      `UPDATE legal_holds
-          SET state = 'released', released_by = 'admin-b', released_at = 200,
-              release_reason = 'case_closed', version = 2, updated_at = 200
-        WHERE id = 'hold-a';
-       INSERT INTO legal_hold_events (
-         event_id, hold_id, tenant_id, account_id, event_type, hold_version,
-         projection_generation, actor_id, reason_code, effective_at, created_at
-       ) VALUES (
-         'event-a-2', 'hold-a', 'tenant-a', 'account-a', 'released', 2,
-         3, 'admin-b', 'case_closed', 200, 200
-       );`
-    );
-    expect(() =>
-      database.exec(
-        `UPDATE legal_holds SET release_reason = 'rewritten', version = 3, updated_at = 201
-          WHERE id = 'hold-a'`
-      )
-    ).toThrow(/legal_hold_transition_invalid/u);
+    // Account deletion is refused while the hold is active.
+    await expect(
+      transitionCanonicalAccountDeletion(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        state: 'deleting',
+        now: 150,
+      })
+    ).resolves.toBe(false);
 
-    database.exec(`DELETE FROM identity_accounts WHERE id = 'account-a'`);
+    const released = await releaseAccountLegalHold(adapter, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      holdId: 'hold-a',
+      eventId: 'event-a-2',
+      operationId: 'op-hold-a-2',
+      actor: 'admin-b',
+      reasonCode: 'case_closed',
+      expectedVersion: 1,
+      now: 200,
+    });
+    expect(released.every((r) => r.rowsAffected === 1)).toBe(true);
+
+    // Releasing an already released hold matches 0 rows (forward-only transition).
+    const doubleRelease = await releaseAccountLegalHold(adapter, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      holdId: 'hold-a',
+      eventId: 'event-a-3',
+      operationId: 'op-hold-a-3',
+      actor: 'admin-b',
+      reasonCode: 'rewritten',
+      expectedVersion: 2,
+      now: 201,
+    });
+    expect(doubleRelease[0]?.rowsAffected).toBe(0);
+
+    await expect(
+      transitionCanonicalAccountDeletion(adapter, {
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        state: 'deleted',
+        now: 210,
+      })
+    ).resolves.toBe(true);
     expect(
       database.prepare(`SELECT state, version FROM legal_holds WHERE id = 'hold-a'`).get()
     ).toEqual({ state: 'released', version: 2 });

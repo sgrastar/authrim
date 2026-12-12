@@ -598,7 +598,7 @@ describe('admin launcher persistence', () => {
 
     expect(response.status).toBe(204);
     expect(mocked.adapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM application_launchers WHERE tenant_id = ? AND id = ?',
+      "DELETE FROM application_launchers WHERE tenant_id = ? AND id = ? AND entry_kind = 'tenant_launcher'",
       ['tenant-a', existing.id]
     );
   });
@@ -702,11 +702,15 @@ describe('account launcher handlers', () => {
       if (sql.includes('FROM oauth_clients')) return [];
       return [];
     });
-    mocked.accountAdapter.query.mockResolvedValue([
-      { launcher_id: available.id },
-      { launcher_id: favoriteDisabled.id },
-      { launcher_id: 'deleted-launcher' },
-    ]);
+    mocked.accountAdapter.queryOne.mockResolvedValue({
+      id: 'account:user-1',
+      version: 1,
+      launcher_favorites_json: JSON.stringify([
+        { launcher_id: available.id, created_at: 1 },
+        { launcher_id: favoriteDisabled.id, created_at: 2 },
+        { launcher_id: 'deleted-launcher', created_at: 3 },
+      ]),
+    });
 
     const response = await accountApp().request('/launchers');
 
@@ -717,12 +721,13 @@ describe('account launcher handlers', () => {
         expect.objectContaining({ id: favoriteDisabled.id, favorite: false }),
       ],
     });
-    expect(mocked.accountAdapter.batch).toHaveBeenCalledTimes(1);
-    const cleanup = mocked.accountAdapter.batch.mock.calls[0]?.[0];
-    expect(cleanup).toHaveLength(1);
-    expect(cleanup[0].sql).toContain('DELETE FROM launcher_favorites');
-    expect(cleanup[0].params).toEqual(
-      expect.arrayContaining([favoriteDisabled.id, 'deleted-launcher'])
+    expect(mocked.accountAdapter.execute).toHaveBeenCalledWith(
+      expect.stringContaining('UPDATE identity_accounts SET launcher_favorites_json = ?'),
+      expect.arrayContaining([
+        JSON.stringify([{ launcher_id: available.id, created_at: 1 }]),
+        'tenant-a',
+        'account:user-1',
+      ])
     );
   });
 
@@ -798,7 +803,7 @@ describe('account launcher handlers', () => {
       sql.includes('FROM application_launchers') ? [launcherRow(visible)] : []
     );
     mocked.accountAdapter.query.mockImplementation(async (sql: string) => {
-      if (sql.includes('user_verified_attributes')) {
+      if (sql.includes('subject_verifications')) {
         return [{ attribute_name: 'country', attribute_value: 'JP' }];
       }
       return [];

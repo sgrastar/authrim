@@ -30,7 +30,7 @@ const consentRow = (type: string, overrides: Record<string, unknown> = {}) => ({
   user_id: 'admin-1',
   client_id: 'client-1',
   consent_version: 2,
-  scopes: '["agent:read"]',
+  scopes_json: '["agent:read"]',
   granted_at: 100,
   revoked_at: null,
   revoked_reason: null,
@@ -47,7 +47,9 @@ describe('consent writes', () => {
   it('upserts one consent with an unguarded VALUES insert', async () => {
     const { adapter, repository } = mutRepo();
     await repository.upsertConsent(consent('delegation'));
-    expect(adapter.calls[0].sql).toContain('VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)');
+    expect(adapter.calls[0].sql).toContain(
+      "VALUES (?, 'agent_consent', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL)"
+    );
     expect(adapter.calls[0].params).toEqual([
       'c-delegation',
       'tenant-1',
@@ -57,6 +59,8 @@ describe('consent writes', () => {
       'client-1',
       2,
       '["agent:read"]',
+      100,
+      100,
       100,
     ]);
   });
@@ -203,7 +207,7 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
 
   it('revokes, queues the families and binds the Grant to the audit', async () => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ payload: payload(2) });
+    adapter.queryOneResults.push({ payload_json: payload(2) });
     await expect(
       repository.revokeOauthClientConsentAndQueueTokenRevocation(revokeInput())
     ).resolves.toEqual({ familyCount: 2 });
@@ -211,6 +215,7 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
     expect(consentUpdate.params).toEqual([
       500,
       'outbox-1',
+      500,
       'c-oauth_client',
       'tenant-1',
       'admin-1',
@@ -218,7 +223,8 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
       'client-1',
     ]);
     expect(families.params?.slice(2, 6)).toEqual(['tenant-1', 'grant-1', 3, 'client-1']);
-    expect(outbox.sql).toContain("'oauth_client_consent_revoked'");
+    expect(outbox.sql).toContain('INSERT INTO admin_event_outbox');
+    expect(outbox.params?.[5]).toContain('oauth_client_consent_revoked');
     expect(audit.params?.[18]).toBe('grant-1');
     expect(adapter.calls).toHaveLength(1);
     expect(adapter.calls[0].params).toEqual(['outbox-1', 'tenant-1', 'grant-1']);
@@ -227,7 +233,7 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
   it('accepts a replay already revoked by the same outbox mutation', async () => {
     const { adapter, repository } = mutRepo();
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push({ last_mutation_id: 'outbox-1' }, { payload: payload(0) });
+    adapter.queryOneResults.push({ last_transition_id: 'outbox-1' }, { payload_json: payload(0) });
     await expect(
       repository.revokeOauthClientConsentAndQueueTokenRevocation(revokeInput())
     ).resolves.toEqual({ familyCount: 0 });
@@ -241,7 +247,7 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
       repository.revokeOauthClientConsentAndQueueTokenRevocation(revokeInput())
     ).rejects.toThrow(new AgentAccessConflictError('Agent consent changed before revocation'));
     adapter.batchRowsAffected.push([0]);
-    adapter.queryOneResults.push({ last_mutation_id: 'outbox-other' });
+    adapter.queryOneResults.push({ last_transition_id: 'outbox-other' });
     await expect(
       repository.revokeOauthClientConsentAndQueueTokenRevocation(revokeInput())
     ).rejects.toThrow(AgentAccessConflictError);
@@ -271,7 +277,7 @@ describe('revokeOauthClientConsentAndQueueTokenRevocation', () => {
     ['a non-string reason', JSON.stringify({ family_ids: [], family_jtis: [], reason: 1 })],
   ])('rejects %s in the stored outbox', async (_name, stored) => {
     const { adapter, repository } = mutRepo();
-    adapter.queryOneResults.push({ payload: stored });
+    adapter.queryOneResults.push({ payload_json: stored });
     await expect(
       repository.revokeOauthClientConsentAndQueueTokenRevocation(revokeInput())
     ).rejects.toThrow(new TypeError('Stored Agent token revocation payload is invalid'));

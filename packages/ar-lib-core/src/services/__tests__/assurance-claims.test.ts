@@ -94,7 +94,7 @@ describe('identity assurance claims', () => {
     ).run();
     db.prepare(
       `INSERT INTO identity_accounts
-         (id, tenant_id, account_type, legacy_user_id, primary_subject_id, created_at, updated_at)
+         (id, tenant_id, account_type, user_id, primary_subject_id, created_at, updated_at)
        VALUES ('account:user-1', 'tenant-a', 'user', 'user-1', 'subject:user-1', 1, 1)`
     ).run();
   });

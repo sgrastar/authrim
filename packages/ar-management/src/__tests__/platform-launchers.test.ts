@@ -224,16 +224,46 @@ async function tenantList(): Promise<TenantItem[]> {
 
 beforeEach(() => {
   const admin = new DatabaseSync(':memory:');
-  admin.exec(readRenderedMigrationSql(ADMIN_MIGRATIONS, '026_platform_launchers.sql'));
+  admin.exec(`CREATE TABLE platform_launchers (
+      id TEXT PRIMARY KEY NOT NULL,
+      config_json TEXT NOT NULL CHECK (json_valid(config_json)),
+      share_mode TEXT NOT NULL DEFAULT 'none' CHECK (share_mode IN ('none', 'all', 'selected')),
+      tenant_ids_json TEXT NOT NULL DEFAULT '[]'
+        CHECK (json_valid(tenant_ids_json) AND json_type(tenant_ids_json) = 'array'),
+      tenant_change_allowed INTEGER NOT NULL DEFAULT 1 CHECK (tenant_change_allowed IN (0, 1)),
+      sort_order INTEGER NOT NULL DEFAULT 0 CHECK (sort_order BETWEEN 0 AND 1000000),
+      version INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+      write_token TEXT NOT NULL,
+      created_by TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );`);
   mocks.admin = sqliteAdapter(admin);
   const core = new DatabaseSync(':memory:');
   core.exec(`CREATE TABLE application_launchers (
-      tenant_id TEXT NOT NULL DEFAULT 'default', id TEXT NOT NULL, config_json TEXT NOT NULL,
-      created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, id));
-    CREATE TABLE launcher_favorites (
-      tenant_id TEXT NOT NULL DEFAULT 'default', user_id TEXT NOT NULL, launcher_id TEXT NOT NULL,
-      created_at INTEGER NOT NULL, PRIMARY KEY (tenant_id, user_id, launcher_id));`);
-  core.exec(readRenderedMigrationSql(CORE_MIGRATIONS, '014_shared_launcher_states.sql'));
+      tenant_id TEXT NOT NULL DEFAULT 'default',
+      id TEXT NOT NULL,
+      entry_kind TEXT NOT NULL DEFAULT 'tenant_launcher' CHECK (entry_kind IN ('tenant_launcher', 'shared_state')),
+      config_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(config_json)),
+      hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+      sort_order INTEGER CHECK (sort_order IS NULL OR sort_order BETWEEN 0 AND 1000000),
+      copy_json TEXT CHECK (copy_json IS NULL OR (json_valid(copy_json))),
+      copy_from_version INTEGER,
+      shared_state_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(shared_state_json) AND json_type(shared_state_json) = 'object'),
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (tenant_id, id)
+    );
+    CREATE TABLE identity_accounts (
+      id TEXT PRIMARY KEY NOT NULL,
+      tenant_id TEXT NOT NULL DEFAULT 'default',
+      user_id TEXT,
+      launcher_favorites_json TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
+      updated_at INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT INTO identity_accounts (id, tenant_id, user_id, launcher_favorites_json, version, updated_at)
+    VALUES ('account:user-1', 'tenant-a', 'user-1', '[]', 1, 1);`);
   mocks.core = sqliteAdapter(core);
   mocks.auth = { ...PLATFORM_ADMIN };
   mocks.tenantId = 'tenant-a';
@@ -465,15 +495,21 @@ describe('a tenant’s shared launchers', () => {
     const core = mocks.core;
     if (!core) throw new Error('core database missing');
     await core.execute(
-      `INSERT INTO launcher_favorites (tenant_id, user_id, launcher_id, created_at)
-       VALUES ('tenant-a', 'user-1', ?, 1)`,
-      [shared.id]
+      `UPDATE identity_accounts
+          SET launcher_favorites_json = ?
+        WHERE tenant_id = 'tenant-a' AND user_id = 'user-1'`,
+      [JSON.stringify([{ launcher_id: shared.id, created_at: 1 }])]
     );
     mocks.auth = { ...PLATFORM_ADMIN };
     await call(`/${shared.id}`, 'PUT', { version: 1, enabled: false });
     expect((await tenantCall('/account/launchers')).status).toBe(200);
-    const favorites = await core.query('SELECT launcher_id FROM launcher_favorites', []);
-    expect(favorites).toEqual([{ launcher_id: shared.id }]);
+    const account = await core.queryOne<{ launcher_favorites_json: string }>(
+      "SELECT launcher_favorites_json FROM identity_accounts WHERE tenant_id = 'tenant-a' AND user_id = 'user-1'",
+      []
+    );
+    expect(JSON.parse(account?.launcher_favorites_json ?? '[]')).toEqual([
+      { launcher_id: shared.id, created_at: 1 },
+    ]);
   });
 
   it('does not offer a launcher the platform turned off', async () => {
@@ -532,9 +568,10 @@ describe('a tenant’s shared launchers', () => {
     const core = mocks.core;
     if (!core) throw new Error('core database missing');
     await core.execute(
-      `INSERT INTO launcher_favorites (tenant_id, user_id, launcher_id, created_at)
-       VALUES ('tenant-a', 'user-1', ?, 1)`,
-      [shared.id]
+      `UPDATE identity_accounts
+          SET launcher_favorites_json = ?
+        WHERE tenant_id = 'tenant-a' AND user_id = 'user-1'`,
+      [JSON.stringify([{ launcher_id: shared.id, created_at: 1 }])]
     );
     const working = mocks.admin;
     if (!working) throw new Error('admin database missing');
@@ -548,8 +585,13 @@ describe('a tenant’s shared launchers', () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({ launchers: [] });
     mocks.admin = working;
-    const favorites = await core.query('SELECT launcher_id FROM launcher_favorites', []);
-    expect(favorites).toEqual([{ launcher_id: shared.id }]);
+    const account = await core.queryOne<{ launcher_favorites_json: string }>(
+      "SELECT launcher_favorites_json FROM identity_accounts WHERE tenant_id = 'tenant-a' AND user_id = 'user-1'",
+      []
+    );
+    expect(JSON.parse(account?.launcher_favorites_json ?? '[]')).toEqual([
+      { launcher_id: shared.id, created_at: 1 },
+    ]);
   });
 
   it('keeps a tenant to its most launchers, and deletes one without reading the rest', async () => {

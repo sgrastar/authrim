@@ -87,7 +87,7 @@ describe('handleCreateProvider', () => {
   it('answers 409 when the database rejects a duplicate SAML entityID', async () => {
     adapter().execute.mockRejectedValue(
       new Error(
-        'UNIQUE constraint failed: identity_providers.tenant_id, idx_identity_providers_saml_entity_id'
+        'UNIQUE constraint failed: external_identity_providers.tenant_id, idx_external_idp_saml_entity_id'
       )
     );
 
@@ -101,7 +101,7 @@ describe('handleCreateProvider', () => {
 
   it('also treats a bare identity_providers UNIQUE failure as an entityID conflict', async () => {
     adapter().execute.mockRejectedValue(
-      new Error('UNIQUE constraint failed: identity_providers.id')
+      new Error('UNIQUE constraint failed: external_identity_providers.id')
     );
 
     const response = await handleCreateProvider(
@@ -444,7 +444,7 @@ describe('handleUpdateProvider', () => {
   it('answers 409 for a unique-index violation raised by the UPDATE itself', async () => {
     adapter().queryOne.mockResolvedValue(draftSp({}));
     adapter().execute.mockRejectedValue(
-      new Error('UNIQUE constraint failed: index idx_identity_providers_saml_entity_id')
+      new Error('UNIQUE constraint failed: index idx_external_idp_saml_entity_id')
     );
 
     expect((await update({ name: 'Renamed' })).status).toBe(409);

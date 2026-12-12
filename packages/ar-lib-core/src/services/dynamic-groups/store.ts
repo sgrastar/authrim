@@ -100,7 +100,7 @@ export class DynamicGroupStore {
     return prepareCoreLogPublication(this.publication.env, this.db, {
       source: this.publication.source,
       tenantId: this.tenantId,
-      sourceDataset: 'core.service_group_audit',
+      sourceDataset: 'core.core_audit_events',
       logType: 'audit',
       eventAt: at,
       expiresAt: null,
@@ -108,11 +108,16 @@ export class DynamicGroupStore {
       row: {
         id: input.id ?? crypto.randomUUID(),
         tenant_id: this.tenantId,
-        user_id: input.userId,
-        rule_version: input.ruleVersion,
-        generation: input.generation,
+        event_category: 'dynamic_group',
         event_type: input.eventType,
-        detail_json: JSON.stringify(input.detail),
+        subject_id: input.userId || null,
+        payload_json: JSON.stringify({
+          user_id: input.userId,
+          rule_version: input.ruleVersion,
+          generation: input.generation,
+          ...input.detail,
+        }),
+        event_at: at,
         created_at: at,
       },
     });
@@ -121,22 +126,36 @@ export class DynamicGroupStore {
     prepared: Awaited<ReturnType<DynamicGroupStore['prepareAudit']>>,
     conflict = 'group_version_conflict'
   ) {
-    const state = await this.db.queryOne<{ state: string }>(
-      'SELECT state FROM log_iceberg_core_publications WHERE id=? AND tenant_id=?',
+    const state = await this.db.queryOne<{ state: string | null }>(
+      'SELECT iceberg_state AS state FROM core_audit_events WHERE id=? AND tenant_id=?',
       [prepared.publicationId, this.tenantId],
       primary
     );
-    if (!state || !['committed', 'published'].includes(state.state)) throw new Error(conflict);
+    if (!state?.state || !['committed', 'published'].includes(state.state))
+      throw new Error(conflict);
     await prepared.dispatch();
   }
-  async catalog(): Promise<Catalog | null> {
-    const row = await this.db.queryOne<{ revision: number; plan_json: string }>(
-      'SELECT revision, plan_json FROM service_group_catalog WHERE tenant_id = ?',
+  private async loadRuleRow(): Promise<{
+    revision: number;
+    plan_json: string;
+    revisions_json?: string | null;
+  } | null> {
+    const row = await this.db.queryOne<{
+      revision: number;
+      plan_json: string;
+      revisions_json?: string | null;
+    }>(
+      'SELECT revision, plan_json, revisions_json FROM dynamic_group_rules WHERE tenant_id = ?',
       [this.tenantId],
       primary
     );
     // An empty first row (revision 0, `{}`) a save that lost a race left: no catalog yet.
     if (!row || (Number(row.revision) === 0 && row.plan_json === '{}')) return null;
+    return row;
+  }
+  async catalog(): Promise<Catalog | null> {
+    const row = await this.loadRuleRow();
+    if (!row) return null;
     const plan = JSON.parse(row.plan_json) as GroupPlan;
     if (plan.tenantId !== this.tenantId) throw new Error('group_tenant_mismatch');
     return { revision: Number(row.revision), plan };
@@ -154,13 +173,65 @@ export class DynamicGroupStore {
   ): Promise<Catalog> {
     if (!Number.isSafeInteger(expected) || expected < 0) throw new Error('group_version_invalid');
     const plan = compileGroups(this.tenantId, groups, fields);
-    const old = await this.catalog();
+    const oldRow = await this.loadRuleRow();
+    const old = oldRow
+      ? (() => {
+          const parsed = JSON.parse(oldRow.plan_json) as GroupPlan;
+          if (parsed.tenantId !== this.tenantId) throw new Error('group_tenant_mismatch');
+          return { revision: Number(oldRow.revision), plan: parsed };
+        })()
+      : null;
     if ((old?.revision ?? 0) !== expected) throw new Error('group_version_conflict');
     // API-generated group IDs remain stable when names or rules change.
     const json = JSON.stringify(plan);
     if (new TextEncoder().encode(json).length > 512 * 1024) throw new Error('group_catalog_limit');
     const now = Date.now();
     const token = crypto.randomUUID();
+    const priorRevisions: Array<{
+      revision: number;
+      plan_json: string;
+      actor_id: string | null;
+      created_at: number;
+    }> = [];
+    if (typeof oldRow?.revisions_json === 'string') {
+      try {
+        const parsed = JSON.parse(oldRow.revisions_json) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (
+              item &&
+              typeof item === 'object' &&
+              typeof (item as { revision?: unknown }).revision === 'number' &&
+              typeof (item as { plan_json?: unknown }).plan_json === 'string' &&
+              Number((item as { revision: number }).revision) <= expected
+            ) {
+              priorRevisions.push(
+                item as {
+                  revision: number;
+                  plan_json: string;
+                  actor_id: string | null;
+                  created_at: number;
+                }
+              );
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable historical array; rebuild from current oldRow below if needed.
+      }
+    }
+    if (old && oldRow && !priorRevisions.some((entry) => Number(entry.revision) === old.revision)) {
+      priorRevisions.push({
+        revision: old.revision,
+        plan_json: oldRow.plan_json,
+        actor_id: null,
+        created_at: 0,
+      });
+    }
+    const revisionsJson = JSON.stringify([
+      ...priorRevisions,
+      { revision: expected + 1, plan_json: json, actor_id: actorId, created_at: now },
+    ]);
     const kept = new Set(plan.groups.map((group) => group.id));
     const removed = (old?.plan.groups ?? []).map((g) => g.id).filter((id) => !kept.has(id));
     if (removed.length > 40) throw new Error('group_catalog_limit');
@@ -181,32 +252,35 @@ export class DynamicGroupStore {
     // ReBAC group userset written while these checks ran makes this save conflict, and the other
     // way round (each side's fence fails when the other committed first).
     const tokenFence = {
-      sql: 'EXISTS (SELECT 1 FROM service_group_catalog WHERE tenant_id = ? AND write_token = ?)',
+      sql: 'EXISTS (SELECT 1 FROM dynamic_group_rules WHERE tenant_id = ? AND write_token = ?)',
       params: [this.tenantId, token],
     };
     const statementsAt = (version: number | null) => [
       // The empty first row the update below fills: only while the version still holds, so a
       // save that loses the race leaves nothing behind.
       {
-        sql: `INSERT INTO service_group_catalog(tenant_id, revision, plan_json, updated_at, write_token) SELECT ?, 0, '{}', CAST(? AS BIGINT), '' WHERE ${authorizationVersionFence(this.tenantId, version).sql} ON CONFLICT(tenant_id) DO NOTHING`,
-        params: [this.tenantId, now, ...authorizationVersionFence(this.tenantId, version).params],
+        sql: `INSERT INTO dynamic_group_rules(tenant_id, revision, plan_json, write_token, revisions_json, created_at, updated_at) SELECT ?, 0, '{}', '', '[]', CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${authorizationVersionFence(this.tenantId, version).sql} ON CONFLICT(tenant_id) DO NOTHING`,
+        params: [
+          this.tenantId,
+          now,
+          now,
+          ...authorizationVersionFence(this.tenantId, version).params,
+        ],
       },
       {
-        sql: `UPDATE service_group_catalog SET revision = ?, plan_json = ?, updated_at = ?, write_token = ? WHERE tenant_id = ? AND revision = ?${removalGuard.sql} AND ${authorizationVersionFence(this.tenantId, version).sql}`,
+        sql: `UPDATE dynamic_group_rules SET revision = ?, plan_json = ?, write_token = ?, actor_id = ?, revisions_json = ?, updated_at = ? WHERE tenant_id = ? AND revision = ?${removalGuard.sql} AND ${authorizationVersionFence(this.tenantId, version).sql}`,
         params: [
           expected + 1,
           json,
-          now,
           token,
+          actorId,
+          revisionsJson,
+          now,
           this.tenantId,
           expected,
           ...removalGuard.params,
           ...authorizationVersionFence(this.tenantId, version).params,
         ],
-      },
-      {
-        sql: `INSERT INTO service_group_revisions(tenant_id, revision, plan_json, actor_id, created_at) SELECT tenant_id, revision, plan_json, ?, ? FROM service_group_catalog WHERE tenant_id = ? AND write_token = ?`,
-        params: [actorId, now, this.tenantId, token],
       },
       // The canonical `groups` rows (see canonical.ts), in the same batch and fenced by the same
       // token: a conflicting save writes neither the catalog nor them.
@@ -218,7 +292,7 @@ export class DynamicGroupStore {
         tokenFence,
         now
       ),
-      raiseAuthorizationVersion(this.tenantId, tokenFence),
+      raiseAuthorizationVersion(this.tenantId, tokenFence, now),
     ];
     if (this.db.getType() === 'postgres') {
       // One transaction under the tenant's group catalog lock (the one reparenting and grants
@@ -238,7 +312,7 @@ export class DynamicGroupStore {
       await this.db.batch(statementsAt(version));
     }
     const current = await this.db.queryOne<{ write_token: string }>(
-      'SELECT write_token FROM service_group_catalog WHERE tenant_id = ?',
+      'SELECT write_token FROM dynamic_group_rules WHERE tenant_id = ?',
       [this.tenantId],
       primary
     );
@@ -250,7 +324,7 @@ export class DynamicGroupStore {
       throw new Error('group_tenant_or_subject_mismatch');
     const catalog = await this.catalog();
     const row = await this.db.queryOne<ResultRow>(
-      'SELECT * FROM service_group_results WHERE tenant_id = ? AND user_id = ?',
+      "SELECT * FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?",
       [this.tenantId, userId],
       primary
     );
@@ -314,11 +388,11 @@ export class DynamicGroupStore {
     const now = Date.now();
     const lease = crypto.randomUUID();
     await this.db.execute(
-      `INSERT INTO service_group_results(tenant_id, user_id) VALUES (?, ?) ON CONFLICT(tenant_id, user_id) DO NOTHING`,
-      [this.tenantId, userId]
+      `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, user_id, input_revision) VALUES (?, 'user_evaluation', ?, ?, 0) ON CONFLICT(tenant_id, eval_kind, eval_key) DO NOTHING`,
+      [this.tenantId, userId, userId]
     );
     const claimed = await this.db.execute(
-      `UPDATE service_group_results SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND user_id = ? AND lease_until <= ?`,
+      `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ?`,
       [lease, now + 60_000, this.tenantId, userId, now]
     );
     if (claimed.rowsAffected !== 1) throw new Error('group_evaluation_busy');
@@ -366,11 +440,12 @@ export class DynamicGroupStore {
         audit.wrapBusinessBatch(
           [
             {
-              sql: `UPDATE service_group_results SET generation = generation + 1, rule_version = ?, core_version = ?, pii_version = ?, metadata_version = ?, epoch = ?, result_json = ?, evaluated_at = ?, error_code = NULL, lease_until = 0, route_version = ?
-          WHERE tenant_id = ? AND user_id = ? AND lease_token = ? AND lease_until > ?
+              sql: `UPDATE dynamic_group_evaluations SET user_id = ?, generation = generation + 1, rule_version = ?, core_version = ?, pii_version = ?, metadata_version = ?, epoch = ?, result_json = ?, evaluated_at = ?, error_code = NULL, lease_until = 0, route_version = ?, updated_at = ?
+          WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ? AND lease_until > ?
           AND (route_version <> ? OR (core_version <= ? AND pii_version <= ?)) AND metadata_version <= ? AND epoch <= ?
-          AND (SELECT revision FROM service_group_catalog WHERE tenant_id = ?) = ? AND generation = ?`,
+          AND (SELECT revision FROM dynamic_group_rules WHERE tenant_id = ?) = ? AND generation = ?`,
               params: [
+                userId,
                 catalog.revision,
                 after.core,
                 after.pii,
@@ -379,6 +454,7 @@ export class DynamicGroupStore {
                 json,
                 evaluatedAt,
                 after.route ?? '',
+                evaluatedAt,
                 this.tenantId,
                 userId,
                 lease,
@@ -395,7 +471,7 @@ export class DynamicGroupStore {
             },
           ],
           {
-            where: `EXISTS(SELECT 1 FROM service_group_results WHERE tenant_id=? AND user_id=? AND lease_token=? AND lease_until=0 AND error_code IS NULL AND generation=? AND rule_version=? AND route_version=? AND core_version=? AND pii_version=? AND metadata_version=? AND epoch=? AND evaluated_at=?)`,
+            where: `EXISTS(SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND lease_token=? AND lease_until=0 AND error_code IS NULL AND generation=? AND rule_version=? AND route_version=? AND core_version=? AND pii_version=? AND metadata_version=? AND epoch=? AND evaluated_at=?)`,
             params: [
               this.tenantId,
               userId,
@@ -423,7 +499,7 @@ export class DynamicGroupStore {
           ? error.message
           : 'group_input_unavailable';
       await this.db.execute(
-        'UPDATE service_group_results SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND user_id = ? AND lease_token = ?',
+        "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ?",
         [code, this.tenantId, userId, lease]
       );
       throw new Error(code);

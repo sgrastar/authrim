@@ -1,15 +1,14 @@
 import {
+  readAccountWebhookSnapshot,
   validateAccountWebhookFields,
   type DatabaseAdapter,
   type WebhookConfigWithScope,
 } from '@authrim/ar-lib-core';
 
-interface Snapshot {
-  account_id: string;
-  registration_state: 'guest' | 'registered';
-  email_before_json: string | null;
-  email_after_json: string | null;
-  expires_at: number;
+interface DeliveryPinPayload {
+  webhook_id?: string;
+  fields?: unknown;
+  destination_url?: string;
 }
 
 /** Called only after tenant-scoped subscription matching, never by audit/internal handlers. */
@@ -42,30 +41,64 @@ export async function materializeAccountWebhookPayload(input: {
   const snapshotId = isDeletion
     ? `account-deletion:${input.tenantId}:${input.userId}`
     : input.eventId;
+  const sortedFields = [...fields].sort();
+  const fieldJson = JSON.stringify(sortedFields);
+  const pinId =
+    webhook.id && webhook.id !== 'default'
+      ? `pin:${input.eventId}:${webhook.id}`
+      : `pin:${input.eventId}`;
+
   for (const adapter of await input.adapters()) {
-    const snapshot = await adapter.queryOne<Snapshot>(
-      `SELECT account_id, registration_state, email_before_json, email_after_json, expires_at
-       FROM account_webhook_snapshots WHERE tenant_id = ? AND id = ? AND user_id = ?`,
-      [input.tenantId, snapshotId, input.userId],
-      { consistencyClass: 'primary_required' }
+    const snapshot = await readAccountWebhookSnapshot(
+      adapter,
+      input.tenantId,
+      input.userId,
+      snapshotId
     );
     if (!snapshot) continue;
-    const fieldJson = JSON.stringify([...fields].sort());
+
+    const pinPayloadJson = JSON.stringify({
+      webhook_id: webhook.id,
+      fields: sortedFields,
+      destination_url: webhook.url,
+    });
     await adapter.execute(
-      `INSERT INTO account_webhook_delivery_fields
-       (tenant_id, event_id, webhook_id, fields_json, destination_url, created_at)
-       VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(tenant_id, event_id, webhook_id) DO NOTHING`,
-      [input.tenantId, input.eventId, webhook.id, fieldJson, webhook.url, input.now]
+      `INSERT INTO pii_event_outbox (
+         id, tenant_id, topic, partition_key, payload_json,
+         status, attempt_count, next_attempt_at, delivered_at, created_at, updated_at
+       ) VALUES (?, ?, 'account.webhook.delivery_pin', ?, ?, 'delivered', 0, 0, ?, ?, ?)
+       ON CONFLICT (id) DO NOTHING`,
+      [
+        pinId,
+        input.tenantId,
+        input.eventId,
+        pinPayloadJson,
+        input.now,
+        input.now,
+        input.now,
+      ]
     );
-    const selection = await adapter.queryOne<{ fields_json: string; destination_url: string }>(
-      `SELECT fields_json, destination_url FROM account_webhook_delivery_fields
-       WHERE tenant_id = ? AND event_id = ? AND webhook_id = ?`,
-      [input.tenantId, input.eventId, webhook.id],
+    const selectionRow = await adapter.queryOne<{ payload_json: string }>(
+      `SELECT payload_json FROM pii_event_outbox
+        WHERE id = ? AND tenant_id = ? AND topic = 'account.webhook.delivery_pin' AND partition_key = ?`,
+      [pinId, input.tenantId, input.eventId],
       { consistencyClass: 'primary_required' }
     );
+    let selection: DeliveryPinPayload | null = null;
+    if (selectionRow?.payload_json) {
+      try {
+        const parsed = JSON.parse(selectionRow.payload_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          selection = parsed as DeliveryPinPayload;
+        }
+      } catch {
+        selection = null;
+      }
+    }
     if (
       !selection ||
-      selection.fields_json !== fieldJson ||
+      !Array.isArray(selection.fields) ||
+      JSON.stringify(selection.fields) !== fieldJson ||
       selection.destination_url !== webhook.url
     ) {
       throw new Error('account_webhook_selection_changed');

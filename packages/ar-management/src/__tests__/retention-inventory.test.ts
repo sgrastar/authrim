@@ -81,9 +81,9 @@ describe('retention inventory', () => {
       'FROM lookup_retention_policies': { retention_days: 365, policy_generation: 2 },
       'FROM lookup_retention_policy_projection_outbox': { projected: 1 },
       'FROM permission_check_audit': { total: 20, expired: 4 },
-      'FROM compliance_reports': { total: 3, expired: 1 },
+      'FROM admin_jobs': { total: 3, expired: 1 },
     });
-    pii = adapter({ 'FROM users_pii_tombstone': { total: 5, expired: 2 } });
+    pii = adapter({ 'FROM pii_erasure_tombstones': { total: 5, expired: 2 } });
     eventLog = adapter({ 'FROM event_log': { total: 100, expired: 7 } });
     mocks.resolveTenantAuditRetentionFromEnv.mockResolvedValue({
       event: { days: 180, source: 'audit_profile', variesByRoute: false, archived: false },
@@ -179,10 +179,10 @@ describe('retention inventory', () => {
     });
     // Counted as the retention task finds them: any report whose file is still kept.
     const reportSql = String(
-      core.queryOne.mock.calls.find(([sql]) => String(sql).includes('FROM compliance_reports'))?.[0]
+      core.queryOne.mock.calls.find(([sql]) => String(sql).includes('FROM admin_jobs'))?.[0]
     );
     expect(reportSql).toContain("status IN ('completed', 'generating', 'failed')");
-    expect(reportSql).toContain('object_key_base IS NOT NULL');
+    expect(reportSql).toContain('result_object_key IS NOT NULL');
     // Reports can be downloaded for 30 days; then the retention task deletes their file.
     expect(c.compliance_reports).toMatchObject({
       retention: { value: 30, unit: 'days' },
@@ -328,7 +328,7 @@ describe('retention inventory', () => {
     expect(
       core.queryOne.mock.calls.some(([sql]) => String(sql).includes('permission_check_audit'))
     ).toBe(false);
-    expect(pii.queryOne).toHaveBeenCalledWith(expect.stringContaining('users_pii_tombstone'), [
+    expect(pii.queryOne).toHaveBeenCalledWith(expect.stringContaining('pii_erasure_tombstones'), [
       NOW,
       'tenant-a',
     ]);

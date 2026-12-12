@@ -35,10 +35,7 @@ export function sqliteAdapter(
   const migrations = MIGRATIONS[plane];
   const files = Number.isFinite(through)
     ? listMigrationSourceFiles(migrations).filter((name) => Number(name.split('_')[0]) <= through)
-    : [
-        `001_0_5_0_${plane}_baseline.sql`,
-        ...(plane === 'core' ? migrationsAfterBaseline(migrations) : []),
-      ];
+    : [`001_0_5_0_${plane}_baseline.sql`, ...migrationsAfterBaseline(migrations)];
   for (const file of files) {
     db.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));
   }

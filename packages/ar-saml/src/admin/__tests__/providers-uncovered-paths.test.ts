@@ -214,18 +214,23 @@ describe('SAML attribute presets', () => {
     });
     expect(String(preset.id)).toMatch(/^custom:/);
     const [sql, params] = mocks.adapter!.execute.mock.calls[0] as [string, unknown[]];
-    expect(sql).toContain('INSERT INTO saml_attribute_presets');
-    expect(params.slice(0, 9)).toEqual([
-      preset.id,
-      'tenant-a',
-      'Staff',
-      '',
-      'sp_attribute_release',
-      'custom',
-      'custom',
-      'clone_edit',
-      JSON.stringify({ attributes: [rule] }),
+    expect(sql).toContain('UPDATE tenants SET settings_json = ?');
+    const savedSettings = JSON.parse(String(params[0])) as {
+      saml_custom_attribute_presets: Array<Record<string, unknown>>;
+    };
+    expect(savedSettings.saml_custom_attribute_presets).toEqual([
+      expect.objectContaining({
+        id: preset.id,
+        label: 'Staff',
+        description: '',
+        appliesTo: 'sp_attribute_release',
+        profile: 'custom',
+        stability: 'custom',
+        applicationMode: 'clone_edit',
+        attributeReleasePolicy: { attributes: [rule] },
+      }),
     ]);
+    expect(params[2]).toBe('tenant-a');
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({
@@ -286,12 +291,31 @@ describe('SAML attribute presets', () => {
   });
 
   it('deletes a custom preset scoped to the tenant and audits it as a warning', async () => {
+    mocks.adapter!.queryOne.mockResolvedValueOnce({
+      settings_json: JSON.stringify({
+        saml_custom_attribute_presets: [
+          {
+            id: 'custom:a',
+            label: 'Staff',
+            description: '',
+            appliesTo: 'sp_attribute_release',
+            profile: 'custom',
+            stability: 'custom',
+            applicationMode: 'clone_edit',
+            attributeReleasePolicy: { attributes: [rule] },
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      updated_at: 1,
+    });
     const response = await handleDeleteAttributePreset(context({ id: 'custom:a' }));
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ success: true });
     expect(mocks.adapter!.execute).toHaveBeenCalledWith(
-      'DELETE FROM saml_attribute_presets WHERE id = ? AND tenant_id = ?',
-      ['custom:a', 'tenant-a']
+      'UPDATE tenants SET settings_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?',
+      [JSON.stringify({ saml_custom_attribute_presets: [] }), expect.any(Number), 'tenant-a', 1]
     );
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),
@@ -304,6 +328,25 @@ describe('SAML attribute presets', () => {
   });
 
   it('answers 500 when the delete fails', async () => {
+    mocks.adapter!.queryOne.mockResolvedValueOnce({
+      settings_json: JSON.stringify({
+        saml_custom_attribute_presets: [
+          {
+            id: 'custom:a',
+            label: 'Staff',
+            description: '',
+            appliesTo: 'sp_attribute_release',
+            profile: 'custom',
+            stability: 'custom',
+            applicationMode: 'clone_edit',
+            attributeReleasePolicy: { attributes: [rule] },
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+      updated_at: 1,
+    });
     mocks.adapter!.execute.mockRejectedValueOnce(new Error('db down'));
     const response = await handleDeleteAttributePreset(context({ id: 'custom:a' }));
     expect(response.status).toBe(500);

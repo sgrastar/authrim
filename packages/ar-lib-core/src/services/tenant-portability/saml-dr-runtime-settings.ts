@@ -26,12 +26,14 @@ export async function readSamlDrFlowRuntimeEnabled(
   if (typeof env.DB_ADMIN?.withSession !== 'function') unavailable();
   const result = await env.DB_ADMIN.withSession('first-primary')
     .prepare(
-      `SELECT 'platform' AS scope_type, document_json, version
-       FROM platform_settings_documents WHERE category = 'feature-flags'
-       UNION ALL
-       SELECT 'tenant' AS scope_type, document_json, version
-       FROM tenant_settings_documents WHERE tenant_id = ? AND scope_type = 'tenant'
-         AND scope_id = ? AND category = 'feature-flags'`
+      `SELECT scope_kind AS scope_type, document_json, version_hash AS version
+       FROM settings_documents
+       WHERE doc_kind = 'settings_document'
+         AND category_or_key = 'feature-flags'
+         AND (
+           (scope_kind = 'platform' AND tenant_id = 'platform' AND scope_id = 'platform')
+           OR (scope_kind = 'tenant' AND tenant_id = ? AND scope_id = ?)
+         )`
     )
     .bind(tenantId, tenantId)
     .all<{ scope_type: string; document_json: string; version: string }>();

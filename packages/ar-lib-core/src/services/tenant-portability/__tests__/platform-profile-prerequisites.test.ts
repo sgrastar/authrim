@@ -73,6 +73,40 @@ describe('collectBundlePlatformProfileIds', () => {
     expect(await collectBundlePlatformProfileIds(reader({}))).toEqual({ method: [], session: [] });
   });
 
+  it('collects base_profile_id from live tenant profile overrides in settings_documents', async () => {
+    const ids = await collectBundlePlatformProfileIds(
+      reader({
+        'admin.settings_documents.settings': [
+          JSON.stringify({
+            id: text('override-1'),
+            doc_kind: text('authentication_method_profile'),
+            scope_kind: text('tenant'),
+            base_profile_id: text('pmp_base_method'),
+            deleted_at: nul,
+          }),
+          JSON.stringify({
+            id: text('override-2'),
+            doc_kind: text('session_profile'),
+            scope_kind: text('tenant'),
+            base_profile_id: text('psp_base_session'),
+            deleted_at: nul,
+          }),
+          JSON.stringify({
+            id: text('override-deleted'),
+            doc_kind: text('session_profile'),
+            scope_kind: text('tenant'),
+            base_profile_id: text('psp_deleted'),
+            deleted_at: ['integer', '10'],
+          }),
+        ],
+      })
+    );
+    expect(ids).toEqual({
+      method: ['pmp_base_method'],
+      session: ['psp_base_session'],
+    });
+  });
+
   it('says the list may be short for a bundle with more version rows than it will read', async () => {
     const rows = Array.from({ length: PLATFORM_PROFILE_VERSION_ROW_LIMIT + 1 }, (_, i) =>
       version(`v${i}`, {})
@@ -88,15 +122,15 @@ describe('collectBundlePlatformProfileIds', () => {
 describe('findUnusablePlatformProfiles', () => {
   const adminWith = (states: Record<string, string>) => ({
     queryOne: async (_sql: string, params: unknown[] = []) => {
-      const id = String(params[0]);
+      const id = String(params[params.length - 1]);
       return id in states
         ? {
             id,
             name: 'secret name',
-            values_json: '{}',
-            version: 1,
+            document_json: '{}',
+            revision: 1,
             locked: 0,
-            state: states[id],
+            status: states[id],
             created_by: null,
             created_at: 1,
             updated_at: 1,

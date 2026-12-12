@@ -466,8 +466,8 @@ export async function adminSecurityAlertsListHandler(c: Context<{ Bindings: Env 
              source_ip, user_id, client_id, metadata,
              created_at, updated_at, acknowledged_at, acknowledged_by,
              resolved_at, resolved_by
-      FROM security_alerts
-      WHERE ${whereClauses.join(' AND ')}
+      FROM security_findings
+      WHERE finding_kind = 'alert' AND ${whereClauses.join(' AND ')}
       ORDER BY ${orderBy}
       LIMIT ?
     `;
@@ -538,7 +538,9 @@ export async function adminSecurityAlertAcknowledgeHandler(c: Context<{ Bindings
 
     // Get current alert state (verify tenant ownership)
     const alert = await adapter.queryOne<AlertRow>(
-      'SELECT id, tenant_id, status, severity, type, title FROM security_alerts WHERE id = ? AND tenant_id = ?',
+      `SELECT id, tenant_id, status, severity, type, title, metadata
+       FROM security_findings
+       WHERE id = ? AND tenant_id = ? AND finding_kind = 'alert'`,
       [alertId, tenantId]
     );
 
@@ -571,11 +573,23 @@ export async function adminSecurityAlertAcknowledgeHandler(c: Context<{ Bindings
     ];
     const updateBindings: unknown[] = ['acknowledged', nowTs, acknowledgedBy, nowTs];
 
-    // Optionally store notes in metadata
+    // Optionally store notes in metadata (merged in TypeScript for cross-database compatibility)
     if (notes || resolution) {
-      updateFields.push("metadata = json_patch(COALESCE(metadata, '{}'), ?)");
+      let existingMetadata: Record<string, unknown> = {};
+      if (alert.metadata) {
+        try {
+          const parsed = JSON.parse(alert.metadata);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            existingMetadata = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // Replace invalid metadata JSON with a clean object
+        }
+      }
+      updateFields.push('metadata = ?');
       updateBindings.push(
         JSON.stringify({
+          ...existingMetadata,
           acknowledgment: {
             notes,
             resolution,
@@ -586,7 +600,7 @@ export async function adminSecurityAlertAcknowledgeHandler(c: Context<{ Bindings
     }
 
     await adapter.execute(
-      `UPDATE security_alerts SET ${updateFields.join(', ')} WHERE id = ? AND tenant_id = ?`,
+      `UPDATE security_findings SET ${updateFields.join(', ')} WHERE id = ? AND tenant_id = ? AND finding_kind = 'alert'`,
       [...updateBindings, alertId, tenantId]
     );
 
@@ -775,8 +789,8 @@ export async function adminSecuritySuspiciousActivitiesHandler(c: Context<{ Bind
     const sql = `
       SELECT id, tenant_id, type, severity, user_id, client_id, source_ip,
              user_agent, description, metadata, created_at, resolved_at
-      FROM suspicious_activities
-      WHERE ${whereClauses.join(' AND ')}
+      FROM security_findings
+      WHERE finding_kind = 'suspicious_activity' AND ${whereClauses.join(' AND ')}
       ORDER BY ${orderBy}
       LIMIT ?
     `;
@@ -947,8 +961,8 @@ export async function adminSecurityThreatsHandler(c: Context<{ Bindings: Env }>)
       SELECT id, tenant_id, type, severity, status, title, description, source,
              affected_resources, indicators, metadata, created_at, updated_at,
              detected_at, mitigated_at
-      FROM security_threats
-      WHERE ${whereClauses.join(' AND ')}
+      FROM security_findings
+      WHERE finding_kind = 'threat' AND ${whereClauses.join(' AND ')}
       ORDER BY ${orderBy}
       LIMIT ?
     `;

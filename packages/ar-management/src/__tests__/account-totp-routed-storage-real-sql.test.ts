@@ -4,7 +4,7 @@
  * Context helpers, repositories, TOTP cryptography, authentication-state consumption and the
  * last-login-method check are real. Only Lookup, Durable Objects and audit delivery are fakes.
  */
-import { readFileSync } from 'node:fs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { Hono, type Context } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -74,6 +74,12 @@ const world = vi.hoisted(() => ({
 
 // Mock the Lookup boundary inside the shared removal-safety helper too. Its real SQL queries
 // and the canonical account/PII reads still run, including the directory reachability check.
+vi.mock('../../../ar-lib-core/src/services/runtime-data-context', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@authrim/ar-lib-core/services/runtime-data-context')>()),
+  resolveAccountDataContextFromHono: world.resolveById,
+  resolveAccountDataContextByIdentifier: world.resolveByIdentifier,
+  resolveAccountDataContextByIdentifierFromHono: world.resolveIdentifierFromHono,
+}));
 vi.mock('../../../ar-lib-core/dist/services/runtime-data-context.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core/services/runtime-data-context')>()),
   resolveAccountDataContextFromHono: world.resolveById,
@@ -97,6 +103,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
   return {
     ...actual,
+    resolveAccountDataContextFromHono: world.resolveById,
+    resolveAccountDataContextByIdentifier: world.resolveByIdentifier,
+    resolveAccountDataContextByIdentifierFromHono: world.resolveIdentifierFromHono,
     getChallengeStoreByChallengeId: vi.fn(async () => challengeStore),
     getSessionStoreBySessionId: vi.fn(() => ({
       stub: {
@@ -159,10 +168,8 @@ const { totpLoginStartHandler, totpLoginVerifyHandler } = (await import(authModu
 function openStore(family: 'core' | 'pii'): Store {
   const db = new DatabaseSync(':memory:');
   const directory = new URL(`../../../../migrations/${family}/d1/`, import.meta.url);
-  for (const filename of [`001_0_5_0_${family}_baseline.sql`]) {
-    db.exec(
-      renderPortableMigrationSql(readFileSync(new URL(filename, directory), 'utf8'), 'sqlite')
-    );
+  for (const sql of readCurrentStreamSql(directory)) {
+    db.exec(sql);
   }
   const values = (params: unknown[] = []) =>
     params.map((value) => (value === undefined ? null : value) as SQLInputValue);
@@ -205,6 +212,9 @@ function openStore(family: 'core' | 'pii'): Store {
 }
 
 function count(store: Store, table: 'totp_credentials' | 'totp_backup_codes'): number {
+  if (table === 'totp_backup_codes') {
+    return backupSummary(store).length;
+  }
   return Number((store.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n);
 }
 
@@ -217,11 +227,31 @@ function credentialSummary(store: Store): unknown[] {
 }
 
 function backupSummary(store: Store): unknown[] {
-  return store.db
+  const rows = store.db
     .prepare(
-      'SELECT id, tenant_id, user_id, credential_id, used_at FROM totp_backup_codes ORDER BY id'
+      'SELECT id AS credential_id, tenant_id, user_id, backup_codes_json FROM totp_credentials ORDER BY id'
     )
-    .all();
+    .all() as Array<{
+    credential_id: string;
+    tenant_id: string;
+    user_id: string;
+    backup_codes_json: string;
+  }>;
+  return rows
+    .flatMap((row) => {
+      const entries = JSON.parse(row.backup_codes_json || '[]') as Array<{
+        id: string;
+        used_at: number | null;
+      }>;
+      return entries.map((entry) => ({
+        id: entry.id,
+        tenant_id: row.tenant_id,
+        user_id: row.user_id,
+        credential_id: row.credential_id,
+        used_at: entry.used_at ?? null,
+      }));
+    })
+    .sort((left, right) => left.id.localeCompare(right.id));
 }
 
 function currentSession(): TestSession {
@@ -291,7 +321,7 @@ describe.each(['shared_pool', 'tenant_exclusive', 'single'] as const)(
     async function resolve(tenantId: string, userId: string): Promise<AccountDataContext> {
       if (world.routeFailure) throw new Error('account_data_route_not_found');
       const found = await account.adapter.queryOne(
-        'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND legacy_user_id = ?',
+        'SELECT 1 AS found FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
         [tenantId, userId]
       );
       if (!found) throw new Error('account_data_route_not_found');
@@ -360,7 +390,7 @@ describe.each(['shared_pool', 'tenant_exclusive', 'single'] as const)(
       // Provisioning publishes the directory only after the canonical account graph is ready.
       // A signed-in account is already published; syncUser alone intentionally leaves it pending.
       await account.adapter.execute(
-        "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = ? AND legacy_user_id = ?",
+        "UPDATE identity_accounts SET directory_publication_state = 'active' WHERE tenant_id = ? AND user_id = ?",
         [tenantId, userId]
       );
     }

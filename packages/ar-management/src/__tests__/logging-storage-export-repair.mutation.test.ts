@@ -119,22 +119,46 @@ describe('scheduled logging export repair', () => {
       .map(([, params]) => params as unknown[]);
 
   describe('missing export parts', () => {
-    const buildRow = (over: Record<string, unknown> = {}) => ({
-      message_job_id: 'mj_1',
-      export_job_id: 'exp_1',
-      part_object_ref: 'exports/exp_1/part-0.jsonl',
-      phase: 'build_partition',
-      tenant_key: 't_a',
-      kind: 'export_build',
-      status: 'completed',
-      criticality: 'standard',
-      lane: 'default',
-      ...over,
-    });
+    const buildRow = (over: Record<string, unknown> = {}) => {
+      const merged = {
+        message_job_id: 'mj_1',
+        export_job_id: 'exp_1',
+        part_object_ref: 'exports/exp_1/part-0.jsonl',
+        phase: 'build_partition',
+        tenant_key: 't_a',
+        kind: 'export_build',
+        status: 'completed',
+        criticality: 'standard',
+        lane: 'default',
+        updated_at: NOW,
+        ...over,
+      };
+      return {
+        id: merged.message_job_id,
+        export_job_id: merged.export_job_id,
+        tenant_key: merged.tenant_key,
+        kind: merged.kind,
+        status: merged.status,
+        criticality: merged.criticality,
+        lane: merged.lane,
+        updated_at: merged.updated_at,
+        export_builds_json: JSON.stringify([
+          {
+            id: 'lexp_1',
+            message_job_id: merged.message_job_id,
+            export_job_id: merged.export_job_id,
+            part_object_ref: merged.part_object_ref,
+            phase: merged.phase,
+            updated_at: merged.updated_at,
+          },
+        ]),
+      };
+    };
     const serveBuilds = (rows: unknown[]) => {
       mockAdapter.query.mockImplementation(async (sql: string) =>
-        sql.includes('FROM logging_message_export_builds') &&
-        sql.includes('eb.part_object_ref IS NOT NULL')
+        sql.includes('FROM logging_message_jobs') &&
+        sql.includes("kind = 'export_build'") &&
+        sql.includes('ORDER BY updated_at DESC')
           ? rows
           : []
       );
@@ -148,14 +172,17 @@ describe('scheduled logging export repair', () => {
       expect(store.recordRepairFinding).not.toHaveBeenCalled();
     });
 
-    it('asks for the recent partition, finalize and verify builds', async () => {
+    it('asks for the recent export_build message jobs with non-empty builds', async () => {
       env = { ...env, EXPORT_ARTIFACTS: { head: vi.fn() } } as unknown as Env;
       await run();
-      const call = mockAdapter.query.mock.calls.find(([sql]) =>
-        String(sql).includes('eb.part_object_ref IS NOT NULL')
+      const call = mockAdapter.query.mock.calls.find(
+        ([sql]) =>
+          String(sql).includes('FROM logging_message_jobs') &&
+          String(sql).includes("kind = 'export_build'") &&
+          String(sql).includes('ORDER BY updated_at DESC')
       );
-      expect(must(call)[1]).toEqual(['build_partition', 'finalize', 'verify_manifest', 50]);
-      expect(String(must(call)[0])).toContain('ORDER BY eb.updated_at DESC');
+      expect(must(call)[1]).toEqual([50]);
+      expect(String(must(call)[0])).toContain('ORDER BY updated_at DESC');
     });
 
     it('records a finding, retries the export and notifies when a critical part is gone', async () => {
@@ -178,7 +205,7 @@ describe('scheduled logging export repair', () => {
         now: NOW,
       });
       expect(mockAdapter.execute).toHaveBeenCalledWith(
-        expect.stringContaining('UPDATE logging_export_jobs'),
+        expect.stringContaining('UPDATE admin_jobs'),
         ['retrying', 'missing_export_part', NOW, 'exp_1', 'queued', 'running', 'completed']
       );
       expect(result.messageJobs.repairFindings).toBe(1);
@@ -229,51 +256,93 @@ describe('scheduled logging export repair', () => {
       env = { EXPORT_ARTIFACTS: { head: vi.fn() } } as unknown as Env;
       await run();
       expect(
-        mockAdapter.query.mock.calls.some(([sql]) => String(sql).includes('eb.cleanup_status = ?'))
+        mockAdapter.query.mock.calls.some(([sql]) =>
+          String(sql).includes('ORDER BY mj.updated_at ASC')
+        )
       ).toBe(false);
     });
 
     it('deletes part and manifest, marks the cleanup done and clears the export refs', async () => {
       const del = vi.fn();
       env = { EXPORT_ARTIFACTS: { delete: del } } as unknown as Env;
-      mockAdapter.query.mockImplementation(async (sql: string) =>
-        sql.includes('eb.cleanup_status = ?')
-          ? [
-              {
-                message_job_id: 'm1',
-                export_job_id: 'e1',
-                part_object_ref: 'p1',
-                manifest_object_ref: 'm1.json',
-              },
-              {
-                message_job_id: 'm2',
-                export_job_id: 'e2',
-                part_object_ref: null,
-                manifest_object_ref: 'm2.json',
-              },
-              {
-                message_job_id: 'm3',
-                export_job_id: 'e3',
-                part_object_ref: 'p3',
-                manifest_object_ref: null,
-              },
-            ]
-          : []
-      );
+      const cleanupRows = [
+        {
+          id: 'm1',
+          export_job_id: 'e1',
+          updated_at: 10,
+          export_result: JSON.stringify({ manifest_object_ref: 'm1.json' }),
+          export_builds_json: JSON.stringify([
+            {
+              id: 'b1',
+              message_job_id: 'm1',
+              export_job_id: 'e1',
+              cleanup_status: 'queued',
+              part_object_ref: 'p1',
+              manifest_object_ref: 'm1.json',
+              updated_at: 10,
+            },
+          ]),
+        },
+        {
+          id: 'm2',
+          export_job_id: 'e2',
+          updated_at: 20,
+          export_result: JSON.stringify({ manifest_object_ref: 'm2.json' }),
+          export_builds_json: JSON.stringify([
+            {
+              id: 'b2',
+              message_job_id: 'm2',
+              export_job_id: 'e2',
+              cleanup_status: 'queued',
+              part_object_ref: null,
+              manifest_object_ref: null,
+              updated_at: 20,
+            },
+          ]),
+        },
+        {
+          id: 'm3',
+          export_job_id: 'e3',
+          updated_at: 30,
+          export_result: null,
+          export_builds_json: JSON.stringify([
+            {
+              id: 'b3',
+              message_job_id: 'm3',
+              export_job_id: 'e3',
+              cleanup_status: 'queued',
+              part_object_ref: 'p3',
+              manifest_object_ref: null,
+              updated_at: 30,
+            },
+          ]),
+        },
+      ];
+      mockAdapter.query.mockImplementation(async (sql: string, params?: unknown[]) => {
+        if (sql.includes('ORDER BY mj.updated_at ASC')) return cleanupRows;
+        if (sql.includes('WHERE export_job_id = ?')) {
+          return cleanupRows.filter((row) => row.export_job_id === params?.[0]);
+        }
+        return [];
+      });
       const result = await run();
       const call = mockAdapter.query.mock.calls.find(([sql]) =>
-        String(sql).includes('eb.cleanup_status = ?')
+        String(sql).includes('ORDER BY mj.updated_at ASC')
       );
-      expect(must(call)[1]).toEqual(['queued', 50]);
+      expect(must(call)[1]).toEqual([50]);
       expect(del.mock.calls.map(([ref]) => ref)).toEqual(['p1', 'm1.json', 'm2.json', 'p3']);
-      for (const exportId of ['e1', 'e2', 'e3']) {
+      for (const [jobId, exportId] of [
+        ['m1', 'e1'],
+        ['m2', 'e2'],
+        ['m3', 'e3'],
+      ] as const) {
         expect(mockAdapter.execute).toHaveBeenCalledWith(
-          expect.stringContaining('UPDATE logging_message_export_builds'),
-          ['completed', NOW, exportId, 'queued']
+          expect.stringContaining('UPDATE logging_message_jobs'),
+          [expect.stringContaining('"cleanup_status":"completed"'), NOW, jobId]
         );
         expect(mockAdapter.execute).toHaveBeenCalledWith(
-          expect.stringContaining('artifact_object_ref = NULL, manifest_object_ref = NULL'),
-          [NOW, exportId]
+          expect.stringContaining('SET result_object_key = NULL, result = ?, updated_at = ?'),
+          [expect.stringContaining('"artifact_object_ref":null'), NOW, exportId]
         );
       }
       expect(result.messageJobs.repaired).toBe(3);

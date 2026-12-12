@@ -456,10 +456,14 @@ async function describeColdTransfer(
   const coldTableUuid = input.env.AUTHRIM_LOG_ARCHIVE_COLD_TABLE_UUID;
   if (!coldTableUuid || !config.tableUuid) return null;
   try {
-    const markers = new ColdDayMarkers(input.adapter, {
-      hotTableUuid: config.tableUuid,
-      coldTableUuid,
-    });
+    const markers = new ColdDayMarkers(
+      input.adapter,
+      {
+        hotTableUuid: config.tableUuid,
+        coldTableUuid,
+      },
+      () => input.now
+    );
     const summary = await markers.summary();
     const dueDays = await markers.recopyDueCount(COLD_RECOPY_WINDOW_DAYS, COLD_RECOPY_INTERVAL_MS);
     // Read right after a save from the console: a cached value would show the old setting.
@@ -565,8 +569,9 @@ async function describeDelivery(
   const generationBinds = generation === null ? [] : [generation];
 
   const publicationRows = await adapter.query<{ state: string; total: unknown }>(
-    `SELECT state, COUNT(*) AS total FROM log_iceberg_publications
-     WHERE created_at >= ?${scope.sql}${generationClause} GROUP BY state`,
+    `SELECT status AS state, COUNT(*) AS total FROM log_object_catalog
+     WHERE object_kind = 'iceberg_publication' AND created_at >= ?${scope.sql}${generationClause}
+     GROUP BY status`,
     [windowStart, ...scope.binds, ...generationBinds]
   );
   const recent = { prepared: 0, published: 0, aborted: 0, ingested: 0 };
@@ -576,8 +581,8 @@ async function describeDelivery(
   }
   let lastIngestedAt: number | null = null;
   const prepared = await adapter.queryOne<{ oldest: unknown }>(
-    `SELECT MIN(created_at) AS oldest FROM log_iceberg_publications
-     WHERE state = 'prepared'${scope.sql}${generationClause}`,
+    `SELECT MIN(created_at) AS oldest FROM log_object_catalog
+     WHERE object_kind = 'iceberg_publication' AND status = 'prepared'${scope.sql}${generationClause}`,
     [...scope.binds, ...generationBinds]
   );
   const oldestPreparedAt = optionalInteger(prepared?.oldest);
@@ -597,12 +602,12 @@ async function describeDelivery(
       abandoned: unknown;
     }>(
       `SELECT
-         SUM(CASE WHEN state IN ('preparing','pending') AND NOT ${orphan} AND NOT ${abandoned} THEN 1 ELSE 0 END) AS pending,
-         SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END) AS queued,
+         CAST(COALESCE(SUM(CASE WHEN state IN ('preparing','pending') AND NOT ${orphan} AND NOT ${abandoned} THEN 1 ELSE 0 END), 0) AS BIGINT) AS pending,
+         CAST(COALESCE(SUM(CASE WHEN state = 'queued' THEN 1 ELSE 0 END), 0) AS BIGINT) AS queued,
          MIN(CASE WHEN state IN ('preparing','pending','queued') AND NOT ${orphan} AND NOT ${abandoned} THEN created_at END) AS oldest_pending_at,
-         SUM(CASE WHEN ${orphan} THEN 1 ELSE 0 END) AS orphaned,
+         CAST(COALESCE(SUM(CASE WHEN ${orphan} THEN 1 ELSE 0 END), 0) AS BIGINT) AS orphaned,
          MIN(CASE WHEN ${orphan} THEN created_at END) AS oldest_orphaned_at,
-         SUM(CASE WHEN ${abandoned} THEN 1 ELSE 0 END) AS abandoned
+         CAST(COALESCE(SUM(CASE WHEN ${abandoned} THEN 1 ELSE 0 END), 0) AS BIGINT) AS abandoned
        FROM log_iceberg_outbox WHERE 1 = 1${scope.sql}${generationClause}`,
       [orphanCutoff, orphanCutoff, orphanCutoff, orphanCutoff, ...scope.binds, ...generationBinds]
     );
@@ -614,7 +619,7 @@ async function describeDelivery(
     );
     const ingested = await adapter.queryOne<{ total: unknown; last_at: unknown }>(
       `SELECT
-         SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END) AS total,
+         CAST(COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) AS BIGINT) AS total,
          MAX(stream_acknowledged_at) AS last_at
        FROM log_iceberg_outbox
        WHERE state = 'ingested' AND stream_acknowledged_at IS NOT NULL${scope.sql}${generationClause}`,
@@ -637,8 +642,9 @@ async function describeDelivery(
       last_error_code: string | null;
       updated_at: unknown;
     }>(
-      `SELECT state, last_error_code, updated_at FROM log_iceberg_export_batches
-       WHERE 1 = 1${scope.sql}${generationClause} ORDER BY updated_at DESC LIMIT 1`,
+      `SELECT status AS state, last_error_code, updated_at FROM log_object_catalog
+       WHERE object_kind = 'iceberg_batch'${scope.sql}${generationClause}
+       ORDER BY updated_at DESC LIMIT 1`,
       [...scope.binds, ...generationBinds]
     );
     const failing = await adapter.queryOne<{
@@ -646,37 +652,64 @@ async function describeDelivery(
       last_error_code: string;
       updated_at: unknown;
     }>(
-      `SELECT id, last_error_code, updated_at FROM log_iceberg_export_batches
-       WHERE last_error_code IS NOT NULL AND state != 'done'${scope.sql}${generationClause}
+      `SELECT id, last_error_code, updated_at FROM log_object_catalog
+       WHERE object_kind = 'iceberg_batch' AND last_error_code IS NOT NULL AND status <> 'done'${scope.sql}${generationClause}
        ORDER BY updated_at DESC LIMIT 1`,
       [...scope.binds, ...generationBinds]
     );
     const unfinished = await adapter.queryOne<{ oldest: unknown }>(
-      `SELECT MIN(created_at) AS oldest FROM log_iceberg_export_batches
-       WHERE state != 'done'${scope.sql}${generationClause}`,
+      `SELECT MIN(created_at) AS oldest FROM log_object_catalog
+       WHERE object_kind = 'iceberg_batch' AND status <> 'done'${scope.sql}${generationClause}`,
       [...scope.binds, ...generationBinds]
     );
     // The exporter's own eligibility: visible, published, past the D1 retention period.
     const retentionMs = (config.dbRetentionDays ?? 0) * 86_400_000;
     const eligible = await adapter.queryOne<{ oldest: unknown }>(
       `SELECT MIN(ingested_at) AS oldest FROM log_iceberg_records
-       WHERE batch_id IS NULL AND ${logIcebergPublicationVisibleSql()}
+       WHERE record_kind = 'record' AND batch_id IS NULL AND ${logIcebergPublicationVisibleSql()}
          AND ingested_at <= ? - ?${scope.sql}${generationClause}`,
       [input.now, retentionMs, ...scope.binds, ...generationBinds]
     );
     const oldestEligible = optionalInteger(eligible?.oldest);
-    const watermark =
+    const rawWatermark =
       config.localStagingOnly || !config.tableUuid
         ? null
         : await adapter.queryOne<{
-            snapshot_id: string;
-            minimum_sequence_number: unknown;
+            snapshot_id?: string;
+            minimum_sequence_number?: unknown;
+            epoch_or_version?: unknown;
+            correlation_id?: string | null;
+            value_json?: string | null;
             updated_at: unknown;
           }>(
-            `SELECT snapshot_id, minimum_sequence_number, updated_at
-             FROM log_iceberg_read_watermarks WHERE table_uuid = ? ORDER BY updated_at DESC LIMIT 1`,
-            [config.tableUuid]
+            `SELECT epoch_or_version, correlation_id, value_json, updated_at
+             FROM admin_coordination_state
+             WHERE namespace = 'iceberg_watermark' AND (scope_id = ? OR state_key = ?)
+             ORDER BY updated_at DESC LIMIT 1`,
+            [config.tableUuid, config.tableUuid]
           );
+    let parsedWatermarkDoc: Record<string, unknown> | null = null;
+    if (rawWatermark?.value_json) {
+      try {
+        const parsed = JSON.parse(rawWatermark.value_json) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          parsedWatermarkDoc = parsed as Record<string, unknown>;
+        }
+      } catch {
+        // Ignore malformed coordination payload.
+      }
+    }
+    const watermarkSnapshotId =
+      rawWatermark?.snapshot_id ??
+      (typeof parsedWatermarkDoc?.snapshot_id === 'string'
+        ? parsedWatermarkDoc.snapshot_id
+        : undefined) ??
+      rawWatermark?.correlation_id ??
+      null;
+    const watermarkMinSeq =
+      rawWatermark?.minimum_sequence_number ??
+      parsedWatermarkDoc?.minimum_sequence_number ??
+      rawWatermark?.epoch_or_version;
     exportState = {
       last_state: batch?.state ?? null,
       last_error_code: batch?.last_error_code ?? null,
@@ -690,13 +723,14 @@ async function describeDelivery(
         : null,
       oldest_unfinished_at: optionalInteger(unfinished?.oldest),
       oldest_eligible_since: oldestEligible === null ? null : oldestEligible + retentionMs,
-      watermark: watermark
-        ? {
-            snapshot_id: watermark.snapshot_id,
-            minimum_sequence_number: integer(watermark.minimum_sequence_number),
-            updated_at: integer(watermark.updated_at),
-          }
-        : null,
+      watermark:
+        rawWatermark && watermarkSnapshotId !== null
+          ? {
+              snapshot_id: watermarkSnapshotId,
+              minimum_sequence_number: integer(watermarkMinSeq),
+              updated_at: integer(rawWatermark.updated_at),
+            }
+          : null,
     };
   }
   return {
@@ -730,8 +764,10 @@ export async function buildLogPlatformStatus(
   for (const { store, adapter } of indexStores) {
     try {
       const indexed = await adapter.queryOne<{ total: unknown }>(
-        `SELECT COUNT(*) AS total FROM sensitive_detail_chunk_index
-         WHERE deleted_at IS NULL${indexScope.sql}`,
+        `SELECT COUNT(*) AS total FROM log_chunk_record_index
+         WHERE index_kind = 'sensitive_detail'
+           AND status <> 'deleted'
+           AND deleted_at IS NULL${indexScope.sql}`,
         indexScope.binds
       );
       sensitiveDetailIndex.push({ store, indexed_objects: integer(indexed?.total), error: null });
@@ -756,9 +792,10 @@ export async function buildLogPlatformStatus(
 
   const laneScope = tenantClause('tenant_key', input.tenantKey);
   const lanes = await input.adapter.query<{ lane: string; status: string; total: unknown }>(
-    `SELECT lane, status, SUM(batch_count) AS total
-     FROM logging_delivery_event_aggregates
-     WHERE bucket_start_at >= ?${laneScope.sql}
+    `SELECT lane, status, CAST(COALESCE(SUM(batch_count), 0) AS BIGINT) AS total
+     FROM logging_usage_aggregates
+     WHERE aggregate_kind = 'delivery_bucket'
+       AND window_start_at >= ?${laneScope.sql}
      GROUP BY lane, status`,
     [windowStart, ...laneScope.binds]
   );

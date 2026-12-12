@@ -42,23 +42,50 @@ function seed(
     siteKey?: string;
   } = {}
 ) {
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_installations (installation_id, tenant_id, plugin_id, backend_kind, script_name, state, config_version, created_at, updated_at) VALUES ('installation-a', 'tenant-a', ?, 'in_process', NULL, 'enabled', 3, 1, 1)`
-    )
-    .run(over.pluginId ?? IDS[provider]);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_human_verification_configs (installation_id, config_version, provider, site_key, expected_hostname, widget_mode, score_threshold, config_fingerprint, created_at, updated_at) VALUES ('installation-a', 3, ?, ?, ?, ?, ?, ?, 1, 1)`
-    )
-    .run(
+  const humanVerificationJson = JSON.stringify({
+    '3': {
       provider,
-      over.siteKey ?? 'site-key',
-      over.host === undefined ? 'login.example.test' : over.host,
-      over.mode ?? 'managed',
-      over.threshold ?? 0.5,
-      'a'.repeat(64)
-    );
+      site_key: over.siteKey ?? 'site-key',
+      expected_hostname: over.host === undefined ? 'login.example.test' : over.host,
+      widget_mode: over.mode ?? 'managed',
+      score_threshold: over.threshold ?? 0.5,
+      config_fingerprint: 'a'.repeat(64),
+      created_at: 1,
+      updated_at: 1,
+    },
+  });
+  database
+    .prepare(
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, human_verification_json, created_at, updated_at
+       ) VALUES ('installation-a', 'installation', 'tenant-a', ?, 'in_process', NULL, 'enabled', 3, ?, 1, 1)`
+    )
+    .run(over.pluginId ?? IDS[provider], humanVerificationJson);
+}
+
+function patchStoredConfigRow(value: unknown, patch: Record<string, unknown>): unknown {
+  if (!value || typeof value !== 'object') return value;
+  const row = { ...(value as Record<string, unknown>) };
+  const rowKeys = new Set(['plugin_id', 'config_version', 'human_verification_json']);
+  const configPatch: Record<string, unknown> = {};
+  for (const [key, val] of Object.entries(patch)) {
+    if (rowKeys.has(key)) {
+      row[key] = val;
+    } else {
+      configPatch[key] = val;
+    }
+  }
+  if (Object.keys(configPatch).length > 0 && typeof row.human_verification_json === 'string') {
+    const parsed = JSON.parse(row.human_verification_json) as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const versionKey = String(row.config_version ?? 3);
+    parsed[versionKey] = { ...(parsed[versionKey] ?? {}), ...configPatch };
+    row.human_verification_json = JSON.stringify(parsed);
+  }
+  return row;
 }
 function handler(
   provider: keyof typeof IDS,
@@ -120,16 +147,14 @@ describe('configuration', () => {
   it('rejects when the installation has no configuration, is disabled or belongs to another tenant', async () => {
     await expect(run('turnstile')).rejects.toThrow(/^plugin_sync_rejected$/u);
     seed('turnstile');
-    database.exec("UPDATE plugin_runner_installations SET state = 'disabled'");
+    database.exec("UPDATE plugin_installations SET state = 'disabled'");
     await expect(run('turnstile')).rejects.toThrow(/^plugin_sync_rejected$/u);
-    database.exec(
-      "UPDATE plugin_runner_installations SET state = 'enabled', tenant_id = 'tenant-b'"
-    );
+    database.exec("UPDATE plugin_installations SET state = 'enabled', tenant_id = 'tenant-b'");
     await expect(run('turnstile')).rejects.toThrow(/^plugin_sync_rejected$/u);
   });
   it('only uses the configuration of the installation current config version', async () => {
     seed('turnstile');
-    database.exec('UPDATE plugin_runner_installations SET config_version = 4');
+    database.exec('UPDATE plugin_installations SET config_version = 4');
     await expect(run('turnstile')).rejects.toThrow(/^plugin_sync_rejected$/u);
   });
   it('rejects a handler used for an installation of another provider', async () => {
@@ -146,11 +171,13 @@ describe('configuration', () => {
     ['a numeric site key', { site_key: 5 }],
     ['a numeric hostname', { expected_hostname: 5 }],
     ['an unknown plugin', { plugin_id: 'constructor' }],
+    ['malformed human_verification_json', { human_verification_json: '{bad' }],
   ])('rejects a stored row with %s', async (_label, patch) => {
     seed('turnstile');
     await expect(
       run('turnstile', INPUT, {
-        rewrite: (call, value) => (call.kind === 'first' && value ? { ...value, ...patch } : value),
+        rewrite: (call, value) =>
+          call.kind === 'first' && value ? patchStoredConfigRow(value, patch) : value,
       })
     ).rejects.toThrow(/^plugin_sync_rejected$/u);
   });
@@ -415,7 +442,9 @@ describe('provider answers', () => {
         await expect(
           run('recaptcha', INPUT, {
             rewrite: (call, value) =>
-              call.kind === 'first' && value ? { ...value, score_threshold: threshold } : value,
+              call.kind === 'first' && value
+                ? patchStoredConfigRow(value, { score_threshold: threshold })
+                : value,
           })
         ).resolves.toEqual(DENY);
       }
@@ -460,7 +489,9 @@ describe('provider edges', () => {
     await expect(
       run('recaptcha', INPUT, {
         rewrite: (call, value) =>
-          call.kind === 'first' && value ? { ...value, score_threshold: threshold } : value,
+          call.kind === 'first' && value
+            ? patchStoredConfigRow(value, { score_threshold: threshold })
+            : value,
       })
     ).resolves.toEqual(DENY);
   });

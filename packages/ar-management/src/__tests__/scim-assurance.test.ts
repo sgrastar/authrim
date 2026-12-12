@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
@@ -19,12 +19,9 @@ const sqlValues = (params: unknown[] = []) =>
  */
 function realEvidenceStore(userIds: string[]) {
   const db = new DatabaseSync(':memory:');
-  db.exec(
-    readRenderedMigrationSql(
-      resolve(REPO_ROOT, 'migrations/core/d1/'),
-      '001_0_5_0_core_baseline.sql'
-    )
-  );
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1/'))) {
+    db.exec(sql);
+  }
 
   for (const id of userIds) {
     db.prepare(
@@ -32,7 +29,7 @@ function realEvidenceStore(userIds: string[]) {
        VALUES (?, 'default', 'person', 100, 100)`
     ).run(`subject:${id}`);
     db.prepare(
-      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, legacy_user_id,
+      `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
          primary_subject_id, created_at, updated_at)
        VALUES (?, 'default', 'user', 'active', ?, ?, 100, 100)`
     ).run(`account:${id}`, id, `subject:${id}`);
@@ -70,7 +67,7 @@ function realEvidenceStore(userIds: string[]) {
         `SELECT e.assurance_level AS ial, e.verified_at AS verifiedAt, e.issuer_ref AS issuer
            FROM assurance_evidence e
            JOIN identity_accounts a ON a.primary_subject_id = e.subject_id
-          WHERE a.legacy_user_id = ? AND e.revoked_at IS NULL ORDER BY e.created_at, e.id`
+          WHERE a.user_id = ? AND e.revoked_at IS NULL ORDER BY e.created_at, e.id`
       )
       .all(userId) as Array<{ ial: string; verifiedAt: number; issuer: string }>;
   const count = () =>

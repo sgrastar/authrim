@@ -213,24 +213,28 @@ describe('schema-based end user profile over real canonical and custom SQL stora
     expect(
       pii.db
         .prepare(
-          `SELECT value_json FROM identity_sensitive_values
-      WHERE tenant_id = 'tenant-a' AND owner_id = 'user-a' AND value_key = 'name'`
+          `SELECT display_name AS name_value FROM account_pii_records
+      WHERE tenant_id = 'tenant-a' AND user_id = 'user-a'`
         )
         .get()
-    ).toEqual({ value_json: JSON.stringify('Updated') });
-    expect(
-      core.db
-        .prepare(`SELECT field_name FROM user_custom_fields WHERE field_name = 'display_name'`)
-        .all()
-    ).toEqual([]);
+    ).toEqual({ name_value: 'Updated' });
+    const accountCustomFields = JSON.parse(
+      (
+        core.db
+          .prepare(`SELECT custom_fields_json FROM identity_accounts WHERE user_id = 'user-a'`)
+          .get() as { custom_fields_json: string }
+      ).custom_fields_json
+    ) as Record<string, unknown>;
+    expect(accountCustomFields.display_name).toBeUndefined();
     expect(
       pii.db
         .prepare(
-          `SELECT value_json FROM identity_sensitive_values WHERE tenant_id = 'tenant-a'
-      AND owner_id = 'user-a' AND value_key = 'custom_attribute:display_name'`
+          `SELECT json_extract(custom_attributes_json, '$.display_name') AS attr_value
+             FROM account_pii_records
+            WHERE tenant_id = 'tenant-a' AND user_id = 'user-a'`
         )
         .get()
-    ).toEqual({ value_json: JSON.stringify('Updated') });
+    ).toEqual({ attr_value: 'Updated' });
     expect(sources.audit).toHaveBeenCalledWith(
       expect.anything(),
       expect.objectContaining({ action: 'user.updated' })

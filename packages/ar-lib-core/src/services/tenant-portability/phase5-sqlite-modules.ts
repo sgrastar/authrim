@@ -22,15 +22,15 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
   {
     family: 'core',
     module: 'flows-ui',
-    tables: ['branding_settings', 'flow_assignments', 'flow_versions', 'flows', 'screens'],
+    tables: ['flow_assignments', 'flow_versions', 'flows', 'screens'],
   },
   {
     family: 'core',
     module: 'authorization',
-    // The service (dynamic) group rules and their immutable revisions: restored as settings, so
+    // The dynamic group rules and their immutable revisions: restored as settings, so
     // the target has the rules (and can evaluate again) before any reconcile runs. Results,
     // scans and the epoch are rebuilt there.
-    tables: ['service_group_catalog', 'service_group_revisions'],
+    tables: ['dynamic_group_rules'],
   },
   {
     family: 'core',
@@ -42,17 +42,12 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
   {
     family: 'core',
     module: 'integrations',
-    tables: [
-      'internal_notification_delivery_routes',
-      'logging_quota_policies',
-      'lookup_retention_policies',
-      'webhook_configs',
-    ],
+    tables: ['webhook_configs'],
   },
   {
     family: 'admin',
-    module: 'flows-ui',
-    tables: ['authentication_method_profiles', 'session_profiles', 'login_ui_themes'],
+    module: 'credentials',
+    tables: ['secret_key_vault'],
   },
   {
     family: 'admin',
@@ -60,77 +55,62 @@ export const PHASE5_SQLITE_TABLE_GROUPS: readonly Phase5TableGroup[] = [
     tables: [
       'admin_ip_allowlist',
       'admin_policies',
-      'admin_rebac_definitions',
       'admin_roles',
       'agent_baseline_assignments',
-      'agent_baseline_exceptions',
-      'agent_baselines',
-      'agent_configuration_templates',
-      'agent_scope_policies',
-      'agent_scope_policy_versions',
-      'agent_secret_refs',
-      'agent_task_set_versions',
-      'agent_task_sets',
-      'agent_template_copies',
+      'agent_policy_definitions',
+      'agent_policy_versions',
     ],
   },
   {
     family: 'admin',
     module: 'integrations',
-    tables: [
-      'admin_destination_capabilities',
-      'admin_destinations',
-      'admin_logging_critical_policies',
-      'admin_logging_sensitive_detail_policies',
-      'credential_secret_bodies',
-      'credential_secret_metadata',
-      'internal_notification_delivery_routes',
-      'identity_mapping_level_history',
-      'logging_destination_overrides',
-      'logging_fallback_policies',
-      'logging_key_material_bodies',
-      'logging_policy_snapshots',
-      'logging_quota_policies',
-      'storage_destination_assignments',
-    ],
+    tables: ['admin_config_history', 'admin_destinations', 'internal_notification_routes'],
   },
 ];
 
+const PHASE5_SETTINGS_PARTITIONS: Readonly<Record<string, readonly string[]>> = {
+  'admin:admin_config_history': ['identity_mapping_level'],
+  'admin:agent_baseline_assignments': ['baseline_assignment'],
+};
+
 export const PHASE5_SQLITE_DATASET_REGISTRATIONS: readonly InstalledSqliteDatasetRegistration[] =
   PHASE5_SQLITE_TABLE_GROUPS.flatMap(({ family, module, tables }) =>
-    tables.map((table) => ({
-      family,
-      table,
-      dataset: {
-        id: `${family}.${table}`,
-        module,
-        kind: 'settings' as const,
-        store: 'database' as const,
-        schemaVersion: 1,
-        disposition: 'include' as const,
-      },
-    }))
+    tables.map((table) => {
+      const partitions = PHASE5_SETTINGS_PARTITIONS[`${family}:${table}`];
+      return {
+        family,
+        table,
+        dataset: {
+          id: partitions ? `${family}.${table}.settings` : `${family}.${table}`,
+          module,
+          kind: 'settings' as const,
+          store: 'database' as const,
+          schemaVersion: 1,
+          disposition: 'include' as const,
+        },
+        ...(partitions ? { partitions } : {}),
+      };
+    })
   );
 
 const tenantRuntimeCacheGenerations = {
   family: 'admin',
-  table: 'tenant_runtime_cache_generations',
+  table: 'admin_coordination_state',
   dataset: {
-    id: 'admin.tenant_runtime_cache_generations',
+    id: 'admin.admin_coordination_state.tenant_state',
     module: 'authorization',
     kind: 'tenant_state',
     store: 'database',
     schemaVersion: 1,
     disposition: 'include',
   },
-  partitions: undefined,
+  partitions: ['runtime_cache_generation'],
 } as const satisfies InstalledSqliteDatasetRegistration;
 
 /** Tables whose source rows are deliberately regenerated from restored authoritative state. */
 export const PHASE5_REBUILT_TABLES = [
-  'lookup_directory_job_cursors',
+  'lookup_coordination_state',
   'lookup_identifiers',
-  'lookup_schema_metadata',
   'lookup_tenant_aliases',
 ] as const;
 

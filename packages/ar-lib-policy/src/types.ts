@@ -267,7 +267,7 @@ export type ConditionType =
 
 /**
  * Verified attribute for ABAC evaluation
- * Supplied from the canonical user_verified_attributes model for policy evaluation.
+ * Supplied from the canonical subject_verifications (record_kind = 'verified_attribute') model for policy evaluation.
  */
 export interface VerifiedAttribute {
   /** Attribute name (e.g., 'age_over_18', 'subscription_tier') */

@@ -262,9 +262,10 @@ describe('client trust route decisions', () => {
     seams.gate.mockClear();
     expect((await request('/policies', 'PUT', { ...policy, trusted: true })).status).toBe(400);
     expect(seams.gate).not.toHaveBeenCalled();
-    expect(await store.adapter.queryOne('SELECT trusted FROM client_trust_policies')).toMatchObject(
-      { trusted: 0 }
+    const row = await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+      "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
     );
+    expect(JSON.parse(row?.trust_policy_json ?? '{}')).toMatchObject({ trusted: 0 });
   });
   it.each([false, true])(
     'creation enabled=%s has stable approval inputs and never hashes generated credentials',
@@ -352,7 +353,11 @@ describe('client trust route decisions', () => {
       first_party: true,
     });
     expect(response.status).toBe(409);
-    expect(await store.adapter.query('SELECT * FROM client_trust_policies')).toEqual([]);
+    expect(
+      await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+        "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
+      )
+    ).toEqual({ trust_policy_json: '{}' });
     expect((await repository.findByClientId('app'))?.enabled).toBe(true);
   });
 
@@ -365,9 +370,10 @@ describe('client trust route decisions', () => {
     await repository.update('app', { enabled: true });
     seams.gate.mockResolvedValue(Response.json({ error: 'step_up_required' }, { status: 403 }));
     expect((await request('/policies', 'PUT', { ...body, trusted: true })).status).toBe(403);
-    expect(await store.adapter.queryOne('SELECT trusted FROM client_trust_policies')).toMatchObject(
-      { trusted: 0 }
+    const row = await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+      "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
     );
+    expect(JSON.parse(row?.trust_policy_json ?? '{}')).toMatchObject({ trusted: 0 });
   });
 });
 
@@ -416,7 +422,9 @@ describe.each(keyWrites)('$name stored-key validation', ({ path, method, body })
   ])('refuses invalid stored JWKS %s before the gate or any write', async (jwks) => {
     await storedPrivateKeyClient(true, jwks);
     const before = await repository.findByClientId('app');
-    const beforePolicy = await store.adapter.query('SELECT * FROM client_trust_policies');
+    const beforePolicy = await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+      "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
+    );
     const response = await request(path, method, body);
     expect(response.status).toBe(400);
     const refused = await response.json<{ error: string; error_description?: unknown }>();
@@ -425,7 +433,11 @@ describe.each(keyWrites)('$name stored-key validation', ({ path, method, body })
     expect(seams.gate).not.toHaveBeenCalled();
     expect(seams.fetchKeys).not.toHaveBeenCalled();
     expect(await repository.findByClientId('app')).toEqual(before);
-    expect(await store.adapter.query('SELECT * FROM client_trust_policies')).toEqual(beforePolicy);
+    expect(
+      await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+        "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
+      )
+    ).toEqual(beforePolicy);
   });
 
   it('decodes valid stored JWKS and reaches the gate', async () => {
@@ -460,9 +472,10 @@ describe.each(keyWrites)('$name stored-key validation', ({ path, method, body })
       else {
         expect(seams.gate).not.toHaveBeenCalled();
         expect(await repository.findByClientId('app')).toEqual(before);
-        expect(
-          await store.adapter.queryOne('SELECT trusted FROM client_trust_policies')
-        ).toMatchObject({ trusted: 0 });
+        const row = await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+          "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
+        );
+        expect(JSON.parse(row?.trust_policy_json ?? '{}')).toMatchObject({ trusted: 0 });
       }
     }
   );
@@ -494,9 +507,10 @@ describe('stored-key completeness exemptions', () => {
       ).toBe(200);
       expect((await request('/policies', 'PUT', policyBody)).status).toBe(200);
       expect(seams.fetchKeys).not.toHaveBeenCalled();
-      expect(
-        await store.adapter.queryOne('SELECT trusted FROM client_trust_policies')
-      ).toMatchObject({ trusted: 0 });
+      const row = await store.adapter.queryOne<{ trust_policy_json: string | null }>(
+        "SELECT trust_policy_json FROM oauth_clients WHERE tenant_id = 'tenant-a' AND client_id = 'app'"
+      );
+      expect(JSON.parse(row?.trust_policy_json ?? '{}')).toMatchObject({ trusted: 0 });
     }
   );
 

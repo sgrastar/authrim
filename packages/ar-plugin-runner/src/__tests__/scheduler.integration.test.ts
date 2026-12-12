@@ -1,4 +1,4 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { DatabaseSync, type StatementSync } from 'node:sqlite';
@@ -89,13 +89,6 @@ function d1(database: DatabaseSync): D1Database {
   } as unknown as D1Database;
 }
 
-function pluginOutboxSchema(): string {
-  return readRenderedMigrationSql(
-    resolve(REPO_ROOT, 'migrations/core/d1/'),
-    '001_0_4_0_core_baseline.sql'
-  );
-}
-
 async function dynamicWorkerFixture(database: DatabaseSync) {
   const bytes = new TextEncoder().encode(
     JSON.stringify({
@@ -115,38 +108,42 @@ async function dynamicWorkerFixture(database: DatabaseSync) {
   ).join('');
   const codeObjectKey = `plugins/plugin-a/${codeSha256}.json`;
   const versionDigest = 'c'.repeat(64);
+  const hookPoliciesJson = JSON.stringify([
+    {
+      capability: 'notifier.send',
+      timeout_ms: 1000,
+      failure_policy: 'retry_async',
+      max_attempts: 5,
+      async_retry_budget_seconds: 86400,
+      circuit_breaker_threshold: 3,
+      circuit_breaker_cooldown_seconds: 60,
+      updated_at: 1,
+    },
+  ]);
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_releases (
+      `INSERT INTO plugin_releases (
          plugin_id, version_digest, code_sha256, code_object_key, source_manifest_hash,
-         capability_manifest_digest, policy_json, state, published_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, '{"hostInterfaces":[],"resources":[]}', 'published', 1, 1)`
+         capability_manifest_digest, policy_json, hook_policies_json,
+         manifest_state, manifest_updated_at, state, published_at, updated_at
+       ) VALUES (?, ?, ?, ?, ?, ?, '{"hostInterfaces":[],"resources":[]}', ?, 'active', 1, 'published', 1, 1)`
     )
-    .run('plugin-a', versionDigest, codeSha256, codeObjectKey, 'a'.repeat(64), 'b'.repeat(64));
+    .run(
+      'plugin-a',
+      versionDigest,
+      codeSha256,
+      codeObjectKey,
+      'a'.repeat(64),
+      'b'.repeat(64),
+      hookPoliciesJson
+    );
   database
     .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_manifests (
-         plugin_id, active_version_digest, state, updated_at
-       ) VALUES ('plugin-a', ?, 'active', 1)`
+      `UPDATE plugin_installations
+          SET pinned_version_digest = ?, pinned_activated_at = 1, updated_at = 1
+        WHERE installation_id = 'installation-a' AND record_kind = 'installation'`
     )
     .run(versionDigest);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_hook_policies (
-         plugin_id, version_digest, capability, timeout_ms, failure_policy, max_attempts,
-         async_retry_budget_seconds, circuit_breaker_threshold,
-         circuit_breaker_cooldown_seconds, updated_at
-       ) VALUES ('plugin-a', ?, 'notifier.send', 1000, 'retry_async', 5, 86400, 3, 60, 1)`
-    )
-    .run(versionDigest);
-  database
-    .prepare(
-      `INSERT INTO plugin_runner_dynamic_worker_artifacts (
-         artifact_id, installation_id, plugin_id, version_digest,
-         state, activated_at, updated_at
-       ) VALUES (?, ?, ?, ?, 'active', 1, 1)`
-    )
-    .run(`artifact-${codeSha256.slice(0, 16)}`, 'installation-a', 'plugin-a', versionDigest);
   return {
     codeObjectKey,
     codeSha256,
@@ -171,55 +168,53 @@ describe('PluginRunnerScheduler integration', () => {
     runnerDatabase = new DatabaseSync(':memory:');
     tenantDatabase = new DatabaseSync(':memory:');
     runnerDatabase.exec('PRAGMA foreign_keys = ON');
-    for (const migration of ['001_0_5_0_plugin_runner_baseline.sql']) {
-      runnerDatabase.exec(
-        readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'), migration)
-      );
+    tenantDatabase.exec('PRAGMA foreign_keys = ON');
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/plugin-runner/d1'))) {
+      runnerDatabase.exec(sql);
     }
-    tenantDatabase.exec(pluginOutboxSchema());
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/core/d1'))) {
+      tenantDatabase.exec(sql);
+    }
     runnerDatabase.exec(
-      `INSERT INTO plugin_runner_tenant_external_gates (tenant_id, allowed, generation, updated_at)
-       VALUES ('tenant-a', 1, 1, 1);
-       INSERT INTO plugin_runner_installations (
-         installation_id, tenant_id, plugin_id, backend_kind, script_name,
+      `INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
+         state, config_version, external_gate_json, created_at, updated_at
+       ) VALUES (
+         'tenant-gate:tenant-a', 'tenant_gate', 'tenant-a', '__tenant_gate__', 'in_process', NULL,
+         'enabled', 1, '{"allowed":1,"generation":1}', 1, 1
+       );
+       INSERT INTO plugin_installations (
+         installation_id, record_kind, tenant_id, plugin_id, backend_kind, script_name,
          state, config_version, platform_concurrency_cap, platform_rate_per_minute,
          created_at, updated_at
        ) VALUES (
-         'installation-a', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
+         'installation-a', 'installation', 'tenant-a', 'plugin-a', 'dynamic_worker', 'plugin-a',
          'enabled', 1, 2, 30, 1, 1
-       );
-       ;`
+       );`
     );
     tenantDatabase.exec(
-      `INSERT INTO plugin_hook_outbox (
-         outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-         event_version, idempotency_key, payload_json, payload_class,
-         status, attempt_no, created_at, updated_at
+      `INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+         event_version, dedupe_key, payload_json, metadata_json,
+         status, attempt_count, created_at, updated_at
        ) VALUES (
-         'outbox-due', 'tenant-a', 'installation-a', 'notifier.send', 'account.created',
-         1, 'account/a#created',
+         'outbox-due', 'tenant-a', 'plugin_hook', 'notifier.send', 'installation-a', 'account.created',
+         1, 'installation-a:notifier.send:account/a#created',
          '{"tenantId":"tenant-a","accountId":"account-a","eventType":"account.created","eventVersion":1}',
-         'reference_v1', 'queued', 0, 699000, 699000
+         '{"idempotency_key":"account/a#created","payload_class":"reference_v1"}',
+         'queued', 0, 699000, 699000
        );
-       INSERT INTO plugin_hook_outbox (
-         outbox_id, tenant_id, plugin_installation_id, capability, event_type,
-         event_version, idempotency_key, payload_json, payload_class,
-         status, attempt_no, created_at, updated_at
+       INSERT INTO core_event_outbox (
+         id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
+         event_version, dedupe_key, payload_json, metadata_json,
+         status, attempt_count, completed_at, delete_after, created_at, updated_at
        ) VALUES (
-         'outbox-expired', 'tenant-a', 'installation-a', 'notifier.send', 'account.created',
-         1, 'account/old#created',
+         'outbox-expired', 'tenant-a', 'plugin_hook', 'notifier.send', 'installation-a', 'account.created',
+         1, 'installation-a:notifier.send:account/old#created',
          '{"tenantId":"tenant-a","accountId":"account-old","eventType":"account.created","eventVersion":1}',
-         'reference_v1', 'queued', 0, 50, 50
-       );
-       UPDATE plugin_hook_outbox
-          SET status = 'locked', attempt_no = 1, claim_owner = 'fixture',
-              claim_token = 'fixture-claim', lease_until = 91, updated_at = 90
-        WHERE outbox_id = 'outbox-expired';
-       UPDATE plugin_hook_outbox
-          SET status = 'succeeded', claim_owner = NULL, claim_token = NULL,
-              lease_until = NULL, succeeded_at = 100, delete_after = 604900,
-              updated_at = 100
-       WHERE outbox_id = 'outbox-expired';`
+         '{"idempotency_key":"account/old#created","payload_class":"reference_v1"}',
+         'succeeded', 1, 100, 604900, 50, 100
+       );`
     );
     tenantDatabase.exec(
       `INSERT INTO notification_delivery_intents (
@@ -354,14 +349,14 @@ describe('PluginRunnerScheduler integration', () => {
     expect(artifact.bucket.get).toHaveBeenCalledWith(artifact.codeObjectKey);
     expect(
       tenantDatabase
-        .prepare(`SELECT status, attempt_no FROM plugin_hook_outbox WHERE outbox_id = 'outbox-due'`)
+        .prepare(
+          `SELECT status, attempt_count AS attempt_no FROM core_event_outbox WHERE id = 'outbox-due'`
+        )
         .get()
     ).toEqual({ status: 'succeeded', attempt_no: 1 });
     expect(
       tenantDatabase
-        .prepare(
-          `SELECT COUNT(*) AS count FROM plugin_hook_outbox WHERE outbox_id = 'outbox-expired'`
-        )
+        .prepare(`SELECT COUNT(*) AS count FROM core_event_outbox WHERE id = 'outbox-expired'`)
         .get()
     ).toEqual({ count: 0 });
     expect(
@@ -383,22 +378,28 @@ describe('PluginRunnerScheduler integration', () => {
     expect(
       runnerDatabase
         .prepare(
-          `SELECT next_due_at, last_scan_at, scheduler_error_code
-             FROM plugin_runner_shard_cursors WHERE tenant_shard_id = 'shard-a'`
+          `SELECT next_due_at, last_completed_at AS last_scan_at, last_error_code AS scheduler_error_code
+             FROM plugin_coordination_state
+            WHERE scope_id = '__runner__' AND namespace = 'shard_cursor' AND state_key = 'shard-a'`
         )
         .get()
     ).toEqual({ next_due_at: 700100, last_scan_at: 700000, scheduler_error_code: null });
     expect(
       runnerDatabase
         .prepare(
-          `SELECT used_count FROM plugin_runner_rate_limit_buckets
-            WHERE installation_id = 'installation-a' AND tenant_id = 'tenant-a'
-              AND capability = 'notifier.send' AND destination_host = ''`
+          `SELECT used_count FROM plugin_runtime_limits
+            WHERE limit_kind = 'rate_bucket'
+              AND scope_id = 'installation-a' AND tenant_id = 'tenant-a'
+              AND capability = 'notifier.send' AND destination_host = '' AND limit_id = ''`
         )
         .get()
     ).toEqual({ used_count: 1 });
     expect(
-      runnerDatabase.prepare(`SELECT COUNT(*) AS count FROM plugin_runner_dispatch_leases`).get()
+      runnerDatabase
+        .prepare(
+          `SELECT COUNT(*) AS count FROM plugin_runtime_limits WHERE limit_kind = 'dispatch_lease'`
+        )
+        .get()
     ).toEqual({ count: 0 });
   });
 
@@ -532,7 +533,8 @@ describe('PluginRunnerScheduler integration', () => {
       calls: pluginFetch.mock.calls.length,
       outbox: tenantDatabase
         .prepare(
-          `SELECT status, attempt_no, last_error_code FROM plugin_hook_outbox WHERE outbox_id = 'outbox-immediate'`
+          `SELECT status, attempt_count AS attempt_no, last_error_code
+             FROM core_event_outbox WHERE id = 'outbox-immediate'`
         )
         .get(),
       intent: tenantDatabase
@@ -576,7 +578,7 @@ describe('PluginRunnerScheduler integration', () => {
     expect(
       tenantDatabase
         .prepare(
-          `SELECT status, attempt_no FROM plugin_hook_outbox WHERE outbox_id = 'outbox-immediate'`
+          `SELECT status, attempt_count AS attempt_no FROM core_event_outbox WHERE id = 'outbox-immediate'`
         )
         .get()
     ).toEqual({ status: 'succeeded', attempt_no: 1 });
