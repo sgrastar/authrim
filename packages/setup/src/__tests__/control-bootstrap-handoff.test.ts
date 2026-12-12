@@ -323,6 +323,20 @@ describe('initial Control topology handoff registration', () => {
       default_capacity: 1,
       migrations: 4,
     });
+    // Control's bootstrap handoff verifier waits for a ready shard only while its capacity is
+    // uninitialised; a ready shard with initialised capacity blocks the handoff for good. Control
+    // initialises the capacity itself when the binding reconciliation turns the shard active.
+    expect(
+      db
+        .prepare(
+          `SELECT status, capacity_initialized, allocation_status, COUNT(*) AS shards
+             FROM control_tenant_shards
+            GROUP BY status, capacity_initialized, allocation_status`
+        )
+        .all()
+    ).toEqual([
+      { status: 'ready', capacity_initialized: 0, allocation_status: 'closed', shards: 3 },
+    ]);
     expect(
       db
         .prepare(

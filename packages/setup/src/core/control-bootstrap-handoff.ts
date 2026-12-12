@@ -446,6 +446,9 @@ function resourceSql(
        ON CONFLICT(environment_id, virtual_bucket) DO NOTHING;`
     );
   } else {
+    // Capacity stays uninitialised and closed here: Control initialises it when the binding
+    // reconciliation turns the shard active. The bootstrap handoff verifier waits for a ready
+    // shard only while its capacity is uninitialised, and blocks the handoff otherwise.
     statements.push(
       `INSERT INTO control_tenant_shards (
          shard_id, environment_id, data_role, isolation_mode, owner_tenant_id,
@@ -459,7 +462,7 @@ function resourceSql(
          ${sqlString(isolationMode)}, ${tenantExclusive ? sqlString(tenantId) : 'NULL'},
          'builtin:residency:default', 'default', 1, ${sqlString(plan.logicalShardId)},
          ${sqlString(plan.binding)}, ${sqlString(plan.desiredResourceId)}, 'ready',
-         'disabled', 'disabled', 1, 100000, 0, 'healthy', 'open', ${now},
+         'disabled', 'disabled', 0, 100000, 0, 'healthy', 'closed', NULL,
          ${now}, ${now}
        )
        ON CONFLICT(shard_id) DO NOTHING;`,
