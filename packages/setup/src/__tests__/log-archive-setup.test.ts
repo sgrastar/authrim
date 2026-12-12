@@ -73,7 +73,7 @@ function fixture(mode: 'pipeline' | 'scheduled') {
   const loseResponse = new Set<string>();
   const staleEntries: {
     namespaces?: Array<{ name: string[]; createdAt: string }>;
-    tables?: Record<string, Array<{ name: string; createdAt: string; updatedAt: string }>>;
+    tables?: Record<string, Array<{ name: string; createdAt: string; updatedAt?: string }>>;
   } = {};
   const credential: { status: 'absent' | 'present'; token?: string } = { status: 'absent' };
   const permissionGroups = [
@@ -1128,6 +1128,8 @@ describe('log archive setup contract', () => {
           createdAt: '2026-10-31T11:59:20.254561+00:00',
           updatedAt: '2026-10-31T16:41:58.433576+00:00',
         },
+        // Nothing was committed to this one since its creation: Cloudflare sends no update time.
+        { name: 'cold_v1_old', createdAt: '2026-10-31T11:59:21.828195+00:00' },
       ],
     };
     await expect(provisionLogArchive(f.options)).resolves.toMatchObject({
@@ -1159,6 +1161,16 @@ describe('log archive setup contract', () => {
           authrim: [
             { name: 't', createdAt: '2026-10-31T00:00:00Z', updatedAt: '2026-11-08T02:00:00Z' },
           ],
+        };
+      },
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+        f.staleEntries.tables = { authrim: [{ name: 't', createdAt: '2026-11-08T02:00:00Z' }] };
+      },
+      (f) => {
+        f.staleEntries.namespaces = [{ name: ['authrim'], createdAt: '2026-10-31T00:00:00Z' }];
+        f.staleEntries.tables = {
+          authrim: [{ name: 't', createdAt: '2026-10-31T00:00:00Z', updatedAt: '0' }],
         };
       },
       (f) => {
