@@ -14,12 +14,14 @@ import { fileURLToPath } from 'node:url';
 import { createApiRoutes, generateSessionToken, getSessionToken } from './api.js';
 import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
 import { ensureCfSession, releaseCfSession, retainCfSession } from '../core/cf-session.js';
+import { cfUnavailableGuidance } from '../core/cf-unavailable-guidance.js';
 import { getHtmlTemplate } from './ui.js';
 import {
   initI18n,
   detectBrowserLocale,
   getTranslationsForWeb,
   getAvailableLocales,
+  getLocale,
   loadTranslations,
   t,
   type Locale,
@@ -268,7 +270,10 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       if (message !== lastCfSessionError) {
-        console.warn(chalk.yellow(`Cloudflare sign-in (cf) failed: ${message}`));
+        const guidance = cfUnavailableGuidance({ error, locale: getLocale() });
+        console.warn(
+          chalk.yellow(guidance ? `\n${guidance}\n` : `Cloudflare sign-in (cf) failed: ${message}`)
+        );
         lastCfSessionError = message;
       }
       if (!isServedWithoutCloudflareSession(c.req.method, c.req.path)) {

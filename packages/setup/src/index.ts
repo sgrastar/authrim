@@ -49,7 +49,7 @@ import {
   resolveLoginUiExecutionOrigin,
 } from './core/url-config.js';
 import { formatFatalError } from './core/fatal-error.js';
-import { detectSystemLocale, initI18n } from './i18n/index.js';
+import { detectSystemLocale, getLocale, initI18n } from './i18n/index.js';
 
 // Read version from package.json
 const require = createRequire(import.meta.url);
@@ -1148,8 +1148,14 @@ program.hook('preAction', async (_program, actionCommand) => {
   try {
     await ensureCfSession();
   } catch (error) {
-    const message = error instanceof CfSessionError ? error.message : String(error);
-    console.error(`Cloudflare sign-in (cf) failed: ${message}`);
+    const { cfUnavailableGuidance } = await import('./core/cf-unavailable-guidance.js');
+    const guidance = cfUnavailableGuidance({ error, locale: getLocale() });
+    if (guidance) {
+      console.error(`\n${guidance}\n`);
+    } else {
+      const message = error instanceof CfSessionError ? error.message : String(error);
+      console.error(`Cloudflare sign-in (cf) failed: ${message}`);
+    }
     process.exit(1);
   }
 });
