@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const execaMock = vi.hoisted(() => vi.fn());
 vi.mock('execa', () => ({ execa: execaMock }));
 const prepareLogArchiveDeletionMock = vi.hoisted(() => vi.fn());
+const prepareOwnedCatalogDeletionMock = vi.hoisted(() => vi.fn());
 vi.mock('../core/log-archive.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../core/log-archive.js')>()),
   prepareLogArchiveDeletion: prepareLogArchiveDeletionMock,
+  prepareOwnedCatalogDeletion: prepareOwnedCatalogDeletionMock,
 }));
 import {
   deleteEnvironment,
@@ -144,6 +146,7 @@ describe('R2 deletion ownership adoption', () => {
     workers = [];
     queues = [];
     prepareLogArchiveDeletionMock.mockReset().mockResolvedValue(async () => {});
+    prepareOwnedCatalogDeletionMock.mockReset().mockResolvedValue(async () => {});
     mutations = [];
     prefixReads = [];
     buckets = [candidate.name];
@@ -163,7 +166,8 @@ describe('R2 deletion ownership adoption', () => {
           mutations.push(`${init.method} ${path}`);
           if (
             path.endsWith('/r2/buckets/' + candidate.name) ||
-            path.endsWith('/r2/buckets/test-log-archive')
+            path.endsWith('/r2/buckets/test-log-archive') ||
+            path.endsWith('/r2/buckets/test-log-archive-cold')
           )
             buckets = [];
           if (path.endsWith('/d1/database/core-id')) d1 = [];
@@ -506,6 +510,95 @@ describe('R2 deletion ownership adoption', () => {
       'archive-delete',
     ]);
     expect(result.deleted.r2).toEqual(['test-log-archive']);
+  });
+
+  it('deletes the cold archive Catalog by its recorded identity before its bucket', async () => {
+    buckets = ['test-log-archive-cold'];
+    payload.bucketName = 'test-log-archive-cold';
+    payload.binding = 'LOG_ARCHIVE_COLD';
+    const coldLock = { bucketName: 'test-log-archive-cold' } as NonNullable<
+      DeleteOptions['knownLogArchiveColdResource']
+    >;
+    const events: string[] = [];
+    prepareOwnedCatalogDeletionMock.mockImplementation(async (lock: unknown) => {
+      expect(lock).toBe(coldLock);
+      events.push('cold-preflight');
+      expect(mutations).toEqual([]);
+      return async () => {
+        expect(mutations).toEqual([]);
+        events.push('cold-delete');
+      };
+    });
+    const result = await deleteEnvironment({
+      ...options(),
+      adoptR2Ownership: true,
+      knownLogArchiveColdResource: coldLock,
+      onR2OwnershipAdoption: async () => {
+        events.push('confirm');
+        return true;
+      },
+      onR2OwnershipAdoptionPersist: async () => {
+        events.push('save');
+      },
+    });
+    expect(result.errors).toEqual([]);
+    expect(result.success).toBe(true);
+    expect(events).toEqual(['cold-preflight', 'confirm', 'save', 'cold-preflight', 'cold-delete']);
+    expect(result.deleted.r2).toEqual(['test-log-archive-cold']);
+    expect(prepareLogArchiveDeletionMock).not.toHaveBeenCalled();
+  });
+
+  it('still deletes the cold archive Catalog when its bucket is already gone', async () => {
+    buckets = [];
+    const coldDelete = vi.fn(async () => {});
+    prepareOwnedCatalogDeletionMock.mockResolvedValue(coldDelete);
+    const result = await deleteEnvironment({
+      ...options(),
+      knownLogArchiveColdResource: { bucketName: 'test-log-archive-cold' } as NonNullable<
+        DeleteOptions['knownLogArchiveColdResource']
+      >,
+    });
+    expect(result.errors).toEqual([]);
+    expect(coldDelete).toHaveBeenCalledTimes(1);
+    expect(prepareOwnedCatalogDeletionMock.mock.calls[0][2]).toEqual({ bucketExists: false });
+  });
+
+  it('refuses a cold archive lock that names another environment', async () => {
+    buckets = [];
+    const result = await deleteEnvironment({
+      ...options(),
+      knownLogArchiveColdResource: { bucketName: 'prod-log-archive-cold' } as NonNullable<
+        DeleteOptions['knownLogArchiveColdResource']
+      >,
+    });
+    expect(result.success).toBe(false);
+    expect(result.errors.join('\n')).toContain(
+      'log_archive_deletion_cold_bucket_not_of_this_environment'
+    );
+    expect(prepareOwnedCatalogDeletionMock).not.toHaveBeenCalled();
+    expect(mutations).toEqual([]);
+  });
+
+  it('deletes nothing when the cold archive Catalog is not the recorded one', async () => {
+    buckets = ['test-log-archive-cold'];
+    payload.bucketName = 'test-log-archive-cold';
+    payload.binding = 'LOG_ARCHIVE_COLD';
+    prepareOwnedCatalogDeletionMock.mockRejectedValue(
+      new Error('log_archive_deletion_ownership_mismatch')
+    );
+    const result = await deleteEnvironment({
+      ...options(),
+      knownLogArchiveColdResource: { bucketName: 'test-log-archive-cold' } as NonNullable<
+        DeleteOptions['knownLogArchiveColdResource']
+      >,
+      knownR2Resources: [
+        { ...candidate, name: 'test-log-archive-cold', binding: 'LOG_ARCHIVE_COLD' },
+      ],
+    });
+    expect(result.success).toBe(false);
+    expect(result.errors.join('\n')).toContain('Cold log archive ownership preflight failed');
+    expect(mutations).toEqual([]);
+    expect(result.deleted.r2).toEqual([]);
   });
 
   it('compares an empty rediscovery before any mutation when the caller confirmed candidates', async () => {

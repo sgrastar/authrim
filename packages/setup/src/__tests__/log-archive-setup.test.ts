@@ -21,6 +21,7 @@ import {
   planLogArchive,
   preflightLogArchive,
   prepareLogArchiveDeletion,
+  prepareOwnedCatalogDeletion,
   provisionLogArchive,
 } from '../core/log-archive.js';
 import {
@@ -51,6 +52,7 @@ const tokenWrite = 'fake-write-token';
 const tokenSink = 'fake-sink-token';
 const writeTokenId = 'f'.repeat(32);
 const directories: string[] = [];
+const live = { bucketExists: true };
 
 beforeEach(() => {
   implemented.length = 0;
@@ -578,6 +580,91 @@ describe('log archive setup contract', () => {
     await expect(
       (await prepareLogArchiveDeletion(result, f.options.api))()
     ).resolves.toBeUndefined();
+  });
+
+  it('deletes a recorded Catalog that has no Pipeline resources, and only that one', async () => {
+    implemented.push('scheduled');
+    const f = fixture('scheduled');
+    const bucketName = f.archive.bucketName;
+    const catalogPath = `basin-catalog/${bucketName}`;
+    const lock = { accountId, bucketName, catalog: { id: 'cold-id', name: 'cold-name' } };
+    f.remote.set(catalogPath, { id: 'foreign', name: 'cold-name', status: 'active' });
+    await expect(prepareOwnedCatalogDeletion(lock, f.options.api, live)).rejects.toThrow(
+      'log_archive_deletion_ownership_mismatch'
+    );
+    await expect(
+      prepareOwnedCatalogDeletion({ ...lock, accountId: 'b'.repeat(32) }, f.options.api, live)
+    ).rejects.toThrow('log_archive_deletion_account_mismatch');
+    expect(f.calls.some((call) => call.method === 'POST')).toBe(false);
+
+    f.remote.set(catalogPath, { id: 'cold-id', name: 'cold-name', status: 'active' });
+    await (
+      await prepareOwnedCatalogDeletion(lock, f.options.api, live)
+    )();
+    expect(f.calls.filter((call) => call.method === 'POST').map((call) => call.path)).toEqual([
+      `${catalogPath}/disable`,
+      `${catalogPath}/delete?force=true`,
+    ]);
+    // Already gone: nothing to do, and not an error.
+    const before = f.calls.filter((call) => call.method === 'POST').length;
+    await expect(
+      (await prepareOwnedCatalogDeletion(lock, f.options.api, live))()
+    ).resolves.toBeUndefined();
+    expect(f.calls.filter((call) => call.method === 'POST')).toHaveLength(before);
+  });
+
+  it('does not take a disabled Catalog for a deleted one', async () => {
+    implemented.push('scheduled');
+    const posts = (f: ReturnType<typeof fixture>, catalogPath: string) =>
+      f.calls
+        .filter((call) => call.method === 'POST')
+        .map((call) => call.path.slice(catalogPath.length));
+
+    // Disabled by an earlier run whose delete failed: Cloudflare answers 40402 and names nothing.
+    const f = fixture('scheduled');
+    const bucketName = f.archive.bucketName;
+    const catalogPath = `basin-catalog/${bucketName}`;
+    const lock = { accountId, bucketName, catalog: { id: 'cold-id', name: 'cold-name' } };
+    f.remote.set(catalogPath, { id: 'cold-id', name: 'cold-name', status: 'inactive' });
+    const action = await prepareOwnedCatalogDeletion(lock, f.options.api, live);
+    expect(posts(f, catalogPath)).toEqual([]);
+    await action();
+    expect(posts(f, catalogPath)).toEqual(['/enable', '/disable', '/delete?force=true']);
+    expect(f.remote.has(catalogPath)).toBe(false);
+
+    // A disabled Catalog that turns out not to be the recorded one is put back disabled.
+    const other = fixture('scheduled');
+    other.remote.set(catalogPath, { id: 'foreign', name: 'cold-name', status: 'inactive' });
+    await expect(
+      (await prepareOwnedCatalogDeletion(lock, other.options.api, live))()
+    ).rejects.toThrow('log_archive_deletion_ownership_mismatch');
+    expect(posts(other, catalogPath)).toEqual(['/enable', '/disable']);
+    expect(other.remote.get(catalogPath)).toMatchObject({ id: 'foreign', status: 'inactive' });
+
+    // The enable's answer is lost: the Catalog is disabled again whatever happened to it.
+    const lost = fixture('scheduled');
+    lost.remote.set(catalogPath, { id: 'foreign', name: 'cold-name', status: 'inactive' });
+    lost.overrides.set(`${catalogPath}/enable`, { status: 500 });
+    await expect(
+      (await prepareOwnedCatalogDeletion(lock, lost.options.api, live))()
+    ).rejects.toThrow();
+    expect(posts(lost, catalogPath)).toEqual(['/enable', '/disable']);
+
+    // Without its bucket a disabled Catalog cannot be enabled to be identified: said up front.
+    const gone = fixture('scheduled');
+    gone.remote.set(catalogPath, { id: 'cold-id', name: 'cold-name', status: 'inactive' });
+    await expect(
+      prepareOwnedCatalogDeletion(lock, gone.options.api, { bucketExists: false })
+    ).rejects.toThrow('log_archive_disabled_catalog_without_bucket_delete_it_manually');
+    expect(posts(gone, catalogPath)).toEqual([]);
+
+    // The delete was accepted but the Catalog is still there, disabled: not confirmed.
+    const stuck = fixture('scheduled');
+    stuck.remote.set(catalogPath, { id: 'cold-id', name: 'cold-name', status: 'active' });
+    stuck.overrides.set(`${catalogPath}/delete?force=true`, { result: null });
+    await expect(
+      (await prepareOwnedCatalogDeletion(lock, stuck.options.api, live))()
+    ).rejects.toThrow('log_archive_catalog_deletion_visibility_unconfirmed');
   });
 
   it('does not judge the plan beforehand, and refuses insufficient credential permissions without resource mutations', async () => {
