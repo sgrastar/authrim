@@ -6,7 +6,8 @@ import { EVIDENCE_TENANT, EVIDENCE_USER, type EvidenceDb } from './helpers/evide
 
 async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<EvidenceDb> {
   const { readCurrentStreamSql } = await import('../../../../../test/helpers/migration-source.mjs');
-  const { DatabaseSync } = (await import('node:sqlite' as string)) as {
+  const sqliteModule = 'node:sqlite';
+  const { DatabaseSync } = (await import(sqliteModule)) as {
     DatabaseSync: new (path: string) => EvidenceDb['db'];
   };
   const db = new DatabaseSync(':memory:');
@@ -195,13 +196,20 @@ async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<Evidenc
   };
 }
 
-const mocks = vi.hoisted(() => ({
-  adapter: null as unknown,
-  adapterError: null as Error | null,
-  getAdapter: vi.fn(),
-  settings: {} as Record<string, unknown>,
-  settingsError: null as Error | null,
-  loadSettings: vi.fn(),
+const mocks: {
+  adapter: unknown;
+  adapterError: Error | null;
+  getAdapter: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>>;
+  settings: Record<string, unknown>;
+  settingsError: Error | null;
+  loadSettings: ReturnType<typeof vi.fn<(...args: unknown[]) => Promise<unknown>>>;
+} = vi.hoisted(() => ({
+  adapter: null,
+  adapterError: null,
+  getAdapter: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
+  settings: {},
+  settingsError: null,
+  loadSettings: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {

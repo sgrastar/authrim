@@ -48,14 +48,15 @@ function createMockCoreDb(
 ) {
   return {
     prepare: vi.fn((sql: string) => ({
-      bind: vi.fn((...args: any[]) => ({
+      bind: vi.fn((...args: unknown[]) => ({
         all: vi.fn(async () => {
           if (sql.includes('FROM custom_claim_schemas')) {
             return { results: state.schemas };
           }
 
           if (sql.includes('FROM user_custom_fields')) {
-            const [_tenantId, userId, ...fieldNames] = args;
+            const [_tenantId, userIdArg, ...fieldNames] = args;
+            const userId = String(userIdArg);
             const values = state.userCustomFields.get(userId) || {};
             const results = Object.entries(values)
               .filter(([fieldName]) => fieldNames.length === 0 || fieldNames.includes(fieldName))
@@ -67,13 +68,15 @@ function createMockCoreDb(
         }),
         first: vi.fn(async () => {
           if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
-            const [_tenantId, userId] = args;
+            const [_tenantId, userIdArg] = args;
+            const userId = String(userIdArg);
             return {
               custom_fields_json: JSON.stringify(state.userCustomFields.get(userId) || {}),
             };
           }
           if (sql.includes('FROM identity_accounts account')) {
-            const [userId] = args;
+            const [userIdArg] = args;
+            const userId = String(userIdArg);
             return {
               id: `account-${userId}`,
               lifecycle_state: state.lifecycleStates.get(userId) ?? null,
@@ -91,7 +94,10 @@ function createMockCoreDb(
             operations?.push('d1');
             const [lifecycleState, _updatedAt, accountId] = args;
             const userId = String(accountId).replace(/^account-/, '');
-            state.lifecycleStates.set(userId, lifecycleState);
+            state.lifecycleStates.set(
+              userId,
+              typeof lifecycleState === 'string' ? lifecycleState : null
+            );
             return { success: true, meta: { changes: 1 } };
           }
 

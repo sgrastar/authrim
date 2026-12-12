@@ -637,7 +637,7 @@ async function finishFederationRefreshJob(
   now: number
 ): Promise<void> {
   const verificationMarker =
-    cursor.verificationStatus !== undefined && cursor.verificationStatus !== null
+    typeof cursor.verificationStatus === 'string' || typeof cursor.verificationStatus === 'number'
       ? String(cursor.verificationStatus)
       : null;
   await admin.execute(

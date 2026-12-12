@@ -245,7 +245,7 @@ describe('consent approval record', () => {
   function consentInsertArgs(db: ReturnType<typeof createConsentDB>) {
     const calls = (db._statement.bind as unknown as { mock: { calls: unknown[][] } }).mock.calls;
     return calls.find(
-      (args) => args.length > 15 && args[1] === 'user-123' && args[2] === 'test-client'
+      (args) => args.length > 15 && args[2] === 'user-123' && args[3] === 'test-client'
     );
   }
 
@@ -258,14 +258,14 @@ describe('consent approval record', () => {
     );
     expect(res.status).toBe(200);
     const args = consentInsertArgs(db);
-    expect(args?.[5]).toBe(1_800_000_000_000);
-    expect(args?.[6]).toBe(1_800_000_000_000 + 30 * 24 * 60 * 60 * 1000);
+    expect(args?.[6]).toBe(1_800_000_000_000);
+    expect(args?.[7]).toBe(1_800_000_000_000 + 30 * 24 * 60 * 60 * 1000);
   });
 
   it('sets no expiry when expiration is on without a lifetime', async () => {
     const db = createConsentDB();
     await post({ approved: true }, { db, env: { CONSENT_EXPIRATION_ENABLED: 'true' } });
-    expect(consentInsertArgs(db)?.[6]).toBeNull();
+    expect(consentInsertArgs(db)?.[7]).toBeNull();
   });
 
   it('answers server_error for an unexpected failure', async () => {

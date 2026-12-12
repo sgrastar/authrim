@@ -1,7 +1,4 @@
-import {
-  readMigrationSource,
-  listMigrationSourceFiles,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -14,7 +11,6 @@ import type { DsqlIdentitySchemaDatabase, DsqlIdentitySchemaProgress } from './i
 
 const schema = `authrim_dsql_configuration_${'a'.repeat(32)}`;
 const root = resolve(import.meta.dirname, '../../../..');
-const clean = (sql: string) => sql.replace(/\s+/gu, ' ').trim();
 
 describe('DSQL configuration schema contract', () => {
   it('preserves the consolidated PostgreSQL columns, checks, unique keys, foreign keys and indexes', () => {

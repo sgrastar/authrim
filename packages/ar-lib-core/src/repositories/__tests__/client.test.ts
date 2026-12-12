@@ -291,7 +291,7 @@ describe('ClientRepository client profile contracts', () => {
       page: 0,
       limit: 1000,
       search: '100%_\\',
-      sortBy: 'client_name; DROP TABLE oauth_clients' as never,
+      sortBy: 'client_name; DROP TABLE oauth_clients',
       sortOrder: 'invalid' as never,
     });
     expect(result).toMatchObject({ page: 1, limit: 100, hasPrev: false });

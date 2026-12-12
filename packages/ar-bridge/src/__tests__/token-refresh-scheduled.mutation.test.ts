@@ -203,7 +203,9 @@ describe('scheduled refresh', () => {
     expect(m.listTenants).toHaveBeenCalledWith(env, { limit: 100, afterTenantId: undefined });
     expect(out.cursorBefore).toBeNull();
     const startParams = callArg(m.adminExecute, 0, 1) as unknown[];
-    expect(JSON.parse(String(startParams[5])).cursorBefore).toBeNull();
+    expect(
+      (JSON.parse(String(startParams[5])) as { cursorBefore: unknown }).cursorBefore
+    ).toBeNull();
   });
 
   it('wraps to the first tenants when the cursor passed the last one', async () => {

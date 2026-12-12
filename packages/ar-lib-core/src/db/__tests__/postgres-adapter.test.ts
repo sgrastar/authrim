@@ -332,7 +332,9 @@ describe('createPostgresSafeInt8TypeParsers & D1 non-retrying batch', () => {
     );
 
     // Process-wide pgTypes must remain untouched (still returns strings by default).
-    expect(pgTypes.getTypeParser(POSTGRES_INT8_OID, 'text')('0')).toBe('0');
+    expect(
+      (pgTypes.getTypeParser(POSTGRES_INT8_OID, 'text') as (value: string) => unknown)('0')
+    ).toBe('0');
     // NUMERIC (OID 1700) remains untouched; callers cast SUM to BIGINT in SQL.
     expect(parsers.getTypeParser(1700, 'text')('12345')).toBe('12345');
     expect(sqlSumBigInt('bytes_written')).toBe('CAST(COALESCE(SUM(bytes_written), 0) AS BIGINT)');

@@ -394,7 +394,7 @@ describe('replacement', () => {
         rewrite: (call, value) =>
           call.kind === 'first' && call.sql.includes('release.egress_allowed_hosts_json') && value
             ? {
-                ...(value as object),
+                ...value,
                 egress_allowed_hosts_json: JSON.stringify(
                   Array.from({ length: 101 }, (_, i) => ({
                     rule_id: `r${i}`,
@@ -451,7 +451,7 @@ describe('replacement', () => {
         rewrite: (call, value) =>
           call.kind === 'first' && call.sql.includes('release.credential_slots_json') && value
             ? {
-                ...(value as object),
+                ...value,
                 credential_slots_json: JSON.stringify(
                   Array.from({ length: 17 }, (_, i) => ({
                     config_key: `k${i}`,

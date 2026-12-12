@@ -20,17 +20,6 @@ interface SqliteDatabase {
 
 const MIGRATIONS = new URL('../../../../../../migrations/core/d1/', import.meta.url);
 
-/** What the migrations' portable tokens render to on SQLite (ar-lib-core migrations/sql-portability). */
-function renderForSqlite(sql: string): string {
-  return sql
-    .replaceAll(
-      '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
-      "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"
-    )
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-}
-
 const values = (params: unknown[] = []) =>
   params.map((value): SqlValue => (value === undefined ? null : (value as SqlValue)));
 
@@ -83,7 +72,8 @@ export interface EvidenceDb {
 }
 
 export async function createEvidenceDb(userId: string = EVIDENCE_USER): Promise<EvidenceDb> {
-  const { DatabaseSync } = (await import('node:sqlite' as string)) as {
+  const sqliteModule = 'node:sqlite';
+  const { DatabaseSync } = (await import(sqliteModule)) as {
     DatabaseSync: new (path: string) => SqliteDatabase;
   };
   const db = new DatabaseSync(':memory:');

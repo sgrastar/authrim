@@ -89,7 +89,7 @@ async function assertGlobalActivations(admin: DatabaseAdapter, setId: string) {
       !scope ||
       typeof scope !== 'object' ||
       Array.isArray(scope) ||
-      Object.keys(scope as Record<string, unknown>).length > 0
+      Object.keys(scope).length > 0
     ) {
       throw new Error('platform_mapping_scope_unavailable');
     }

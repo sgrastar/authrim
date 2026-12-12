@@ -646,9 +646,10 @@ describe('support operations admin router', () => {
     // The job is kept in DB_ADMIN, where the scheduled run claims it.
     expect(executedSql.some((sql) => sql.includes('INSERT INTO admin_jobs'))).toBe(false);
     expect(jobSql.some((sql) => sql.includes('INSERT INTO admin_jobs'))).toBe(true);
-    const jobConfig = mockAdminAdapter.execute.mock.calls.find((call) =>
+    const jobCall = mockAdminAdapter.execute.mock.calls.find((call) =>
       String(call[0]).includes('INSERT INTO admin_jobs')
-    )?.[1]?.[4] as string;
+    );
+    const jobConfig = (jobCall?.[1] as unknown[] | undefined)?.[4] as string;
     expect(JSON.parse(jobConfig)).toEqual(
       expect.objectContaining({
         snapshot_cutoff: expect.any(Number),
@@ -689,8 +690,8 @@ describe('support operations admin router', () => {
     expect(payload.blocked_reasons).toEqual([]);
     expect(payload.blocked_reasons_suppressed).toBe(true);
     const auditPayload = mockWriteAdminAuditLog.mock.calls.find(
-      (call) => call[1]?.action === 'support_ops.cohort.create'
-    )?.[1];
+      (call) => (call[1] as { action?: string } | undefined)?.action === 'support_ops.cohort.create'
+    )?.[1] as { metadata?: Record<string, unknown> } | undefined;
     expect(auditPayload?.metadata).toMatchObject({
       counts: {
         matched_count: null,
@@ -787,7 +788,7 @@ describe('support operations admin router', () => {
     mockAdapter.execute.mockResolvedValueOnce({ rowsAffected: 1 });
     mockAdminAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) =>
       sql.includes('SELECT id, approvals_json FROM approval_requests')
-        ? { id: String(params?.[0] ?? 'req-1'), approvals_json: '[]' }
+        ? { id: typeof params?.[0] === 'string' ? params[0] : 'req-1', approvals_json: '[]' }
         : null
     );
     mockAdminAdapter.execute.mockResolvedValue({ rowsAffected: 1 });
@@ -874,7 +875,7 @@ describe('support operations admin router', () => {
     mockAdapter.execute.mockResolvedValueOnce({ rowsAffected: 1 });
     mockAdminAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) =>
       sql.includes('SELECT id, approvals_json FROM approval_requests')
-        ? { id: String(params?.[0] ?? 'req-1'), approvals_json: '[]' }
+        ? { id: typeof params?.[0] === 'string' ? params[0] : 'req-1', approvals_json: '[]' }
         : null
     );
     mockAdminAdapter.execute.mockResolvedValue({ rowsAffected: 1 });
@@ -1326,7 +1327,7 @@ describe('support operations admin router', () => {
     mockAdapter.execute.mockResolvedValueOnce({ rowsAffected: 1 });
     mockAdminAdapter.queryOne.mockImplementation(async (sql: string, params?: unknown[]) =>
       sql.includes('SELECT id, approvals_json FROM approval_requests')
-        ? { id: String(params?.[0] ?? 'req-1'), approvals_json: '[]' }
+        ? { id: typeof params?.[0] === 'string' ? params[0] : 'req-1', approvals_json: '[]' }
         : null
     );
     mockAdminAdapter.execute.mockResolvedValue({ rowsAffected: 1 });
@@ -1409,7 +1410,7 @@ describe('support operations admin router', () => {
       String(call[0]).includes('SET targets_json = ?')
     );
     expect(targetsUpdate).toBeDefined();
-    expect(JSON.parse(String(targetsUpdate?.[1]?.[0]))).toEqual([
+    expect(JSON.parse(String((targetsUpdate?.[1] as unknown[] | undefined)?.[0]))).toEqual([
       { target_id: 'user-1', block_reason: null },
       { target_id: 'user-2', block_reason: null },
     ]);

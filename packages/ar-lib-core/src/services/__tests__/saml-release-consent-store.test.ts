@@ -4,7 +4,6 @@
  * moves on, its history in the same batch, and a withdrawal that ends it.
  */
 import { describe, expect, it } from 'vitest';
-import type { DatabaseAdapter } from '../../db/adapter';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   findSamlSpReleaseConsent,

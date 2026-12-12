@@ -342,7 +342,19 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
   const tenantAdmin = cookie();
   const platformAdmin = cookie(GLOBAL_SUPER_ADMIN);
 
-  const request = (
+  interface FacadeJson extends Record<string, unknown> {
+    id: string;
+    version_id: string;
+    content_version: string;
+    snapshot_id: string;
+    display_name: string;
+    content: { catalogVersionId?: string; rules: Array<Record<string, unknown>> };
+    sets: Array<Record<string, unknown>>;
+    references: { count?: number; items?: Array<Record<string, unknown>> };
+    activation: { deactivation_refusal?: Record<string, unknown> };
+  }
+
+  const request = async (
     who: string,
     method: string,
     path: string,
@@ -354,7 +366,8 @@ async function setup(options: { bindToAuthority?: boolean } = {}) {
     if (options.key !== null && method !== 'GET') {
       headers['Idempotency-Key'] = options.key ?? `facade-key-${sequence}`;
     }
-    return context.call(who, method, path, body, headers);
+    const res = await context.call(who, method, path, body, headers);
+    return { ...res, json: res.json as FacadeJson };
   };
   const machine = (permissions: string[], scope: 'all' | 'allow') => {
     sequence += 1;
@@ -661,7 +674,7 @@ describe('creating a set with its content', () => {
       created: true,
       display_name: 'Release email',
     });
-    const setId = created.json.id as string;
+    const setId = created.json.id;
     expect(t.activeVersions(setId)).toEqual([
       { version: created.json.version_id, scope: OIDC_SCOPE },
     ]);
@@ -686,7 +699,7 @@ describe('creating a set with its content', () => {
   it('is resolved to the tenant’s ID token and UserInfo, by the app and as the tenant default', async () => {
     const t = await setup();
     const created = await t.create();
-    const setId = created.id as string;
+    const setId = created.id;
     const core = sqliteAdapter(openCoreDatabase());
     const run = async (env: Record<string, unknown>, selector: unknown) => {
       const results = [];
@@ -1033,9 +1046,9 @@ describe('the headers of an answer', () => {
       );
 
     const read = await send('GET');
-    const readJson = (await read.json()) as Record<string, any>;
+    const readJson = await read.json<{ content_version: string }>();
     const saved = await send('PUT', { display_name: 'x', content: t.content() });
-    const savedJson = (await saved.json()) as Record<string, any>;
+    const savedJson = await saved.json<{ version_id: string }>();
 
     expect(read.headers.get('ETag')).toBe(`"${created.version_id}"`);
     expect(readJson.content_version).toBe(created.version_id);
@@ -1047,7 +1060,7 @@ describe('replacing the content of a set', () => {
   it('adds a version and switches the activation to it; the old version is kept, no longer in use', async () => {
     const t = await setup();
     const created = await t.create();
-    const setId = created.id as string;
+    const setId = created.id;
 
     const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${setId}`, {
       display_name: 'Release email and nickname',
@@ -1096,7 +1109,7 @@ describe('replacing the content of a set', () => {
   it('can be saved again at once, as many times as needed', async () => {
     const t = await setup();
     const created = await t.create();
-    let previous = created.version_id as string;
+    let previous = created.version_id;
     for (let round = 0; round < 3; round += 1) {
       const saved = await t.request(t.tenantAdmin, 'PUT', `${SETS}/${created.id}`, {
         display_name: `Round ${round}`,
@@ -1138,7 +1151,7 @@ describe('replacing the content of a set', () => {
         env: { DB_ADMIN: t.adapter, SETTINGS: { get: async () => null } } as never,
         tenantId: TENANT,
         clientId: 'client-a',
-        selector: { fieldMappingSetId: created.id } as never,
+        selector: { fieldMappingSetId: created.id },
         destinationSurface: 'id_token',
         claims: { sub: 'user-1' },
       })
@@ -1791,7 +1804,7 @@ describe('the release safety check', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, legacy.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.lowerProfile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, legacy.id, version.id);
     const compiled = await t.repository.compileFieldMappingVersion(TENANT, legacy.id, version.id, {
       catalogVersionId: t.catalogVersionId,
@@ -2754,7 +2767,7 @@ describe('a version that is put in use while it is being removed', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, set.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.profile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, set.id, version.id);
     const compiled = await t.repository.compileFieldMappingVersion(TENANT, set.id, version.id, {
       catalogVersionId: t.catalogVersionId,
@@ -2791,7 +2804,7 @@ describe('a version that is put in use while it is being removed', () => {
     const version = await t.repository.createFieldMappingVersion(TENANT, set.id, {
       versionLabel: 'v1',
       rules: [emailRule(t.profile)],
-    } as never);
+    });
     await t.repository.publishFieldMappingVersion(TENANT, set.id, version.id);
     await t.repository.compileFieldMappingVersion(TENANT, set.id, version.id, {
       catalogVersionId: t.catalogVersionId,

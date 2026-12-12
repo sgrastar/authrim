@@ -137,7 +137,9 @@ function send(
 }
 
 function destinationRow(overrides: Record<string, unknown> = {}) {
-  const provider = String(overrides.provider ?? 'r2') as DestinationProvider;
+  const provider = (
+    typeof overrides.provider === 'string' ? overrides.provider : 'r2'
+  ) as DestinationProvider;
   return {
     id: 'dest_1',
     scope_type: 'platform',
@@ -221,7 +223,7 @@ function mockStoredOverride(row: Record<string, unknown>) {
     sql.includes('FROM admin_destinations')
       ? [
           tenantDestinationRow({
-            id: String(row.destination_id ?? 'dest_tenant'),
+            id: typeof row.destination_id === 'string' ? row.destination_id : 'dest_tenant',
             version: Number(row.version ?? 2),
             overrides_json: JSON.stringify([row]),
           }),

@@ -356,7 +356,7 @@ describe('configuration', () => {
             call.kind === 'first' &&
             call.sql.includes("AND record_kind = 'plugin_policy' AND plugin_id = ?") &&
             value
-              ? { ...(value as object), egress_allowed_hosts_json: '[]' }
+              ? { ...value, egress_allowed_hosts_json: '[]' }
               : value,
         }).store.configure(resend())
       ).rejects.toThrow(REFLECTION);

@@ -203,7 +203,7 @@ describe('tenant placement migration capture triggers', () => {
       rows.map((row) => ({
         tenant_id: row.tenant_id,
         fencing_token: row.fencing_token,
-        payload: JSON.parse(row.payload_json),
+        payload: JSON.parse(row.payload_json) as Record<string, unknown>,
       }))
     ).toEqual([
       {

@@ -635,7 +635,10 @@ it('runs SQL import through scheduler slices and retries an uncertain write with
   expect(
     (await runTenantBackupScheduler(adapter(admin), handlers, context.signal, () => now)).failures
   ).toBe(1);
-  expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).rowsWritten).toBe(0);
+  expect(
+    (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { rowsWritten: number })
+      .rowsWritten
+  ).toBe(0);
   expect(target.prepare('SELECT count(*) AS n FROM tenants').get()?.n).toBe(1);
   now += 1001;
   expect(
@@ -648,12 +651,12 @@ it('runs SQL import through scheduler slices and retries an uncertain write with
   const complete = await store.get('a', 'import');
   expect(complete?.phase).toBe('advance_restore_dataset');
   expect(complete?.state).toBe('queued');
-  expect(JSON.parse(complete!.cursor_json!).rowsWritten).toBe(1);
+  expect((JSON.parse(complete!.cursor_json!) as { rowsWritten: number }).rowsWritten).toBe(1);
   expect(cursors).toEqual([null, 'row:1', null, 'row:1', null, 'row:1']);
   const verified = await store.get('a', 'import');
   expect(verified?.phase).toBe('advance_restore_dataset');
   expect(verified?.state).toBe('queued');
-  expect(JSON.parse(verified!.cursor_json!).rowsVerified).toBe(1);
+  expect((JSON.parse(verified!.cursor_json!) as { rowsVerified: number }).rowsVerified).toBe(1);
 
   expect(target.prepare('SELECT * FROM tenants').all()).toEqual([{ id: 'a', value: 'restored' }]);
 });
@@ -937,7 +940,9 @@ it('advances a materialized dataset when every authenticated source row is held'
     }
   );
   expect(result.phase).toBe('restore_other_stores');
-  expect(JSON.parse(result.cursor ?? '{}').completedRows).toEqual([0]);
+  expect((JSON.parse(result.cursor ?? '{}') as { completedRows: number[] }).completedRows).toEqual([
+    0,
+  ]);
 });
 
 it('pins and reapplies an installed row transform during write and verification', async () => {
@@ -948,7 +953,7 @@ it('pins and reapplies an installed row transform during write and verification'
       id: 'test-admin-map-v1',
       async transform(_context, rowJson) {
         transformed.push(rowJson);
-        const parsed = JSON.parse(rowJson);
+        const parsed = JSON.parse(rowJson) as Record<string, unknown>;
         parsed.value = ['text', 'mapped-target'];
         return JSON.stringify(parsed);
       },
@@ -1062,7 +1067,7 @@ it('writes transformed datasets for one physical target in a single execution ba
       id: 'test-parent-map-v1',
       async transform(_context, rowJson, mode) {
         transformModes.push(`parent:${mode}`);
-        const parsed = JSON.parse(rowJson);
+        const parsed = JSON.parse(rowJson) as Record<string, unknown>;
         parsed.value = ['text', 'mapped'];
         return JSON.stringify(parsed);
       },
@@ -1147,7 +1152,9 @@ it('writes transformed datasets for one physical target in a single execution ba
     }
   );
   expect(result.phase).toBe('restore_other_stores');
-  expect(JSON.parse(result.cursor ?? '{}').completedRows).toEqual([1, 1]);
+  expect((JSON.parse(result.cursor ?? '{}') as { completedRows: number[] }).completedRows).toEqual([
+    1, 1,
+  ]);
   expect(target.prepare('SELECT id,value FROM tenants').all()).toEqual([
     { id: 'a', value: 'mapped' },
   ]);
@@ -1241,8 +1248,8 @@ it('keeps dependency order while grouping ready datasets by physical target', as
   ]);
   await seal();
   const saved = await inventory.readPage(1);
-  const sequence = JSON.parse(saved[0].payload_json);
-  expect(sequence.jobs.map((job: { datasetId: string }) => job.datasetId)).toEqual([
+  const sequence = JSON.parse(saved[0].payload_json) as { jobs: Array<{ datasetId: string }> };
+  expect(sequence.jobs.map((job) => job.datasetId)).toEqual([
     'core.tenants',
     'core.second_on_a',
     'core.on_b',
@@ -1384,9 +1391,10 @@ it.each([false, true])(
       { id: 'child', tenant_id: 'a' },
     ]);
     expect(target.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-    expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).completedRows).toEqual([
-      1, 1,
-    ]);
+    expect(
+      (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { completedRows: number[] })
+        .completedRows
+    ).toEqual([1, 1]);
     let finalVerificationFailures = 0;
     for (let i = 0; i < 6; i++) {
       now++;
@@ -1519,7 +1527,7 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
   );
   await seal();
   const saved = (await inventory.readPage(1))[0];
-  expect(JSON.parse(saved.payload_json).jobs).toHaveLength(311);
+  expect((JSON.parse(saved.payload_json) as { jobs: unknown[] }).jobs).toHaveLength(311);
 
   const start = {
     ...context,
@@ -1550,7 +1558,9 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
   };
   const prepared = await runSqliteRestoreSequenceStep(start, input);
   expect(prepared.phase).toBe('start_sqlite_restore_sequence');
-  expect(JSON.parse(prepared.cursor ?? '{}').emptyPrepared).toBe(true);
+  expect((JSON.parse(prepared.cursor ?? '{}') as { emptyPrepared: boolean }).emptyPrepared).toBe(
+    true
+  );
   expect(
     target
       .prepare(
@@ -1567,7 +1577,9 @@ it('persists and bulk-confirms a complete 311-empty-dataset Phase 8 SQL sequence
     input
   );
   expect(completed.phase).toBe('restore_other_stores');
-  expect(JSON.parse(completed.cursor ?? '{}').completedRows).toEqual([]);
+  expect(
+    (JSON.parse(completed.cursor ?? '{}') as { completedRows: number[] }).completedRows
+  ).toEqual([]);
 });
 
 it('rejects missing and cyclic restore dependencies before persisting a sequence', async () => {
@@ -1702,9 +1714,10 @@ it('preserves completed input evidence during live restore cleanup after lease t
   const summaryRow = admin
     .prepare("SELECT validation_summary_json FROM tenant_backup_operations WHERE id='import'")
     .get() as { validation_summary_json: string };
-  expect(JSON.parse(summaryRow.validation_summary_json).finalized?.session_id).toBe(
-    'validated-input'
-  );
+  expect(
+    (JSON.parse(summaryRow.validation_summary_json) as { finalized?: { session_id?: string } })
+      .finalized?.session_id
+  ).toBe('validated-input');
 });
 
 it('splits rows whose transforms issue statements across transitions and resumes after a failure', async () => {
@@ -1733,7 +1746,7 @@ it('splits rows whose transforms issue statements across transitions and resumes
         async transform(_context, rowJson, mode) {
           transformed.push({ datasetId: id, mode });
           if (transformed.length === failOnCall) throw new Error('transient');
-          const parsed = JSON.parse(rowJson);
+          const parsed = JSON.parse(rowJson) as Record<string, unknown>;
           parsed.value = ['text', 'mapped'];
           return JSON.stringify(parsed);
         },
@@ -1871,9 +1884,10 @@ it('splits rows whose transforms issue statements across transitions and resumes
   expect(target.prepare('SELECT id,value FROM tenants').all()).toEqual([
     { id: 'a', value: 'restored' },
   ]);
-  expect(JSON.parse((await store.get('a', 'import'))!.cursor_json!).completedRows).toEqual([
-    1, 100, 100, 400,
-  ]);
+  expect(
+    (JSON.parse((await store.get('a', 'import'))!.cursor_json!) as { completedRows: number[] })
+      .completedRows
+  ).toEqual([1, 100, 100, 400]);
   // Every mapped row is written once more only where the failed page is retried.
   const writes = transformed.filter(({ mode }) => mode === 'write');
   expect(writes.filter(({ datasetId }) => datasetId === 'core.grants_c').length).toBe(400 + 50);
@@ -2212,7 +2226,7 @@ it('opens many restore targets over several start transitions and resumes where 
       expect(result.phase).toBe('start_sqlite_restore_sequence');
       cursor = result.cursor;
       progress.push(opened());
-      if (JSON.parse(cursor ?? '{}').emptyPrepared) break;
+      if ((JSON.parse(cursor ?? '{}') as { emptyPrepared?: boolean }).emptyPrepared) break;
     }
     // Each start transition opens at most what the budget allows, and the next one resumes.
     expect(progress).toEqual([perTransition, count]);

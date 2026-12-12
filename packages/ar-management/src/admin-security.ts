@@ -285,7 +285,7 @@ function encodeCursor(id: string, createdAt: number): string {
  */
 function decodeCursor(cursor: string): CursorData | null {
   try {
-    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
+    const decoded = Buffer.from(cursor, 'base64url').toString('utf8') as string;
     const parsed = JSON.parse(decoded) as Partial<CursorData>;
     if (parsed.id && typeof parsed.created_at === 'number') {
       return { id: parsed.id, created_at: parsed.created_at };
@@ -578,7 +578,7 @@ export async function adminSecurityAlertAcknowledgeHandler(c: Context<{ Bindings
       let existingMetadata: Record<string, unknown> = {};
       if (alert.metadata) {
         try {
-          const parsed = JSON.parse(alert.metadata);
+          const parsed: unknown = JSON.parse(alert.metadata);
           if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
             existingMetadata = parsed as Record<string, unknown>;
           }

@@ -42,7 +42,6 @@ const run = (ready = true) =>
     publisher: async () => publish,
     deletionReady: async () => ready,
   });
-let sequence = 0;
 function emitWebhook(input: {
   id?: string;
   tenantId?: string;
@@ -53,7 +52,6 @@ function emitWebhook(input: {
   changedField?: string | null;
   occurredAt?: number;
 }) {
-  sequence += 1;
   const stmt = buildCoreAccountWebhookOutboxInsert({
     id: input.id,
     tenantId: input.tenantId ?? 't',
@@ -112,7 +110,6 @@ function events() {
 }
 
 beforeEach(() => {
-  sequence = 0;
   db = new DatabaseSync(':memory:');
   for (const sql of readCurrentStreamSql(
     new URL(`../../../../migrations/core/d1/`, import.meta.url)

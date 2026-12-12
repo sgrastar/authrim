@@ -16,7 +16,7 @@ function createAdapter(overrides: Partial<DatabaseAdapter> = {}): DatabaseAdapte
     getType: vi.fn().mockReturnValue('mock'),
     close: vi.fn().mockResolvedValue(undefined),
     ...overrides,
-  } as DatabaseAdapter;
+  };
 }
 
 describe('logout device_secret revocation scope', () => {

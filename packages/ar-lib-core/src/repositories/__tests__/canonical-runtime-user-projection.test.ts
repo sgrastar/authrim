@@ -246,24 +246,6 @@ describe('CanonicalRuntimeUserProjectionRepository', () => {
         deleted_at: null,
         ...overrides,
       });
-      const profileEmail = {
-        id: 'profile-attribute-email',
-        tenant_id: 'tenant-a',
-        profile_id: 'profile-1',
-        catalog_entry_id: 'field.canonical.email',
-        value_type: 'string',
-        value_json: JSON.stringify('profile@example.test'),
-        value_storage_ref: null,
-        value_hash: null,
-        classification: 'internal',
-        purpose: 'profile',
-        is_primary: 0,
-        display_order: 9,
-        lifecycle_state: 'active',
-        created_at: 1_700_000_009,
-        updated_at: 1_700_000_009,
-        deleted_at: null,
-      };
 
       /** Contacts, and the profile's own email, that decide which value and flag a claim has. */
       const FIXTURES: Record<

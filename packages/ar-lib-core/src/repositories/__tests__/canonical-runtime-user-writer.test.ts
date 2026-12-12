@@ -118,7 +118,9 @@ describe('CanonicalRuntimeUserWriter', () => {
     });
     expect(
       JSON.parse(
-        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
+        typeof adapter.getById('identity_subjects', 'subject:user-1')?.profile_json === 'string'
+          ? (adapter.getById('identity_subjects', 'subject:user-1')?.profile_json as string)
+          : '{}'
       )
     ).toMatchObject({
       'field.canonical.name': {
@@ -256,7 +258,9 @@ describe('CanonicalRuntimeUserWriter', () => {
     });
     expect(
       JSON.parse(
-        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
+        typeof adapter.getById('identity_subjects', 'subject:user-1')?.profile_json === 'string'
+          ? (adapter.getById('identity_subjects', 'subject:user-1')?.profile_json as string)
+          : '{}'
       )
     ).toMatchObject({
       'field.custom.employee_number': 'E-002',
@@ -281,9 +285,10 @@ describe('CanonicalRuntimeUserWriter', () => {
       customAttributesJson: null,
     });
 
+    const syncedProfileRaw = adapter.getById('identity_subjects', 'subject:user-1')?.profile_json;
     const syncedProfile = JSON.parse(
-      String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
-    );
+      typeof syncedProfileRaw === 'string' ? syncedProfileRaw : '{}'
+    ) as Record<string, unknown>;
     expect(syncedProfile['field.canonical.custom_attributes']).toBeUndefined();
     expect(syncedProfile['field.canonical.address']).toBeUndefined();
     expect(piiAdapter.getById('account_pii_records', 'account:user-1')).toMatchObject({
@@ -319,7 +324,9 @@ describe('CanonicalRuntimeUserWriter', () => {
     ).resolves.toBe(true);
 
     const piiRow = piiAdapter.getById('account_pii_records', 'account:user-1')!;
-    const piiClaims = JSON.parse(String(piiRow.claims_json ?? '{}')) as Record<string, unknown>;
+    const piiClaims = JSON.parse(
+      typeof piiRow.claims_json === 'string' ? piiRow.claims_json : '{}'
+    ) as Record<string, unknown>;
     expect(piiClaims.given_name).toBe('Updated');
     expect(piiClaims.locale).toBe('en-US');
     // Fields the update does not name stay as they were.
@@ -329,7 +336,9 @@ describe('CanonicalRuntimeUserWriter', () => {
     expect(piiRow.lifecycle_state).toBe('active');
     expect(
       JSON.parse(
-        String(adapter.getById('identity_subjects', 'subject:user-1')?.profile_json ?? '{}')
+        typeof adapter.getById('identity_subjects', 'subject:user-1')?.profile_json === 'string'
+          ? (adapter.getById('identity_subjects', 'subject:user-1')?.profile_json as string)
+          : '{}'
       )
     ).toMatchObject({ 'field.custom.employee_number': 'E-001' });
     expect(adapter.getById('identity_accounts', 'account:user-1')).toEqual(account);

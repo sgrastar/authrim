@@ -289,12 +289,23 @@ describe('the text a consent step shows for a statement', () => {
         display_order: 0,
       },
     ]);
-    mocks.coreAdapter.query.mockImplementation(async (sql: string) =>
-      String(sql).includes('FROM consent_statement_localizations') ? rows : []
+    const localizationsJson = JSON.stringify(
+      Object.fromEntries(
+        (rows as Array<Record<string, unknown>>).map((entry) => [
+          String(entry.language),
+          {
+            title: entry.title,
+            description: entry.description,
+            document_url: entry.document_url,
+            inline_content: entry.inline_content,
+          },
+        ])
+      )
     );
     mocks.coreAdapter.queryOne
       .mockResolvedValueOnce(assignmentRow())
-      .mockResolvedValueOnce(versionRow(runtime));
+      .mockResolvedValueOnce(versionRow(runtime))
+      .mockResolvedValueOnce({ localizations_json: localizationsJson });
     const response = await loginRuntimeInteractionStartHandler(
       createContext({ body: { flow_kind: 'login', ...(locale ? { locale } : {}) } })
     );
@@ -302,8 +313,8 @@ describe('the text a consent step shows for a statement', () => {
     const step = (data.contract as FlowRuntimeContract).ui.steps[0];
     const policy = (step.content as { consent_policy: { items: Array<Record<string, unknown>> } })
       .consent_policy;
-    expect(mocks.coreAdapter.query).toHaveBeenCalledWith(
-      expect.stringContaining('FROM consent_statement_localizations'),
+    expect(mocks.coreAdapter.queryOne).toHaveBeenCalledWith(
+      expect.stringContaining('FROM consent_statement_versions'),
       ['tenant_test', 'st_terms_v2']
     );
     return policy.items[0];

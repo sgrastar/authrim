@@ -9,10 +9,7 @@
  * the clean-up of unfinished sign-ups all run, with its own lifecycle moves and outbox writes; only
  * the steps outside this database (Lookup, PII, sessions, tombstones) are stubbed.
  */
-import {
-  readCurrentStreamSql,
-  readMigrationSource,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   accountDirectoryRemovalOutboxId,
   CanonicalIdentityRepository,
@@ -23,7 +20,6 @@ import {
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 interface TestState {

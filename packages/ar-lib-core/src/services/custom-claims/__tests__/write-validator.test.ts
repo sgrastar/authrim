@@ -94,12 +94,16 @@ function createMockCoreDb(state: {
       return [];
     }),
     queryOne: vi.fn(async (sql: string, params?: unknown[]) => {
-      if (sql.includes('SELECT id, primary_subject_id, registration_state FROM identity_accounts'))
+      if (
+        sql.includes('SELECT id, primary_subject_id, registration_state FROM identity_accounts')
+      ) {
+        const userIdParam = typeof params?.[1] === 'string' ? params[1] : 'user-1';
         return {
-          id: `account:${String(params?.[1] ?? 'user-1')}`,
-          primary_subject_id: `subject:${String(params?.[1] ?? 'user-1')}`,
+          id: `account:${userIdParam}`,
+          primary_subject_id: `subject:${userIdParam}`,
           registration_state: 'registered',
         };
+      }
       if (sql.includes('SELECT registration_state FROM identity_accounts'))
         return { registration_state: 'registered' };
       if (sql.includes('SELECT custom_fields_json FROM identity_accounts')) {
@@ -202,7 +206,13 @@ function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<strin
         customAttrsJson,
       ] = params ?? [];
       const uid = String(userId);
-      state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
+      state.userCustomAttributes.set(
+        uid,
+        JSON.parse(typeof customAttrsJson === 'string' ? customAttrsJson : '{}') as Record<
+          string,
+          unknown
+        >
+      );
       versions.set(uid, 1);
       return { success: true, rowsAffected: 1 };
     }
@@ -222,7 +232,13 @@ function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<strin
         accountId,
       ] = params ?? [];
       const uid = String(accountId).replace(/^account:/, '');
-      state.userCustomAttributes.set(uid, JSON.parse(String(customAttrsJson ?? '{}')));
+      state.userCustomAttributes.set(
+        uid,
+        JSON.parse(typeof customAttrsJson === 'string' ? customAttrsJson : '{}') as Record<
+          string,
+          unknown
+        >
+      );
       versions.set(uid, Number(nextVersion));
       return { success: true, rowsAffected: 1 };
     }
@@ -261,7 +277,7 @@ function createMockPiiDb(state: { userCustomAttributes: Map<string, Record<strin
     }),
     execute,
     transaction: vi.fn(),
-    batch: vi.fn(async (statements) =>
+    batch: vi.fn(async (statements: Array<{ sql: string; params?: unknown[] }>) =>
       Promise.all(statements.map((statement) => execute(statement.sql, statement.params)))
     ),
     isHealthy: vi.fn(),

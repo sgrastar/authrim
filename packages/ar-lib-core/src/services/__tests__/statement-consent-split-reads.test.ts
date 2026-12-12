@@ -185,7 +185,7 @@ describe('statement consent reads across metadata and account databases', () => 
           if (sql.includes('user_consent_records')) throw new Error('account database down');
           return account.adapter.query(sql, params);
         },
-      } as DatabaseAdapter;
+      };
 
       await expect(
         getConsentItemsForScreen(
@@ -258,7 +258,7 @@ describe('statement consent reads across metadata and account databases', () => 
           if (sql.includes('user_consent_records')) throw new Error('must not be read');
           return [];
         },
-      } as DatabaseAdapter;
+      };
 
       await expect(
         getConsentItemsForScreen(

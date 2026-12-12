@@ -1279,7 +1279,7 @@ interface StoredLauncherFavorite {
 function parseLauncherFavoritesJson(raw: string | null | undefined): StoredLauncherFavorite[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     const seen = new Set<string>();
     const entries: StoredLauncherFavorite[] = [];

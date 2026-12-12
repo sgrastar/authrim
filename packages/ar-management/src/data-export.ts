@@ -1323,7 +1323,7 @@ export async function processPendingDataExportRequests(
       id: row.id,
       tenant_id: row.tenant_id,
       user_id: parsed.userId,
-      status: (row.status === 'processing' ? 'processing' : 'pending') as 'pending' | 'processing',
+      status: row.status === 'processing' ? 'processing' : 'pending',
       format: parsed.format,
       include_sections: JSON.stringify(parsed.includeSections),
       requested_at: row.created_at,

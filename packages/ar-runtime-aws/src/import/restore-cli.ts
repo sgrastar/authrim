@@ -75,9 +75,10 @@ export function resolveAwsOfflineRestorePlan(
     exactKeys(plan.core, ['connectionStringEnv', 'targetId', 'bindingRefs']);
     exactKeys(plan.pii, ['connectionStringEnv', 'targetId', 'bindingRefs']);
     exactKeys(plan.state, ['connectionStringEnv', 'initializeEmptySchema']);
+    const isArray = (value: unknown): boolean => Array.isArray(value);
     if (
       typeof plan.state.initializeEmptySchema !== 'boolean' ||
-      !Array.isArray(plan.awsLookupReadKeys as unknown) ||
+      !isArray(plan.awsLookupReadKeys) ||
       plan.awsLookupReadKeys.length < 1 ||
       plan.awsLookupReadKeys.length > 2
     )

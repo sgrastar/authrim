@@ -142,7 +142,7 @@ async function claim(
     try {
       const value = JSON.parse(candidate.raw_payload_json) as unknown;
       if (value && typeof value === 'object' && !Array.isArray(value)) {
-        parsedRaw = value as { issuer?: unknown; subject?: unknown };
+        parsedRaw = value;
       }
     } catch {
       parsedRaw = null;

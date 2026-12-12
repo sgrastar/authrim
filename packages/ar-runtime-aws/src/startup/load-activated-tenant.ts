@@ -122,8 +122,9 @@ async function databaseIdentity(connectionString: string): Promise<string> {
 }
 
 function bindings(refs: readonly string[], db: PostgresAdapter): Record<string, PostgresAdapter> {
+  const isArray = (value: unknown): boolean => Array.isArray(value);
   if (
-    !Array.isArray(refs as unknown) ||
+    !isArray(refs) ||
     refs.length === 0 ||
     new Set(refs).size !== refs.length ||
     refs.some((ref) => !ref || typeof ref !== 'string')

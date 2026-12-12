@@ -164,7 +164,9 @@ describe('shared protected last-login operation with native D1 effects', () => {
         return 'saved';
       })
     ).toBe('saved');
-    expect((await batch.mock.results[0].value)[0]).toMatchObject({
+    expect(
+      ((await batch.mock.results[0].value) as Array<{ success: boolean; rowsAffected: number }>)[0]
+    ).toMatchObject({
       success: true,
       rowsAffected: 1,
     });

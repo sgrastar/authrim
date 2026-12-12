@@ -25,7 +25,7 @@ const routeRows = () =>
 const entryRows = () =>
   routeRows().flatMap((route) =>
     (
-      JSON.parse(String(route.entries_json ?? '[]')) as Array<{
+      JSON.parse(typeof route.entries_json === 'string' ? route.entries_json : '[]') as Array<{
         priority: number;
         installation_id: string;
         created_at: number;

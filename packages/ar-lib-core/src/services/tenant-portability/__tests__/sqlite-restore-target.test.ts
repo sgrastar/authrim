@@ -832,7 +832,7 @@ it('refuses a parent-owned seed key whose parent belongs to another tenant', asy
           tenantColumn: 'tenant_id',
         },
       },
-    } as SqliteDatasetInspectionPolicy['schema'],
+    },
     parentDataset: { id: 'admin.field_catalog_owners', module: policy.dataset.module },
     restoreReplacesInstalledSeedRows: true,
   };

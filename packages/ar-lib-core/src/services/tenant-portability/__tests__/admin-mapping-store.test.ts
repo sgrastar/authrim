@@ -285,7 +285,9 @@ describe('tenant backup Admin mappings', () => {
     const mappingRow = db
       .prepare("SELECT admin_mapping_json FROM tenant_backup_operations WHERE id='operation-a'")
       .get() as { admin_mapping_json: string };
-    expect(JSON.parse(mappingRow.admin_mapping_json).mappings).toEqual({});
+    expect(
+      (JSON.parse(mappingRow.admin_mapping_json) as { mappings: Record<string, unknown> }).mappings
+    ).toEqual({});
     await expect(store.assertApproved('tenant-a', 'operation-a')).resolves.toBeUndefined();
   });
 

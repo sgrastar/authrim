@@ -193,7 +193,7 @@ describe('installation resolution', () => {
           rewrite: (call, value) =>
             call.kind === 'first' && call.sql.includes('plugin_egress_json') && value
               ? {
-                  ...(value as object),
+                  ...value,
                   plugin_egress_json: JSON.stringify(
                     Array.from({ length: 101 }, (_, i) => ({
                       rule_id: `r${i}`,
@@ -215,7 +215,7 @@ describe('installation resolution', () => {
           rewrite: (call, value) =>
             call.kind === 'first' && call.sql.includes('plugin_egress_json') && value
               ? {
-                  ...(value as object),
+                  ...value,
                   plugin_egress_json: JSON.stringify([
                     {
                       rule_id: 'r-main',

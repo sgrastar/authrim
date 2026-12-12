@@ -447,7 +447,7 @@ export async function resolveSignInConfirmationPolicy(
         Boolean(entry) &&
         typeof entry === 'object' &&
         !Array.isArray(entry) &&
-        (entry.trigger_type ?? 'login') === 'login' &&
+        ((entry as Record<string, unknown>).trigger_type ?? 'login') === 'login' &&
         isOn((entry as Record<string, unknown>).is_active ?? 1)
     );
     if (!match || typeof match.mode !== 'string') return null;

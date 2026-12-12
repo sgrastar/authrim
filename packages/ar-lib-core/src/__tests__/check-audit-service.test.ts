@@ -174,7 +174,9 @@ describe('permission-check audit through the explicit storage writer', () => {
     vi.setSystemTime(Date.now() + 86400000);
     await Promise.all(pending);
     expect(saved?.row.subject_id).toBe('subject-a');
-    expect(JSON.parse(String(saved?.row.payload_json)).resolved_via).toEqual(['direct']);
+    expect(
+      (JSON.parse(String(saved?.row.payload_json)) as { resolved_via: string[] }).resolved_via
+    ).toEqual(['direct']);
     expect(saved?.expiresAt).toBe(Date.parse('2026-10-27T00:00:00.000Z') + 90 * 86400000);
   });
   it.each(['sync', 'queue', 'waitUntil'] as const)(

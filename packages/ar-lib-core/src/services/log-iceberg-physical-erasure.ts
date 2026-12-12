@@ -618,8 +618,7 @@ async function otherSnapshotHolds(
         if (
           plan &&
           plan.tableUuid === input.config.tableUuid &&
-          plan.snapshotId !== undefined &&
-          plan.snapshotId !== null
+          (typeof plan.snapshotId === 'string' || typeof plan.snapshotId === 'number')
         ) {
           const snapshotId = String(plan.snapshotId);
           const seq =
@@ -650,8 +649,7 @@ async function otherSnapshotHolds(
     if (
       cursorObj &&
       cursorObj.tableUuid === input.config.tableUuid &&
-      cursorObj.snapshotId !== undefined &&
-      cursorObj.snapshotId !== null
+      (typeof cursorObj.snapshotId === 'string' || typeof cursorObj.snapshotId === 'number')
     ) {
       const snapshotId = String(cursorObj.snapshotId);
       anchorMap.set(`${snapshotId}:null`, { snapshot_id: snapshotId, sequence_number: null });

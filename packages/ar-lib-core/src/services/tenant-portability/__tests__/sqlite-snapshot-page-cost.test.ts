@@ -1,5 +1,4 @@
 import { createRequire } from 'node:module';
-import type { Miniflare as MiniflareRuntime } from 'miniflare';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import type { DatabaseAdapter } from '../../../db/adapter';
 import { splitMigrationSql } from '../../control-plane/migration-sql';
@@ -11,11 +10,21 @@ import {
   type SnapshotTableSchema,
 } from '../sqlite-snapshot';
 
+interface MiniflareRuntime {
+  getD1Database(bindingName: string, workerName?: string): Promise<D1Database>;
+  dispose(): Promise<void>;
+}
+
+interface MiniflareModule {
+  Miniflare: new (options: Record<string, unknown>) => MiniflareRuntime;
+  convertV4MiniflareOptions: (options: Record<string, unknown>) => Record<string, unknown>;
+}
+
 // D1 bills rows_read, which node:sqlite cannot report. Local Miniflare D1 runs the same engine.
 const require = createRequire(import.meta.url);
 const { Miniflare, convertV4MiniflareOptions } = createRequire(
   require.resolve('wrangler/package.json')
-)('miniflare') as typeof import('miniflare');
+)('miniflare') as MiniflareModule;
 
 const users: SnapshotTableSchema = {
   table: 'users',

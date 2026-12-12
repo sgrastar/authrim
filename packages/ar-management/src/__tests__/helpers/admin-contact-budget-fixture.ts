@@ -15,7 +15,6 @@ import {
   type TenantRuntimeRegistrySnapshot,
   type TenantRuntimeRegistryStoreSnapshot,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from '../test-sqlite';
 import { adminSessionsListHandler } from '../../admin-user-sessions';
 import { adminAccountContacts } from '../../admin-account-storage';

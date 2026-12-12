@@ -278,7 +278,9 @@ describe('SAML federation metadata polling', () => {
     const pollingWrite = mocks.admin!.execute.mock.calls.find(([sql]) =>
       String(sql).includes('SET protocol_payload_json = ?')
     );
-    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
+    expect(
+      (JSON.parse(String(pollingWrite?.[1]?.[0])) as { polling: unknown }).polling
+    ).toMatchObject({
       lastAttemptAt: 1_000,
     });
     // The finished job keeps the verification result, so the Admin API can show it later.
@@ -765,7 +767,9 @@ describe('SAML federation metadata polling', () => {
     const pollingWrite = mocks.admin!.execute.mock.calls.find(([sql]) =>
       String(sql).includes('SET protocol_payload_json = ?')
     );
-    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
+    expect(
+      (JSON.parse(String(pollingWrite?.[1]?.[0])) as { polling: unknown }).polling
+    ).toMatchObject({
       sourceState: 'expired',
       lastErrorCode: 'metadata_expired',
     });

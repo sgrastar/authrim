@@ -48,10 +48,10 @@ function parseTenantIds(raw: string, id: string): string[] {
   } catch {
     throw new Error(`Invalid platform launcher tenant_ids_json: ${id}`);
   }
-  if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== 'string')) {
+  if (!Array.isArray(parsed) || parsed.some((item): boolean => typeof item !== 'string')) {
     throw new Error(`Invalid platform launcher tenant_ids_json: ${id}`);
   }
-  return [...new Set(parsed)].sort();
+  return [...new Set(parsed as string[])].sort();
 }
 
 function toPlatformLauncher(row: PlatformLauncherRow, tenantIds: string[]): PlatformLauncher {

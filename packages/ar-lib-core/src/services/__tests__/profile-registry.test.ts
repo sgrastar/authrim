@@ -13,7 +13,6 @@ import {
   DEFAULT_AUDIT_PROFILE_ID,
   DEFAULT_RESIDENCY_PROFILE_ID,
   type AuditProfile,
-  type RuntimeProfile,
 } from '../../types/runtime-profile';
 
 function createMockKV(initial: Record<string, string> = {}): KVNamespace {
@@ -141,7 +140,7 @@ describe('RuntimeProfileRegistry', () => {
     await expect(
       registry.put({
         ...(await registry.get('audit', DEFAULT_AUDIT_PROFILE_ID))!,
-      } as RuntimeProfile)
+      })
     ).rejects.toThrow('builtin_runtime_profiles_are_read_only');
   });
 });

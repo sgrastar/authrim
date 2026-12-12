@@ -1,4 +1,3 @@
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import { openCoreStore } from './helpers/core-schema-sqlite';
@@ -42,11 +41,6 @@ import { flowUsages, screenRefsInFlowDocument } from '../admin-screen-usage';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
-
-const MIGRATION = readMigrationSource(
-  new URL('../../../../migrations/core/d1/', import.meta.url),
-  '004_screens_version.sql'
-);
 
 let db: SQLiteDatabase;
 /** The tenant's creation-time settings copy (AUTHRIM_CONFIG), or null. */

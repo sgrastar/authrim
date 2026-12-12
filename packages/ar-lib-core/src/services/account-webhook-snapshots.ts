@@ -111,9 +111,9 @@ export async function persistAccountEmailMutation(
       const updatedSnapshots = {
         ...nextWebhookSnapshots,
         [eventId]: {
-          account_id: account!.id,
+          account_id: account.id,
           event_type: 'account.email.changed',
-          registration_state: account!.registration_state,
+          registration_state: account.registration_state,
           email_before_json: previousJson,
           email_after_json: afterJson,
           created_at: now,
@@ -125,10 +125,10 @@ export async function persistAccountEmailMutation(
         statements: [
           buildPiiAccountWebhookOutboxInsert({
             id: eventId,
-            tenantId: account!.tenant_id,
+            tenantId: account.tenant_id,
             userId,
             eventType: 'account.email.changed',
-            registrationState: account!.registration_state,
+            registrationState: account.registration_state,
             changedField: 'email',
             occurredAt: now,
           }),

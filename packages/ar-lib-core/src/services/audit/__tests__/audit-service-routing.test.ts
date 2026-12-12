@@ -200,7 +200,7 @@ describe('AuditService canonical storage', () => {
       ...baseProfile,
       sinks: [{ type: 'http', destinationId: 'https-sink' }],
       sinkFailureMode: 'retry_until_ttl',
-    } as AuditProfile);
+    });
     queue.send.mockRejectedValue(new Error('queue_down'));
     await expect(
       service.logEvent('tenant-1', { ...event, requireDurableFanout: true })
@@ -265,7 +265,7 @@ describe('AuditService canonical storage', () => {
     const { service, env } = fixture();
     vi.mocked(env.CONTROL!.acquireTenantBackupMutationPermit).mockResolvedValue({
       admitted: false,
-    } as never);
+    });
     await expect(
       service.purgeUserPII('tenant-1', 'account-1', purgeContext)
     ).resolves.toMatchObject({

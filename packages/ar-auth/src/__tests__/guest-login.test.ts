@@ -91,8 +91,32 @@ function request(
 }
 
 describe('browser guest login', () => {
+  let lastCredentialHash = 'hash-a';
+  const makeGuestAccountRow = (overrides: Record<string, unknown> = {}) => {
+    const now = Date.now() - 1000;
+    const device = {
+      id: 'resume-a',
+      resume_credential_hash: lastCredentialHash,
+      is_active: 1,
+      expires_at: null,
+      created_at: now,
+      last_used_at: now,
+      ...overrides,
+    };
+    return {
+      user_id: 'guest-a',
+      phase: 'active',
+      primary_device_id: device.id,
+      primary_resume_credential_hash: device.resume_credential_hash,
+      devices_json: JSON.stringify([device]),
+      created_at: now,
+      updated_at: now,
+    };
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
+    lastCredentialHash = 'hash-a';
     mocks.directClient.mockResolvedValue({ valid: true });
     mocks.humanVerification.mockResolvedValue(null);
     mocks.challenge.mockResolvedValue({
@@ -110,13 +134,11 @@ describe('browser guest login', () => {
     mocks.contract.mockResolvedValue({
       guestAuth: { enabled: true, allowedScopes: ['openid'] },
     });
-    mocks.route.mockResolvedValue({ legacyUserId: 'guest-a' });
-    mocks.query.mockResolvedValue({
-      id: 'resume-a',
-      user_id: 'guest-a',
-      expires_at: null,
-      created_at: Date.now() - 1000,
+    mocks.route.mockImplementation(async (_c: unknown, hash: string) => {
+      lastCredentialHash = hash;
+      return { legacyUserId: 'guest-a' };
     });
+    mocks.query.mockImplementation(async () => makeGuestAccountRow());
     mocks.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
     mocks.lifecycle.mockResolvedValue({
       phase: 'active',
@@ -221,7 +243,7 @@ describe('browser guest login', () => {
     );
     expect(response.headers.get('set-cookie')).toContain('HttpOnly');
     expect(mocks.execute).toHaveBeenCalledWith(
-      expect.stringContaining('SET last_used_at = ?'),
+      expect.stringContaining('SET devices_json = ?'),
       expect.arrayContaining(['tenant-a', 'guest-a'])
     );
     expect(await response.json()).toEqual({ success: true });
@@ -290,7 +312,7 @@ describe('browser guest login', () => {
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
   it('does not create a session when concurrent credential revocation wins', async () => {
-    mocks.execute.mockResolvedValueOnce({ success: true, rowsAffected: 0 });
+    mocks.execute.mockResolvedValue({ success: true, rowsAffected: 0 });
     const response = await request();
     expect(response.status).toBe(401);
     expect(response.headers.get('set-cookie')).toContain('Max-Age=0');
@@ -333,7 +355,10 @@ describe('browser guest login', () => {
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
   it('records a distinct audit event when it provisions a new browser guest', async () => {
-    mocks.route.mockResolvedValue(null);
+    mocks.route.mockImplementation(async (_c: unknown, hash: string) => {
+      lastCredentialHash = hash;
+      return null;
+    });
     mocks.provision.mockResolvedValue({
       status: 'ready',
       accountId: 'account:guest-a',
@@ -353,7 +378,11 @@ describe('browser guest login', () => {
     );
   });
   it('retries the idempotent creation audit after provisioning already committed', async () => {
-    mocks.route.mockResolvedValueOnce(null).mockResolvedValue({ legacyUserId: 'guest-a' });
+    let routeCalls = 0;
+    mocks.route.mockImplementation(async (_c: unknown, hash: string) => {
+      lastCredentialHash = hash;
+      return routeCalls++ === 0 ? null : { legacyUserId: 'guest-a' };
+    });
     mocks.provision.mockResolvedValue({
       status: 'ready',
       accountId: 'account:guest-a',

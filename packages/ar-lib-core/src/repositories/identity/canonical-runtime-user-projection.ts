@@ -371,7 +371,7 @@ export class CanonicalRuntimeUserProjectionRepository {
       ),
       canPreloadPii
         ? readAccountPiiRecord(
-            (this.valueResolver as CanonicalSensitiveValueResolver).getAdapter(),
+            (this.valueResolver).getAdapter(),
             this.tenantId,
             legacyUserId
           )
@@ -405,7 +405,7 @@ export class CanonicalRuntimeUserProjectionRepository {
       ),
       canPreloadPii && derivedUserId
         ? readAccountPiiRecord(
-            (this.valueResolver as CanonicalSensitiveValueResolver).getAdapter(),
+            (this.valueResolver).getAdapter(),
             this.tenantId,
             derivedUserId
           )

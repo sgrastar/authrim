@@ -143,7 +143,7 @@ describe('provisioning memberships on account databases', () => {
       expect.objectContaining({
         event_category: 'provisioning_assignment',
         result: 'assigned',
-        payload_json: expect.stringContaining(f.rule.id),
+        payload_json: expect.stringContaining(f.rule.id) as unknown,
       }),
     ]);
     expect(f.subjectPuts('user-b')).toBe(1);

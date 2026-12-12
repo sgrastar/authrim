@@ -121,6 +121,14 @@ import { sha256Hex } from '../../admin-step-up-digest';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
+function safeString(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') {
+    return String(value);
+  }
+  return fallback;
+}
+
 /** KV rejects an expirationTtl under 60 s, so a snapshot expiring sooner cannot be published. */
 const LOGGING_POLICY_SNAPSHOT_MIN_TTL_MS = 60 * 1000;
 /**
@@ -745,7 +753,7 @@ async function upsertMessageJobExportBuild(
   );
   const base: LoggingMessageExportBuildEntry =
     index >= 0
-      ? builds[index]!
+      ? builds[index]
       : {
           id: input.patch.id ?? createLoggingId('lexp', input.now),
           message_job_id: input.messageJobId,
@@ -1559,7 +1567,7 @@ function readNullableInteger(value: unknown): number | null {
   if (value === null || value === undefined || value === '') {
     return null;
   }
-  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
+  const parsed = typeof value === 'number' ? value : Number.parseInt(safeString(value), 10);
   return Number.isFinite(parsed) ? parsed : null;
 }
 
@@ -1710,7 +1718,7 @@ function decodeTenantDatabaseProbeRegistryRow(
         ? JSON.stringify(metadataRaw)
         : '{}';
   return {
-    id: id ?? `${String(raw.tenant_id ?? '')}:${String(raw.role ?? '')}`,
+    id: id ?? `${safeString(raw.tenant_id)}:${safeString(raw.role)}`,
     tenant_id: probe.tenant_id ?? raw.tenant_id ?? null,
     role: probe.role ?? raw.role ?? null,
     shard_group: probe.shard_group ?? raw.shard_group ?? 'default',
@@ -2533,7 +2541,7 @@ function parseOptionalPositiveInteger(value: unknown): number | null {
   if (value === undefined || value === null || value === '') {
     return null;
   }
-  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
+  const parsed = typeof value === 'number' ? value : Number.parseInt(safeString(value), 10);
   return Number.isInteger(parsed) && parsed > 0 ? parsed : Number.NaN;
 }
 
@@ -2978,7 +2986,7 @@ async function readDestinationBody(
     );
   }
   if (mode === 'update' && body.expected_version !== undefined) {
-    const expectedVersion = Number.parseInt(String(body.expected_version), 10);
+    const expectedVersion = Number.parseInt(safeString(body.expected_version), 10);
     if (!Number.isInteger(expectedVersion) || expectedVersion <= 0) {
       errors.push(
         fieldError(
@@ -3028,7 +3036,7 @@ async function readDestinationBody(
   const expectedVersion =
     body.expected_version === undefined || body.expected_version === null
       ? ifMatchVersion
-      : Number.parseInt(String(body.expected_version), 10);
+      : Number.parseInt(safeString(body.expected_version), 10);
   const scopeId = parseOptionalString(body.scope_id) ?? (scopeType === 'tenant' ? '' : 'global');
   if (scopeType === 'tenant' && !scopeId) {
     return {
@@ -3380,11 +3388,11 @@ function readQuotaScopeType(value: unknown): 'platform' | 'tenant' | null {
   return value === 'platform' || value === 'tenant' ? value : null;
 }
 
-function readOptionalPositiveIntegerField(value: unknown): number | null | typeof Number.NaN {
+function readOptionalPositiveIntegerField(value: unknown): number | null {
   if (value === undefined || value === null || value === '') {
     return null;
   }
-  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value), 10);
+  const parsed = typeof value === 'number' ? value : Number.parseInt(safeString(value), 10);
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
 }
 
@@ -3392,7 +3400,7 @@ function readWarningRatio(value: unknown): number {
   if (value === undefined || value === null || value === '') {
     return 0.8;
   }
-  const parsed = typeof value === 'number' ? value : Number.parseFloat(String(value));
+  const parsed = typeof value === 'number' ? value : Number.parseFloat(safeString(value));
   return Number.isFinite(parsed) && parsed > 0 && parsed <= 1 ? parsed : Number.NaN;
 }
 
@@ -3577,7 +3585,7 @@ async function readQuotaPolicyBody(
   const expectedVersion =
     body.expected_version === undefined || body.expected_version === null
       ? null
-      : Number.parseInt(String(body.expected_version), 10);
+      : Number.parseInt(safeString(body.expected_version), 10);
 
   if (!scopeType) {
     errors.push(
@@ -4110,7 +4118,7 @@ async function readLoggingDestinationOverrideBody(
   const expectedVersion =
     body.expected_version === undefined || body.expected_version === null
       ? null
-      : Number.parseInt(String(body.expected_version), 10);
+      : Number.parseInt(safeString(body.expected_version), 10);
   const ifMatchVersion = mode === 'update' ? parseIfMatchVersion(c) : null;
 
   if (!logType) {
@@ -4194,7 +4202,7 @@ async function readLoggingFallbackPolicyBody(
   const expectedVersion =
     body.expected_version === undefined || body.expected_version === null
       ? null
-      : Number.parseInt(String(body.expected_version), 10);
+      : Number.parseInt(safeString(body.expected_version), 10);
   const ifMatchVersion = mode === 'update' ? parseIfMatchVersion(c) : null;
 
   if (!logType) {
@@ -4797,8 +4805,8 @@ async function readNotificationDeliveryRouteBody(c: AdminContext): Promise<
   const minSeverity = readNotificationDeliverySeverity(body.min_severity) ?? 'medium';
   const failurePolicy =
     readNotificationDeliveryFailurePolicy(body.failure_policy) ?? 'retry_until_dead_letter';
-  const maxAttempts = Number.parseInt(String(body.max_attempts ?? '5'), 10);
-  const retryAfterSeconds = Number.parseInt(String(body.retry_after_seconds ?? '300'), 10);
+  const maxAttempts = Number.parseInt(safeString(body.max_attempts, '5'), 10);
+  const retryAfterSeconds = Number.parseInt(safeString(body.retry_after_seconds, '300'), 10);
 
   if (!name) {
     errors.push(fieldError('name', 'required', 'Route name is required.'));
@@ -4994,7 +5002,7 @@ function adminAuditCoverageRows(now: number) {
 }
 
 function toInteger(value: unknown, defaultValue = 0): number {
-  const parsed = typeof value === 'number' ? value : Number.parseInt(String(value ?? ''), 10);
+  const parsed = typeof value === 'number' ? value : Number.parseInt(safeString(value), 10);
   return Number.isFinite(parsed) ? parsed : defaultValue;
 }
 
@@ -5267,7 +5275,7 @@ function rowIdentity(row: Record<string, unknown>, fallbackPrefix: string): stri
     row.log_type ?? 'unknown',
     row.plane ?? 'unknown',
   ];
-  return parts.map((part) => String(part)).join(':');
+  return parts.map((part) => safeString(part)).join(':');
 }
 
 function diffPolicyRows(
@@ -5576,12 +5584,12 @@ function decodeQuotaPolicySettingsRow(
     plane: (doc.plane ?? raw.plane ?? null) as string | null,
     lane: (doc.lane ?? raw.lane ?? null) as string | null,
     metric_name: (doc.metric_name ?? raw.metric_name ?? null) as string | null,
-    window_kind: (doc.window_kind ?? raw.window_kind ?? 'day') as string,
+    window_kind: doc.window_kind ?? raw.window_kind ?? 'day',
     soft_limit: doc.soft_limit ?? raw.soft_limit ?? null,
     hard_limit: doc.hard_limit ?? raw.hard_limit ?? null,
     warning_ratio: doc.warning_ratio ?? raw.warning_ratio ?? null,
-    enforcement_mode: (doc.enforcement_mode ?? raw.enforcement_mode ?? 'warn_only') as string,
-    critical_behavior: (doc.critical_behavior ?? raw.critical_behavior ?? 'never_block') as string,
+    enforcement_mode: doc.enforcement_mode ?? raw.enforcement_mode ?? 'warn_only',
+    critical_behavior: doc.critical_behavior ?? raw.critical_behavior ?? 'never_block',
     status: typeof raw.status === 'string' ? raw.status : 'active',
     created_by: typeof raw.created_by === 'string' ? raw.created_by : null,
     updated_by: typeof raw.updated_by === 'string' ? raw.updated_by : null,
@@ -5645,7 +5653,7 @@ async function buildPolicySnapshotCandidate(
       parseDestinationOverridesJson(
         dest.overrides_json,
         typeof dest.id === 'string' ? dest.id : undefined
-      ).map((entry) => ({ ...entry }) as unknown as Record<string, unknown>)
+      ).map((entry) => ({ ...entry }))
     )
     .filter((entry) => entry.tenant_id === null || entry.tenant_id === input.scopeId)
     .sort((left, right) => {
@@ -5655,7 +5663,7 @@ async function buildPolicySnapshotCandidate(
       if (planeCmp !== 0) return planeCmp;
       if (left.tenant_id === null && right.tenant_id !== null) return -1;
       if (left.tenant_id !== null && right.tenant_id === null) return 1;
-      return String(left.tenant_id ?? '').localeCompare(String(right.tenant_id ?? ''));
+      return safeString(left.tenant_id).localeCompare(safeString(right.tenant_id));
     });
   const fallbacks = rawFallbacks
     .map(decodeFallbackPolicyRow)
@@ -5666,7 +5674,7 @@ async function buildPolicySnapshotCandidate(
         left.log_type.localeCompare(right.log_type) ||
         left.plane.localeCompare(right.plane)
     )
-    .map((row) => ({ ...row }) as unknown as Record<string, unknown>);
+    .map((row) => ({ ...row }));
   const destinations = rawDestinations.map(({ overrides_json: _overrides, ...rest }) => rest);
   const previousRow = decodePolicySnapshotSettingsRow(rawPreviousRow);
   const sourceUpdatedAt = Math.max(
@@ -6358,7 +6366,7 @@ destinationsRouter.delete('/:id', async (c) => {
     const expectedVersion =
       body.expected_version === undefined || body.expected_version === null
         ? null
-        : Number.parseInt(String(body.expected_version), 10);
+        : Number.parseInt(safeString(body.expected_version), 10);
     if (expectedVersion && expectedVersion !== current.version) {
       return createAdminErrorResponseWithDetails(c, AR_ERROR_CODES.ADMIN_CONFLICT, {
         conflict: {
@@ -8810,8 +8818,8 @@ loggingPoliciesRouter.get('/runtime/tenant-db-health', async (c) => {
         : connectionRef
           ? true
           : false;
-      const pointerStatus = String(row.pointer_status ?? 'unknown');
-      const registryStatus = row.registry_status ? String(row.registry_status) : 'missing';
+      const pointerStatus = safeString(row.pointer_status, 'unknown');
+      const registryStatus = row.registry_status ? safeString(row.registry_status) : 'missing';
       const healthState =
         registryStatus === 'missing' ||
         registryStatus === 'failed' ||
@@ -8890,7 +8898,7 @@ loggingPoliciesRouter.post('/runtime/tenant-db-probe', async (c) => {
   const tenantId = tenantIdFilter.tenantId ?? getTenantIdFromContext(c);
   const role = readTenantDatabaseProbeRole(body.role) ?? 'tenant_core';
   const shardGroup = parseOptionalString(body.shard_group) ?? 'default';
-  const shardIndexRaw = Number.parseInt(String(body.shard_index ?? '0'), 10);
+  const shardIndexRaw = Number.parseInt(safeString(body.shard_index, '0'), 10);
   const shardIndex = Number.isInteger(shardIndexRaw) && shardIndexRaw >= 0 ? shardIndexRaw : 0;
   const probeKind =
     body.probe_kind === 'write_read_delete' || body.probe_kind === undefined
@@ -9162,7 +9170,7 @@ loggingPoliciesRouter.post('/usage-aggregates/refresh', async (c) => {
   }
   const body = await parseJsonObject(c);
   const windowKind = readLoggingUsageWindowKind(body.window_kind) ?? 'hour';
-  const requestedStart = Number.parseInt(String(body.window_start_at ?? ''), 10);
+  const requestedStart = Number.parseInt(safeString(body.window_start_at), 10);
   const windowStartAt =
     Number.isFinite(requestedStart) && requestedStart > 0
       ? requestedStart
@@ -9242,10 +9250,10 @@ loggingPoliciesRouter.get('/quota-policies', async (c) => {
       .filter((row): row is Record<string, unknown> => row !== null)
       .sort(
         (left, right) =>
-          String(left.scope_type ?? '').localeCompare(String(right.scope_type ?? '')) ||
-          String(left.scope_id ?? '').localeCompare(String(right.scope_id ?? '')) ||
-          String(left.metric_name ?? '').localeCompare(String(right.metric_name ?? '')) ||
-          String(left.window_kind ?? '').localeCompare(String(right.window_kind ?? ''))
+          safeString(left.scope_type).localeCompare(safeString(right.scope_type)) ||
+          safeString(left.scope_id).localeCompare(safeString(right.scope_id)) ||
+          safeString(left.metric_name).localeCompare(safeString(right.metric_name)) ||
+          safeString(left.window_kind).localeCompare(safeString(right.window_kind))
       );
     return c.json(adminListEnvelope(rows));
   } catch {
@@ -9506,7 +9514,7 @@ loggingPoliciesRouter.post('/quota/evaluate', async (c) => {
         warningRatio:
           typeof policy.warning_ratio === 'number'
             ? policy.warning_ratio
-            : Number.parseFloat(String(policy.warning_ratio ?? '0.8')),
+            : Number.parseFloat(safeString(policy.warning_ratio, '0.8')),
       });
       const critical = isQuotaCriticalScope({
         logType: typeof policy.log_type === 'string' ? policy.log_type : null,
@@ -12595,7 +12603,7 @@ loggingPoliciesRouter.post('/drafts/:id/publish', async (c) => {
   const expectedVersion =
     body.expected_version === undefined || body.expected_version === null
       ? null
-      : Number.parseInt(String(body.expected_version), 10);
+      : Number.parseInt(safeString(body.expected_version), 10);
   if (expectedVersion !== null && (!Number.isInteger(expectedVersion) || expectedVersion <= 0)) {
     return createAdminFieldErrorResponse(c, [
       fieldError(

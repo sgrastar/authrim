@@ -52,7 +52,7 @@ function deviceRecord(overrides: AnyRecord = {}): DeviceCodeMetadata {
     poll_count: 0,
     interval: 5,
     ...overrides,
-  } as DeviceCodeMetadata;
+  };
 }
 
 function cibaRecord(overrides: AnyRecord = {}): CIBARequestMetadata {
@@ -71,7 +71,7 @@ function cibaRecord(overrides: AnyRecord = {}): CIBARequestMetadata {
     interval: 5,
     poll_count: 0,
     ...overrides,
-  } as CIBARequestMetadata;
+  };
 }
 
 async function rpc(store: Store, path: string, body: unknown): Promise<Response> {

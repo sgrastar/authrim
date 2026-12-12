@@ -49,9 +49,7 @@ interface AccountCustomFieldsStateRow {
 
 const MAX_CAS_ATTEMPTS = 5;
 
-export function parseStoredCustomFieldsJson(
-  raw: string | unknown | null | undefined
-): Record<string, StoredCustomFieldEntry> {
+export function parseStoredCustomFieldsJson(raw: unknown): Record<string, StoredCustomFieldEntry> {
   if (!raw) return {};
   let parsed: unknown = raw;
   if (typeof raw === 'string') {
@@ -93,9 +91,7 @@ export function serializeStoredCustomFieldsJson(
   return JSON.stringify(sorted);
 }
 
-export function toStoredUserCustomFieldRows(
-  raw: string | unknown | null | undefined
-): StoredUserCustomFieldRow[] {
+export function toStoredUserCustomFieldRows(raw: unknown): StoredUserCustomFieldRow[] {
   const entries = parseStoredCustomFieldsJson(raw);
   return Object.entries(entries).map(([field_name, entry]) => ({
     field_name,

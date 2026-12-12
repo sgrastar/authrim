@@ -849,7 +849,7 @@ export class CanonicalRuntimeUserWriter {
 function parseStringArray(value: string | null | undefined): string[] {
   if (!value) return [];
   try {
-    const parsed = JSON.parse(value);
+    const parsed: unknown = JSON.parse(value);
     if (Array.isArray(parsed)) {
       return parsed.filter((item): item is string => typeof item === 'string');
     }
@@ -864,7 +864,7 @@ function parseJsonObject(value: string | null | undefined): Record<string, unkno
     return null;
   }
   try {
-    const parsed = JSON.parse(value);
+    const parsed: unknown = JSON.parse(value);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }

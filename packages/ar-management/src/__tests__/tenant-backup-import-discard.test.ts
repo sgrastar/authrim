@@ -1,9 +1,6 @@
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import {
-  readCurrentStreamSql,
-  readMigrationSource,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { generateVersion, type Env } from '@authrim/ar-lib-core';
@@ -39,16 +36,6 @@ vi.mock('@authrim/ar-lib-core', async (original) => ({
 
 const root = fileURLToPath(new URL('../../../../', import.meta.url));
 type Family = 'core' | 'pii' | 'admin';
-
-function renderSqliteMigration(sql: string): string {
-  return sql
-    .replaceAll(
-      '__AUTHRIM_NOW_PRECISE_EPOCH_MILLISECONDS__',
-      "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))"
-    )
-    .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-    .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()');
-}
 
 export function freshDatabase(family: Family) {
   const database = new DatabaseSync(':memory:');

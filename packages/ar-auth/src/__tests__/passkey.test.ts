@@ -304,7 +304,11 @@ function createMockDB(options: {
         }
       ),
     })),
-    batch: vi.fn().mockResolvedValue([]),
+    batch: vi
+      .fn()
+      .mockImplementation(async (statements: unknown[]) =>
+        statements.map(() => ({ success: true, meta: { changes: 1 } }))
+      ),
     _mockStatement: mockStatement,
   } as unknown as D1Database & { _mockStatement: typeof mockStatement };
 }

@@ -201,7 +201,7 @@ export function parseObjectCatalogRepresentations(
         representation: entry.representation,
         object_kind: entry.object_kind,
         object_index: typeof entry.object_index === 'number' ? entry.object_index : 0,
-        bucket_binding: entry.bucket_binding as ObjectCatalogBucketBinding,
+        bucket_binding: entry.bucket_binding,
         object_key: entry.object_key,
         key_version: typeof entry.key_version === 'number' ? entry.key_version : 1,
         checksum_sha256: entry.checksum_sha256 ?? null,

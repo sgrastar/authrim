@@ -1,10 +1,7 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import type { LogIcebergReadScope } from '@authrim/ar-lib-core/services/log-iceberg-read';
 import type { LogIcebergSqlRow } from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
-import {
-  readCurrentStreamSql,
-  readMigrationSource,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,7 +11,6 @@ import {
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { clearAnonymizedUserIdCache } from '../../../ar-lib-core/dist/services/audit/anonymized-user-id-cache';
 import {
   adminAuditLogGetHandler,

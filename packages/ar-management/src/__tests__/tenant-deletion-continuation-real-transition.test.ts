@@ -1,5 +1,4 @@
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
-import { fileURLToPath } from 'node:url';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
@@ -40,9 +39,6 @@ const hooks = vi.hoisted(
   })
 );
 
-const BASELINE = fileURLToPath(
-  new URL('../../../../migrations/admin/d1/001_0_5_0_admin_baseline.sql', import.meta.url)
-);
 const TENANT = 'target-tenant';
 const CHAIN = '11111111-2222-4333-8444-555555555555';
 

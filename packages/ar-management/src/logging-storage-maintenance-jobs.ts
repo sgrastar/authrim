@@ -2641,7 +2641,7 @@ async function upsertExportBuildOnMessageJob(
   );
   const base: LoggingMessageExportBuildEntry =
     index >= 0
-      ? builds[index]!
+      ? builds[index]
       : {
           id: input.patch.id ?? createLoggingId('lexp', input.now),
           message_job_id: input.messageJobId,

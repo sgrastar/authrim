@@ -704,7 +704,7 @@ interface StoredCohortTarget {
 function parseCohortTargetsJson(raw: string | null | undefined): StoredCohortTarget[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter(

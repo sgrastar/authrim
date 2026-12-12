@@ -87,13 +87,14 @@ function parseRotation(row: CoordinationRotationRow | null): RotationRow | null 
     to_key_id: parsed.to_key_id,
     state: parsed.state,
     cursor_installation_id:
-      parsed.cursor_installation_id === null || parsed.cursor_installation_id === undefined
-        ? null
-        : String(parsed.cursor_installation_id),
+      typeof parsed.cursor_installation_id === 'string' ||
+      typeof parsed.cursor_installation_id === 'number'
+        ? String(parsed.cursor_installation_id)
+        : null,
     cursor_config_key:
-      parsed.cursor_config_key === null || parsed.cursor_config_key === undefined
-        ? null
-        : String(parsed.cursor_config_key),
+      typeof parsed.cursor_config_key === 'string' || typeof parsed.cursor_config_key === 'number'
+        ? String(parsed.cursor_config_key)
+        : null,
     cursor_config_version:
       parsed.cursor_config_version === null || parsed.cursor_config_version === undefined
         ? null

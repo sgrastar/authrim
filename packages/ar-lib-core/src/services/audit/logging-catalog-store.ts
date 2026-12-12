@@ -22,11 +22,6 @@ interface LogChunkManifestRowInput {
   updatedAt: number;
 }
 
-interface LogChunkRecordIndexRowInput extends LogChunkRecordIndexRow {
-  blockOffset?: number | null;
-  blockLength?: number | null;
-}
-
 function optionalJson(value: Record<string, unknown> | undefined): string | null {
   return value ? JSON.stringify(value) : null;
 }
@@ -185,7 +180,7 @@ export class SqlLogChunkCatalogStore implements LogChunkCatalogStore {
 
     await this.adapter.batch(
       rows.map((row) => {
-        const input = row as LogChunkRecordIndexRowInput;
+        const input = row;
         return {
           sql: `INSERT INTO log_chunk_record_index (
           index_kind, record_id, tenant_key, log_type, plane, surface, object_catalog_id, chunk_id,

@@ -9,7 +9,6 @@ vi.mock('../../repositories/identity/canonical-runtime-user-store', () => ({
   },
 }));
 
-import { customAttributeValueKey } from '../custom-claims/pii-field-storage';
 import { loadFlowConditionUserAttributes } from '../flow-condition-user-attributes';
 
 function adapter(

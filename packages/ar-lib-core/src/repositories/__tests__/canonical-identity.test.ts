@@ -397,11 +397,11 @@ describe('CanonicalIdentityRepository', () => {
     });
     expect(contactIndex.classification).toBe('sensitive');
     expect(bindingIndex.status).toBe('active');
-    expect(
-      JSON.parse(
-        String(adapter.getById('identity_subjects', 'subject-prov')?.provenance_json ?? '{}')
-      )['provenance-1']?.source_field_ref
-    ).toBe('emails[type eq "work"].value');
+    const provenanceJson = adapter.getById('identity_subjects', 'subject-prov')?.provenance_json;
+    const provenanceMap = JSON.parse(
+      typeof provenanceJson === 'string' ? provenanceJson : '{}'
+    ) as Record<string, { source_field_ref?: string }>;
+    expect(provenanceMap['provenance-1']?.source_field_ref).toBe('emails[type eq "work"].value');
     expect(adapter.getById('contact_points', 'contact-1')?.search_hash).toBe('blind-index-email');
     expect(adapter.getById('identity_bindings', 'binding-1')?.lookup_hash).toBe(
       'blind-index-nameid'

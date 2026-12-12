@@ -307,7 +307,7 @@ describe('versions and idempotency', () => {
   });
   it('reads numeric strings for versions and refuses unreadable ones', async () => {
     await write();
-    const original = must(mutations()[0]) as Record<string, unknown>;
+    const original = must<Record<string, unknown>>(mutations()[0]);
     for (const [version, ok] of [
       ['1', true],
       ['x', false],

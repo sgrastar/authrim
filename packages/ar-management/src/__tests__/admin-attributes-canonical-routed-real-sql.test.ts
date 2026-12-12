@@ -13,7 +13,6 @@ import {
   type Env,
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 type Store = { db: SQLiteDatabase; adapter: DatabaseAdapter; binding: string };

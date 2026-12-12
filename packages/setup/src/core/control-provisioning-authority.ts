@@ -188,7 +188,11 @@ function parseAuthorityPayload(raw: string | null | undefined): ProvisioningAuth
 function stateFromRow(row: ProvisioningAuthorityRow): ControlProvisioningAuthorityState {
   const payload = parseAuthorityPayload(row.provisioning_authority_json);
   const bootstrapPhase =
-    payload.bootstrapPhase === undefined ? 'none' : String(payload.bootstrapPhase);
+    payload.bootstrapPhase === undefined
+      ? 'none'
+      : typeof payload.bootstrapPhase === 'string'
+        ? payload.bootstrapPhase
+        : '';
   if (
     bootstrapPhase !== 'none' &&
     bootstrapPhase !== 'pending_revocation' &&
@@ -199,7 +203,9 @@ function stateFromRow(row: ProvisioningAuthorityRow): ControlProvisioningAuthori
   const bootstrapTokenOwnership =
     payload.bootstrapTokenOwnership === undefined
       ? 'none'
-      : String(payload.bootstrapTokenOwnership);
+      : typeof payload.bootstrapTokenOwnership === 'string'
+        ? payload.bootstrapTokenOwnership
+        : '';
   if (
     bootstrapTokenOwnership !== 'none' &&
     bootstrapTokenOwnership !== 'account' &&

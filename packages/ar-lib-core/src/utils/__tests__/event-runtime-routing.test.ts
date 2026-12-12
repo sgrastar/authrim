@@ -21,7 +21,7 @@ describe('deployment-owned event routing', () => {
 
     const response = await app.fetch(
       new Request('https://auth.example.test/event'),
-      { EVENT_RUNTIME_PORTS: { publish } } as Env,
+      { EVENT_RUNTIME_PORTS: { publish } },
       { waitUntil } as never
     );
     expect(response.status).toBe(200);

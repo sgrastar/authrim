@@ -81,7 +81,7 @@ function patchStoredConfigRow(value: unknown, patch: Record<string, unknown>): u
       string,
       Record<string, unknown>
     >;
-    const versionKey = String(row.config_version ?? 3);
+    const versionKey = String((row.config_version as string | number | undefined) ?? 3);
     parsed[versionKey] = { ...(parsed[versionKey] ?? {}), ...configPatch };
     row.human_verification_json = JSON.stringify(parsed);
   }

@@ -294,7 +294,7 @@ describe('passkey-only flow readiness (mutation hardening)', () => {
       [TENANT, 'login-ui'],
       [TENANT, 'login-ui', ORIGIN],
     ]);
-    expect(calls[0].sql).toContain("a.flow_kind = 'login' AND a.enabled = TRUE");
+    expect(calls[0].sql).toContain("a.flow_kind = 'login' AND a.enabled = 1");
     expect(calls[0].sql).toContain("f.status = 'published' AND f.deleted_at IS NULL");
     expect(calls[3].sql).toContain('handoff_allowed = 1 AND is_active = 1');
   });

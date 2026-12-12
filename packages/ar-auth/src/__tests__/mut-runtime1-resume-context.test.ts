@@ -76,7 +76,21 @@ function mockResume(stored: Stored = {}, parts = { version: true, visit: true })
     submit_claim_expires_at: null,
   });
   if (parts.version) mocks.coreAdapter.queryOne.mockResolvedValueOnce(versionRow());
-  if (parts.visit) mocks.coreAdapter.queryOne.mockResolvedValueOnce({ id: 'visit_1' });
+  if (parts.visit) {
+    const stepsJson = JSON.stringify([
+      {
+        id: 'visit_1',
+        node_id: 'auth',
+        step_id: 'auth:step',
+        state: 'waiting_input',
+        selected_handle: null,
+        state_json: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+    mocks.coreAdapter.queryOne.mockResolvedValueOnce({ steps_json: stepsJson });
+  }
 }
 
 async function resume(stored: Stored = {}, body: Record<string, unknown> = {}) {

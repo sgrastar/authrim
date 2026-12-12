@@ -114,7 +114,7 @@ describe('Issuer URL Builder', () => {
             DEFAULT_TENANT_ID: 'default',
             PRIMARY_TENANT_ID: 'default',
             NAKED_DOMAIN_AS_ISSUER: 'true',
-          } as Env,
+          },
           'acme'
         );
 
@@ -129,7 +129,7 @@ describe('Issuer URL Builder', () => {
               DEFAULT_TENANT_ID: 'default',
               PRIMARY_TENANT_ID: 'main',
               NAKED_DOMAIN_AS_ISSUER: 'true',
-            } as Env,
+            },
             'main'
           )
         ).toBe('https://authrim.com');
@@ -142,7 +142,7 @@ describe('Issuer URL Builder', () => {
               ...mtEnv,
               DEFAULT_TENANT_ID: 'default',
               PRIMARY_TENANT_ID: 'main',
-            } as Env,
+            },
             'main'
           )
         ).toBe('https://main.authrim.com');

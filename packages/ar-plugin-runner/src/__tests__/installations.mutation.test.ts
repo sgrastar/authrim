@@ -63,7 +63,7 @@ function patchPolicyRow(value: unknown, patch: Record<string, unknown>): unknown
       'hook_policies_json',
     ]) {
       if (typeof row[jsonCol] === 'string') {
-        const parsed = JSON.parse(row[jsonCol] as string) as Array<Record<string, unknown>>;
+        const parsed = JSON.parse(row[jsonCol]) as Array<Record<string, unknown>>;
         if (parsed.length > 0) {
           parsed[0] = { ...parsed[0], ...policyPatch };
           row[jsonCol] = JSON.stringify(parsed);

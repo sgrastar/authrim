@@ -180,7 +180,7 @@ describe('IdP metadata', () => {
       ]);
       expect(scopes.map((scope) => getAttribute(scope, 'regexp'))).toEqual(['false', 'false']);
       const extensions = (
-        scopes[0] as unknown as { parentNode: { localName: string; namespaceURI: string } }
+        scopes[0] as { parentNode: { localName: string; namespaceURI: string } }
       ).parentNode;
       expect(extensions.localName).toBe('Extensions');
       expect(extensions.namespaceURI).toBe(SAML_NAMESPACES.MD);

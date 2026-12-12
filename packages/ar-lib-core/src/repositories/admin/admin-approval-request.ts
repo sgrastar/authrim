@@ -688,7 +688,7 @@ export class ApprovalRequestApprovalRepository extends BaseRepository<ApprovalRe
           rawApprovals,
           steps,
           stepIndex,
-          step: steps[stepIndex]!,
+          step: steps[stepIndex],
         };
       }
     }

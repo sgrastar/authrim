@@ -696,7 +696,7 @@ describe('Iceberg runtime mode isolation and durable delivery', () => {
     env.CONTROL = {
       acquireEnvironmentBackupMutationPermit: acquire,
       completeEnvironmentBackupMutationPermit: complete,
-    } as unknown as NonNullable<LogIcebergRuntimeEnv['CONTROL']>;
+    };
     const binding = vi.fn(async () => {
       throw new Error('Core tenant port must not receive platform data');
     });

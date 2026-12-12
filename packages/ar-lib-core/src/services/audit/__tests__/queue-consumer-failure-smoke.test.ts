@@ -165,7 +165,7 @@ describe('logging failure smoke', () => {
         DB_PII: {} as D1Database,
         DIAGNOSTIC_LOGS: createFailingBucket(),
         OBJECT_ENCRYPTION_ROOT_KEY,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(failedAuditMessage.retry).toHaveBeenCalledOnce();
@@ -183,7 +183,7 @@ describe('logging failure smoke', () => {
         DB_ADMIN: dlqAdminDb,
         SENSITIVE_DETAILS: replayBucket,
         OBJECT_ENCRYPTION_ROOT_KEY,
-      } as unknown as Parameters<typeof processDLQQueue>[1]
+      }
     );
 
     const payloadObjectRef = [...replayBucket.objects.keys()][0];
@@ -232,7 +232,7 @@ describe('logging failure smoke', () => {
         SENSITIVE_DETAILS: replayBucket,
         AUDIT_QUEUE: { send } as never,
         OBJECT_ENCRYPTION_ROOT_KEY,
-      } as unknown as Parameters<typeof processLoggingDeliveryQueue>[1]
+      }
     );
 
     expect(send).toHaveBeenCalledWith(

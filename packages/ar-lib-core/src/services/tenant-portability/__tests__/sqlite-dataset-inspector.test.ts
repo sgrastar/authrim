@@ -186,7 +186,7 @@ it('requires complete parent keys and emits a required dependency for parent own
     primaryKey: ['id'],
     uniqueKeys: [],
     parent: {
-      schema: schema as Exclude<CaptureSchema, { parent: unknown }>,
+      schema: schema,
       childColumns: ['tenant_ref'],
     },
   };

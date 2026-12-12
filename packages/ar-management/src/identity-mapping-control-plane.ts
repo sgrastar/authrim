@@ -624,12 +624,6 @@ interface FieldMappingConflictSummaryRow {
   condition_json: string | null;
 }
 
-interface SensitiveReleaseMappingEdgeRow {
-  id: string;
-  source_ref_json: string;
-  target_ref_json: string;
-}
-
 interface FieldCatalogVersionRow {
   id: string;
   tenant_id: string;

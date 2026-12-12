@@ -129,7 +129,7 @@ function resolveIntentActiveProvider(row: PluginHookOutboxRow): string | null {
   ) {
     return null;
   }
-  const provider = parsed[index];
+  const provider: unknown = parsed[index];
   return typeof provider === 'string' && SAFE_ID.test(provider) ? provider : null;
 }
 

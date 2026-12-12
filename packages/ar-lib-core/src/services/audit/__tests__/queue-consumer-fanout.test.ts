@@ -65,7 +65,7 @@ describe('audit queue consumer fanout', () => {
       {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
     expect(message.retry).toHaveBeenCalledOnce();
     expect(message.ack).not.toHaveBeenCalled();
@@ -115,7 +115,7 @@ describe('audit queue consumer fanout', () => {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
         DB_ADMIN: adminDb,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(fetchMock).toHaveBeenCalledWith(
@@ -236,7 +236,7 @@ describe('audit queue consumer fanout', () => {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
         DB_ADMIN: adminDb,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(adminDb.execute).toHaveBeenCalledWith(
@@ -313,7 +313,7 @@ describe('audit queue consumer fanout', () => {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
         DB_ADMIN: adminDb,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(fetchMock).toHaveBeenCalledOnce();
@@ -536,7 +536,7 @@ describe('audit queue consumer fanout', () => {
         DB_ADMIN: adminDb,
         SENSITIVE_DETAILS: payloadBucket,
         OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
@@ -602,7 +602,7 @@ describe('audit queue consumer fanout', () => {
       {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
@@ -740,7 +740,7 @@ describe('audit queue consumer fanout', () => {
       {
         DB: {} as D1Database,
         DB_PII: {} as D1Database,
-      } as unknown as Parameters<typeof processAuditQueue>[1]
+      }
     );
 
     expect(fetchMock).not.toHaveBeenCalled();

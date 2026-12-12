@@ -422,7 +422,7 @@ describe('Dynamic Worker installations', () => {
               value
             ) {
               return {
-                ...(value as object),
+                ...value,
                 credential_slots_json: JSON.stringify(
                   Array.from({ length: 17 }, (_, i) => ({
                     config_key: `k${i}`,

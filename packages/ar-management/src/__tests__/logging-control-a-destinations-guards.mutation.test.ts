@@ -231,7 +231,7 @@ describe('destination list filters', () => {
       'GET',
       '?limit=7'
     );
-    expect(res.body.items.map((item: Body) => item.id)).toEqual([
+    expect(res.body.items.map((item: Body) => item.id as string)).toEqual([
       'shared-1',
       'own-1',
       'plat-allowed',
@@ -474,7 +474,7 @@ describe('create validation (readDestinationBody)', () => {
       'desc',
     ]);
     expect(params[10]).toBe(JSON.stringify({ bindingRef: 'AUDIT_ARCHIVE' }));
-    expect(JSON.parse(params[11])).toMatchObject({
+    expect(JSON.parse(String(params[11]))).toMatchObject({
       archive_write: { source: 'platform_override', enabled: 1 },
       export_artifact_write: { source: 'platform_override', enabled: 1 },
     });

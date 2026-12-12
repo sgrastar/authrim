@@ -350,7 +350,7 @@ export class D1HumanVerificationInstallationStore {
           provider: config.provider.provider,
           site_key: config.siteKey,
           expected_hostname: config.expectedHostname,
-          widget_mode: config.widgetMode as WidgetMode,
+          widget_mode: config.widgetMode,
           score_threshold: config.scoreThreshold,
           config_fingerprint: fingerprint,
           created_at: now,

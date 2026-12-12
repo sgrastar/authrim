@@ -154,7 +154,7 @@ describe('POST /assignments: success', () => {
     const item = res.body.item;
     const [updateSql, p] = mockAdapter.execute.mock.calls[0];
     expect(updateSql).toContain('UPDATE admin_destinations');
-    expect(JSON.parse(p[0])).toEqual([
+    expect(JSON.parse(String(p[0]))).toEqual([
       {
         id: item.id,
         tenant_id: null,
@@ -179,7 +179,7 @@ describe('POST /assignments: success', () => {
     expect(histSql).toContain('INSERT INTO admin_config_history');
     expect(h.slice(1, 6)).toEqual(['platform', item.id, 'platform', 'diagnostic', 'external_sink']);
     expect(h[6]).toBeNull();
-    expect(JSON.parse(h[7])).toMatchObject({
+    expect(JSON.parse(String(h[7]))).toMatchObject({
       destination_id: 'dest_1',
       fallback_policy_id: 'pol_fb',
       enabled: 0,
@@ -367,7 +367,7 @@ describe('POST /fallbacks', () => {
       'global',
       'diagnostic:external_sink',
     ]);
-    expect(JSON.parse(p[5])).toEqual({
+    expect(JSON.parse(String(p[5]))).toEqual({
       log_type: 'diagnostic',
       plane: 'external_sink',
       fallback_destination_id: 'dest_1',

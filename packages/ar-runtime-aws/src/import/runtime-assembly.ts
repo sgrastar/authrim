@@ -288,8 +288,8 @@ export async function verifyRestoredSourceLoginUi(
       invalid();
     return;
   }
-  if (!source || !Array.isArray(source.origins as unknown) || source.origins.length !== 1)
-    invalid();
+  const isArray = (value: unknown): boolean => Array.isArray(value);
+  if (!source || !isArray(source.origins) || source.origins.length !== 1) invalid();
   const clientId = rowText(source.client, 'client_id');
   const origin = rowText(source.origins[0], 'origin');
   if (login.mode === 'external' && (clientId !== login.clientId || origin !== login.baseUrl))

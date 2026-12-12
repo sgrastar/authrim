@@ -98,7 +98,7 @@ describe.each(['scheduled', 'pipeline'] as const)('Mapping producer storage (%s)
         event_category: 'provisioning_assignment',
         result: 'assigned',
         subject_id: 'subject',
-        payload_json: expect.stringContaining(f.rule.id),
+        payload_json: expect.stringContaining(f.rule.id) as unknown,
       }),
     ]);
     if (mode === 'pipeline')

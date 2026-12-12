@@ -805,7 +805,7 @@ describe('KV Utilities', () => {
         isHealthy: vi.fn().mockResolvedValue({ healthy: true, latencyMs: 0, type: 'mock' }),
         getType: vi.fn().mockReturnValue('mock'),
         close: vi.fn(),
-      } as unknown as DatabaseAdapter;
+      };
     }
 
     it('should read consent through the provided adapter when env.DB is unavailable', async () => {

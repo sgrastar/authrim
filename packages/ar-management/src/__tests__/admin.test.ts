@@ -996,14 +996,21 @@ function createMockContext(options: {
     _mockDB: mockDB,
     _mockDBPII: mockDBPII, // For test assertions
     _responseHeaders: responseHeaders,
-  } as any;
+  };
 
   c.env = {
     ...c.env,
     ...options.envOverrides,
-  };
+  } as Env;
 
-  return c;
+  return c as unknown as Context<{ Bindings: Env }> & {
+    env: Env;
+    get(key: string): unknown;
+    set(key: string, value: unknown): void;
+    _mockDB: typeof mockDB;
+    _mockDBPII: typeof mockDBPII;
+    _responseHeaders: Map<string, string>;
+  };
 }
 
 // Mapping updates cross two real databases: an Admin intent and an atomic Core CAS + receipt.
@@ -1898,7 +1905,7 @@ describe('Admin API Handlers', () => {
         envOverrides: {
           DEFAULT_AUDIT_PROFILE_ID: 'builtin:audit:archive-only-logpush',
           DIAGNOSTIC_LOGS: archiveBucket,
-        } as Partial<Env>,
+        },
       });
 
       const response = await adminAuditLogListHandler(c);
@@ -1931,7 +1938,7 @@ describe('Admin API Handlers', () => {
         envOverrides: {
           DEFAULT_AUDIT_PROFILE_ID: 'builtin:audit:archive-only-logpush',
           DIAGNOSTIC_LOGS: archiveBucket,
-        } as Partial<Env>,
+        },
       });
 
       const response = await adminAuditLogGetHandler(c);
@@ -1961,7 +1968,7 @@ describe('Admin API Handlers', () => {
       const c = createMockContext({
         envOverrides: {
           DEFAULT_AUDIT_PROFILE_ID: 'custom:audit:postgres-primary',
-        } as Partial<Env>,
+        },
       });
 
       const response = await adminAuditLogListHandler(c);
@@ -2632,7 +2639,7 @@ describe('Admin API Handlers', () => {
               accountDirectory: options.directory,
             } as unknown as Env['RUNTIME_DATA_PORTS'],
           },
-        }) as PortTestContext;
+        }) as unknown as PortTestContext;
         c.set('adminAuth', { userId: 'admin-7', authMethod: 'session', actorType: 'human' });
         c.set('requestId', 'req-port-1');
         return c;
@@ -3704,7 +3711,7 @@ describe('Admin API Handlers', () => {
 
     it('should reject create when required custom field is missing', async () => {
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow()],
@@ -3752,7 +3759,7 @@ describe('Admin API Handlers', () => {
       // 5. Fetch created user from both DBs
 
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow({ is_required: 0 })],
@@ -4066,7 +4073,7 @@ describe('Admin API Handlers', () => {
 
     it('should create a canonical runtime user when runtime cutover is enabled', async () => {
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       (mockDB as any)._mockStatement.all.mockResolvedValueOnce({
         results: [createCustomClaimSchemaRow({ is_required: 0 })],
@@ -4529,7 +4536,7 @@ describe('Admin API Handlers', () => {
   describe('adminUserDeletePiiHandler (routed account)', () => {
     /** The mock context, typed (createMockContext answers `any`). */
     const piiDeleteContext = (options: Parameters<typeof createMockContext>[0]) =>
-      createMockContext(options) as Parameters<typeof adminUserDeletePiiHandler>[0] & {
+      createMockContext(options) as unknown as Parameters<typeof adminUserDeletePiiHandler>[0] & {
         json: ReturnType<typeof vi.fn>;
       };
     function routeAccountSources(dbs: ReturnType<typeof createRoutedAccountDatabases>) {
@@ -5151,7 +5158,7 @@ describe('Admin API Handlers', () => {
     it('should persist custom field updates', async () => {
       const userId = 'user-custom-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       let coreQueryCount = 0;
@@ -5320,7 +5327,7 @@ describe('Admin API Handlers', () => {
 
       const userId = 'user-to-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       mockDB._mockStatement.all
         .mockResolvedValueOnce({
@@ -5390,7 +5397,7 @@ describe('Admin API Handlers', () => {
     it('should sync the canonical runtime user when runtime cutover is enabled', async () => {
       const userId = 'user-to-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       (mockDB as any)._mockStatement.all
         .mockResolvedValueOnce({
@@ -5453,7 +5460,7 @@ describe('Admin API Handlers', () => {
     it('should mark pii_status failed when a PII field update fails after core update', async () => {
       const userId = 'user-pii-update-fails';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
       (mockDB as any)._mockStatement.all
         .mockResolvedValueOnce({
@@ -5536,7 +5543,7 @@ describe('Admin API Handlers', () => {
 
       const userId = 'user-update-ts';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       // Core DB: returns user_core data
@@ -6828,7 +6835,7 @@ describe('Admin API Handlers', () => {
         _responseHeaders: Map<string, string>;
       };
       const postContext = (mockDB: ReturnType<typeof createMockDB>) =>
-        createMockContext({ method: 'POST', body, db: mockDB }) as AliasTestContext;
+        createMockContext({ method: 'POST', body, db: mockDB }) as unknown as AliasTestContext;
       const insertedClients = (mockDB: ReturnType<typeof createMockDB>) =>
         vi
           .mocked(mockDB.prepare)
@@ -7222,7 +7229,7 @@ describe('Admin API Handlers', () => {
             identity_mapping: { fieldMappingSetId: setId },
           },
           db: mockDB,
-          envOverrides: { DB_ADMIN } as never,
+          envOverrides: { DB_ADMIN },
         });
         const response = await adminClientCreateHandler(c);
         expect(response.status).toBe(status);
@@ -7248,7 +7255,7 @@ describe('Admin API Handlers', () => {
           params: { id: 'mapped-client' },
           body: { identity_mapping: { fieldMappingSetId: setId } },
           db: fixture?.coreAdapter ?? mockDB,
-          envOverrides: { DB_ADMIN } as never,
+          envOverrides: { DB_ADMIN },
         });
         const response = await adminClientUpdateHandler(c);
         expect(response.status).toBe(status);
@@ -8706,7 +8713,7 @@ describe('Admin API Handlers', () => {
     it('should reject malformed character-array grant types', async () => {
       const clientId = 'client-malformed-grants';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8742,7 +8749,7 @@ describe('Admin API Handlers', () => {
     it('should reject invalid redirect_uris during update', async () => {
       const clientId = 'client-invalid-redirect-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8778,7 +8785,7 @@ describe('Admin API Handlers', () => {
     it('should reject non-HTTPS non-loopback redirect_uris during update', async () => {
       const clientId = 'client-insecure-redirect-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8815,7 +8822,7 @@ describe('Admin API Handlers', () => {
     it('should reject unsupported grant_types during update', async () => {
       const clientId = 'client-unsupported-grant-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8851,7 +8858,7 @@ describe('Admin API Handlers', () => {
     it('should require PKCE for public authorization-code clients during update', async () => {
       const clientId = 'client-public-pkce-update';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(
@@ -8890,7 +8897,7 @@ describe('Admin API Handlers', () => {
     it('should return a no-op response when no updates are provided', async () => {
       const clientId = 'client-no-op';
       const mockDB = createMockDB({
-        runResult: { success: true, meta: { changes: 1 } } as any,
+        runResult: { success: true, meta: { changes: 1 } },
       });
 
       (mockDB as any)._mockStatement.first.mockResolvedValue(

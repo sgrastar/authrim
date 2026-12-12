@@ -100,9 +100,33 @@ async function errorCode(response: Response) {
 
 let loginChallenge: Record<string, unknown>;
 let proof: Record<string, unknown> | null;
+let lastCredentialHash = 'hash-a';
+
+function makeGuestAccountRow(overrides: Record<string, unknown> = {}) {
+  const now = Date.now() - 1000;
+  const device = {
+    id: 'resume-a',
+    resume_credential_hash: lastCredentialHash,
+    is_active: 1,
+    expires_at: null,
+    created_at: now,
+    last_used_at: now,
+    ...overrides,
+  };
+  return {
+    user_id: 'guest-a',
+    phase: 'active',
+    primary_device_id: device.id,
+    primary_resume_credential_hash: device.resume_credential_hash,
+    devices_json: JSON.stringify([device]),
+    created_at: now,
+    updated_at: now,
+  };
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
+  lastCredentialHash = 'hash-a';
   loginChallenge = {
     type: 'login',
     tenantId: 'tenant-a',
@@ -123,13 +147,11 @@ beforeEach(() => {
     policyVersion: 'v1',
   });
   mocks.contract.mockResolvedValue({ guestAuth: { enabled: true, allowedScopes: ['openid'] } });
-  mocks.route.mockResolvedValue({ legacyUserId: 'guest-a' });
-  mocks.query.mockResolvedValue({
-    id: 'resume-a',
-    user_id: 'guest-a',
-    expires_at: null,
-    created_at: Date.now() - 1000,
+  mocks.route.mockImplementation(async (_c: unknown, hash: string) => {
+    lastCredentialHash = hash;
+    return { legacyUserId: 'guest-a' };
   });
+  mocks.query.mockImplementation(async () => makeGuestAccountRow());
   mocks.execute.mockResolvedValue({ success: true, rowsAffected: 1 });
   mocks.lifecycle.mockResolvedValue({ phase: 'active', client_id: 'client-a' });
   mocks.user.mockResolvedValue({ registration_state: 'guest' });
@@ -252,7 +274,10 @@ describe('guest login human verification proof', () => {
 
 describe('guest account resolution', () => {
   it('provisions when the route is missing and records a new user', async () => {
-    mocks.route.mockRejectedValue(new Error('account_data_route_not_found'));
+    mocks.route.mockImplementation(async (_c: unknown, hash: string) => {
+      lastCredentialHash = hash;
+      throw new Error('account_data_route_not_found');
+    });
     mocks.provision.mockResolvedValue({
       status: 'ready',
       userId: 'guest-a',
@@ -303,12 +328,7 @@ describe('guest resume credential checks', () => {
   };
 
   it('refuses an expired credential and clears the cookie', async () => {
-    mocks.query.mockResolvedValue({
-      id: 'resume-a',
-      user_id: 'guest-a',
-      expires_at: Date.now() - 1,
-      created_at: Date.now() - 1000,
-    });
+    mocks.query.mockImplementation(async () => makeGuestAccountRow({ expires_at: Date.now() - 1 }));
     const response = await request(undefined, { cookie: resumeCookie });
     expect(response.status).toBe(401);
     clearsResumeCookie(response);
@@ -319,12 +339,9 @@ describe('guest resume credential checks', () => {
   });
 
   it('accepts a credential that expires later', async () => {
-    mocks.query.mockResolvedValue({
-      id: 'resume-a',
-      user_id: 'guest-a',
-      expires_at: Date.now() + 60000,
-      created_at: Date.now() - 1000,
-    });
+    mocks.query.mockImplementation(async () =>
+      makeGuestAccountRow({ expires_at: Date.now() + 60000 })
+    );
     expect((await request(undefined, { cookie: resumeCookie })).status).toBe(200);
   });
 

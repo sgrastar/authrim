@@ -659,7 +659,7 @@ function encodeJsonObjectOrDefault(value: JsonObject | string | null | undefined
 function parseJsonObjectRecord(value: string | null | undefined): Record<string, unknown> {
   if (!value) return {};
   try {
-    const parsed = JSON.parse(value);
+    const parsed: unknown = JSON.parse(value);
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       return parsed as Record<string, unknown>;
     }
@@ -1409,7 +1409,7 @@ export class CanonicalIdentityRepository {
 
   private async buildProfileWebhookOutboxStatements(
     subjectId: string,
-    now: number
+    _now: number
   ): Promise<PreparedStatement[]> {
     const accounts = await this.adapter.query<IdentityAccountRow>(
       `SELECT *
@@ -1442,7 +1442,7 @@ export class CanonicalIdentityRepository {
   private async buildContactWebhookOutboxStatements(
     accountId: string | null,
     subjectId: string | null,
-    now: number
+    _now: number
   ): Promise<PreparedStatement[]> {
     const seen = new Set<string>();
     const accounts: IdentityAccountRow[] = [];

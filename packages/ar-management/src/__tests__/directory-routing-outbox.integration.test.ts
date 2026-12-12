@@ -1,7 +1,6 @@
 import { resolve } from 'node:path';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
-// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import {

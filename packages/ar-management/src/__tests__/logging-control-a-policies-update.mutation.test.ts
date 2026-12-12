@@ -134,7 +134,10 @@ function world(rows: {
   const ownerCarrier = rows.override
     ? [
         {
-          id: String(rows.override.destination_id ?? 'dest_1'),
+          id:
+            typeof rows.override.destination_id === 'string'
+              ? rows.override.destination_id
+              : 'dest_1',
           version: 1,
           overrides_json: JSON.stringify([rows.override]),
         },
@@ -245,7 +248,7 @@ describe('PATCH /rows/:rowId (override update)', () => {
     });
     const [sql, p] = mockAdapter.execute.mock.calls[0];
     expect(sql).toContain('UPDATE admin_destinations');
-    expect(JSON.parse(p[0])[0]).toMatchObject({
+    expect(JSON.parse(String(p[0]))[0]).toMatchObject({
       id: 'pol_1',
       tenant_id: 'tenant-a',
       log_type: 'diagnostic',
@@ -262,12 +265,12 @@ describe('PATCH /rows/:rowId (override update)', () => {
     expect(p.slice(-2)).toEqual(['dest_1', 1]);
     const history = mockAdapter.execute.mock.calls[1];
     expect(String(history[0])).toContain('INSERT INTO admin_config_history');
-    expect(JSON.parse(history[1][6])).toMatchObject({
+    expect(JSON.parse(String(history[1][6]))).toMatchObject({
       destination_id: 'dest_1',
       change_protection: 'approval_required',
       version: 4,
     });
-    expect(JSON.parse(history[1][7])).toMatchObject({
+    expect(JSON.parse(String(history[1][7]))).toMatchObject({
       destination_id: 'dest_1',
       policy_hash: res.body.item.policy_hash,
       version: 5,
@@ -451,7 +454,7 @@ describe('PATCH /fallbacks/:id', () => {
     const [sql, p] = mockAdapter.execute.mock.calls[0];
     expect(sql).toContain('UPDATE settings_documents');
     expect(p.slice(0, 4)).toEqual(['tenant', 'tenant-a', 'tenant-a', 'diagnostic:external_sink']);
-    expect(JSON.parse(p[4])).toEqual({
+    expect(JSON.parse(String(p[4]))).toEqual({
       log_type: 'diagnostic',
       plane: 'external_sink',
       fallback_destination_id: null,

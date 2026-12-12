@@ -1,4 +1,3 @@
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync as SqliteDatabase } from 'node:sqlite';
 import { Hono } from 'hono';
@@ -93,8 +92,6 @@ import { createPlatformLaunchersRouter } from '../routes/platform-launchers';
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
-const ADMIN_MIGRATIONS = new URL('../../../../migrations/admin/d1/', import.meta.url);
-const CORE_MIGRATIONS = new URL('../../../../migrations/core/d1/', import.meta.url);
 const ENV = { DB: {}, DB_ADMIN: {} };
 const PLATFORM_ADMIN = {
   userId: 'op-1',

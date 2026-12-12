@@ -454,7 +454,7 @@ describe('SessionStore', () => {
       mockEnv = {
         ...createMockEnv(),
         DB: metadataD1,
-      } as Env;
+      };
       sessionStore = new SessionStore(mockState as unknown as DurableObjectState, mockEnv);
 
       await sessionStore.createSessionRpc(
@@ -1328,7 +1328,7 @@ describe('SessionStore', () => {
             all: vi.fn().mockResolvedValue({ results: [] }),
           }),
         }),
-      } as unknown as Env;
+      };
 
       const errorSessionStore = new SessionStore(
         mockState as unknown as DurableObjectState,
@@ -1383,7 +1383,7 @@ describe('SessionStore', () => {
             all: vi.fn().mockResolvedValue({ results: [] }),
           }),
         }),
-      } as unknown as Env;
+      };
 
       const errorSessionStore = new SessionStore(
         mockState as unknown as DurableObjectState,
@@ -1429,7 +1429,7 @@ describe('SessionStore', () => {
             }),
           }),
         }),
-      } as unknown as Env;
+      };
 
       const d1SessionStore = new SessionStore(mockState as unknown as DurableObjectState, d1Env);
 
@@ -1464,7 +1464,7 @@ describe('SessionStore', () => {
             all: vi.fn().mockRejectedValue(new Error('D1 list error')),
           }),
         }),
-      } as unknown as Env;
+      };
 
       const errorSessionStore = new SessionStore(
         mockState as unknown as DurableObjectState,

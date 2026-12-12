@@ -567,7 +567,9 @@ describe('tenant service-flow provisioning with the migrated SQL schema', () => 
       "SELECT localizations_json FROM consent_statement_versions WHERE tenant_id='target'"
     );
     expect(copiedVersions).not.toHaveLength(0);
-    expect(Object.keys(JSON.parse(copiedVersions[0].localizations_json))).not.toHaveLength(0);
+    expect(
+      Object.keys(JSON.parse(copiedVersions[0].localizations_json) as Record<string, unknown>)
+    ).not.toHaveLength(0);
     expect(
       await target.adapter.query("SELECT id FROM flows WHERE tenant_id='target' AND is_builtin=1")
     ).toHaveLength(1);

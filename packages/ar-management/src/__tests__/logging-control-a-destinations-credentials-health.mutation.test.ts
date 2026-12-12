@@ -141,7 +141,7 @@ describe('health-check', () => {
     const sqls = mockAdapter.execute.mock.calls.map(([s]) => String(s));
     expect(sqls[0]).toContain('UPDATE admin_destinations');
     expect(mockAdapter.execute.mock.calls[0][1][0]).toBe('failing');
-    expect(JSON.parse(mockAdapter.execute.mock.calls[0][1][1])).toMatchObject({
+    expect(JSON.parse(String(mockAdapter.execute.mock.calls[0][1][1]))).toMatchObject({
       destination_id: 'dest_1',
       check_type: 'quick',
       previous_health_status: 'healthy',
@@ -149,7 +149,7 @@ describe('health-check', () => {
       result: 'failure',
       error_class: 'destination_not_active',
     });
-    expect(JSON.parse(mockAdapter.execute.mock.calls[0][1][2])).toHaveLength(1);
+    expect(JSON.parse(String(mockAdapter.execute.mock.calls[0][1][2]))).toHaveLength(1);
     expect(sqls.some((s) => s.includes('internal_notification_events'))).toBe(true);
     const notify = must(
       mockAdapter.execute.mock.calls.find(([s]) =>

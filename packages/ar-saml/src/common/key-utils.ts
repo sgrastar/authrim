@@ -390,7 +390,10 @@ async function jwkToPublicKeyPem(jwk: JWK): Promise<string> {
 
   // Export as SPKI
   const spki = await crypto.subtle.exportKey('spki', cryptoKey);
-  const spkiBase64 = btoa(String.fromCharCode(...new Uint8Array(spki as ArrayBuffer)));
+  if (!(spki instanceof ArrayBuffer)) {
+    throw new Error('Expected SPKI key export to return ArrayBuffer');
+  }
+  const spkiBase64 = btoa(String.fromCharCode(...new Uint8Array(spki)));
 
   // Format as PEM
   const lines = spkiBase64.match(/.{1,64}/g) || [];
@@ -429,8 +432,11 @@ export async function generateSelfSignedCertificate(
 
   // Export as SPKI (SubjectPublicKeyInfo)
   const spki = await crypto.subtle.exportKey('spki', publicKey);
+  if (!(spki instanceof ArrayBuffer)) {
+    throw new Error('Expected SPKI key export to return ArrayBuffer');
+  }
   const tbsCertificate = buildSelfSignedCertificateTbs(
-    new Uint8Array(spki as ArrayBuffer),
+    new Uint8Array(spki),
     normalizeCertificateSubject(subject),
     options
   );

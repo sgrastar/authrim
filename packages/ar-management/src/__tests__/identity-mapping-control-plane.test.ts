@@ -5274,7 +5274,10 @@ describe('IdentityMappingControlPlaneRepository federation trust and key lifecyc
         {
           updated_at: 1_000,
           active_snapshot_hash: created.snapshotHash,
-          snapshots_json: String(createAdapterInstance.executes[0]?.params[10] ?? '[]'),
+          snapshots_json:
+            typeof createAdapterInstance.executes[0]?.params[10] === 'string'
+              ? createAdapterInstance.executes[0].params[10]
+              : '[]',
         },
       ],
     });

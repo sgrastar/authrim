@@ -681,7 +681,7 @@ describe('decode_input with a durable frame index', () => {
         operation: { ...claimed, phase: 'decode_input', cursor_json: null },
         lease,
         signal,
-      } as TenantBackupStepContext,
+      },
     };
   }
 

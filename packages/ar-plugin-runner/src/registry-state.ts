@@ -501,7 +501,7 @@ export class D1PluginRunnerStateRepository {
       return {
         tenant_shard_id: row.tenant_shard_id,
         binding_ref: bindingRef,
-        data_role: dataRole as ClaimedRunnerShard['dataRole'],
+        data_role: dataRole,
         residency_partition: residencyPartition,
         route_generation: routeGeneration,
       };
@@ -548,7 +548,12 @@ export class D1PluginRunnerStateRepository {
     );
     return candidates.flatMap((row) => {
       const fencingToken = claimedFencing.get(row.tenant_shard_id);
-      if (fencingToken === undefined) return [];
+      if (
+        fencingToken === undefined ||
+        (row.data_role !== 'tenant_core/default' && row.data_role !== 'tenant_core/users')
+      ) {
+        return [];
+      }
       return [
         {
           shardId: row.tenant_shard_id,

@@ -17,15 +17,6 @@ const tenantScope: BackupRowOwnership = {
   idColumn: 'scope_id',
 };
 
-function parent(
-  table: string,
-  child: string,
-  parentColumn: string,
-  ownership: BackupRowOwnership = byTenantId
-): BackupRowOwnership {
-  return { kind: 'parent', table, keys: [{ child, parent: parentColumn }], ownership };
-}
-
 /**
  * Reviewed row selectors for indirect/scoped ownership. This registry is intentionally
  * incomplete; an absent entry is unresolved, never permission to export every row.

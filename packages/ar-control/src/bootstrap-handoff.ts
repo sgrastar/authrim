@@ -333,9 +333,7 @@ function verifyShardSentinel(
   }
   const recordRow = row as Record<string, unknown>;
   const value = consolidated
-    ? (parseShardMetadataCoordinationRow(
-        recordRow as Parameters<typeof parseShardMetadataCoordinationRow>[0]
-      ) as unknown as Record<string, unknown> | null)
+    ? (parseShardMetadataCoordinationRow(recordRow) as unknown as Record<string, unknown> | null)
     : recordRow;
   if (!value) {
     throw new Error('control_bootstrap_migration_sentinel_invalid');

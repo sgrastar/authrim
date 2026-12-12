@@ -214,6 +214,7 @@ export function parseAwsSamlDeploymentSecrets(
       invalid();
     if (Object.hasOwn(value, 'replicationWriterSecret'))
       assertReplicationSecret(value.replicationWriterSecret);
+    const isArray = (input: unknown): boolean => Array.isArray(input);
     if (
       value.formatVersion !== 1 ||
       value.tenantId !== expectedTenantId ||
@@ -222,7 +223,7 @@ export function parseAwsSamlDeploymentSecrets(
       value.backupPassphrase.length > 1024 ||
       !nonEmpty(value.flowHmacSecret, 4096) ||
       value.flowHmacSecret.length < 32 ||
-      !Array.isArray(value.lookupReadKeys as unknown) ||
+      !isArray(value.lookupReadKeys) ||
       value.lookupReadKeys.length < 1 ||
       value.lookupReadKeys.length > 2
     )
@@ -296,14 +297,15 @@ export function parseAwsSamlDeploymentManifest(raw: string): AwsSamlDeploymentMa
     exact(value.backup, ['receipt', 'selection', 'datasets', 'maxSnapshotAgeMs', 'parts']);
     exact(value.core, ['targetId', 'bindingRefs']);
     exact(value.pii, ['targetId', 'bindingRefs']);
+    const isArray = (input: unknown): boolean => Array.isArray(input);
     if (
       value.formatVersion !== 1 ||
       !value.evidence ||
       !value.backup.receipt ||
-      !Array.isArray(value.backup.parts as unknown) ||
+      !isArray(value.backup.parts) ||
       value.backup.parts.length === 0 ||
       value.backup.parts.length > 128 ||
-      !Array.isArray(value.backup.receipt.parts as unknown) ||
+      !isArray(value.backup.receipt.parts) ||
       value.backup.receipt.parts.length !== value.backup.parts.length ||
       !Array.isArray(value.spEntityIds) ||
       value.spEntityIds.length === 0 ||

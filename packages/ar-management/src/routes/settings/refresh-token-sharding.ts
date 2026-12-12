@@ -123,7 +123,8 @@ export async function updateRefreshTokenShardingConfig(c: Context<{ Bindings: En
     }
 
     // Get admin user info from context (if available)
-    const adminUser = (c as any).get?.('adminUser') || 'admin';
+    const rawAdminUser = (c as unknown as { get?: (key: string) => unknown }).get?.('adminUser');
+    const adminUser = typeof rawAdminUser === 'string' && rawAdminUser ? rawAdminUser : 'admin';
 
     // Create new generation
     const newConfig = createNewGeneration(currentConfig, body.shardCount, adminUser);

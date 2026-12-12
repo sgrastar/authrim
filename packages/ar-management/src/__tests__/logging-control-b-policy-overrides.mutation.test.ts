@@ -88,7 +88,8 @@ function arrange(input: {
   mockAdapter.query.mockImplementation(async (sql: string) => {
     if (String(sql).includes('FROM admin_destinations')) {
       if (!current) return [];
-      const ownerId = String(current.destination_id ?? 'dest_0');
+      const ownerId =
+        typeof current.destination_id === 'string' ? current.destination_id : 'dest_0';
       return [
         destinationRow({
           id: ownerId,

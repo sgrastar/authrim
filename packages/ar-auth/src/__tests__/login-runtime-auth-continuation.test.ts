@@ -30,9 +30,15 @@ function fixture() {
   add('auth-visit', 'auth');
   add('code-visit', 'code', 'auth-visit');
   add('current', 'details', 'code-visit', 'waiting_input');
-  const query = vi.fn(
-    async (_sql: string, params: unknown[]) => rows.get(params.join('/')) ?? null
-  );
+  const query = vi.fn(async (_sql: string, params: unknown[]) => {
+    const [tenant, interaction] = params;
+    const prefix = `${String(tenant)}/${String(interaction)}/`;
+    const matched: Visit[] = [];
+    for (const [key, value] of rows.entries()) {
+      if (key.startsWith(prefix)) matched.push(value);
+    }
+    return matched.length > 0 ? { steps_json: JSON.stringify(matched) } : null;
+  });
   const input = {
     db: { queryOne: query } as unknown as DatabaseAdapter,
     tenantId: 'tenant',
@@ -67,7 +73,7 @@ describe('server-recorded authentication continuation', () => {
       current_visit_id: 'current',
     });
     for (const [sql, params] of f.query.mock.calls) {
-      expect(sql).toContain('tenant_id = ? AND interaction_id = ? AND id = ?');
+      expect(sql).toContain('tenant_id = ? AND id = ?');
       expect(params.slice(0, 2)).toEqual(['tenant', 'interaction']);
     }
   });

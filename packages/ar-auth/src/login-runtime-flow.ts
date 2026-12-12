@@ -228,7 +228,7 @@ const ACTIVE_STEP_STATES = new Set(['pending', 'waiting_input', 'processing']);
 function parseFlowInteractionSteps(raw: string | null | undefined): StoredFlowInteractionStep[] {
   if (!raw) return [];
   try {
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
     return parsed
       .filter(
@@ -2178,8 +2178,14 @@ async function validateRuntimeAuthorizationChallengeBinding(
 
   let challenge: Challenge | null = null;
   try {
-    const challengeStore = await getChallengeStoreByChallengeId(c.env, challengeId, tenantId);
-    challenge = (await challengeStore.getChallengeRpc(challengeId)) as Challenge | null;
+    const challengeStore = (await getChallengeStoreByChallengeId(
+      c.env,
+      challengeId,
+      tenantId
+    )) as unknown as {
+      getChallengeRpc: (id: string) => Promise<Challenge | null>;
+    };
+    challenge = await challengeStore.getChallengeRpc(challengeId);
   } catch {
     challenge = null;
   }
@@ -6038,7 +6044,13 @@ export async function loginRuntimeEmailVerificationChallengeHandler(c: AuthConte
     EMAIL_VERIFICATION_PROTOCOL_CHALLENGE_TTL_SECONDS,
     interaction.expires_at - now
   );
-  const challengeStore = await getChallengeStoreByChallengeId(c.env, challengeId, tenantId);
+  const challengeStore = (await getChallengeStoreByChallengeId(
+    c.env,
+    challengeId,
+    tenantId
+  )) as unknown as {
+    storeChallengeRpc: (payload: Record<string, unknown>) => Promise<unknown>;
+  };
   await challengeStore.storeChallengeRpc({
     id: `email_verification_protocol:${challengeId}`,
     tenantId,

@@ -130,7 +130,10 @@ describe('durable backup operation leases', () => {
         "SELECT validation_summary_json FROM tenant_backup_operations WHERE id='operation-a'"
       )
       .get() as { validation_summary_json: string };
-    expect(JSON.parse(summaryRow.validation_summary_json).sessions).toEqual({});
+    expect(
+      (JSON.parse(summaryRow.validation_summary_json) as { sessions: Record<string, unknown> })
+        .sessions
+    ).toEqual({});
     expect(
       db
         .prepare(
@@ -247,9 +250,13 @@ describe('durable backup operation leases', () => {
         "SELECT validation_summary_json FROM tenant_backup_operations WHERE id='operation-a'"
       )
       .get() as { validation_summary_json: string };
-    expect(JSON.parse(summaryRow.validation_summary_json).sessions[index.sessionId]?.state).toBe(
-      'deleting'
-    );
+    expect(
+      (
+        JSON.parse(summaryRow.validation_summary_json) as {
+          sessions: Record<string, { state?: string }>;
+        }
+      ).sessions[index.sessionId]?.state
+    ).toBe('deleting');
     expect(
       db
         .prepare(
@@ -360,7 +367,9 @@ describe('durable backup operation leases', () => {
     let clock = 101;
     const handlers: TenantBackupOperationHandlers = {
       async run({ operation }) {
-        const page = operation.cursor_json ? Number(JSON.parse(operation.cursor_json).page) : 0;
+        const page = operation.cursor_json
+          ? Number((JSON.parse(operation.cursor_json) as { page: number }).page)
+          : 0;
         return {
           phase: 'capture',
           cursor: JSON.stringify({ page: page + 1 }),

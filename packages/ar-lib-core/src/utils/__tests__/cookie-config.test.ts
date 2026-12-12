@@ -4,7 +4,6 @@ import {
   getCookieOptions,
   getSessionCookieSameSite,
   isSameOrigin,
-  type CookieSameSite,
 } from '../cookie-config';
 import type { Env } from '../../types/env';
 
@@ -35,16 +34,14 @@ describe('cookie config', () => {
 
   it('uses None for cross-origin session cookies unless explicitly overridden', () => {
     expect(getSessionCookieSameSite(env({}))).toBe('None');
-    expect(getSessionCookieSameSite(env({ COOKIE_SAME_SITE: 'Lax' as CookieSameSite }))).toBe(
-      'Lax'
-    );
+    expect(getSessionCookieSameSite(env({ COOKIE_SAME_SITE: 'Lax' }))).toBe('Lax');
   });
 
   it('defaults admin cookies to Lax even when global cookie SameSite is None', () => {
     expect(
       getAdminCookieSameSite(
         env({
-          COOKIE_SAME_SITE: 'None' as CookieSameSite,
+          COOKIE_SAME_SITE: 'None',
           ADMIN_UI_URL: 'https://admin.example.com',
         })
       )
@@ -52,9 +49,7 @@ describe('cookie config', () => {
   });
 
   it('allows admin cookies to inherit stricter global SameSite values', () => {
-    expect(getAdminCookieSameSite(env({ COOKIE_SAME_SITE: 'Strict' as CookieSameSite }))).toBe(
-      'Strict'
-    );
+    expect(getAdminCookieSameSite(env({ COOKIE_SAME_SITE: 'Strict' }))).toBe('Strict');
   });
 
   it('always emits Secure cookie options for SameSite=None compatibility', () => {

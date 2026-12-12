@@ -227,7 +227,7 @@ describe('notifications/delivery/run', () => {
       payload: { n: 1 },
     });
     expect(firstAttemptRecorded()).toEqual({
-      id: expect.stringMatching(/^inda_/),
+      id: expect.stringMatching(/^inda_/) as unknown,
       event_id: 'ine_1',
       route_id: 'indr_1',
       provider: 'webhook',
@@ -347,7 +347,7 @@ describe('notifications/delivery/run', () => {
         },
       ]);
       expect(firstAttemptRecorded()).toEqual({
-        id: expect.stringMatching(/^inda_/),
+        id: expect.stringMatching(/^inda_/) as unknown,
         event_id: 'ine_1',
         route_id: 'indr_1',
         provider: 'webhook',

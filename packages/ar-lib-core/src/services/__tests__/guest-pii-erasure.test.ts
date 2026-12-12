@@ -69,17 +69,12 @@ describe('Guest PII trigger-free CAS fence and bounded erasure', () => {
       )
     ).rejects.toThrow();
     await expect(
-      mutateAccountPiiRecord(
-        f.adapter,
-        {
-          tenantId: f.receipt.tenantId,
-          userId: f.receipt.userId,
-          accountId: f.receipt.accountId,
-        },
-        (draft) => {
-          draft.email = 'late@example.invalid';
-        }
-      )
+      mutateAccountPiiRecord(f.adapter, {
+        tenantId: f.receipt.tenantId,
+        userId: f.receipt.userId,
+        accountId: f.receipt.accountId,
+        setFields: { email: 'late@example.invalid' },
+      })
     ).rejects.toThrow();
     // General anonymization remains under its existing lifecycle/TTL, including after Guest deletion.
     f.insert('pii_erasure_tombstones', f.rows.pii_erasure_tombstones);
@@ -105,17 +100,12 @@ describe('Guest PII trigger-free CAS fence and bounded erasure', () => {
     const f = await fixture(true);
     await f.port.start(f.receipt);
     await expect(
-      mutateAccountPiiRecord(
-        f.adapter,
-        {
-          tenantId: f.receipt.tenantId,
-          userId: f.receipt.userId,
-          accountId: f.receipt.accountId,
-        },
-        (draft) => {
-          draft.email = 'concurrent@example.invalid';
-        }
-      )
+      mutateAccountPiiRecord(f.adapter, {
+        tenantId: f.receipt.tenantId,
+        userId: f.receipt.userId,
+        accountId: f.receipt.accountId,
+        setFields: { email: 'concurrent@example.invalid' },
+      })
     ).rejects.toThrow();
     await expect(
       executeWithActiveAccountPiiAnchor(
@@ -140,17 +130,12 @@ describe('Guest PII trigger-free CAS fence and bounded erasure', () => {
     const f = await fixture();
     await f.port.start(f.receipt);
     // Another account in the same tenant or another tenant remains writable through the anchor CAS.
-    await mutateAccountPiiRecord(
-      f.adapter,
-      {
-        tenantId: f.receipt.tenantId,
-        userId: 'other-user',
-        accountId: 'account:other-user',
-      },
-      (draft) => {
-        draft.email = 'other@example.invalid';
-      }
-    );
+    await mutateAccountPiiRecord(f.adapter, {
+      tenantId: f.receipt.tenantId,
+      userId: 'other-user',
+      accountId: 'account:other-user',
+      setFields: { email: 'other@example.invalid' },
+    });
     await executeWithActiveAccountPiiAnchor(
       f.adapter,
       {

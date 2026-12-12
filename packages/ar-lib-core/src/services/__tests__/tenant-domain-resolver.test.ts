@@ -38,7 +38,7 @@ describe('tenant-domain-resolver', () => {
     const result = await resolveTenantCandidatesFromEmailDomain(
       adapter,
       'user@example.com',
-      {} as never
+      {}
     );
 
     expect(result).toEqual([
@@ -58,7 +58,7 @@ describe('tenant-domain-resolver', () => {
       { tenant_id: 'beta', priority: 10 },
     ]);
 
-    const result = await resolveTenantFromEmailDomain(adapter, 'user@example.com', {} as never);
+    const result = await resolveTenantFromEmailDomain(adapter, 'user@example.com', {});
 
     expect(result).toBe('acme');
   });
@@ -68,10 +68,10 @@ describe('tenant-domain-resolver', () => {
     vi.mocked(adapter.query).mockRejectedValue(new Error('db failed'));
 
     await expect(
-      resolveTenantCandidatesFromEmailDomain(adapter, 'user@example.com', {} as never)
+      resolveTenantCandidatesFromEmailDomain(adapter, 'user@example.com', {})
     ).resolves.toEqual([]);
     await expect(
-      resolveTenantFromEmailDomain(adapter, 'user@example.com', {} as never)
+      resolveTenantFromEmailDomain(adapter, 'user@example.com', {})
     ).resolves.toBeNull();
   });
 });

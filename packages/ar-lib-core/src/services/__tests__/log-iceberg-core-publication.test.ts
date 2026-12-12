@@ -1,7 +1,4 @@
-import {
-  readCurrentStreamSql,
-  readRenderedMigrationSql,
-} from '../../../../../test/helpers/migration-source.mjs';
+import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
 import { TenantBackupMutationAdmission } from '../tenant-portability/mutation-admission';
@@ -161,7 +158,7 @@ async function fixture(mode: 'pipeline' | 'scheduled', actualControl = false, sa
       completeTenantBackupMutationPermit: async (value: { tenantId: string; permitId: string }) => {
         if (actualControl) await admission.complete(value.tenantId, value.permitId, Date.now());
       },
-    } as unknown as NonNullable<LogIcebergRuntimeEnv['CONTROL']>,
+    },
     OBJECT_ENCRYPTION_ROOT_KEY: f.keys.rootKeyHex,
     LOG_ARCHIVE_ROOT_KEYRING: JSON.stringify({
       schema_version: 1,

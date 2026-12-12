@@ -125,7 +125,7 @@ const exportRow = (extra: Record<string, unknown> = {}) => ({
 
 function findingsToParentJobs(items: Array<Record<string, unknown>>) {
   return items.map((item) => ({
-    id: String(item.message_job_id ?? 'lmj_parent'),
+    id: typeof item.message_job_id === 'string' ? item.message_job_id : 'lmj_parent',
     tenant_key: item.tenant_key ?? null,
     kind: item.job_kind ?? 'export_build',
     status: item.job_status ?? 'failed',

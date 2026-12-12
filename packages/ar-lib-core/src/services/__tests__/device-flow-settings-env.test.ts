@@ -13,11 +13,11 @@ describe('device flow settings from the environment', () => {
     ['DEVICE_FLOW_SLOW_DOWN_INCREMENT', 'slowDownIncrement', '10', 10, 5],
     ['DEVICE_FLOW_MAX_POLL_COUNT', 'maxPollCount', '200', 200, 120],
   ] as const)('%s is read whole and in range', async (name, field, good, expected, fallback) => {
-    await expect(resolveDeviceFlowPolicy({ [name]: good } as never, 't')).resolves.toMatchObject({
+    await expect(resolveDeviceFlowPolicy({ [name]: good }, 't')).resolves.toMatchObject({
       [field]: expected,
     });
     for (const bad of ['4000.9', '60junk', '1e2', '-5', 'abc', '0', '99999']) {
-      const policy = await resolveDeviceFlowPolicy({ [name]: bad } as never, 't');
+      const policy = await resolveDeviceFlowPolicy({ [name]: bad }, 't');
       expect(policy[field], `${name}=${bad}`).toBe(fallback);
     }
   });
@@ -50,10 +50,10 @@ describe('device flow settings from the environment', () => {
       },
       'settings:client:t:c:device-flow': { 'device_flow.expires_in': 1500 },
     });
-    await expect(resolveDeviceFlowPolicy({ SETTINGS } as never, 't', 'c')).resolves.toMatchObject({
+    await expect(resolveDeviceFlowPolicy({ SETTINGS }, 't', 'c')).resolves.toMatchObject({
       expiresIn: 800,
     });
-    await expect(resolveDeviceFlowPolicy({ SETTINGS } as never, 't')).resolves.toMatchObject({
+    await expect(resolveDeviceFlowPolicy({ SETTINGS }, 't')).resolves.toMatchObject({
       expiresIn: 700,
     });
   });
@@ -63,11 +63,11 @@ describe('device flow settings from the environment', () => {
       'settings:tenant:t:device-flow': { 'device_flow.poll_interval': 10 },
       'settings:client:t:c:device-flow': { 'device_flow.poll_interval': 20 },
     });
-    await expect(resolveDeviceFlowPolicy({ SETTINGS } as never, 't', 'c')).resolves.toMatchObject({
+    await expect(resolveDeviceFlowPolicy({ SETTINGS }, 't', 'c')).resolves.toMatchObject({
       pollInterval: 20,
     });
     await expect(
-      resolveDeviceFlowPolicy({ SETTINGS } as never, 't', 'other')
+      resolveDeviceFlowPolicy({ SETTINGS }, 't', 'other')
     ).resolves.toMatchObject({
       pollInterval: 10,
     });
@@ -82,7 +82,7 @@ describe('the user code format from the environment', () => {
   // A new KV object per call: the reader keeps the environment it first saw for each KV binding
   const format = async (env: Record<string, unknown>, stored?: Record<string, unknown>) => {
     const SETTINGS = stored ? kv({ [TENANT]: stored }) : undefined;
-    const policy = await resolveDeviceFlowPolicy({ ...env, SETTINGS } as never, 't');
+    const policy = await resolveDeviceFlowPolicy({ ...env, SETTINGS }, 't');
     return [policy.userCodeCharset, policy.userCodeLength];
   };
   const CHARSET = 'DEVICE_FLOW_USER_CODE_CHARSET';
@@ -184,7 +184,7 @@ describe('the user code format from the environment', () => {
         'device_flow.user_code_length': 16,
       },
     });
-    const policy = await resolveDeviceFlowPolicy({ SETTINGS } as never, 't', 'c');
+    const policy = await resolveDeviceFlowPolicy({ SETTINGS }, 't', 'c');
     expect([policy.userCodeCharset, policy.userCodeLength]).toEqual(['BASE31', 8]);
   });
 });

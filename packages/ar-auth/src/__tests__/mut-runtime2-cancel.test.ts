@@ -80,6 +80,21 @@ function storedRows(
   mocks.coreAdapter.queryOne.mockImplementation(async (sql: string) => {
     const text = String(sql);
     if (text.includes('SELECT state FROM flow_interactions')) return { state: 'completed' };
+    const stepsJson = JSON.stringify([
+      {
+        id: 'step_1',
+        node_id: 'auth',
+        step_id: 'auth:step',
+        state: 'waiting_input',
+        selected_handle: null,
+        state_json: null,
+        created_at: 1,
+        updated_at: 1,
+      },
+    ]);
+    if (text.includes('SELECT steps_json FROM flow_interactions')) {
+      return { steps_json: stepsJson };
+    }
     if (text.includes('FROM flow_interactions')) {
       return {
         id: 'interaction_1',
@@ -91,6 +106,7 @@ function storedRows(
         state: options.state ?? 'active',
         current_node_id: 'auth',
         current_step_id: 'auth:step',
+        steps_json: stepsJson,
         context_json: JSON.stringify(options.context ?? appRequest),
         ...signed,
       };
@@ -240,8 +256,13 @@ describe('cancelling a sign-in', () => {
       sql: string;
       params: unknown[];
     }>;
-    expect(statements[1]?.sql).toContain("SET state = 'failed', state_json = ?");
-    expect(JSON.parse(String(statements[1]?.params[0]))).toEqual({
+    expect(statements[0]?.sql).toContain("SET state = 'failed', steps_json = ?");
+    const cancelledSteps = JSON.parse(String(statements[0]?.params[0])) as Array<{
+      state: string;
+      state_json: string;
+    }>;
+    expect(cancelledSteps[0]?.state).toBe('failed');
+    expect(JSON.parse(String(cancelledSteps[0]?.state_json))).toEqual({
       cancelled_by_user: true,
       cancelled_at_ms: expect.any(Number) as unknown,
     });

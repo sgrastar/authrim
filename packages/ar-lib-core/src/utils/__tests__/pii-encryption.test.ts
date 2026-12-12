@@ -587,9 +587,9 @@ describe('PIIEncryptionService', () => {
 
       const encrypted = await service.encryptFields(data, ['email', 'phone_number', 'name']);
 
-      expect(isEncrypted(encrypted.email as string)).toBe(true);
-      expect(isEncrypted(encrypted.phone_number as string)).toBe(true);
-      expect(isEncrypted(encrypted.name as string)).toBe(true);
+      expect(isEncrypted(encrypted.email)).toBe(true);
+      expect(isEncrypted(encrypted.phone_number)).toBe(true);
+      expect(isEncrypted(encrypted.name)).toBe(true);
       expect(encrypted.id).toBe('12345'); // Unchanged
 
       const decrypted = await service.decryptFields(encrypted, ['email', 'phone_number', 'name']);

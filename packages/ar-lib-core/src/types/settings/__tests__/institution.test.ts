@@ -32,7 +32,7 @@ function kv(documents: Record<string, unknown>): KVNamespace {
 
 async function effective(documents: Record<string, unknown>, env: Record<string, string> = {}) {
   const { values } = await resolveEffectiveSettingsWithSources(
-    { SETTINGS: kv(documents), ...env } as never,
+    { SETTINGS: kv(documents), ...env },
     'institution',
     { tenantId: 'acme' }
   );

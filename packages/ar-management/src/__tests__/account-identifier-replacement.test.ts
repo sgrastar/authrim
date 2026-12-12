@@ -232,8 +232,8 @@ describe('account identifier replacement handlers', () => {
     expect(mocks.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO account_pii_records'),
-          params: expect.arrayContaining(['new@example.com']),
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+          params: expect.arrayContaining(['new@example.com']) as unknown,
         }),
       ]),
       expect.anything()
@@ -323,8 +323,8 @@ describe('account identifier replacement handlers', () => {
     expect(mocks.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
         expect.objectContaining({
-          sql: expect.stringContaining('INSERT INTO account_pii_records'),
-          params: expect.arrayContaining(['new@example.com']),
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+          params: expect.arrayContaining(['new@example.com']) as unknown,
         }),
       ]),
       expect.anything()
@@ -367,13 +367,13 @@ describe('account identifier replacement handlers', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
       expect.objectContaining({
         errorCode: 'AR030007',
-        errorId: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+        errorId: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
         deliveryFailureCode: 'notification_delivery_dispatch_exception',
       })
     );
@@ -391,7 +391,7 @@ describe('account identifier replacement handlers', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
@@ -413,7 +413,7 @@ describe('account identifier replacement handlers', () => {
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
-      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u),
+      error_id: expect.stringMatching(/^[a-f0-9-]{36}$/u) as unknown,
     });
     expect(mocks.warn).toHaveBeenCalledWith(
       'Email verification delivery failed',
@@ -731,7 +731,7 @@ describe('account identifier replacement handlers', () => {
     expect(response.status).toBe(200);
     expect(mocks.batch).toHaveBeenCalledWith(
       expect.arrayContaining([
-        expect.objectContaining({ params: expect.arrayContaining(['canceled']) }),
+        expect.objectContaining({ params: expect.arrayContaining(['canceled']) as unknown }),
       ])
     );
   });

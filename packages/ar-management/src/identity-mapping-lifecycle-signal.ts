@@ -428,7 +428,7 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
   try {
     const parsedMeta: unknown = JSON.parse(event.decision_json);
     if (!parsedMeta || typeof parsedMeta !== 'object' || Array.isArray(parsedMeta)) conflict();
-    decisionMeta = parsedMeta as { id?: unknown; created_at?: unknown };
+    decisionMeta = parsedMeta;
   } catch {
     conflict();
   }

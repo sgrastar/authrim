@@ -38,10 +38,10 @@ class InMemoryRefreshTokenFamilyIndexAdapter implements DatabaseAdapter {
     if (sql.includes('SELECT jti, client_id, generation FROM user_token_families')) {
       const tenantId = params?.[0] as string;
       const userId = params?.[1] as string;
-      const maybeClientId = typeof params?.[2] === 'string' ? (params?.[2] as string) : undefined;
+      const maybeClientId = typeof params?.[2] === 'string' ? (params?.[2]) : undefined;
       const maybeNow =
         typeof params?.[2] === 'number'
-          ? (params?.[2] as number)
+          ? (params?.[2])
           : (params?.[3] as number | undefined);
       return this.all()
         .filter((row) => row.user_id === userId && row.tenant_id === tenantId)

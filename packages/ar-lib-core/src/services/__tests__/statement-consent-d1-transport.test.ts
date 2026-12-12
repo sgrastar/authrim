@@ -16,9 +16,19 @@ import {
   type StatementConsentTransition,
 } from '../statement-consent-transitions';
 
-type LocalD1 = Awaited<ReturnType<import('miniflare').Miniflare['getD1Database']>>;
-type LocalStatement = ReturnType<LocalD1['prepare']>;
-type LocalSession = ReturnType<LocalD1['withSession']>;
+type LocalD1 = D1Database;
+type LocalStatement = D1PreparedStatement;
+type LocalSession = D1DatabaseSession;
+
+interface MiniflareLike {
+  getD1Database(bindingName: string, workerName?: string): Promise<D1Database>;
+  dispose(): Promise<void>;
+}
+
+interface MiniflareModule {
+  Miniflare: new (options: Record<string, unknown>) => MiniflareLike;
+  convertV4MiniflareOptions: (options: Record<string, unknown>) => Record<string, unknown>;
+}
 
 function transitionInput(
   tenant = 'tenant-a',
@@ -171,7 +181,7 @@ async function binding() {
   const entry = require.resolve('miniflare', { paths: [require.resolve('wrangler')] });
   const { Miniflare, convertV4MiniflareOptions } = (await import(
     pathToFileURL(entry).href
-  )) as typeof import('miniflare');
+  )) as MiniflareModule;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       name: 'consent-local',

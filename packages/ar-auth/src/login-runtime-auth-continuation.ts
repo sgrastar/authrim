@@ -71,7 +71,7 @@ export async function runtimeAuthenticationContinuation(input: {
   const visitsById = new Map<string, Visit>();
   if (row?.steps_json) {
     try {
-      const parsed = JSON.parse(row.steps_json);
+      const parsed: unknown = JSON.parse(row.steps_json);
       if (Array.isArray(parsed)) {
         for (const item of parsed) {
           if (

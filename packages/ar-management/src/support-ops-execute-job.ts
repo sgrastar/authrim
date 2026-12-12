@@ -614,7 +614,7 @@ async function run(
       let allTargets: Array<{ target_id: string; block_reason?: string | null }> = [];
       if (cohortRow?.targets_json) {
         try {
-          const parsed = JSON.parse(cohortRow.targets_json);
+          const parsed: unknown = JSON.parse(cohortRow.targets_json);
           if (Array.isArray(parsed)) {
             allTargets = parsed as Array<{ target_id: string; block_reason?: string | null }>;
           }

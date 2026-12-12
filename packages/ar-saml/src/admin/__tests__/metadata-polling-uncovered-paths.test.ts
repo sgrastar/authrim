@@ -99,7 +99,7 @@ function useSource(row: Row | null, jobCursor?: string, document?: Row) {
     row && document
       ? {
           ...row,
-          active_metadata_document_id: String(document.id ?? 'samlmd_old'),
+          active_metadata_document_id: typeof document.id === 'string' ? document.id : 'samlmd_old',
           metadata_documents_json: JSON.stringify([
             {
               id: 'samlmd_old',
@@ -294,7 +294,9 @@ describe('refreshFederationMetadataSource preconditions and failures', () => {
       ).rejects.toBeDefined();
       expect(failureReason()).toBe(code);
       const polling = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
-      expect(JSON.parse(String(polling?.[1]?.[0])).polling).toMatchObject({ lastErrorCode: code });
+      expect((JSON.parse(String(polling?.[1]?.[0])) as { polling: unknown }).polling).toMatchObject(
+        { lastErrorCode: code }
+      );
       const jobUpdate = executeCalls(mocks.admin!, 'UPDATE admin_jobs')[0];
       expect(jobUpdate?.[1]?.[0]).toBe('failed');
       expect(JSON.parse(String(jobUpdate?.[1]?.[1]))).toEqual({ errorCode: code });
@@ -326,7 +328,9 @@ describe('refreshFederationMetadataSource preconditions and failures', () => {
     expect(failureReason()).toBe('metadata_expired');
     expect(mocks.admin!.batch).not.toHaveBeenCalled();
     const polling = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
-    expect(JSON.parse(String(polling?.[1]?.[0])).polling).toMatchObject({ sourceState: 'expired' });
+    expect((JSON.parse(String(polling?.[1]?.[0])) as { polling: unknown }).polling).toMatchObject({
+      sourceState: 'expired',
+    });
   });
 
   it.each([
@@ -443,7 +447,9 @@ describe('refreshFederationMetadataSource 304 handling', () => {
       providerCursor: 'p-24',
     });
     const pollingWrite = executeCalls(mocks.admin!, 'SET protocol_payload_json = ?')[0];
-    expect(JSON.parse(String(pollingWrite?.[1]?.[0])).polling).toMatchObject({
+    expect(
+      (JSON.parse(String(pollingWrite?.[1]?.[0])) as { polling: unknown }).polling
+    ).toMatchObject({
       etag: '"v1"',
       validatorSourceUrl: FED_URL,
       lastSuccessAt: 5_000,

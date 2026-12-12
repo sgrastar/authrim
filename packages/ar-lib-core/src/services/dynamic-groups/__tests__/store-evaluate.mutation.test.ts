@@ -210,7 +210,9 @@ describe('evaluate', () => {
     const { reader } = makeReader([V]);
     prepareMock.mockResolvedValue(makeAudit());
     await new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader);
-    expect(JSON.parse(auditArgOf(prepareMock).row.payload_json).generation).toBe(1);
+    expect(
+      (JSON.parse(auditArgOf(prepareMock).row.payload_json) as { generation: number }).generation
+    ).toBe(1);
   });
 
   it('maps unexpected failures to group_input_unavailable and keeps group_* codes', async () => {

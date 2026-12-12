@@ -190,14 +190,14 @@ function serve(data: Partial<Data>) {
         const combined = [...all.localizations, ...flowLocalizations];
         const byVersion = new Map<string, Record<string, unknown>>();
         for (const loc of combined) {
-          const vid = String(loc.version_id ?? '');
+          const vid = typeof loc.version_id === 'string' ? loc.version_id : '';
           if (!vid || (ids.size > 0 && !ids.has(vid))) continue;
           const map = byVersion.get(vid) ?? {};
-          const lang = String(loc.language ?? 'en');
+          const lang = typeof loc.language === 'string' ? loc.language : 'en';
           map[lang] = {
             id: `loc-${vid}-${lang}`,
-            title: String(loc.title ?? ''),
-            description: String(loc.description ?? ''),
+            title: typeof loc.title === 'string' ? loc.title : '',
+            description: typeof loc.description === 'string' ? loc.description : '',
             document_url: null,
             inline_content: null,
             processing_purpose: null,

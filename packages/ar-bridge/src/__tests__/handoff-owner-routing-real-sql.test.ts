@@ -24,9 +24,9 @@ const AS_SESSION = 'g1:apac:1:session_as_owner';
 const RP_SESSION = 'g1:apac:1:session_rp_owner';
 const ORIGIN = 'https://rp.example.test';
 const world = vi.hoisted(() => ({
-  metadata: undefined as unknown,
-  core: undefined as unknown,
-  pii: undefined as unknown,
+  metadata: undefined as DatabaseAdapter | undefined,
+  core: undefined as DatabaseAdapter | undefined,
+  pii: undefined as DatabaseAdapter | undefined,
   routeError: null as string | null,
   actualResolver: false,
   logErrors: [] as Array<unknown>,
@@ -292,7 +292,7 @@ async function ownerRuntime(
     batch(statements: Array<{ all(): Promise<unknown> }>): Promise<unknown[]>;
   };
   const runtimeRecord = runtime as Record<string, unknown>;
-  const baseUsers = runtimeRecord.AUTHRIM_TDB_USERS_OWNER as unknown as D1LikeSession;
+  const baseUsers = runtimeRecord.AUTHRIM_TDB_USERS_OWNER as D1LikeSession;
   const readShardMeta = () => {
     const query = buildReadShardMetadataQuery('tenant_core/users');
     const rawRow = core.raw.prepare(query.sql).get(...(query.params as [])) as

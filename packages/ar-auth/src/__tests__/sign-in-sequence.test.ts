@@ -3746,8 +3746,8 @@ describe('sign-in sequences through the real handlers', () => {
       ]);
       const historyRows = await rows('SELECT history_json FROM user_consent_records');
       const historyActions = (
-        historyRows[0]?.history_json
-          ? (JSON.parse(String(historyRows[0].history_json)) as Array<{ action: string }>)
+        typeof historyRows[0]?.history_json === 'string'
+          ? (JSON.parse(historyRows[0].history_json) as Array<{ action: string }>)
           : []
       ).map(({ action }) => ({ action }));
       expect(historyActions).toEqual([

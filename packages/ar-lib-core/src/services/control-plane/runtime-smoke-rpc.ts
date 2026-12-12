@@ -502,7 +502,7 @@ export async function inspectRuntimeSmokeBinding(input: {
     }
     const parsedMetadata = parseShardMetadataCoordinationRow(coordinationRow);
     metadata = parsedMetadata
-      ? ({ ...parsedMetadata } as unknown as RuntimeSmokeMetadataRow)
+      ? ({ ...parsedMetadata })
       : null;
   } else {
     try {

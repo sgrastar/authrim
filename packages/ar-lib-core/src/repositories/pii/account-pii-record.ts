@@ -45,9 +45,7 @@ export function toCanonicalSubjectId(userId: string, subjectId?: string | null):
   return `subject:${normalizedUser}`;
 }
 
-export function parsePiiJsonObject(
-  raw: string | unknown | null | undefined
-): Record<string, unknown> {
+export function parsePiiJsonObject(raw: unknown): Record<string, unknown> {
   if (!raw) return {};
   if (typeof raw === 'object' && !Array.isArray(raw)) {
     return { ...(raw as Record<string, unknown>) };
@@ -64,9 +62,7 @@ export function parsePiiJsonObject(
   return {};
 }
 
-export function parseAccountWebhookSnapshots(
-  raw: string | unknown | null | undefined
-): AccountWebhookSnapshotMap {
+export function parseAccountWebhookSnapshots(raw: unknown): AccountWebhookSnapshotMap {
   const parsed = parsePiiJsonObject(raw);
   const result: AccountWebhookSnapshotMap = {};
   for (const [key, value] of Object.entries(parsed)) {

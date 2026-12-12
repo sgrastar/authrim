@@ -182,7 +182,7 @@ function parseResultJson(raw: string | null): StoredResultJson {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('tenant_provisioning_result_invalid');
   }
-  return parsed as StoredResultJson;
+  return parsed;
 }
 
 function parseStepsJson(raw: string | null): StoredStepJson[] {

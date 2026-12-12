@@ -11,6 +11,16 @@ import { guestDeletionReceiptFixture } from './guest-deletion-receipt-fixture';
 import { guestErasureBoundaryId, type GuestErasureSourceReceipt } from '../guest-deletion-receipt';
 import { createGuestPiiErasurePort } from '../guest-pii-erasure';
 
+interface MiniflareLike {
+  getD1Database(bindingName: string, workerName?: string): Promise<D1Database>;
+  dispose(): Promise<void>;
+}
+
+interface MiniflareModule {
+  Miniflare: new (options: Record<string, unknown>) => MiniflareLike;
+  convertV4MiniflareOptions: (options: Record<string, unknown>) => Record<string, unknown>;
+}
+
 const disposals: Array<() => Promise<void>> = [];
 afterEach(async () => {
   for (const dispose of disposals.splice(0)) await dispose();
@@ -21,7 +31,7 @@ async function fixture() {
   const entry = require.resolve('miniflare', { paths: [require.resolve('wrangler')] });
   const { Miniflare, convertV4MiniflareOptions } = (await import(
     pathToFileURL(entry).href
-  )) as typeof import('miniflare');
+  )) as MiniflareModule;
   const runtime = new Miniflare(
     convertV4MiniflareOptions({
       name: 'guest-pii-native',
@@ -100,17 +110,12 @@ it('native Workerd D1 executes trigger-free PII schema, blocks anchor-guarded wr
   const f = await fixture();
   let marker = await f.port.start(f.receipt);
   await expect(
-    mutateAccountPiiRecord(
-      f.adapter,
-      {
-        tenantId: f.receipt.tenantId,
-        userId: f.receipt.userId,
-        accountId: f.receipt.accountId,
-      },
-      (draft) => {
-        draft.email = 'other@example.invalid';
-      }
-    )
+    mutateAccountPiiRecord(f.adapter, {
+      tenantId: f.receipt.tenantId,
+      userId: f.receipt.userId,
+      accountId: f.receipt.accountId,
+      setFields: { email: 'other@example.invalid' },
+    })
   ).rejects.toThrow();
   expect(
     await f.adapter.queryOne(

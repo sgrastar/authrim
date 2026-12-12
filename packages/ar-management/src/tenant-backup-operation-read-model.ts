@@ -137,7 +137,7 @@ export class TenantBackupOperationReadModel {
     intent: TenantBackupRequestIntent;
     view: TenantBackupOperationView;
   } | null> {
-    const operation = (await this.operations.get(tenantId, operationId)) as OperationColumns | null;
+    const operation: OperationColumns | null = await this.operations.get(tenantId, operationId);
     if (!operation) return null;
     const intent = await this.requests.load(tenantId, operationId);
     const valSummary = parseValidationSummaryDocument(operation.validation_summary_json);

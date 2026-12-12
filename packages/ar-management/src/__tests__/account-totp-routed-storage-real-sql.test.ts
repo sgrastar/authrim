@@ -21,7 +21,6 @@ import {
   type TotpCredential,
   type TotpProfile,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { DatabaseSync, type SQLInputValue, type SQLiteDatabase } from './test-sqlite';
 
 const TENANT = 'default';

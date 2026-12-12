@@ -46,7 +46,7 @@ async function effective(
   tenantId = 'acme'
 ) {
   const { values, sources } = await resolveEffectiveSettingsWithSources(
-    { SETTINGS: kv(documents), ...env } as never,
+    { SETTINGS: kv(documents), ...env },
     'identity-mapping',
     { tenantId }
   );
@@ -169,7 +169,7 @@ describe('the default Mapping Set in effect', () => {
         SETTINGS: kv({
           'settings:client:acme:app-1:identity-mapping': { [KEY]: 'field_mapping_app' },
         }),
-      } as never,
+      },
       'identity-mapping',
       { tenantId: 'acme', clientId: 'app-1' }
     );
@@ -224,7 +224,7 @@ describe('the limits of the search for the places that name a Mapping Set', () =
 
   it('are read for the platform from its saved value, else the environment, else the default', async () => {
     const read = async (documents: Record<string, unknown>, env: Record<string, string> = {}) =>
-      resolveMappingSetReferenceLimits({ SETTINGS: kv(documents), ...env } as never);
+      resolveMappingSetReferenceLimits({ SETTINGS: kv(documents), ...env });
 
     expect(await read({})).toEqual({
       tenantLimit: 200,
@@ -245,7 +245,7 @@ describe('the limits of the search for the places that name a Mapping Set', () =
 
   it('keep the default for a value outside the range, wherever it came from', async () => {
     const read = async (documents: Record<string, unknown>, env: Record<string, string> = {}) =>
-      resolveMappingSetReferenceLimits({ SETTINGS: kv(documents), ...env } as never);
+      resolveMappingSetReferenceLimits({ SETTINGS: kv(documents), ...env });
 
     const saved = await read({
       'settings:platform:identity-mapping': {
@@ -269,7 +269,7 @@ describe('the limits of the search for the places that name a Mapping Set', () =
   it('are not taken from a tenant’s document: a tenant cannot widen the search', async () => {
     const limits = await resolveMappingSetReferenceLimits({
       SETTINGS: kv({ 'settings:tenant:acme:identity-mapping': { [SCAN_KEYS[0]]: 999 } }),
-    } as never);
+    });
     expect(limits.tenantLimit).toBe(200);
   });
 

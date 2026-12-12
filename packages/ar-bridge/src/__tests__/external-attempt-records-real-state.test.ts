@@ -1,12 +1,10 @@
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createRequire } from 'node:module';
-import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '@authrim/ar-lib-core/control-plane';
 import type { UpstreamProvider } from '../types';
 
 const mocks = vi.hoisted(() => ({

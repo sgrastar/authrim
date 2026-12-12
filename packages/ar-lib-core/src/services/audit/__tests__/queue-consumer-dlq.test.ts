@@ -102,7 +102,7 @@ describe('audit DLQ consumer', () => {
           acquireTenantBackupMutationPermit: acquire,
           completeTenantBackupMutationPermit: complete,
         },
-      } as unknown as Parameters<typeof processDLQQueue>[1]
+      }
     );
 
     const objectKey = (bucket.put as unknown as ReturnType<typeof vi.fn>).mock.calls[0]?.[0];
@@ -177,7 +177,7 @@ describe('audit DLQ consumer', () => {
         DB_PII: {} as D1Database,
         DB_ADMIN: adminDb,
         OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY,
-      } as unknown as Parameters<typeof processDLQQueue>[1]
+      }
     );
     expect(message.ack).not.toHaveBeenCalled();
     expect(message.retry).toHaveBeenCalledOnce();
@@ -210,7 +210,7 @@ describe('audit DLQ consumer', () => {
         DB_PII: {} as D1Database,
         DB_ADMIN: createAdminDbAdapter(),
         SENSITIVE_DETAILS: bucket,
-      } as unknown as Parameters<typeof processDLQQueue>[1]
+      }
     );
 
     expect(bucket.put).not.toHaveBeenCalled();

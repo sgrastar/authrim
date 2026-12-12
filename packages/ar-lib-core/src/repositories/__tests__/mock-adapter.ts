@@ -561,11 +561,13 @@ export class MockDatabaseAdapter implements DatabaseAdapter {
       }
     });
 
+    const asKeyPart = (value: unknown): string =>
+      typeof value === 'string' || typeof value === 'number' ? String(value) : '';
     const pk =
       (row[table.primaryKey] as string | undefined) ??
-      (row.account_id ? `${String(row.tenant_id ?? '')}:${String(row.account_id)}` : undefined) ??
+      (row.account_id ? `${asKeyPart(row.tenant_id)}:${asKeyPart(row.account_id)}` : undefined) ??
       (row.record_id
-        ? `${String(row.tenant_id ?? '')}:${String(row.erasure_kind ?? '')}:${String(row.record_id)}`
+        ? `${asKeyPart(row.tenant_id)}:${asKeyPart(row.erasure_kind)}:${asKeyPart(row.record_id)}`
         : undefined) ??
       (row.operation_id as string | undefined) ??
       String(table.rows.size + 1);

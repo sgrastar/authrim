@@ -1,7 +1,6 @@
 import { resolve } from 'node:path';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
-// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {

@@ -107,7 +107,7 @@ const canonicalRuntimeState = vi.hoisted(() => ({
 }));
 
 const accountCreationState = vi.hoisted(() => ({
-  deliveryStatus: 201 as 201 | 202,
+  deliveryStatus: 201,
   capacityUnavailable: false,
   registryGenerationPropagating: false,
   bindingUnavailable: false,
@@ -264,15 +264,23 @@ vi.mock('../account-creation-operation', async (importOriginal) => {
 });
 
 vi.mock('../account-authoritative-write', () => ({
-  writeCanonicalAccountAuthoritative: vi.fn(async ({ publication, runtimeUser }: any) => {
-    const userId = publication.accountId.slice('account:'.length);
-    canonicalRuntimeState.apply({
-      ...runtimeUser,
-      userId,
-      tenantId: publication.tenantId,
-    });
-    return { userId };
-  }),
+  writeCanonicalAccountAuthoritative: vi.fn(
+    async ({
+      publication,
+      runtimeUser,
+    }: {
+      publication: { accountId: string; tenantId: string };
+      runtimeUser: Record<string, unknown>;
+    }) => {
+      const userId = publication.accountId.slice('account:'.length);
+      canonicalRuntimeState.apply({
+        ...runtimeUser,
+        userId,
+        tenantId: publication.tenantId,
+      });
+      return { userId };
+    }
+  ),
 }));
 
 vi.mock('../scim-assurance', async (importOriginal) => {
@@ -286,7 +294,23 @@ vi.mock('../scim-assurance', async (importOriginal) => {
 
 vi.mock('../account-directory-producer', () => ({
   executeDurableInitialAccountDirectoryWrite: vi.fn(
-    async (env: any, input: any, dependencies: any) => {
+    async (
+      env: { DB: unknown; DB_PII: unknown },
+      input: {
+        email?: string;
+        externalSubject?: { subject: string };
+        candidateOperationId?: string;
+        tenantId?: string;
+        candidateUserId?: string;
+        residencyPolicyId?: string;
+        residencyPartition?: string;
+        actorId?: string;
+        idempotencyKey?: string;
+        requestHash?: string;
+        [key: string]: unknown;
+      },
+      dependencies: { writeAuthoritative: (args: Record<string, unknown>) => Promise<unknown> }
+    ) => {
       accountCreationState.calls.push(input);
       accountCreationState.inFlight += 1;
       accountCreationState.maxInFlight = Math.max(
@@ -305,7 +329,9 @@ vi.mock('../account-directory-producer', () => ({
       if (
         input.email &&
         [...canonicalRuntimeState.users.values()].some(
-          (user) => user.email?.toLowerCase() === input.email.toLowerCase()
+          (user) =>
+            typeof user.email === 'string' &&
+            user.email.toLowerCase() === input.email?.toLowerCase()
         )
       ) {
         throw new Error('directory_identifier_reservation_conflict');
@@ -315,7 +341,8 @@ vi.mock('../account-directory-producer', () => ({
         [...canonicalRuntimeState.users.values()].some(
           (user) =>
             user.lifecycle_state !== 'deleted' &&
-            user.preferred_username?.trim().toLowerCase() === input.externalSubject.subject
+            typeof user.preferred_username === 'string' &&
+            user.preferred_username.trim().toLowerCase() === input.externalSubject?.subject
         )
       ) {
         throw new Error('directory_identifier_reservation_conflict');
@@ -336,8 +363,12 @@ vi.mock('../account-directory-producer', () => ({
       };
       await dependencies.writeAuthoritative({
         publication,
-        tenantCoreUsers: core.ensureDatabaseAdapter(env.DB),
-        tenantPii: core.ensureDatabaseAdapter(env.DB_PII),
+        tenantCoreUsers: core.ensureDatabaseAdapter(
+          env.DB as Parameters<typeof core.ensureDatabaseAdapter>[0]
+        ),
+        tenantPii: core.ensureDatabaseAdapter(
+          env.DB_PII as Parameters<typeof core.ensureDatabaseAdapter>[0]
+        ),
         residencyPartition: input.residencyPartition,
       });
       return {
@@ -381,84 +412,103 @@ vi.mock('@authrim/ar-lib-scim', async (importOriginal) => {
     ...actual,
     // The audit as it is written, watched (which deletion completes is recorded).
     logScimAudit: vi.fn(actual.logScimAudit),
-    scimAuthMiddleware: vi.fn().mockImplementation(async (c: any, next: () => Promise<void>) => {
-      // Allow all requests by default; specific tests override this
-      const authHeader = c.req.header('Authorization');
-      if (!authHeader) {
-        return c.json(
-          {
-            schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
-            status: '401',
-            detail: 'No authorization header provided',
-          },
-          401
-        );
+    scimAuthMiddleware: vi.fn().mockImplementation(
+      async (
+        c: {
+          req: { header: (name: string) => string | undefined };
+          json: (body: unknown, status?: number) => Response;
+          set: (key: string, value: unknown) => void;
+        },
+        next: () => Promise<void>
+      ) => {
+        // Allow all requests by default; specific tests override this
+        const authHeader = c.req.header('Authorization');
+        if (!authHeader) {
+          return c.json(
+            {
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
+              status: '401',
+              detail: 'No authorization header provided',
+            },
+            401
+          );
+        }
+        if (!authHeader.startsWith('Bearer ')) {
+          return c.json(
+            {
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
+              status: '401',
+              detail: 'Invalid authorization header format',
+            },
+            401
+          );
+        }
+        const token = authHeader.split(' ')[1];
+        if (token === 'expired-token') {
+          return c.json(
+            {
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
+              status: '401',
+              detail: 'Invalid or expired SCIM token',
+            },
+            401
+          );
+        }
+        if (token === 'invalid-token') {
+          return c.json(
+            {
+              schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
+              status: '401',
+              detail: 'Invalid or expired SCIM token',
+            },
+            401
+          );
+        }
+        c.set('scimTokenRef', `ref-${token}`);
+        await next();
       }
-      if (!authHeader.startsWith('Bearer ')) {
-        return c.json(
-          {
-            schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
-            status: '401',
-            detail: 'Invalid authorization header format',
-          },
-          401
-        );
-      }
-      const token = authHeader.split(' ')[1];
-      if (token === 'expired-token') {
-        return c.json(
-          {
-            schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
-            status: '401',
-            detail: 'Invalid or expired SCIM token',
-          },
-          401
-        );
-      }
-      if (token === 'invalid-token') {
-        return c.json(
-          {
-            schemas: ['urn:ietf:params:scim:api:messages:2.0:Error'],
-            status: '401',
-            detail: 'Invalid or expired SCIM token',
-          },
-          401
-        );
-      }
-      c.set('scimTokenRef', `ref-${token}`);
-      await next();
-    }),
+    ),
   };
 });
 
 vi.mock('../scim-identity-mapping', () => {
   return {
-    applyScimInboundIdentityMapping: vi.fn(async ({ user }: { user: any }) => {
-      const primaryEmail = user.emails?.find((item: any) => item.primary) ?? user.emails?.[0];
-      const primaryPhone =
-        user.phoneNumbers?.find((item: any) => item.primary) ?? user.phoneNumbers?.[0];
-      const enterprise = user['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User'] ?? {};
-      const customAttributes = Object.fromEntries(
-        Object.entries(enterprise).filter(([, value]) => value !== undefined)
-      );
-      return {
-        external_id: user.externalId,
-        preferred_username: user.userName,
-        active: user.active === undefined ? undefined : user.active ? 1 : 0,
-        name: user.displayName ?? user.name?.formatted,
-        given_name: user.name?.givenName,
-        family_name: user.name?.familyName,
-        middle_name: user.name?.middleName,
-        nickname: user.nickName,
-        profile: user.profileUrl,
-        locale: user.preferredLanguage,
-        zoneinfo: user.timezone,
-        email: primaryEmail?.value,
-        phone_number: primaryPhone?.value,
-        custom_attributes_json:
-          Object.keys(customAttributes).length > 0 ? JSON.stringify(customAttributes) : undefined,
-      };
-    }),
+    applyScimInboundIdentityMapping: vi.fn(
+      async ({
+        user,
+      }: {
+        user: {
+          emails?: Array<{ primary?: boolean; value?: string }>;
+          phoneNumbers?: Array<{ primary?: boolean; value?: string }>;
+          [key: string]: any;
+        };
+      }) => {
+        const primaryEmail = user.emails?.find((item) => item.primary) ?? user.emails?.[0];
+        const primaryPhone =
+          user.phoneNumbers?.find((item) => item.primary) ?? user.phoneNumbers?.[0];
+        const enterprise = user['urn:ietf:params:scim:schemas:extension:enterprise:2.0:User'] ?? {};
+        const customAttributes = Object.fromEntries(
+          Object.entries(enterprise).filter(([, value]) => value !== undefined)
+        );
+        return {
+          external_id: user.externalId,
+          preferred_username: user.userName,
+          active: user.active === undefined ? undefined : user.active ? 1 : 0,
+          name: user.displayName ?? user.name?.formatted,
+          given_name: user.name?.givenName,
+          family_name: user.name?.familyName,
+          middle_name: user.name?.middleName,
+          nickname: user.nickName,
+          profile: user.profileUrl,
+          locale: user.preferredLanguage,
+          zoneinfo: user.timezone,
+          email: primaryEmail?.value,
+          phone_number: primaryPhone?.value,
+          custom_attributes_json:
+            Object.keys(customAttributes).length > 0 ? JSON.stringify(customAttributes) : undefined,
+        };
+      }
+    ),
     ScimIdentityMappingError: class extends Error {
       constructor(
         message: string,
@@ -1031,7 +1081,11 @@ describe('SCIM 2.0 Endpoints', () => {
                   if (sql.includes('AND email = ?')) {
                     const email = String(args[1] ?? '').toLowerCase();
                     for (const user of mockUsers.values()) {
-                      if (user.email?.toLowerCase() === email && user.active !== 0) {
+                      if (
+                        typeof user.email === 'string' &&
+                        user.email.toLowerCase() === email &&
+                        user.active !== 0
+                      ) {
                         return { user_id: user.id };
                       }
                     }
@@ -1041,7 +1095,8 @@ describe('SCIM 2.0 Endpoints', () => {
                     const username = String(args[1] ?? '').toLowerCase();
                     for (const user of mockUsers.values()) {
                       if (
-                        user.preferred_username?.toLowerCase() === username &&
+                        typeof user.preferred_username === 'string' &&
+                        user.preferred_username.toLowerCase() === username &&
                         user.active !== 0
                       ) {
                         return { user_id: user.id };
@@ -1305,7 +1360,7 @@ describe('SCIM 2.0 Endpoints', () => {
 
     it('should fail closed without tenant context in multi-tenant mode', async () => {
       const req = createRequest('/scim/v2/Users');
-      const res = await app.fetch(req, { ...mockEnv, BASE_DOMAIN: 'example.com' } as Env);
+      const res = await app.fetch(req, { ...mockEnv, BASE_DOMAIN: 'example.com' });
 
       expect(res.status).toBe(403);
       const body = (await res.json()) as any;
@@ -2380,12 +2435,15 @@ describe('SCIM 2.0 Endpoints', () => {
         await createTombstoneEmailIndex('john.doe@example.com', SCIM_TOMBSTONE_KEY)
       );
       expect((insert[7] as number) - (insert[4] as number)).toBe(90 * 24 * 60 * 60 * 1000);
-      const namespace = mockEnv.SESSION_REVOCATION_STORE as any;
+      const namespace = mockEnv.SESSION_REVOCATION_STORE as unknown as {
+        get: ReturnType<typeof vi.fn>;
+      };
       expect(namespace.get).toHaveBeenCalledTimes(2);
       expect(
         namespace.get.mock.results.map(
-          (result: { value: { setAccountLifecycleEndingSessionsRpc: ReturnType<typeof vi.fn> } }) =>
-            result.value.setAccountLifecycleEndingSessionsRpc.mock.calls[0][3]
+          (result) =>
+            (result.value as { setAccountLifecycleEndingSessionsRpc: ReturnType<typeof vi.fn> })
+              .setAccountLifecycleEndingSessionsRpc.mock.calls[0][3]
         )
       ).toEqual(['deleting', 'deleted']);
 
@@ -2624,11 +2682,13 @@ describe('SCIM 2.0 Endpoints', () => {
       );
 
       expect(res.status).toBe(200);
-      const body = (await res.json()) as any;
-      expect(body.Operations.map((operation: any) => operation.bulkId)).toEqual(
+      const body = await res.json<{
+        Operations: Array<{ bulkId?: string; status?: string }>;
+      }>();
+      expect(body.Operations.map((operation) => operation.bulkId)).toEqual(
         operations.map((operation) => operation.bulkId)
       );
-      expect(body.Operations.every((operation: any) => operation.status === '201')).toBe(true);
+      expect(body.Operations.every((operation) => operation.status === '201')).toBe(true);
       expect(accountCreationState.maxInFlight).toBe(4);
     });
 

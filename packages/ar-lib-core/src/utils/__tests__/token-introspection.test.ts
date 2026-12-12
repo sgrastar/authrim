@@ -721,7 +721,7 @@ describe('Token Introspection Utility', () => {
             scope: 'openid',
             client_id: 'test-client',
             authrim_subject_ref: 'sr1.iv.ciphertext',
-          } as Parameters<typeof createAccessToken>[0],
+          },
           privateKey,
           mockEnv.KEY_ID!,
           3600

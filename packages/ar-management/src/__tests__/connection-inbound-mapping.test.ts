@@ -480,10 +480,9 @@ describe('incoming connection HTTP / SQL / receiver integration', () => {
       const activations = (JSON.parse(row.activations_json) as Array<Record<string, unknown>>).map(
         (act) => {
           if (act.lifecycle_state !== 'active') return act;
-          const scope = JSON.parse(String(act.activation_scope_json ?? '{}')) as Record<
-            string,
-            unknown
-          >;
+          const scope = JSON.parse(
+            typeof act.activation_scope_json === 'string' ? act.activation_scope_json : '{}'
+          ) as Record<string, unknown>;
           delete scope.inboundContract;
           return { ...act, activation_scope_json: JSON.stringify(scope) };
         }

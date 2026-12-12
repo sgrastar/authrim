@@ -6,7 +6,6 @@
  * the move to `deleting` and its publication blocked, its reserved Control allocation released
  * and a committed one counted.
  */
-import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   createLookupBlindIndex,
@@ -15,7 +14,6 @@ import {
   type Env,
   type Logger,
 } from '@authrim/ar-lib-core';
-import { renderPortableMigrationSql } from '../../../ar-lib-core/dist/migrations/sql-portability';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 
 const LOOKUP_KEY = { generation: 1, secret: '0123456789abcdef0123456789abcdef' };

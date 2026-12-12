@@ -40,7 +40,9 @@ function createMockAdapter(
     executeError?: Error;
   } = {}
 ): DatabaseAdapter {
-  const queryResults = options.queryResults || new Map();
+  const queryResults: Map<string, unknown[]> = options.queryResults || new Map();
+  const asStr = (value: unknown, fallback: string): string =>
+    typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
 
   return {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
@@ -68,9 +70,9 @@ function createMockAdapter(
           locRows.map((row, idx) => [
             String(row.language),
             {
-              id: String(row.id ?? `loc-${idx}`),
-              title: String(row.title ?? ''),
-              description: String(row.description ?? ''),
+              id: asStr(row.id, `loc-${idx}`),
+              title: asStr(row.title, ''),
+              description: asStr(row.description, ''),
               document_url: (row.document_url as string | null) ?? null,
               inline_content: (row.inline_content as string | null) ?? null,
               processing_purpose: (row.processing_purpose as string | null) ?? null,
@@ -133,11 +135,11 @@ function createMockAdapter(
         return queryResults.get('users_pii') || [];
       }
       if (sql.includes('FROM identity_accounts')) {
-        const userId = String(params?.[0] ?? 'user-claims');
+        const userId = asStr(params?.[0], 'user-claims');
         return [
           {
             id: `account:${userId}`,
-            tenant_id: String(params?.[1] ?? 'tenant-claims'),
+            tenant_id: asStr(params?.[1], 'tenant-claims'),
             account_type: 'user',
             lifecycle_state: 'active',
             user_id: userId,
@@ -153,8 +155,8 @@ function createMockAdapter(
       if (sql.includes('FROM identity_subjects')) {
         return [
           {
-            id: String(params?.[0] ?? 'subject:user-claims'),
-            tenant_id: String(params?.[1] ?? 'tenant-claims'),
+            id: asStr(params?.[0], 'subject:user-claims'),
+            tenant_id: asStr(params?.[1], 'tenant-claims'),
             subject_type: 'person',
             lifecycle_state: 'active',
             display_label: null,
@@ -169,8 +171,8 @@ function createMockAdapter(
         return [
           {
             id: 'profile:user-claims',
-            tenant_id: String(params?.[1] ?? 'tenant-claims'),
-            subject_id: String(params?.[0] ?? 'subject:user-claims'),
+            tenant_id: asStr(params?.[1], 'tenant-claims'),
+            subject_id: asStr(params?.[0], 'subject:user-claims'),
             profile_type: 'default',
             lifecycle_state: 'active',
             locale: pii?.locale ?? null,
@@ -188,8 +190,8 @@ function createMockAdapter(
           if (pii?.[field]) {
             attrs.push({
               id: `attr:${field}`,
-              tenant_id: String(params?.[1] ?? 'tenant-claims'),
-              profile_id: String(params?.[0] ?? 'profile:user-claims'),
+              tenant_id: asStr(params?.[1], 'tenant-claims'),
+              profile_id: asStr(params?.[0], 'profile:user-claims'),
               catalog_entry_id: `field.canonical.${field}`,
               value_type: 'reference',
               value_json: null,
@@ -208,8 +210,8 @@ function createMockAdapter(
         if (pii?.address_country || pii?.address_region) {
           attrs.push({
             id: 'attr:address',
-            tenant_id: String(params?.[1] ?? 'tenant-claims'),
-            profile_id: String(params?.[0] ?? 'profile:user-claims'),
+            tenant_id: asStr(params?.[1], 'tenant-claims'),
+            profile_id: asStr(params?.[0], 'profile:user-claims'),
             catalog_entry_id: 'field.canonical.address',
             value_type: 'json',
             value_json: JSON.stringify({
@@ -230,8 +232,8 @@ function createMockAdapter(
         if (pii?.metadata) {
           attrs.push({
             id: 'attr:metadata',
-            tenant_id: String(params?.[1] ?? 'tenant-claims'),
-            profile_id: String(params?.[0] ?? 'profile:user-claims'),
+            tenant_id: asStr(params?.[1], 'tenant-claims'),
+            profile_id: asStr(params?.[0], 'profile:user-claims'),
             catalog_entry_id: 'metadata',
             value_type: 'json',
             value_json: pii.metadata,
@@ -255,8 +257,8 @@ function createMockAdapter(
             ? [
                 {
                   id: 'contact:email',
-                  tenant_id: String(params?.[1] ?? 'tenant-claims'),
-                  subject_id: String(params?.[0] ?? 'subject:user-claims'),
+                  tenant_id: asStr(params?.[1], 'tenant-claims'),
+                  subject_id: asStr(params?.[0], 'subject:user-claims'),
                   account_id: 'account:user-claims',
                   contact_type: 'email',
                   purpose: 'primary',
@@ -275,8 +277,8 @@ function createMockAdapter(
             ? [
                 {
                   id: 'contact:phone',
-                  tenant_id: String(params?.[1] ?? 'tenant-claims'),
-                  subject_id: String(params?.[0] ?? 'subject:user-claims'),
+                  tenant_id: asStr(params?.[1], 'tenant-claims'),
+                  subject_id: asStr(params?.[0], 'subject:user-claims'),
                   account_id: 'account:user-claims',
                   contact_type: 'phone',
                   purpose: 'primary',
@@ -304,7 +306,7 @@ function createMockAdapter(
         const value = pii?.[String(params?.[2])];
         return value === undefined ? null : { value_json: JSON.stringify(value) };
       }
-      const rows = await (createMockAdapter({ queryResults }).query as any)(sql, params);
+      const rows = await createMockAdapter({ queryResults }).query<unknown>(sql, params);
       return rows[0] ?? null;
     }),
     execute: vi.fn(async () => {
@@ -516,8 +518,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20250206' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20250206' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           min_version: '20250101',
           enforcement: 'block',
@@ -540,8 +542,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20250206' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20250206' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           enforcement: 'block',
           show_deletion_link: false,
@@ -576,8 +578,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20250206' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20250206' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           min_version: '20250206', // Requires new version
           enforcement: 'block',
@@ -615,8 +617,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20250206' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20250206' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           enforcement: 'block',
           show_deletion_link: false,
@@ -651,8 +653,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20260601' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20260601' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           enforcement: 'block',
           show_deletion_link: false,
@@ -690,8 +692,8 @@ describe('Consent Statements Utility', () => {
       const requirements: ResolvedConsentRequirement[] = [
         {
           statement_id: 'stmt-1',
-          statement: { slug: 'tos' } as any,
-          current_version: { version: '20260601' } as any,
+          statement: { slug: 'tos' } as ResolvedConsentRequirement['statement'],
+          current_version: { version: '20260601' } as ResolvedConsentRequirement['current_version'],
           is_required: true,
           enforcement: 'block',
           show_deletion_link: false,

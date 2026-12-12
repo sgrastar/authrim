@@ -81,7 +81,7 @@ export async function materializeAccountWebhookPayload(input: {
       try {
         const parsed = JSON.parse(selectionRow.payload_json) as unknown;
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          selection = parsed as DeliveryPinPayload;
+          selection = parsed;
         }
       } catch {
         selection = null;

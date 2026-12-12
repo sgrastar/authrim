@@ -1,7 +1,4 @@
-import {
-  listMigrationsAfterFreshBaseline,
-  readMigrationSource,
-} from '../../../../test/helpers/migration-source.mjs';
+import { readMigrationSource } from '../../../../test/helpers/migration-source.mjs';
 
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';

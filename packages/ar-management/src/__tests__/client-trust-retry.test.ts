@@ -85,7 +85,6 @@ beforeEach(async () => {
   store = openCoreStore();
   seams.adapter = store.adapter;
   env.DB_ADMIN = store.adapter as unknown as NonNullable<Env['DB_ADMIN']>;
-  store.db.close;
   seams.challenges.clear();
   const consolidated = readFileSync(
     new URL('../../../../migrations/admin/d1/008_consolidate_admin_schema.sql', import.meta.url),

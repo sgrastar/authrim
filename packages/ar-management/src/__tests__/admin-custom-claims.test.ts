@@ -1248,7 +1248,7 @@ describe('Custom Claims Admin API', () => {
 
     /** Answers by statement: the schema row, and the users holding values. */
     function respond(row: Record<string, unknown>, held: { field_value: string; count: number }[]) {
-      const fieldKey = String(row.field_key ?? 'gender');
+      const fieldKey = typeof row.field_key === 'string' ? row.field_key : 'gender';
       const expanded = held.flatMap(({ field_value, count }, groupIdx) =>
         Array.from({ length: count }, (_, idx) => ({
           user_id: `u-${String(groupIdx).padStart(2, '0')}-${String(idx).padStart(6, '0')}`,
@@ -1257,7 +1257,8 @@ describe('Custom Claims Admin API', () => {
       );
       mockDbQuery.mockImplementation(async (sql: string, params?: unknown[]) => {
         if (sql.includes('SELECT user_id, custom_fields_json')) {
-          const afterUser = String((params ?? [])[1] ?? '');
+          const afterUser =
+            typeof (params ?? [])[1] === 'string' ? ((params ?? [])[1] as string) : '';
           return expanded.filter((item) => item.user_id > afterUser).slice(0, 500);
         }
         if (sql.includes('custom_claim_schemas')) return [row];

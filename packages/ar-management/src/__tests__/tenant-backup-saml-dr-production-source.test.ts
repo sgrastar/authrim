@@ -409,7 +409,7 @@ describe('installed SAML DR production source', () => {
         f.legacy.mockResolvedValue({
           status: 'in_progress',
           value_json: JSON.stringify({ status: 'in_progress' }),
-        } as never);
+        });
       if (kind === 'stale_target') {
         const stale = structuredClone(route);
         stale.targets[0].requiredBindingRouteGeneration++;
