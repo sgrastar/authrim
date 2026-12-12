@@ -36,6 +36,13 @@ export const CF_CLEANUP_TICKET_TTL_MS = 60 * 60 * 1000;
 /** Waits before re-verifying a new token: Cloudflare may take a moment to accept it. */
 const ACTIVATION_DELAYS_MS = [500, 1_000, 2_000, 4_000] as const;
 
+/**
+ * Waits after a new token is first accepted, before it is handed to its flow. One accepted verify
+ * does not mean every Cloudflare location knows the token yet: a call made right away can still be
+ * refused. The token is verified once more after this wait.
+ */
+export const CF_TOKEN_SETTLE_DELAY_MS = 3_000;
+
 export class CfBootstrapTokenError extends Error {
   readonly code:
     | 'cf_bootstrap_unavailable'
@@ -96,8 +103,12 @@ async function mintActive(
   deps: CfBootstrapDependencies
 ): Promise<CfSessionToken> {
   const token = await deps.mint(accountId, options);
+  const accepted = (): Promise<boolean> => deps.isActive(accountId, token.value).catch(() => false);
   for (let attempt = 0; ; attempt++) {
-    if (await deps.isActive(accountId, token.value).catch(() => false)) return token;
+    if (await accepted()) {
+      await deps.wait(CF_TOKEN_SETTLE_DELAY_MS);
+      if (await accepted()) return token;
+    }
     const delay = ACTIVATION_DELAYS_MS[attempt];
     if (delay === undefined) break;
     await deps.wait(delay);

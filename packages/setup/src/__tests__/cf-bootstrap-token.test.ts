@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   CF_BOOTSTRAP_TOKEN_TTL_MS,
   CF_CLEANUP_TICKET_TTL_MS,
+  CF_TOKEN_SETTLE_DELAY_MS,
   cfBootstrapAvailable,
   issueCfBootstrapToken,
   mintCfCleanupTicket,
@@ -83,13 +84,33 @@ describe('issueCfBootstrapToken', () => {
       .fn<CfBootstrapDependencies['isActive']>()
       .mockResolvedValueOnce(false)
       .mockRejectedValueOnce(new Error('network'))
-      .mockResolvedValueOnce(true);
+      .mockResolvedValue(true);
     const d = deps({ isActive });
     await expect(
       issueCfBootstrapToken({ accountId: ACCOUNT, environment: 'prod', purpose: 'control' }, d)
     ).resolves.toBe('secret-1');
-    expect(d.waits).toEqual([500, 1_000]);
+    expect(d.waits).toEqual([500, 1_000, CF_TOKEN_SETTLE_DELAY_MS]);
     expect(isActive).toHaveBeenCalledWith(ACCOUNT, 'secret-1');
+    expect(isActive).toHaveBeenCalledTimes(4);
+  });
+
+  it('lets an accepted token settle and verifies it again before handing it over', async () => {
+    const d = deps();
+    await issueCfBootstrapToken({ accountId: ACCOUNT, environment: 'prod', purpose: 'control' }, d);
+    expect(d.waits).toEqual([CF_TOKEN_SETTLE_DELAY_MS]);
+    expect(d.isActive).toHaveBeenCalledTimes(2);
+
+    // Accepted once, refused after the settle wait: keeps waiting instead of handing it over.
+    const isActive = vi
+      .fn<CfBootstrapDependencies['isActive']>()
+      .mockResolvedValueOnce(true)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
+    const flaky = deps({ isActive });
+    await expect(
+      issueCfBootstrapToken({ accountId: ACCOUNT, environment: 'prod', purpose: 'control' }, flaky)
+    ).resolves.toBe('secret-1');
+    expect(flaky.waits).toEqual([CF_TOKEN_SETTLE_DELAY_MS, 500, CF_TOKEN_SETTLE_DELAY_MS]);
   });
 
   it('deletes a token Cloudflare never accepts, without leaking its value', async () => {
