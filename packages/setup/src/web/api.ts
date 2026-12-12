@@ -9116,6 +9116,7 @@ export function createApiRoutes(): Hono {
             deletionLock = adopted;
           },
           knownLogArchiveResource: deletionLock?.logArchive,
+          knownLogArchiveColdResource: deletionLock?.logArchiveCold,
           knownR2Resources: deletionLock?.r2
             ? Object.entries(deletionLock.r2).map(([binding, resource]) => ({
                 ...resource,

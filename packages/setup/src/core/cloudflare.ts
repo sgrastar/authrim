@@ -17,6 +17,7 @@ import {
   preflightLogArchive,
   provisionLogArchive,
   prepareLogArchiveDeletion,
+  prepareOwnedCatalogDeletion,
   LOG_ARCHIVE_SCHEMA_DIGEST,
 } from './log-archive.js';
 import {
@@ -10376,6 +10377,8 @@ export interface DeleteOptions {
     candidates: readonly R2OwnershipAdoptionCandidate[]
   ) => Promise<void>;
   knownLogArchiveResource?: LogArchiveLock;
+  /** The cold archive's lock: its Data Catalog is deleted with the environment's buckets. */
+  knownLogArchiveColdResource?: LogArchiveColdLock;
   /** Exact retired Pages provider identities pinned in the environment lock. */
   knownPagesResources?: DeletionPagesIdentity[];
   /** Final Worker identities pinned in the environment lock. */
@@ -13260,6 +13263,7 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
     knownQueueResources = [],
     knownR2Resources = [],
     knownLogArchiveResource,
+    knownLogArchiveColdResource,
     knownPagesResources = [],
     onWorkerIdentityBackfill,
     knownDnsOwnership,
@@ -13742,6 +13746,46 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
     }
   }
 
+  // The cold archive has no Pipeline resources, only its own Data Catalog. The Catalog outlives its
+  // bucket, so it is deleted here by its recorded id and name, before the bucket goes.
+  let deleteLogArchiveColdCatalog: (() => Promise<void>) | undefined;
+  if (!dependentDeletionBlocked && deleteR2 && knownLogArchiveColdResource) {
+    try {
+      // A live bucket must be one Setup owns. A bucket that is already gone (an earlier, partial
+      // deletion) has no marker left to prove, and the Catalog is still deleted by its own
+      // recorded id and name.
+      // The lock is the only evidence for a bucket that is gone, so it must name this
+      // environment's cold bucket: an entry copied from another environment is refused.
+      if (knownLogArchiveColdResource.bucketName !== `${env}-log-archive-cold`)
+        throw new Error('log_archive_deletion_cold_bucket_not_of_this_environment');
+      const coldBucketExists = r2Preflight.liveNames.has(knownLogArchiveColdResource.bucketName);
+      if (coldBucketExists) {
+        const bucket = [...pinnedR2, ...adoptionCandidates].find(
+          (resource) => resource.name === knownLogArchiveColdResource.bucketName
+        );
+        if (!bucket || !bucket.ownershipId || !bucket.ownershipMarkerKey || !bucket.creationDate)
+          throw new Error('log_archive_deletion_bucket_ownership_missing');
+      }
+      const accountId = await getAccountId();
+      const credential = await getCloudflareApiToken();
+      if (!accountId || !credential) throw new Error('log_archive_deletion_credentials_required');
+      deleteLogArchiveColdCatalog = await prepareOwnedCatalogDeletion(
+        knownLogArchiveColdResource,
+        new LogArchiveApi(
+          accountId,
+          credential.token,
+          fetch,
+          async () => (await getCloudflareApiToken())?.token
+        ),
+        { bucketExists: coldBucketExists }
+      );
+    } catch (error) {
+      errors.push(`Cold log archive ownership preflight failed: ${sanitizeError(error)}`);
+      dependentDeletionBlocked = true;
+      dependentDeletionReason = 'resource_identity';
+    }
+  }
+
   // Prove DNS ownership before the first destructive operation. A missing lock entry, changed
   // immutable ID, or changed value must not be discovered only after Workers have been removed.
   if (!dependentDeletionBlocked && fullDeletionRequested) {
@@ -13980,6 +14024,17 @@ export async function deleteEnvironment(options: DeleteOptions): Promise<{
       onProgress('Log archive Pipeline, Stream, Sink and Catalog resources removed.');
     } catch (error) {
       errors.push(`Log archive deletion failed: ${sanitizeError(error)}`);
+      dependentDeletionBlocked = true;
+      dependentDeletionReason = 'r2_delete';
+    }
+  }
+
+  if (!dependentDeletionBlocked && deleteLogArchiveColdCatalog) {
+    try {
+      await deleteLogArchiveColdCatalog();
+      onProgress('Cold log archive Catalog removed.');
+    } catch (error) {
+      errors.push(`Cold log archive deletion failed: ${sanitizeError(error)}`);
       dependentDeletionBlocked = true;
       dependentDeletionReason = 'r2_delete';
     }

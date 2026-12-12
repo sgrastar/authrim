@@ -387,6 +387,7 @@ export async function deleteCommand(options: DeleteCommandOptions): Promise<void
         lock = adopted;
       },
       knownLogArchiveResource: lock?.logArchive,
+      knownLogArchiveColdResource: lock?.logArchiveCold,
       knownPagesResources,
       ...(lock
         ? {
