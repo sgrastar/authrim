@@ -1,4 +1,5 @@
 import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
+import { CF_NODE_RANGE, cfInstalled, cloudflareCli } from '../core/cf-cli.js';
 import { loadPendingBootstrap } from '../core/pending-control-bootstrap.js';
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
@@ -215,7 +216,7 @@ import { cleanupLocalEnvironmentArtifacts } from '../core/environment-cleanup.js
 import { cleanupSetupManagedControlTokens } from '../core/control-token-environment-cleanup.js';
 import { cfBootstrapAvailable, issueCfBootstrapToken } from '../core/cf-bootstrap-token.js';
 import { createTokenAuthority } from '../core/cf-token-authority.js';
-import { cfProfileTokenAccount } from '../core/cf-session.js';
+import { cfBootstrapUnavailableReason, cfProfileTokenAccount } from '../core/cf-session.js';
 import { buildControlTokenManualCleanupTarget } from '../core/control-token-manual-action.js';
 import { inspectLocalEnvironmentState } from '../core/local-environment-state.js';
 import {
@@ -2436,6 +2437,14 @@ export function createApiRoutes(): Hono {
       capabilities,
       capabilityStatuses,
       cfBootstrapAvailable: cfProfileTokenAccount() !== null,
+      // Why the one-time token must be pasted by hand, so the page can say how to avoid it.
+      cfBootstrapUnavailableReason:
+        cfProfileTokenAccount() !== null ? null : cfBootstrapUnavailableReason(),
+      cfNodeRange: CF_NODE_RANGE,
+      nodeVersion: process.versions.node,
+      // The sign-in in use and whether cf can run here, for the environment check.
+      cloudflareCli: cloudflareCli(),
+      cfInstalled: cfInstalled(),
       loginCommand: cloudflareLoginCommand(),
       cwd: process.cwd(),
     });
