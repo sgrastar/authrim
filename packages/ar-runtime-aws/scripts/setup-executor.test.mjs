@@ -746,7 +746,7 @@ test('lost restore response resumes with inspection, never a second restore', as
   assert.equal(state.stages.restore.recoveredByInspection, true);
 });
 
-for (const [authBackend, adminProfile, adminConsole] of [
+for (const [authBackend, adminProfile, adminConsole, engine] of [
   ['legacy-postgresql'],
   ['postgresql'],
   ['dynamodb'],
@@ -757,10 +757,18 @@ for (const [authBackend, adminProfile, adminConsole] of [
   ['postgresql', 'read_only', 'console'],
   ['postgresql', 'read_only', 'api'],
   ['postgresql', 'read_only', 'conflict'],
+  // The engine is a foundation parameter only: everything downstream reads the same outputs.
+  ['postgresql', 'read_only', undefined, 'aurora-postgresql'],
 ])
-  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''}${adminConsole ? ` (${adminConsole} admin console)` : ''} resumes without duplicate writes`, async (t) => {
+  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''}${adminConsole ? ` (${adminConsole} admin console)` : ''}${engine ? ` on ${engine}` : ''} resumes without duplicate writes`, async (t) => {
     const directory = await temporary(t);
     const cfg = config(directory);
+    const auroraParameters = {
+      DatabaseEngine: 'aurora-postgresql',
+      AuroraMinCapacity: '0',
+      AuroraMaxCapacity: '2',
+    };
+    if (engine) Object.assign(cfg.stacks.foundation.parameters, auroraParameters);
     if (authBackend !== 'legacy-postgresql') cfg.authState = { backend: authBackend };
     if (adminProfile) cfg.adminDatabase = { profile: adminProfile };
     const consoleOrigin =
@@ -806,8 +814,12 @@ for (const [authBackend, adminProfile, adminConsole] of [
         VpcId: 'vpc-123',
         PrivateSubnetIds: 'subnet-a,subnet-b',
         BootstrapSecurityGroupId: 'sg-123',
-        DatabaseEndpointAddress: `example.${region}.rds.amazonaws.com`,
-        DatabaseMasterSecretArn: secret('master'),
+        DatabaseEndpointAddress: engine
+          ? `example-aurora.cluster-abc123.${region}.rds.amazonaws.com`
+          : `example.${region}.rds.amazonaws.com`,
+        DatabaseMasterSecretArn: engine
+          ? `arn:aws:secretsmanager:${region}:${account}:secret:rds!cluster-1111-abcdef`
+          : secret('master'),
       },
       access: {
         BrowserCfnServiceRoleArn: role('browser'),
@@ -1170,6 +1182,14 @@ for (const [authBackend, adminProfile, adminConsole] of [
       foundationParameters.DynamoDbGatewayPrefixListId,
       authBackend === 'dynamodb' ? 'pl-87654321' : undefined
     );
+    for (const [key, value] of Object.entries(auroraParameters))
+      assert.equal(foundationParameters[key], engine ? value : undefined, key);
+    // The same outputs reach the maintenance job and the access stack, whatever the engine.
+    const jobParameters = Object.fromEntries(
+      lookup('example-database').Parameters.map((item) => [item.ParameterKey, item.ParameterValue])
+    );
+    assert.equal(jobParameters.DatabaseHost, outputValues.foundation.DatabaseEndpointAddress);
+    assert.equal(jobParameters.MasterSecretArn, outputValues.foundation.DatabaseMasterSecretArn);
     for (const stackName of ['example-access', 'example-database', 'example-workload']) {
       const parameters = Object.fromEntries(
         lookup(stackName).Parameters.map((item) => [item.ParameterKey, item.ParameterValue])

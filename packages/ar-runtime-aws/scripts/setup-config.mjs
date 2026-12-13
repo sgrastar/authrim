@@ -1,6 +1,7 @@
 import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
+import { databaseEngineInputParameters } from './setup-database-engine.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -22,7 +23,9 @@ function text(value, pattern) {
 /** Produce public, create-only configuration. No AWS calls, credentials, arbitrary templates or overwrite. */
 export function createSetupConfiguration(input, outputPath) {
   const shared = ['database', 'accountId', 'region'];
-  if (input?.database === 'aurora-dsql') {
+  // The DSQL probe configuration has no mode; a full setup always has one. A full setup on DSQL
+  // is refused by name (databaseEngineInputParameters), never read as a probe.
+  if (input?.database === 'aurora-dsql' && !Object.hasOwn(input, 'mode')) {
     keys(input, [...shared, 'hostname', 'user']);
     text(input.accountId, /^\d{12}$/u);
     text(input.region, /^[a-z]{2}(?:-[a-z]+)+-\d$/u);
@@ -50,7 +53,7 @@ export function createSetupConfiguration(input, outputPath) {
   if (fresh)
     keys(
       input,
-      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi'],
+      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi', 'aurora'],
       [...required, 'freshEnvironment', 'adminDatabase', 'adminApi']
     );
   else
@@ -64,10 +67,11 @@ export function createSetupConfiguration(input, outputPath) {
         'dynamoDbGatewayPrefixListId',
         'adminDatabase',
         'adminApi',
+        'aurora',
       ],
       required
     );
-  if (input.database !== 'postgresql') fail();
+  const engineParameters = databaseEngineInputParameters(input.database, input.aurora, fail);
   const account = text(input.accountId, /^\d{12}$/u);
   const prefix = text(input.name, /^[a-z][a-z0-9-]{0,27}$/u);
   const principal = text(
@@ -118,6 +122,7 @@ export function createSetupConfiguration(input, outputPath) {
             : {
                 DynamoDbGatewayPrefixListId: input.dynamoDbGatewayPrefixListId,
               }),
+          ...engineParameters,
         },
       },
       ...(input.mode === 'browser-rehearsal'

@@ -493,6 +493,22 @@ async function runPipeline(t, input) {
   return { result, cfg, plan, planSha256, statePath, calls, parameters, directory };
 }
 
+test('new-environment on Aurora PostgreSQL: only the foundation stack learns the engine', async (t) => {
+  const { result, parameters } = await runPipeline(t, {
+    ...base(),
+    database: 'aurora-postgresql',
+    aurora: { minCapacity: 0.5, maxCapacity: 4 },
+  });
+  assert.equal(result.status, 'complete');
+  const foundation = parameters('fresh-test');
+  assert.equal(foundation.DatabaseEngine, 'aurora-postgresql');
+  assert.equal(foundation.AuroraMinCapacity, '0.5');
+  assert.equal(foundation.AuroraMaxCapacity, '4');
+  for (const name of ['fresh-test-bootstrap', 'fresh-test-db', 'fresh-test-workload'])
+    assert.ok(!Object.keys(parameters(name)).some((key) => /Engine|Aurora/u.test(key)), name);
+  assert.equal(parameters('fresh-test-db').DatabaseHost, `fresh.${region}.rds.amazonaws.com`);
+});
+
 test('new-environment runs the shared pipeline: no restore, a fresh job and serving kind', async (t) => {
   const { result, cfg, plan, planSha256, statePath, calls, parameters } = await runPipeline(
     t,

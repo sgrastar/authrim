@@ -1,14 +1,15 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   Private foundation for an Authrim SAML IdP disaster-recovery rehearsal - isolated two-AZ
-  VPC, encrypted versioned assets, one retained PostgreSQL instance and a disabled empty HTTP API;
+  VPC, encrypted versioned assets, one retained PostgreSQL database (an RDS instance, or an Aurora
+  cluster with one Serverless v2 writer) and a disabled empty HTTP API;
   optional retained DynamoDB authentication state; no DNS, routes or tenant import.
 
 Metadata:
   AWSToolsMetrics:
     AWSAgentToolkit: aws-cloudformation@3
   com.aws.cloudformation.Context:
-    arch: Private two-AZ network -> one single-AZ RDS PostgreSQL instance + versioned S3 assets.
+    arch: Private two-AZ network -> one RDS PostgreSQL instance or Aurora PostgreSQL cluster + versioned S3 assets.
     must:
       - Create no public subnet, internet gateway, NAT gateway, or public database endpoint.
       - A separate private bootstrap job creates Core, PII, and state databases before restore.
@@ -17,6 +18,7 @@ Metadata:
       - Retained RDS and interface endpoints continue to incur cost until explicitly removed.
       - Use a short lowercase stack name; physical bucket and DB names are stack-derived.
       - PostgreSQL 17.11 and its instance class must be rechecked in the target Region before stack creation.
+      - Exactly one engine exists; outputs keep the same names and meanings for both engines.
       - The empty HTTP API has no execute-api endpoint, routes, stages, or custom domain.
 
 Parameters:
@@ -70,6 +72,23 @@ Parameters:
     MinValue: 1
     MaxValue: 35
     Description: Automated RDS backup retention days, separate from retained stack resources.
+  DatabaseEngine:
+    Type: String
+    Default: postgresql
+    AllowedValues: [postgresql, aurora-postgresql]
+    Description: RDS PostgreSQL instance, or Aurora PostgreSQL cluster with one Serverless v2 writer.
+  AuroraMinCapacity:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 128
+    Description: Aurora Serverless v2 minimum ACUs in half steps; 0 auto-pauses an idle writer.
+  AuroraMaxCapacity:
+    Type: Number
+    Default: 2
+    MinValue: 1
+    MaxValue: 128
+    Description: Aurora Serverless v2 maximum ACUs in half steps; at least AuroraMinCapacity.
 
 Rules:
   RequireDynamoDbGatewayPrefix:
@@ -85,6 +104,8 @@ Rules:
 
 Conditions:
   HasDynamoAuthState: !Equals [!Ref AuthStateBackend, dynamodb]
+  IsAurora: !Equals [!Ref DatabaseEngine, aurora-postgresql]
+  IsRdsInstance: !Not [!Condition IsAurora]
 
 Resources:
   AuthStateTable:
@@ -478,6 +499,7 @@ Resources:
 
   DatabaseParameterGroup:
     Type: AWS::RDS::DBParameterGroup
+    Condition: IsRdsInstance
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Metadata:
@@ -494,6 +516,7 @@ Resources:
 
   Database:
     Type: AWS::RDS::DBInstance
+    Condition: IsRdsInstance
     DeletionPolicy: Retain
     UpdateReplacePolicy: Retain
     Metadata:
@@ -525,6 +548,70 @@ Resources:
       DeletionProtection: true
       AutoMinorVersionUpgrade: false
       CopyTagsToSnapshot: true
+
+  AuroraClusterParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Condition: IsAurora
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforces TLS at the server even when a client is misconfigured.
+        must:
+          - Match the pinned Aurora PostgreSQL 17 engine version.
+          - Keep rds.force_ssl enabled (a cluster-level parameter on Aurora).
+    Properties:
+      Description: Authrim Aurora PostgreSQL TLS enforcement
+      Family: aurora-postgresql17
+      Parameters:
+        rds.force_ssl: '1'
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    Condition: IsAurora
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Pinned Aurora PostgreSQL 17.11 with Serverless v2 capacity; same private network and TLS as the instance.
+        must:
+          - Remain private, storage encrypted, TLS-only, deletion protected and retained.
+          - Managed master secret is for offline bootstrap, not the serving Lambda.
+          - A writer paused at 0 ACUs takes about 15 s (30 s after a day) to resume on connect.
+          - Review and test engine minor-version upgrades before changing the explicit version.
+    Properties:
+      DBClusterIdentifier: !Sub '${AWS::StackName}-aurora'
+      Engine: aurora-postgresql
+      EngineVersion: '17.11'
+      EngineLifecycleSupport: open-source-rds-extended-support-disabled
+      StorageType: aurora
+      StorageEncrypted: true
+      Port: 5432
+      MasterUsername: authrimowner
+      ManageMasterUserPassword: true
+      DBSubnetGroupName: !Ref DatabaseSubnetGroup
+      DBClusterParameterGroupName: !Ref AuroraClusterParameterGroup
+      VpcSecurityGroupIds:
+        - !Ref DatabaseSecurityGroup
+      BackupRetentionPeriod: !Ref BackupRetentionDays
+      DeletionProtection: true
+      CopyTagsToSnapshot: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: !Ref AuroraMinCapacity
+        MaxCapacity: !Ref AuroraMaxCapacity
+
+  AuroraWriter:
+    Type: AWS::RDS::DBInstance
+    Condition: IsAurora
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      DBInstanceIdentifier: !Sub '${AWS::StackName}-aurora-1'
+      DBClusterIdentifier: !Ref AuroraCluster
+      Engine: aurora-postgresql
+      DBInstanceClass: db.serverless
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: false
 
   EmptyHttpApi:
     Type: AWS::ApiGatewayV2::Api
@@ -575,14 +662,20 @@ Outputs:
     Description: Encrypted versioned private bucket for ZIP, backup, supplement and manifest.
     Value: !Ref AssetsBucket
   DatabaseEndpointAddress:
-    Description: Private RDS hostname; do not publish as an internet endpoint.
-    Value: !GetAtt Database.Endpoint.Address
+    Description: Private RDS hostname (Aurora writer endpoint); do not publish as an internet endpoint.
+    Value: !If
+      - IsAurora
+      - !GetAtt AuroraCluster.Endpoint.Address
+      - !GetAtt Database.Endpoint.Address
   DatabaseEndpointPort:
     Description: Private RDS PostgreSQL port.
-    Value: !GetAtt Database.Endpoint.Port
+    Value: !If [IsAurora, !GetAtt AuroraCluster.Endpoint.Port, !GetAtt Database.Endpoint.Port]
   DatabaseMasterSecretArn:
     Description: RDS-managed master secret for private bootstrap only; never grant to serving Lambda.
-    Value: !GetAtt Database.MasterUserSecret.SecretArn
+    Value: !If
+      - IsAurora
+      - !GetAtt AuroraCluster.MasterUserSecret.SecretArn
+      - !GetAtt Database.MasterUserSecret.SecretArn
   HttpApiId:
     Description: Disabled empty HTTP API ID; workload adds exact scoped routes and domain after restore.
     Value: !Ref EmptyHttpApi

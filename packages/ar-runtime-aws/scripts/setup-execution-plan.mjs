@@ -13,6 +13,7 @@ import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import { normalizeDatabaseEngineParameters } from './setup-database-engine.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -69,6 +70,9 @@ const PARAMETERS = {
     'DatabaseInstanceClass',
     'AllocatedStorageGiB',
     'BackupRetentionDays',
+    'DatabaseEngine',
+    'AuroraMinCapacity',
+    'AuroraMaxCapacity',
   ],
   access: ['InputSecretName', 'SpSecretName'],
   database: [],
@@ -173,6 +177,7 @@ export function normalizeExecutionConfig(input) {
       text(value, /^[A-Za-z0-9/:_.,=+@-]{1,2048}$/u);
   }
   if (new Set(names).size !== names.length) fail();
+  normalizeDatabaseEngineParameters(input.stacks.foundation.parameters, fail);
   if (input.stacks.bootstrap.disposition === 'create') {
     const parameters = input.stacks.bootstrap.parameters;
     text(
