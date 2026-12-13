@@ -445,6 +445,8 @@ async function runPipeline(t, input) {
         ...(p.AdminDatabaseProfile !== 'read_only'
           ? { AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: p.AdminDatabaseProfile }
           : {}),
+        ...(p.ControlDatabase === 'enabled' ? { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' } : {}),
+        ...(p.AdminAuditStore === 'enabled' ? { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' } : {}),
       };
       return okay({
         FunctionArn: input.FunctionName,
@@ -589,6 +591,62 @@ test('new-environment runs the shared pipeline: no restore, a fresh job and serv
     assert.ok(!text.includes('issue-admin-setup"') || text === JSON.stringify(runbook));
   }
   assert.ok(!calls.some((call) => JSON.stringify(call).includes('issue-admin-setup')));
+});
+
+test('the Control database opt-in reaches the database stack and the initialize job only', async (t) => {
+  const { result, parameters, calls, plan, planSha256, statePath } = await runPipeline(t, {
+    ...base(),
+    controlDatabase: {},
+  });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(plan.config.controlDatabase, { profile: 'read_only' });
+  assert.equal(parameters('fresh-test-db').ControlDatabase, 'enabled');
+  for (const name of ['fresh-test-bootstrap', 'fresh-test', 'fresh-test-workload'])
+    assert.ok(!Object.keys(parameters(name)).some((key) => /Control/u.test(key)), name);
+  // The job ran with the template's environment (the executor compares it before invoking).
+  assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
+  const runbook = freshEnvironmentRunbook({
+    plan,
+    planSha256,
+    state: await readSetupJson(statePath),
+    paths: { plan: '/tmp/plan.json', state: statePath },
+  });
+  assert.equal(runbook.steps[0].controlDatabase, 'read_only');
+  // Without the opt-in the stack has no Control parameter and the runbook no Control field.
+  const plain = await runPipeline(t, base());
+  assert.equal(Object.hasOwn(plain.parameters('fresh-test-db'), 'ControlDatabase'), false);
+  const plainRunbook = freshEnvironmentRunbook({
+    plan: plain.plan,
+    planSha256: plain.planSha256,
+    paths: { plan: 'p', state: 's' },
+  });
+  assert.equal(Object.hasOwn(plainRunbook.steps[0], 'controlDatabase'), false);
+});
+
+test('the write combination reaches the stack and job and deploys m1_settings read_write', async (t) => {
+  const { result, statePath, parameters, calls } = await runPipeline(t, {
+    ...base(),
+    adminDatabase: { profile: 'settings' },
+    controlDatabase: {},
+    adminAudit: {},
+    adminApi: { enabled: true, writes: 'settings' },
+  });
+  assert.equal(result.status, 'complete');
+  const db = parameters('fresh-test-db');
+  assert.equal(db.AdminDatabaseProfile, 'settings');
+  assert.equal(db.ControlDatabase, 'enabled');
+  assert.equal(db.AdminAuditStore, 'enabled');
+  // The job ran with the template's environment, which the executor compares before invoking.
+  assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
+  const manifest = JSON.parse(await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8'));
+  assert.deepEqual(manifest.adminApi, {
+    mode: 'read_write',
+    origin: CONSOLE,
+    profile: 'm1_settings',
+  });
+  // Without the opt-in no stack carries an audit parameter.
+  const plain = await runPipeline(t, base());
+  assert.equal(Object.hasOwn(plain.parameters('fresh-test-db'), 'AdminAuditStore'), false);
 });
 
 test('a closed enrolment deploys m0 with the read_only Admin database grant', async (t) => {

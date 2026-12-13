@@ -5,7 +5,9 @@
  * Opened for serving: the restricted Admin runtime role, the SELECT-only Core and PII readers
  * (lazily, by the admin runtime) and the state database (rate limits, Admin WebAuthn challenges,
  * admin sessions' transient state and the audit writer), exactly as a restored tenant's admin
- * side uses them. The tenant Core and PII owner URLs are not part of this input at all.
+ * side uses them. The tenant Core and PII owner URLs are not part of this input at all. With the
+ * Control database, also its SELECT-only runtime role (the release rollout fence's read); never
+ * its owner.
  */
 import { Pool } from 'pg';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
@@ -18,6 +20,7 @@ import { createAwsFreshAdminRuntime } from '../admin/admin-fresh-env';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import type { AwsPlatformAdminRuntime } from '../http-runtime';
 import type { AwsAdminIngress } from '../admin/admin-http';
+import type { AwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -30,10 +33,14 @@ export interface LoadAwsFreshEnvironmentInput {
   lookupReadKeys: readonly LookupBlindIndexKey[];
   /** The CloudFront hop's origin-verify secret: the console host is served behind it only. */
   ingress: AwsAdminIngress;
+  /** The Control database's runtime role (deployment secret controlDatabaseUrl), where present. */
+  control?: { connectionString: string };
+  /** The admin audit log store (deployment secret adminAuditLogStore), where present. */
+  adminAuditLogStore?: AwsAdminAuditLogStore;
 }
 
 export interface LoadAwsFreshEnvironmentDependencies {
-  /** Test seam for the three admin connections; production uses the admin adapter. */
+  /** Test seam for the admin connections (Control included); production uses the admin adapter. */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
   /** Test seam for the state database; production uses a small bounded pool. */
   createStateDb?: (connectionString: string) => PostgresQueryClient & { end(): Promise<void> };
@@ -83,7 +90,9 @@ export async function loadAwsFreshEnvironment(
       adminDatabaseUrl: input.adminApi.adminDatabaseUrl,
       adminCoreDatabaseUrl: input.adminApi.adminCoreDatabaseUrl,
       adminPiiDatabaseUrl: input.adminApi.adminPiiDatabaseUrl,
+      ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
+      ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
     });

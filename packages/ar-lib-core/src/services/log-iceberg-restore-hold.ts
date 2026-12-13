@@ -115,15 +115,24 @@ export function assertLogIcebergRestoreHoldScope(
   )
     throw new Error('log_iceberg_restore_hold_scope_changed');
 }
-export function logIcebergRestoreWriteGuard(input: {
-  id: string;
-  tenantId: string;
-  hmac: string;
-  generation: string;
-  expiresAt: number | null;
-}): { where: string; params: unknown[] } {
+/**
+ * `dbNow` is the database clock of the adapter the statement runs on (`logIcebergDbNow`); the
+ * default is the D1/SQLite form. The expiry parameter is typed (`CAST(? AS BIGINT)`) because
+ * PostgreSQL cannot infer the type of a bare `? IS NULL`; on SQLite the cast leaves an integer or
+ * NULL unchanged.
+ */
+export function logIcebergRestoreWriteGuard(
+  input: {
+    id: string;
+    tenantId: string;
+    hmac: string;
+    generation: string;
+    expiresAt: number | null;
+  },
+  dbNow: string = LOG_ICEBERG_DB_NOW
+): { where: string; params: unknown[] } {
   return {
-    where: `NOT EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND (h.tenant_id<>? OR h.payload_hmac<>? OR h.storage_generation<>? OR ((? IS NULL AND h.expires_at IS NOT NULL) OR (? IS NOT NULL AND (h.expires_at IS NULL OR h.expires_at<>?))) OR h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW})))`,
+    where: `NOT EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=? AND (h.tenant_id<>? OR h.payload_hmac<>? OR h.storage_generation<>? OR ((CAST(? AS BIGINT) IS NULL AND h.expires_at IS NOT NULL) OR (CAST(? AS BIGINT) IS NOT NULL AND (h.expires_at IS NULL OR h.expires_at<>?))) OR h.state='aborted' OR EXISTS(SELECT 1 FROM log_iceberg_governance a WHERE a.governance_kind='restore_activation' AND a.id=h.operation_id AND a.state='aborted') OR (h.expires_at IS NOT NULL AND h.expires_at<=${dbNow})))`,
     params: [
       input.id,
       input.tenantId,

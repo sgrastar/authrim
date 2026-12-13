@@ -53,7 +53,15 @@ export function createSetupConfiguration(input, outputPath) {
   if (fresh)
     keys(
       input,
-      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi', 'aurora'],
+      [
+        ...required,
+        'freshEnvironment',
+        'adminDatabase',
+        'adminApi',
+        'aurora',
+        'controlDatabase',
+        'adminAudit',
+      ],
       [...required, 'freshEnvironment', 'adminDatabase', 'adminApi']
     );
   else
@@ -146,5 +154,9 @@ export function createSetupConfiguration(input, outputPath) {
     ...(input.adminDatabase === undefined ? {} : { adminDatabase: input.adminDatabase }),
     ...(input.adminApi === undefined ? {} : { adminApi: input.adminApi }),
     ...(fresh ? { freshEnvironment: input.freshEnvironment } : {}),
+    ...(fresh && input.controlDatabase !== undefined
+      ? { controlDatabase: input.controlDatabase }
+      : {}),
+    ...(fresh && input.adminAudit !== undefined ? { adminAudit: input.adminAudit } : {}),
   });
 }

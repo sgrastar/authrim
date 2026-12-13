@@ -12,6 +12,8 @@ import { validateServingCaBundle } from './package-serving.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
+import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
+import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   AURORA_ROLES_STACK,
@@ -112,6 +114,8 @@ export function normalizeExecutionConfig(input) {
     'adminDatabase',
     'adminApi',
     'freshEnvironment',
+    'controlDatabase',
+    'adminAudit',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -124,6 +128,10 @@ export function normalizeExecutionConfig(input) {
   normalizeSetupUi(input.components, input.ui, input.mode);
   const authentication = normalizeSetupAuthState(input.authState);
   const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
+  // A new environment only (refused by name otherwise); `{}` and `{ profile: 'read_only' }` agree.
+  const controlDatabase = normalizeSetupControlDatabase(input);
+  // `{}` only; a new environment with the Admin database (refused by name otherwise).
+  const adminAudit = normalizeSetupAdminAudit(input);
   const adminApi = normalizeSetupAdminApi(input);
   if (fresh) {
     // A new environment exists for its console: the Admin API (hence the external console and
@@ -277,7 +285,12 @@ export function normalizeExecutionConfig(input) {
   }
   // Normalised so that the default profile and an explicit one give the same plan.
   return JSON.parse(
-    canonicalSetupJson(adminDatabase === undefined ? input : { ...input, adminDatabase })
+    canonicalSetupJson({
+      ...input,
+      ...(adminDatabase === undefined ? {} : { adminDatabase }),
+      ...(controlDatabase === undefined ? {} : { controlDatabase }),
+      ...(adminAudit === undefined ? {} : { adminAudit }),
+    })
   );
 }
 
@@ -329,6 +342,7 @@ export async function executionSourceDigest(root) {
     'migrations/core/postgresql',
     'migrations/pii/postgresql',
     'migrations/admin/postgresql',
+    'migrations/control/postgresql',
   ])
     await visit(directory);
   for (const file of (await readdir(root)).filter(

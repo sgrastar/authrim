@@ -107,6 +107,17 @@ describe('generated local files', () => {
     expect(() => parseGeneratedLogArchiveVars(core, 'local')).toThrow(
       'local_log_archive_cannot_be_deployed'
     );
+    // The hot-only store is composed by the AWS runtime only: a Cloudflare config never carries it.
+    for (const section of ['[vars]', '[env.prod.vars]'])
+      expect(() =>
+        parseGeneratedLogArchiveVars(
+          `${section}\nAUTHRIM_LOG_ARCHIVE_MODE = "scheduled"\nAUTHRIM_LOG_ARCHIVE_HOT_ONLY = "enabled"\n`,
+          'prod'
+        )
+      ).toThrow('hot_only_log_archive_cannot_be_deployed_to_cloudflare');
+    expect(
+      parseGeneratedLogArchiveVars('[vars]\nAUTHRIM_LOG_ARCHIVE_MODE = "scheduled"\n', 'prod')
+    ).toEqual({ AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled' });
     expect(() =>
       generateWranglerConfig('ar-lib-core', config, buildResourceIdsFromLock(lock, config))
     ).toThrow('log_archive_resource_configuration_mismatch');

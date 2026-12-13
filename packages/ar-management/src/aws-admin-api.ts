@@ -82,8 +82,29 @@ const M0: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M1 (settings): M0 plus saving the one platform settings category the M0 console shows, the
+ * environment banner. Only that exact path: each further category is added here on purpose once
+ * what its save touches has been checked on AWS. Its preflight follows from the GET above.
+ *
+ * Plus the admin audit list, where that save's record is read back (the deployment composes the
+ * admin audit log store with this profile only; without it the list answers an error). Not the
+ * entry detail: it writes a sensitive-read audit record after the read, whose failure is
+ * tolerated, so it would read without its own record on AWS. Composed with mode `read_write`,
+ * this allowlist is the only thing between the console and every other write route.
+ */
+const M1_SETTINGS: AwsAdminApiProfile = {
+  exact: new Set([
+    ...M0.exact,
+    'PATCH /api/admin/platform/settings/environment-banner',
+    'GET /api/admin/admin-audit-log',
+  ]),
+  patterns: M0.patterns,
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
+  m1_settings: M1_SETTINGS,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;

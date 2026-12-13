@@ -626,6 +626,16 @@ describe('optional admin database family', () => {
       'GRANT INSERT ON TABLE "admin_credentials" TO "test_admin_runtime"',
       'GRANT UPDATE ("passkey_setup_completed", "updated_at") ON TABLE "admin_users" TO "test_admin_runtime"',
     ];
+    // A settings save committed with its admin audit record (and nothing on admins or roles).
+    const SETTINGS = [
+      ...READ_ONLY,
+      'GRANT INSERT ON TABLE "settings_documents" TO "test_admin_runtime"',
+      'GRANT UPDATE ("document_json", "version_hash", "revision", "projection_state", "updated_at", "projected_at") ON TABLE "settings_documents" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "log_iceberg_records" TO "test_admin_runtime"',
+      'GRANT UPDATE ("state") ON TABLE "log_iceberg_records" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "admin_audit_log" TO "test_admin_runtime"',
+      'GRANT UPDATE ("receipt_hmac") ON TABLE "admin_audit_log" TO "test_admin_runtime"',
+    ];
     const READ_WRITE = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
@@ -679,7 +689,8 @@ describe('optional admin database family', () => {
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_only')).toEqual(READ_ONLY);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'setup')).toEqual(SETUP);
-      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP])
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'settings')).toEqual(SETTINGS);
+      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP, ...SETTINGS])
         expect(sql).not.toMatch(/TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES/u);
     });
     it('creates the runtime role and grants the read_only profile after the schema', async () => {

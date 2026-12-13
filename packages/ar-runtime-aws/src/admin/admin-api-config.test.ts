@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AWS_ADMIN_API_PROFILE_WRITES,
   assertAwsAdminApiDeployment,
+  assertAwsAdminAuditComposition,
+  assertAwsAdminControlComposition,
+  awsAdminApiComposesWrites,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
@@ -24,6 +28,19 @@ describe('normalizeAwsAdminApiConfig', () => {
     expect(config).not.toBe(input);
   });
 
+  it('accepts m1_settings with read_write only, and read_write with m1_settings only', () => {
+    const writing = { ...valid, profile: 'm1_settings', mode: 'read_write' };
+    expect(normalizeAwsAdminApiConfig(writing)).toEqual(writing);
+    for (const value of [
+      { ...valid, profile: 'm1_settings' },
+      { ...valid, mode: 'read_write' },
+      { ...valid, profile: 'm0_setup', mode: 'read_write' },
+    ])
+      expect(() => normalizeAwsAdminApiConfig(value)).toThrow(
+        /^aws_admin_api_mode_profile_mismatch$/u
+      );
+  });
+
   it('accepts the m0_setup profile, still read-only', () => {
     expect(normalizeAwsAdminApiConfig({ ...valid, profile: 'm0_setup' })).toEqual({
       ...valid,
@@ -32,11 +49,10 @@ describe('normalizeAwsAdminApiConfig', () => {
   });
 
   it.each([
-    ['read_write mode (added when AWS becomes primary)', { ...valid, mode: 'read_write' }],
     ['an unknown mode', { ...valid, mode: 'readonly' }],
+    ['a near spelling of m1_settings', { ...valid, profile: 'M1_settings', mode: 'read_write' }],
     ['an unknown profile', { ...valid, profile: 'm1' }],
     ['a non-string profile', { ...valid, profile: 0 }],
-    ['a setup profile with read_write', { ...valid, profile: 'm0_setup', mode: 'read_write' }],
     ['a near spelling of m0_setup', { ...valid, profile: 'M0_setup' }],
     ['a dashed m0_setup', { ...valid, profile: 'm0-setup' }],
     ['a padded m0_setup', { ...valid, profile: ' m0_setup' }],
@@ -156,5 +172,49 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
     )) as { sharesSetupAdminHost: (adminOrigin: string, issuer: string) => boolean };
     expect(sharesAwsAdminHost(adminOrigin, issuer)).toBe(shared);
     expect(setup.sharesSetupAdminHost(adminOrigin, issuer)).toBe(shared);
+  });
+});
+
+describe('the Control rule (writes need the Control database)', () => {
+  it('finds one writing composition: m1_settings with read_write', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({ m0: false, m0_setup: false, m1_settings: true });
+    for (const profile of ['m0', 'm0_setup'] as const)
+      expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
+    expect(
+      awsAdminApiComposesWrites({ ...valid, profile: 'm1_settings', mode: 'read_write' })
+    ).toBe(true);
+    // Any mode other than read_only counts as writing, whatever the profile.
+    expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
+  });
+
+  it('refuses a writing composition without the Control database, by name', () => {
+    const url = 'postgres://p_control_runtime:p@db.example.test/p_control?sslmode=verify-full';
+    expect(() =>
+      assertAwsAdminControlComposition({ composesWrites: true, controlDatabaseUrl: undefined })
+    ).toThrow(/^aws_admin_api_control_database_required$/u);
+    for (const [composesWrites, controlDatabaseUrl] of [
+      [true, url],
+      [false, url],
+      [false, undefined],
+    ] as const)
+      expect(() =>
+        assertAwsAdminControlComposition({ composesWrites, controlDatabaseUrl })
+      ).not.toThrow();
+  });
+});
+
+describe('the audit rule (writes need the admin audit log store)', () => {
+  it('refuses a writing composition without the store, by name', () => {
+    expect(() =>
+      assertAwsAdminAuditComposition({ composesWrites: true, auditStorePresent: false })
+    ).toThrow(/^aws_admin_api_audit_store_required$/u);
+    for (const [composesWrites, auditStorePresent] of [
+      [true, true],
+      [false, true],
+      [false, false],
+    ] as const)
+      expect(() =>
+        assertAwsAdminAuditComposition({ composesWrites, auditStorePresent })
+      ).not.toThrow();
   });
 });

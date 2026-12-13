@@ -16,6 +16,7 @@ import {
   type CategoryName,
   type Env,
   type SettingScope,
+  type SettingsAuditEvent,
   type SettingsManager,
   type SettingsPatchRequest,
 } from '@authrim/ar-lib-core';
@@ -23,7 +24,7 @@ import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/se
 import type { IdentityMappingLevelHistoryVia } from '@authrim/ar-lib-core/services/identity-mapping-level-history';
 import { BUILTIN_HUMAN_VERIFICATION_PROVIDER_IDS } from '../../human-verification-provider-projection';
 import { markGlobalProviderDesiredRevision } from '../../provider-reprojection-jobs';
-import { recordAdminOperationAudit } from '../../admin-operation-audit';
+import { prepareAdminOperationAudit, recordAdminOperationAudit } from '../../admin-operation-audit';
 
 // Module-level logger for settings audit
 export const log = createLogger().module('SETTINGS_AUDIT');
@@ -85,6 +86,21 @@ export function settingsViewOptions(env: Pick<Env, 'ADMIN_API_MODE'>): { readOnl
 }
 
 /**
+ * Whether this deployment commits each settings change with its admin audit record in one batch
+ * (`ADMIN_SETTINGS_AUDIT_CO_COMMIT`, deployment composition only). Unset: off, the audit is
+ * written after the save (Cloudflare). Any value other than `enabled` is refused, so a typo never
+ * quietly falls back to the post-save audit.
+ */
+export function settingsAuditCoCommitEnabled(
+  env: Pick<Env, 'ADMIN_SETTINGS_AUDIT_CO_COMMIT'>
+): boolean {
+  const value = env.ADMIN_SETTINGS_AUDIT_CO_COMMIT;
+  if (value === undefined) return false;
+  if (value === 'enabled') return true;
+  throw new Error('settings_audit_co_commit_invalid');
+}
+
+/**
  * Get or create SettingsManager for the request
  */
 export function getSettingsManager(
@@ -122,6 +138,30 @@ export function getSettingsManager(
   const canonicalAdapter = canonicalSettings
     ? requireDedicatedAdminDatabaseAdapter(env, 'settings-canonical')
     : null;
+  const coCommit = settingsAuditCoCommitEnabled(env);
+  /** The admin audit record of one change, the same whether written after or with the save. */
+  const auditInput = (event: SettingsAuditEvent) => {
+    const changedKeys = Object.keys(event.diff);
+    const operations = (auditMetadata?.bulk_operations ?? {}) as Record<string, unknown>;
+    const results = Object.fromEntries(
+      changedKeys.map((key) => [key, operations[key] === 'clear' ? 'cleared' : 'applied'])
+    );
+    return {
+      action: `settings.${event.event}`,
+      resourceType: 'settings',
+      resourceId: `${event.scope}:${event.scopeId}:${event.category}`,
+      metadata: {
+        scope: event.scope,
+        scope_id: event.scopeId,
+        category: event.category,
+        actor: event.actor,
+        ...(options.omitAuditValues
+          ? { changed_keys: changedKeys, results }
+          : { diff: sanitizeObject(event.diff) }),
+        ...(auditMetadata ? sanitizeObject(auditMetadata) : {}),
+      },
+    };
+  };
   const manager = createSettingsManager({
     env: env as unknown as Record<string, string | undefined>,
     kv: env.SETTINGS ?? null,
@@ -147,6 +187,21 @@ export function getSettingsManager(
           },
         }
       : {}),
+    ...(coCommit
+      ? {
+          // The record goes into the save's own batch; any failure to prepare it refuses the save.
+          // `confirm` is not needed after it: the canonical store reports a save only for a batch
+          // whose commit was acknowledged, and throws (a 5xx) for an outcome it cannot tell.
+          coCommitAudit: async (event: SettingsAuditEvent) => {
+            if (!auditContext) throw new Error('settings_audit_context_required');
+            const prepared = await prepareAdminOperationAudit(
+              auditContext as unknown as Parameters<typeof prepareAdminOperationAudit>[0],
+              auditInput(event)
+            );
+            return prepared.statements;
+          },
+        }
+      : {}),
     auditCallback: async (event) => {
       const changedKeys = Object.keys(event.diff);
       const operations = (auditMetadata?.bulk_operations ?? {}) as Record<string, unknown>;
@@ -167,21 +222,7 @@ export function getSettingsManager(
         try {
           await recordAdminOperationAudit(
             auditContext as unknown as Parameters<typeof recordAdminOperationAudit>[0],
-            {
-              action: `settings.${event.event}`,
-              resourceType: 'settings',
-              resourceId: `${event.scope}:${event.scopeId}:${event.category}`,
-              metadata: {
-                scope: event.scope,
-                scope_id: event.scopeId,
-                category: event.category,
-                actor: event.actor,
-                ...(options.omitAuditValues
-                  ? { changed_keys: changedKeys, results }
-                  : { diff: sanitizeObject(event.diff) }),
-                ...(auditMetadata ? sanitizeObject(auditMetadata) : {}),
-              },
-            }
+            auditInput(event)
           );
         } catch {
           log.warn('Failed to mirror settings update audit', {

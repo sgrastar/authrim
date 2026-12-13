@@ -7,7 +7,16 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { normalizeAwsAuthStateConfig } from '../storage/auth-state-config';
-import { assertAwsAdminApiDeployment, assertAwsAdminApiSecrets } from '../admin/admin-api-config';
+import {
+  AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
+  AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
+  assertAwsAdminApiDeployment,
+  assertAwsAdminAuditComposition,
+  assertAwsAdminApiSecrets,
+  assertAwsAdminControlComposition,
+  awsAdminApiComposesWrites,
+} from '../admin/admin-api-config';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import {
   loadActivatedAwsSamlTenant,
@@ -258,7 +267,13 @@ export async function loadAwsSamlDeployment(input: {
       (manifest.replicationWriter === undefined) !==
         (config.replicationWriterSecret === undefined) ||
       // A restored tenant has no CloudFront admin ingress yet: its secret must not carry one.
-      config.adminIngressVerifySecret !== undefined
+      config.adminIngressVerifySecret !== undefined ||
+      // Nor a Control database (provisioned for fresh environments only).
+      config.controlDatabaseUrl !== undefined ||
+      config.controlDatabaseOwnerUrl !== undefined ||
+      // Nor an admin audit log store, nor (so) a writing Admin API.
+      config.adminAuditLogStore !== undefined ||
+      (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
     assertAwsAdminApiDeployment(manifest.adminApi, config, location.issuerOrigin);
@@ -372,24 +387,42 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     )
       invalid();
     assertAwsAdminApiSecrets(config);
+    // The Control database's runtime role and its owner are stored together or not at all.
+    const controlDatabaseUrl = config.controlDatabaseUrl;
+    if ((controlDatabaseUrl === undefined) !== (config.controlDatabaseOwnerUrl === undefined))
+      invalid();
+    assertAwsAdminControlComposition({
+      composesWrites: awsAdminApiComposesWrites(manifest.adminApi),
+      controlDatabaseUrl,
+    });
+    assertAwsAdminAuditComposition({
+      composesWrites: awsAdminApiComposesWrites(manifest.adminApi),
+      auditStorePresent: config.adminAuditLogStore !== undefined,
+    });
     const adminDatabaseUrl = config.adminDatabaseUrl as string;
     const adminCoreDatabaseUrl = config.adminCoreDatabaseUrl as string;
     const adminPiiDatabaseUrl = config.adminPiiDatabaseUrl as string;
-    // The restricted runtime role is never an owner, and the four served connections are four
+    // The restricted runtime roles are never an owner, and the served connections are all
     // different databases (a reader URL naming the Admin database would be refused here).
     const owners = [
       config.adminDatabaseOwnerUrl,
       config.coreDatabaseUrl,
       config.piiDatabaseUrl,
       config.stateDatabaseUrl,
+      config.controlDatabaseOwnerUrl,
     ].map(databaseUser);
-    const runtimeUser = databaseUser(adminDatabaseUrl);
-    if (!runtimeUser || owners.includes(runtimeUser)) invalid();
+    for (const url of [adminDatabaseUrl, ...(controlDatabaseUrl ? [controlDatabaseUrl] : [])]) {
+      const runtimeUser = databaseUser(url);
+      if (!runtimeUser || owners.includes(runtimeUser)) invalid();
+    }
+    if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
+      invalid();
     const targets = [
       adminDatabaseUrl,
       adminCoreDatabaseUrl,
       adminPiiDatabaseUrl,
       config.stateDatabaseUrl,
+      ...(controlDatabaseUrl ? [controlDatabaseUrl] : []),
     ].map(databaseTarget);
     if (new Set(targets).size !== targets.length) invalid();
     signal.throwIfAborted();
@@ -405,8 +438,20 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       state: { connectionString: config.stateDatabaseUrl },
       lookupReadKeys: config.lookupReadKeys,
       ingress: { originVerifySecret: config.adminIngressVerifySecret },
+      ...(controlDatabaseUrl ? { control: { connectionString: controlDatabaseUrl } } : {}),
+      ...(config.adminAuditLogStore ? { adminAuditLogStore: config.adminAuditLogStore } : {}),
     });
-  } catch {
+  } catch (error) {
+    // The composition rules' refusals carry no secret and name the inconsistency.
+    if (
+      error instanceof Error &&
+      [
+        AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+        AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
+        AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
+      ].includes(error.message)
+    )
+      throw error;
     throw new Error('aws_deployment_load_failed');
   }
 }

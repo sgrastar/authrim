@@ -1,6 +1,7 @@
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from '../ui/runtime-ui-config';
 import { normalizeAwsAuthStateConfig, type AwsAuthStateConfig } from '../storage/auth-state-config';
 import { normalizeAwsAdminApiConfig, type AwsAdminApiConfig } from '../admin/admin-api-config';
+import { parseAwsAdminAuditLogStore, type AwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import type { OpenVerifiedTenantBackupV2Input } from '../import/backup-reader';
 import type { AwsRestoreActivationEvidence } from '../import/restore-coordinator';
 import type { LoadActivatedAwsSamlTenantInput } from './load-activated-tenant';
@@ -74,6 +75,20 @@ export interface AwsSamlDeploymentSecrets {
    * ingress yet), and its loader refuses one.
    */
   adminIngressVerifySecret?: string;
+  /**
+   * A fresh environment that opted in to the Control database only: its runtime role's URL (SELECT
+   * on the release rollout fence's tables, nothing else). The bootstrap keeps the database owner's
+   * URL in controlDatabaseOwnerUrl; serving never uses that one. A restored tenant's loader refuses
+   * either.
+   */
+  controlDatabaseUrl?: string;
+  controlDatabaseOwnerUrl?: string;
+  /**
+   * A fresh environment that opted in to the admin audit log store only: its keys, storage
+   * generation and activation time (admin/admin-audit-store.ts), generated once by the bootstrap
+   * and never changed. A restored tenant's loader refuses it.
+   */
+  adminAuditLogStore?: AwsAdminAuditLogStore;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -278,8 +293,13 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
+      ...(Object.hasOwn(value, 'controlDatabaseUrl') ? ['controlDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? ['controlDatabaseOwnerUrl'] : []),
+      ...(Object.hasOwn(value, 'adminAuditLogStore') ? ['adminAuditLogStore'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
+    if (Object.hasOwn(value, 'adminAuditLogStore'))
+      value.adminAuditLogStore = parseAwsAdminAuditLogStore(value.adminAuditLogStore);
     if (
       Object.hasOwn(value, 'adminIngressVerifySecret') &&
       (typeof value.adminIngressVerifySecret !== 'string' ||
@@ -319,6 +339,8 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? [value.adminDatabaseOwnerUrl] : []),
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? [value.adminCoreDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? [value.adminPiiDatabaseUrl] : []),
+      ...(Object.hasOwn(value, 'controlDatabaseUrl') ? [value.controlDatabaseUrl] : []),
+      ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? [value.controlDatabaseOwnerUrl] : []),
     ])
       assertAwsDatabaseTlsUrl(url);
     const generations = new Set<number>();

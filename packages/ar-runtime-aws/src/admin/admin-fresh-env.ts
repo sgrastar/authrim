@@ -8,8 +8,11 @@
  * - `DEFAULT_TENANT_ID`: the platform tenant `default` (the row the Core baseline seeds).
  * - `ISSUER_URL`, `UI_URL`: absent. There is no tenant issuer or login UI: the WebAuthn origin
  *   check then allows the console's origin (`ADMIN_UI_URL`) alone.
- * - `SETTINGS`, `AUTHRIM_CONFIG`: a reader with no keys (no snapshot exists), so every setting
- *   takes its code default, the secure option.
+ * - `SETTINGS`: the Admin database's canonical settings documents (`settings_documents`), read
+ *   through the restricted Admin runtime connection on every call (admin-settings-store.ts). A
+ *   setting with no saved document takes its code default, the secure option; nothing can be
+ *   written through the binding.
+ * - `AUTHRIM_CONFIG`: a reader with no keys (no snapshot of the older store exists).
  * - `AUTH_RUNTIME_PORTS`: real PostgreSQL ports over the state database (rate limits, sessions,
  *   replay guard), as the restored tenant's are. Its presence also keeps the shared rate limiter
  *   on the AWS path, which trusts only the gateway's source IP.
@@ -23,15 +26,31 @@
  * - `LOGIN_UI_ENABLED`, `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
+ * - `CONTROL` (composed by composeAwsAdminEnv): with the Control database, the real release
+ *   rollout read (createLocalControlReadPort) over its SELECT-only runtime role, for this
+ *   environment's name; without it, the no-rollout port, which only a read-only Admin API may
+ *   compose. Either offers getReleaseMigrationRolloutStatus alone.
+ * - The admin audit log store (composed by composeAwsAdminEnv, admin-audit-store.ts): with the
+ *   deployment secret's `adminAuditLogStore`, the hot-only log store's keys and configuration and
+ *   `ADMIN_SETTINGS_AUDIT_CO_COMMIT=enabled`; absent otherwise. The `m1_settings` profile needs it.
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  runtimeRolePrivileges,
+  type RuntimeDatabaseProfile,
+} from '@authrim/ar-lib-core/db/runtime-role-permissions';
+import { createLocalControlReadPort } from '../control/local-control-port';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
+import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
-import type { AwsAdminApiConfig } from './admin-api-config';
+import { awsAdminApiComposesWrites, type AwsAdminApiConfig } from './admin-api-config';
+import type { AwsAdminAuditLogStore } from './admin-audit-store';
+import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
   composeAwsAdminEnv,
   createLazyAwsAdminRuntime,
@@ -54,7 +73,7 @@ export const AWS_FRESH_ADMIN_BASE_KEYS = [
   'AUDIT_RUNTIME_PORTS',
 ] as const;
 
-/** No settings snapshot exists in a fresh environment: every key is absent. */
+/** No snapshot of the older configuration store exists in a fresh environment. */
 const NO_KEYS = Object.freeze({
   get: async (_key: string): Promise<string | null> => null,
 });
@@ -69,19 +88,28 @@ export interface CreateAwsFreshAdminEnvInput {
   /** The deployment's Lookup read keys (no Lookup rows exist yet). */
   lookupReadKeys: readonly LookupBlindIndexKey[];
   loggingCursorHmacSecret: string;
+  /** The deployment secret's admin audit log store, where the environment has one. */
+  auditStore?: AwsAdminAuditLogStore;
 }
 
 /** Pure, like createAwsAdminEnv: it opens nothing. */
 export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(input.environmentName))
     throw new Error('aws_fresh_admin_env_invalid');
+  // Rows are selected by environment id: Control's RPC uses the caller's environment name.
+  const control = input.databases.control
+    ? createLocalControlReadPort({
+        database: input.databases.control,
+        environmentId: input.environmentName,
+      })
+    : undefined;
   const base = {
     DEFAULT_TENANT_ID: PLATFORM_TENANT_ID,
     ENVIRONMENT: 'production',
     AUTHRIM_ENVIRONMENT_NAME: input.environmentName,
     LOGIN_UI_ENABLED: 'false',
     ENABLE_LOGIN_RUNTIME_FLOW: 'false',
-    SETTINGS: NO_KEYS,
+    SETTINGS: createAwsAdminSettingsStore(input.databases.admin),
     AUTHRIM_CONFIG: NO_KEYS,
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
@@ -108,6 +136,8 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     state: input.state,
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
     audit: input.audit,
+    ...(control ? { control } : {}),
+    ...(input.auditStore ? { auditStore: input.auditStore } : {}),
   });
 }
 
@@ -116,6 +146,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
  * connection answers with the schema and seed rows the maintenance initialise left (the Admin
  * baseline's platform role, the Core baseline's platform tenant, the PII baseline's table), and
  * the state database has the AWS runtime schema. Nothing here depends on a restored snapshot.
+ * A writing composition also checks the Admin role's grants (assertAwsFreshAdminGrantsReady).
  */
 export async function assertAwsFreshAdminDatabasesReady(
   databases: AwsAdminDatabases
@@ -133,6 +164,133 @@ export async function assertAwsFreshAdminDatabasesReady(
   ]);
   if (role?.id !== PLATFORM_SUPER_ADMIN_ROLE_ID || tenant?.id !== PLATFORM_TENANT_ID)
     throw new Error('aws_fresh_admin_schema_not_ready');
+  if (databases.control) await assertAwsFreshControlDatabaseReady(databases.control);
+}
+
+/**
+ * The Control database as initialise left it: each table the release rollout fence reads exists
+ * and the runtime role may SELECT it. The tables hold no seed rows (no rollout recorded is the
+ * honest state of a new environment), so readability is the whole check; any error fails it.
+ */
+export async function assertAwsFreshControlDatabaseReady(control: DatabaseAdapter): Promise<void> {
+  for (const table of CONTROL_ROLLOUT_READER_TABLES)
+    await control.query(`SELECT 1 AS present FROM ${table} LIMIT 1`, []);
+}
+
+export const AWS_FRESH_ADMIN_GRANTS_NOT_READY = 'aws_fresh_admin_grants_not_ready';
+export const AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED =
+  'aws_fresh_admin_grants_engine_unsupported';
+/** The Admin database grant profile a writing composition (`m1_settings`) needs. */
+export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE = 'settings' satisfies RuntimeDatabaseProfile;
+/** The audit tables the Admin runtime role must never delete from, whatever its profile. */
+export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log'] as const;
+
+/**
+ * The connected Admin runtime role holds exactly what a writing composition relies on: every
+ * privilege the maintenance grants give the profile (runtimeRolePrivileges, read from the same
+ * manifest as those grants), and nothing on the audit tables that could destroy or rewrite a
+ * record: no DELETE, no TRUNCATE, no table-level UPDATE, and no UPDATE of any column the manifest
+ * does not list for the profile (a role granted more than initialise left is not ready either).
+ * The columns are enumerated from `information_schema.columns` (the manifest lists tables, not
+ * their columns), which shows the role every column of a table it may SELECT.
+ *
+ * The role must also have no other way to reach more: it is a member of no role at all (`SET ROLE`
+ * reaches a granted role's privileges even with `INHERIT FALSE`, so `has_*_privilege` on the role
+ * itself would not show them; the bootstrap refuses any membership too), it owns neither audit
+ * table nor `settings_documents` (an owner can grant itself anything there), it owns neither the
+ * schema `public` that holds them nor the current database and may not CREATE in that schema (an
+ * owner can DROP the audit tables), and it has none of the attributes the bootstrap refuses
+ * (superuser, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS). One query of PostgreSQL's catalogue
+ * functions and of `pg_roles`, `pg_auth_members`, `pg_class`, `pg_namespace` and `pg_database` on
+ * `current_user`, all of which an unprivileged role may read.
+ * PostgreSQL only: any other engine is refused, never skipped (tests over another engine replace
+ * this function through the runtime's `assertAdminGrantsReady` seam).
+ */
+export async function assertAwsFreshAdminGrantsReady(
+  admin: DatabaseAdapter,
+  profile: RuntimeDatabaseProfile = AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
+): Promise<void> {
+  if (admin.getType() !== 'postgres') throw new Error(AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED);
+  const granted = runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile);
+  const params: unknown[] = [];
+  const columns: string[] = [];
+  const held: boolean[] = [];
+  const add = (sql: string, values: unknown[], expected: boolean) => {
+    columns.push(`${sql} AS c${columns.length}`);
+    params.push(...values);
+    held.push(expected);
+  };
+  for (const check of granted) {
+    if (check.column === undefined)
+      add(
+        'has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${check.table}`, check.privilege],
+        true
+      );
+    else
+      add(
+        'has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${check.table}`, check.column, check.privilege],
+        true
+      );
+  }
+  for (const table of AWS_ADMIN_AUDIT_TABLES) {
+    for (const privilege of ['DELETE', 'TRUNCATE', 'UPDATE'] as const)
+      add(
+        'has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${table}`, privilege],
+        false
+      );
+    // No UPDATE of a column beyond the manifest's for this profile.
+    const allowed = granted
+      .filter((item) => item.table === table && item.privilege === 'UPDATE' && item.column)
+      .map((item) => item.column as string);
+    add(
+      `EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = CAST(? AS TEXT)${
+        allowed.length
+          ? ` AND column_name NOT IN (${allowed.map(() => 'CAST(? AS TEXT)').join(', ')})`
+          : ''
+      } AND has_column_privilege(current_user, CAST(? AS TEXT), CAST(column_name AS TEXT), 'UPDATE'))`,
+      [table, ...allowed, `public.${table}`],
+      false
+    );
+  }
+  // No membership of any role: SET ROLE would reach its privileges, INHERIT FALSE or not.
+  add(
+    'EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user)',
+    [],
+    false
+  );
+  add(
+    'EXISTS(SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls))',
+    [],
+    false
+  );
+  const owned = [...AWS_ADMIN_AUDIT_TABLES, 'settings_documents'];
+  add(
+    `EXISTS(SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_roles r ON r.oid = t.relowner WHERE n.nspname = 'public' AND r.rolname = current_user AND t.relname IN (${owned
+      .map(() => 'CAST(? AS TEXT)')
+      .join(', ')}))`,
+    owned,
+    false
+  );
+  // Nor may it own the schema holding those tables or the database (an owner can DROP the audit
+  // tables, whatever their own grants say), or CREATE in that schema (initialise revokes it from
+  // PUBLIC and grants the role USAGE only).
+  add(
+    "EXISTS(SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = 'public' AND r.rolname = current_user)",
+    [],
+    false
+  );
+  add(
+    'EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname = current_database() AND r.rolname = current_user)',
+    [],
+    false
+  );
+  add("has_schema_privilege(current_user, CAST(? AS TEXT), 'CREATE')", ['public'], false);
+  const row = await admin.queryOne<Record<string, unknown>>(`SELECT ${columns.join(', ')}`, params);
+  if (!row || held.some((expected, index) => (row[`c${index}`] === true) !== expected))
+    throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
 }
 
 export interface CreateAwsFreshAdminRuntimeInput {
@@ -148,11 +306,27 @@ export interface CreateAwsFreshAdminRuntimeInput {
   /** The SELECT-only Core and PII reader roles' URLs; never the owner URLs. */
   adminCoreDatabaseUrl: string;
   adminPiiDatabaseUrl: string;
+  /**
+   * The Control database's SELECT-only runtime role URL (deployment secret controlDatabaseUrl),
+   * where the environment has that family; never its owner URL.
+   */
+  controlDatabaseUrl?: string;
   loggingCursorHmacSecret: string;
+  /** The deployment secret's admin audit log store, where the environment has one. */
+  adminAuditLogStore?: AwsAdminAuditLogStore;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  /**
+   * Test seam for the grant check of a writing composition; production (and the PostgreSQL test)
+   * uses assertAwsFreshAdminGrantsReady. A test over SQLite, which has no privilege catalogue,
+   * must pass its own: the real check refuses any engine but PostgreSQL.
+   */
+  assertAdminGrantsReady?: (
+    admin: DatabaseAdapter,
+    profile: RuntimeDatabaseProfile
+  ) => Promise<void>;
 }
 
 /** The same lazy runtime as a restored tenant's, composed without a tenant. */
@@ -166,11 +340,23 @@ export function createAwsFreshAdminRuntime(
     adminDatabaseUrl: input.adminDatabaseUrl,
     adminCoreDatabaseUrl: input.adminCoreDatabaseUrl,
     adminPiiDatabaseUrl: input.adminPiiDatabaseUrl,
+    ...(input.controlDatabaseUrl !== undefined
+      ? { controlDatabaseUrl: input.controlDatabaseUrl }
+      : {}),
     ...(input.createDatabase ? { createDatabase: input.createDatabase } : {}),
     async assertReady() {
       runtime.env();
       if (!databases) throw new Error('aws_admin_runtime_closed');
-      await Promise.all([assertAwsFreshAdminDatabasesReady(databases), input.assertStateReady()]);
+      const ready = [assertAwsFreshAdminDatabasesReady(databases), input.assertStateReady()];
+      // A writing composition also needs the Admin role's `settings` grants, exactly.
+      if (awsAdminApiComposesWrites(input.config))
+        ready.push(
+          (input.assertAdminGrantsReady ?? assertAwsFreshAdminGrantsReady)(
+            databases.admin,
+            AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
+          )
+        );
+      await Promise.all(ready);
     },
     compose(config, opened) {
       const env = createAwsFreshAdminEnv({
@@ -182,6 +368,7 @@ export function createAwsFreshAdminRuntime(
         audit: input.audit,
         lookupReadKeys: input.lookupReadKeys,
         loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+        ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
       });
       databases = opened;
       return env;

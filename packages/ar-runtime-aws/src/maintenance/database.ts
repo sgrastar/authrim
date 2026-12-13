@@ -4,22 +4,25 @@ import { Client, type QueryResultRow } from 'pg';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CONTROL_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
   PII_RUNTIME_PERMISSION_MANIFEST,
   buildPostgresRuntimeGrantStatements,
   buildPostgresSelectOnlyGrantStatements,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
+import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { adminSetupClosedSql } from '../admin/admin-setup-state';
 
 export const DATABASE_FAMILIES = ['core', 'pii', 'state'] as const;
 export type DatabaseFamily = (typeof DATABASE_FAMILIES)[number];
 /**
- * Families an environment adds only by opting in. The Admin DB lives in its own database and role,
- * never beside another family; an environment that does not opt in initializes exactly as before.
+ * Families an environment adds only by opting in. The Admin DB and the Control DB each live in
+ * their own database and role, never beside another family; an environment that does not opt in
+ * initializes exactly as before.
  */
-export const OPTIONAL_DATABASE_FAMILIES = ['admin'] as const;
+export const OPTIONAL_DATABASE_FAMILIES = ['admin', 'control'] as const;
 export type OptionalDatabaseFamily = (typeof OPTIONAL_DATABASE_FAMILIES)[number];
 export type MaintenanceDatabaseFamily = DatabaseFamily | OptionalDatabaseFamily;
 export type MaintenanceDatabases = Record<DatabaseFamily, MaintenanceDatabase> &
@@ -41,10 +44,12 @@ export interface MaintenanceDatabase {
  * What the Admin database's restricted runtime role may do. `read_only` allows only the writes
  * Admin sign-in, the session check and logout make; `setup` adds the writes that enrol the first
  * platform administrator's passkey through a setup token (closed again by `close-admin-setup`);
- * `read_write` is for an AWS side that later becomes the writable primary. No profile allows DDL,
+ * `settings` adds the writes of a Settings API save committed with its admin audit record (the
+ * `m1_settings` Admin API); `read_write` is for an AWS side that later becomes the writable
+ * primary. No profile allows DDL,
  * TRUNCATE or ownership.
  */
-export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write', 'setup'] as const;
+export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write', 'setup', 'settings'] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
 export interface MaintenanceRuntimeRole {
@@ -91,6 +96,28 @@ export function adminReaderGrantStatements(family: AdminReaderFamily, role: stri
   identifier(role);
   const manifest = ADMIN_READER_MANIFESTS[family] ?? invalid();
   return buildPostgresSelectOnlyGrantStatements(manifest, role);
+}
+/** The fence's Control tables (control/control-rollout-tables.ts), re-exported for maintenance callers. */
+export { CONTROL_ROLLOUT_READER_TABLES };
+/**
+ * The canonical Control manifest narrowed to the fence's tables. Built from
+ * POSTGRES_RUNTIME_PERMISSION_MANIFESTS' control entry so a table renamed or dropped there fails
+ * here, at module load, instead of granting a name that no longer exists.
+ */
+const CONTROL_ROLLOUT_READER_MANIFEST = (() => {
+  const wanted = new Set<string>(CONTROL_ROLLOUT_READER_TABLES);
+  const tables = CONTROL_RUNTIME_PERMISSION_MANIFEST.tables.filter((table) => wanted.has(table));
+  if (tables.length !== wanted.size) throw new Error('aws_control_reader_manifest_incomplete');
+  return { ...CONTROL_RUNTIME_PERMISSION_MANIFEST, tables, views: [] };
+})();
+/**
+ * The statements that set the Control database's restricted runtime role's rights: revoke
+ * everything, then SELECT on the fence's tables only. No write, no other table and never
+ * `migration_metadata` (buildPostgresSelectOnlyGrantStatements refuses it).
+ */
+export function controlRuntimeGrantStatements(role: string): string[] {
+  identifier(role);
+  return buildPostgresSelectOnlyGrantStatements(CONTROL_ROLLOUT_READER_MANIFEST, role);
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -288,6 +315,8 @@ export async function initializeMaintenanceDatabases(input: {
   adminRuntime?: MaintenanceRuntimeRole;
   /** The SELECT-only Core and PII roles of the admin console; required exactly with adminRuntime. */
   adminReaders?: MaintenanceAdminReaders;
+  /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
+  controlRuntime?: MaintenanceReaderRole;
   clientFactory?: MaintenanceSqlFactory;
   /** Told the Admin runtime role's profile actually applied (see `effectiveAdminRuntimeProfile`). */
   onAdminRuntimeProfile?: (profile: AdminDatabaseProfile) => void;
@@ -331,11 +360,24 @@ export async function initializeMaintenanceDatabases(input: {
       invalid();
     identifier(role.user);
   }
+  const control = input.controlRuntime;
+  if ((control === undefined) !== (input.databases.control === undefined)) invalid();
+  if (
+    control &&
+    (control.user !== `${target('control').name}_runtime` ||
+      names.includes(control.user) ||
+      control.user === runtime?.user ||
+      readerRoles.some(({ role }) => role.user === control.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(control.password))
+  )
+    invalid();
+  if (control) identifier(control.user);
   const marker = `authrim-initialization:${input.initializationId}`;
   const before = await inspectMaintenanceTargets(input.master, [
     ...names,
     ...(runtime ? [runtime.user] : []),
     ...readerRoles.map(({ role }) => role.user),
+    ...(control ? [control.user] : []),
   ]);
   // Preflight all destinations before changing any one of them.
   for (const family of families) {
@@ -362,7 +404,7 @@ export async function initializeMaintenanceDatabases(input: {
     )
       invalid();
   }
-  for (const { role: reader } of readerRoles) {
+  for (const reader of [...readerRoles.map(({ role }) => role), ...(control ? [control] : [])]) {
     const role = before.roles.find((row) => row.name === reader.user);
     if (
       (role && (role.marker !== marker || !role.safe)) ||
@@ -481,6 +523,16 @@ export async function initializeMaintenanceDatabases(input: {
       statements: adminReaderGrantStatements(family, role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
+      factory,
+    });
+  if (control)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target('control'),
+      runtime: control,
+      statements: controlRuntimeGrantStatements(control.user),
+      marker,
+      exists: before.roles.some((row) => row.name === control.user),
       factory,
     });
   return receipt;

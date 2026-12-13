@@ -49,6 +49,27 @@ const SETTINGS_KEY_PART = /^[a-zA-Z0-9_-]{1,128}$/;
 const managers = new WeakMap<object, SettingsManager>();
 const freshManagers = new WeakMap<object, SettingsManager>();
 
+/**
+ * Optional on the `SETTINGS` binding: a store that is itself the strongly consistent settings
+ * source (not an eventually consistent copy such as Cloudflare KV) may ask runtime reads to cache
+ * its documents for less than the default minute, down to 0 (read on every call). Only shorter is
+ * honoured; a binding without it (Cloudflare KV) keeps the default.
+ */
+export interface SettingsRuntimeCachePolicy {
+  readonly runtimeCacheTtlMs?: number;
+}
+
+function runtimeCacheTtl(env: EffectiveSettingsEnv): number {
+  const asked = (env.SETTINGS as Partial<SettingsRuntimeCachePolicy> | undefined)
+    ?.runtimeCacheTtlMs;
+  return typeof asked === 'number' &&
+    Number.isSafeInteger(asked) &&
+    asked >= 0 &&
+    asked < RUNTIME_CACHE_TTL_MS
+    ? asked
+    : RUNTIME_CACHE_TTL_MS;
+}
+
 /** The manager for runtime reads (documents cached briefly), or for admin views (`fresh`). */
 function managerFor(env: EffectiveSettingsEnv, fresh = false): SettingsManager {
   const key = env.SETTINGS ?? env;
@@ -58,7 +79,7 @@ function managerFor(env: EffectiveSettingsEnv, fresh = false): SettingsManager {
     manager = createSettingsManager({
       env: env as unknown as Record<string, string | undefined>,
       kv: env.SETTINGS ?? null,
-      cacheTTL: fresh ? 0 : RUNTIME_CACHE_TTL_MS,
+      cacheTTL: fresh ? 0 : runtimeCacheTtl(env),
       // A settings document that exists but cannot be read must not silently become defaults.
       strictReads: true,
     });

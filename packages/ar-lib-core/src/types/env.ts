@@ -851,6 +851,14 @@ export interface Env extends LogIcebergSettingsEnv {
    * the three setup-token enrolment requests (see middleware/admin-api-read-only.ts).
    */
   ADMIN_API_READ_ONLY_SETUP_ENROLMENT?: string;
+  /**
+   * Deployment composition only (never KV): exactly `enabled` commits a Settings API change and
+   * its admin audit record (encrypted record and receipt, scheduled log store mode) in one
+   * database batch, or neither; no post-save audit is written for it. Unset (Cloudflare): the
+   * audit is written after the save, as before. Any other value refuses every settings change.
+   * Set by the AWS runtime's admin Env.
+   */
+  ADMIN_SETTINGS_AUDIT_CO_COMMIT?: string;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

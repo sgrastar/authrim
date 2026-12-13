@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
 import { expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { loadAwsSamlDeployment, type AwsAssetReader } from './aws-assets';
 import {
@@ -730,6 +731,81 @@ it('accepts an optional base64url cursor secret and rejects a short or malformed
         TENANT
       )
     ).toThrow('aws_deployment_config_invalid');
+});
+
+it.each([['controlDatabaseUrl'], ['controlDatabaseOwnerUrl']])(
+  'refuses %s on a restored tenant (the Control database is for fresh environments only)',
+  async (field) => {
+    const value = fixture(undefined, undefined, undefined, adminApi);
+    value.getSecret.mockResolvedValue({
+      arn: value.location.secretArn,
+      versionId: value.location.secretVersionId,
+      value: JSON.stringify({
+        ...secret,
+        ...adminSecrets,
+        [field]: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+      }),
+    });
+    const loadTenant = adminLoader();
+    await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+      'aws_deployment_load_failed'
+    );
+    expect(loadTenant).not.toHaveBeenCalled();
+  }
+);
+
+it('accepts the Control URLs in the shared secret parser only over verified TLS', () => {
+  const control = {
+    controlDatabaseUrl: 'postgres://c_runtime:p@db.example.test/c?sslmode=verify-full',
+    controlDatabaseOwnerUrl: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+  };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, ...control }), TENANT)).toEqual({
+    ...secret,
+    ...control,
+  });
+  for (const field of Object.keys(control))
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(
+        JSON.stringify({ ...secret, [field]: 'postgres://c:p@db.example.test/c' }),
+        TENANT
+      )
+    ).toThrow('aws_deployment_config_invalid');
+});
+
+it('accepts the admin audit log store in the shared secret parser only as the log store accepts it', () => {
+  const adminAuditLogStore = generateAwsAdminAuditLogStore();
+  expect(
+    parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, adminAuditLogStore }), TENANT)
+  ).toEqual({ ...secret, adminAuditLogStore });
+  for (const bad of [
+    { ...adminAuditLogStore, keyVersion: '2' },
+    { ...adminAuditLogStore, extra: 'x' },
+    'store',
+  ])
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, adminAuditLogStore: bad }), TENANT)
+    ).toThrow(/^aws_(?:deployment_config|admin_audit_log_store)_invalid$/u);
+});
+
+it.each([
+  ['the admin audit log store', { adminAuditLogStore: generateAwsAdminAuditLogStore() }, adminApi],
+  [
+    'a writing Admin API',
+    {},
+    { profile: 'm1_settings', mode: 'read_write', origin: adminApi.origin },
+  ],
+])('refuses %s on a restored tenant (fresh environments only)', async (_name, extra, api) => {
+  const value = fixture(undefined, undefined, undefined, api as typeof adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets, ...extra }),
+  });
+  const loadTenant = adminLoader();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
 });
 
 it('refuses an ingress verify secret on a restored tenant (it has no CloudFront admin ingress)', async () => {

@@ -1,6 +1,7 @@
 import { ensureDatabaseAdapter, type Env } from '@authrim/ar-lib-core';
 import { resolveLogIcebergConfig } from '@authrim/ar-lib-core/services/log-iceberg-config';
 import { requestLogIcebergTenantPurge } from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
+import { requestLogIcebergHotOnlyTenantPurge } from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
 import { deriveTenantKeyFromTenantId } from '@authrim/ar-lib-logging/contract';
 
 export type HotTenantPurgeRegistration =
@@ -12,7 +13,8 @@ export type HotTenantPurgeRegistration =
  * the tenant deletion job after the tenant is marked deleted; the log maintenance loop does the
  * removal (each retention job applies the request at its next clean start) and the job does not
  * wait for it. Idempotent: scopes already requested or purged are left alone. A tenant that never
- * wrote a log has no retention job and nothing to purge.
+ * wrote a log has no retention job and nothing to purge. A hot-only store has no retention jobs:
+ * it records one purge request for the tenant, which its maintenance run carries out.
  */
 export async function registerHotTenantPurge(
   env: Env,
@@ -22,6 +24,18 @@ export async function registerHotTenantPurge(
   if (env.AUTHRIM_LOG_ARCHIVE_MODE === undefined)
     return { status: 'skipped', reason: 'hot_not_configured' };
   const config = resolveLogIcebergConfig(env);
+  if (config.hotOnly) {
+    // Hot-only keeps no retention jobs; its records are Admin database rows keyed by tenant ID.
+    // One request row per tenant is what the log maintenance run works through (`scopes` is 1
+    // when this call made it, 0 when it already existed). No Core lookup of the tenant key.
+    if (!env.DB_ADMIN) throw new Error('hot_tenant_purge_admin_database_missing');
+    const scopes = await requestLogIcebergHotOnlyTenantPurge(
+      config,
+      ensureDatabaseAdapter(env.DB_ADMIN, 'tenant-deletion-hot-purge'),
+      tenantId
+    );
+    return { status: 'registered', scopes };
+  }
   // Local staging keeps no retention jobs (no remote table), so there is nothing to request.
   if (config.localStagingOnly) return { status: 'skipped', reason: 'hot_local_staging' };
   // An archive exists: a missing database must stop the job (it retries) rather than let it

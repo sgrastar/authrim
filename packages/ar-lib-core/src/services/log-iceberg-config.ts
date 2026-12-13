@@ -7,6 +7,14 @@ import {
 /** Non-secret settings for the two new storage modes. */
 export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string;
+  /**
+   * 'enabled': a deployment keeps its encrypted log/audit records in the Admin database only, with
+   * no remote archive (no export, no Catalog, no DB-age retention). Records are still deleted in the
+   * database when they expire, on tenant purge and on subject erasure (log-iceberg-hot-only-deletion).
+   * Scheduled mode only; every remote,
+   * Catalog, export and DB-retention key is refused alongside it. Deployment composition (env), not KV.
+   */
+  AUTHRIM_LOG_ARCHIVE_HOT_ONLY?: string;
   /** Pipeline read window margin in ms (60000..604800000) or 'off'; see log-iceberg-read.ts. */
   AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS?: string;
   /** 'off' reads every listing page by its whole window instead of newest first. */
@@ -44,6 +52,7 @@ interface LogIcebergCommonConfig {
 }
 export interface LogIcebergRemoteConfig extends LogIcebergCommonConfig {
   localStagingOnly?: false;
+  hotOnly?: false;
   accountId: string;
   bucket: string;
   catalogUri: string;
@@ -53,8 +62,14 @@ export interface LogIcebergRemoteConfig extends LogIcebergCommonConfig {
   tableUuid: string;
   physicalFingerprint: string;
 }
+/**
+ * No remote archive: the encrypted rows stay in the Admin database. Either a developer machine
+ * (`AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY`, localhost issuer only) or a deployment that opted into
+ * `AUTHRIM_LOG_ARCHIVE_HOT_ONLY` (`hotOnly: true`, no export interval, no DB retention).
+ */
 export interface LogIcebergLocalConfig extends LogIcebergCommonConfig {
   localStagingOnly: true;
+  hotOnly?: true;
   mode: 'scheduled';
   accountId: null;
   bucket: null;
@@ -70,6 +85,7 @@ export type LogIcebergConfig = LogIcebergRemoteConfig | LogIcebergLocalConfig;
 export function assertLogIcebergRemoteConfig(
   config: LogIcebergConfig
 ): asserts config is LogIcebergRemoteConfig {
+  if (config.hotOnly) throw new Error('log_iceberg_hot_only_archive_not_provided');
   if (config.localStagingOnly) throw new Error('log_iceberg_local_cold_archive_not_connected');
 }
 
@@ -101,6 +117,47 @@ export function resolveLogIcebergConfig(env: LogIcebergSettingsEnv): LogIcebergC
     new Date(activatedAt).toISOString() !== activatedText
   )
     invalid();
+  const remote = [
+    env.AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID,
+    env.AUTHRIM_LOG_ARCHIVE_BUCKET,
+    env.AUTHRIM_LOG_ARCHIVE_CATALOG_URI,
+    env.AUTHRIM_LOG_ARCHIVE_WAREHOUSE,
+    env.AUTHRIM_LOG_ARCHIVE_NAMESPACE,
+    env.AUTHRIM_LOG_ARCHIVE_TABLE,
+    env.AUTHRIM_LOG_ARCHIVE_TABLE_UUID,
+    env.AUTHRIM_LOG_ARCHIVE_PHYSICAL_FINGERPRINT,
+  ];
+  if (env.AUTHRIM_LOG_ARCHIVE_HOT_ONLY !== undefined) {
+    // Fail closed on any mixture: a remote, Catalog, export or retention key means the operator
+    // expects an archive (or its GC) that this mode never runs.
+    if (
+      env.AUTHRIM_LOG_ARCHIVE_HOT_ONLY !== 'enabled' ||
+      mode !== 'scheduled' ||
+      env.AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY !== undefined ||
+      env.AUTHRIM_LOG_ARCHIVE_DB_RETENTION_DAYS !== undefined ||
+      env.AUTHRIM_LOG_ARCHIVE_EXPORT_INTERVAL_MINUTES !== undefined ||
+      remote.some((value) => value !== undefined)
+    )
+      invalid();
+    return {
+      mode,
+      localStagingOnly: true,
+      hotOnly: true,
+      generation,
+      schemaVersion,
+      activatedAt,
+      dbRetentionDays: null,
+      exportIntervalMinutes: null,
+      accountId: null,
+      bucket: null,
+      catalogUri: null,
+      warehouse: null,
+      namespace: null,
+      table: null,
+      tableUuid: null,
+      physicalFingerprint: null,
+    };
+  }
   const dbRetentionDays =
     mode === 'scheduled' ? integer(env.AUTHRIM_LOG_ARCHIVE_DB_RETENTION_DAYS, 1, 3650) : null;
   const exportIntervalMinutes =
@@ -124,16 +181,6 @@ export function resolveLogIcebergConfig(env: LogIcebergSettingsEnv): LogIcebergC
       !['localhost', '127.0.0.1', '[::1]'].includes(issuer.hostname)
     )
       invalid();
-    const remote = [
-      env.AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID,
-      env.AUTHRIM_LOG_ARCHIVE_BUCKET,
-      env.AUTHRIM_LOG_ARCHIVE_CATALOG_URI,
-      env.AUTHRIM_LOG_ARCHIVE_WAREHOUSE,
-      env.AUTHRIM_LOG_ARCHIVE_NAMESPACE,
-      env.AUTHRIM_LOG_ARCHIVE_TABLE,
-      env.AUTHRIM_LOG_ARCHIVE_TABLE_UUID,
-      env.AUTHRIM_LOG_ARCHIVE_PHYSICAL_FINGERPRINT,
-    ];
     if (remote.some((value) => value !== undefined)) invalid();
     return {
       mode,

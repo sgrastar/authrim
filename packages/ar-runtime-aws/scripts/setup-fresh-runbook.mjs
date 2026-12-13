@@ -9,6 +9,8 @@
  */
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
+import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
 import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
 import { databaseEngineWarnings } from './setup-database-engine.mjs';
@@ -55,6 +57,30 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
   // Plain text only (for example Aurora auto-pause vs the connect timeouts); none for most plans.
   const warnings = databaseEngineWarnings(config);
   const notes = warnings.length > 0 ? { warnings } : {};
+  // Only when selected, so a plan without it prints exactly what it printed before.
+  const control =
+    normalizeSetupControlDatabase(config) === undefined
+      ? {}
+      : {
+          controlDatabase: 'read_only',
+          controlNote:
+            'initialize also creates the Control database and its runtime role, which may only ' +
+            "read the release rollout fence's tables. No rollout is recorded there, so the fence " +
+            'finds none. ' +
+            (adminApi.mode === 'read_write'
+              ? 'The environment banner save passes that fence.'
+              : 'This Admin API still takes no settings writes.'),
+        };
+  const audit =
+    normalizeSetupAdminAudit(config) === undefined
+      ? {}
+      : {
+          adminAudit: 'enabled',
+          adminAuditNote:
+            'initialize also generates the admin audit log store keys, storage generation and ' +
+            'activation time once into the runtime secret; the encrypted admin audit records ' +
+            'live in the Admin database (hot only, no archive).',
+        };
   const output = (stage, key, placeholder) =>
     state?.stages?.[stage]?.status === 'complete' &&
     typeof state.stages[stage].outputs?.[key] === 'string'
@@ -87,6 +113,8 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         paths.state,
       ],
       note: 'Repeat with `resume` until the status is complete.',
+      ...control,
+      ...audit,
     },
     {
       step: 2,

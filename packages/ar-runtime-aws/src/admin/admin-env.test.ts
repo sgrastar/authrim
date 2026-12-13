@@ -240,7 +240,7 @@ describe('createAwsAdminEnv', () => {
     );
     expect(() =>
       derive({ config: { ...config, mode: 'read_write' as unknown as 'read_only' } })
-    ).toThrow('aws_admin_api_config_invalid');
+    ).toThrow('aws_admin_api_mode_profile_mismatch');
   });
 });
 
@@ -336,7 +336,7 @@ describe('createAwsAdminRuntime', () => {
       createAwsAdminRuntime({
         tenantEnv: tenantEnv(),
         tenantId: TENANT,
-        config: { ...config, mode: 'read_write' as unknown as 'read_only' },
+        config: { ...config, mode: 'read_write' },
         inventory: tenantInventory(),
         state,
         assertReady: async () => {},
@@ -346,6 +346,6 @@ describe('createAwsAdminRuntime', () => {
         adminPiiDatabaseUrl: 'p',
         loggingCursorHmacSecret: CURSOR_SECRET,
       })
-    ).toThrow('aws_admin_api_config_invalid');
+    ).toThrow('aws_admin_api_mode_profile_mismatch');
   });
 });

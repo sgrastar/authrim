@@ -5,8 +5,18 @@
 // fixture rows. A software passkey enrols through a setup token, signs in, checks the session and
 // signs out.
 import { resolve } from 'node:path';
+import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
+import type { Env } from '@authrim/ar-lib-core';
+import {
+  RELEASE_ROLLOUT_STATUS_SCENARIOS,
+  RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES,
+} from '@authrim/ar-lib-core/test-support/release-rollout-status';
+import { fetchAwsAdminApi } from '@authrim/ar-management/aws-admin-api';
+import { releaseRolloutMutationFenceMiddleware } from '../../../ar-management/src/release-rollout-mutation-fence';
+import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
+import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
@@ -23,7 +33,7 @@ const VERIFY = 'V'.repeat(43);
 const TOKEN = 'setup-token-0123456789abcdefghijklmnopqrstuv';
 const FIRST = 'first-admin';
 
-function migrated(family: 'admin' | 'core' | 'pii') {
+function migrated(family: 'admin' | 'core' | 'pii' | 'control') {
   const db = openSqlite();
   for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, `migrations/${family}/d1/`)))
     db.exec(sql);
@@ -260,6 +270,27 @@ describe('fresh environment: the console host alone, through the real entry poin
       expect(JSON.stringify(response.body)).not.toMatch(/stack|postgres|sqlite|aws_/iu);
     }
     expect(answered).toEqual(expected);
+    expect(session.body.environment_banner).toBeNull();
+
+    // A saved environment banner (what the Settings API stores in the Admin database's canonical
+    // settings documents) is read by the next request, by the settings view and by the session
+    // (the shared runtime reader), through the admin Env's SETTINGS binding.
+    const banner = {
+      'environment_banner.enabled': true,
+      'environment_banner.text': 'Staging on AWS',
+    };
+    await new DatabaseSettingsCanonicalStore(adapters['postgresql://runtime@db/admin']).create(
+      'environment-banner',
+      { type: 'platform' },
+      { data: banner, version: generateVersion(banner) }
+    );
+    const view = await send('/api/admin/platform/settings/environment-banner', { cookie });
+    expect(view.status).toBe(200);
+    expect(view.body.values).toMatchObject(banner);
+    expect((await send('/api/admin/me/session', { cookie })).body.environment_banner).toEqual({
+      text: 'Staging on AWS',
+      text_localizations: {},
+    });
     // Another tenant's id is refused on the platform console host.
     expect(await send('/api/admin/users', { cookie, tenant: 'tenant-a' })).toMatchObject({
       status: 404,
@@ -286,4 +317,131 @@ describe('fresh environment: the console host alone, through the real entry poin
     expect(cookieValue).not.toBe('');
     for (const row of auditRows) expect(row.payload).not.toContain(cookieValue);
   }, 60_000);
+});
+
+// The release rollout fence on a fresh environment with the Control database: the REAL fence
+// middleware of ar-management over the fresh admin Env's CONTROL, which is the real local Control
+// read port over a Control database migrated from its current stream with no rows. This runtime is
+// composed read-only, so the same write is still refused, and the test names where (the writing
+// composition is admin-fresh-http.writes.integration.test.ts).
+describe('fresh environment with the Control database: the release rollout fence', () => {
+  const controlDb = migrated('control');
+  // The D1 stream's triggers are not part of the read; the PostgreSQL stream has none.
+  for (const { name } of controlDb
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+    .all() as { name: string }[])
+    controlDb.exec(`DROP TRIGGER "${name}"`);
+  const controlAdapters = {
+    ...adapters,
+    'postgresql://runtime@db/control': sqliteAdapter(controlDb),
+  } as const;
+  const openControl = vi.fn((url: string) => {
+    const adapter = controlAdapters[url as keyof typeof controlAdapters];
+    if (!adapter) throw new Error(`unexpected database ${url}`);
+    return adapter;
+  });
+  // The parity scenarios' environment, so a seeded rollout is this environment's.
+  const ENVIRONMENT = 'env-test';
+  const runtime = createAwsFreshAdminRuntime({
+    config: { profile: 'm0', mode: 'read_only', origin: ADMIN },
+    environmentName: ENVIRONMENT,
+    state,
+    rateLimit: { check: allow },
+    auth: { rateLimit: { check: allow } } as unknown as AuthRuntimePorts,
+    audit,
+    lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+    adminDatabaseUrl: 'postgresql://runtime@db/admin',
+    adminCoreDatabaseUrl: 'postgresql://reader@db/core',
+    adminPiiDatabaseUrl: 'postgresql://reader@db/pii',
+    controlDatabaseUrl: 'postgresql://runtime@db/control',
+    loggingCursorHmacSecret: 'C'.repeat(43),
+    assertStateReady,
+    createDatabase: openControl,
+  });
+  const BANNER = '/api/admin/platform/settings/environment-banner';
+  const patch = () =>
+    new Request(`${ADMIN}${BANNER}`, {
+      method: 'PATCH',
+      headers: { origin: ADMIN, 'content-type': 'application/json' },
+      body: JSON.stringify({ ifMatch: 'v1', set: {} }),
+    });
+  // The fence alone, as ar-management mounts it on /api/admin/*, in front of a stand-in handler.
+  const fenced = new Hono<{ Bindings: Env }>();
+  fenced.use('/api/admin/*', releaseRolloutMutationFenceMiddleware());
+  fenced.patch(BANNER, (c) => c.json({ reached: 'handler' }));
+
+  it('is ready with the Control database and composes the real Control read', async () => {
+    await expect(runtime.assertReady()).resolves.toBeUndefined();
+    expect(openControl).toHaveBeenCalledWith('postgresql://runtime@db/control');
+    const env = runtime.env() as unknown as { CONTROL: object };
+    expect(Object.keys(env.CONTROL)).toEqual(['getReleaseMigrationRolloutStatus']);
+  });
+
+  it('lets a write through the fence on an empty Control database (no rollout recorded)', async () => {
+    const response = await fenced.fetch(patch(), runtime.env());
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ reached: 'handler' });
+  });
+
+  it('is still refused: by the read-only Admin API before the fence, and by the route profile', async () => {
+    // ar-management's AWS entry with the m1_settings profile over a read-only admin Env reaches
+    // the worker; the read-only middleware, mounted ahead of authentication and of the fence,
+    // refuses the change.
+    const viaWorker = await fetchAwsAdminApi(
+      patch(),
+      runtime.env(),
+      { waitUntil: () => undefined, passThroughOnException: () => undefined } as never,
+      'm1_settings'
+    );
+    expect(viaWorker.status).toBe(403);
+    expect(await viaWorker.json()).toMatchObject({ error: 'ADMIN_API_READ_ONLY' });
+    // Through the real HTTP runtime (route profile m0) the write is not routed at all.
+    const { app: served } = createAwsSamlRuntime({
+      tenants: [],
+      platformAdmin: {
+        tenantId: 'default',
+        admin: runtime,
+        ingress: { originVerifySecret: VERIFY },
+      },
+    });
+    const viaRuntime = await served.fetch(
+      new Request(`${ADMIN}${BANNER}`, {
+        method: 'PATCH',
+        headers: {
+          origin: ADMIN,
+          'content-type': 'application/json',
+          'x-authrim-origin-verify': VERIFY,
+          'cloudfront-viewer-address': `${VIEWER_IP}:46532`,
+        },
+        body: '{}',
+      }),
+      { requestContext: { http: { sourceIp: EDGE_IP } } }
+    );
+    expect(viaRuntime.status).toBe(404);
+    expect(await viaRuntime.json()).toEqual({ error: 'not_found' });
+  });
+
+  it('pauses the write while this environment records a rollout in progress', async () => {
+    const scenario = RELEASE_ROLLOUT_STATUS_SCENARIOS.find(
+      (entry) =>
+        entry.environmentId === ENVIRONMENT && entry.expected.adminMutationMode === 'read_only'
+    );
+    if (!scenario) throw new Error('scenario_missing');
+    for (const table of RELEASE_ROLLOUT_STATUS_SCENARIO_TABLES)
+      for (const row of scenario.rows[table]) {
+        const columns = Object.keys(row);
+        controlDb
+          .prepare(
+            `INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`
+          )
+          .run(...columns.map((column) => row[column]));
+      }
+    const response = await fenced.fetch(patch(), runtime.env());
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({
+      error: 'ADMIN_MUTATION_PAUSED_FOR_RELEASE',
+      operationId: scenario.expected.operationId,
+    });
+    await runtime.close();
+  });
 });

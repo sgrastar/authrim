@@ -5,9 +5,18 @@
  * Provides complete audit trail for Admin operations.
  */
 
-import type { DatabaseAdapter } from '../../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
 import type { LogIcebergRuntimeEnv } from '../../services/log-iceberg-runtime';
-import { emitLogIcebergRow } from '../../services/log-iceberg-emitter';
+import {
+  emitLogIcebergRow,
+  prepareLogIcebergRowWrite,
+  type LogIcebergRowWrite,
+} from '../../services/log-iceberg-emitter';
+import { resolveLogIcebergConfig } from '../../services/log-iceberg-config';
+import {
+  adminAuditReceiptStatement,
+  confirmAdminAuditReceipt,
+} from '../../services/admin-audit-receipts';
 import { logIcebergDetailReference } from '../../services/log-iceberg-row-codec';
 import { requireTenantId } from '../tenant';
 import {
@@ -118,9 +127,71 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
    * @returns Created audit log entry
    */
   async createAuditLog(input: AdminAuditLogCreateInput): Promise<AdminAuditLogEntry> {
+    if (!this.logEnv) throw new Error('log_iceberg_admin_writer_configuration_required');
+    const { entry, write } = this.auditLogWrite(input);
+    const written = await emitLogIcebergRow(this.logEnv, write);
+    if (entry.before_json !== null || entry.after_json !== null || entry.metadata_json !== null)
+      entry.detail_object_catalog_id = await logIcebergDetailReference({
+        tenantKey: written.tenant_key,
+        sourceDataset: written.source_dataset,
+        eventId: written.event_id,
+      });
+
+    return this.entityToAuditLog(entry);
+  }
+
+  /**
+   * The same record as createAuditLog, prepared for the caller's own atomic batch instead of
+   * written: the audit receipt, then the encrypted record's statements (guarded on that receipt).
+   * Each statement must write exactly one row (`expectedRowsAffected: 1`), so a restore hold,
+   * erasure or guard that would skip the record fails the whole batch rather than committing the
+   * caller's change without it. Scheduled log store mode only: no Control call, no service binding.
+   * `confirm` reads the receipt back after the batch committed.
+   */
+  async prepareAuditLog(input: AdminAuditLogCreateInput): Promise<{
+    id: string;
+    statements: PreparedStatement[];
+    confirm: () => Promise<void>;
+  }> {
+    if (!this.logEnv) throw new Error('log_iceberg_admin_writer_configuration_required');
+    if (this.logEnv.LOG_ARCHIVE_WRITER) throw new Error('admin_audit_prepare_writer_unsupported');
+    // D1 compares rowsAffected only after its batch has committed: the check would report the
+    // failure without undoing the caller's change. PostgreSQL checks inside the transaction.
+    if (this.adapter.getType() !== 'postgres')
+      throw new Error('admin_audit_prepare_engine_unsupported');
+    if (resolveLogIcebergConfig(this.logEnv).mode !== 'scheduled')
+      throw new Error('admin_audit_prepare_requires_scheduled_log_store');
+    const { entry, write } = this.auditLogWrite(input);
+    const tenantId = entry.tenant_id;
+    const prepared = await prepareLogIcebergRowWrite(
+      this.logEnv,
+      this.adapter,
+      write,
+      (record) => ({
+        where:
+          "EXISTS(SELECT 1 FROM admin_audit_log WHERE id=? AND tenant_id=? AND event_kind='receipt' AND receipt_hmac=?)",
+        params: [record.event_id, tenantId, record.payload_hmac],
+      }),
+      { requireRecordWritten: true }
+    );
+    const adapter = this.adapter;
+    return {
+      id: entry.id,
+      statements: [
+        { ...adminAuditReceiptStatement(prepared.record, tenantId), expectedRowsAffected: 1 },
+        ...prepared.statements,
+      ],
+      confirm: () => confirmAdminAuditReceipt(adapter, prepared.record, tenantId),
+    };
+  }
+
+  /** The admin audit row and its log store write, exactly as stored. */
+  private auditLogWrite(input: AdminAuditLogCreateInput): {
+    entry: AdminAuditLogEntity;
+    write: LogIcebergRowWrite;
+  } {
     const id = input.id ?? generateId();
     const now = input.created_at ?? getCurrentTimestamp();
-    if (!this.logEnv) throw new Error('log_iceberg_admin_writer_configuration_required');
     if (input.detail_object_catalog_id)
       throw new Error('log_iceberg_external_detail_not_supported');
 
@@ -149,32 +220,27 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
     };
 
     const { updated_at: _updated, ...row } = entry;
-    const written = await emitLogIcebergRow(this.logEnv, {
-      tenantId: entry.tenant_id,
-      sourceDataset: 'admin.admin_audit_log',
-      logType: 'admin_audit',
-      row,
-      eventAt: now,
-      expiresAt: null,
-      adminInlineMetadata: input.inline_metadata,
-      overview: {
-        action: entry.action,
-        result: entry.result,
-        severity: entry.severity,
-        reason_code: entry.error_code,
-        request_id: entry.request_id,
-        subject_id: entry.admin_user_id,
-        resource_id: entry.resource_id,
+    return {
+      entry,
+      write: {
+        tenantId: entry.tenant_id,
+        sourceDataset: 'admin.admin_audit_log',
+        logType: 'admin_audit',
+        row,
+        eventAt: now,
+        expiresAt: null,
+        adminInlineMetadata: input.inline_metadata,
+        overview: {
+          action: entry.action,
+          result: entry.result,
+          severity: entry.severity,
+          reason_code: entry.error_code,
+          request_id: entry.request_id,
+          subject_id: entry.admin_user_id,
+          resource_id: entry.resource_id,
+        },
       },
-    });
-    if (entry.before_json !== null || entry.after_json !== null || entry.metadata_json !== null)
-      entry.detail_object_catalog_id = await logIcebergDetailReference({
-        tenantKey: written.tenant_key,
-        sourceDataset: written.source_dataset,
-        eventId: written.event_id,
-      });
-
-    return this.entityToAuditLog(entry);
+    };
   }
 
   /**

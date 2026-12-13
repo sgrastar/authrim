@@ -120,8 +120,12 @@ const SETUP_RATE_LIMIT_MAX_REQUESTS = 10;
 const SETUP_RATE_LIMIT_WINDOW_SECONDS = 60;
 const SETUP_RATE_LIMIT_KEY_PREFIX = 'aws-admin-setup:ip:';
 
-/** The ar-management Admin API profile each route profile serves. */
-const API_PROFILES = { m0: 'm0', m0_setup: 'm0' } as const;
+/**
+ * The ar-management Admin API profile each route profile serves. `m1_settings` (composed only with
+ * mode `read_write`) is the one that reaches a write handler beyond sign-out: its allowlist is the
+ * whole boundary, the shared read-only middleware no longer refuses anything under it.
+ */
+const API_PROFILES = { m0: 'm0', m0_setup: 'm0', m1_settings: 'm1_settings' } as const;
 
 type FailureStage =
   | 'load'

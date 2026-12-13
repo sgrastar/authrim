@@ -17,6 +17,7 @@
  */
 
 import { createHash } from 'node:crypto';
+import type { PreparedStatement } from '../db/adapter';
 import { createLogger } from './logger';
 import { sanitizeObject } from './security';
 import {
@@ -320,6 +321,21 @@ export interface CanonicalSettingsDocument {
   version: string;
 }
 
+/**
+ * Statements a caller needs committed together with one settings save (its audit record): the
+ * save and these commit in one atomic batch, or neither does. A store that cannot do that refuses
+ * the save rather than saving without them.
+ */
+export interface SettingsCoCommit {
+  readonly statements: readonly PreparedStatement[];
+  /**
+   * No document was stored when the change was decided (its version is that of the values read
+   * in its absence): the batch creates it, and fails when one exists by then (another save
+   * created it first), instead of updating from the expected version.
+   */
+  readonly createsDocument?: boolean;
+}
+
 /** Strong source used for platform, tenant and client settings; KV remains a runtime projection. */
 export interface SettingsCanonicalStore {
   load(category: string, scope: SettingScope): Promise<CanonicalSettingsDocument | null>;
@@ -333,7 +349,9 @@ export interface SettingsCanonicalStore {
     scope: SettingScope,
     expectedVersion: string,
     document: CanonicalSettingsDocument,
-    history?: IdentityMappingLevelHistoryInput
+    history?: IdentityMappingLevelHistoryInput,
+    /** Committed in the same atomic batch as the save, or not at all (see SettingsCoCommit). */
+    coCommit?: SettingsCoCommit
   ): Promise<boolean>;
   /**
    * Save several documents at once, each only if still at its version: all of them or none
@@ -654,6 +672,7 @@ export class SettingsManager {
   private kv: KVNamespace | null;
   private categoryMeta: Map<string, CategoryMeta> = new Map();
   private auditCallback?: (event: SettingsAuditEvent) => Promise<void>;
+  private coCommitAudit?: (event: SettingsAuditEvent) => Promise<readonly PreparedStatement[]>;
   private canonicalStore: SettingsCanonicalStore | null;
   private legacyKv: KVNamespace | null;
   private readOnly: boolean;
@@ -678,6 +697,17 @@ export class SettingsManager {
     legacyKv?: KVNamespace | null;
     auditCallback?: (event: SettingsAuditEvent) => Promise<void>;
     /**
+     * The audit record of a change as statements, committed by the canonical store in the same
+     * atomic batch as the save (SettingsCoCommit): no change is saved without it. When set, a
+     * change's event goes here instead of `auditCallback`, and saves that cannot carry it (no
+     * canonical store, `patchMany`, the Mapping Set choice's own history) are refused. Unset: as
+     * before, `auditCallback` after the save.
+     *
+     * When set, no read creates a document either: a missing one is read as `readOnly` reads it
+     * (same values, same version), and the first save creates it in its own batch with its record.
+     */
+    coCommitAudit?: (event: SettingsAuditEvent) => Promise<readonly PreparedStatement[]>;
+    /**
      * Read without writing anything: a missing canonical document is read from KV (and, for a
      * tenant, the creation-time copy) without creating it, and saves are refused. For previews.
      */
@@ -689,6 +719,7 @@ export class SettingsManager {
     this.kv = options.kv ?? null;
     this.cacheTTL = options.cacheTTL ?? 5000; // Default 5 seconds
     this.auditCallback = options.auditCallback;
+    this.coCommitAudit = options.coCommitAudit;
     this.strictReads = options.strictReads ?? false;
     this.canonicalStore = options.canonicalStore ?? null;
     this.legacyKv = options.legacyKv ?? null;
@@ -799,7 +830,8 @@ export class SettingsManager {
     // This ensures we always read the latest KV data for version checking
     // The loaded document is also what the cache holds: change a copy, never the cached object
     // (a dry run, or a request that ends up saving nothing, must leave no candidate behind).
-    const kvData = structuredClone(await this.loadKVData(category, scope, true));
+    const loaded = await this.loadKVDocument(category, scope, true);
+    const kvData = structuredClone(loaded.data);
     const currentVersion = generateVersion(kvData);
     // Dependencies are checked against effective values, which may come from a parent scope.
     const parents = options.parents ?? [];
@@ -966,6 +998,8 @@ export class SettingsManager {
       kvData,
       original,
       currentVersion,
+      /** No canonical document is stored yet (only possible when reads never create one). */
+      absent: !loaded.stored,
       applied,
       cleared,
       disabled,
@@ -996,6 +1030,7 @@ export class SettingsManager {
       kvData,
       original,
       currentVersion,
+      absent,
       applied,
       cleared,
       disabled,
@@ -1045,23 +1080,46 @@ export class SettingsManager {
               sourceVersion: generateVersion(kvData),
             }
           : undefined;
-      projection = await this.saveKVData(category, scope, kvData, currentVersion, history);
+      const event: SettingsAuditEvent | null =
+        Object.keys(diff).length > 0
+          ? {
+              event: 'settings.updated',
+              scope: scope.type,
+              scopeId: scope.type === 'platform' ? 'platform' : scope.id,
+              category,
+              diff,
+              actor,
+              timestamp: new Date().toISOString(),
+            }
+          : null;
+      // The audit record goes into the save's own batch: built before the save, never after.
+      // A document not stored yet is created by that same batch (reads never create it here).
+      const coCommit =
+        this.coCommitAudit && event
+          ? {
+              statements: [...(await this.coCommitAudit(event))],
+              ...(absent ? { createsDocument: true } : {}),
+            }
+          : undefined;
+      // A change with nothing to record (only locks moved) or with its own history row cannot
+      // carry the co-committed record: refused, never saved without it.
+      if (this.coCommitAudit && (!coCommit || history))
+        throw new Error('settings_audit_co_commit_unsupported');
+      projection = await this.saveKVData(
+        category,
+        scope,
+        kvData,
+        currentVersion,
+        history,
+        coCommit
+      );
 
       // Invalidate cache
       this.invalidateCache(category, scope);
 
-      // Emit audit event
-      if (this.auditCallback && Object.keys(diff).length > 0) {
-        const scopeId = scope.type === 'platform' ? 'platform' : scope.id;
-        await this.auditCallback({
-          event: 'settings.updated',
-          scope: scope.type,
-          scopeId,
-          category,
-          diff,
-          actor,
-          timestamp: new Date().toISOString(),
-        });
+      // Emit audit event (unless it was committed with the save)
+      if (!coCommit && this.auditCallback && event) {
+        await this.auditCallback(event);
       }
     }
 
@@ -1092,6 +1150,8 @@ export class SettingsManager {
     actor: string
   ): Promise<SettingsPatchResult[]> {
     if (this.readOnly) throw new Error('Settings manager is read-only');
+    // Its audit records are written after the save, which a co-committed audit forbids.
+    if (this.coCommitAudit) throw new Error('settings_audit_co_commit_unsupported');
     const store = this.canonicalStore;
     if (!store?.compareAndSetMany) throw new Error('settings_atomic_save_unavailable');
     if (new Set(changes.map((change) => change.category)).size !== changes.length)
@@ -1231,8 +1291,22 @@ export class SettingsManager {
      */
     failClosed = false
   ): Promise<Record<string, unknown>> {
+    return (await this.loadKVDocument(category, scope, skipCache, failClosed)).data;
+  }
+
+  /**
+   * `loadKVData`, and whether a canonical document is stored (`stored: false` only where a missing
+   * one is read without creating it: read-only, or a co-committed audit, whose first save creates
+   * it with its record). Without a canonical store, `stored` is true: there is nothing to create.
+   */
+  private async loadKVDocument(
+    category: string,
+    scope: SettingScope,
+    skipCache = false,
+    failClosed = false
+  ): Promise<{ data: Record<string, unknown>; stored: boolean }> {
     if (!this.kv && !this.canonicalStore) {
-      return {};
+      return { data: {}, stored: true };
     }
 
     const cacheKey = getKVKey(category, scope);
@@ -1241,7 +1315,7 @@ export class SettingsManager {
     if (!skipCache) {
       const cached = this.cache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
-        return cached.data;
+        return { data: cached.data, stored: true };
       }
     }
 
@@ -1256,7 +1330,7 @@ export class SettingsManager {
             data: canonical.data,
             expiresAt: Date.now() + this.cacheTTL,
           });
-          return canonical.data;
+          return { data: canonical.data, stored: true };
         }
       }
       // A binding that answers undefined for a missing key reads the same as one that answers null.
@@ -1289,7 +1363,13 @@ export class SettingsManager {
           degraded = true;
         }
       }
-      if (degraded) return data;
+      if (degraded) return { data, stored: !this.canonicalStore };
+
+      // With a co-committed audit, a read never creates the document: the first save does, in
+      // the batch that writes its record. The values and version read are the ones it would have
+      // been created with (generateVersion of the same data). Not cached: a cached entry is a
+      // stored document.
+      if (this.canonicalStore && this.coCommitAudit) return { data, stored: false };
 
       // A read-only manager (previews) never creates the canonical document from KV.
       if (this.canonicalStore && !this.readOnly) {
@@ -1311,13 +1391,13 @@ export class SettingsManager {
         expiresAt: Date.now() + this.cacheTTL,
       });
 
-      return data;
+      return { data, stored: !this.canonicalStore || !this.readOnly };
     } catch {
       log.warn('Failed to load settings from KV');
       if (this.strictReads || this.canonicalStore || failClosed) {
         throw new Error('settings_read_failed');
       }
-      return {};
+      return { data: {}, stored: true };
     }
   }
 
@@ -1329,11 +1409,15 @@ export class SettingsManager {
     scope: SettingScope,
     data: Record<string, unknown>,
     expectedVersion: string,
-    history?: IdentityMappingLevelHistoryInput
+    history?: IdentityMappingLevelHistoryInput,
+    coCommit?: SettingsCoCommit
   ): Promise<'applied' | 'pending'> {
     const key = getKVKey(category, scope);
     const version = generateVersion(data);
     if (this.readOnly) throw new Error('Settings manager is read-only');
+    // A change whose audit must commit with it is never saved where it cannot be.
+    if (this.coCommitAudit && !this.canonicalStore)
+      throw new Error('settings_audit_co_commit_unsupported');
     if (this.canonicalStore) {
       if (
         !(await this.canonicalStore.compareAndSet(
@@ -1344,7 +1428,8 @@ export class SettingsManager {
             data,
             version,
           },
-          history
+          history,
+          ...(coCommit ? [coCommit] : [])
         ))
       ) {
         const latest = await this.canonicalStore.load(category, scope);

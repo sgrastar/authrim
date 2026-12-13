@@ -789,7 +789,9 @@ function createWritePortImplementation(
       );
       if (!request.records.length) return { stored: 0, queued: 0 };
       if (config.mode === 'scheduled') {
-        const store = new SqlLogIcebergRecordStore(admin());
+        const store = new SqlLogIcebergRecordStore(admin(), {
+          tenantPurgeFence: config.hotOnly === true,
+        });
         for (const record of request.records)
           await store.put(
             request.tenantId,

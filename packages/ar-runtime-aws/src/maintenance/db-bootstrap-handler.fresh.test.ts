@@ -367,3 +367,266 @@ describe('contract: the fresh bootstrap’s secret passes the fresh serving load
     });
   });
 });
+
+describe('fresh environment with the Control database', () => {
+  const CONTROL = { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' };
+
+  it('parses the opt-in, and refuses another value or a restored kind', () => {
+    expect(mod.parseMaintenanceConfiguration(freshEnv(CONTROL))).toMatchObject({
+      freshEnvironment: true,
+      controlDatabase: true,
+    });
+    expect(mod.parseMaintenanceConfiguration(freshEnv())).not.toHaveProperty('controlDatabase');
+    expect(() =>
+      mod.parseMaintenanceConfiguration(freshEnv({ AUTHRIM_AWS_CONTROL_DATABASE: 'yes' }))
+    ).toThrow('aws_maintenance_configuration_invalid');
+    const restored = freshEnv({
+      ...CONTROL,
+      AUTHRIM_AWS_FIXTURE_KEY: 'fresh/1/fixture.json',
+      AUTHRIM_AWS_FIXTURE_VERSION_ID: 'version-1',
+      AUTHRIM_AWS_FIXTURE_SHA256: 'a'.repeat(64),
+    });
+    delete restored.AUTHRIM_AWS_DEPLOYMENT_KIND;
+    expect(() => mod.parseMaintenanceConfiguration(restored)).toThrow(
+      'aws_maintenance_configuration_invalid'
+    );
+    // The same restored configuration without the opt-in still parses.
+    delete restored.AUTHRIM_AWS_CONTROL_DATABASE;
+    expect(mod.parseMaintenanceConfiguration(restored)).toMatchObject({
+      fixtureKey: 'fresh/1/fixture.json',
+    });
+  });
+
+  it('initializes the Control family with its runtime role and stores both URLs', async () => {
+    await run({ action: 'initialize' }, freshEnv(CONTROL));
+    expect(h.inspectTargets.mock.calls[0][1]).toEqual([
+      'authrim_dr_runtime_core',
+      'authrim_dr_runtime_pii',
+      'authrim_dr_runtime_state',
+      'authrim_dr_runtime_admin',
+      'authrim_dr_runtime_control',
+      'authrim_dr_runtime_admin_runtime',
+      'authrim_dr_runtime_core_reader',
+      'authrim_dr_runtime_pii_reader',
+      'authrim_dr_runtime_control_runtime',
+    ]);
+    expect(h.loadMigrations.mock.calls.map(([family]) => family as string)).toEqual([
+      'core',
+      'pii',
+      'state',
+      'admin',
+      'control',
+    ]);
+    const stored = JSON.parse(state.runtime ?? '{}') as Record<string, string>;
+    const user = (value: string) => decodeURIComponent(new URL(value).username);
+    const path = (value: string) => new URL(value).pathname;
+    expect(user(stored.controlDatabaseUrl)).toBe('authrim_dr_runtime_control_runtime');
+    expect(user(stored.controlDatabaseOwnerUrl)).toBe('authrim_dr_runtime_control');
+    expect(path(stored.controlDatabaseUrl)).toBe('/authrim_dr_runtime_control');
+    expect(path(stored.controlDatabaseOwnerUrl)).toBe('/authrim_dr_runtime_control');
+    expect(new URL(stored.controlDatabaseUrl).password).not.toBe(
+      new URL(stored.controlDatabaseOwnerUrl).password
+    );
+    const initialized = h.initDatabases.mock.calls[0][0] as {
+      databases: Record<string, { connectionString: string; name: string }>;
+      controlRuntime?: { user: string; connectionString: string };
+    };
+    // Migrated as the owner; the runtime role gets the grants.
+    expect(initialized.databases.control).toMatchObject({
+      name: 'authrim_dr_runtime_control',
+      connectionString: stored.controlDatabaseOwnerUrl,
+    });
+    expect(initialized.controlRuntime).toMatchObject({
+      user: 'authrim_dr_runtime_control_runtime',
+      connectionString: stored.controlDatabaseUrl,
+    });
+    // A resumed initialize with the same opt-in reads the stored version back.
+    await expect(run({ action: 'initialize' }, freshEnv(CONTROL))).resolves.toMatchObject({
+      status: 'initialized',
+    });
+  });
+
+  it('refuses an opt-in that disagrees with the stored secret, either way', async () => {
+    await run({ action: 'initialize' });
+    await expect(run({ action: 'initialize' }, freshEnv(CONTROL))).rejects.toThrow(
+      /^aws_database_maintenance_failed:/u
+    );
+    state.runtime = undefined;
+    h.initDatabases.mockClear();
+    await run({ action: 'initialize' }, freshEnv(CONTROL));
+    h.initDatabases.mockClear();
+    // Empty is off (the stubbed environment keeps the earlier value otherwise).
+    await expect(
+      run({ action: 'initialize' }, freshEnv({ AUTHRIM_AWS_CONTROL_DATABASE: '' }))
+    ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stored Control runtime URL that names another user', async () => {
+    await run({ action: 'initialize' }, freshEnv(CONTROL));
+    const stored = JSON.parse(state.runtime ?? '{}') as Record<string, string>;
+    const changed = new URL(stored.controlDatabaseUrl);
+    changed.username = 'authrim_dr_runtime_control';
+    state.runtime = canonicalRestoreJson({ ...stored, controlDatabaseUrl: changed.toString() });
+    h.initDatabases.mockClear();
+    await expect(run({ action: 'initialize' }, freshEnv(CONTROL))).rejects.toThrow(
+      /^aws_database_maintenance_failed:/u
+    );
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
+  it('contract: the stored secret passes the fresh loader, which hands on the runtime role only', async () => {
+    await run({ action: 'initialize' }, freshEnv(CONTROL));
+    const secret = state.runtime ?? '';
+    const stored = JSON.parse(secret) as Record<string, string>;
+    const { loadAwsFreshEnvironmentDeployment } =
+      await vi.importActual<typeof import('../startup/aws-assets')>('../startup/aws-assets');
+    const manifest = canonicalRestoreJson({
+      kind: 'fresh_environment',
+      formatVersion: 1,
+      environmentName: 'fresh-test',
+      adminApi: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
+    });
+    const bytes = new TextEncoder().encode(manifest);
+    const loadEnvironment = vi.fn(async () => ({
+      platformAdmin: {} as never,
+      close: async () => undefined,
+    }));
+    await loadAwsFreshEnvironmentDeployment({
+      location: {
+        region: REGION,
+        secretArn: secretArn('runtime'),
+        secretVersionId: INIT_ID,
+        bucket: 'bucket-example',
+        bucketOwner: OWNER,
+        manifestKey: 'fresh/1/manifest.json',
+        manifestVersionId: 'manifest-version',
+        manifestSha256: createHash('sha256').update(bytes).digest('hex'),
+      },
+      reader: {
+        getSecret: async ({ arn, versionId }) => ({ arn, versionId, value: secret }),
+        getObject: async ({ versionId }) => ({
+          versionId,
+          size: bytes.length,
+          body: (async function* () {
+            yield bytes;
+          })(),
+          close: () => undefined,
+        }),
+        close: () => undefined,
+      },
+      loadEnvironment,
+    });
+    const input = (loadEnvironment.mock.calls[0] as unknown[])[0] as Record<string, unknown>;
+    expect(input.control).toEqual({ connectionString: stored.controlDatabaseUrl });
+    expect(JSON.stringify(input)).not.toContain(stored.controlDatabaseOwnerUrl);
+  });
+});
+
+describe('fresh environment with the admin audit log store and settings writes', () => {
+  const AUDIT = { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' };
+  const SETTINGS = {
+    ...AUDIT,
+    AUTHRIM_AWS_CONTROL_DATABASE: 'enabled',
+    AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'settings',
+  };
+
+  it('parses the opt-in and the settings profile, and refuses every other combination', () => {
+    expect(mod.parseMaintenanceConfiguration(freshEnv(SETTINGS))).toMatchObject({
+      adminAuditStore: true,
+      controlDatabase: true,
+      adminDatabaseProfile: 'settings',
+    });
+    expect(mod.parseMaintenanceConfiguration(freshEnv())).not.toHaveProperty('adminAuditStore');
+    for (const overrides of [
+      { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'yes' },
+      // The store's records live in the Admin database.
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE: '', AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: '' },
+      // The settings grants without the store, or without the Control database.
+      { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled', AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'settings' },
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'settings' },
+    ])
+      expect(() => mod.parseMaintenanceConfiguration(freshEnv(overrides))).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+    const restored = freshEnv({
+      ...AUDIT,
+      AUTHRIM_AWS_FIXTURE_KEY: 'fresh/1/fixture.json',
+      AUTHRIM_AWS_FIXTURE_VERSION_ID: 'version-1',
+      AUTHRIM_AWS_FIXTURE_SHA256: 'a'.repeat(64),
+    });
+    delete restored.AUTHRIM_AWS_DEPLOYMENT_KIND;
+    expect(() => mod.parseMaintenanceConfiguration(restored)).toThrow(
+      'aws_maintenance_configuration_invalid'
+    );
+  });
+
+  it('generates the store once, on the first initialise, and grants the settings profile', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const first = state.runtime ?? '';
+    const stored = JSON.parse(first) as { adminAuditLogStore: Record<string, string> };
+    expect(Object.keys(stored.adminAuditLogStore).sort()).toEqual([
+      'activatedAt',
+      'contentHmacKey',
+      'keyVersion',
+      'rootKey',
+      'rootKeyring',
+      'storageGeneration',
+    ]);
+    const initialized = h.initDatabases.mock.calls[0][0] as {
+      adminRuntime?: { profile: string };
+    };
+    expect(initialized.adminRuntime?.profile).toBe('settings');
+    // A resumed initialise reads the stored version back and never regenerates the keys.
+    await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).resolves.toMatchObject({
+      status: 'initialized',
+    });
+    expect(state.runtime).toBe(first);
+  });
+
+  it('refuses an opt-in that disagrees with the stored secret, either way', async () => {
+    await run(
+      { action: 'initialize' },
+      freshEnv({ AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only' })
+    );
+    // Turning the store on later is refused: its keys would not be in the pinned secret.
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only' })
+      )
+    ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
+    state.runtime = undefined;
+    await run(
+      { action: 'initialize' },
+      freshEnv({ ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only' })
+    );
+    h.initDatabases.mockClear();
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({
+          AUTHRIM_AWS_ADMIN_AUDIT_STORE: '',
+          AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only',
+        })
+      )
+    ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stored store the log store would not accept', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const stored = JSON.parse(state.runtime ?? '{}') as {
+      adminAuditLogStore: Record<string, string>;
+    };
+    state.runtime = canonicalRestoreJson({
+      ...stored,
+      adminAuditLogStore: { ...stored.adminAuditLogStore, keyVersion: '2' },
+    });
+    h.initDatabases.mockClear();
+    await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).rejects.toThrow(
+      /^aws_database_maintenance_failed:/u
+    );
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+});

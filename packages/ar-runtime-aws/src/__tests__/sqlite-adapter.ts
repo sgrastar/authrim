@@ -20,12 +20,25 @@ export function openSqlite(): SQLiteDatabase {
   return new DatabaseSync(':memory:');
 }
 
-/** `type`: what the adapter reports; the AWS data ports accept only PostgreSQL connections. */
+/** The log store's PostgreSQL clock (log-iceberg-lease.ts) and SQLite's, byte for byte. */
+const POSTGRES_DB_NOW = 'CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)';
+const SQLITE_DB_NOW = "(CAST(strftime('%s','now') AS INTEGER)*1000)";
+
+/**
+ * `type`: what the adapter reports; the AWS data ports accept only PostgreSQL connections. Since a
+ * `postgres` adapter gets the log store's PostgreSQL clock expression, that one expression is
+ * rewritten to SQLite's; nothing else is translated.
+ */
 export function sqliteAdapter(
   db: SQLiteDatabase,
   type = 'postgres'
 ): DatabaseAdapter & { close(): Promise<void> } {
   const bind = (params: unknown[] = []) => params.map((value) => (value ?? null) as SQLInputValue);
+  const sqlite = db;
+  db = {
+    exec: (sql: string) => sqlite.exec(sql),
+    prepare: (sql: string) => sqlite.prepare(sql.replaceAll(POSTGRES_DB_NOW, SQLITE_DB_NOW)),
+  };
   const adapter = {
     async query(sql: string, params?: unknown[]) {
       return db.prepare(sql).all(...bind(params));

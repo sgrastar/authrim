@@ -384,6 +384,88 @@ describe('buildLogPlatformStatus', () => {
     expect(status.archive.hot_manifests).toBeNull();
   });
 
+  it('reports a hot-only deployment as having no archive, never as a healthy one', async () => {
+    const hotOnlyEnv = {
+      AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
+      AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+      AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION: pipelineEnv.AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION,
+      AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION: '1',
+      AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT: pipelineEnv.AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT,
+    } as any;
+    const loadTable = vi.fn(async () => table([], null));
+    const adapter = fakeAdapter({
+      'SELECT MIN(ingested_at) AS oldest FROM log_iceberg_records': {
+        oldest: NOW - 90 * 86_400_000,
+      },
+    });
+    const status = await buildLogPlatformStatus(
+      input({
+        env: hotOnlyEnv,
+        adapter,
+        platform: true,
+        tenantId: null,
+        tenantKey: null,
+        loadTable,
+      })
+    );
+    expect(status.archive).toMatchObject({
+      configured: true,
+      mode: 'scheduled',
+      hot_only: true,
+      local_staging_only: false,
+      reachable: false,
+      reachability_error: 'log_iceberg_hot_only_archive_not_provided',
+      export_interval_minutes: null,
+      table: null,
+    });
+    expect(loadTable).not.toHaveBeenCalled();
+    // Nothing exports: no backlog that would look like a stalled exporter.
+    expect(status.delivery.export).toBeNull();
+    const remote = await buildLogPlatformStatus(input({ env: scheduledEnv }));
+    expect(remote.archive).toMatchObject({ hot_only: false, local_staging_only: false });
+  });
+
+  it('reports to a platform caller when the least recently re-verified hot-only fence was visited', async () => {
+    const hotOnlyEnv = {
+      AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
+      AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+      AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION: pipelineEnv.AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION,
+      AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION: '1',
+      AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT: pipelineEnv.AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT,
+    } as any;
+    const platform = { platform: true, tenantId: null, tenantKey: null } as const;
+    // node-pg answers BIGINT as a string; the older of the two fence kinds wins.
+    const adapter = fakeAdapter({
+      'MIN(updated_at) AS oldest FROM admin_jobs': { oldest: String(NOW - 5_000) },
+      'MIN(updated_at) AS oldest FROM log_iceberg_governance': { oldest: NOW - 9_000 },
+    });
+    const status = await buildLogPlatformStatus(input({ env: hotOnlyEnv, adapter, ...platform }));
+    expect(status.archive.hot_only_reverify_oldest_at).toBe(NOW - 9_000);
+    // No completed fence.
+    const none = await buildLogPlatformStatus(
+      input({ env: hotOnlyEnv, adapter: fakeAdapter({}), ...platform })
+    );
+    expect(none.archive.hot_only_reverify_oldest_at).toBeNull();
+    // A tenant caller never sees the platform-wide rotation.
+    const tenant = await buildLogPlatformStatus(input({ env: hotOnlyEnv, adapter }));
+    expect(tenant.archive.hot_only_reverify_oldest_at).toBeNull();
+    // Not hot-only.
+    const remote = await buildLogPlatformStatus(input({ env: scheduledEnv, adapter, ...platform }));
+    expect(remote.archive.hot_only_reverify_oldest_at).toBeNull();
+    // An unreadable fence table does not take the view down.
+    const failing = {
+      ...fakeAdapter({}),
+      queryOne: vi.fn(async (sql: string) => {
+        if (sql.includes('MIN(updated_at) AS oldest')) throw new Error('no such table');
+        return null;
+      }),
+    } as unknown as DatabaseAdapter;
+    const unreadable = await buildLogPlatformStatus(
+      input({ env: hotOnlyEnv, adapter: failing, ...platform })
+    );
+    expect(unreadable.archive.hot_only_reverify_oldest_at).toBeNull();
+  });
+
   it('keeps the query engine out of a tenant caller view', async () => {
     const status = await buildLogPlatformStatus(
       input({

@@ -8,6 +8,7 @@ import {
   type LogArchiveRecord,
 } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
+import { logIcebergDbNow } from './log-iceberg-lease';
 import {
   filterUnErasedLogIcebergRecords,
   assertLogIcebergPiiSubject,
@@ -93,9 +94,37 @@ export function logIcebergPublicationVisibleSql(alias = 'log_iceberg_records'): 
 const STAGED_HEAD_COLUMNS =
   'id,publication_id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,expires_at,payload_hmac,envelope_digest,header_json,body_bytes,part_count,batch_id';
 
+/** `admin_jobs.job_type` of a hot-only tenant purge request (one row per tenant). */
+export const LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE = 'log_iceberg_hot_only_purge';
+
+export interface SqlLogIcebergRecordStoreOptions {
+  /**
+   * Hot-only (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY`): a tenant with a hot-only purge request row,
+   * requested or completed, is fenced for good. The guarded INSERTs write nothing for it, so no
+   * record can be left behind a completed purge (log-iceberg-hot-only-deletion.ts). Deleted tenant
+   * IDs are never reused (the tenant row stays as `deleted`, and creation refuses an existing ID).
+   * Off for every other mode, whose SQL text stays as it was.
+   */
+  tenantPurgeFence?: boolean;
+}
+
 /** The Admin staging store is never used as a pipeline retry source or log copy. */
 export class SqlLogIcebergRecordStore {
-  constructor(readonly adapter: DatabaseAdapter) {}
+  constructor(
+    readonly adapter: DatabaseAdapter,
+    readonly options: SqlLogIcebergRecordStoreOptions = {}
+  ) {}
+
+  /** Whether the tenant has a hot-only purge request (requested or completed). */
+  private async tenantPurgeRequested(tenantId: string): Promise<boolean> {
+    return Boolean(
+      await this.adapter.queryOne(
+        `SELECT 1 AS present FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}' LIMIT 1`,
+        [tenantId],
+        { consistencyClass: 'primary_required' }
+      )
+    );
+  }
 
   /** May be composed with an Admin business mutation in the same atomic batch. */
   async preparePut(
@@ -106,7 +135,7 @@ export class SqlLogIcebergRecordStore {
   ): Promise<{ id: string; statements: PreparedStatement[] }> {
     const outer = logIcebergGuard(guard);
     const condition = {
-      sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
+      sql: `${outer.sql} AND ((CAST(? AS TEXT) IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
       params: [] as unknown[],
     };
     assertLogArchiveRecord(record);
@@ -114,13 +143,17 @@ export class SqlLogIcebergRecordStore {
     assertLogIcebergPiiSubject(record.source_dataset, record.subject_id);
     const id = await logIcebergRecordId(record);
     const receiptId = logIcebergEventReceiptId(id);
-    const restoreGuard = logIcebergRestoreWriteGuard({
-      id,
-      tenantId,
-      hmac: record.payload_hmac,
-      generation: record.storage_generation,
-      expiresAt: record.expires_at,
-    });
+    const restoreGuard = logIcebergRestoreWriteGuard(
+      {
+        id,
+        tenantId,
+        hmac: record.payload_hmac,
+        generation: record.storage_generation,
+        expiresAt: record.expires_at,
+      },
+      // The hold is judged by the Admin database's own clock, on whichever engine it runs.
+      logIcebergDbNow(this.adapter)
+    );
     condition.sql += ` AND (${restoreGuard.where})`;
     condition.params = [
       ...outer.params,
@@ -132,6 +165,10 @@ export class SqlLogIcebergRecordStore {
       record.payload_hmac,
       ...restoreGuard.params,
     ];
+    if (this.options.tenantPurgeFence) {
+      condition.sql += ` AND NOT EXISTS(SELECT 1 FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}')`;
+      condition.params.push(tenantId);
+    }
     const { detail_ciphertext: body, ...header } = record;
     // The envelope is ASCII JSON/base64; splitting cannot cut a UTF-8 code point.
     if (!/^[\x20-\x7e]+$/.test(body) || body.length > MAX_BODY_BYTES)
@@ -148,7 +185,7 @@ export class SqlLogIcebergRecordStore {
     const statements: PreparedStatement[] = [
       {
         sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
-        SELECT ?,'event_receipt',?,?,?,'staged',?,?,?,?
+        SELECT ?,'event_receipt',?,?,?,'staged',CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE
           WHEN log_iceberg_records.record_kind='event_receipt'
@@ -176,7 +213,7 @@ export class SqlLogIcebergRecordStore {
         sql: `INSERT INTO log_iceberg_records
         (id,record_kind,tenant_id,tenant_key,source_dataset,event_id,storage_generation,state,event_at,ingested_at,
          expires_at,payload_hmac,envelope_digest,header_json,parts_json,body_bytes,part_count,publication_id,created_at)
-        SELECT ?,'record',?,?,?,?,?,'published',?,?,?,?,?,?,?,?,?,?,?
+        SELECT ?,'record',?,?,?,?,?,'published',CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),?,?,?,?,CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=? AND record_kind='event_receipt' AND state='staged')
           AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE
@@ -259,6 +296,8 @@ export class SqlLogIcebergRecordStore {
     );
     if (!saved) {
       if (!(await filterUnErasedLogIcebergRecords(this.adapter, tenantId, [record])).length) return;
+      // A purged tenant's record is dropped, as an erased subject's is.
+      if (this.options.tenantPurgeFence && (await this.tenantPurgeRequested(tenantId))) return;
       const receipt = await this.adapter.queryOne<{
         payload_hmac: string | null;
         tenant_id: string;
