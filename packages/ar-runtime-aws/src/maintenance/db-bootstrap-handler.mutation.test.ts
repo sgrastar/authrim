@@ -1801,7 +1801,7 @@ describe('optional admin database family', () => {
   const READER_PASSWORD = 'F'.repeat(43);
   const readerUrl = (
     family: 'core' | 'pii',
-    username = `authrim_dr_rehearsal_${family}_admin_reader`
+    username = `authrim_dr_rehearsal_${family}_reader`
   ) =>
     maintenanceDatabaseUrl({
       host: HOST,
@@ -1812,12 +1812,12 @@ describe('optional admin database family', () => {
     });
   const readerRoles = () => ({
     core: {
-      user: 'authrim_dr_rehearsal_core_admin_reader',
+      user: 'authrim_dr_rehearsal_core_reader',
       password: READER_PASSWORD,
       connectionString: readerUrl('core'),
     },
     pii: {
-      user: 'authrim_dr_rehearsal_pii_admin_reader',
+      user: 'authrim_dr_rehearsal_pii_reader',
       password: READER_PASSWORD,
       connectionString: readerUrl('pii'),
     },
@@ -1954,7 +1954,7 @@ describe('optional admin database family', () => {
   it.each([
     ['the owner user', () => runtimeUrl('authrim_dr_rehearsal_admin')],
     ['another family user', () => runtimeUrl('authrim_dr_rehearsal_core')],
-    ['another runtime-like user', () => runtimeUrl('authrim_dr_rehearsal_admin_reader')],
+    ['another runtime-like user', () => runtimeUrl('authrim_dr_rehearsal_reader')],
     ['another host', () => runtimeUrl().replace(HOST, 'other.rds.amazonaws.com')],
     ['another port', () => runtimeUrl().replace(':5432', ':5433')],
     [
@@ -1975,7 +1975,7 @@ describe('optional admin database family', () => {
     [
       'the other family reader',
       'core',
-      () => readerUrl('core', 'authrim_dr_rehearsal_pii_admin_reader'),
+      () => readerUrl('core', 'authrim_dr_rehearsal_pii_reader'),
     ],
     ['the admin runtime user', 'pii', () => readerUrl('pii', 'authrim_dr_rehearsal_admin_runtime')],
     [
@@ -2019,8 +2019,8 @@ describe('optional admin database family', () => {
       'authrim_dr_rehearsal_state',
       'authrim_dr_rehearsal_admin',
       'authrim_dr_rehearsal_admin_runtime',
-      'authrim_dr_rehearsal_core_admin_reader',
-      'authrim_dr_rehearsal_pii_admin_reader',
+      'authrim_dr_rehearsal_core_reader',
+      'authrim_dr_rehearsal_pii_reader',
     ]);
     expect(h.randomBytes).toHaveBeenCalledTimes(7);
     const password = `${'-'.repeat(40)}__8`;
@@ -2041,8 +2041,8 @@ describe('optional admin database family', () => {
       stateDatabaseUrl: url('state'),
       adminDatabaseUrl: url('admin', 'authrim_dr_rehearsal_admin_runtime'),
       adminDatabaseOwnerUrl: url('admin'),
-      adminCoreDatabaseUrl: url('core', 'authrim_dr_rehearsal_core_admin_reader'),
-      adminPiiDatabaseUrl: url('pii', 'authrim_dr_rehearsal_pii_admin_reader'),
+      adminCoreDatabaseUrl: url('core', 'authrim_dr_rehearsal_core_reader'),
+      adminPiiDatabaseUrl: url('pii', 'authrim_dr_rehearsal_pii_reader'),
       flowHmacSecret: 'seed-flow-hmac',
       lookupReadKeys: { current: 'seed-lookup' },
     };
@@ -2068,14 +2068,14 @@ describe('optional admin database family', () => {
         },
         adminReaders: {
           core: {
-            user: 'authrim_dr_rehearsal_core_admin_reader',
+            user: 'authrim_dr_rehearsal_core_reader',
             password,
-            connectionString: url('core', 'authrim_dr_rehearsal_core_admin_reader'),
+            connectionString: url('core', 'authrim_dr_rehearsal_core_reader'),
           },
           pii: {
-            user: 'authrim_dr_rehearsal_pii_admin_reader',
+            user: 'authrim_dr_rehearsal_pii_reader',
             password,
-            connectionString: url('pii', 'authrim_dr_rehearsal_pii_admin_reader'),
+            connectionString: url('pii', 'authrim_dr_rehearsal_pii_reader'),
           },
         },
       })
@@ -2084,8 +2084,8 @@ describe('optional admin database family', () => {
   it.each([
     'authrim_dr_rehearsal_admin',
     'authrim_dr_rehearsal_admin_runtime',
-    'authrim_dr_rehearsal_core_admin_reader',
-    'authrim_dr_rehearsal_pii_admin_reader',
+    'authrim_dr_rehearsal_core_reader',
+    'authrim_dr_rehearsal_pii_reader',
   ])('refuses to adopt a pre-existing %s role for a new opted-in environment', async (role) => {
     await setup(optIn);
     ctx.runtimeExists = false;

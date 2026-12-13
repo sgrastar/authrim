@@ -545,8 +545,8 @@ const adminApi = {
 const adminSecrets = {
   adminDatabaseUrl: 'postgres://user:test@admin.example.test/admin?sslmode=verify-full',
   adminCoreDatabaseUrl:
-    'postgres://core_admin_reader:test@core.example.test/core?sslmode=verify-full',
-  adminPiiDatabaseUrl: 'postgres://pii_admin_reader:test@pii.example.test/pii?sslmode=verify-full',
+    'postgres://core_reader:test@core.example.test/core?sslmode=verify-full',
+  adminPiiDatabaseUrl: 'postgres://pii_reader:test@pii.example.test/pii?sslmode=verify-full',
   loggingCursorHmacSecret: 'A'.repeat(43),
 };
 

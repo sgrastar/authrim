@@ -194,7 +194,7 @@ postgresIt(
     const readers = Object.fromEntries(
       readerFamilies.map((family) => {
         const url = new URL(targets[family].connectionString);
-        url.username = `${targets[family].name}_admin_reader`;
+        url.username = `${targets[family].name}_reader`;
         url.password = (family === 'core' ? 'c' : 'p').repeat(43);
         return [
           family,

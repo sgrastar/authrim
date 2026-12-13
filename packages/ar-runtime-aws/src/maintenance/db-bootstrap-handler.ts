@@ -386,7 +386,7 @@ function adminRuntimeRole(
 }
 /**
  * The admin console's SELECT-only readers stored as adminCoreDatabaseUrl / adminPiiDatabaseUrl:
- * the tenant's Core or PII database, `<database>_admin_reader` user. Only with the Admin database.
+ * the tenant's Core or PII database, `<database>_reader` user. Only with the Admin database.
  */
 function adminReaderRoles(
   config: MaintenanceConfiguration,
@@ -404,14 +404,14 @@ function adminReaderRoles(
         url.hostname !== config.host ||
         Number(url.port) !== config.port ||
         url.pathname !== `/${name}` ||
-        decodeURIComponent(url.username) !== `${name}_admin_reader` ||
+        decodeURIComponent(url.username) !== `${name}_reader` ||
         !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
       )
         invalid();
       return [
         family,
         {
-          user: `${name}_admin_reader`,
+          user: `${name}_reader`,
           password: decodeURIComponent(url.password),
           connectionString,
         },
@@ -515,7 +515,7 @@ export async function handler(event: unknown) {
             ? [
                 `${config.databasePrefix}_admin_runtime`,
                 ...ADMIN_READER_FAMILIES.map(
-                  (family) => `${config.databasePrefix}_${family}_admin_reader`
+                  (family) => `${config.databasePrefix}_${family}_reader`
                 ),
               ]
             : []),
@@ -567,14 +567,14 @@ export async function handler(event: unknown) {
                     host: config.host,
                     port: config.port,
                     database: `${config.databasePrefix}_core`,
-                    username: `${config.databasePrefix}_core_admin_reader`,
+                    username: `${config.databasePrefix}_core_reader`,
                     password: password(),
                   }),
                   adminPiiDatabaseUrl: maintenanceDatabaseUrl({
                     host: config.host,
                     port: config.port,
                     database: `${config.databasePrefix}_pii`,
-                    username: `${config.databasePrefix}_pii_admin_reader`,
+                    username: `${config.databasePrefix}_pii_reader`,
                     password: password(),
                   }),
                 }

@@ -68,7 +68,7 @@ export function adminRuntimeGrantStatements(role: string, profile: AdminDatabase
 }
 /**
  * The tenant families the admin console reads through its own SELECT-only login roles
- * (`<database>_admin_reader`), created only when the Admin database family takes part.
+ * (`<database>_reader`), created only when the Admin database family takes part.
  */
 export const ADMIN_READER_FAMILIES = ['core', 'pii'] as const;
 export type AdminReaderFamily = (typeof ADMIN_READER_FAMILIES)[number];
@@ -317,7 +317,7 @@ export async function initializeMaintenanceDatabases(input: {
     : [];
   for (const { family, role } of readerRoles) {
     if (
-      role.user !== `${target(family).name}_admin_reader` ||
+      role.user !== `${target(family).name}_reader` ||
       names.includes(role.user) ||
       role.user === runtime?.user ||
       !/^[A-Za-z0-9_-]{43}$/u.test(role.password)

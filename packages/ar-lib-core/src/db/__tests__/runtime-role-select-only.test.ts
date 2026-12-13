@@ -18,12 +18,12 @@ describe('buildPostgresSelectOnlyGrantStatements', () => {
       migrationTables: ['migration_metadata'],
       readOnlyWriteExceptions: [{ table: 'a_table', tablePrivileges: ['INSERT', 'DELETE'] }],
     };
-    expect(buildPostgresSelectOnlyGrantStatements(manifest, 'p_core_admin_reader')).toEqual([
-      'GRANT USAGE ON SCHEMA public TO "p_core_admin_reader"',
-      'REVOKE CREATE ON SCHEMA public FROM "p_core_admin_reader"',
-      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "p_core_admin_reader"',
-      'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "p_core_admin_reader"',
-      'GRANT SELECT ON TABLE "b_table", "a_table", "a_view" TO "p_core_admin_reader"',
+    expect(buildPostgresSelectOnlyGrantStatements(manifest, 'p_core_reader')).toEqual([
+      'GRANT USAGE ON SCHEMA public TO "p_core_reader"',
+      'REVOKE CREATE ON SCHEMA public FROM "p_core_reader"',
+      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "p_core_reader"',
+      'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "p_core_reader"',
+      'GRANT SELECT ON TABLE "b_table", "a_table", "a_view" TO "p_core_reader"',
     ]);
   });
 
@@ -33,7 +33,7 @@ describe('buildPostgresSelectOnlyGrantStatements', () => {
   ] as const)(
     'grants no write verb and nothing on migration tables for %s',
     (_family, manifest) => {
-      const statements = buildPostgresSelectOnlyGrantStatements(manifest, 'p_admin_reader');
+      const statements = buildPostgresSelectOnlyGrantStatements(manifest, 'p_reader');
       const grants = statements.filter((sql) => sql.startsWith('GRANT'));
       for (const sql of grants) expect(sql).not.toMatch(WRITE_VERB);
       expect(grants).toHaveLength(2);
@@ -66,9 +66,9 @@ describe('buildPostgresSelectOnlyGrantStatements', () => {
       readOnlyWriteExceptions: [],
     };
     const after = { ...before, tables: ['kept'] };
-    const statements = buildPostgresSelectOnlyGrantStatements(after, 'p_pii_admin_reader');
+    const statements = buildPostgresSelectOnlyGrantStatements(after, 'p_pii_reader');
     const revokeIndex = statements.indexOf(
-      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "p_pii_admin_reader"'
+      'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "p_pii_reader"'
     );
     const grantIndex = statements.findIndex((sql) => sql.startsWith('GRANT SELECT'));
     expect(revokeIndex).toBeGreaterThanOrEqual(0);

@@ -17,6 +17,7 @@ import {
   maintenanceDatabaseUrl,
   withMaintenanceLock,
   type MaintenanceSqlClient,
+  ADMIN_READER_FAMILIES,
 } from './database';
 import {
   handler,
@@ -351,19 +352,18 @@ describe('optional admin database family', () => {
   };
   const adminReaders = {
     core: {
-      user: 'test_core_admin_reader',
+      user: 'test_core_reader',
       password: 'c'.repeat(43),
       connectionString:
-        'postgresql://test_core_admin_reader:password@db.example/core?sslmode=verify-full',
+        'postgresql://test_core_reader:password@db.example/core?sslmode=verify-full',
     },
     pii: {
-      user: 'test_pii_admin_reader',
+      user: 'test_pii_reader',
       password: 'd'.repeat(43),
-      connectionString:
-        'postgresql://test_pii_admin_reader:password@db.example/pii?sslmode=verify-full',
+      connectionString: 'postgresql://test_pii_reader:password@db.example/pii?sslmode=verify-full',
     },
   };
-  const READERS = ['test_core_admin_reader', 'test_pii_admin_reader'];
+  const READERS = ['test_core_reader', 'test_pii_reader'];
   function masterOf(
     options: {
       existing?: boolean;
@@ -694,7 +694,7 @@ describe('optional admin database family', () => {
     });
     it.each([
       ['an unknown profile', { profile: 'admin' }],
-      ['a runtime user that is not <database>_runtime', { user: 'test_admin_reader' }],
+      ['a runtime user that is not <database>_runtime', { user: 'test_reader' }],
       ['a runtime user equal to the owner', { user: 'test_admin' }],
       ['a short runtime password', { password: 'b'.repeat(42) }],
     ])('refuses %s before any query', async (_label, change) => {
@@ -774,8 +774,8 @@ describe('optional admin database family', () => {
         .map((name) => `"${name}"`)
         .join(', ')} TO "${role}"`,
     ];
-    const CORE = selectOnly(CORE_RUNTIME_PERMISSION_MANIFEST, 'test_core_admin_reader');
-    const PII = selectOnly(PII_RUNTIME_PERMISSION_MANIFEST, 'test_pii_admin_reader');
+    const CORE = selectOnly(CORE_RUNTIME_PERMISSION_MANIFEST, 'test_core_reader');
+    const PII = selectOnly(PII_RUNTIME_PERMISSION_MANIFEST, 'test_pii_reader');
     const run = async (options: Parameters<typeof masterOf>[0] = {}) => {
       const master = masterOf(options);
       const clients = FOUR.map((family) => targetFor(family, { initialized: options.existing }));
@@ -801,8 +801,8 @@ describe('optional admin database family', () => {
     const grantsOf = (sql: string[]) => sql.slice(sql.lastIndexOf('BEGIN') + 1, -1);
 
     it('emits SELECT only, with no write, DDL or migration-table right', () => {
-      expect(adminReaderGrantStatements('core', 'test_core_admin_reader')).toEqual(CORE);
-      expect(adminReaderGrantStatements('pii', 'test_pii_admin_reader')).toEqual(PII);
+      expect(adminReaderGrantStatements('core', 'test_core_reader')).toEqual(CORE);
+      expect(adminReaderGrantStatements('pii', 'test_pii_reader')).toEqual(PII);
       for (const sql of [...CORE, ...PII].filter((statement) => statement.startsWith('GRANT')))
         expect(sql).not.toMatch(
           /INSERT|UPDATE|DELETE|TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES|migration_metadata/u
@@ -817,7 +817,7 @@ describe('optional admin database family', () => {
         ['core', 'c'],
         ['pii', 'd'],
       ] as const) {
-        const role = `test_${family}_admin_reader`;
+        const role = `test_${family}_reader`;
         const create = master.indexOf(
           `CREATE ROLE "${role}" LOGIN PASSWORD '${password.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
         );
@@ -843,20 +843,20 @@ describe('optional admin database family', () => {
       expect(grantsOf(core)).toEqual(CORE);
       expect(core.at(-1)).toBe('COMMIT');
       expect(grantsOf(pii)).toEqual(PII);
-      for (const sql of [...state, ...admin]) expect(sql).not.toContain('_admin_reader');
+      for (const sql of [...state, ...admin]) expect(sql).not.toContain('_reader');
     });
     it('re-applies the same rights on a re-run without creating a role again', async () => {
       const { master, core, pii } = await run({ existing: true });
       expect(master.some((sql) => sql.startsWith('CREATE'))).toBe(false);
-      expect(master).toContain('GRANT CONNECT ON DATABASE "test_core" TO "test_core_admin_reader"');
-      expect(master).toContain('GRANT CONNECT ON DATABASE "test_pii" TO "test_pii_admin_reader"');
+      expect(master).toContain('GRANT CONNECT ON DATABASE "test_core" TO "test_core_reader"');
+      expect(master).toContain('GRANT CONNECT ON DATABASE "test_pii" TO "test_pii_reader"');
       expect(grantsOf(core)).toEqual(CORE);
       expect(grantsOf(pii)).toEqual(PII);
     });
     it.each([
-      ['a Core reader not named <database>_admin_reader', { core: { user: 'test_core_reader' } }],
+      ['a Core reader not named <database>_reader', { core: { user: 'test_core_admin_reader' } }],
       ['a Core reader equal to its owner', { core: { user: 'test_core' } }],
-      ['a PII reader named for Core', { pii: { user: 'test_core_admin_reader' } }],
+      ['a PII reader named for Core', { pii: { user: 'test_core_reader' } }],
       ['a PII reader equal to the admin runtime role', { pii: { user: 'test_admin_runtime' } }],
       ['a short reader password', { pii: { password: 'd'.repeat(42) } }],
     ])('refuses %s before any query', async (_label, change) => {
@@ -880,10 +880,10 @@ describe('optional admin database family', () => {
     it.each([
       [
         'a foreign role',
-        { readerRole: { name: 'test_core_admin_reader', marker: 'somebody-else', safe: true } },
+        { readerRole: { name: 'test_core_reader', marker: 'somebody-else', safe: true } },
       ],
-      ['an unsafe role', { readerRole: { name: 'test_pii_admin_reader', marker, safe: false } }],
-      ['a database', { readerDatabase: 'test_pii_admin_reader' }],
+      ['an unsafe role', { readerRole: { name: 'test_pii_reader', marker, safe: false } }],
+      ['a database', { readerDatabase: 'test_pii_reader' }],
     ])('refuses a reader role name already used by %s before any change', async (_l, options) => {
       const master = masterOf(options);
       await expect(
@@ -900,5 +900,15 @@ describe('optional admin database family', () => {
         vi.mocked(master.query).mock.calls.some(([sql]) => /CREATE|REVOKE|GRANT/u.test(sql))
       ).toBe(false);
     });
+  });
+});
+
+describe('admin reader role names', () => {
+  it('stay within PostgreSQL 63 characters wherever the Admin runtime role name does', () => {
+    // `<prefix>_admin_runtime` is the longest name the Admin family already needed.
+    for (const family of ADMIN_READER_FAMILIES)
+      expect(`_${family}_reader`.length).toBeLessThanOrEqual('_admin_runtime'.length);
+    const prefix = `a${'b'.repeat(48)}`;
+    expect(`${prefix}_core_reader`.length).toBeLessThanOrEqual(63);
   });
 });
