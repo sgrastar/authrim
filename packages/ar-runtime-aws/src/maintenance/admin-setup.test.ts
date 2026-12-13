@@ -246,6 +246,25 @@ describe('issueAdminSetup', () => {
     ).toEqual([NOW - 1, null]);
   });
 
+  it('adds a non-expiring assignment when the reused admin holds only a finite one', async () => {
+    addUser('u1', 'admin@example.com');
+    assignSuperAdmin('u1', NOW + 3_600_000);
+    await issueAdminSetup(client(), { email: 'admin@example.com', ttlSeconds: 600 }, deps());
+    expect(
+      rows(
+        `SELECT expires_at FROM admin_role_assignments
+          WHERE admin_user_id = 'u1' AND scope_type = 'global' ORDER BY created_at`
+      ).map((row) => row.expires_at)
+    ).toEqual([NOW + 3_600_000, null]);
+  });
+
+  it('adds nothing when the reused admin already holds a non-expiring assignment', async () => {
+    addUser('u1', 'admin@example.com');
+    assignSuperAdmin('u1');
+    await issueAdminSetup(client(), { email: 'admin@example.com', ttlSeconds: 600 }, deps());
+    expect(rows('SELECT expires_at FROM admin_role_assignments')).toEqual([{ expires_at: null }]);
+  });
+
   it.each([
     [
       'closed',

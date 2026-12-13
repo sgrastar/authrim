@@ -92,17 +92,26 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
 
   /**
    * Consume a pending setup token and register the admin's first sign-in passkey in one atomic
-   * batch. Returns `null`, leaving no credential behind, when the token is not pending, has
-   * expired, belongs to another admin or was consumed meanwhile, or when the admin already has an
-   * active passkey or the credential is a step-up second factor.
+   * batch. Returns `null`, leaving no credential behind and the token as it was, when the token is
+   * not pending, has expired, belongs to another admin or was consumed meanwhile, or when the
+   * admin already has an active passkey or the credential is a step-up second factor.
    *
-   * The token update is first and is a compare-and-set (`status = 'pending'`, unexpired). Every
-   * statement also carries `expectedRowsAffected: 1`, which rolls the transaction back on
-   * PostgreSQL. D1 cannot abort a batch part-way (it verifies rows affected only after the
-   * commit), so the later statements are themselves conditional: the credential is inserted only
-   * while the token row is in the state this request just wrote and the admin has no active
-   * passkey yet, and the admin row is updated only if this request's credential row exists. A
-   * request that loses the race therefore writes nothing on either adapter.
+   * The claim is carried by this request's own credential row (a fresh UUID), never by a
+   * timestamp: the credential is inserted first, only while the token is pending and unexpired,
+   * the admin has no active passkey and the credential is not a second factor; the token is then
+   * marked used only if that row exists; the admin is completed only if it exists. Every
+   * statement carries `expectedRowsAffected: 1`.
+   *
+   * - D1 runs batches one at a time and checks rows affected only after the commit. A losing
+   *   request's insert finds the token no longer pending and writes nothing, so its token and
+   *   admin updates match nothing. A refused credential inserts nothing and leaves the token
+   *   pending.
+   * - PostgreSQL (READ COMMITTED): two requests may both insert, as neither sees the other's
+   *   uncommitted row, but the token update serialises on the token row. The loser re-checks
+   *   `status = 'pending'` after the winner commits, matches no row, and the mismatch rolls its
+   *   whole batch back, its credential included. Lock order per request is credential insert
+   *   (KEY SHARE on the admin row through the foreign key), token row, admin row (NO KEY UPDATE,
+   *   which does not conflict with KEY SHARE), so two requests cannot deadlock.
    */
   async createFirstPasskeyConsumingSetupToken(
     input: AdminPasskeyCreateInput,
@@ -111,18 +120,27 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
     const passkey = this.newPasskeyEntity(input);
     const insert = this.insertPasskeyStatement(passkey, {
       onlyIfFirst: true,
-      consumedSetupToken: { id: token.id, usedAt: token.usedAt },
+      pendingSetupToken: { id: token.id, now: token.usedAt },
     });
     try {
       await this.adapter.batch(
         [
+          { ...insert, expectedRowsAffected: 1 },
           {
             sql: `UPDATE admin_setup_tokens SET status = 'used', used_at = ?, used_ip = ?
-                   WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?`,
-            params: [token.usedAt, token.usedIp, token.id, passkey.admin_user_id, token.usedAt],
+                   WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?
+                     AND EXISTS (SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ?)`,
+            params: [
+              token.usedAt,
+              token.usedIp,
+              token.id,
+              passkey.admin_user_id,
+              token.usedAt,
+              passkey.id,
+              passkey.admin_user_id,
+            ],
             expectedRowsAffected: 1,
           },
-          { ...insert, expectedRowsAffected: 1 },
           {
             sql: `UPDATE admin_users SET passkey_setup_completed = 1, updated_at = ?
                    WHERE id = ?
@@ -162,9 +180,9 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
 
   private insertPasskeyStatement(
     passkey: AdminPasskeyEntity,
-    options: { onlyIfFirst: boolean; consumedSetupToken?: { id: string; usedAt: number } }
+    options: { onlyIfFirst: boolean; pendingSetupToken?: { id: string; now: number } }
   ): { sql: string; params: unknown[] } {
-    const consumed = options.consumedSetupToken;
+    const pending = options.pendingSetupToken;
     // A credential registered as a step-up second factor never becomes a sign-in passkey.
     const sql = `
       INSERT INTO admin_credentials (
@@ -183,7 +201,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
            AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
       )
       ${options.onlyIfFirst ? "AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active')" : ''}
-      ${consumed ? "AND EXISTS (SELECT 1 FROM admin_setup_tokens WHERE id = ? AND admin_user_id = ? AND status = 'used' AND used_at = ?)" : ''}
+      ${pending ? "AND EXISTS (SELECT 1 FROM admin_setup_tokens WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?)" : ''}
     `;
     return {
       sql,
@@ -203,7 +221,7 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
         passkey.last_used_at,
         passkey.credential_id,
         ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
-        ...(consumed ? [consumed.id, passkey.admin_user_id, consumed.usedAt] : []),
+        ...(pending ? [pending.id, passkey.admin_user_id, pending.now] : []),
       ],
     };
   }

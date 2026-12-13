@@ -196,6 +196,10 @@ export async function issueAdminSetup(
       );
       if (passkey.rows.length > 0) refuse('admin_has_passkey');
     }
+    // The first administrator keeps the role: a finite assignment (even an unexpired one) does
+    // not count, and a non-expiring one is added beside it. The table's UNIQUE (user, role,
+    // scope_type, scope_id) allows that, since a global assignment's scope_id is NULL; the finite
+    // row is left to expire as recorded rather than rewritten.
     await client.query(
       `INSERT INTO admin_role_assignments (
          id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id,
@@ -205,7 +209,7 @@ export async function issueAdminSetup(
         WHERE NOT EXISTS (
           SELECT 1 FROM admin_role_assignments
            WHERE admin_user_id = $3 AND admin_role_id = $4 AND scope_type = 'global'
-             AND (expires_at IS NULL OR expires_at > CAST($5 AS BIGINT))
+             AND expires_at IS NULL
         )`,
       [id(), PLATFORM_TENANT_ID, adminUserId, PLATFORM_SUPER_ADMIN_ROLE_ID, now]
     );

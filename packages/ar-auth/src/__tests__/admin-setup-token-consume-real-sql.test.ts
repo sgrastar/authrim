@@ -267,8 +267,63 @@ describe.each<BatchMode>(['d1', 'transactional'])(
       ).toBeNull();
       const after = counts(db);
       expect(after.credentials).toBe(1);
-      // PostgreSQL rolls the token update back; D1 has committed it and burns the token.
-      expect(after.token.status).toBe(mode === 'transactional' ? 'pending' : 'used');
+      // The refused credential claims nothing, so the token stays pending on both adapters.
+      expect(after.token.status).toBe('pending');
+    });
+
+    it('keeps the token pending when the credential is a second factor', async () => {
+      const db = open();
+      seed(db);
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO admin_credentials (id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, counter, created_at, updated_at)
+         VALUES ('second', 'default', ?, 'second_factor_webauthn', 'active', 'cred-second', 'cGs=', 0, ?, ?)`
+      ).run(ADMIN, now, now);
+      const repo = new AdminPasskeyRepository(adapterOver(db, mode));
+      expect(
+        await repo.createFirstPasskeyConsumingSetupToken(input('cred-second'), {
+          id: TOKEN,
+          usedAt: now,
+          usedIp: null,
+        })
+      ).toBeNull();
+      expect(counts(db)).toMatchObject({
+        credentials: 1,
+        token: { status: 'pending', used_at: null },
+        completed: 0,
+      });
+    });
+
+    it('a refused request in the same millisecond does not let a later one enrol behind a 401', async () => {
+      // A presents a credential already registered as a second factor; B follows with a usable
+      // one in the same millisecond. Whatever B is told, the database must agree with it.
+      const db = open();
+      seed(db);
+      const now = Date.now();
+      db.prepare(
+        `INSERT INTO admin_credentials (id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, counter, created_at, updated_at)
+         VALUES ('second', 'default', ?, 'second_factor_webauthn', 'active', 'cred-second', 'cGs=', 0, ?, ?)`
+      ).run(ADMIN, now, now);
+      const repo = new AdminPasskeyRepository(adapterOver(db, mode));
+      const token = { id: TOKEN, usedAt: now, usedIp: null };
+      expect(
+        await repo.createFirstPasskeyConsumingSetupToken(input('cred-second'), token)
+      ).toBeNull();
+      const b = await repo.createFirstPasskeyConsumingSetupToken(input('cred-b'), token);
+      const primaries = db
+        .prepare(
+          "SELECT id, credential_id FROM admin_credentials WHERE factor_role = 'primary_passkey'"
+        )
+        .all() as Array<{ id: string; credential_id: string }>;
+      if (b === null) {
+        expect(primaries).toEqual([]);
+        expect(counts(db)).toMatchObject({ token: { status: 'pending' }, completed: 0 });
+      } else {
+        expect(primaries).toEqual([{ id: b.id, credential_id: 'cred-b' }]);
+        expect(counts(db)).toMatchObject({ token: { status: 'used' }, completed: 1 });
+      }
+      // With the claim carried by the request's own credential row, B simply succeeds.
+      expect(b).not.toBeNull();
     });
 
     it('propagates errors other than a rows-affected mismatch', async () => {

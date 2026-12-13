@@ -424,9 +424,9 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
       (t): t is AuthenticatorTransport => validTransports.includes(t as AuthenticatorTransport)
     );
 
-    // Consume the token, store the passkey and complete the admin in one atomic batch whose first
-    // statement is the token's compare-and-set: of two concurrent completions for one token, only
-    // one enrols a credential.
+    // Store the passkey, consume the token and complete the admin in one atomic batch, the token
+    // claim keyed on this request's own credential row: of two concurrent completions for one
+    // token only one enrols a credential, and a refused one leaves the token pending.
     const now = Date.now();
     const clientIp = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || null;
     const adminPasskeyRepo = new AdminPasskeyRepository(adminAdapter);

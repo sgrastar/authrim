@@ -3087,7 +3087,9 @@ paths:
       description:
         Verifies the setup-token passkey registration response, then consumes the setup token and
         stores the admin's first passkey in one atomic step. A token that was consumed, revoked
-        or expired meanwhile answers 401 invalid_token and stores no passkey.
+        or expired meanwhile answers 401 invalid_token and stores no passkey. So does an admin
+        who already has a passkey, or a credential registered as a second factor; those leave the
+        token pending.
       responses:
         '200':
           $ref: '#/components/responses/AdminPasskeyVerify'

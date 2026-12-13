@@ -1,8 +1,10 @@
 // Setup-token consumption racing on a real PostgreSQL: two independent connections each run the
-// shared repository's atomic consume-and-enrol batch for the same token. Connection A is held
-// right after its compare-and-set UPDATE (row lock taken, not committed) until connection B is
-// seen waiting on that lock; then A commits. B's UPDATE then matches no pending row, its batch
-// rolls back, and exactly one credential exists.
+// shared repository's atomic enrol-and-consume batch for the same token (credential INSERT, then
+// the token UPDATE keyed on that credential, then the admin UPDATE). Connection A is held right
+// after its token UPDATE (row lock taken, not committed) until connection B, which has already
+// inserted its own credential, is seen waiting on that lock; then A commits. B's UPDATE then
+// matches no pending row, its batch (its credential included) rolls back, and exactly one
+// credential exists. A second case holds both right after their credential INSERTs.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
@@ -86,10 +88,10 @@ const TOKEN = 'setup-token-race';
   });
 
   /**
-   * An adapter on its own connection. `afterTokenUpdate` runs after this connection's setup-token
-   * UPDATE has executed (inside the open transaction) and before its next statement.
+   * An adapter on its own connection. `after` runs after each statement this connection executes
+   * (inside the open transaction) and before its next one, with that statement's SQL.
    */
-  function adapterOnOwnConnection(afterTokenUpdate?: () => Promise<void>): PostgresAdapter {
+  function adapterOnOwnConnection(after?: (sql: string) => Promise<void>): PostgresAdapter {
     return new PostgresAdapter({
       connectionString: targetUrl,
       clientFactory: async () => {
@@ -99,9 +101,7 @@ const TOKEN = 'setup-token-race';
         return {
           async query<T>(sql: string, params?: unknown[]) {
             const result = await client.query(sql, params);
-            if (afterTokenUpdate && /UPDATE admin_setup_tokens/u.test(sql)) {
-              await afterTokenUpdate();
-            }
+            if (after) await after(sql);
             return { rows: result.rows as T[], rowCount: result.rowCount ?? result.rows.length };
           },
           async end() {
@@ -142,7 +142,8 @@ const TOKEN = 'setup-token-race';
     const gate = new Promise<void>((resolve) => {
       release = resolve;
     });
-    const adapterA = adapterOnOwnConnection(async () => {
+    const adapterA = adapterOnOwnConnection(async (sql) => {
+      if (!/UPDATE admin_setup_tokens/u.test(sql)) return;
       updated();
       await gate;
     });
@@ -178,6 +179,59 @@ const TOKEN = 'setup-token-race';
         [ADMIN]
       );
       expect(Number(user.rows[0]?.c)).toBe(1);
+    } finally {
+      release();
+      await adapterA.close();
+      await adapterB.close();
+    }
+  });
+
+  it('lets exactly one enrol when both have inserted their credential before either claims', async () => {
+    let arrived = 0;
+    let bothInserted!: () => void;
+    const inserted = new Promise<void>((resolve) => {
+      bothInserted = resolve;
+    });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const holdAfterInsert = async (sql: string) => {
+      if (!/INSERT INTO admin_credentials/u.test(sql)) return;
+      arrived += 1;
+      if (arrived === 2) bothInserted();
+      await gate;
+    };
+    const adapterA = adapterOnOwnConnection(holdAfterInsert);
+    const adapterB = adapterOnOwnConnection(holdAfterInsert);
+    try {
+      const now = Date.now();
+      const token = { id: TOKEN, usedAt: now, usedIp: null };
+      const first = new AdminPasskeyRepository(adapterA).createFirstPasskeyConsumingSetupToken(
+        input('cred-a'),
+        token
+      );
+      const second = new AdminPasskeyRepository(adapterB).createFirstPasskeyConsumingSetupToken(
+        input('cred-b'),
+        token
+      );
+      await inserted;
+      // Both inserts passed their NOT EXISTS / pending checks; neither sees the other's row.
+      const uncommitted = await observer.query<{ n: string }>(
+        'SELECT COUNT(*) AS n FROM admin_credentials'
+      );
+      expect(Number(uncommitted.rows[0]?.n)).toBe(0);
+      release();
+      const results = await Promise.all([first, second]);
+      const winners = results.filter((result) => result !== null);
+      expect(winners).toHaveLength(1);
+      const credentials = await observer.query<{ id: string }>('SELECT id FROM admin_credentials');
+      expect(credentials.rows).toEqual([{ id: winners[0].id }]);
+      const row = await observer.query<{ status: string }>(
+        'SELECT status FROM admin_setup_tokens WHERE id = $1',
+        [TOKEN]
+      );
+      expect(row.rows).toEqual([{ status: 'used' }]);
     } finally {
       release();
       await adapterA.close();
