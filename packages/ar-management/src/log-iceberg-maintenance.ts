@@ -22,6 +22,10 @@ import {
   parseLogIcebergRetentionJobConfig,
 } from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
 import { eraseLogIcebergSubject } from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
+import {
+  runLogIcebergHotOnlyExpiry,
+  runLogIcebergHotOnlyTenantPurge,
+} from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
 import { resolveTenantAssignedDatabaseSourcesFromRegistry } from '@authrim/ar-lib-core';
 import { createAuditService } from '@authrim/ar-lib-core/services/audit/index';
 
@@ -142,9 +146,25 @@ export async function runLogIcebergScheduledMaintenance(
   };
   // Prepared publications must be reconciled even when this is not an export tick.
   await attempt('reconcile', () => writer.reconcileCorePublications({ limit: 16 }));
+  if (config.hotOnly) {
+    // Hot-only has no remote archive: no export, retention scan or snapshot GC. Its records are
+    // Admin database rows, so every deletion duty is database-local and runs here: expiry by the
+    // record's own expiry (never by hot age), requested tenant purges and subject erasures.
+    // The PII purge resume is not run: it is driven by the remote retention jobs, which hot-only
+    // does not keep; an erasure it started still completes through the erasure stage.
+    await attempt('expiry', () =>
+      runLogIcebergHotOnlyExpiry(env, { deadline: Date.now() + 10_000 })
+    );
+    await attempt('tenant_purge', () =>
+      runLogIcebergHotOnlyTenantPurge(env, { deadline: Date.now() + 10_000 })
+    );
+    await resumeSubjectErasures(env, admin, config.generation, attempt);
+    finish();
+    return { ran: true, mode: config.mode };
+  }
   if (config.localStagingOnly) {
-    // Local dev and a hot-only deployment deliberately have no remote Catalog or proof. Keep the
-    // encrypted hot source; never report a successful cold export or delete on hot age.
+    // Local dev deliberately has no remote Catalog or proof. Keep its encrypted
+    // hot source; never report a successful cold export or delete on hot age.
     finish();
     return { ran: true, mode: config.mode };
   }
@@ -204,35 +224,7 @@ export async function runLogIcebergScheduledMaintenance(
   // Workers KV allows one write per key per second; checkpoint this idempotent
   // page once, rather than writing the cursor after every fast scope.
   await env.AUTHRIM_CONFIG.put(key, nextCursor);
-  // Resume physical erasure independently of a caller keeping an HTTP request open.
-  const erasureKey = `jobs:log-iceberg:erasure-cursor:${config.generation}`;
-  const erasureAfter = (await env.AUTHRIM_CONFIG.get(erasureKey)) ?? '';
-  if (erasureAfter !== '' && !/^[a-f0-9]{64}$/.test(erasureAfter))
-    throw new Error('log_iceberg_maintenance_cursor_invalid');
-  const erasures = await admin.query<{ id: string; tenant_id: string; subject_id: string }>(
-    `SELECT id,tenant_id,subject_id FROM log_iceberg_governance
-     WHERE governance_kind='subject_erasure' AND source_dataset='pii.pii_log' AND state<>'completed' AND id>?
-     ORDER BY id LIMIT ?`,
-    [erasureAfter, PAGE_SIZE],
-    { consistencyClass: 'primary_required' }
-  );
-  const erasureDeadline = Date.now() + 10_000;
-  let erasedVisited = 0;
-  let nextErasureCursor = erasureAfter;
-  for (const row of erasures) {
-    if (Date.now() >= erasureDeadline) break;
-    await attempt('erasure', () =>
-      eraseLogIcebergSubject(env, {
-        tenantId: row.tenant_id,
-        sourceDataset: 'pii.pii_log',
-        subjectId: row.subject_id,
-      })
-    );
-    erasedVisited++;
-    nextErasureCursor = row.id;
-  }
-  if (erasedVisited === erasures.length && erasures.length < PAGE_SIZE) nextErasureCursor = '';
-  await env.AUTHRIM_CONFIG.put(erasureKey, nextErasureCursor);
+  await resumeSubjectErasures(env, admin, config.generation, attempt);
   await attempt('snapshot', async () => {
     // Bounded by time, not by the per-scope step count: one snapshot of a large table takes many
     // steps to inventory, so a backlog of snapshots needs every step the minute can spare.
@@ -287,6 +279,45 @@ export async function runLogIcebergScheduledMaintenance(
   await env.AUTHRIM_CONFIG.put(purgeKey, nextPurge);
   finish();
   return { ran: true, mode: config.mode };
+}
+
+/** Resume physical erasure independently of a caller keeping an HTTP request open. */
+async function resumeSubjectErasures(
+  env: Env,
+  admin: ReturnType<typeof ensureDatabaseAdapter>,
+  generation: string,
+  attempt: (stage: string, run: () => Promise<unknown>) => Promise<void>
+): Promise<void> {
+  const kv = env.AUTHRIM_CONFIG;
+  if (!kv) throw new Error('log_iceberg_maintenance_metadata_unavailable');
+  const erasureKey = `jobs:log-iceberg:erasure-cursor:${generation}`;
+  const erasureAfter = (await kv.get(erasureKey)) ?? '';
+  if (erasureAfter !== '' && !/^[a-f0-9]{64}$/.test(erasureAfter))
+    throw new Error('log_iceberg_maintenance_cursor_invalid');
+  const erasures = await admin.query<{ id: string; tenant_id: string; subject_id: string }>(
+    `SELECT id,tenant_id,subject_id FROM log_iceberg_governance
+     WHERE governance_kind='subject_erasure' AND source_dataset='pii.pii_log' AND state<>'completed' AND id>?
+     ORDER BY id LIMIT ?`,
+    [erasureAfter, PAGE_SIZE],
+    { consistencyClass: 'primary_required' }
+  );
+  const erasureDeadline = Date.now() + 10_000;
+  let erasedVisited = 0;
+  let nextErasureCursor = erasureAfter;
+  for (const row of erasures) {
+    if (Date.now() >= erasureDeadline) break;
+    await attempt('erasure', () =>
+      eraseLogIcebergSubject(env, {
+        tenantId: row.tenant_id,
+        sourceDataset: 'pii.pii_log',
+        subjectId: row.subject_id,
+      })
+    );
+    erasedVisited++;
+    nextErasureCursor = row.id;
+  }
+  if (erasedVisited === erasures.length && erasures.length < PAGE_SIZE) nextErasureCursor = '';
+  await kv.put(erasureKey, nextErasureCursor);
 }
 
 /** Keyset checkpoints advance past pending/failed operations and rotate stores;
