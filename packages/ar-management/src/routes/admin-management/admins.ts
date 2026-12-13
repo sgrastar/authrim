@@ -30,12 +30,14 @@ import {
   ADMIN_ROLES,
   allOfGuards,
   type AdminWriteGuard,
+  type DatabaseAdapter,
   requireDedicatedAdminDatabaseAdapter,
   type AdminUser,
   createAuthContextFromHono,
 } from '@authrim/ar-lib-core';
 import { resolveAaguidAuthenticator } from '@authrim/ar-lib-core/webauthn/aaguid-metadata';
-import { writeAdminAuditLog } from '../../admin-shared';
+import { writeAdminAuditLog, type AdminAuditRowInput } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import { sendAdminEmailChangeNotices } from './admin-email-change-notice';
 import {
@@ -219,10 +221,14 @@ async function refusedAccountWrite(
  * state read before the request is not what decides whether to guard (it may have been
  * re-activated since), the write is.
  */
-function accountKeptGuard(tenantId: string, adminUserId: string): AdminWriteGuard {
+function accountKeptGuard(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
+  tenantId: string,
+  adminUserId: string
+): AdminWriteGuard {
   const kept = allOfGuards(
-    platformAdminKeptGuard(tenantId, adminUserId),
-    tenantKeepsAdminGuard(tenantId, { adminUserId })
+    platformAdminKeptGuard(adapter, tenantId, adminUserId),
+    tenantKeepsAdminGuard(adapter, tenantId, { adminUserId })
   ) as AdminWriteGuard;
   return {
     sql: `NOT EXISTS (
@@ -283,6 +289,15 @@ async function createAuditLog(
     result,
     metadata,
   });
+}
+
+/** The audit record of a successful change of an Admin account (what `createAuditLog` writes). */
+function adminUserAudit(
+  action: string,
+  resourceId: string,
+  metadata?: Record<string, unknown>
+): AdminAuditRowInput {
+  return { action, resourceType: 'admin_user', resourceId, result: 'success', metadata };
 }
 
 /**
@@ -569,27 +584,43 @@ adminUsersRouter.patch('/:id', async (c) => {
       if (stepUpRefused) return stepUpRefused;
     }
 
-    const user = await userRepo.updateAdminUser(
-      id,
-      {
-        name: body.name,
-        email: newEmail,
-        status: body.status,
-        mfa_enabled: body.mfa_enabled,
-      },
-      body.status === 'suspended' ? accountKeptGuard(tenantId, id) : undefined
+    const updated = await runAuditedAdminMutation(
+      c,
+      adapter,
+      async (
+        db
+      ): Promise<{
+        value: { user: AdminUser | null; refusal: Response | null };
+        audit: AdminAuditRowInput | null;
+      }> => {
+        const txUserRepo = new AdminUserRepository(db);
+        const user = await txUserRepo.updateAdminUser(
+          id,
+          {
+            name: body.name,
+            email: newEmail,
+            status: body.status,
+            mfa_enabled: body.mfa_enabled,
+          },
+          body.status === 'suspended' ? accountKeptGuard(db, tenantId, id) : undefined
+        );
+        if (!user) {
+          const refusal =
+            body.status === 'suspended'
+              ? await refusedAccountWrite(c, db, txUserRepo, tenantId, id)
+              : await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+          return { value: { user: null, refusal }, audit: null };
+        }
+        return {
+          value: { user, refusal: null },
+          audit: adminUserAudit('admin_user.update', id, { changes: body }),
+        };
+      }
     );
-
+    const user = updated.user;
     if (!user) {
-      return body.status === 'suspended'
-        ? refusedAccountWrite(c, adapter, userRepo, tenantId, id)
-        : createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+      return updated.refusal as Response;
     }
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.update', id, 'success', {
-      changes: body,
-    });
 
     // The old address hears about the change (and the new one), after it took effect.
     if (newEmail !== undefined) {
@@ -671,14 +702,26 @@ adminUsersRouter.delete('/:id', async (c) => {
     }
 
     // Soft delete (deactivate)
-    if (!(await userRepo.deactivateAccount(id, accountKeptGuard(tenantId, id)))) {
-      return refusedAccountWrite(c, adapter, userRepo, tenantId, id);
+    const deleteRefusal = await runAuditedAdminMutation(
+      c,
+      adapter,
+      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+        const txUserRepo = new AdminUserRepository(db);
+        if (!(await txUserRepo.deactivateAccount(id, accountKeptGuard(db, tenantId, id)))) {
+          return {
+            value: await refusedAccountWrite(c, db, txUserRepo, tenantId, id),
+            audit: null,
+          };
+        }
+        return {
+          value: null,
+          audit: adminUserAudit('admin_user.delete', id, { email: existing.email }),
+        };
+      }
+    );
+    if (deleteRefusal) {
+      return deleteRefusal;
     }
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.delete', id, 'success', {
-      email: existing.email,
-    });
 
     return c.json({ success: true, message: 'Admin user deleted' });
   } catch (error) {
@@ -744,12 +787,23 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
       return tenantAdminRefusal;
     }
 
-    if (!(await userRepo.suspendAccount(id, accountKeptGuard(tenantId, id)))) {
-      return refusedAccountWrite(c, adapter, userRepo, tenantId, id);
+    const suspendRefusal = await runAuditedAdminMutation(
+      c,
+      adapter,
+      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+        const txUserRepo = new AdminUserRepository(db);
+        if (!(await txUserRepo.suspendAccount(id, accountKeptGuard(db, tenantId, id)))) {
+          return {
+            value: await refusedAccountWrite(c, db, txUserRepo, tenantId, id),
+            audit: null,
+          };
+        }
+        return { value: null, audit: adminUserAudit('admin_user.suspend', id) };
+      }
+    );
+    if (suspendRefusal) {
+      return suspendRefusal;
     }
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.suspend', id, 'success');
 
     return c.json({ success: true, message: 'Admin user suspended' });
   } catch (error) {
@@ -912,10 +966,10 @@ adminUsersRouter.post('/:id/activate', async (c) => {
       return authorityResponse;
     }
 
-    await userRepo.activateAccount(id);
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.activate', id, 'success');
+    await runAuditedAdminMutation(c, adapter, async (db) => {
+      await new AdminUserRepository(db).activateAccount(id);
+      return { value: undefined, audit: adminUserAudit('admin_user.activate', id) };
+    });
 
     return c.json({ success: true, message: 'Admin user activated' });
   } catch (error) {
@@ -959,10 +1013,10 @@ adminUsersRouter.post('/:id/unlock', async (c) => {
       return authorityResponse;
     }
 
-    await userRepo.unlockAccount(id);
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.unlock', id, 'success');
+    await runAuditedAdminMutation(c, adapter, async (db) => {
+      await new AdminUserRepository(db).unlockAccount(id);
+      return { value: undefined, audit: adminUserAudit('admin_user.unlock', id) };
+    });
 
     return c.json({ success: true, message: 'Admin user unlocked' });
   } catch (error) {
@@ -1086,23 +1140,23 @@ adminUsersRouter.post('/:id/roles', async (c) => {
     if (stepUpRefused) return stepUpRefused;
 
     // Create assignment
-    const assignment = await roleAssignmentRepo.assignRole({
-      tenant_id: tenantId,
-      admin_user_id: id,
-      admin_role_id: body.role_id,
-      scope_type: normalizedScope.scopeType,
-      scope_id: normalizedScope.scopeId ?? undefined,
-      expires_at: body.expires_at,
-      assigned_by: authContext.userId,
-    });
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.role_assign', id, 'success', {
-      role_id: body.role_id,
-      role_name: role.name,
-      scope_type: normalizedScope.scopeType,
-      scope_id: normalizedScope.scopeId,
-    });
+    const assignment = await runAuditedAdminMutation(c, adapter, async (db) => ({
+      value: await new AdminRoleAssignmentRepository(db, tenantId).assignRole({
+        tenant_id: tenantId,
+        admin_user_id: id,
+        admin_role_id: body.role_id,
+        scope_type: normalizedScope.scopeType,
+        scope_id: normalizedScope.scopeId ?? undefined,
+        expires_at: body.expires_at,
+        assigned_by: authContext.userId,
+      }),
+      audit: adminUserAudit('admin_user.role_assign', id, {
+        role_id: body.role_id,
+        role_name: role.name,
+        scope_type: normalizedScope.scopeType,
+        scope_id: normalizedScope.scopeId,
+      }),
+    }));
 
     return c.json(assignment, 201);
   } catch (error) {
@@ -1181,33 +1235,54 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await roleAssignmentRepo.removeAssignmentById(
-      assignmentId,
-      allOfGuards(
-        isPlatformAdminRole(role.name) ? roleKeepsHolderGuard(tenantId, role.id, true) : undefined,
-        role.name === ADMIN_ROLES.TENANT_ADMIN
-          ? tenantKeepsAdminGuard(tenantId, { assignmentId })
-          : undefined
-      )
-    );
-    if (!removed) {
-      // Gone, or the last administrator by the time the write ran: another request got there first.
-      if (!(await roleAssignmentRepo.getAssignment(assignmentId))) {
-        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    const assignmentRefusal = await runAuditedAdminMutation(
+      c,
+      adapter,
+      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+        const txAssignmentRepo = new AdminRoleAssignmentRepository(db, tenantId);
+        const removed = await txAssignmentRepo.removeAssignmentById(
+          assignmentId,
+          allOfGuards(
+            isPlatformAdminRole(role.name)
+              ? roleKeepsHolderGuard(db, tenantId, role.id, true)
+              : undefined,
+            role.name === ADMIN_ROLES.TENANT_ADMIN
+              ? tenantKeepsAdminGuard(db, tenantId, { assignmentId })
+              : undefined
+          )
+        );
+        if (!removed) {
+          // Gone, or the last administrator by the time the write ran: another request got there first.
+          if (!(await txAssignmentRepo.getAssignment(assignmentId))) {
+            return {
+              value: await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND),
+              audit: null,
+            };
+          }
+          return {
+            value:
+              isPlatformAdminRole(role.name) &&
+              (await countActivePlatformAdmins(db, tenantId, role.id)) <= 1
+                ? lastPlatformAdminResponse(c, 'role')
+                : lastTenantAdminResponse(c),
+            audit: null,
+          };
+        }
+        return {
+          value: null,
+          audit: adminUserAudit('admin_user.role_assignment_remove', id, {
+            assignment_id: assignmentId,
+            role_id: role.id,
+            role_name: role.name,
+            scope_type: assignment.scope_type,
+            scope_id: assignment.scope_id,
+          }),
+        };
       }
-      return isPlatformAdminRole(role.name) &&
-        (await countActivePlatformAdmins(adapter, tenantId, role.id)) <= 1
-        ? lastPlatformAdminResponse(c, 'role')
-        : lastTenantAdminResponse(c);
+    );
+    if (assignmentRefusal) {
+      return assignmentRefusal;
     }
-
-    await createAuditLog(c, 'admin_user.role_assignment_remove', id, 'success', {
-      assignment_id: assignmentId,
-      role_id: role.id,
-      role_name: role.name,
-      scope_type: assignment.scope_type,
-      scope_id: assignment.scope_id,
-    });
 
     return c.json({ success: true, message: 'Role assignment removed' });
   } catch (error) {
@@ -1298,37 +1373,55 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await roleAssignmentRepo.removeAssignment(
-      id,
-      roleId,
-      undefined,
-      undefined,
-      allOfGuards(
-        isPlatformAdminRole(role.name) ? roleKeepsHolderGuard(tenantId, roleId, true) : undefined,
-        role.name === ADMIN_ROLES.TENANT_ADMIN
-          ? tenantKeepsAdminGuard(tenantId, { adminUserId: id, directOnly: true })
-          : undefined
-      )
-    );
+    const roleRefusal = await runAuditedAdminMutation(
+      c,
+      adapter,
+      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+        const txAssignmentRepo = new AdminRoleAssignmentRepository(db, tenantId);
+        const removed = await txAssignmentRepo.removeAssignment(
+          id,
+          roleId,
+          undefined,
+          undefined,
+          allOfGuards(
+            isPlatformAdminRole(role.name)
+              ? roleKeepsHolderGuard(db, tenantId, roleId, true)
+              : undefined,
+            role.name === ADMIN_ROLES.TENANT_ADMIN
+              ? tenantKeepsAdminGuard(db, tenantId, { adminUserId: id, directOnly: true })
+              : undefined
+          )
+        );
 
-    if (!removed) {
-      // Nothing held (404), or the last administrator by the time the write ran.
-      const stillHeld = (await roleAssignmentRepo.getAssignmentsByUser(id, true)).some(
-        (assignment) => assignment.admin_role_id === roleId
-      );
-      if (!stillHeld) {
-        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+        if (!removed) {
+          // Nothing held (404), or the last administrator by the time the write ran.
+          const stillHeld = (await txAssignmentRepo.getAssignmentsByUser(id, true)).some(
+            (assignment) => assignment.admin_role_id === roleId
+          );
+          if (!stillHeld) {
+            return {
+              value: await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND),
+              audit: null,
+            };
+          }
+          return {
+            value:
+              isPlatformAdminRole(role.name) &&
+              (await countActivePlatformAdmins(db, tenantId, roleId)) <= 1
+                ? lastPlatformAdminResponse(c, 'role')
+                : lastTenantAdminResponse(c),
+            audit: null,
+          };
+        }
+        return {
+          value: null,
+          audit: adminUserAudit('admin_user.role_remove', id, { role_id: roleId }),
+        };
       }
-      return isPlatformAdminRole(role.name) &&
-        (await countActivePlatformAdmins(adapter, tenantId, roleId)) <= 1
-        ? lastPlatformAdminResponse(c, 'role')
-        : lastTenantAdminResponse(c);
+    );
+    if (roleRefusal) {
+      return roleRefusal;
     }
-
-    // Create audit log
-    await createAuditLog(c, 'admin_user.role_remove', id, 'success', {
-      role_id: roleId,
-    });
 
     return c.json({ success: true, message: 'Role removed' });
   } catch (error) {

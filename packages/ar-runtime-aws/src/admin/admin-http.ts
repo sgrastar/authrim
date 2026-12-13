@@ -125,7 +125,12 @@ const SETUP_RATE_LIMIT_KEY_PREFIX = 'aws-admin-setup:ip:';
  * mode `read_write`) is the one that reaches a write handler beyond sign-out: its allowlist is the
  * whole boundary, the shared read-only middleware no longer refuses anything under it.
  */
-const API_PROFILES = { m0: 'm0', m0_setup: 'm0', m1_settings: 'm1_settings' } as const;
+const API_PROFILES = {
+  m0: 'm0',
+  m0_setup: 'm0',
+  m1_settings: 'm1_settings',
+  m2_admin: 'm2_admin',
+} as const;
 
 type FailureStage =
   | 'load'

@@ -10,18 +10,23 @@ import {
 import {
   AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED,
   AWS_FRESH_ADMIN_GRANTS_NOT_READY,
+  AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE,
+  AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES,
   assertAwsFreshAdminGrantsReady,
+  awsFreshAdminWritingGrantProfile,
 } from './admin-fresh-env';
 
 const key = (table: string, privilege: string, column?: string) =>
   `${table}|${privilege}|${column ?? ''}`;
-/** Exactly the maintenance `settings` grants. */
-const SETTINGS_GRANTS = () =>
+/** Exactly the maintenance grants of a profile. */
+const GRANTS = (profile: 'settings' | 'administration') =>
   new Set(
-    runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'settings').map((item) =>
+    runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile).map((item) =>
       key(item.table, item.privilege, item.column)
     )
   );
+/** Exactly the maintenance `settings` grants. */
+const SETTINGS_GRANTS = () => GRANTS('settings');
 
 function catalogue(held: Set<string>, type = 'postgres') {
   const queryOne = vi.fn(async (sql: string, params: unknown[] = []) => {
@@ -189,4 +194,74 @@ describe('the Admin role grant check of a writing fresh composition', () => {
     );
     expect(queryOne).not.toHaveBeenCalled();
   });
+});
+
+describe('the grant profile each writing route profile needs', () => {
+  it('pairs m1_settings with settings and m2_admin with administration, and nothing else', () => {
+    expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES).toEqual({
+      m1_settings: 'settings',
+      m2_admin: 'administration',
+    });
+    expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE).toBe('settings');
+    const origin = 'https://admin.example.test';
+    expect(
+      awsFreshAdminWritingGrantProfile({ profile: 'm1_settings', mode: 'read_write', origin })
+    ).toBe('settings');
+    expect(
+      awsFreshAdminWritingGrantProfile({ profile: 'm2_admin', mode: 'read_write', origin })
+    ).toBe('administration');
+    for (const profile of ['m0', 'm0_setup'] as const)
+      expect(() =>
+        awsFreshAdminWritingGrantProfile({ profile, mode: 'read_only', origin })
+      ).toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+  });
+
+  it('accepts a role with exactly the administration grants under that profile', async () => {
+    const { adapter, queryOne } = catalogue(GRANTS('administration'));
+    await expect(
+      assertAwsFreshAdminGrantsReady(adapter, 'administration')
+    ).resolves.toBeUndefined();
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    expect(queryOne.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(['public.admin_role_assignments', 'INSERT'])
+    );
+  });
+
+  it('refuses a role with only the settings grants under the administration profile', async () => {
+    await expect(
+      assertAwsFreshAdminGrantsReady(catalogue(SETTINGS_GRANTS()).adapter, 'administration')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['admin_role_assignments', 'INSERT', undefined],
+    ['admin_users', 'UPDATE', 'status'],
+    ['admin_credentials', 'DELETE', undefined],
+    ['admin_ip_allowlist', 'UPDATE', 'enabled'],
+    ['admin_audit_log', 'INSERT', undefined],
+  ] as const)(
+    'refuses an administration role without %s %s %s',
+    async (table, privilege, column) => {
+      const held = GRANTS('administration');
+      held.delete(key(table, privilege, column));
+      await expect(
+        assertAwsFreshAdminGrantsReady(catalogue(held).adapter, 'administration')
+      ).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    }
+  );
+
+  it.each([
+    ['log_iceberg_records', 'DELETE', undefined],
+    ['admin_audit_log', 'DELETE', undefined],
+    ['admin_audit_log', 'UPDATE', 'metadata_json'],
+  ] as const)(
+    'refuses an administration role that also holds %s %s %s on an audit table',
+    async (table, privilege, column) => {
+      const held = GRANTS('administration');
+      held.add(key(table, privilege, column));
+      await expect(
+        assertAwsFreshAdminGrantsReady(catalogue(held).adapter, 'administration')
+      ).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    }
+  );
 });

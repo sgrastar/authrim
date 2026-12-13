@@ -62,4 +62,84 @@ describe('the AWS Admin API profiles against every registered route', () => {
     expect(reads).toContain('GET /api/admin/admin-audit-log/id-1');
     expect(reachable(reads, 'm1_settings')).not.toContain('GET /api/admin/admin-audit-log/id-1');
   });
+
+  // The whole reachable surface of `m2_admin`, pinned: a route that joins it later shows up here.
+  it('reaches exactly these writes under m2_admin', () => {
+    expect(reachable(writes, 'm2_admin')).toMatchInlineSnapshot(`
+      [
+        "DELETE /api/admin/admin-groups/id-1",
+        "DELETE /api/admin/admin-groups/id-1/members/adminUserId-1",
+        "DELETE /api/admin/admin-groups/id-1/role-grants/grantId-1",
+        "DELETE /api/admin/admin-roles/id-1",
+        "DELETE /api/admin/admin-roles/id-1/assignments/assignmentId-1",
+        "DELETE /api/admin/admins/id-1",
+        "DELETE /api/admin/admins/id-1/role-assignments/assignmentId-1",
+        "DELETE /api/admin/admins/id-1/roles/roleId-1",
+        "DELETE /api/admin/ip-allowlist/id-1",
+        "DELETE /api/admin/me/onboarding/item_id-1",
+        "DELETE /api/admin/me/passkeys/id-1",
+        "DELETE /api/admin/me/second-factors/id-1",
+        "PATCH /api/admin/admin-groups/id-1",
+        "PATCH /api/admin/admin-groups/id-1/role-grants/grantId-1",
+        "PATCH /api/admin/admin-roles/id-1",
+        "PATCH /api/admin/admin-roles/id-1/assignments/assignmentId-1",
+        "PATCH /api/admin/admins/id-1",
+        "PATCH /api/admin/ip-allowlist/id-1",
+        "PATCH /api/admin/me/passkeys/id-1",
+        "PATCH /api/admin/platform/settings/environment-banner",
+        "POST /api/admin/admin-groups",
+        "POST /api/admin/admin-groups/id-1/role-grants",
+        "POST /api/admin/admin-roles",
+        "POST /api/admin/admin-roles/id-1/assignments",
+        "POST /api/admin/admins/id-1/activate",
+        "POST /api/admin/admins/id-1/roles",
+        "POST /api/admin/admins/id-1/suspend",
+        "POST /api/admin/admins/id-1/unlock",
+        "POST /api/admin/ip-allowlist",
+        "POST /api/admin/ip-allowlist/check",
+        "POST /api/admin/ip-allowlist/id-1/disable",
+        "POST /api/admin/ip-allowlist/id-1/enable",
+        "POST /api/admin/logout",
+        "POST /api/admin/me/passkeys/complete",
+        "POST /api/admin/me/passkeys/options",
+        "POST /api/admin/me/reauth/passkey/options",
+        "POST /api/admin/me/reauth/passkey/verify",
+        "POST /api/admin/me/reauth/second-factor/options",
+        "POST /api/admin/me/reauth/second-factor/verify",
+        "POST /api/admin/me/second-factors/webauthn/options",
+        "POST /api/admin/me/second-factors/webauthn/verify",
+        "POST /api/admin/me/step-up/receipts",
+        "POST /api/admin/notices/id-1/dismiss",
+        "POST /api/admin/notices/id-1/resolve",
+        "PUT /api/admin/admin-groups/id-1/members/adminUserId-1",
+        "PUT /api/admin/me/onboarding/item_id-1",
+      ]
+    `);
+  });
+
+  it('reaches exactly these reads under m2_admin beyond those of m1_settings', () => {
+    const reads = registered(READS);
+    const before = new Set(reachable(reads, 'm1_settings'));
+    expect(reachable(reads, 'm2_admin').filter((entry) => !before.has(entry)))
+      .toMatchInlineSnapshot(`
+      [
+        "GET /api/admin/admin-groups",
+        "GET /api/admin/admin-groups/id-1/members",
+        "GET /api/admin/admin-groups/id-1/role-grants",
+        "GET /api/admin/admin-roles/id-1",
+        "GET /api/admin/admin-roles/id-1/assignments",
+        "GET /api/admin/admin-roles/id-1/effective-permissions",
+        "GET /api/admin/admin-roles/permissions/list",
+        "GET /api/admin/admins/id-1",
+        "GET /api/admin/ip-allowlist",
+        "GET /api/admin/ip-allowlist/id-1",
+        "GET /api/admin/me/onboarding",
+        "GET /api/admin/me/passkeys",
+        "GET /api/admin/me/second-factors",
+        "GET /api/admin/me/step-up/requirements",
+        "GET /api/admin/notices/id-1",
+      ]
+    `);
+    expect(reachable(reads, 'm2_admin')).toEqual(expect.arrayContaining([...before]));
+  });
 });

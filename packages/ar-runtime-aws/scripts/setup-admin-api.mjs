@@ -9,7 +9,8 @@ const refuse = (code) => {
 };
 const ENROLMENT_STATES = ['open', 'closed'];
 /** The only write set the Admin API can be given: the Settings API (environment banner save). */
-const WRITE_SETS = ['settings'];
+/** Each write set's route profile; the Admin database's grant profile has the set's own name. */
+const WRITE_SETS = { settings: 'm1_settings', administration: 'm2_admin' };
 
 /**
  * The runtime's same-host rule (`sharesAwsAdminHost` in src/admin/admin-api-config.ts), kept equal
@@ -34,9 +35,10 @@ export function sharesSetupAdminHost(adminOrigin, issuerUrl) {
  * open enrolment without the `setup` grant could not enrol anyone, and the `setup` grant without
  * the open routes would leave the runtime role able to insert credentials for nothing.
  *
- * `writes: 'settings'` (the only value; absent keeps the API read-only) deploys the Settings API's
- * save (route profile `m1_settings`, mode `read_write`). It goes with the Admin database's
- * `settings` grant (both directions), needs the Control database and the admin audit store (the
+ * `writes` (absent keeps the API read-only) deploys Admin API writes in mode `read_write`:
+ * `settings` the Settings API's save (route profile `m1_settings`), `administration` that plus
+ * managing the administrators themselves (`m2_admin`). It goes with the Admin database's grant
+ * profile of the same name (both directions), needs the Control database and the admin audit store (the
  * save's audit is co-committed in the Admin database), and excludes an open enrolment: the setup
  * grant is withdrawn before any write is possible. An admin audit store without `writes` is
  * allowed; it only provisions the store.
@@ -50,7 +52,7 @@ export function normalizeSetupAdminApi(config) {
     Object.keys(value).some((key) => !['enabled', 'setupEnrolment', 'writes'].includes(key)) ||
     value.enabled !== true ||
     (Object.hasOwn(value, 'setupEnrolment') && !ENROLMENT_STATES.includes(value.setupEnrolment)) ||
-    (Object.hasOwn(value, 'writes') && !WRITE_SETS.includes(value.writes))
+    (Object.hasOwn(value, 'writes') && !Object.hasOwn(WRITE_SETS, value.writes))
   )
     refuse('invalid');
   const selected = normalizeSetupUi(config.components, config.ui, config.mode);
@@ -63,18 +65,19 @@ export function normalizeSetupAdminApi(config) {
   const database = normalizeSetupAdminDatabase(config.adminDatabase);
   if (database === undefined) refuse('requires_admin_database');
   const open = value.setupEnrolment === 'open';
-  const writes = value.writes === 'settings';
+  const writes = value.writes !== undefined;
   if (writes) {
-    if (database.profile !== 'settings') refuse('writes_requires_settings_profile');
+    if (database.profile !== value.writes) refuse(`writes_requires_${value.writes}_profile`);
     if (open) refuse('writes_require_closed_enrolment');
     if (normalizeSetupControlDatabase(config) === undefined)
       refuse('writes_requires_control_database');
     if (normalizeSetupAdminAudit(config) === undefined) refuse('writes_requires_admin_audit');
-  } else if (database.profile === 'settings') refuse('settings_profile_requires_writes');
+  } else if (Object.hasOwn(WRITE_SETS, database.profile))
+    refuse(`${database.profile}_profile_requires_writes`);
   if (open !== (database.profile === 'setup'))
     refuse(open ? 'enrolment_requires_setup_profile' : 'setup_profile_requires_enrolment');
   return {
-    profile: writes ? 'm1_settings' : open ? 'm0_setup' : 'm0',
+    profile: writes ? WRITE_SETS[value.writes] : open ? 'm0_setup' : 'm0',
     mode: writes ? 'read_write' : 'read_only',
     origin: selected.ui.admin.baseUrl,
   };

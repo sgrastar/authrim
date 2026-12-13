@@ -45,11 +45,18 @@ export interface MaintenanceDatabase {
  * Admin sign-in, the session check and logout make; `setup` adds the writes that enrol the first
  * platform administrator's passkey through a setup token (closed again by `close-admin-setup`);
  * `settings` adds the writes of a Settings API save committed with its admin audit record (the
- * `m1_settings` Admin API); `read_write` is for an AWS side that later becomes the writable
+ * `m1_settings` Admin API); `administration` adds to those the writes of managing the administrators
+ * themselves, each committed with its audit record (the `m2_admin` Admin API); `read_write` is for an AWS side that later becomes the writable
  * primary. No profile allows DDL,
  * TRUNCATE or ownership.
  */
-export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write', 'setup', 'settings'] as const;
+export const ADMIN_DATABASE_PROFILES = [
+  'read_only',
+  'read_write',
+  'setup',
+  'settings',
+  'administration',
+] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
 export interface MaintenanceRuntimeRole {

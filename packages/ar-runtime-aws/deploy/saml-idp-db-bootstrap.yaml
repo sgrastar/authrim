@@ -71,8 +71,8 @@ Parameters:
   AdminDatabaseProfile:
     Type: String
     Default: read_only
-    AllowedValues: [read_only, read_write, setup, settings]
-    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment, settings adds the environment banner save with its admin audit. Used only with AdminDatabase enabled.
+    AllowedValues: [read_only, read_write, setup, settings, administration]
+    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment, settings adds the environment banner save with its admin audit, administration adds managing the administrators themselves. Used only with AdminDatabase enabled.
   ControlDatabase:
     Type: String
     Default: disabled

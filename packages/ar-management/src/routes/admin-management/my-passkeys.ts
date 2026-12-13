@@ -35,7 +35,8 @@ import {
 } from '@authrim/ar-lib-core';
 import { resolveAaguidAuthenticator } from '@authrim/ar-lib-core/webauthn/aaguid-metadata';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
-import { writeAdminAuditLog } from '../../admin-shared';
+import type { AdminAuditRowInput } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import type { RegistrationResponseJSON, AuthenticatorTransport } from '@simplewebauthn/server';
 
@@ -94,23 +95,20 @@ function getAdminAdapter(c: Context<any, any, any>) {
 }
 
 /**
- * Create audit log entry for passkey operations
+ * The audit record of a passkey change, committed with the change by `runAuditedAdminMutation`.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function createAuditLog(
-  c: Context<any, any, any>,
+function passkeyAudit(
   action: string,
   resourceId: string,
-  result: 'success' | 'failure',
   metadata?: Record<string, unknown>
-): Promise<void> {
-  await writeAdminAuditLog(c, {
+): AdminAuditRowInput {
+  return {
     action,
     resourceType: 'admin_passkey',
     resourceId,
-    result,
+    result: 'success',
     metadata,
-  });
+  };
 }
 
 /**
@@ -412,30 +410,35 @@ myPasskeysRouter.post('/complete', async (c) => {
           credential_sha256: credentialDigest,
         },
       });
+    const savePasskey = (options?: { onlyIfFirst?: boolean }) =>
+      runAuditedAdminMutation(c, adapter, async (db) => {
+        const created = await new AdminPasskeyRepository(db).createPasskey(passkeyInput, options);
+        return {
+          value: created,
+          audit: passkeyAudit('passkey.created', created.id, {
+            device_name: deviceName,
+          }),
+        };
+      });
     let passkey;
     if ((await passkeyRepo.getPasskeysByUser(authContext.userId)).length > 0) {
       const refused = await requireAddStepUp();
       if (refused) return refused;
-      passkey = await passkeyRepo.createPasskey(passkeyInput);
+      passkey = await savePasskey();
     } else {
       try {
-        passkey = await passkeyRepo.createPasskey(passkeyInput, { onlyIfFirst: true });
+        passkey = await savePasskey({ onlyIfFirst: true });
       } catch (error) {
         if (!(error instanceof AdminPasskeyNotFirstError)) throw error;
         // Another registration got in first: this one is an added passkey after all.
         const refused = await requireAddStepUp();
         if (refused) return refused;
-        passkey = await passkeyRepo.createPasskey(passkeyInput);
+        passkey = await savePasskey();
       }
     }
 
     // Clean up challenge
     await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
-
-    // Create audit log
-    await createAuditLog(c, 'passkey.created', passkey.id, 'success', {
-      device_name: deviceName,
-    });
 
     return c.json(
       {
@@ -489,12 +492,15 @@ myPasskeysRouter.patch('/:id', async (c) => {
     }
 
     // Update device name
-    await passkeyRepo.updateDeviceName(passkeyId, body.device_name);
-
-    // Create audit log
-    await createAuditLog(c, 'passkey.updated', passkeyId, 'success', {
-      old_device_name: passkey.device_name,
-      new_device_name: body.device_name,
+    await runAuditedAdminMutation(c, adapter, async (db) => {
+      await new AdminPasskeyRepository(db).updateDeviceName(passkeyId, body.device_name);
+      return {
+        value: undefined,
+        audit: passkeyAudit('passkey.updated', passkeyId, {
+          old_device_name: passkey.device_name,
+          new_device_name: body.device_name,
+        }),
+      };
     });
 
     return c.json({
@@ -536,7 +542,20 @@ myPasskeysRouter.delete('/:id', async (c) => {
 
     // Delete only when another passkey remains. The repository performs this
     // as one conditional DELETE to avoid concurrent last-key deletion races.
-    const deleted = await passkeyRepo.deletePasskeyIfUserHasAnother(passkeyId, authContext.userId);
+    const deleted = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const removed = await new AdminPasskeyRepository(db).deletePasskeyIfUserHasAnother(
+        passkeyId,
+        authContext.userId
+      );
+      return {
+        value: removed,
+        audit: removed
+          ? passkeyAudit('passkey.deleted', passkeyId, {
+              device_name: passkey.device_name,
+            })
+          : null,
+      };
+    });
     if (!deleted) {
       return c.json(
         {
@@ -547,11 +566,6 @@ myPasskeysRouter.delete('/:id', async (c) => {
         400
       );
     }
-
-    // Create audit log
-    await createAuditLog(c, 'passkey.deleted', passkeyId, 'success', {
-      device_name: passkey.device_name,
-    });
 
     return c.json({
       success: true,

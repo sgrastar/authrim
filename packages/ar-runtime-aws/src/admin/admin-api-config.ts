@@ -5,14 +5,16 @@
  * named route profile and Admin API mode. Two read-only profiles exist: `m0`, and `m0_setup`, which
  * is `m0` plus the three setup-token routes that enrol the first administrator on a fresh Admin
  * database (paired with the Admin database's `setup` grant; both go back to `m0`/`read_only` once
- * `close-admin-setup` has run). One writing profile exists: `m1_settings` (mode `read_write` only,
- * fresh environments only), `m0` plus saving the environment banner and reading the admin audit
- * list; it needs the Control database, the admin audit log store and the Admin database's
- * `settings` grant.
+ * `close-admin-setup` has run). Two writing profiles exist (mode `read_write` only, fresh
+ * environments only), each needing the Control database and the admin audit log store:
+ * `m1_settings`, `m0` plus saving the environment banner and reading the admin audit list, with
+ * the Admin database's `settings` grant; and `m2_admin`, `m1_settings` plus managing the
+ * administrators themselves (accounts, roles, groups, the IP allowlist, their own credentials),
+ * with the `administration` grant. Each write commits with its audit record.
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
-export type AwsAdminApiRouteProfile = 'm0' | 'm0_setup' | 'm1_settings';
+export type AwsAdminApiRouteProfile = 'm0' | 'm0_setup' | 'm1_settings' | 'm2_admin';
 
 export interface AwsAdminApiConfig {
   /**
@@ -21,8 +23,9 @@ export interface AwsAdminApiConfig {
    */
   profile: AwsAdminApiRouteProfile;
   /**
-   * The Admin API mode: `read_only`, or `read_write` together with the `m1_settings` profile and
-   * nothing else (that profile's allowlist is then the only thing that keeps other writes out).
+   * The Admin API mode: `read_only`, or `read_write` together with a writing profile
+   * (`m1_settings`, `m2_admin`) and nothing else: that profile's allowlist is then the only thing
+   * that keeps other writes out.
    */
   mode: 'read_only' | 'read_write';
   /** The admin console's HTTPS origin (no path, query or credentials). */
@@ -33,10 +36,9 @@ const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm0',
   'm0_setup',
   'm1_settings',
+  'm2_admin',
 ]);
 const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
-/** The one profile that may be composed with `read_write`, and only with it. */
-const READ_WRITE_PROFILE: AwsAdminApiRouteProfile = 'm1_settings';
 export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
 
 function invalid(): never {
@@ -62,8 +64,9 @@ export function normalizeAwsAdminApiConfig(value: unknown): AwsAdminApiConfig {
   )
     invalid();
   // `read_write` with any other profile would leave only the shared read-only middleware's absence
-  // between the console and every write route; `m1_settings` without it would serve nothing new.
-  if ((mode === 'read_write') !== (profile === READ_WRITE_PROFILE))
+  // between the console and every write route; a writing profile without it would serve nothing
+  // new.
+  if ((mode === 'read_write') !== AWS_ADMIN_API_PROFILE_WRITES[profile as AwsAdminApiRouteProfile])
     throw new Error(AWS_ADMIN_API_MODE_PROFILE_MISMATCH);
   return {
     profile: profile as AwsAdminApiRouteProfile,
@@ -81,6 +84,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES = {
   m0: false,
   m0_setup: false,
   m1_settings: true,
+  m2_admin: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 /** Whether this composition lets administrative writes reach ar-management's handlers. */

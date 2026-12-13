@@ -242,9 +242,10 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
-    // The settings grants serve the settings save, which commits only with its audit record and
-    // passes the release rollout fence: both families must be there.
-    (value.adminDatabaseProfile === 'settings' &&
+    // The settings and administration grants serve writes that commit only with their audit
+    // record and pass the release rollout fence: both families must be there.
+    ((value.adminDatabaseProfile === 'settings' ||
+      value.adminDatabaseProfile === 'administration') &&
       (!value.adminAuditStore || !value.controlDatabase)) ||
     // The signing-key store serves the fresh environment's own tenant only, with a key of this
     // account and Region.

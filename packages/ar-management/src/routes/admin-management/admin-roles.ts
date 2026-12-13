@@ -32,7 +32,8 @@ import {
   type AdminRole,
   type AdminRoleAssignmentScopeType,
 } from '@authrim/ar-lib-core';
-import { writeAdminAuditLog } from '../../admin-shared';
+import type { AdminAuditRowInput } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { ensureCrossTenantPlacement } from './cross-tenant-placement';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import {
@@ -150,23 +151,21 @@ function countActiveRoleAssignees(
 }
 
 /**
- * Create audit log entry
+ * The audit record of a change to a role or a role assignment, committed with the change by
+ * `runAuditedAdminMutation`.
  */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function createAuditLog(
-  c: Context<any, any, any>,
+function roleAudit(
   action: string,
   resourceId: string,
-  result: 'success' | 'failure',
   metadata?: Record<string, unknown>
-): Promise<void> {
-  await writeAdminAuditLog(c, {
+): AdminAuditRowInput {
+  return {
     action,
     resourceType: 'admin_role',
     resourceId,
-    result,
+    result: 'success',
     metadata,
-  });
+  };
 }
 
 /**
@@ -370,22 +369,26 @@ adminRolesRouter.post('/:id/assignments', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const assignment = await roleAssignmentRepo.assignRole({
-      tenant_id: tenantId,
-      admin_user_id: body.admin_user_id,
-      admin_role_id: id,
-      scope_type: normalizedScope.scopeType,
-      scope_id: normalizedScope.scopeId ?? undefined,
-      expires_at: body.expires_at,
-      assigned_by: authContext.userId,
-    });
-
-    await createAuditLog(c, 'admin_role.assignment_create', assignment.id, 'success', {
-      role_id: id,
-      role_name: role.name,
-      admin_user_id: body.admin_user_id,
-      scope_type: normalizedScope.scopeType,
-      scope_id: normalizedScope.scopeId,
+    const assignment = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const created = await new AdminRoleAssignmentRepository(db, tenantId).assignRole({
+        tenant_id: tenantId,
+        admin_user_id: body.admin_user_id as string,
+        admin_role_id: id,
+        scope_type: normalizedScope.scopeType,
+        scope_id: normalizedScope.scopeId ?? undefined,
+        expires_at: body.expires_at,
+        assigned_by: authContext.userId,
+      });
+      return {
+        value: created,
+        audit: roleAudit('admin_role.assignment_create', created.id, {
+          role_id: id,
+          role_name: role.name,
+          admin_user_id: body.admin_user_id,
+          scope_type: normalizedScope.scopeType,
+          scope_id: normalizedScope.scopeId,
+        }),
+      };
     });
 
     return c.json(assignment, 201);
@@ -537,33 +540,55 @@ adminRolesRouter.patch('/:id/assignments/:assignmentId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const updated = await roleAssignmentRepo.updateAssignment(
-      assignmentId,
-      {
-        scope_type: normalizedScope.scopeType,
-        scope_id: normalizedScope.scopeId,
-        expires_at: body.expires_at,
-      },
-      expiring ? tenantKeepsAdminGuard(tenantId, expiring) : undefined
-    );
+    const outcome = await runAuditedAdminMutation<
+      | { refusal: 'last_tenant_admin' | 'not_found' }
+      | {
+          refusal?: undefined;
+          updated: NonNullable<
+            Awaited<ReturnType<AdminRoleAssignmentRepository['updateAssignment']>>
+          >;
+        }
+    >(c, adapter, async (db) => {
+      const txAssignments = new AdminRoleAssignmentRepository(db, tenantId);
+      const changed = await txAssignments.updateAssignment(
+        assignmentId,
+        {
+          scope_type: normalizedScope.scopeType,
+          scope_id: normalizedScope.scopeId,
+          expires_at: body.expires_at,
+        },
+        expiring ? tenantKeepsAdminGuard(db, tenantId, expiring) : undefined
+      );
 
-    if (!updated) {
-      // Gone, or the last administrator by the time the write ran: another request got there first.
-      return expiring && (await roleAssignmentRepo.getAssignment(assignmentId))
+      if (!changed) {
+        // Gone, or the last administrator by the time the write ran: another request got there first.
+        const lastAdmin = expiring && (await txAssignments.getAssignment(assignmentId));
+        return {
+          value: { refusal: lastAdmin ? ('last_tenant_admin' as const) : ('not_found' as const) },
+          audit: null,
+        };
+      }
+
+      return {
+        value: { updated: changed },
+        audit: roleAudit('admin_role.assignment_update', assignmentId, {
+          role_id: id,
+          role_name: role.name,
+          admin_user_id: assignment.admin_user_id,
+          scope_type: normalizedScope.scopeType,
+          scope_id: normalizedScope.scopeId,
+          expires_at: body.expires_at,
+        }),
+      };
+    });
+
+    if (outcome.refusal) {
+      return outcome.refusal === 'last_tenant_admin'
         ? lastTenantAdminResponse(c)
         : createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
 
-    await createAuditLog(c, 'admin_role.assignment_update', assignmentId, 'success', {
-      role_id: id,
-      role_name: role.name,
-      admin_user_id: assignment.admin_user_id,
-      scope_type: normalizedScope.scopeType,
-      scope_id: normalizedScope.scopeId,
-      expires_at: body.expires_at,
-    });
-
-    return c.json(updated);
+    return c.json(outcome.updated);
   } catch (error) {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
@@ -632,33 +657,57 @@ adminRolesRouter.delete('/:id/assignments/:assignmentId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await roleAssignmentRepo.removeAssignmentById(
-      assignmentId,
-      allOfGuards(
-        isPlatformAdminRole(role.name) ? roleKeepsHolderGuard(tenantId, id, false) : undefined,
-        role.name === ADMIN_ROLES.TENANT_ADMIN
-          ? tenantKeepsAdminGuard(tenantId, { assignmentId })
-          : undefined
-      )
-    );
-    if (!removed) {
-      // Gone, or the last administrator by the time the write ran: another request got there first.
-      if (!(await roleAssignmentRepo.getAssignment(assignmentId))) {
-        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    const outcome = await runAuditedAdminMutation<{
+      refusal: 'not_found' | 'last_platform_admin' | 'last_tenant_admin' | null;
+    }>(c, adapter, async (db) => {
+      const txAssignments = new AdminRoleAssignmentRepository(db, tenantId);
+      const removed = await txAssignments.removeAssignmentById(
+        assignmentId,
+        allOfGuards(
+          isPlatformAdminRole(role.name)
+            ? roleKeepsHolderGuard(db, tenantId, id, false)
+            : undefined,
+          role.name === ADMIN_ROLES.TENANT_ADMIN
+            ? tenantKeepsAdminGuard(db, tenantId, { assignmentId })
+            : undefined
+        )
+      );
+      if (!removed) {
+        // Gone, or the last administrator by the time the write ran: another request got there first.
+        let refusal: 'not_found' | 'last_platform_admin' | 'last_tenant_admin';
+        if (!(await txAssignments.getAssignment(assignmentId))) {
+          refusal = 'not_found';
+        } else {
+          refusal =
+            isPlatformAdminRole(role.name) &&
+            (await countActiveRoleAssignees(db, tenantId, id)) <= 1
+              ? 'last_platform_admin'
+              : 'last_tenant_admin';
+        }
+        return { value: { refusal }, audit: null };
       }
-      return isPlatformAdminRole(role.name) &&
-        (await countActiveRoleAssignees(adapter, tenantId, id)) <= 1
-        ? lastPlatformAdminResponse(c, 'role')
-        : lastTenantAdminResponse(c);
-    }
 
-    await createAuditLog(c, 'admin_role.assignment_remove', assignmentId, 'success', {
-      role_id: id,
-      role_name: role.name,
-      admin_user_id: assignment.admin_user_id,
-      scope_type: assignment.scope_type,
-      scope_id: assignment.scope_id,
+      return {
+        value: { refusal: null },
+        audit: roleAudit('admin_role.assignment_remove', assignmentId, {
+          role_id: id,
+          role_name: role.name,
+          admin_user_id: assignment.admin_user_id,
+          scope_type: assignment.scope_type,
+          scope_id: assignment.scope_id,
+        }),
+      };
     });
+
+    if (outcome.refusal === 'not_found') {
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    }
+    if (outcome.refusal === 'last_platform_admin') {
+      return lastPlatformAdminResponse(c, 'role');
+    }
+    if (outcome.refusal === 'last_tenant_admin') {
+      return lastTenantAdminResponse(c);
+    }
 
     return c.json({ success: true, message: 'Role assignment removed' });
   } catch (error) {
@@ -748,21 +797,24 @@ adminRolesRouter.post('/', async (c) => {
       );
     }
 
-    const role = await roleRepo.createRole({
-      tenant_id: tenantId,
-      name: body.name,
-      display_name: body.display_name,
-      description: body.description,
-      permissions: body.permissions,
-      hierarchy_level: hierarchyLevel,
-      role_type: 'custom',
-      inherits_from: body.inherits_from || null,
-    });
-
-    // Create audit log
-    await createAuditLog(c, 'admin_role.create', role.id, 'success', {
-      name: role.name,
-      permissions: role.permissions,
+    const role = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const created = await new AdminRoleRepository(db).createRole({
+        tenant_id: tenantId,
+        name: body.name,
+        display_name: body.display_name,
+        description: body.description,
+        permissions: body.permissions,
+        hierarchy_level: hierarchyLevel,
+        role_type: 'custom',
+        inherits_from: body.inherits_from || null,
+      });
+      return {
+        value: created,
+        audit: roleAudit('admin_role.create', created.id, {
+          name: created.name,
+          permissions: created.permissions,
+        }),
+      };
     });
 
     return c.json(role, 201);
@@ -918,25 +970,36 @@ adminRolesRouter.patch('/:id', async (c) => {
       body.inherits_from !== undefined;
     let role;
     try {
-      role = await roleRepo.updateRole(
-        id,
-        {
-          display_name: body.display_name,
-          description: body.description,
-          permissions: body.permissions,
-          hierarchy_level: body.hierarchy_level,
-          inherits_from: body.inherits_from === undefined ? undefined : body.inherits_from || null,
-        },
-        changesGrant
-          ? {
-              expected: {
-                permissions: existing.permissions,
-                hierarchy_level: existing.hierarchy_level,
-                inherits_from: existing.inherits_from ?? null,
-              },
-            }
-          : {}
-      );
+      role = await runAuditedAdminMutation(c, adapter, async (db) => {
+        const updatedRole = await new AdminRoleRepository(db).updateRole(
+          id,
+          {
+            display_name: body.display_name,
+            description: body.description,
+            permissions: body.permissions,
+            hierarchy_level: body.hierarchy_level,
+            inherits_from:
+              body.inherits_from === undefined ? undefined : body.inherits_from || null,
+          },
+          changesGrant
+            ? {
+                expected: {
+                  permissions: existing.permissions,
+                  hierarchy_level: existing.hierarchy_level,
+                  inherits_from: existing.inherits_from ?? null,
+                },
+              }
+            : {}
+        );
+        return {
+          value: updatedRole,
+          audit: updatedRole
+            ? roleAudit('admin_role.update', id, {
+                changes: body,
+              })
+            : null,
+        };
+      });
     } catch (error) {
       if (error instanceof AdminRoleChangedError) {
         return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
@@ -947,11 +1010,6 @@ adminRolesRouter.patch('/:id', async (c) => {
     if (!role) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
-
-    // Create audit log
-    await createAuditLog(c, 'admin_role.update', id, 'success', {
-      changes: body,
-    });
 
     return c.json(role);
   } catch (error) {
@@ -1018,11 +1076,14 @@ adminRolesRouter.delete('/:id', async (c) => {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
     }
 
-    await roleRepo.deleteRole(id);
-
-    // Create audit log
-    await createAuditLog(c, 'admin_role.delete', id, 'success', {
-      name: existing.name,
+    await runAuditedAdminMutation(c, adapter, async (db) => {
+      await new AdminRoleRepository(db).deleteRole(id);
+      return {
+        value: undefined,
+        audit: roleAudit('admin_role.delete', id, {
+          name: existing.name,
+        }),
+      };
     });
 
     return c.json({ success: true, message: 'Admin role deleted' });

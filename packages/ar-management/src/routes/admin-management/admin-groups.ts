@@ -29,7 +29,8 @@ import {
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
-import { writeAdminAuditLog } from '../../admin-shared';
+import type { AdminAuditRowInput } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import { callerOutranks, isScopeAllowedForRole, mayRemoveAssignment } from './admin-role-authority';
 import {
@@ -80,19 +81,19 @@ function groupChanged(c: AnyContext): Response {
   );
 }
 
-async function audit(
-  c: AnyContext,
+/** The audit record of a change to a group, committed with the change by `runAuditedAdminMutation`. */
+function audit(
   action: string,
   groupId: string,
   metadata: Record<string, unknown>
-): Promise<void> {
-  await writeAdminAuditLog(c, {
+): AdminAuditRowInput {
+  return {
     action,
     resourceType: 'admin_group',
     resourceId: groupId,
     result: 'success',
     metadata,
-  });
+  };
 }
 
 /**
@@ -207,17 +208,25 @@ adminGroupsRouter.post('/', async (c) => {
   }
   try {
     const tenantId = getTenantIdFromContext(c);
-    const group = await new AdminGroupRepository(adminAdapter(c), tenantId).create({
-      groupKey,
-      displayName,
-      description: description || null,
-      createdBy: authContext.userId,
+    const adapter = adminAdapter(c);
+    const group = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const created = await new AdminGroupRepository(db, tenantId).create({
+        groupKey,
+        displayName,
+        description: description || null,
+        createdBy: authContext.userId,
+      });
+      return {
+        value: created,
+        audit: created
+          ? audit('admin.group.created', created.id, {
+              group_key: created.group_key,
+              display_name: created.display_name,
+            })
+          : null,
+      };
     });
     if (!group) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT);
-    await audit(c, 'admin.group.created', group.id, {
-      group_key: group.group_key,
-      display_name: group.display_name,
-    });
     return c.json(group, 201);
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -266,18 +275,27 @@ adminGroupsRouter.patch('/:id', async (c) => {
     return invalid(c, `description must be at most ${DESCRIPTION_MAX} characters.`);
   }
   try {
-    const groups = new AdminGroupRepository(adminAdapter(c), getTenantIdFromContext(c));
+    const adapter = adminAdapter(c);
+    const tenantId = getTenantIdFromContext(c);
+    const groups = new AdminGroupRepository(adapter, tenantId);
     const before = await groups.get(c.req.param('id'));
     if (!before) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    const group = await groups.update(before.id, {
-      displayName,
-      description: description === '' ? null : description,
+    const group = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const updatedGroup = await new AdminGroupRepository(db, tenantId).update(before.id, {
+        displayName,
+        description: description === '' ? null : description,
+      });
+      return {
+        value: updatedGroup,
+        audit: updatedGroup
+          ? audit('admin.group.updated', updatedGroup.id, {
+              display_name: updatedGroup.display_name,
+              previous_display_name: before.display_name,
+            })
+          : null,
+      };
     });
     if (!group) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    await audit(c, 'admin.group.updated', group.id, {
-      display_name: group.display_name,
-      previous_display_name: before.display_name,
-    });
     return c.json(group);
   } catch {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
@@ -312,21 +330,35 @@ adminGroupsRouter.delete('/:id', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await groups.delete(
-      groupId,
-      snapshot.revision,
-      tenantKeepsAdminGuard(tenantId, { adminGroupId: groupId })
-    );
-    if (!removed) {
-      const now = await groups.get(groupId);
-      if (!now) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-      return now.revision !== snapshot.revision ? groupChanged(c) : lastTenantAdminResponse(c);
-    }
-    await audit(c, 'admin.group.deleted', groupId, {
-      group_key: group.group_key,
-      display_name: group.display_name,
-      roles: snapshot.grants.map((grant) => grant.admin_role_id),
+    const refused = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const txGroups = new AdminGroupRepository(db, tenantId);
+      const removed = await txGroups.delete(
+        groupId,
+        snapshot.revision,
+        tenantKeepsAdminGuard(db, tenantId, { adminGroupId: groupId })
+      );
+      if (!removed) {
+        const now = await txGroups.get(groupId);
+        const refusal = !now
+          ? ('not_found' as const)
+          : now.revision !== snapshot.revision
+            ? ('changed' as const)
+            : ('last_tenant_admin' as const);
+        return { value: refusal, audit: null };
+      }
+      return {
+        value: null,
+        audit: audit('admin.group.deleted', groupId, {
+          group_key: group.group_key,
+          display_name: group.display_name,
+          roles: snapshot.grants.map((grant) => grant.admin_role_id),
+        }),
+      };
     });
+    if (refused === 'not_found')
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    if (refused === 'changed') return groupChanged(c);
+    if (refused === 'last_tenant_admin') return lastTenantAdminResponse(c);
     if (snapshot.grants.length > 0) {
       await notice(adapter, tenantId, groupId, {
         messageKey: 'admin_group_deleted',
@@ -392,20 +424,28 @@ adminGroupsRouter.put('/:id/members/:adminUserId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const result = await groups.addMember({
-      groupId,
-      adminUserId,
-      addedBy: authContext.userId,
-      expectedRevision: snapshot.revision,
+    const result = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const added = await new AdminGroupRepository(db, tenantId).addMember({
+        groupId,
+        adminUserId,
+        addedBy: authContext.userId,
+        expectedRevision: snapshot.revision,
+      });
+      return {
+        value: added,
+        audit:
+          added === 'added'
+            ? audit('admin.group.member.added', groupId, {
+                admin_user_id: adminUserId,
+                revision: snapshot.revision,
+                roles: snapshot.grants.map((grant) => grant.admin_role_id),
+              })
+            : null,
+      };
     });
     if (result === 'exists') return c.json({ success: true, added: false });
     if (result === 'changed') return groupChanged(c);
 
-    await audit(c, 'admin.group.member.added', groupId, {
-      admin_user_id: adminUserId,
-      revision: snapshot.revision,
-      roles: snapshot.grants.map((grant) => grant.admin_role_id),
-    });
     if (snapshot.grants.length > 0) {
       await notice(adapter, tenantId, groupId, {
         messageKey: 'admin_group_member_added',
@@ -453,29 +493,39 @@ adminGroupsRouter.delete('/:id/members/:adminUserId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await groups.removeMember(
-      groupId,
-      membership.id,
-      snapshot.revision,
-      tenantKeepsAdminGuard(tenantId, exclusion)
-    );
-    if (!removed) {
-      // Gone, replaced by a new membership, judged against grants that changed since, or the
-      // last administrator by the time the write ran.
-      const [current, latest] = await Promise.all([
-        groups.getMembership(groupId, adminUserId),
-        groups.grantSnapshot(groupId),
-      ]);
-      if (!current || !latest)
-        return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-      return current.id !== membership.id || latest.revision !== snapshot.revision
-        ? groupChanged(c)
-        : lastTenantAdminResponse(c);
-    }
-    await audit(c, 'admin.group.member.removed', groupId, {
-      admin_user_id: adminUserId,
-      roles: snapshot.grants.map((grant) => grant.admin_role_id),
+    const refused = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const txGroups = new AdminGroupRepository(db, tenantId);
+      const removed = await txGroups.removeMember(
+        groupId,
+        membership.id,
+        snapshot.revision,
+        tenantKeepsAdminGuard(db, tenantId, exclusion)
+      );
+      if (!removed) {
+        // Gone, replaced by a new membership, judged against grants that changed since, or the
+        // last administrator by the time the write ran.
+        const current = await txGroups.getMembership(groupId, adminUserId);
+        const latest = await txGroups.grantSnapshot(groupId);
+        const refusal =
+          !current || !latest
+            ? ('not_found' as const)
+            : current.id !== membership.id || latest.revision !== snapshot.revision
+              ? ('changed' as const)
+              : ('last_tenant_admin' as const);
+        return { value: refusal, audit: null };
+      }
+      return {
+        value: null,
+        audit: audit('admin.group.member.removed', groupId, {
+          admin_user_id: adminUserId,
+          roles: snapshot.grants.map((grant) => grant.admin_role_id),
+        }),
+      };
     });
+    if (refused === 'not_found')
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    if (refused === 'changed') return groupChanged(c);
+    if (refused === 'last_tenant_admin') return lastTenantAdminResponse(c);
     if (snapshot.grants.length > 0) {
       const [group, user] = await Promise.all([
         groups.get(groupId),
@@ -559,24 +609,31 @@ adminGroupsRouter.post('/:id/role-grants', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const result = await groups.addGrant({
-      groupId,
-      roleId,
-      expiresAt,
-      assignedBy: authContext.userId,
-      expectedRevision: snapshot.revision,
+    const result = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const added = await new AdminGroupRepository(db, tenantId).addGrant({
+        groupId,
+        roleId,
+        expiresAt,
+        assignedBy: authContext.userId,
+        expectedRevision: snapshot.revision,
+      });
+      return {
+        value: added,
+        audit: added.grant
+          ? audit('admin.group.role.granted', groupId, {
+              grant_id: added.grant.id,
+              role_id: roleId,
+              role_name: role.name,
+              expires_at: expiresAt,
+            })
+          : null,
+      };
     });
     if (!result.grant) {
       return result.reason === 'exists'
         ? createErrorResponse(c, AR_ERROR_CODES.ADMIN_CONFLICT)
         : groupChanged(c);
     }
-    await audit(c, 'admin.group.role.granted', groupId, {
-      grant_id: result.grant.id,
-      role_id: roleId,
-      role_name: role.name,
-      expires_at: expiresAt,
-    });
     await notice(adapter, tenantId, groupId, {
       messageKey: 'admin_group_role_granted',
       title: `Admin group ${group.display_name} now gives ${role.display_name || role.name}`,
@@ -639,24 +696,38 @@ adminGroupsRouter.patch('/:id/role-grants/:grantId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const updated = await groups.updateGrantExpiry(
-      groupId,
-      grant.id,
-      expiresAt,
-      grant.expires_at,
-      exclusion ? tenantKeepsAdminGuard(tenantId, exclusion) : undefined
-    );
-    if (!updated) {
-      const current = await groups.getGrant(groupId, grant.id);
-      if (!current) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-      return current.expires_at !== grant.expires_at ? groupChanged(c) : lastTenantAdminResponse(c);
-    }
-    await audit(c, 'admin.group.role.expiry_changed', groupId, {
-      grant_id: grant.id,
-      role_id: grant.admin_role_id,
-      expires_at: expiresAt,
-      previous_expires_at: grant.expires_at,
+    const refused = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const txGroups = new AdminGroupRepository(db, tenantId);
+      const updated = await txGroups.updateGrantExpiry(
+        groupId,
+        grant.id,
+        expiresAt,
+        grant.expires_at,
+        exclusion ? tenantKeepsAdminGuard(db, tenantId, exclusion) : undefined
+      );
+      if (!updated) {
+        const current = await txGroups.getGrant(groupId, grant.id);
+        const refusal = !current
+          ? ('not_found' as const)
+          : current.expires_at !== grant.expires_at
+            ? ('changed' as const)
+            : ('last_tenant_admin' as const);
+        return { value: refusal, audit: null };
+      }
+      return {
+        value: null,
+        audit: audit('admin.group.role.expiry_changed', groupId, {
+          grant_id: grant.id,
+          role_id: grant.admin_role_id,
+          expires_at: expiresAt,
+          previous_expires_at: grant.expires_at,
+        }),
+      };
     });
+    if (refused === 'not_found')
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    if (refused === 'changed') return groupChanged(c);
+    if (refused === 'last_tenant_admin') return lastTenantAdminResponse(c);
     const changedGroup = await groups.get(groupId);
     await notice(adapter, tenantId, groupId, {
       messageKey: 'admin_group_role_expiry_changed',
@@ -703,21 +774,31 @@ adminGroupsRouter.delete('/:id/role-grants/:grantId', async (c) => {
     });
     if (stepUpRefused) return stepUpRefused;
 
-    const removed = await groups.removeGrant(
-      groupId,
-      grant.id,
-      tenantKeepsAdminGuard(tenantId, exclusion)
-    );
-    if (!removed) {
-      return (await groups.getGrant(groupId, grant.id))
-        ? lastTenantAdminResponse(c)
-        : createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    }
-    await audit(c, 'admin.group.role.revoked', groupId, {
-      grant_id: grant.id,
-      role_id: grant.admin_role_id,
-      role_name: grant.role_name,
+    const refused = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const txGroups = new AdminGroupRepository(db, tenantId);
+      const removed = await txGroups.removeGrant(
+        groupId,
+        grant.id,
+        tenantKeepsAdminGuard(db, tenantId, exclusion)
+      );
+      if (!removed) {
+        const refusal = (await txGroups.getGrant(groupId, grant.id))
+          ? ('last_tenant_admin' as const)
+          : ('not_found' as const);
+        return { value: refusal, audit: null };
+      }
+      return {
+        value: null,
+        audit: audit('admin.group.role.revoked', groupId, {
+          grant_id: grant.id,
+          role_id: grant.admin_role_id,
+          role_name: grant.role_name,
+        }),
+      };
     });
+    if (refused === 'not_found')
+      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    if (refused === 'last_tenant_admin') return lastTenantAdminResponse(c);
     const revokedFrom = await groups.get(groupId);
     await notice(adapter, tenantId, groupId, {
       messageKey: 'admin_group_role_revoked',

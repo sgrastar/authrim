@@ -7,7 +7,7 @@
 
 import type { Context } from 'hono';
 import {
-  ADMIN_GUARD_NOW_MS,
+  adminGuardNowMs,
   ADMIN_ROLES,
   type AdminWriteGuard,
   type DatabaseAdapter,
@@ -30,13 +30,14 @@ const PLATFORM_ROLE: RoleRef = {
  * assignments alone, which is how the platform role is held.
  */
 function activeRoleHolders(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
   tenantId: string,
   role: RoleRef,
   globalOnly: boolean,
   clock: 'request' | 'database' = 'request'
 ): { sql: string; params: unknown[] } {
   // A guard is decided when the write runs, so it reads the clock there, not the request's.
-  const now = clock === 'database' ? ADMIN_GUARD_NOW_MS : '?';
+  const now = clock === 'database' ? adminGuardNowMs(adapter) : '?';
   return {
     sql: `SELECT COUNT(DISTINCT au.id) AS count
      FROM admin_role_assignments ra
@@ -59,18 +60,25 @@ export async function countActiveRoleHolders(
   roleId: string,
   globalOnly: boolean
 ): Promise<number> {
-  const { sql, params } = activeRoleHolders(tenantId, { sql: '?', params: [roleId] }, globalOnly);
+  const { sql, params } = activeRoleHolders(
+    adapter,
+    tenantId,
+    { sql: '?', params: [roleId] },
+    globalOnly
+  );
   const row = await adapter.queryOne<{ count: number }>(sql, params);
   return Number(row?.count ?? 0);
 }
 
 /** Holds while more than one active account holds the role, so one can go and one remains. */
 export function roleKeepsHolderGuard(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
   tenantId: string,
   roleId: string,
   globalOnly: boolean
 ): AdminWriteGuard {
   const holders = activeRoleHolders(
+    adapter,
     tenantId,
     { sql: '?', params: [roleId] },
     globalOnly,
@@ -83,8 +91,12 @@ export function roleKeepsHolderGuard(
  * Holds unless the account is a current platform administrator and the last one: an account that
  * is not one, or a deployment without the platform role, is not stopped.
  */
-export function platformAdminKeptGuard(tenantId: string, adminUserId: string): AdminWriteGuard {
-  const holders = activeRoleHolders(tenantId, PLATFORM_ROLE, true, 'database');
+export function platformAdminKeptGuard(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
+  tenantId: string,
+  adminUserId: string
+): AdminWriteGuard {
+  const holders = activeRoleHolders(adapter, tenantId, PLATFORM_ROLE, true, 'database');
   return {
     sql: `NOT EXISTS (
         SELECT 1
@@ -96,7 +108,7 @@ export function platformAdminKeptGuard(tenantId: string, adminUserId: string): A
            AND ra.admin_user_id = ?
            AND r.name = ?
            AND ra.scope_type = 'global'
-           AND (ra.expires_at IS NULL OR ra.expires_at > ${ADMIN_GUARD_NOW_MS})
+           AND (ra.expires_at IS NULL OR ra.expires_at > ${adminGuardNowMs(adapter)})
       )
       OR ${PLATFORM_ROLE.sql} IS NULL
       OR (${holders.sql}) > 1`,

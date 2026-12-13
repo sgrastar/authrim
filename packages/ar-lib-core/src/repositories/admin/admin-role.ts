@@ -219,8 +219,16 @@ export class AdminRoleRepository extends BaseRepository<AdminRoleEntity> {
     let sql = `UPDATE admin_roles SET ${updates.join(', ')} WHERE id = ?`;
     if (expected) {
       // The row read above, unchanged until this write.
-      sql += ' AND permissions_json = ? AND hierarchy_level = ? AND inherits_from IS ?';
-      values.push(existing.permissions_json, existing.hierarchy_level, existing.inherits_from);
+      // NULL matches NULL without `IS ?` (PostgreSQL cannot type a bare parameter there).
+      sql +=
+        ' AND permissions_json = ? AND hierarchy_level = ?' +
+        ' AND ((CAST(? AS TEXT) IS NULL AND inherits_from IS NULL) OR inherits_from = ?)';
+      values.push(
+        existing.permissions_json,
+        existing.hierarchy_level,
+        existing.inherits_from,
+        existing.inherits_from
+      );
     }
     const result = await this.adapter.execute(sql, values);
     if (expected && result.rowsAffected === 0) {

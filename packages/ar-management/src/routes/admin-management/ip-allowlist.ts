@@ -26,7 +26,8 @@ import {
   hasAdminPermission,
   requireDedicatedAdminDatabaseAdapter,
 } from '@authrim/ar-lib-core';
-import { writeAdminAuditLog } from '../../admin-shared';
+import type { AdminAuditRowInput } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 
 // Create router
 export const ipAllowlistRouter = new Hono<{
@@ -58,25 +59,20 @@ function hasWritePermission(authContext: AdminAuthContext): boolean {
   return hasAdminPermission(permissions, ADMIN_PERMISSIONS.IP_ALLOWLIST_WRITE);
 }
 
-/**
- * Create audit log entry
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-async function createAuditLog(
-  c: Context<any, any, any>,
+/** The audit record of a successful change of an allowlist entry. */
+function ipAllowlistAudit(
   action: string,
   resourceId: string,
-  result: 'success' | 'failure',
   metadata?: Record<string, unknown>
-): Promise<void> {
-  await writeAdminAuditLog(c, {
+): AdminAuditRowInput {
+  return {
     action,
     resourceType: 'admin_ip_allowlist',
     resourceId,
-    result,
+    result: 'success',
     severity: 'warn', // IP changes are security-sensitive
     metadata,
-  });
+  };
 }
 
 /**
@@ -338,20 +334,23 @@ ipAllowlistRouter.post('/', async (c) => {
     ]);
     if (guard.refusal) return c.json(guard.refusal, 409);
 
-    const entry = await ipRepo.createEntry({
-      tenant_id: tenantId,
-      ip_range: body.ip_range.trim(),
-      ip_version: validation.version,
-      description: body.description,
-      enabled: body.enabled ?? true,
-      created_by: authContext.userId,
-    });
-
-    // Create audit log
-    await createAuditLog(c, 'ip_allowlist.create', entry.id, 'success', {
-      ip_range: entry.ip_range,
-      ip_version: entry.ip_version,
-      ...(guard.overridden ? { lockout_override: true } : {}),
+    const entry = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const created = await new AdminIpAllowlistRepository(db).createEntry({
+        tenant_id: tenantId,
+        ip_range: body.ip_range.trim(),
+        ip_version: validation.version,
+        description: body.description,
+        enabled: body.enabled ?? true,
+        created_by: authContext.userId,
+      });
+      return {
+        value: created,
+        audit: ipAllowlistAudit('ip_allowlist.create', created.id, {
+          ip_range: created.ip_range,
+          ip_version: created.ip_version,
+          ...(guard.overridden ? { lockout_override: true } : {}),
+        }),
+      };
     });
 
     return c.json(entry, 201);
@@ -434,22 +433,27 @@ ipAllowlistRouter.patch('/:id', async (c) => {
     );
     if (guard.refusal) return c.json(guard.refusal, 409);
 
-    const entry = await ipRepo.updateEntry(id, {
-      ip_range: newRange,
-      ip_version: ipVersion,
-      description: body.description,
-      enabled: body.enabled,
+    const entry = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const updated = await new AdminIpAllowlistRepository(db).updateEntry(id, {
+        ip_range: newRange,
+        ip_version: ipVersion,
+        description: body.description,
+        enabled: body.enabled,
+      });
+      return {
+        value: updated,
+        audit: updated
+          ? ipAllowlistAudit('ip_allowlist.update', id, {
+              changes: body,
+              ...(guard.overridden ? { lockout_override: true } : {}),
+            })
+          : null,
+      };
     });
 
     if (!entry) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
-
-    // Create audit log
-    await createAuditLog(c, 'ip_allowlist.update', id, 'success', {
-      changes: body,
-      ...(guard.overridden ? { lockout_override: true } : {}),
-    });
 
     return c.json(entry);
   } catch (error) {
@@ -489,12 +493,15 @@ ipAllowlistRouter.delete('/:id', async (c) => {
     );
     if (guard.refusal) return c.json(guard.refusal, 409);
 
-    await ipRepo.deleteEntry(id);
-
-    // Create audit log
-    await createAuditLog(c, 'ip_allowlist.delete', id, 'success', {
-      ip_range: existing.ip_range,
-      ...(guard.overridden ? { lockout_override: true } : {}),
+    await runAuditedAdminMutation(c, adapter, async (db) => {
+      await new AdminIpAllowlistRepository(db).deleteEntry(id);
+      return {
+        value: undefined,
+        audit: ipAllowlistAudit('ip_allowlist.delete', id, {
+          ip_range: existing.ip_range,
+          ...(guard.overridden ? { lockout_override: true } : {}),
+        }),
+      };
     });
 
     return c.json({ success: true, message: 'IP allowlist entry deleted' });
@@ -534,19 +541,22 @@ ipAllowlistRouter.post('/:id/enable', async (c) => {
     );
     if (guard.refusal) return c.json(guard.refusal, 409);
 
-    const success = await ipRepo.enableEntry(id);
+    const success = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const changed = await new AdminIpAllowlistRepository(db).enableEntry(id);
+      return {
+        value: changed,
+        audit: changed
+          ? ipAllowlistAudit(
+              'ip_allowlist.enable',
+              id,
+              guard.overridden ? { lockout_override: true } : undefined
+            )
+          : null,
+      };
+    });
     if (!success) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
-
-    // Create audit log
-    await createAuditLog(
-      c,
-      'ip_allowlist.enable',
-      id,
-      'success',
-      guard.overridden ? { lockout_override: true } : undefined
-    );
 
     return c.json({ success: true, message: 'IP allowlist entry enabled' });
   } catch (error) {
@@ -585,19 +595,22 @@ ipAllowlistRouter.post('/:id/disable', async (c) => {
     );
     if (guard.refusal) return c.json(guard.refusal, 409);
 
-    const success = await ipRepo.disableEntry(id);
+    const success = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const changed = await new AdminIpAllowlistRepository(db).disableEntry(id);
+      return {
+        value: changed,
+        audit: changed
+          ? ipAllowlistAudit(
+              'ip_allowlist.disable',
+              id,
+              guard.overridden ? { lockout_override: true } : undefined
+            )
+          : null,
+      };
+    });
     if (!success) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
     }
-
-    // Create audit log
-    await createAuditLog(
-      c,
-      'ip_allowlist.disable',
-      id,
-      'success',
-      guard.overridden ? { lockout_override: true } : undefined
-    );
 
     return c.json({ success: true, message: 'IP allowlist entry disabled' });
   } catch (error) {

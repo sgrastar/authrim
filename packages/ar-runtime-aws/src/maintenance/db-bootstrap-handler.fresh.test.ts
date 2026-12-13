@@ -561,6 +561,28 @@ describe('fresh environment with the admin audit log store and settings writes',
     );
   });
 
+  it('parses the administration profile under the same rules as settings', () => {
+    const ADMINISTRATION = { ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'administration' };
+    expect(mod.parseMaintenanceConfiguration(freshEnv(ADMINISTRATION))).toMatchObject({
+      adminAuditStore: true,
+      controlDatabase: true,
+      adminDatabaseProfile: 'administration',
+    });
+    for (const overrides of [
+      // Without the store, or without the Control database.
+      {
+        AUTHRIM_AWS_CONTROL_DATABASE: 'enabled',
+        AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'administration',
+      },
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'administration' },
+      // A near spelling is not a profile.
+      { ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'admin' },
+    ])
+      expect(() => mod.parseMaintenanceConfiguration(freshEnv(overrides))).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+  });
+
   it('generates the store once, on the first initialise, and grants the settings profile', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
     const first = state.runtime ?? '';
