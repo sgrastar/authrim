@@ -7,6 +7,7 @@ import { readExecutionFixture } from './setup-artifacts.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
 import { controlDatabaseEnvironment } from './setup-control-database.mjs';
+import { adminAuditEnvironment } from './setup-admin-audit.mjs';
 import { executionAdminApi } from './setup-admin-api.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
@@ -352,6 +353,8 @@ async function reconcileJob({ aws, plan, state, fixture }) {
     // Always empty here (adoption is a browser rehearsal; the Control family is new-environment
     // only), kept so the expected environment is the template's for every input.
     ...controlDatabaseEnvironment(config),
+    // Likewise always empty here (the admin audit store is new-environment only).
+    ...adminAuditEnvironment(config),
   };
   const functionArn = database.outputs.JobFunctionArn;
   const fn = await aws('lambda', 'get-function-configuration', { FunctionName: functionArn });

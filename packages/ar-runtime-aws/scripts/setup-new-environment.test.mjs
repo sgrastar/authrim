@@ -446,6 +446,7 @@ async function runPipeline(t, input) {
           ? { AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: p.AdminDatabaseProfile }
           : {}),
         ...(p.ControlDatabase === 'enabled' ? { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' } : {}),
+        ...(p.AdminAuditStore === 'enabled' ? { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' } : {}),
       };
       return okay({
         FunctionArn: input.FunctionName,
@@ -620,6 +621,32 @@ test('the Control database opt-in reaches the database stack and the initialize 
     paths: { plan: 'p', state: 's' },
   });
   assert.equal(Object.hasOwn(plainRunbook.steps[0], 'controlDatabase'), false);
+});
+
+test('the write combination reaches the stack and job and deploys m1_settings read_write', async (t) => {
+  const { result, statePath, parameters, calls } = await runPipeline(t, {
+    ...base(),
+    adminDatabase: { profile: 'settings' },
+    controlDatabase: {},
+    adminAudit: {},
+    adminApi: { enabled: true, writes: 'settings' },
+  });
+  assert.equal(result.status, 'complete');
+  const db = parameters('fresh-test-db');
+  assert.equal(db.AdminDatabaseProfile, 'settings');
+  assert.equal(db.ControlDatabase, 'enabled');
+  assert.equal(db.AdminAuditStore, 'enabled');
+  // The job ran with the template's environment, which the executor compares before invoking.
+  assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
+  const manifest = JSON.parse(await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8'));
+  assert.deepEqual(manifest.adminApi, {
+    mode: 'read_write',
+    origin: CONSOLE,
+    profile: 'm1_settings',
+  });
+  // Without the opt-in no stack carries an audit parameter.
+  const plain = await runPipeline(t, base());
+  assert.equal(Object.hasOwn(plain.parameters('fresh-test-db'), 'AdminAuditStore'), false);
 });
 
 test('a closed enrolment deploys m0 with the read_only Admin database grant', async (t) => {

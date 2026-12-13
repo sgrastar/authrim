@@ -13,6 +13,7 @@ import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
+import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   AURORA_ROLES_STACK,
@@ -114,6 +115,7 @@ export function normalizeExecutionConfig(input) {
     'adminApi',
     'freshEnvironment',
     'controlDatabase',
+    'adminAudit',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -128,6 +130,8 @@ export function normalizeExecutionConfig(input) {
   const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
   // A new environment only (refused by name otherwise); `{}` and `{ profile: 'read_only' }` agree.
   const controlDatabase = normalizeSetupControlDatabase(input);
+  // `{}` only; a new environment with the Admin database (refused by name otherwise).
+  const adminAudit = normalizeSetupAdminAudit(input);
   const adminApi = normalizeSetupAdminApi(input);
   if (fresh) {
     // A new environment exists for its console: the Admin API (hence the external console and
@@ -285,6 +289,7 @@ export function normalizeExecutionConfig(input) {
       ...input,
       ...(adminDatabase === undefined ? {} : { adminDatabase }),
       ...(controlDatabase === undefined ? {} : { controlDatabase }),
+      ...(adminAudit === undefined ? {} : { adminAudit }),
     })
   );
 }

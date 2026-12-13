@@ -71,13 +71,18 @@ Parameters:
   AdminDatabaseProfile:
     Type: String
     Default: read_only
-    AllowedValues: [read_only, read_write, setup]
-    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment. Used only with AdminDatabase enabled.
+    AllowedValues: [read_only, read_write, setup, settings]
+    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment, settings adds the environment banner save with its admin audit. Used only with AdminDatabase enabled.
   ControlDatabase:
     Type: String
     Default: disabled
     AllowedValues: [disabled, enabled]
     Description: Opt-in separate Control database (control suffix) whose control_runtime role may only read the release rollout fence's tables; fresh_environment only, set only on a new InitializationId.
+  AdminAuditStore:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in admin audit log store (keys generated once by the maintenance job); fresh_environment with AdminDatabase only.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -150,6 +155,13 @@ Rules:
     Assertions:
       - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
         AssertDescription: The Control database family is for a fresh environment only.
+  AdminAuditStoreRequiresFreshAdminDatabase:
+    RuleCondition: !Equals [!Ref AdminAuditStore, enabled]
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref DeploymentKind, fresh_environment]
+          - !Equals [!Ref AdminDatabase, enabled]
+        AssertDescription: The admin audit store is for a fresh environment with the Admin database only.
 Conditions:
   HasAuthStateTable:
     Fn::Not:
@@ -163,6 +175,7 @@ Conditions:
     - !Condition HasAdminDatabase
     - !Not [!Equals [!Ref AdminDatabaseProfile, read_only]]
   HasControlDatabase: !Equals [!Ref ControlDatabase, enabled]
+  HasAdminAuditStore: !Equals [!Ref AdminAuditStore, enabled]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -336,6 +349,7 @@ Resources:
           AUTHRIM_AWS_ADMIN_DATABASE_PROFILE:
             !If [HasAdminNonDefaultProfile, !Ref AdminDatabaseProfile, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_CONTROL_DATABASE: !If [HasControlDatabase, enabled, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_ADMIN_AUDIT_STORE: !If [HasAdminAuditStore, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix

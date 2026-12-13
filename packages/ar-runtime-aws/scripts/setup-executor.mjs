@@ -9,6 +9,7 @@ import {
   controlDatabaseEnvironment,
   controlDatabaseStackParameters,
 } from './setup-control-database.mjs';
+import { adminAuditEnvironment, adminAuditStackParameters } from './setup-admin-audit.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   EXECUTION_STAGES,
@@ -506,6 +507,7 @@ export async function executeAwsSetup(
             ...authStateParams(),
             ...adminDatabaseStackParameters(config),
             ...controlDatabaseStackParameters(config),
+            ...adminAuditStackParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -542,6 +544,7 @@ export async function executeAwsSetup(
             NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
             ...adminDatabaseEnvironment(config),
             ...controlDatabaseEnvironment(config),
+            ...adminAuditEnvironment(config),
           };
           return {
             receipt: await executeSetupMaintenance({
