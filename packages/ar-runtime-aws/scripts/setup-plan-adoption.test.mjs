@@ -18,7 +18,7 @@ const sha = (value) => setupDigest(canonicalSetupJson(value));
 const pairs = (values, key, value) =>
   Object.entries(values).map(([k, v]) => ({ [key]: k, [value]: v }));
 
-async function fixture(t, { withUi = false } = {}) {
+async function fixture(t, { withUi = false, admin } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'authrim-plan-adoption-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const previousStatePath = join(root, 'previous-state.json');
@@ -48,6 +48,7 @@ async function fixture(t, { withUi = false } = {}) {
     fixture: { directory: fixtureDir, generate: true },
     databasePrefix: 'authrim_dr_browser',
   };
+  if (admin) config.adminDatabase = admin;
   if (withUi) {
     // A plan that selects the destination UI: the upload writes it into the cloud fixture too.
     config.components = { loginUi: false, adminUi: false };
@@ -99,6 +100,9 @@ async function fixture(t, { withUi = false } = {}) {
         PrivateSubnetIds: 'subnet-a,subnet-b',
         BootstrapSecurityGroupId: 'sg-example',
         JobPermissionsBoundaryArn: `arn:aws:iam::${account}:policy/job-boundary`,
+        ...(admin
+          ? { AdminDatabase: 'enabled', AdminDatabaseProfile: admin.profile ?? 'read_only' }
+          : {}),
       },
     },
   };
@@ -227,6 +231,10 @@ async function fixture(t, { withUi = false } = {}) {
     AUTHRIM_AWS_FIXTURE_SHA256: uploads.fixture.sha256,
     NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
     AUTHRIM_AWS_BROWSER_SP_SECRET_ARN: 'sp-secret',
+    ...(admin ? { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' } : {}),
+    ...(admin?.profile === 'read_write'
+      ? { AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write' }
+      : {}),
   };
   const expected = {
     initializationId: uuid,
@@ -472,6 +480,19 @@ test('adoption accepts the destination UI the upload wrote into the cloud fixtur
   );
   assert.deepEqual(Object.keys(cloud.destinationUi ?? {}).sort(), ['components', 'ui']);
 });
+
+for (const profile of ['read_only', 'read_write'])
+  test(`adoption accepts a plan with the ${profile} Admin database and refuses a mismatch`, async (t) => {
+    const f = await fixture(t, { admin: { profile } });
+    assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+    const other = await fixture(t, { admin: { profile } });
+    delete other.functionConfig.Environment.Variables.AUTHRIM_AWS_ADMIN_DATABASE;
+    await assert.rejects(adoptExecutionPlan(other.options, other.dependencies), /job_changed/u);
+    const flipped = await fixture(t, { admin: { profile } });
+    flipped.functionConfig.Environment.Variables.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE =
+      profile === 'read_write' ? undefined : 'read_write';
+    await assert.rejects(adoptExecutionPlan(flipped.options, flipped.dependencies));
+  });
 
 test('adoption rejects changed deployment inputs and unreviewed digests before AWS calls', async (t) => {
   for (const [name, edit, error] of [

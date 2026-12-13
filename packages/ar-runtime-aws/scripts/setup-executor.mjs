@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
+import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
 import {
   canonicalSetupJson,
@@ -443,6 +444,7 @@ export async function executeAwsSetup(
             JobConfigSecretArn: inputSecret(),
             JobConfigSecretVersionId: inputVersion(),
             ...authStateParams(),
+            ...adminDatabaseStackParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -482,6 +484,7 @@ export async function executeAwsSetup(
           AUTHRIM_AWS_FIXTURE_VERSION_ID: pin.versionId,
           AUTHRIM_AWS_FIXTURE_SHA256: pin.sha256,
           NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
+          ...adminDatabaseEnvironment(config),
           ...(browser
             ? { AUTHRIM_AWS_BROWSER_SP_SECRET_ARN: output('access', 'BrowserSpSecretArn') }
             : {}),
