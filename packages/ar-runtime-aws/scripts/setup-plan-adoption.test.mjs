@@ -18,7 +18,7 @@ const sha = (value) => setupDigest(canonicalSetupJson(value));
 const pairs = (values, key, value) =>
   Object.entries(values).map(([k, v]) => ({ [key]: k, [value]: v }));
 
-async function fixture(t, { withUi = false, admin } = {}) {
+async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'authrim-plan-adoption-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const previousStatePath = join(root, 'previous-state.json');
@@ -53,6 +53,15 @@ async function fixture(t, { withUi = false, admin } = {}) {
     // A plan that selects the destination UI: the upload writes it into the cloud fixture too.
     config.components = { loginUi: false, adminUi: false };
     config.ui = { login: { mode: 'disabled' }, admin: { mode: 'disabled' } };
+  }
+  if (adminConsole) {
+    // The external console, with the Admin API switch when adminConsole is 'api'.
+    config.components = { loginUi: false, adminUi: false };
+    config.ui = {
+      login: { mode: 'disabled' },
+      admin: { mode: 'external', baseUrl: 'https://console.example.test' },
+    };
+    if (adminConsole === 'api') config.adminApi = { enabled: true };
   }
   config.stacks.bootstrap.parameters = {
     OperatorPrincipalArn: config.identities.bootstrap.principalArn,
@@ -185,9 +194,10 @@ async function fixture(t, { withUi = false, admin } = {}) {
     ...descriptor,
     backup: { ...descriptor.backup, parts: [uploads.part0] },
     supplement: uploads.supplement,
-    ...(withUi
+    ...(withUi || adminConsole
       ? { destinationUi: normalizeSetupUi(config.components, config.ui, config.mode) }
       : {}),
+    ...(cloudAdminApi ? { adminApi: cloudAdminApi } : {}),
   };
   const cloudBytes = `${canonicalSetupJson(cloud)}\n`;
   await writeFile(`${previousStatePath}.assets/cloud-fixture.json`, cloudBytes, { mode: 0o600 });
@@ -493,6 +503,28 @@ for (const profile of ['read_only', 'read_write'])
       profile === 'read_write' ? undefined : 'read_write';
     await assert.rejects(adoptExecutionPlan(flipped.options, flipped.dependencies));
   });
+
+test('adoption accepts the Admin API the upload derived and refuses a mismatch', async (t) => {
+  const derived = { profile: 'm0', mode: 'read_only', origin: 'https://console.example.test' };
+  const admin = { profile: 'read_only' };
+  const f = await fixture(t, { admin, adminConsole: 'api', cloudAdminApi: derived });
+  assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+  // The console alone, as before: no adminApi in the cloud fixture.
+  const console = await fixture(t, { admin, adminConsole: 'console' });
+  assert.equal((await adoptExecutionPlan(console.options, console.dependencies)).status, 'adopted');
+  for (const [adminConsole, cloudAdminApi] of [
+    ['api', undefined],
+    ['console', derived],
+    ['api', { ...derived, origin: 'https://other.example.test' }],
+    ['api', { ...derived, mode: 'read_write' }],
+  ]) {
+    const changed = await fixture(t, { admin, adminConsole, cloudAdminApi });
+    await assert.rejects(
+      adoptExecutionPlan(changed.options, changed.dependencies),
+      /adoption_fixture_changed/u
+    );
+  }
+});
 
 test('adoption rejects changed deployment inputs and unreviewed digests before AWS calls', async (t) => {
   for (const [name, edit, error] of [

@@ -5,6 +5,7 @@ import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
+import { executionAdminApi } from './setup-admin-api.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
 import {
   canonicalSetupJson,
@@ -400,10 +401,13 @@ export async function executeAwsSetup(
               output('access', 'BrowserCfnServiceRoleArn')
             )
           : { skipped: true };
-      if (stage === 'access-bind')
-        return browser
-          ? stack(stage, 'access', accessParams(true), 'bootstrap', undefined, 'access')
-          : { skipped: true };
+      if (stage === 'access-bind') {
+        if (!browser) return { skipped: true };
+        // The rehearsal's issuer origin exists from the endpoint stage on: refuse a console on
+        // its host before the next AWS write.
+        executionAdminApi(config, origin());
+        return stack(stage, 'access', accessParams(true), 'bootstrap', undefined, 'access');
+      }
       if (stage === 'prepare')
         return {
           receipt: await (dependencies.prepare ?? prepareExecutionArtifacts)({
