@@ -13,16 +13,25 @@ function eventData(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+/** The event types a tenant runtime records: three or more dotted segments. */
+const TENANT_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,}$/u;
+
 /** One durable local audit event; external fanout and dispatcher options are unsupported. */
 export function createAwsEventRuntimePorts(input: {
   tenantId: string;
   audit: AuditRuntimePorts;
+  /**
+   * The event types accepted. Default: the tenant runtime's (three or more segments). Only a
+   * caller with its own set passes another (the fresh environment's admin Env).
+   */
+  typePattern?: RegExp;
 }): EventRuntimePorts {
+  const typePattern = input.typePattern ?? TENANT_EVENT_TYPE;
   return {
     async publish(payload, options) {
       if (
         payload.tenantId !== input.tenantId ||
-        !/^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){2,}$/u.test(payload.type) ||
+        !typePattern.test(payload.type) ||
         (options && Object.keys(options).length > 0)
       ) {
         throw new Error('aws_event_delivery_unsupported');

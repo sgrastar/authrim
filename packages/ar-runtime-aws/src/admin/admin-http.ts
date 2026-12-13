@@ -2,8 +2,9 @@
  * Admin requests on the AWS runtime: the console's own host, routed to the admin Env.
  *
  * A request is an admin request when its host (from API Gateway's `requestContext.domainName`,
- * the same source the tenant routing uses) is the host of a tenant's `adminApi.origin`. On that
- * host only the AWS Admin API profile and Admin passkey sign-in are served; no tenant route is.
+ * the same source the tenant routing uses) is the host of a tenant's `adminApi.origin`, or, in a
+ * fresh environment (no restored tenant), the platform tenant's console host. On that host only
+ * the AWS Admin API profile and Admin passkey sign-in are served; no tenant route is.
  * Before delegating, this boundary refuses an Origin other than the console's (the shared
  * CORS/CSRF middleware also accepts tenant-configured origins), refuses every Authorization
  * header (M0 is cookie-session only; machine and BFF tokens are not verified on AWS), and drops
@@ -19,8 +20,18 @@ import { isIP } from 'node:net';
 import type { AwsTenantRuntime } from '../http-runtime';
 import type { AwsAdminRuntime } from './admin-env';
 import { sharesAwsAdminHost } from './admin-api-config';
+import { PLATFORM_TENANT_ID } from './admin-setup-state';
 
 type AwsAdminTenant = AwsTenantRuntime & { admin: AwsAdminRuntime };
+
+/**
+ * What an admin request is served for: the tenant id the admin Env runs as and its admin runtime.
+ * A restored tenant with `adminApi`, or a fresh environment's platform tenant (`default`).
+ */
+export interface AwsAdminHost {
+  readonly tenantId: string;
+  readonly admin: AwsAdminRuntime;
+}
 
 /**
  * Anonymous sign-in POSTs (passkey options and verify together) per API Gateway source IP; each
@@ -148,23 +159,66 @@ function trackedExecution() {
   return { execution, pending };
 }
 
+/**
+ * A fresh environment's console host: the only host it serves. Its tenant is the platform tenant,
+ * so an `X-Tenant-Id` other than `default` is refused exactly as another tenant's id is refused
+ * on a restored tenant's console host. The origin must be an HTTPS origin.
+ */
+export function indexAwsPlatformAdminHost(platform: AwsAdminHost): Map<string, AwsAdminHost> {
+  const origin = platform.admin.config.origin;
+  const url = new URL(origin);
+  if (
+    url.protocol !== 'https:' ||
+    url.origin !== origin ||
+    platform.tenantId !== PLATFORM_TENANT_ID
+  ) {
+    throw new Error('aws_tenant_inventory_invalid');
+  }
+  return new Map([[url.host, platform]]);
+}
+
+/**
+ * The same provenance checks as tenant requests: the gateway's host, no other Host header, and
+ * no tenant other than this runtime's.
+ */
+function hasAdminProvenance(raw: Request, tenant: AwsAdminHost): boolean {
+  const url = new URL(raw.url);
+  const host = raw.headers.get('host');
+  const requestedTenant = raw.headers.get('x-tenant-id');
+  return (
+    url.origin === tenant.admin.config.origin &&
+    (host === null || host.toLowerCase() === url.host.toLowerCase()) &&
+    (requestedTenant === null || requestedTenant === tenant.tenantId)
+  );
+}
+
+/**
+ * `GET /health/ready` on a fresh environment's console host (its only host): the admin side's
+ * own readiness, asked on each call. A restored tenant answers readiness on its tenant host.
+ */
+export async function fetchAwsAdminReadiness(
+  raw: Request,
+  tenant: AwsAdminHost
+): Promise<Response> {
+  if (!hasAdminProvenance(raw, tenant)) return refuse('not_found', 404);
+  try {
+    await tenant.admin.assertReady();
+  } catch (error) {
+    logFailure('ready', tenant.tenantId, error);
+    return refuse('temporarily_unavailable', 503);
+  }
+  return Response.json({ status: 'ready' });
+}
+
 /** Serve one request that arrived on `tenant`'s console host. */
 export async function fetchAwsAdminRequest(
   raw: Request,
-  tenant: AwsAdminTenant,
+  tenant: AwsAdminHost,
   sourceIp: string | undefined
 ): Promise<Response> {
   const admin = tenant.admin;
   const url = new URL(raw.url);
-  const host = raw.headers.get('host');
-  const requestedTenant = raw.headers.get('x-tenant-id');
-  // The same provenance checks as tenant requests: the gateway's host, no other Host header,
-  // and no tenant other than this runtime's.
-  if (
-    url.origin !== admin.config.origin ||
-    (host !== null && host.toLowerCase() !== url.host.toLowerCase()) ||
-    (requestedTenant !== null && requestedTenant !== tenant.tenantId)
-  ) {
+  if (!hasAdminProvenance(raw, tenant)) {
     return refuse('not_found', 404);
   }
 

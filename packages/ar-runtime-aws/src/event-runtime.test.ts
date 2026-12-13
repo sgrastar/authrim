@@ -33,6 +33,22 @@ describe('AWS local event delivery', () => {
     );
   });
 
+  it('refuses two-segment types by default and accepts them only with a caller pattern', async () => {
+    const append = vi.fn(async () => undefined);
+    const payload = { type: 'user.logout', tenantId: 'default', data: { userId: 'admin-1' } };
+    await expect(
+      createAwsEventRuntimePorts({ tenantId: 'default', audit: { append } }).publish(payload)
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+    expect(append).not.toHaveBeenCalled();
+    const admin = createAwsEventRuntimePorts({
+      tenantId: 'default',
+      audit: { append },
+      typePattern: /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u,
+    });
+    await expect(admin.publish(payload)).resolves.toMatchObject({ success: true });
+    expect(append).toHaveBeenCalledWith(expect.objectContaining({ action: 'user.logout' }));
+  });
+
   it('rejects cross-tenant events, skipped audits, and failed durable writes', async () => {
     const append = vi.fn(async () => undefined);
     const ports = createAwsEventRuntimePorts({ tenantId: 'tenant-a', audit: { append } });

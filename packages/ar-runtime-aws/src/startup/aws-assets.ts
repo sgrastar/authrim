@@ -7,14 +7,18 @@ import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { normalizeAwsAuthStateConfig } from '../storage/auth-state-config';
-import { assertAwsAdminApiDeployment } from '../admin/admin-api-config';
+import { assertAwsAdminApiDeployment, assertAwsAdminApiSecrets } from '../admin/admin-api-config';
+import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import {
   loadActivatedAwsSamlTenant,
   type LoadActivatedAwsSamlTenantInput,
 } from './load-activated-tenant';
+import { loadAwsFreshEnvironment, type LoadedAwsFreshEnvironment } from './load-fresh-environment';
 import {
   MAX_AWS_STARTUP_MANIFEST_BYTES,
+  parseAwsFreshEnvironmentManifest,
   parseAwsSamlDeploymentManifest,
+  type AwsFreshEnvironmentLocation,
   parseAwsSamlDeploymentSecrets,
   type AwsSamlDeploymentLocation,
   type AwsS3ObjectPin,
@@ -104,7 +108,7 @@ export function createAwsSdkAssetReader(region: string | undefined): AwsAssetRea
 
 async function consumeObject(input: {
   reader: AwsAssetReader;
-  location: AwsSamlDeploymentLocation;
+  location: Pick<AwsSamlDeploymentLocation, 'bucket' | 'bucketOwner'>;
   key: string;
   versionId: string;
   expectedSize?: number;
@@ -172,6 +176,54 @@ async function downloadAsset(
   }
 }
 
+/** The pinned manifest document's text (version, size and SHA-256 checked while reading). */
+async function readPinnedManifest(
+  reader: AwsAssetReader,
+  location: AwsFreshEnvironmentLocation,
+  signal: AbortSignal
+): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  await consumeObject({
+    reader,
+    location,
+    key: location.manifestKey,
+    versionId: location.manifestVersionId,
+    expectedSha256: location.manifestSha256,
+    maxBytes: MAX_AWS_STARTUP_MANIFEST_BYTES,
+    signal,
+    write: async (chunk) => {
+      chunks.push(chunk.slice());
+    },
+  });
+  const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+}
+
+/** The pinned deployment secret version's text. */
+async function readPinnedSecret(
+  reader: AwsAssetReader,
+  location: AwsFreshEnvironmentLocation,
+  signal: AbortSignal
+): Promise<string> {
+  const secret = await reader.getSecret({
+    arn: location.secretArn,
+    versionId: location.secretVersionId,
+    signal,
+  });
+  if (
+    secret.arn !== location.secretArn ||
+    secret.versionId !== location.secretVersionId ||
+    secret.value === undefined
+  )
+    invalid();
+  return secret.value;
+}
+
 /** Download trusted inputs for one issuer; never execute SQL imports during a cold start. */
 export async function loadAwsSamlDeployment(input: {
   location: AwsSamlDeploymentLocation;
@@ -186,26 +238,7 @@ export async function loadAwsSamlDeployment(input: {
   let directory: string | undefined;
   let loaded: Awaited<ReturnType<typeof loadActivatedAwsSamlTenant>> | undefined;
   try {
-    const chunks: Uint8Array[] = [];
-    await consumeObject({
-      reader: input.reader,
-      location,
-      key: location.manifestKey,
-      versionId: location.manifestVersionId,
-      expectedSha256: location.manifestSha256,
-      maxBytes: MAX_AWS_STARTUP_MANIFEST_BYTES,
-      signal,
-      write: async (chunk) => {
-        chunks.push(chunk.slice());
-      },
-    });
-    const bytes = new Uint8Array(chunks.reduce((size, chunk) => size + chunk.byteLength, 0));
-    let offset = 0;
-    for (const chunk of chunks) {
-      bytes.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    const raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const raw = await readPinnedManifest(input.reader, location, signal);
     const manifest = parseAwsSamlDeploymentManifest(raw);
     normalizeAwsAuthStateConfig(manifest.authState, {
       accountId: location.bucketOwner,
@@ -217,18 +250,10 @@ export async function loadAwsSamlDeployment(input: {
       manifest.evidence.issuer !== location.issuerOrigin
     )
       invalid();
-    const secret = await input.reader.getSecret({
-      arn: location.secretArn,
-      versionId: location.secretVersionId,
-      signal,
-    });
-    if (
-      secret.arn !== location.secretArn ||
-      secret.versionId !== location.secretVersionId ||
-      secret.value === undefined
-    )
-      invalid();
-    const config = parseAwsSamlDeploymentSecrets(secret.value, manifest.evidence.tenantId);
+    const config = parseAwsSamlDeploymentSecrets(
+      await readPinnedSecret(input.reader, location, signal),
+      manifest.evidence.tenantId
+    );
     if (
       (manifest.replicationWriter === undefined) !==
       (config.replicationWriterSecret === undefined)
@@ -299,5 +324,82 @@ export async function loadAwsSamlDeployment(input: {
     throw new Error('aws_deployment_load_failed');
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+function databaseUser(url: string | undefined): string | undefined {
+  try {
+    return url === undefined ? undefined : decodeURIComponent(new URL(url).username);
+  } catch {
+    return undefined;
+  }
+}
+
+function databaseTarget(url: string): string {
+  const parsed = new URL(url);
+  return JSON.stringify([parsed.hostname, parsed.port, parsed.pathname]);
+}
+
+/**
+ * Download and check a fresh environment's inputs (no backup, nothing restored), then build its
+ * console-only runtime. The secret has the same shape a restored tenant's has, for the platform
+ * tenant `default`; of its URLs only the Admin runtime role's, the Core and PII readers' and the
+ * state database's are handed on. There is no issuer, so the console-host rule of
+ * assertAwsAdminApiDeployment has nothing to compare with: only its secret half applies.
+ */
+export async function loadAwsFreshEnvironmentDeployment(input: {
+  location: AwsFreshEnvironmentLocation;
+  reader: AwsAssetReader;
+  /** Test seam; production always uses the fresh-environment loader. */
+  loadEnvironment?: typeof loadAwsFreshEnvironment;
+}): Promise<LoadedAwsFreshEnvironment> {
+  const location = structuredClone(input.location);
+  const signal = AbortSignal.timeout(25_000);
+  try {
+    const raw = await readPinnedManifest(input.reader, location, signal);
+    const manifest = parseAwsFreshEnvironmentManifest(raw);
+    if (raw !== canonicalRestoreJson(manifest)) invalid();
+    const config = parseAwsSamlDeploymentSecrets(
+      await readPinnedSecret(input.reader, location, signal),
+      PLATFORM_TENANT_ID
+    );
+    // Nothing is replicated from a fresh environment.
+    if (config.replicationWriterSecret !== undefined) invalid();
+    assertAwsAdminApiSecrets(config);
+    const adminDatabaseUrl = config.adminDatabaseUrl as string;
+    const adminCoreDatabaseUrl = config.adminCoreDatabaseUrl as string;
+    const adminPiiDatabaseUrl = config.adminPiiDatabaseUrl as string;
+    // The restricted runtime role is never an owner, and the four served connections are four
+    // different databases (a reader URL naming the Admin database would be refused here).
+    const owners = [
+      config.adminDatabaseOwnerUrl,
+      config.coreDatabaseUrl,
+      config.piiDatabaseUrl,
+      config.stateDatabaseUrl,
+    ].map(databaseUser);
+    const runtimeUser = databaseUser(adminDatabaseUrl);
+    if (!runtimeUser || owners.includes(runtimeUser)) invalid();
+    const targets = [
+      adminDatabaseUrl,
+      adminCoreDatabaseUrl,
+      adminPiiDatabaseUrl,
+      config.stateDatabaseUrl,
+    ].map(databaseTarget);
+    if (new Set(targets).size !== targets.length) invalid();
+    signal.throwIfAborted();
+    return await (input.loadEnvironment ?? loadAwsFreshEnvironment)({
+      environmentName: manifest.environmentName,
+      adminApi: {
+        config: manifest.adminApi,
+        adminDatabaseUrl,
+        adminCoreDatabaseUrl,
+        adminPiiDatabaseUrl,
+        loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
+      },
+      state: { connectionString: config.stateDatabaseUrl },
+      lookupReadKeys: config.lookupReadKeys,
+    });
+  } catch {
+    throw new Error('aws_deployment_load_failed');
   }
 }
