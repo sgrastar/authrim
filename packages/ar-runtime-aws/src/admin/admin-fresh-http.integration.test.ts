@@ -6,7 +6,9 @@
 // signs out.
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
+import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
@@ -260,6 +262,27 @@ describe('fresh environment: the console host alone, through the real entry poin
       expect(JSON.stringify(response.body)).not.toMatch(/stack|postgres|sqlite|aws_/iu);
     }
     expect(answered).toEqual(expected);
+    expect(session.body.environment_banner).toBeNull();
+
+    // A saved environment banner (what the Settings API stores in the Admin database's canonical
+    // settings documents) is read by the next request, by the settings view and by the session
+    // (the shared runtime reader), through the admin Env's SETTINGS binding.
+    const banner = {
+      'environment_banner.enabled': true,
+      'environment_banner.text': 'Staging on AWS',
+    };
+    await new DatabaseSettingsCanonicalStore(adapters['postgresql://runtime@db/admin']).create(
+      'environment-banner',
+      { type: 'platform' },
+      { data: banner, version: generateVersion(banner) }
+    );
+    const view = await send('/api/admin/platform/settings/environment-banner', { cookie });
+    expect(view.status).toBe(200);
+    expect(view.body.values).toMatchObject(banner);
+    expect((await send('/api/admin/me/session', { cookie })).body.environment_banner).toEqual({
+      text: 'Staging on AWS',
+      text_localizations: {},
+    });
     // Another tenant's id is refused on the platform console host.
     expect(await send('/api/admin/users', { cookie, tenant: 'tenant-a' })).toMatchObject({
       status: 404,

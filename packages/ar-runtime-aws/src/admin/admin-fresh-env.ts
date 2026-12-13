@@ -8,8 +8,11 @@
  * - `DEFAULT_TENANT_ID`: the platform tenant `default` (the row the Core baseline seeds).
  * - `ISSUER_URL`, `UI_URL`: absent. There is no tenant issuer or login UI: the WebAuthn origin
  *   check then allows the console's origin (`ADMIN_UI_URL`) alone.
- * - `SETTINGS`, `AUTHRIM_CONFIG`: a reader with no keys (no snapshot exists), so every setting
- *   takes its code default, the secure option.
+ * - `SETTINGS`: the Admin database's canonical settings documents (`settings_documents`), read
+ *   through the restricted Admin runtime connection on every call (admin-settings-store.ts). A
+ *   setting with no saved document takes its code default, the secure option; nothing can be
+ *   written through the binding.
+ * - `AUTHRIM_CONFIG`: a reader with no keys (no snapshot of the older store exists).
  * - `AUTH_RUNTIME_PORTS`: real PostgreSQL ports over the state database (rate limits, sessions,
  *   replay guard), as the restored tenant's are. Its presence also keeps the shared rate limiter
  *   on the AWS path, which trusts only the gateway's source IP.
@@ -32,6 +35,7 @@ import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
 import type { RateLimitStore } from '../storage/state-ports';
 import type { AwsAdminApiConfig } from './admin-api-config';
+import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
   composeAwsAdminEnv,
   createLazyAwsAdminRuntime,
@@ -54,7 +58,7 @@ export const AWS_FRESH_ADMIN_BASE_KEYS = [
   'AUDIT_RUNTIME_PORTS',
 ] as const;
 
-/** No settings snapshot exists in a fresh environment: every key is absent. */
+/** No snapshot of the older configuration store exists in a fresh environment. */
 const NO_KEYS = Object.freeze({
   get: async (_key: string): Promise<string | null> => null,
 });
@@ -81,7 +85,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     AUTHRIM_ENVIRONMENT_NAME: input.environmentName,
     LOGIN_UI_ENABLED: 'false',
     ENABLE_LOGIN_RUNTIME_FLOW: 'false',
-    SETTINGS: NO_KEYS,
+    SETTINGS: createAwsAdminSettingsStore(input.databases.admin),
     AUTHRIM_CONFIG: NO_KEYS,
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
