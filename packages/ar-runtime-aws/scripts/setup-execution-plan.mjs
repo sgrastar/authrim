@@ -198,6 +198,15 @@ export function normalizeExecutionConfig(input) {
   // The signing-key roles stack exists exactly when the signing-key store is selected.
   if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_ROLES_STACK] !== undefined))
     fail();
+  // A reused stack is checked against its recorded parameters only, so it could not be told to
+  // add the KMS endpoint or the job's KMS permission: with the store, these stacks are created.
+  if (
+    signingKeyStore !== undefined &&
+    ['bootstrap', 'foundation', 'database'].some(
+      (name) => input.stacks[name]?.disposition !== 'create'
+    )
+  )
+    fail();
   // A new environment has no browser access stack (nothing to sign in to).
   if (fresh && input.stacks.access !== undefined) fail();
   const names = [];

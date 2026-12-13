@@ -73,6 +73,16 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
   // A Map keeps insertion order: re-inserting on use makes its first key the least recently used.
   const cache = new Map<string, CacheEntry>();
   const loading = new Map<string, Promise<LoadedKeyManagerState | null>>();
+  // The newest state accepted per tenant, kept apart from the opened-state cache so a failed
+  // read, a vanished row or a cache eviction cannot lower it. Small entries, a wider bound.
+  const floors = new Map<string, { revision: number; digest: string }>();
+  const maxFloors = maxTenants * 64;
+
+  function acceptFloor(tenantId: string, revision: number, digest: string): void {
+    floors.delete(tenantId);
+    floors.set(tenantId, { revision, digest });
+    while (floors.size > maxFloors) floors.delete(floors.keys().next().value as string);
+  }
 
   function remember(tenantId: string, entry: CacheEntry): void {
     cache.delete(tenantId);
@@ -87,8 +97,11 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
     const cached = cache.get(tenantId);
     try {
       const row = await storeFor(tenantId).read(tenantId);
+      const floor = floors.get(tenantId);
       if (!row) {
         cache.delete(tenantId);
+        // Key state is never removed once written: a row that vanished is a regression too.
+        if (floor) throw new KeyStateRegressionError();
         return null;
       }
       const envelope = parseKeyManagerStateEnvelope(row.envelope);
@@ -102,9 +115,9 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
       // Revisions only grow. An older row, or other content at the accepted revision, is a
       // replay: refuse it and keep the accepted revision so later reads refuse it too.
       if (
-        cached &&
-        (envelope.revision < cached.revision ||
-          (envelope.revision === cached.revision && envelope.digest !== cached.digest))
+        floor &&
+        (envelope.revision < floor.revision ||
+          (envelope.revision === floor.revision && envelope.digest !== floor.digest))
       )
         throw new KeyStateRegressionError();
       const opened = await openKeyManagerState({
@@ -117,6 +130,7 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
         revision: String(opened.revision),
         digest: opened.digest,
       };
+      acceptFloor(tenantId, opened.revision, opened.digest);
       remember(tenantId, {
         state,
         revision: opened.revision,
@@ -126,9 +140,9 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
       });
       return state;
     } catch (error) {
-      // Keep the accepted entry (already past its TTL, so it is never served) as the floor for
-      // the next read; a process restart is what accepts a deliberately restored older state.
-      if (!(error instanceof KeyStateRegressionError)) cache.delete(tenantId);
+      // Nothing is served after a failed read. The floor stays; a process restart is what
+      // accepts a deliberately restored older state.
+      cache.delete(tenantId);
       throw error;
     }
   }

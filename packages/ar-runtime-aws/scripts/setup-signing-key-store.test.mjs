@@ -115,6 +115,24 @@ test('signingKeyStore {} normalises into the plan and selects the stack and job 
   assert.throws(() => normalizeExecutionConfig({ ...config, stacks }), {
     code: 'aws_setup_config_invalid',
   });
+  // A reused foundation could lack the KMS endpoint without the reuse check noticing.
+  assert.throws(
+    () =>
+      normalizeExecutionConfig({
+        ...config,
+        stacks: {
+          ...config.stacks,
+          foundation: {
+            ...config.stacks.foundation,
+            disposition: 'reuse',
+            stackId:
+              'arn:aws:cloudformation:ap-northeast-1:123456789012:stack/fresh-test-foundation/1',
+            templateSha256: 'a'.repeat(64),
+          },
+        },
+      }),
+    { code: 'aws_setup_config_invalid' }
+  );
   const withoutStore = { ...config };
   delete withoutStore.signingKeyStore;
   assert.throws(() => normalizeExecutionConfig(withoutStore), {
@@ -350,7 +368,6 @@ test('the signing-key roles stack grants the database service role the key and a
       Action: [
         'kms:DescribeKey',
         'kms:GetKeyPolicy',
-        'kms:PutKeyPolicy',
         'kms:EnableKeyRotation',
         'kms:GetKeyRotationStatus',
         'kms:ListResourceTags',

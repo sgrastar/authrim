@@ -146,6 +146,41 @@ describe('createAwsKeyRuntimePorts', () => {
     expect(dataKeys.unwraps()).toBe(1);
   });
 
+  it('keeps refusing an older state after a failed read, a vanished row or an eviction', async () => {
+    const dataKeys = memoryDataKeys();
+    const old = await row(dataKeys, 't1', initial);
+    const current = await row(dataKeys, 't1', rotated);
+    const rows = new Map<string, StoredKeyState>([['t1', current]]);
+    const store = storeOf(rows);
+    const time = clock();
+    const ports = createAwsKeyRuntimePorts({
+      store,
+      dataKeys,
+      cacheTtlMs: 30_000,
+      maxCachedTenants: 1,
+      now: time.now,
+    });
+    const read = () => ports.getSigningKey({ tenantId: 't1', algorithm: 'RS256' });
+    await read();
+    // A row that disagrees with its envelope fails the read and empties the cache.
+    rows.set('t1', { envelope: current.envelope, revision: 7 });
+    time.advance(30_000);
+    await expect(read()).rejects.toThrow();
+    rows.set('t1', old);
+    await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
+    // The row vanishes.
+    rows.delete('t1');
+    await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
+    // Another tenant evicts t1 from the opened-state cache.
+    rows.set('t2', await row(dataKeys, 't2', initial));
+    await ports.getSigningKey({ tenantId: 't2', algorithm: 'RS256' });
+    rows.set('t1', old);
+    await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
+    // The accepted state itself is still served.
+    rows.set('t1', current);
+    await expect(read()).resolves.toMatchObject({ revision: '2' });
+  });
+
   it('opens again an envelope whose bytes changed under the same revision and digest', async () => {
     const dataKeys = memoryDataKeys();
     const good = await row(dataKeys, 't1', initial);

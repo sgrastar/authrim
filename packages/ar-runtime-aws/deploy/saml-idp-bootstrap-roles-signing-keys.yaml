@@ -54,9 +54,10 @@ Resources:
                 aws:RequestTag/authrim:stack: !Ref DbBootstrapStackName
               ForAllValues:StringEquals:
                 aws:TagKeys: ['authrim:stack']
-          # CreateKey with Tags also needs TagResource. To confirm on a real deployment: whether a
-          # tighter scope (the new key only) is possible; this one can also add the same tag to
-          # another key of the account, which would then fall under the statement below.
+          # CreateKey with Tags also needs TagResource, which cannot be limited to the new key: this
+          # role can put the same tag on another key of the account. So the statement below must
+          # stay harmless on such a key: no kms:PutKeyPolicy (the policy is set by CreateKey and a
+          # later policy change is an administrator's), no deletion, no cryptographic operation.
           - Sid: TagSigningKeyStateKeyAtCreation
             Effect: Allow
             Action: kms:TagResource
@@ -70,7 +71,7 @@ Resources:
             Effect: Allow
             # prettier-ignore
             Action:
-              [kms:DescribeKey, kms:GetKeyPolicy, kms:PutKeyPolicy, kms:EnableKeyRotation,
+              [kms:DescribeKey, kms:GetKeyPolicy, kms:EnableKeyRotation,
                kms:GetKeyRotationStatus, kms:ListResourceTags, kms:UpdateKeyDescription,
                kms:CreateAlias, kms:UpdateAlias, kms:DeleteAlias]
             Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
