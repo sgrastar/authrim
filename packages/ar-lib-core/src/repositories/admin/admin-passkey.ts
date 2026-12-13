@@ -75,11 +75,77 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       onlyIfFirst?: boolean;
     } = {}
   ): Promise<AdminPasskey> {
-    const id = generateId();
-    const now = getCurrentTimestamp();
+    const passkey = this.newPasskeyEntity(input);
+    const { sql, params } = this.insertPasskeyStatement(passkey, {
+      onlyIfFirst: options.onlyIfFirst === true,
+    });
+    const result = await this.adapter.execute(sql, params);
+    if (result.rowsAffected === 0) {
+      if (options.onlyIfFirst && (await this.getPasskeysByUser(input.admin_user_id)).length > 0) {
+        throw new AdminPasskeyNotFirstError();
+      }
+      throw new Error('Credential is registered as an admin second factor');
+    }
 
-    const passkey: AdminPasskeyEntity = {
-      id,
+    return this.entityToPasskey(passkey);
+  }
+
+  /**
+   * Consume a pending setup token and register the admin's first sign-in passkey in one atomic
+   * batch. Returns `null`, leaving no credential behind, when the token is not pending, has
+   * expired, belongs to another admin or was consumed meanwhile, or when the admin already has an
+   * active passkey or the credential is a step-up second factor.
+   *
+   * The token update is first and is a compare-and-set (`status = 'pending'`, unexpired). Every
+   * statement also carries `expectedRowsAffected: 1`, which rolls the transaction back on
+   * PostgreSQL. D1 cannot abort a batch part-way (it verifies rows affected only after the
+   * commit), so the later statements are themselves conditional: the credential is inserted only
+   * while the token row is in the state this request just wrote and the admin has no active
+   * passkey yet, and the admin row is updated only if this request's credential row exists. A
+   * request that loses the race therefore writes nothing on either adapter.
+   */
+  async createFirstPasskeyConsumingSetupToken(
+    input: AdminPasskeyCreateInput,
+    token: { id: string; usedAt: number; usedIp: string | null }
+  ): Promise<AdminPasskey | null> {
+    const passkey = this.newPasskeyEntity(input);
+    const insert = this.insertPasskeyStatement(passkey, {
+      onlyIfFirst: true,
+      consumedSetupToken: { id: token.id, usedAt: token.usedAt },
+    });
+    try {
+      await this.adapter.batch(
+        [
+          {
+            sql: `UPDATE admin_setup_tokens SET status = 'used', used_at = ?, used_ip = ?
+                   WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?`,
+            params: [token.usedAt, token.usedIp, token.id, passkey.admin_user_id, token.usedAt],
+            expectedRowsAffected: 1,
+          },
+          { ...insert, expectedRowsAffected: 1 },
+          {
+            sql: `UPDATE admin_users SET passkey_setup_completed = 1, updated_at = ?
+                   WHERE id = ?
+                     AND EXISTS (SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ?)`,
+            params: [token.usedAt, passkey.admin_user_id, passkey.id, passkey.admin_user_id],
+            expectedRowsAffected: 1,
+          },
+        ],
+        { retry: false }
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === 'database_batch_rows_affected_mismatch') {
+        return null;
+      }
+      throw error;
+    }
+    return this.entityToPasskey(passkey);
+  }
+
+  private newPasskeyEntity(input: AdminPasskeyCreateInput): AdminPasskeyEntity {
+    const now = getCurrentTimestamp();
+    return {
+      id: generateId(),
       admin_user_id: input.admin_user_id,
       credential_id: input.credential_id,
       public_key: input.public_key,
@@ -92,7 +158,13 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       updated_at: now,
       last_used_at: null,
     };
+  }
 
+  private insertPasskeyStatement(
+    passkey: AdminPasskeyEntity,
+    options: { onlyIfFirst: boolean; consumedSetupToken?: { id: string; usedAt: number } }
+  ): { sql: string; params: unknown[] } {
+    const consumed = options.consumedSetupToken;
     // A credential registered as a step-up second factor never becomes a sign-in passkey.
     const sql = `
       INSERT INTO admin_credentials (
@@ -111,33 +183,29 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
            AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
       )
       ${options.onlyIfFirst ? "AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active')" : ''}
+      ${consumed ? "AND EXISTS (SELECT 1 FROM admin_setup_tokens WHERE id = ? AND admin_user_id = ? AND status = 'used' AND used_at = ?)" : ''}
     `;
-
-    const result = await this.adapter.execute(sql, [
-      passkey.id,
-      passkey.admin_user_id,
-      passkey.admin_user_id,
-      passkey.credential_id,
-      passkey.public_key,
-      passkey.counter,
-      passkey.device_name,
-      passkey.transports_json,
-      passkey.attestation_type,
-      passkey.aaguid,
-      passkey.created_at,
-      passkey.updated_at,
-      passkey.last_used_at,
-      passkey.credential_id,
-      ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
-    ]);
-    if (result.rowsAffected === 0) {
-      if (options.onlyIfFirst && (await this.getPasskeysByUser(input.admin_user_id)).length > 0) {
-        throw new AdminPasskeyNotFirstError();
-      }
-      throw new Error('Credential is registered as an admin second factor');
-    }
-
-    return this.entityToPasskey(passkey);
+    return {
+      sql,
+      params: [
+        passkey.id,
+        passkey.admin_user_id,
+        passkey.admin_user_id,
+        passkey.credential_id,
+        passkey.public_key,
+        passkey.counter,
+        passkey.device_name,
+        passkey.transports_json,
+        passkey.attestation_type,
+        passkey.aaguid,
+        passkey.created_at,
+        passkey.updated_at,
+        passkey.last_used_at,
+        passkey.credential_id,
+        ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
+        ...(consumed ? [consumed.id, passkey.admin_user_id, consumed.usedAt] : []),
+      ],
+    };
   }
 
   /**

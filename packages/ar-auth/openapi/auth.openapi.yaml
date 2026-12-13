@@ -3085,8 +3085,9 @@ paths:
       operationId: postApiAdminSetupTokenPasskeyComplete
       summary: Complete Admin UI setup passkey registration.
       description:
-        Verifies the setup-token passkey registration response, stores the admin passkey, and
-        marks the setup token as used.
+        Verifies the setup-token passkey registration response, then consumes the setup token and
+        stores the admin's first passkey in one atomic step. A token that was consumed, revoked
+        or expired meanwhile answers 401 invalid_token and stores no passkey.
       responses:
         '200':
           $ref: '#/components/responses/AdminPasskeyVerify'

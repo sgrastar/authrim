@@ -15,6 +15,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   },
   AdminPasskeyRepository: class {
     createPasskey = fx.passkeys.createPasskey;
+    createFirstPasskeyConsumingSetupToken = fx.passkeys.createFirstPasskeyConsumingSetupToken;
     findByCredentialId = fx.passkeys.findByCredentialId;
     updateCounter = fx.passkeys.updateCounter;
   },
@@ -221,7 +222,7 @@ describe('setup passkey completion', () => {
       body: { error: 'verification_failed', error_description: description },
     });
     expect(kv.delete).toHaveBeenCalledWith('admin_setup:challenge:ch-1');
-    expect(fx.passkeys.createPasskey).not.toHaveBeenCalled();
+    expect(fx.passkeys.createFirstPasskeyConsumingSetupToken).not.toHaveBeenCalled();
   });
 
   it('fails when credential data is missing', async () => {
@@ -250,7 +251,8 @@ describe('setup passkey completion', () => {
       expectedRPID: 'admin.example.com',
       requireUserVerification: true,
     });
-    expect(fx.passkeys.createPasskey).toHaveBeenCalledWith({
+    const [input, consumed] = fx.passkeys.createFirstPasskeyConsumingSetupToken.mock.calls[0];
+    expect(input).toEqual({
       admin_user_id: 'admin-1',
       credential_id: 'ab-_cd',
       public_key: base64([7, 8]),
@@ -259,16 +261,10 @@ describe('setup passkey completion', () => {
       aaguid: 'aa-1',
       device_name: 'Admin UI Setup Passkey',
     });
-    const [usedSql, usedParams] = fx.adapter.execute.mock.calls[0];
-    expect(usedSql).toContain('UPDATE admin_setup_tokens');
-    expect([usedParams![0], usedParams![2], usedParams![3]]).toEqual([
-      'used',
-      '198.51.100.3',
-      'setup-1',
-    ]);
-    const [doneSql, doneParams] = fx.adapter.execute.mock.calls[1];
-    expect(doneSql).toContain('passkey_setup_completed = 1');
-    expect(doneParams![1]).toBe('admin-1');
+    expect(consumed).toMatchObject({ id: 'setup-1', usedIp: '198.51.100.3' });
+    expect(typeof consumed.usedAt).toBe('number');
+    expect(fx.passkeys.createPasskey).not.toHaveBeenCalled();
+    expect(fx.adapter.execute).not.toHaveBeenCalled();
     expect(kv.delete).toHaveBeenCalledWith('admin_setup:challenge:ch-1');
   });
 
@@ -285,13 +281,14 @@ describe('setup passkey completion', () => {
       'cf-connecting-ip': '203.0.113.1',
     });
     expect(result.body).toMatchObject({ user: { name: null } });
-    expect(fx.passkeys.createPasskey.mock.calls[0][0]).toMatchObject({
+    const [input, consumed] = fx.passkeys.createFirstPasskeyConsumingSetupToken.mock.calls[0];
+    expect(input).toMatchObject({
       credential_id: '-_8',
       counter: 0,
       transports: [],
       aaguid: undefined,
     });
-    expect(fx.adapter.execute.mock.calls[0][1]![2]).toBe('203.0.113.1');
+    expect(consumed.usedIp).toBe('203.0.113.1');
   });
 
   it('keeps a non-base64 string credential id and records no IP', async () => {
@@ -300,12 +297,23 @@ describe('setup passkey completion', () => {
       registrationInfo: { credential: { id: 'already_url-safe', publicKey: new Uint8Array([1]) } },
     });
     await complete();
-    expect(fx.passkeys.createPasskey.mock.calls[0][0].credential_id).toBe('already_url-safe');
-    expect(fx.adapter.execute.mock.calls[0][1]![2]).toBeNull();
+    const [input, consumed] = fx.passkeys.createFirstPasskeyConsumingSetupToken.mock.calls[0];
+    expect(input.credential_id).toBe('already_url-safe');
+    expect(consumed.usedIp).toBeNull();
+  });
+
+  it('answers invalid_token and burns the challenge when the token was consumed meanwhile', async () => {
+    fx.passkeys.createFirstPasskeyConsumingSetupToken.mockResolvedValueOnce(null);
+    expect(await complete()).toMatchObject({
+      status: 401,
+      body: { error: 'invalid_token', error_description: 'Invalid or expired token' },
+    });
+    expect(kv.delete).toHaveBeenCalledWith('admin_setup:challenge:ch-1');
+    expect(fx.users.findById).not.toHaveBeenCalled();
   });
 
   it('hides unexpected storage failures', async () => {
-    fx.passkeys.createPasskey.mockRejectedValue(new Error('db'));
+    fx.passkeys.createFirstPasskeyConsumingSetupToken.mockRejectedValue(new Error('db'));
     expect(await complete()).toMatchObject({
       status: 500,
       body: { error: 'server_error', error_description: 'Registration failed' },

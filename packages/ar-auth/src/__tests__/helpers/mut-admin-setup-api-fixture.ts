@@ -15,6 +15,12 @@ export function createSetupApiFixture() {
   };
   const passkeys = {
     createPasskey: vi.fn(async (_input: Record<string, unknown>) => ({})),
+    createFirstPasskeyConsumingSetupToken: vi.fn(
+      async (
+        _input: Record<string, unknown>,
+        _token: { id: string; usedAt: number; usedIp: string | null }
+      ): Promise<unknown> => ({})
+    ),
     getPasskeysByUser: vi.fn(async (_id: string): Promise<unknown[]> => []),
     findByCredentialId: vi.fn(async (_id: string): Promise<Record<string, unknown> | null> => null),
     updateCounter: vi.fn(async (_id: string, _counter: number) => {}),
