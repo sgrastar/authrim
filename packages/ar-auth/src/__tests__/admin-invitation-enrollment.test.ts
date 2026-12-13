@@ -13,6 +13,8 @@ const { adapter, enrollments, webauthn } = vi.hoisted(() => ({
     query: vi.fn(async (): Promise<unknown[]> => []),
     execute: vi.fn(),
     batch: vi.fn<(statements: Array<{ sql: string; params?: unknown[] }>) => Promise<unknown[]>>(),
+    // The log store picks its database-clock SQL by engine (log-iceberg-lease.ts).
+    getType: () => 'd1',
   },
   enrollments: new Map<string, { phase: string; state_json: string; expires_at: number }>(),
   webauthn: {
