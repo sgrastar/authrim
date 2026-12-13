@@ -19,6 +19,7 @@ import {
   runLogIcebergHotOnlyTenantPurge,
   runLogIcebergHotOnlyTenantPurgeReverification,
 } from '../log-iceberg-hot-only-deletion';
+import { createLogIcebergWritePort } from '../log-iceberg-runtime';
 import { TenantBackupMutationDeferredError } from '../tenant-portability/covered-mutation';
 import { logProducerFixture } from './log-iceberg-producer-fixture';
 
@@ -705,5 +706,38 @@ describe('hot-only re-verification of completed write fences', () => {
     await expect(reverifyLogIcebergHotOnlySubjectErasures(local.config, ports)).rejects.toThrow(
       'log_iceberg_hot_only_required'
     );
+  });
+});
+
+describe('hot-only sign-in attempt reservation fence', () => {
+  it('creates no reservation for a tenant with a purge request, and keeps the others', async () => {
+    const f = await fixture();
+    const admin = f.env.DB_ADMIN as never;
+    const writer = createLogIcebergWritePort(f.env, f.config);
+    const reservation = (tenantId: string, digit: string) => ({
+      tenantId,
+      eventId: `sia:v1:${digit.repeat(64)}`,
+      failedAt: Math.floor(f.now / 1000),
+      logicalHmac: 'c'.repeat(64),
+    });
+    const stored = () =>
+      f.db
+        .prepare(
+          "SELECT tenant_id FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' ORDER BY tenant_id"
+        )
+        .all();
+    await requestLogIcebergHotOnlyTenantPurge(f.config, admin, 'tenant-a');
+    await expect(writer.reserveSignInAttempt(reservation('tenant-a', 'a'))).rejects.toThrow(
+      'log_sign_in_attempt_tenant_purged'
+    );
+    const kept = reservation('tenant-b', 'b');
+    await expect(writer.reserveSignInAttempt(kept)).resolves.toEqual({
+      failedAt: kept.failedAt,
+    });
+    // Idempotent for the unfenced tenant.
+    await expect(writer.reserveSignInAttempt(kept)).resolves.toEqual({
+      failedAt: kept.failedAt,
+    });
+    expect(stored()).toEqual([{ tenant_id: 'tenant-b' }]);
   });
 });
