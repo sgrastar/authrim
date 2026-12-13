@@ -13,9 +13,10 @@
  * - `AUTH_RUNTIME_PORTS`: real PostgreSQL ports over the state database (rate limits, sessions,
  *   replay guard), as the restored tenant's are. Its presence also keeps the shared rate limiter
  *   on the AWS path, which trusts only the gateway's source IP.
- * - `AUDIT_RUNTIME_PORTS`, `EVENT_RUNTIME_PORTS`: the durable PostgreSQL audit writer on the state
- *   database for the platform tenant, and events recorded through it, as for a restored tenant,
- *   except that two-segment event types (admin sign-out's `user.logout`) are accepted too.
+ * - `AUDIT_RUNTIME_PORTS`: the durable PostgreSQL audit writer on the state database for the
+ *   platform tenant. `EVENT_RUNTIME_PORTS` (events recorded through it, two-segment types such as
+ *   admin sign-out's `user.logout` accepted) is composed by composeAwsAdminEnv, as for a restored
+ *   tenant's admin Env.
  * - `RUNTIME_DATA_PORTS`: account routing over the admin readers (bound as `DB` / `DB_PII`, the
  *   platform tenant's Cloudflare binding names) with no Lookup rows: a fresh environment has no
  *   accounts, so directory lists are empty and every single-account route answers "not found".
@@ -29,7 +30,6 @@ import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-p
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
-import { createAwsEventRuntimePorts } from '../event-runtime';
 import type { RateLimitStore } from '../storage/state-ports';
 import type { AwsAdminApiConfig } from './admin-api-config';
 import {
@@ -52,14 +52,7 @@ export const AWS_FRESH_ADMIN_BASE_KEYS = [
   'AUTHRIM_CONFIG',
   'AUTH_RUNTIME_PORTS',
   'AUDIT_RUNTIME_PORTS',
-  'EVENT_RUNTIME_PORTS',
 ] as const;
-
-/**
- * Admin sign-out publishes `user.logout` (two segments) besides `session.user.destroyed`; the
- * tenant runtime's pattern (three or more) would refuse it and fail the sign-out.
- */
-const ADMIN_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u;
 
 /** No settings snapshot exists in a fresh environment: every key is absent. */
 const NO_KEYS = Object.freeze({
@@ -92,11 +85,6 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     AUTHRIM_CONFIG: NO_KEYS,
     AUTH_RUNTIME_PORTS: input.auth,
     AUDIT_RUNTIME_PORTS: input.audit,
-    EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({
-      tenantId: PLATFORM_TENANT_ID,
-      audit: input.audit,
-      typePattern: ADMIN_EVENT_TYPE,
-    }),
   } satisfies Record<(typeof AWS_FRESH_ADMIN_BASE_KEYS)[number], unknown>;
   return composeAwsAdminEnv(base, {
     tenantId: PLATFORM_TENANT_ID,
@@ -119,6 +107,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     ]),
     state: input.state,
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+    audit: input.audit,
   });
 }
 

@@ -7,9 +7,11 @@
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-ports';
 import { createNoRolloutControlReadPort } from '../control/local-control-port';
 import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-runtime';
+import { createAwsEventRuntimePorts } from '../event-runtime';
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
@@ -38,7 +40,16 @@ export const AWS_ADMIN_ENV_KEYS = [
   'LOGGING_CURSOR_HMAC_SECRET',
   'RUNTIME_DATA_PORTS',
   'CONTROL',
+  // The admin side's own event port (ADMIN_EVENT_TYPE), over the same audit writer.
+  'EVENT_RUNTIME_PORTS',
 ] as const;
+
+/**
+ * The event types an admin Env accepts: two or more segments. Admin sign-out publishes
+ * `user.logout` besides `session.user.destroyed`; the tenant runtime's pattern (three or more)
+ * would refuse it and fail the sign-out with 503.
+ */
+export const ADMIN_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u;
 
 /**
  * Left out of the admin Env even if the tenant Env ever carried them: the PII database binding
@@ -115,6 +126,8 @@ export interface ComposeAwsAdminEnvInput {
   dataPorts: RuntimeDataPorts;
   state: AwsAdminChallengeKeyStore;
   loggingCursorHmacSecret: string;
+  /** The durable audit writer of `tenantId`; the admin event port records through it. */
+  audit: AuditRuntimePorts;
 }
 
 /**
@@ -128,6 +141,7 @@ export function composeAwsAdminEnv(
 ): Env {
   const config = normalizeAwsAdminApiConfig(input.config);
   const mode = ADMIN_API_MODES[config.mode];
+  if (typeof input.audit?.append !== 'function') throw new Error('aws_admin_env_audit_missing');
   const env: Record<string, unknown> = { ...base };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
   Object.assign(env, {
@@ -154,6 +168,12 @@ export function composeAwsAdminEnv(
     RUNTIME_DATA_PORTS: input.dataPorts,
     // No Control database: answers "no rollout", which it only builds for a read-only Admin API.
     CONTROL: createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
+    // Never the base's: a restored tenant's event port takes three-segment types only.
+    EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({
+      tenantId: input.tenantId,
+      audit: input.audit,
+      typePattern: ADMIN_EVENT_TYPE,
+    }),
   } satisfies Record<(typeof AWS_ADMIN_ENV_KEYS)[number], unknown>);
   if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
     delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
@@ -175,6 +195,8 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
     dataPorts: createAwsRuntimeDataPorts([adminInventory(input.inventory, input.databases)]),
     state: input.state,
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+    // The tenant's own audit writer (bootstrap.ts sets it on the tenant Env), for this tenant.
+    audit: input.tenantEnv.AUDIT_RUNTIME_PORTS as AuditRuntimePorts,
   });
 }
 

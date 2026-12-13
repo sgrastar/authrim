@@ -45,6 +45,9 @@ function tenantEnv(): Env {
     ENVIRONMENT: 'production',
     RUNTIME_DATA_PORTS: { marker: 'tenant-data' },
     AUTH_RUNTIME_PORTS: { marker: 'auth' },
+    // The tenant's durable audit writer; the admin event port records through it.
+    AUDIT_RUNTIME_PORTS: { append: vi.fn(async () => undefined) },
+    EVENT_RUNTIME_PORTS: { marker: 'tenant-events' },
     SETTINGS: { marker: 'settings' },
     // Never on the AWS tenant Env today; present here to prove the admin Env replaces or drops them.
     DB: { marker: 'd1' },
@@ -165,6 +168,46 @@ describe('createAwsAdminEnv', () => {
       ttlMs: 300_000,
     });
     expect(String(call.value)).toContain('"value":"v"');
+  });
+
+  it("gives the admin side its own event port over the tenant's audit writer", async () => {
+    const append = vi.fn(async () => undefined);
+    const tenant = Object.freeze({
+      ...(tenantEnv() as unknown as Record<string, unknown>),
+      AUDIT_RUNTIME_PORTS: { append },
+    }) as unknown as Env;
+    const env = derive({ tenantEnv: tenant });
+    expect(env.EVENT_RUNTIME_PORTS).not.toBe(tenant.EVENT_RUNTIME_PORTS);
+    expect(env.AUDIT_RUNTIME_PORTS).toBe(tenant.AUDIT_RUNTIME_PORTS);
+    // Admin sign-out's two-segment type is accepted, for this tenant only.
+    await env.EVENT_RUNTIME_PORTS?.publish({
+      tenantId: TENANT,
+      type: 'user.logout',
+      data: {},
+    });
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({ tenantId: TENANT, action: 'user.logout' })
+    );
+    await expect(
+      env.EVENT_RUNTIME_PORTS?.publish({
+        tenantId: 'tenant-b',
+        type: 'user.logout',
+        data: {},
+      })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+    await expect(
+      env.EVENT_RUNTIME_PORTS?.publish({ tenantId: TENANT, type: 'logout', data: {} })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+  });
+
+  it('refuses a tenant Env without an audit writer', () => {
+    const { AUDIT_RUNTIME_PORTS: _audit, ...rest } = tenantEnv() as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(() => derive({ tenantEnv: rest as unknown as Env })).toThrow(
+      'aws_admin_env_audit_missing'
+    );
   });
 
   it('refuses an inventory whose routes use more than one store of a kind', () => {

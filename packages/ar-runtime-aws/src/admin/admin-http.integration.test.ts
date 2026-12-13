@@ -17,6 +17,8 @@ import { fetchAwsAdminSetup } from '@authrim/ar-auth/aws-admin-setup';
 import { createAwsAdminEnv, type AwsAdminRuntime } from './admin-env';
 import { fetchAwsAdminRequest } from './admin-http';
 import { createAdminSetupClosedCheck } from './admin-setup-state';
+import { createAwsEventRuntimePorts } from '../event-runtime';
+import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 
 type SQLInputValue = null | number | bigint | string | Uint8Array;
 interface SQLiteDatabase {
@@ -135,6 +137,7 @@ const tenantEnv = {
   ALLOWED_ORIGINS: ISSUER,
   ENVIRONMENT: 'production',
   SETTINGS: { get: async () => null },
+  AUDIT_RUNTIME_PORTS: { append: async () => undefined },
   AUTH_RUNTIME_PORTS: {
     rateLimit: {
       check: async () => ({ allowed: true, remaining: 100, resetAt: Date.now() / 1000 + 60 }),
@@ -393,4 +396,98 @@ describe('m0_setup through the real entry points and the shared read-only gate',
     setupDb.prepare("DELETE FROM admin_credentials WHERE id = 'cred-first'").run();
     expect((await post('/api/admin/setup-token/verify', { token: TOKEN })).status).toBe(404);
   });
+});
+
+describe('restored admin sign-out through the real ar-management entry and audit writer', () => {
+  // The tenant Env as bootstrap.ts builds it: the real PostgreSQL audit writer (its checks
+  // included) over a recorder of its INSERTs, and the tenant's own event port over it, whose
+  // type pattern (three or more segments) refuses admin sign-out's `user.logout`.
+  const auditRows: { tenantId: string; action: string; payload: string }[] = [];
+  const audit = createPostgresAuditRuntimePorts(
+    {
+      query: vi.fn(async (_sql: string, values: unknown[]) => {
+        const [tenantId, id, , action, payload] = values as [
+          string,
+          string,
+          number,
+          string,
+          string,
+        ];
+        auditRows.push({ tenantId, action, payload });
+        return { rows: [{ id }], rowCount: 1 } as never;
+      }),
+    },
+    [TENANT]
+  );
+  const auditedTenantEnv = {
+    ...(tenantEnv as unknown as Record<string, unknown>),
+    AUDIT_RUNTIME_PORTS: audit,
+    EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({ tenantId: TENANT, audit }),
+  } as unknown as Env;
+  const env = createAwsAdminEnv({
+    tenantEnv: auditedTenantEnv,
+    tenantId: TENANT,
+    config,
+    databases: {
+      admin: sqliteAdapter(adminDb),
+      core,
+      pii: sqliteAdapter(new DatabaseSync(':memory:')),
+    },
+    inventory,
+    state: { putKey: vi.fn(), getKey: vi.fn(), deleteKey: vi.fn() },
+    loggingCursorHmacSecret: 'C'.repeat(43),
+  });
+  const runtime: AwsAdminRuntime = {
+    config,
+    assertReady: async () => undefined,
+    rateLimit: {
+      check: vi.fn(async () => ({ allowed: true, remaining: 9, resetAt: Date.now() / 1000 })),
+    },
+    env: () => env,
+    isSetupClosed: async () => true,
+    close: async () => undefined,
+  };
+  const audited = {
+    tenantId: TENANT,
+    origin: ISSUER,
+    env: auditedTenantEnv,
+    admin: runtime,
+    assertReady: async () => undefined,
+  } satisfies AwsTenantRuntime;
+
+  it('answers 200 and records the two-segment user.logout for the tenant', async () => {
+    const cookie = signIn('admin-logout', 'role_ar_super_admin', 'global');
+    const response = await fetchAwsAdminRequest(
+      new Request(`${ADMIN}/api/admin/logout`, {
+        method: 'POST',
+        headers: {
+          cookie,
+          origin: ADMIN,
+          'content-type': 'application/json',
+          'x-tenant-id': TENANT,
+          accept: 'application/json',
+        },
+        body: '{}',
+      }),
+      audited,
+      '203.0.113.8'
+    );
+    expect(response.status).toBe(200);
+    expect(auditRows.map((row) => [row.tenantId, row.action])).toEqual(
+      expect.arrayContaining([
+        [TENANT, 'user.logout'],
+        [TENANT, 'session.user.destroyed'],
+      ])
+    );
+    const cookieValue = cookie.split('=')[1];
+    for (const row of auditRows) expect(row.payload).not.toContain(cookieValue);
+    // The tenant's own event port still refuses a two-segment type: only the admin Env differs.
+    await expect(
+      auditedTenantEnv.EVENT_RUNTIME_PORTS?.publish({
+        tenantId: TENANT,
+        type: 'user.logout',
+        data: {},
+      })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+  }, 30_000);
 });
