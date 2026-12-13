@@ -521,6 +521,31 @@ Resources:
                     - Ids
                     - AllViewerAndCloudFrontHeaders
               - Ref: AWS::NoValue
+          - Fn::If:
+              - HasAdminApiOrigin
+              # The fresh environment's readiness probe is served by the same runtime on the
+              # console host (body: ready / temporarily_unavailable only). GET/HEAD, never cached.
+              - PathPattern: /health/ready
+                TargetOriginId: admin-api
+                ViewerProtocolPolicy: https-only
+                AllowedMethods:
+                  - GET
+                  - HEAD
+                CachedMethods:
+                  - GET
+                  - HEAD
+                Compress: false
+                CachePolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - CachingDisabled
+                OriginRequestPolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - AllViewerAndCloudFrontHeaders
+              - Ref: AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: console
           ViewerProtocolPolicy: redirect-to-https

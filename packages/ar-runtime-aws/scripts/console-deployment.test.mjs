@@ -121,11 +121,13 @@ test('hashed files go to S3 as GET/HEAD only and everything else to the console'
   assert.deepEqual(origins.console.CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
   assert.equal(origins.console.CustomOriginConfig.OriginReadTimeout, 30);
 
-  // The second behavior exists only with AdminApiDomainName (see the console-host test).
-  assert.equal(distributionConfig.CacheBehaviors.length, 2);
-  const [immutable, adminApi] = distributionConfig.CacheBehaviors;
-  assert.equal(adminApi['Fn::If'][0], 'HasAdminApiOrigin');
-  assert.deepEqual(adminApi['Fn::If'][2], { Ref: 'AWS::NoValue' });
+  // The second and third behaviors exist only with AdminApiDomainName (see the console-host test).
+  assert.equal(distributionConfig.CacheBehaviors.length, 3);
+  const [immutable, ...adminApi] = distributionConfig.CacheBehaviors;
+  for (const behavior of adminApi) {
+    assert.equal(behavior['Fn::If'][0], 'HasAdminApiOrigin');
+    assert.deepEqual(behavior['Fn::If'][2], { Ref: 'AWS::NoValue' });
+  }
   assert.equal(immutable.PathPattern, '/_authrim_admin/immutable/*');
   assert.equal(immutable.TargetOriginId, 'static');
   assert.deepEqual(immutable.AllowedMethods, ['GET', 'HEAD']);
@@ -373,4 +375,22 @@ test('the console host carries /api/admin/* to the serving API with Host forward
   // The Admin API needs the alias, and the alias needs the origin (deploy-time rules).
   assert.ok(template.Rules.AdminApiNeedsConsoleAlias);
   assert.ok(template.Rules.ConsoleAliasNeedsOrigin);
+});
+
+test('the console host carries GET /health/ready, uncached, to the serving API as /api/admin/* is', () => {
+  const [, adminApi, ready] = distributionConfig.CacheBehaviors.map((item) => item['Fn::If']?.[1]);
+  assert.equal(ready.PathPattern, '/health/ready');
+  assert.equal(ready.TargetOriginId, 'admin-api');
+  assert.equal(ready.ViewerProtocolPolicy, 'https-only');
+  assert.deepEqual(ready.AllowedMethods, ['GET', 'HEAD']);
+  assert.deepEqual(ready.CachedMethods, ['GET', 'HEAD']);
+  assert.equal(ready.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
+  // Same headers as the Admin API: Host selects the custom domain, CloudFront-Viewer-Address the client.
+  assert.deepEqual(ready.OriginRequestPolicyId, adminApi.OriginRequestPolicyId);
+  assert.deepEqual(ready.CachePolicyId, adminApi.CachePolicyId);
+  // No other path reaches the serving API.
+  const paths = distributionConfig.CacheBehaviors.filter(
+    (item) => item['Fn::If']?.[1]?.TargetOriginId === 'admin-api'
+  ).map((item) => item['Fn::If'][1].PathPattern);
+  assert.deepEqual(paths, ['/api/admin/*', '/health/ready']);
 });
