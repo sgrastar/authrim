@@ -90,6 +90,15 @@ export function assertAwsAdminApiDeployment(
   if (config === undefined) return;
   if (sharesAwsAdminHost(config.origin, issuerOrigin))
     throw new Error('aws_admin_api_origin_conflict');
+  assertAwsAdminApiSecrets(secrets);
+}
+
+/**
+ * The secret half of assertAwsAdminApiDeployment, alone. A fresh environment (no restored tenant)
+ * calls only this: it has no tenant issuer whose host the console could share, and it serves
+ * nothing but the console's host.
+ */
+export function assertAwsAdminApiSecrets(secrets: AwsAdminApiSecretFields): void {
   if (typeof secrets.adminDatabaseUrl !== 'string')
     throw new Error('aws_admin_api_database_url_required');
   if (typeof secrets.loggingCursorHmacSecret !== 'string')
