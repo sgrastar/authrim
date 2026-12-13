@@ -68,7 +68,8 @@ export interface LogPlatformArchiveStatus {
   local_staging_only: boolean;
   /**
    * The deployment keeps its records in the Admin database only (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY`):
-   * no remote archive, no export, no retention/GC. `reachable` stays false and
+   * no remote archive, no export, no snapshot GC. Records are deleted in that database when they
+   * expire, on tenant purge and on subject erasure. `reachable` stays false and
    * `reachability_error` is `log_iceberg_hot_only_archive_not_provided`, so it never reads as a
    * healthy archive.
    */

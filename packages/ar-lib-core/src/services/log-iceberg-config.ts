@@ -9,7 +9,9 @@ export interface LogIcebergSettingsEnv {
   AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY?: string;
   /**
    * 'enabled': a deployment keeps its encrypted log/audit records in the Admin database only, with
-   * no remote archive (no export, no retention/GC, no Catalog). Scheduled mode only; every remote,
+   * no remote archive (no export, no Catalog, no DB-age retention). Records are still deleted in the
+   * database when they expire, on tenant purge and on subject erasure (log-iceberg-hot-only-deletion).
+   * Scheduled mode only; every remote,
    * Catalog, export and DB-retention key is refused alongside it. Deployment composition (env), not KV.
    */
   AUTHRIM_LOG_ARCHIVE_HOT_ONLY?: string;

@@ -30382,7 +30382,10 @@ paths:
         (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY=enabled`) reports `archive.hot_only: true`,
         `archive.local_staging_only: false`, `archive.reachable: false`,
         `archive.reachability_error: log_iceberg_hot_only_archive_not_provided` and
-        `delivery.export: null`: there is no remote archive, no export and no retention/GC.
+        `delivery.export: null`: there is no remote archive and no export. Its records are deleted
+        in the Admin database by the log maintenance run when their own expiry passes (records
+        without one, such as the admin audit log, are kept), when their tenant is deleted, and on
+        subject erasure.
       responses:
         '200':
           $ref: '#/components/responses/AdminLoggingDetail'
