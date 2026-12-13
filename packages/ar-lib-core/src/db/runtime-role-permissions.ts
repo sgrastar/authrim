@@ -3,8 +3,10 @@ import type { MigrationSchemaFamily } from '../services/control-plane/migration-
 /**
  * `setup` exists for the Admin family only: `read_only` plus the writes that enrol the first
  * platform administrator's passkey through a setup token (see `setupWriteExceptions`).
+ * `settings` likewise: `read_only` plus the writes of a Settings API save committed with its admin
+ * audit record (see `settingsWriteExceptions`).
  */
-export type RuntimeDatabaseProfile = 'read_write' | 'read_only' | 'setup';
+export type RuntimeDatabaseProfile = 'read_write' | 'read_only' | 'setup' | 'settings';
 
 export interface StandbyWriteException {
   table: string;
@@ -29,6 +31,11 @@ export interface RuntimeRolePermissionManifest {
    * `setup` profile.
    */
   setupWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The writes the `settings` profile adds to `read_only`. A family without this list refuses the
+   * `settings` profile.
+   */
+  settingsWriteExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -71,8 +78,12 @@ export function buildPostgresRuntimeGrantStatements(
   profile: RuntimeDatabaseProfile
 ): string[] {
   if (
-    (profile !== 'read_write' && profile !== 'read_only' && profile !== 'setup') ||
-    (profile === 'setup' && !manifest.setupWriteExceptions?.length)
+    (profile !== 'read_write' &&
+      profile !== 'read_only' &&
+      profile !== 'setup' &&
+      profile !== 'settings') ||
+    (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
+    (profile === 'settings' && !manifest.settingsWriteExceptions?.length)
   ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
@@ -103,6 +114,9 @@ export function buildPostgresRuntimeGrantStatements(
   statements.push(...exceptionGrantStatements(manifest.readOnlyWriteExceptions, grantee));
   if (profile === 'setup') {
     statements.push(...exceptionGrantStatements(manifest.setupWriteExceptions ?? [], grantee));
+  }
+  if (profile === 'settings') {
+    statements.push(...exceptionGrantStatements(manifest.settingsWriteExceptions ?? [], grantee));
   }
   return statements;
 }
@@ -244,6 +258,41 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
     {
       table: 'admin_users',
       updatableColumns: ['passkey_setup_completed', 'updated_at'],
+    },
+  ],
+  // A Settings API save with its admin audit record in one batch (ar-management settings-support
+  // coCommitAudit). Each grant names the statements that need it; reads (WHERE/EXISTS, the
+  // `revision+1` and ON CONFLICT arbiters) are SELECT. No DELETE anywhere, and nothing on admin
+  // users, roles, assignments or credentials beyond `read_only`.
+  settingsWriteExceptions: [
+    {
+      // INSERT: DatabaseSettingsCanonicalStore.create (a document's first save or first view,
+      // ON CONFLICT DO NOTHING) and compareAndSetWith's closing guard row (refused by NOT NULL
+      // unless the save won). UPDATE: compareAndSetWith's guarded update; markProjected and
+      // markPending after the projection.
+      table: 'settings_documents',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'document_json',
+        'version_hash',
+        'revision',
+        'projection_state',
+        'updated_at',
+        'projected_at',
+      ],
+    },
+    {
+      // SqlLogIcebergRecordStore.preparePut: the event receipt and the encrypted record rows,
+      // each INSERT ... ON CONFLICT(id) DO UPDATE SET state=...
+      table: 'log_iceberg_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['state'],
+    },
+    {
+      // adminAuditReceiptStatement: INSERT ... ON CONFLICT(id) DO UPDATE SET receipt_hmac=...
+      table: 'admin_audit_log',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['receipt_hmac'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;
