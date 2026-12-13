@@ -30378,6 +30378,11 @@ paths:
         `cold_r2_sql_token_bound`: whether it carries its own token for the cold bucket, never
         either value); a tenant caller gets `archive.query_engine: null`. The response is never
         503: a broken archive is reported in `archive.reachability_error` / `archive.read_probe`.
+        A deployment that keeps its records in the Admin database only
+        (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY=enabled`) reports `archive.hot_only: true`,
+        `archive.local_staging_only: false`, `archive.reachable: false`,
+        `archive.reachability_error: log_iceberg_hot_only_archive_not_provided` and
+        `delivery.export: null`: there is no remote archive, no export and no retention/GC.
       responses:
         '200':
           $ref: '#/components/responses/AdminLoggingDetail'

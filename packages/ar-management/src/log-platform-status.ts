@@ -66,6 +66,13 @@ export interface LogPlatformArchiveStatus {
   generation: string | null;
   activated_at: number | null;
   local_staging_only: boolean;
+  /**
+   * The deployment keeps its records in the Admin database only (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY`):
+   * no remote archive, no export, no retention/GC. `reachable` stays false and
+   * `reachability_error` is `log_iceberg_hot_only_archive_not_provided`, so it never reads as a
+   * healthy archive.
+   */
+  hot_only: boolean;
   /** Scheduled mode: how often an export is due, in minutes. */
   export_interval_minutes: number | null;
   /** `loadTable()` answered and the table is the configured one. */
@@ -496,6 +503,7 @@ async function describeArchive(
     generation: null,
     activated_at: null,
     local_staging_only: false,
+    hot_only: false,
     export_interval_minutes: null,
     reachable: false,
     reachability_error: null,
@@ -520,9 +528,15 @@ async function describeArchive(
     mode: config.mode,
     generation: config.generation,
     activated_at: config.activatedAt,
-    local_staging_only: config.localStagingOnly === true,
+    local_staging_only: config.localStagingOnly === true && config.hotOnly !== true,
+    hot_only: config.hotOnly === true,
     export_interval_minutes: config.exportIntervalMinutes,
   };
+  if (config.hotOnly)
+    return {
+      archive: { ...archive, reachability_error: 'log_iceberg_hot_only_archive_not_provided' },
+      config,
+    };
   if (config.localStagingOnly) return { archive, config };
   try {
     const load =
@@ -636,7 +650,8 @@ async function describeDelivery(
       abandoned: integer(counts?.abandoned),
       last_error_code: lastError?.last_error_code ?? null,
     };
-  } else if (config?.mode === 'scheduled') {
+  } else if (config?.mode === 'scheduled' && config.hotOnly !== true) {
+    // Hot-only never exports: no batch, eligibility or watermark to report (`export` stays null).
     const batch = await adapter.queryOne<{
       state: string;
       last_error_code: string | null;

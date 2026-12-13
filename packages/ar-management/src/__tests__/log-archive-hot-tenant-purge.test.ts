@@ -200,6 +200,24 @@ describe('registerHotTenantPurge', () => {
       status: 'skipped',
       reason: 'hot_local_staging',
     });
+    const hotOnly = setup({
+      AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
+      AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+      AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID: undefined,
+      AUTHRIM_LOG_ARCHIVE_BUCKET: undefined,
+      AUTHRIM_LOG_ARCHIVE_CATALOG_URI: undefined,
+      AUTHRIM_LOG_ARCHIVE_WAREHOUSE: undefined,
+      AUTHRIM_LOG_ARCHIVE_NAMESPACE: undefined,
+      AUTHRIM_LOG_ARCHIVE_TABLE: undefined,
+      AUTHRIM_LOG_ARCHIVE_TABLE_UUID: undefined,
+      AUTHRIM_LOG_ARCHIVE_PHYSICAL_FINGERPRINT: undefined,
+    });
+    // Hot-only has no retention jobs and nothing removes its rows: said by name, not as local staging.
+    expect(await registerHotTenantPurge(hotOnly.env, 'gone')).toEqual({
+      status: 'skipped',
+      reason: 'hot_only_no_purge',
+    });
+    expect(hotOnly.states().every((row) => row.purge_state === 'none')).toBe(true);
     await expect(registerHotTenantPurge(setup({ DB: undefined }).env, 'gone')).rejects.toThrow(
       'hot_tenant_purge_core_database_missing'
     );

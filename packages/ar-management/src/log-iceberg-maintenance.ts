@@ -143,8 +143,8 @@ export async function runLogIcebergScheduledMaintenance(
   // Prepared publications must be reconciled even when this is not an export tick.
   await attempt('reconcile', () => writer.reconcileCorePublications({ limit: 16 }));
   if (config.localStagingOnly) {
-    // Local dev deliberately has no remote Catalog or proof. Keep its encrypted
-    // hot source; never report a successful cold export or delete on hot age.
+    // Local dev and a hot-only deployment deliberately have no remote Catalog or proof. Keep the
+    // encrypted hot source; never report a successful cold export or delete on hot age.
     finish();
     return { ran: true, mode: config.mode };
   }

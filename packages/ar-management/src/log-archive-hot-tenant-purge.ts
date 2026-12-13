@@ -22,6 +22,9 @@ export async function registerHotTenantPurge(
   if (env.AUTHRIM_LOG_ARCHIVE_MODE === undefined)
     return { status: 'skipped', reason: 'hot_not_configured' };
   const config = resolveLogIcebergConfig(env);
+  // Hot-only keeps no retention jobs either and nothing removes its rows: the deleted tenant's
+  // records stay in the Admin database. Named apart from local staging so the job result says so.
+  if (config.hotOnly) return { status: 'skipped', reason: 'hot_only_no_purge' };
   // Local staging keeps no retention jobs (no remote table), so there is nothing to request.
   if (config.localStagingOnly) return { status: 'skipped', reason: 'hot_local_staging' };
   // An archive exists: a missing database must stop the job (it retries) rather than let it

@@ -131,6 +131,21 @@ describe('new-mode maintenance on the existing minute tick', () => {
     expect(mocks.export).not.toHaveBeenCalled();
     expect(mocks.snapshots).not.toHaveBeenCalled();
   });
+  it('keeps hot-only bodies: no export, retention, snapshot GC or erasure sweep runs', async () => {
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      localStagingOnly: true,
+      hotOnly: true,
+      exportIntervalMinutes: null,
+      tableUuid: null,
+    });
+    // An export minute for any interval: it must still not export.
+    await tick(0);
+    expect(mocks.reconcile).toHaveBeenCalledOnce();
+    expect(mocks.query).not.toHaveBeenCalled();
+    for (const step of [mocks.export, mocks.retention, mocks.snapshots, mocks.erasure])
+      expect(step).not.toHaveBeenCalled();
+  });
   it('stops a waiting scope after one step and advances past a failing tenant', async () => {
     const a = { id: 'a'.repeat(64), tenant_id: 'tenant-a', source_dataset: 'core.audit_log' };
     const b = { id: 'b'.repeat(64), tenant_id: 'tenant-b', source_dataset: 'core.audit_log' };

@@ -240,6 +240,34 @@ describe('Setup-owned audit storage and editable retention', () => {
       storage: { mode: 'scheduled', local_staging_only: true },
     });
   });
+  it('reports a hot-only deployment as hot only, without local staging, export or DB retention', async () => {
+    const extraEnv: Record<string, unknown> = {
+      AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+      AUTHRIM_LOG_ARCHIVE_DB_RETENTION_DAYS: undefined,
+      AUTHRIM_LOG_ARCHIVE_EXPORT_INTERVAL_MINUTES: undefined,
+    };
+    for (const key of [
+      'ACCOUNT_ID',
+      'BUCKET',
+      'WAREHOUSE',
+      'CATALOG_URI',
+      'NAMESPACE',
+      'TABLE',
+      'TABLE_UUID',
+      'PHYSICAL_FINGERPRINT',
+    ])
+      extraEnv['AUTHRIM_LOG_ARCHIVE_' + key] = undefined;
+    const f = createTestApp({ extraEnv });
+    expect(await (await request(f)).json()).toMatchObject({
+      storage: {
+        mode: 'scheduled',
+        hot_only: true,
+        local_staging_only: false,
+        db_retention_days: null,
+        export_interval_minutes: null,
+      },
+    });
+  });
   it.each(['', '/stats'])('fails explicitly when new mode is absent at %s', async (suffix) => {
     const f = createTestApp({ extraEnv: { AUTHRIM_LOG_ARCHIVE_MODE: undefined } });
     expect((await request(f, suffix)).status).toBe(503);

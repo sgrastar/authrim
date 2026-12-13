@@ -384,6 +384,47 @@ describe('buildLogPlatformStatus', () => {
     expect(status.archive.hot_manifests).toBeNull();
   });
 
+  it('reports a hot-only deployment as having no archive, never as a healthy one', async () => {
+    const hotOnlyEnv = {
+      AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
+      AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+      AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION: pipelineEnv.AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION,
+      AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION: '1',
+      AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT: pipelineEnv.AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT,
+    } as any;
+    const loadTable = vi.fn(async () => table([], null));
+    const adapter = fakeAdapter({
+      'SELECT MIN(ingested_at) AS oldest FROM log_iceberg_records': {
+        oldest: NOW - 90 * 86_400_000,
+      },
+    });
+    const status = await buildLogPlatformStatus(
+      input({
+        env: hotOnlyEnv,
+        adapter,
+        platform: true,
+        tenantId: null,
+        tenantKey: null,
+        loadTable,
+      })
+    );
+    expect(status.archive).toMatchObject({
+      configured: true,
+      mode: 'scheduled',
+      hot_only: true,
+      local_staging_only: false,
+      reachable: false,
+      reachability_error: 'log_iceberg_hot_only_archive_not_provided',
+      export_interval_minutes: null,
+      table: null,
+    });
+    expect(loadTable).not.toHaveBeenCalled();
+    // Nothing exports: no backlog that would look like a stalled exporter.
+    expect(status.delivery.export).toBeNull();
+    const remote = await buildLogPlatformStatus(input({ env: scheduledEnv }));
+    expect(remote.archive).toMatchObject({ hot_only: false, local_staging_only: false });
+  });
+
   it('keeps the query engine out of a tenant caller view', async () => {
     const status = await buildLogPlatformStatus(
       input({
