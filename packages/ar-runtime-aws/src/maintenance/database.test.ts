@@ -421,6 +421,7 @@ describe('optional admin database family', () => {
       '003_consolidate_tenant_backup_control_plane.sql',
       '004_consolidate_mapping_federation_vault.sql',
       '005_consolidate_admin_schema.sql',
+      '006_log_iceberg_outbox_neighbours_index.sql',
     ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(schema.sql).toContain('CREATE TABLE admin_users');
