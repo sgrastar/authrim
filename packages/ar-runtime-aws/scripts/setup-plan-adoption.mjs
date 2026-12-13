@@ -357,7 +357,7 @@ async function reconcileJob({ aws, plan, state, fixture }) {
     // Likewise always empty here (the admin audit store is new-environment only).
     ...adminAuditEnvironment(config),
     // Likewise always empty here (the signing-key store is new-environment only).
-    ...signingKeyStoreEnvironment(config, () => database.outputs.SigningKeyKmsKeyArn),
+    ...signingKeyStoreEnvironment(config, () => fail('state_unsupported')),
   };
   const functionArn = database.outputs.JobFunctionArn;
   const fn = await aws('lambda', 'get-function-configuration', { FunctionName: functionArn });

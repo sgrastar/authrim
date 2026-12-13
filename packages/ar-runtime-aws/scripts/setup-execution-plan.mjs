@@ -16,8 +16,8 @@ import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
 import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
 import {
   normalizeSetupSigningKeyStore,
-  SIGNING_KEY_ROLES_STACK,
-  SIGNING_KEY_ROLES_TEMPLATE,
+  SIGNING_KEY_STACK,
+  SIGNING_KEY_TEMPLATE,
 } from './setup-signing-key-store.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
@@ -90,12 +90,12 @@ const PARAMETERS = {
   database: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
   [AURORA_ROLES_STACK]: [],
-  [SIGNING_KEY_ROLES_STACK]: [],
+  [SIGNING_KEY_STACK]: [],
 };
 
 /**
  * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
- * roles template only with the signing-key store.
+ * template only with the signing-key store.
  */
 export function executionTemplates(config) {
   const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
@@ -104,7 +104,7 @@ export function executionTemplates(config) {
   return {
     ...EXECUTION_TEMPLATES,
     ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
-    ...(signingKeys ? { [SIGNING_KEY_ROLES_STACK]: SIGNING_KEY_ROLES_TEMPLATE } : {}),
+    ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
   };
 }
 
@@ -188,16 +188,15 @@ export function normalizeExecutionConfig(input) {
     'database',
     'workload',
     AURORA_ROLES_STACK,
-    SIGNING_KEY_ROLES_STACK,
+    SIGNING_KEY_STACK,
   ]);
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
     'aurora-postgresql';
   // The Aurora roles stack exists exactly when the foundation is Aurora.
   if (!aurora && input.stacks[AURORA_ROLES_STACK] !== undefined) fail();
-  // The signing-key roles stack exists exactly when the signing-key store is selected.
-  if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_ROLES_STACK] !== undefined))
-    fail();
+  // The signing-key stack exists exactly when the signing-key store is selected.
+  if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_STACK] !== undefined)) fail();
   // A reused stack is checked against its recorded parameters only, so it could not be told to
   // add the KMS endpoint or the job's KMS permission: with the store, these stacks are created.
   if (
@@ -217,7 +216,7 @@ export function normalizeExecutionConfig(input) {
     'workload',
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
-    ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_ROLES_STACK]),
+    ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);

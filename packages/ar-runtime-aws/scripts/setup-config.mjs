@@ -2,7 +2,7 @@ import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
 import { AURORA_ROLES_STACK, databaseEngineInputParameters } from './setup-database-engine.mjs';
-import { SIGNING_KEY_ROLES_STACK } from './setup-signing-key-store.mjs';
+import { SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -142,9 +142,9 @@ export function createSetupConfiguration(input, outputPath) {
       ...(engineParameters.DatabaseEngine === 'aurora-postgresql'
         ? { [AURORA_ROLES_STACK]: { name: `${bootstrap}-aurora`, disposition: 'create' } }
         : {}),
-      // Signing-key store only: the database service role's KMS rights, before the database stage.
+      // Signing-key store only: the KMS key, created by the bootstrap administrator.
       ...(fresh && input.signingKeyStore !== undefined
-        ? { [SIGNING_KEY_ROLES_STACK]: { name: `${bootstrap}-kms`, disposition: 'create' } }
+        ? { [SIGNING_KEY_STACK]: { name: `${bootstrap}-kms`, disposition: 'create' } }
         : {}),
       database: { name: `${prefix}-db`, disposition: 'create' },
       workload: { name: `${prefix}-workload`, disposition: 'create' },

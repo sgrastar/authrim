@@ -115,10 +115,10 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
-  DbBootstrapSigningKeyStore:
+  DbBootstrapSigningKeyKmsKeyArn:
     Type: String
-    Default: disabled
-    AllowedValues: [disabled, enabled]
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
 
 Rules:
   SeparateMaintenanceInputSecret:
@@ -159,7 +159,7 @@ Conditions:
     - !Not [!Equals [!Ref DbBootstrapVpcId, '']]
     - !Not [!Equals [!Select [0, !Ref DbBootstrapSubnetIds], '']]
     - !Not [!Equals [!Ref DbBootstrapSecurityGroupId, '']]
-  HasDbBootstrapSigningKeyStore: !Equals [!Ref DbBootstrapSigningKeyStore, enabled]
+  HasDbBootstrapSigningKey: !Not [!Equals [!Ref DbBootstrapSigningKeyKmsKeyArn, '']]
 
 Resources:
   # Compact action arrays fit the 51,200-byte inline limit.
@@ -749,13 +749,12 @@ Resources:
             Action: s3:GetObjectVersion
             Resource: !Sub 'arn:${AWS::Partition}:s3:::${DbBootstrapAssetsBucketName}/${DbBootstrapAssetPrefix}*'
           - Fn::If:
-              - HasDbBootstrapSigningKeyStore
+              - HasDbBootstrapSigningKey
               - Effect: Allow
                 Action: [kms:GenerateDataKey, kms:Decrypt]
-                Resource: !Sub 'arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*'
+                Resource: !Ref DbBootstrapSigningKeyKmsKeyArn
                 Condition:
                   StringEquals:
-                    aws:ResourceTag/authrim:stack: !Ref DbBootstrapStackName
                     kms:EncryptionContext:purpose: authrim-key-manager-state
               - Ref: AWS::NoValue
           - Effect: Deny

@@ -83,11 +83,11 @@ Parameters:
     Default: disabled
     AllowedValues: [disabled, enabled]
     Description: Opt-in admin audit log store (keys generated once by the maintenance job); fresh_environment with AdminDatabase only.
-  SigningKeyStore:
+  SigningKeyKmsKeyArn:
     Type: String
-    Default: disabled
-    AllowedValues: [disabled, enabled]
-    Description: Opt-in KMS key that wraps the data keys of the sealed OIDC signing-key state in the core database (the job's initialize-signing-keys and rotate-signing-keys actions); fresh_environment only.
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
+    Description: Opt-in (empty = off) SigningKeyKmsKeyArn output of the signing-key stack, the KMS key that wraps the data keys of the sealed OIDC signing-key state in the core database (the job's initialize-signing-keys and rotate-signing-keys actions); fresh_environment only.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -168,7 +168,7 @@ Rules:
           - !Equals [!Ref AdminDatabase, enabled]
         AssertDescription: The admin audit store is for a fresh environment with the Admin database only.
   SigningKeyStoreRequiresFreshEnvironment:
-    RuleCondition: !Equals [!Ref SigningKeyStore, enabled]
+    RuleCondition: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
     Assertions:
       - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
         AssertDescription: The signing-key store is for a fresh environment only.
@@ -186,7 +186,7 @@ Conditions:
     - !Not [!Equals [!Ref AdminDatabaseProfile, read_only]]
   HasControlDatabase: !Equals [!Ref ControlDatabase, enabled]
   HasAdminAuditStore: !Equals [!Ref AdminAuditStore, enabled]
-  HasSigningKeyStore: !Equals [!Ref SigningKeyStore, enabled]
+  HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -207,42 +207,6 @@ Resources:
       Tags:
         - Key: 'authrim:stack'
           Value: !Ref 'AWS::StackName'
-
-  SigningKeyStateKey:
-    Type: AWS::KMS::Key
-    Condition: HasSigningKeyStore
-    DeletionPolicy: Retain
-    UpdateReplacePolicy: Retain
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Wraps the per-seal data keys of the sealed OIDC signing-key state in the core database.
-        must:
-          - Never delete or replace; without it the stored signing keys cannot be opened.
-          - Grants stay in IAM (the job role only); the key policy only delegates to the account.
-    Properties:
-      Description: Authrim sealed OIDC signing-key state data key wrapping
-      KeySpec: SYMMETRIC_DEFAULT
-      KeyUsage: ENCRYPT_DECRYPT
-      EnableKeyRotation: true
-      KeyPolicy:
-        Version: '2012-10-17'
-        Statement:
-          - Sid: AccountIamPolicies
-            Effect: Allow
-            Principal:
-              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
-            Action: kms:*
-            Resource: '*'
-      Tags:
-        - Key: 'authrim:stack'
-          Value: !Ref 'AWS::StackName'
-
-  SigningKeyStateKeyAlias:
-    Type: AWS::KMS::Alias
-    Condition: HasSigningKeyStore
-    Properties:
-      AliasName: !Sub 'alias/${AWS::StackName}-signing-key-state'
-      TargetKeyId: !Ref SigningKeyStateKey
 
   JobLogGroup:
     Type: AWS::Logs::LogGroup
@@ -331,7 +295,7 @@ Resources:
                 - HasSigningKeyStore
                 - Effect: Allow
                   Action: [kms:GenerateDataKey, kms:Decrypt]
-                  Resource: !GetAtt SigningKeyStateKey.Arn
+                  Resource: !Ref SigningKeyKmsKeyArn
                   Condition:
                     StringEquals:
                       kms:EncryptionContext:purpose: authrim-key-manager-state
@@ -407,7 +371,7 @@ Resources:
           AUTHRIM_AWS_CONTROL_DATABASE: !If [HasControlDatabase, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_ADMIN_AUDIT_STORE: !If [HasAdminAuditStore, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN:
-            !If [HasSigningKeyStore, !GetAtt SigningKeyStateKey.Arn, !Ref 'AWS::NoValue']
+            !If [HasSigningKeyStore, !Ref SigningKeyKmsKeyArn, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix
@@ -443,7 +407,3 @@ Outputs:
   JobLogGroupName:
     Description: Redacted initialization and restoration diagnostics.
     Value: !Ref JobLogGroup
-  SigningKeyKmsKeyArn:
-    Condition: HasSigningKeyStore
-    Description: KMS key wrapping the sealed signing-key state's data keys; a later serving grant is Decrypt only, with the same purpose condition.
-    Value: !GetAtt SigningKeyStateKey.Arn

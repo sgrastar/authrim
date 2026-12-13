@@ -77,6 +77,8 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
   // read, a vanished row or a cache eviction cannot lower it. Small entries, a wider bound.
   const floors = new Map<string, { revision: number; digest: string }>();
   const maxFloors = maxTenants * 64;
+  // A floor dropped at this bound is the same loss as a process restart: the tenant was not
+  // read while thousands of others were.
 
   function acceptFloor(tenantId: string, revision: number, digest: string): void {
     floors.delete(tenantId);
@@ -109,6 +111,8 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
         throw new KeyStateRowMismatchError();
       const sealed = JSON.stringify(envelope);
       if (cached && cached.sealed === sealed) {
+        // Keep this tenant's floor as recently used as its cache entry.
+        acceptFloor(tenantId, cached.revision, cached.digest);
         remember(tenantId, { ...cached, validatedAt: now() });
         return cached.state;
       }

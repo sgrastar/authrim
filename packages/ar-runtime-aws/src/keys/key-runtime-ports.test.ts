@@ -181,6 +181,32 @@ describe('createAwsKeyRuntimePorts', () => {
     await expect(read()).resolves.toMatchObject({ revision: '2' });
   });
 
+  it('keeps the floor of a tenant that stays in use while many others are read', async () => {
+    const dataKeys = memoryDataKeys();
+    const old = await row(dataKeys, 't1', initial);
+    const rows = new Map<string, StoredKeyState>([['t1', await row(dataKeys, 't1', rotated)]]);
+    for (let index = 0; index < 200; index += 1)
+      rows.set(`x${index}`, await row(dataKeys, `x${index}`, initial));
+    const store = storeOf(rows);
+    const ports = createAwsKeyRuntimePorts({
+      store,
+      dataKeys,
+      cacheTtlMs: 0,
+      maxCachedTenants: 2,
+      now: () => NOW,
+    });
+    const read = () => ports.getSigningKey({ tenantId: 't1', algorithm: 'RS256' });
+    await read();
+    // 2 * 64 floors fit; more tenants than that are accepted in between.
+    for (let index = 0; index < 200; index += 1) {
+      const key = await ports.getSigningKey({ tenantId: `x${index}`, algorithm: 'RS256' });
+      expect(key?.revision).toBe('1');
+      await read();
+    }
+    rows.set('t1', old);
+    await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
+  });
+
   it('opens again an envelope whose bytes changed under the same revision and digest', async () => {
     const dataKeys = memoryDataKeys();
     const good = await row(dataKeys, 't1', initial);
