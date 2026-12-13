@@ -24,7 +24,10 @@ import {
   type LogIcebergConfig,
 } from './log-iceberg-config';
 import { logIcebergMutationScope, type LogIcebergRuntimeEnv } from './log-iceberg-runtime';
-import { runTenantBackupCoveredEffect } from './tenant-portability/covered-mutation';
+import {
+  isTenantBackupMutationDeferred,
+  runTenantBackupCoveredEffect,
+} from './tenant-portability/covered-mutation';
 
 /** `admin_jobs.job_type` of a hot-only tenant purge request (one row per tenant). */
 export const LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE = 'log_iceberg_hot_only_purge';
@@ -45,8 +48,10 @@ export interface LogIcebergHotOnlyDeletionPorts {
 }
 export interface LogIcebergHotOnlyDeletionResult {
   removed: number;
-  /** Tenants whose deletion failed or was deferred this run; they are tried again next run. */
+  /** Tenants whose deletion failed this run; they are tried again next run. */
   failed: number;
+  /** Tenants a tenant backup asked to wait (not a failure); they are tried again next run. */
+  deferred: number;
   /** Nothing of this duty was left when the run ended. */
   complete: boolean;
 }
@@ -123,6 +128,7 @@ export async function expireLogIcebergHotOnlyRecords(
   );
   let removed = 0;
   let failed = 0;
+  let deferred = 0;
   let complete = tenants.length <= TENANTS;
   for (const { tenant_id: tenantId } of tenants.slice(0, TENANTS)) {
     if (options.deadline !== undefined && Date.now() >= options.deadline) {
@@ -152,12 +158,13 @@ export async function expireLogIcebergHotOnlyRecords(
         return true;
       });
       if (left) complete = false;
-    } catch {
-      failed++;
+    } catch (error) {
+      if (isTenantBackupMutationDeferred(error)) deferred++;
+      else failed++;
       complete = false;
     }
   }
-  return { removed, failed, complete };
+  return { removed, failed, deferred, complete };
 }
 
 function purgeRequestId(tenantId: string): Promise<string> {
@@ -207,6 +214,7 @@ export async function purgeLogIcebergHotOnlyTenants(
   );
   let removed = 0;
   let failed = 0;
+  let deferred = 0;
   let completed = 0;
   let complete = requests.length <= TENANTS;
   const touch = {
@@ -244,14 +252,15 @@ export async function purgeLogIcebergHotOnlyTenants(
       });
       if (done) completed++;
       else complete = false;
-    } catch {
-      failed++;
+    } catch (error) {
+      if (isTenantBackupMutationDeferred(error)) deferred++;
+      else failed++;
       complete = false;
       // Best effort: move the failing request back so the next run starts with another tenant.
       await ports.admin.execute(touch.sql, params).catch(() => undefined);
     }
   }
-  return { removed, failed, completed, complete };
+  return { removed, failed, deferred, completed, complete };
 }
 
 /** The ports of a runtime environment: its Admin database and its Control admission permits. */

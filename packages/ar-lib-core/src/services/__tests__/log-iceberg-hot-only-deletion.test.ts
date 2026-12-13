@@ -103,6 +103,7 @@ describe('hot-only expiry', () => {
     expect(await runLogIcebergHotOnlyExpiry(f.env)).toEqual({
       removed: 2,
       failed: 0,
+      deferred: 0,
       complete: true,
     });
     expect(f.records()).toEqual(['tenant-a/a-audit', 'tenant-a/a-future']);
@@ -111,6 +112,7 @@ describe('hot-only expiry', () => {
     expect(await runLogIcebergHotOnlyExpiry(f.env)).toEqual({
       removed: 0,
       failed: 0,
+      deferred: 0,
       complete: true,
     });
     await f.write('tenant-a', 'a-expired', past).catch(() => undefined);
@@ -130,7 +132,7 @@ describe('hot-only expiry', () => {
         return run();
       },
     });
-    expect(result).toEqual({ removed: 1, failed: 1, complete: false });
+    expect(result).toEqual({ removed: 1, failed: 0, deferred: 1, complete: false });
     expect(f.records()).toEqual(['tenant-a/a-expired']);
   });
 
@@ -176,6 +178,7 @@ describe('hot-only tenant purge', () => {
     expect(await runLogIcebergHotOnlyTenantPurge(f.env)).toEqual({
       removed: 40,
       failed: 0,
+      deferred: 0,
       completed: 1,
       complete: true,
     });
@@ -187,6 +190,7 @@ describe('hot-only tenant purge', () => {
     expect(await runLogIcebergHotOnlyTenantPurge(f.env)).toEqual({
       removed: 0,
       failed: 0,
+      deferred: 0,
       completed: 0,
       complete: true,
     });
@@ -207,7 +211,8 @@ describe('hot-only tenant purge', () => {
     };
     expect(await purgeLogIcebergHotOnlyTenants(f.config, ports)).toMatchObject({
       removed: 0,
-      failed: 1,
+      failed: 0,
+      deferred: 1,
       complete: false,
     });
     expect(f.records()).toEqual(['tenant-a/a-1']);
