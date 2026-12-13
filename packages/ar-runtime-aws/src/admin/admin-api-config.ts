@@ -50,12 +50,27 @@ export function normalizeAwsAdminApiConfig(value: unknown): AwsAdminApiConfig {
 /** What the deployment secret must hold once `adminApi` is set. */
 export interface AwsAdminApiSecretFields {
   adminDatabaseUrl?: string;
+  /** The SELECT-only Core and PII reader roles' URLs; never the tenant's owner URLs. */
+  adminCoreDatabaseUrl?: string;
+  adminPiiDatabaseUrl?: string;
+  /** The tenant's own (owner) URLs, only to refuse a reader URL that names the same user. */
+  coreDatabaseUrl?: string;
+  piiDatabaseUrl?: string;
   loggingCursorHmacSecret?: string;
+}
+
+function databaseUser(url: string | undefined): string | undefined {
+  try {
+    return url === undefined ? undefined : decodeURIComponent(new URL(url).username);
+  } catch {
+    return undefined;
+  }
 }
 
 /**
  * Refuse a half-configured Admin API at startup: the opt-in needs the Admin database's runtime
- * role URL and the cursor HMAC secret in the pinned deployment secret. Neither is derived. The
+ * role URL, the SELECT-only Core and PII reader URLs and the cursor HMAC secret in the pinned
+ * deployment secret. None is derived, and the tenant's owner URLs are never a fallback. The
  * console must also have its own host: admin passkeys (rpID) and the admin session cookie stay
  * off the tenant issuer's host.
  */
@@ -71,6 +86,16 @@ export function assertAwsAdminApiDeployment(
     throw new Error('aws_admin_api_database_url_required');
   if (typeof secrets.loggingCursorHmacSecret !== 'string')
     throw new Error('aws_admin_api_logging_cursor_secret_required');
+  if (typeof secrets.adminCoreDatabaseUrl !== 'string')
+    throw new Error('aws_admin_api_core_database_url_required');
+  if (typeof secrets.adminPiiDatabaseUrl !== 'string')
+    throw new Error('aws_admin_api_pii_database_url_required');
+  const owners = [databaseUser(secrets.coreDatabaseUrl), databaseUser(secrets.piiDatabaseUrl)];
+  for (const reader of [secrets.adminCoreDatabaseUrl, secrets.adminPiiDatabaseUrl]) {
+    const user = databaseUser(reader);
+    if (user === undefined || user === '' || owners.includes(user))
+      throw new Error('aws_admin_api_reader_database_url_invalid');
+  }
 }
 
 /**

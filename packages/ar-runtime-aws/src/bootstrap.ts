@@ -42,8 +42,9 @@ export interface AwsSnapshotKeyReader {
 export interface AwsTenantAdminApiInput {
   config: AwsAdminApiConfig;
   adminDatabaseUrl: string;
-  coreDatabaseUrl: string;
-  piiDatabaseUrl: string;
+  /** SELECT-only reader roles on the tenant's Core and PII databases (never the owner URLs). */
+  adminCoreDatabaseUrl: string;
+  adminPiiDatabaseUrl: string;
   loggingCursorHmacSecret: string;
 }
 

@@ -83,6 +83,36 @@ export function buildPostgresRuntimeGrantStatements(
   return statements;
 }
 
+/**
+ * Generate PostgreSQL statements for a role that may only read a family's manifest tables and
+ * views (e.g. the admin console's reader of a tenant's Core or PII database). Unlike the
+ * `read_only` profile, no `readOnlyWriteExceptions` apply: those exist for a standby tenant
+ * runtime, not for a reader. Everything in `public` is revoked first so re-runs converge.
+ */
+export function buildPostgresSelectOnlyGrantStatements(
+  manifest: RuntimeRolePermissionManifest,
+  granteeRole: string
+): string[] {
+  const grantee = pgIdentifier(granteeRole);
+  const excluded = new Set(manifest.migrationTables ?? []);
+  const readTargets = [...manifest.tables, ...manifest.views];
+  if (readTargets.some((name) => excluded.has(name))) {
+    throw new Error('runtime_role_permission_migration_table_granted');
+  }
+  const statements: string[] = [
+    `GRANT USAGE ON SCHEMA public TO ${grantee}`,
+    `REVOKE CREATE ON SCHEMA public FROM ${grantee}`,
+    `REVOKE ALL ON ALL TABLES IN SCHEMA public FROM ${grantee}`,
+    `REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM ${grantee}`,
+  ];
+  if (readTargets.length > 0) {
+    statements.push(
+      `GRANT SELECT ON TABLE ${readTargets.map(pgIdentifier).join(', ')} TO ${grantee}`
+    );
+  }
+  return statements;
+}
+
 export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
   family: 'admin',
   tables: [

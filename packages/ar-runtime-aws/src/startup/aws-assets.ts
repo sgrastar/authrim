@@ -274,6 +274,8 @@ export async function loadAwsSamlDeployment(input: {
               config: manifest.adminApi,
               // Present: assertAwsAdminApiDeployment above refused the deployment otherwise.
               adminDatabaseUrl: config.adminDatabaseUrl as string,
+              adminCoreDatabaseUrl: config.adminCoreDatabaseUrl as string,
+              adminPiiDatabaseUrl: config.adminPiiDatabaseUrl as string,
               loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
             },
           }),

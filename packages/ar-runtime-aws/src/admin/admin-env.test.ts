@@ -191,8 +191,8 @@ describe('createAwsAdminRuntime', () => {
       assertReady: async () => {},
       rateLimit: { check: vi.fn() },
       adminDatabaseUrl: 'admin-url',
-      coreDatabaseUrl: 'core-url',
-      piiDatabaseUrl: 'pii-url',
+      adminCoreDatabaseUrl: 'core-reader-url',
+      adminPiiDatabaseUrl: 'pii-reader-url',
       loggingCursorHmacSecret: CURSOR_SECRET,
       createDatabase,
     });
@@ -206,8 +206,8 @@ describe('createAwsAdminRuntime', () => {
     expect(admin.env()).toBe(first);
     expect(createDatabase.mock.calls.map(([url]) => url)).toEqual([
       'admin-url',
-      'core-url',
-      'pii-url',
+      'core-reader-url',
+      'pii-reader-url',
     ]);
     expect(admin.config).toEqual(config);
   });
@@ -239,8 +239,8 @@ describe('createAwsAdminRuntime', () => {
         assertReady: async () => {},
         rateLimit: { check: vi.fn() },
         adminDatabaseUrl: 'a',
-        coreDatabaseUrl: 'c',
-        piiDatabaseUrl: 'p',
+        adminCoreDatabaseUrl: 'c',
+        adminPiiDatabaseUrl: 'p',
         loggingCursorHmacSecret: CURSOR_SECRET,
       })
     ).toThrow('aws_admin_api_config_invalid');

@@ -257,6 +257,22 @@ it('accepts an optional TLS admin database URL and rejects a downgraded one', ()
   ).toThrow('aws_deployment_config_invalid');
 });
 
+it('accepts optional TLS admin reader URLs and rejects downgraded ones', () => {
+  const value = {
+    ...secret,
+    adminCoreDatabaseUrl: adminSecrets.adminCoreDatabaseUrl,
+    adminPiiDatabaseUrl: adminSecrets.adminPiiDatabaseUrl,
+  };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+  for (const field of ['adminCoreDatabaseUrl', 'adminPiiDatabaseUrl'] as const)
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(
+        JSON.stringify({ ...value, [field]: value[field].replace('verify-full', 'require') }),
+        TENANT
+      )
+    ).toThrow('aws_deployment_config_invalid');
+});
+
 it('accepts an optional TLS admin owner URL beside the runtime URL', () => {
   const adminDatabaseUrl = secret.coreDatabaseUrl.replace('/core', '/admin');
   const adminDatabaseOwnerUrl = secret.piiDatabaseUrl.replace('/pii', '/admin');
@@ -528,6 +544,8 @@ const adminApi = {
 };
 const adminSecrets = {
   adminDatabaseUrl: 'postgres://user:test@admin.example.test/admin?sslmode=verify-full',
+  adminCoreDatabaseUrl: 'postgres://core_reader:test@core.example.test/core?sslmode=verify-full',
+  adminPiiDatabaseUrl: 'postgres://pii_reader:test@pii.example.test/pii?sslmode=verify-full',
   loggingCursorHmacSecret: 'A'.repeat(43),
 };
 
@@ -557,7 +575,7 @@ it('keeps the tenant load input unchanged when the manifest has no adminApi', as
   await loaded.close();
 });
 
-it('passes adminApi with its two secrets to the tenant load, and nothing else of them', async () => {
+it('passes adminApi with its secrets to the tenant load, and nothing else of them', async () => {
   const value = fixture(undefined, undefined, undefined, adminApi);
   value.getSecret.mockResolvedValue({
     arn: value.location.secretArn,
@@ -566,7 +584,13 @@ it('passes adminApi with its two secrets to the tenant load, and nothing else of
   });
   const loadTenant = adminLoader();
   const loaded = await loadAwsSamlDeployment({ ...value, loadTenant });
-  expect(loadTenant.mock.calls[0][0].adminApi).toEqual({ config: adminApi, ...adminSecrets });
+  const passed = loadTenant.mock.calls[0][0];
+  expect(passed.adminApi).toEqual({ config: adminApi, ...adminSecrets });
+  // The admin side gets the reader URLs; the tenant keeps its own (owner) connections.
+  expect(Object.values(passed.adminApi ?? {})).not.toContain(secret.coreDatabaseUrl);
+  expect(Object.values(passed.adminApi ?? {})).not.toContain(secret.piiDatabaseUrl);
+  expect(passed.core.connectionString).toBe(secret.coreDatabaseUrl);
+  expect(passed.pii.connectionString).toBe(secret.piiDatabaseUrl);
   await loaded.close();
 });
 
@@ -602,10 +626,20 @@ it('loads with the full tenant readiness unless the serving entry asks otherwise
   await loaded.close();
 });
 
+const without = (field: keyof typeof adminSecrets) => {
+  const { [field]: _omitted, ...rest } = adminSecrets;
+  return rest;
+};
 it.each([
-  ['the admin database URL', { loggingCursorHmacSecret: adminSecrets.loggingCursorHmacSecret }],
-  ['the cursor secret', { adminDatabaseUrl: adminSecrets.adminDatabaseUrl }],
-  ['both', {}],
+  ['the admin database URL', without('adminDatabaseUrl')],
+  ['the cursor secret', without('loggingCursorHmacSecret')],
+  ['the Core reader URL', without('adminCoreDatabaseUrl')],
+  ['the PII reader URL', without('adminPiiDatabaseUrl')],
+  [
+    'a reader URL other than the owner (the Core owner as Core reader)',
+    { ...adminSecrets, adminCoreDatabaseUrl: secret.coreDatabaseUrl },
+  ],
+  ['any admin secret', {}],
 ])('refuses adminApi without %s before downloading backup contents', async (_name, extra) => {
   const value = fixture(undefined, undefined, undefined, adminApi);
   value.getSecret.mockResolvedValue({

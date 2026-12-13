@@ -47,6 +47,7 @@ export {
   PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST,
   POSTGRES_RUNTIME_PERMISSION_MANIFESTS,
   buildPostgresRuntimeGrantStatements,
+  buildPostgresSelectOnlyGrantStatements,
   type RuntimeDatabaseProfile,
   type RuntimeRolePermissionManifest,
   type StandbyWriteException,
