@@ -525,6 +525,160 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
     });
   });
 
+  describe('an audit record committed with the save', () => {
+    const tenant = { type: 'tenant', id: 'tenant-a' } as const;
+    const auditRows = () =>
+      db
+        .prepare("SELECT id, action, resource_id FROM admin_audit_log WHERE action='fixture.audit'")
+        .all();
+    function audited(id: string) {
+      return {
+        statements: [
+          {
+            sql: `INSERT INTO admin_audit_log (id, tenant_id, action, result, created_at)
+                  VALUES (?, 'tenant-a', 'fixture.audit', 'success', 1)`,
+            params: [id],
+          },
+        ],
+      };
+    }
+    async function saved() {
+      const current = await manager().getAll('security', tenant);
+      const data = { 'security.enabled': false };
+      return { expected: current.version, document: { data, version: generateVersion(data) } };
+    }
+
+    it('commits the document and the record together', async () => {
+      const { expected, document } = await saved();
+      await expect(
+        store.compareAndSet('security', tenant, expected, document, undefined, audited('a1'))
+      ).resolves.toBe(true);
+      expect((await store.load('security', tenant))?.version).toBe(document.version);
+      expect(auditRows()).toEqual([{ id: 'a1', action: 'fixture.audit', resource_id: null }]);
+    });
+
+    it('commits neither when another save won the race', async () => {
+      const { expected, document } = await saved();
+      const other = { 'security.enabled': true, extra: 1 };
+      await store.compareAndSet('security', tenant, expected, {
+        data: other,
+        version: generateVersion(other),
+      });
+      await expect(
+        store.compareAndSet('security', tenant, expected, document, undefined, audited('a2'))
+      ).resolves.toBe(false);
+      expect((await store.load('security', tenant))?.version).toBe(generateVersion(other));
+      expect(auditRows()).toEqual([]);
+    });
+
+    it('saves nothing and throws when the record cannot be written', async () => {
+      const { expected, document } = await saved();
+      db.prepare(
+        "INSERT INTO admin_audit_log (id, tenant_id, action, result, created_at) VALUES ('taken', 'tenant-a', 'fixture.audit', 'success', 1)"
+      ).run();
+      await expect(
+        store.compareAndSet('security', tenant, expected, document, undefined, audited('taken'))
+      ).rejects.toThrow();
+      expect((await store.load('security', tenant))?.version).toBe(expected);
+      expect(auditRows()).toEqual([{ id: 'taken', action: 'fixture.audit', resource_id: null }]);
+    });
+
+    it('refuses an empty record, a missing batch and the Mapping Set history beside it', async () => {
+      const { expected, document } = await saved();
+      await expect(
+        store.compareAndSet('security', tenant, expected, document, undefined, { statements: [] })
+      ).rejects.toThrow('settings_canonical_store_invalid');
+      const { batch: _batch, ...noBatch } = adapter(db);
+      await expect(
+        new DatabaseSettingsCanonicalStore(noBatch, () => now++).compareAndSet(
+          'security',
+          tenant,
+          expected,
+          document,
+          undefined,
+          audited('a3')
+        )
+      ).rejects.toThrow('settings_canonical_batch_required');
+      expect((await store.load('security', tenant))?.version).toBe(expected);
+      expect(auditRows()).toEqual([]);
+    });
+
+    it('lets the manager save a change only with its record, and never calls the callback', async () => {
+      const auditCallback = vi.fn(async () => undefined);
+      const coCommitAudit = vi.fn(async (event: { category: string; actor: string }) => [
+        {
+          sql: `INSERT INTO admin_audit_log (id, tenant_id, action, resource_id, result, created_at)
+                VALUES ('m1', 'tenant-a', 'fixture.audit', ?, 'success', 1)`,
+          params: [`${event.category}:${event.actor}`],
+        },
+      ]);
+      const settings = category(
+        new SettingsManager({
+          env: {},
+          kv: {
+            get: async (key: string) => values.get(key) ?? null,
+            put,
+          } as unknown as KVNamespace,
+          canonicalStore: store,
+          cacheTTL: 0,
+          strictReads: true,
+          auditCallback,
+          coCommitAudit,
+        })
+      );
+      const { version } = await settings.getAll('security', tenant);
+      const result = await settings.patch(
+        'security',
+        tenant,
+        { ifMatch: version, set: { 'security.enabled': false } },
+        'admin-1'
+      );
+      expect(result.applied).toEqual(['security.enabled']);
+      expect(auditRows()).toEqual([
+        { id: 'm1', action: 'fixture.audit', resource_id: 'security:admin-1' },
+      ]);
+      expect(coCommitAudit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'settings.updated',
+          category: 'security',
+          diff: { 'security.enabled': { before: true, after: false } },
+        })
+      );
+      expect(auditCallback).not.toHaveBeenCalled();
+      await expect(settings.patchMany(tenant, [], 'admin-1')).rejects.toThrow(
+        'settings_audit_co_commit_unsupported'
+      );
+    });
+
+    it('lets the manager refuse a change when its record cannot be written', async () => {
+      const settings = category(
+        new SettingsManager({
+          env: {},
+          kv: {
+            get: async (key: string) => values.get(key) ?? null,
+            put,
+          } as unknown as KVNamespace,
+          canonicalStore: store,
+          cacheTTL: 0,
+          strictReads: true,
+          coCommitAudit: async () => {
+            throw new Error('audit_unavailable');
+          },
+        })
+      );
+      const { version } = await settings.getAll('security', tenant);
+      await expect(
+        settings.patch(
+          'security',
+          tenant,
+          { ifMatch: version, set: { 'security.enabled': false } },
+          'admin-1'
+        )
+      ).rejects.toThrow('audit_unavailable');
+      expect((await store.load('security', tenant))?.version).toBe(version);
+    });
+  });
+
   describe('saving several categories at once', () => {
     const tenant = { type: 'tenant', id: 'tenant-a' } as const;
     function twoCategories() {

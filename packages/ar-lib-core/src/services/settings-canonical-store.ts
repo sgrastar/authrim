@@ -3,6 +3,7 @@ import type {
   CanonicalSettingsDocument,
   SettingScope,
   SettingsCanonicalStore,
+  SettingsCoCommit,
 } from '../utils/settings-manager';
 import { generateVersion, settingsStorageKey } from '../utils/settings-manager';
 import { sanitizeObject } from '../utils/security';
@@ -292,11 +293,16 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     scope: SettingScope,
     expectedVersion: string,
     value: CanonicalSettingsDocument,
-    history?: IdentityMappingLevelHistoryInput
+    history?: IdentityMappingLevelHistoryInput,
+    coCommit?: SettingsCoCommit
   ): Promise<boolean> {
     if (!VERSION_HASH_PATTERN.test(expectedVersion)) invalid();
     const key = identity(category, scope);
     const saved = document(value);
+    if (coCommit) {
+      if (history) invalid();
+      return this.compareAndSetWith(key, expectedVersion, saved, coCommit);
+    }
     if (history) {
       if (
         !this.database.batch ||
@@ -452,6 +458,62 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       [saved.json, saved.version, this.timestamp(), ...key.params, expectedVersion]
     );
     return result.success && result.rowsAffected === 1;
+  }
+
+  /**
+   * One save and the caller's statements (its audit record) in one atomic batch: the update from
+   * the expected version, the statements, and a last statement that breaks a constraint of the
+   * table on purpose unless the document now holds this save's version, so a lost race rolls the
+   * statements back with it. True when the batch committed; the document then holds this save's
+   * version (the same document saved by another request at the same moment also commits, with
+   * this request's record). False only for a refused race. Any other failure is thrown, nothing
+   * of it saved, and an outcome that cannot be told is thrown too, never reported as saved.
+   */
+  private async compareAndSetWith(
+    key: ReturnType<typeof identity>,
+    expectedVersion: string,
+    saved: { json: string; version: string },
+    coCommit: SettingsCoCommit
+  ): Promise<boolean> {
+    if (!this.database.batch) throw new Error('settings_canonical_batch_required');
+    if (coCommit.statements.length === 0) invalid();
+    const now = this.timestamp();
+    try {
+      await this.database.batch(
+        [
+          {
+            sql: `UPDATE settings_documents
+            SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+            WHERE ${key.where} AND version_hash=?`,
+            params: [saved.json, saved.version, now, ...key.params, expectedVersion],
+          },
+          ...coCommit.statements.map((statement) => ({ ...statement })),
+          {
+            sql: `INSERT INTO settings_documents (id, doc_kind, scope_kind, category_or_key, created_at, updated_at) SELECT NULL, 'settings_document', 'tenant', '', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM settings_documents WHERE ${key.where} AND version_hash=?)`,
+            params: [...key.params, saved.version],
+          },
+        ],
+        // Never replayed: a try whose answer was lost may have committed.
+        { retry: false }
+      );
+      return true;
+    } catch (error) {
+      const current = await this.database.queryOne<{ version_hash: string | null }>(
+        `SELECT version_hash FROM settings_documents WHERE ${key.where}`,
+        key.params,
+        { consistencyClass: 'primary_required' }
+      );
+      // Moved to another version: a race, refused only when the check refused it on its only try.
+      if (
+        current?.version_hash !== expectedVersion &&
+        current?.version_hash !== saved.version &&
+        refusedOnItsOnlyTry(error)
+      )
+        return false;
+      // Still at the expected version (a statement of the batch failed: nothing saved), or at this
+      // save's version without proof that this batch put it there.
+      throw error;
+    }
   }
 
   /**
