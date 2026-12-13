@@ -93,7 +93,50 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/[A-Za-z0-9/+=,.@_-]+$
+  ConsoleCertificateArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):acm:us-east-1:[0-9]{12}:certificate/[0-9a-fA-F-]+$
+    Description: >-
+      us-east-1 ACM certificate covering the ConsoleOrigin host; set, the distribution answers on
+      that host (an alias) instead of only its CloudFront domain.
+  AdminApiDomainName:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^d-[a-z0-9]+\.execute-api\.[a-z0-9-]+\.amazonaws\.com$
+    Description: >-
+      Regional domain name (workload output RegionalDomainName) of the serving API's custom domain
+      for the console host. Set, /api/admin/* on the console host goes to the Authrim serving
+      function with the viewer Host forwarded, so the runtime sees the console host.
 Rules:
+  ConsoleAliasNeedsOrigin:
+    RuleCondition:
+      Fn::Not:
+        - Fn::Equals:
+            - Ref: ConsoleCertificateArn
+            - ''
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Equals:
+                - Ref: ConsoleOrigin
+                - ''
+        AssertDescription: ConsoleCertificateArn needs ConsoleOrigin (the alias host).
+  AdminApiNeedsConsoleAlias:
+    RuleCondition:
+      Fn::Not:
+        - Fn::Equals:
+            - Ref: AdminApiDomainName
+            - ''
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Equals:
+                - Ref: ConsoleCertificateArn
+                - ''
+        AssertDescription: >-
+          AdminApiDomainName needs the console alias: the Admin API is served on the console host
+          only.
   SecretPairMustBeComplete:
     Assertions:
       - Assert:
@@ -150,6 +193,16 @@ Conditions:
       - Fn::Equals:
           - Ref: PermissionsBoundaryArn
           - ''
+  HasConsoleAlias:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: ConsoleCertificateArn
+          - ''
+  HasAdminApiOrigin:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: AdminApiDomainName
+          - ''
 Mappings:
   # AWS managed CloudFront policy IDs.
   ManagedPolicies:
@@ -157,6 +210,7 @@ Mappings:
       CachingOptimized: 658327ea-f89d-4fab-a63d-7e88639e58f6
       CachingDisabled: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
       AllViewerExceptHostHeader: b689b0a8-53d0-40ab-baf2-68738e2966ac
+      AllViewer: 216adef6-5c7f-47e4-b989-5492eafa07d3
 Resources:
   ConsoleApi:
     Type: AWS::ApiGatewayV2::Api
@@ -343,9 +397,24 @@ Resources:
         IPV6Enabled: true
         PriceClass:
           Ref: PriceClass
+        Aliases:
+          Fn::If:
+            - HasConsoleAlias
+            - - Fn::Select:
+                  - 2
+                  - Fn::Split:
+                      - /
+                      - Ref: ConsoleOrigin
+            - Ref: AWS::NoValue
         ViewerCertificate:
-          CloudFrontDefaultCertificate: true
-          MinimumProtocolVersion: TLSv1
+          Fn::If:
+            - HasConsoleAlias
+            - AcmCertificateArn:
+                Ref: ConsoleCertificateArn
+              SslSupportMethod: sni-only
+              MinimumProtocolVersion: TLSv1.2_2021
+            - CloudFrontDefaultCertificate: true
+              MinimumProtocolVersion: TLSv1
         Origins:
           - Id: static
             DomainName:
@@ -368,6 +437,17 @@ Resources:
               OriginSSLProtocols:
                 - TLSv1.2
               OriginReadTimeout: 30
+          - Fn::If:
+              - HasAdminApiOrigin
+              - Id: admin-api
+                DomainName:
+                  Ref: AdminApiDomainName
+                CustomOriginConfig:
+                  OriginProtocolPolicy: https-only
+                  OriginSSLProtocols:
+                    - TLSv1.2
+                  OriginReadTimeout: 30
+              - Ref: AWS::NoValue
         CacheBehaviors:
           - PathPattern: /_authrim_admin/immutable/*
             TargetOriginId: static
@@ -386,6 +466,33 @@ Resources:
                 - CachingOptimized
             ResponseHeadersPolicyId:
               Ref: StaticResponseHeadersPolicy
+          - Fn::If:
+              - HasAdminApiOrigin
+              # The Host header is forwarded: API Gateway selects the console host's custom domain
+              # by it, and the runtime routes admin requests by that domain. Never cached.
+              - PathPattern: /api/admin/*
+                TargetOriginId: admin-api
+                ViewerProtocolPolicy: https-only
+                AllowedMethods:
+                  - GET
+                  - HEAD
+                  - OPTIONS
+                  - PUT
+                  - POST
+                  - PATCH
+                  - DELETE
+                Compress: false
+                CachePolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - CachingDisabled
+                OriginRequestPolicyId:
+                  Fn::FindInMap:
+                    - ManagedPolicies
+                    - Ids
+                    - AllViewer
+              - Ref: AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: console
           ViewerProtocolPolicy: redirect-to-https

@@ -102,7 +102,9 @@ test('hashed files go to S3 as GET/HEAD only and everything else to the console'
   assert.equal(distributionConfig.Enabled, true);
   assert.equal(distributionConfig.HttpVersion, 'http2and3');
   assert.equal(distributionConfig.IPV6Enabled, true);
-  assert.equal(distributionConfig.Aliases, undefined);
+  // No alias unless the us-east-1 console certificate is given (see the console-host test).
+  assert.deepEqual(distributionConfig.Aliases['Fn::If'][0], 'HasConsoleAlias');
+  assert.deepEqual(distributionConfig.Aliases['Fn::If'][2], { Ref: 'AWS::NoValue' });
   assert.equal(template.Parameters.PriceClass.Default, 'PriceClass_200');
   assert.deepEqual(template.Parameters.PriceClass.AllowedValues, [
     'PriceClass_100',
@@ -119,8 +121,11 @@ test('hashed files go to S3 as GET/HEAD only and everything else to the console'
   assert.deepEqual(origins.console.CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
   assert.equal(origins.console.CustomOriginConfig.OriginReadTimeout, 30);
 
-  assert.equal(distributionConfig.CacheBehaviors.length, 1);
-  const [immutable] = distributionConfig.CacheBehaviors;
+  // The second behavior exists only with AdminApiDomainName (see the console-host test).
+  assert.equal(distributionConfig.CacheBehaviors.length, 2);
+  const [immutable, adminApi] = distributionConfig.CacheBehaviors;
+  assert.equal(adminApi['Fn::If'][0], 'HasAdminApiOrigin');
+  assert.deepEqual(adminApi['Fn::If'][2], { Ref: 'AWS::NoValue' });
   assert.equal(immutable.PathPattern, '/_authrim_admin/immutable/*');
   assert.equal(immutable.TargetOriginId, 'static');
   assert.deepEqual(immutable.AllowedMethods, ['GET', 'HEAD']);
@@ -314,4 +319,46 @@ test('the resource dependency graph has no cycle', () => {
     ),
     true
   );
+});
+
+test('the console host carries /api/admin/* to the serving API with Host forwarded, nothing else', () => {
+  assert.deepEqual(distributionConfig.Aliases['Fn::If'][1], [
+    { 'Fn::Select': [2, { 'Fn::Split': ['/', { Ref: 'ConsoleOrigin' }] }] },
+  ]);
+  const certificate = distributionConfig.ViewerCertificate['Fn::If'];
+  assert.equal(certificate[0], 'HasConsoleAlias');
+  assert.deepEqual(certificate[1], {
+    AcmCertificateArn: { Ref: 'ConsoleCertificateArn' },
+    SslSupportMethod: 'sni-only',
+    MinimumProtocolVersion: 'TLSv1.2_2021',
+  });
+  assert.deepEqual(certificate[2], {
+    CloudFrontDefaultCertificate: true,
+    MinimumProtocolVersion: 'TLSv1',
+  });
+  assert.match(template.Parameters.ConsoleCertificateArn.AllowedPattern, /:acm:us-east-1:/u);
+  const origin = distributionConfig.Origins.find((item) => item['Fn::If'])['Fn::If'];
+  assert.equal(origin[0], 'HasAdminApiOrigin');
+  assert.deepEqual(origin[1].DomainName, { Ref: 'AdminApiDomainName' });
+  assert.equal(origin[1].CustomOriginConfig.OriginProtocolPolicy, 'https-only');
+  assert.deepEqual(origin[1].CustomOriginConfig.OriginSSLProtocols, ['TLSv1.2']);
+  const behavior = distributionConfig.CacheBehaviors[1]['Fn::If'][1];
+  assert.equal(behavior.PathPattern, '/api/admin/*');
+  assert.equal(behavior.TargetOriginId, 'admin-api');
+  assert.equal(behavior.ViewerProtocolPolicy, 'https-only');
+  assert.equal(behavior.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
+  // API Gateway picks the console host's custom domain by Host; the runtime routes by that domain.
+  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewer');
+  assert.equal(managed.AllViewer, '216adef6-5c7f-47e4-b989-5492eafa07d3');
+  assert.match(
+    'd-abc123.execute-api.ap-northeast-1.amazonaws.com',
+    new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')
+  );
+  assert.doesNotMatch(
+    'evil.example.test',
+    new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')
+  );
+  // The Admin API needs the alias, and the alias needs the origin (deploy-time rules).
+  assert.ok(template.Rules.AdminApiNeedsConsoleAlias);
+  assert.ok(template.Rules.ConsoleAliasNeedsOrigin);
 });
