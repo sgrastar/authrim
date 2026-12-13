@@ -1,8 +1,10 @@
 // The log store's hot (database) side on a real PostgreSQL migrated with the admin-postgresql stream,
 // in the hot-only configuration (AUTHRIM_LOG_ARCHIVE_HOT_ONLY=enabled, no remote archive): a prepared
 // row write co-committed with a caller statement and the admin audit receipt, read back through
-// the hot read and decrypted; an idempotent duplicate; a failed batch that leaves nothing; and the
-// restore-hold guard judged by the database clock. Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
+// the hot read and decrypted; an idempotent duplicate; a failed batch that leaves nothing; the
+// restore-hold guard judged by the database clock; and the hot-only deletion duties (expiry by the
+// database clock, subject erasure to completion, tenant purge of one tenant only). Skipped without
+// AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { Client, Pool } from 'pg';
@@ -27,6 +29,13 @@ import {
   adminAuditReceiptStatement,
   confirmAdminAuditReceipt,
 } from '@authrim/ar-lib-core/services/admin-audit-receipts';
+import {
+  expireLogIcebergHotOnlyRecords,
+  purgeLogIcebergHotOnlyTenants,
+  requestLogIcebergHotOnlyTenantPurge,
+  type LogIcebergHotOnlyDeletionPorts,
+} from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
+import { eraseLogIcebergSubjectPage } from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
 
@@ -40,6 +49,8 @@ const TENANT_KEY = 'tk-tenant-a';
 const DATASET = 'admin.admin_audit_log';
 const KEYS = { rootKeyHex: 'ab'.repeat(32), contentHmacKeyHex: 'cd'.repeat(32), keyVersion: 1 };
 const ACTIVATED_AT = '2026-01-01T00:00:00.000Z';
+const SUBJECT = '008fdf61-b30f-4b8a-97a5-16b9c5c8bdbd';
+const OTHER_SUBJECT = '7d0c1a52-6f3e-4b8a-9c2d-1e5f4a3b2c1d';
 
 const env = {
   AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
@@ -331,5 +342,127 @@ const env = {
     await hold(changed.record, 'holding', future + 1);
     await adapter.batch(changed.statements);
     expect(await records('audit-hold-scope')).toBe(0);
+  });
+
+  const config = resolveLogIcebergConfig(env);
+  // The tenant backup permit is Control's; on this database-only test it admits every tenant.
+  const ports = (): LogIcebergHotOnlyDeletionPorts => ({
+    admin: adapter,
+    cover: (_, run) => run(),
+  });
+  async function write(row: LogIcebergRowWrite): Promise<void> {
+    await adapter.batch((await prepareLogIcebergRowWrite(env, adapter, row)).statements);
+  }
+
+  it('expires only records whose expiry passed by the database clock, keeping records without one', async () => {
+    const past = Date.now() - 60_000;
+    await write(input('expiry-past', past));
+    await write(input('expiry-future', Date.now() + 86_400_000));
+    await write(input('expiry-none', null));
+    const pastId = await logIcebergRecordId({
+      tenant_key: TENANT_KEY,
+      source_dataset: DATASET,
+      event_id: 'expiry-past',
+    });
+    expect(await records('expiry-past')).toBe(1);
+    const result = await expireLogIcebergHotOnlyRecords(config, ports());
+    expect(result).toMatchObject({ failed: 0, deferred: 0, complete: true });
+    expect(result.removed).toBeGreaterThanOrEqual(1);
+    expect(await records('expiry-past')).toBe(0);
+    expect(await records('expiry-future')).toBe(1);
+    expect(await records('expiry-none')).toBe(1);
+    expect(await records('audit-1')).toBe(1);
+    // The receipt stays as an erased tombstone, so a retry is not written again.
+    const { rows } = await pool.query<{ state: string; expires_at: string }>(
+      "SELECT state,expires_at FROM log_iceberg_records WHERE record_kind='event_receipt' AND id=$1",
+      [`event_receipt:${pastId}`]
+    );
+    expect(rows.map((row) => [row.state, Number(row.expires_at)])).toEqual([['erased', past]]);
+    await write(input('expiry-past', past));
+    expect(await records('expiry-past')).toBe(0);
+    expect(await expireLogIcebergHotOnlyRecords(config, ports())).toEqual({
+      removed: 0,
+      failed: 0,
+      deferred: 0,
+      complete: true,
+    });
+  });
+
+  it('erases a subject physically and completes, keeping the deny for later writes', async () => {
+    const pii = (eventId: string, subjectId: string): LogIcebergRowWrite => ({
+      ...input(eventId),
+      sourceDataset: 'pii.pii_log',
+      logType: 'pii',
+      overview: { subject_id: subjectId },
+    });
+    for (const id of ['pii-1', 'pii-2', 'pii-3']) await write(pii(id, SUBJECT));
+    await write(pii('pii-other', OTHER_SUBJECT));
+    const piiRecords = () =>
+      count(
+        "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record' AND source_dataset='pii.pii_log'",
+        []
+      );
+    expect(await piiRecords()).toBe(4);
+    const unused = () => {
+      throw new Error('hot_only_must_not_reach_the_archive');
+    };
+    const erase = () =>
+      eraseLogIcebergSubjectPage(
+        config,
+        { admin: adapter, catalog: { loadTable: unused, commit: unused }, store: unused },
+        {
+          tenantId: TENANT,
+          sourceDataset: 'pii.pii_log',
+          subjectId: SUBJECT,
+          tenantKey: TENANT_KEY,
+        }
+      );
+    expect(await erase()).toEqual({ complete: true, removed: 3 });
+    expect(await piiRecords()).toBe(1);
+    const { rows } = await pool.query<{ state: string; removed_count: string }>(
+      "SELECT state,removed_count FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=$1",
+      [SUBJECT]
+    );
+    expect(rows.map((row) => [row.state, Number(row.removed_count)])).toEqual([['completed', 3]]);
+    // The lease row is released.
+    expect(
+      await count(
+        "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace='scheduled_task_lease' AND state_key='log_iceberg:hot_only'",
+        []
+      )
+    ).toBe(0);
+    // The deny keeps a later write of the subject out; a repeat is complete at once.
+    await write(pii('pii-late', SUBJECT));
+    expect(await piiRecords()).toBe(1);
+    expect(await erase()).toEqual({ complete: true, removed: 3 });
+  });
+
+  it('purges every record of the requested tenant only, once, and completes the request', async () => {
+    await pool.query(
+      `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,tenant_key,source_dataset,event_id,state,event_at,created_at)
+       VALUES($1,'record','tenant-b','tk-tenant-b',$2,'b-1','published',$3,$3)`,
+      ['f'.repeat(64), DATASET, now]
+    );
+    const tenantRecords = (tenantId: string) =>
+      count(
+        "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=$1",
+        [tenantId]
+      );
+    expect(await tenantRecords(TENANT)).toBeGreaterThan(0);
+    expect(await requestLogIcebergHotOnlyTenantPurge(config, adapter, TENANT)).toBe(1);
+    expect(await requestLogIcebergHotOnlyTenantPurge(config, adapter, TENANT)).toBe(0);
+    let result;
+    for (let run = 0; run < 10; run++) {
+      result = await purgeLogIcebergHotOnlyTenants(config, ports());
+      if (result.completed) break;
+    }
+    expect(result).toMatchObject({ failed: 0, deferred: 0, completed: 1, complete: true });
+    expect(await tenantRecords(TENANT)).toBe(0);
+    expect(await tenantRecords('tenant-b')).toBe(1);
+    const { rows } = await pool.query<{ status: string; purge_state: string }>(
+      "SELECT status,purge_state FROM admin_jobs WHERE job_type='log_iceberg_hot_only_purge' AND tenant_id=$1",
+      [TENANT]
+    );
+    expect(rows).toEqual([{ status: 'completed', purge_state: 'completed' }]);
   });
 });
