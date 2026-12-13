@@ -9,7 +9,10 @@ import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-ports';
-import { createNoRolloutControlReadPort } from '../control/local-control-port';
+import {
+  createNoRolloutControlReadPort,
+  type LocalControlReadPort,
+} from '../control/local-control-port';
 import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-runtime';
 import { createAwsEventRuntimePorts } from '../event-runtime';
 import type { AwsAdminApiConfig } from './admin-api-config';
@@ -80,6 +83,11 @@ export interface AwsAdminDatabases {
   core: DatabaseAdapter;
   /** Admin-only SELECT-only connection to the tenant's PII database (int8 as numbers). */
   pii: DatabaseAdapter;
+  /**
+   * A fresh environment with the Control database only: its runtime role's connection, which may
+   * SELECT the release rollout fence's tables and nothing else. The restored path never has it.
+   */
+  control?: DatabaseAdapter;
 }
 
 export interface CreateAwsAdminEnvInput {
@@ -128,6 +136,11 @@ export interface ComposeAwsAdminEnvInput {
   loggingCursorHmacSecret: string;
   /** The durable audit writer of `tenantId`; the admin event port records through it. */
   audit: AuditRuntimePorts;
+  /**
+   * The release rollout fence's Control read, over a real Control database (a fresh environment
+   * that has one). Absent: the no-rollout port, which only a read-only Admin API may compose.
+   */
+  control?: LocalControlReadPort;
 }
 
 /**
@@ -166,8 +179,10 @@ export function composeAwsAdminEnv(
     ALLOWED_ORIGINS: config.origin,
     LOGGING_CURSOR_HMAC_SECRET: input.loggingCursorHmacSecret,
     RUNTIME_DATA_PORTS: input.dataPorts,
-    // No Control database: answers "no rollout", which it only builds for a read-only Admin API.
-    CONTROL: createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
+    // Only getReleaseMigrationRolloutStatus is offered; every other Control method is absent, so
+    // shared code that needs one refuses by name. With no Control database the port answers "no
+    // rollout", which it only builds for a read-only Admin API.
+    CONTROL: input.control ?? createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
     // Never the base's: a restored tenant's event port takes three-segment types only.
     EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({
       tenantId: input.tenantId,
@@ -270,14 +285,17 @@ export interface CreateLazyAwsAdminRuntimeInput {
   adminDatabaseUrl: string;
   adminCoreDatabaseUrl: string;
   adminPiiDatabaseUrl: string;
+  /** The Control database's runtime role URL; a fresh environment with that family only. */
+  controlDatabaseUrl?: string;
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
-  /** Builds the admin Env over the three admin connections (createAwsAdminEnv or the fresh one). */
+  /** Builds the admin Env over the admin connections (createAwsAdminEnv or the fresh one). */
   compose(this: void, config: AwsAdminApiConfig, databases: AwsAdminDatabases): Env;
 }
 
 /**
- * The lazy runtime both paths share. Only the three URLs given here are ever opened: the
- * restricted Admin runtime role and the SELECT-only Core and PII readers.
+ * The lazy runtime both paths share. Only the URLs given here are ever opened: the restricted
+ * Admin runtime role, the SELECT-only Core and PII readers and, when given, the Control
+ * database's SELECT-only runtime role.
  */
 export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput): AwsAdminRuntime {
   const config = normalizeAwsAdminApiConfig(input.config);
@@ -293,12 +311,16 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
     env() {
       if (closed) throw new Error('aws_admin_runtime_closed');
       if (built) return built;
-      const databases = {
-        admin: createDatabase(input.adminDatabaseUrl),
-        core: createDatabase(input.adminCoreDatabaseUrl),
-        pii: createDatabase(input.adminPiiDatabaseUrl),
-      };
-      opened.push(databases.admin, databases.core, databases.pii);
+      const admin = createDatabase(input.adminDatabaseUrl);
+      const core = createDatabase(input.adminCoreDatabaseUrl);
+      const pii = createDatabase(input.adminPiiDatabaseUrl);
+      opened.push(admin, core, pii);
+      const databases: AwsAdminDatabases = { admin, core, pii };
+      if (input.controlDatabaseUrl !== undefined) {
+        const control = createDatabase(input.controlDatabaseUrl);
+        opened.push(control);
+        databases.control = control;
+      }
       try {
         built = input.compose(config, databases);
         setupClosed ??= createAdminSetupClosedCheck(databases.admin);

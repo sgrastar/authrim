@@ -56,6 +56,7 @@ import {
   type MaintenanceDatabaseFamily,
   type MaintenanceDatabases,
   type MaintenanceMigrations,
+  type MaintenanceReaderRole,
   type MaintenanceRuntimeRole,
 } from './database';
 
@@ -77,6 +78,11 @@ export interface MaintenanceConfiguration {
   adminDatabase?: true;
   /** Rights of the Admin runtime role; set exactly when adminDatabase is, default read_only. */
   adminDatabaseProfile?: AdminDatabaseProfile;
+  /**
+   * Opt-in for the separate Control database (fresh environments only): its schema, and a runtime
+   * role that may only read the release rollout fence's tables. Absent keeps the bootstrap as before.
+   */
+  controlDatabase?: true;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -168,6 +174,7 @@ export function parseMaintenanceConfiguration(
             'read_only') as AdminDatabaseProfile,
         }
       : {}),
+    ...(environment.AUTHRIM_AWS_CONTROL_DATABASE ? { controlDatabase: true as const } : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -198,7 +205,11 @@ export function parseMaintenanceConfiguration(
       environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE
     ) ||
     // A profile without the opt-in would be silently ignored.
-    (!value.adminDatabase && Boolean(environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE))
+    (!value.adminDatabase && Boolean(environment.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE)) ||
+    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_CONTROL_DATABASE) ||
+    // The Control database serves the fresh environment's Admin API only: a restored tenant has
+    // no use for it, so the opt-in there is refused rather than provisioned for nothing.
+    (value.controlDatabase && !fresh)
   )
     invalid();
   const prefix = `arn:aws:secretsmanager:${value.region}:${value.bucketOwner}:secret:`;
@@ -375,9 +386,13 @@ function parseFixture(raw: Uint8Array): MaintenanceFixture {
     });
   return fixture;
 }
-/** The families this environment initializes: the three required ones, plus admin on opt-in. */
+/** The families this environment initializes: the three required ones, plus admin and control on opt-in. */
 function maintenanceFamilies(config: MaintenanceConfiguration): MaintenanceDatabaseFamily[] {
-  return [...DATABASE_FAMILIES, ...(config.adminDatabase ? (['admin'] as const) : [])];
+  return [
+    ...DATABASE_FAMILIES,
+    ...(config.adminDatabase ? (['admin'] as const) : []),
+    ...(config.controlDatabase ? (['control'] as const) : []),
+  ];
 }
 function databases(
   config: MaintenanceConfiguration,
@@ -390,6 +405,8 @@ function databases(
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminCoreDatabaseUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret') ||
+    Boolean(config.controlDatabase) !== Object.hasOwn(secret, 'controlDatabaseUrl') ||
+    Boolean(config.controlDatabase) !== Object.hasOwn(secret, 'controlDatabaseOwnerUrl') ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
@@ -400,6 +417,8 @@ function databases(
     state: secret.stateDatabaseUrl,
     // The bootstrap migrates as the owner; adminDatabaseUrl is the restricted runtime role's.
     ...(config.adminDatabase ? { admin: secret.adminDatabaseOwnerUrl } : {}),
+    // Likewise: controlDatabaseUrl is the Control database's SELECT-only runtime role.
+    ...(config.controlDatabase ? { control: secret.controlDatabaseOwnerUrl } : {}),
   };
   return Object.fromEntries(
     maintenanceFamilies(config).map((family) => {
@@ -486,6 +505,33 @@ function adminReaderRoles(
       ];
     })
   ) as MaintenanceAdminReaders;
+}
+/**
+ * The Control database's runtime role stored as controlDatabaseUrl: same database,
+ * `<database>_runtime` user. Only with the Control database.
+ */
+function controlRuntimeRole(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceReaderRole | undefined {
+  if (!config.controlDatabase) return undefined;
+  const name = `${config.databasePrefix}_control`;
+  const connectionString = secret.controlDatabaseUrl;
+  if (typeof connectionString !== 'string') invalid();
+  const url = new URL(connectionString);
+  if (
+    url.hostname !== config.host ||
+    Number(url.port) !== config.port ||
+    url.pathname !== `/${name}` ||
+    decodeURIComponent(url.username) !== `${name}_runtime` ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+  )
+    invalid();
+  return {
+    user: `${name}_runtime`,
+    password: decodeURIComponent(url.password),
+    connectionString,
+  };
 }
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
@@ -606,6 +652,7 @@ export async function handler(event: unknown) {
                 ),
               ]
             : []),
+          ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
         const seedText = await getSecret(config.configSecretArn, config.configSecretVersionId);
@@ -674,6 +721,18 @@ export async function handler(event: unknown) {
                   loggingCursorHmacSecret: password(),
                 }
               : {}),
+            ...(config.controlDatabase
+              ? {
+                  controlDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_control`,
+                    username: `${config.databasePrefix}_control_runtime`,
+                    password: password(),
+                  }),
+                  controlDatabaseOwnerUrl: urls.control,
+                }
+              : {}),
             ...('awsAdminIngressVerifySecret' in seed
               ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }
               : {}),
@@ -696,6 +755,7 @@ export async function handler(event: unknown) {
       const targets = databases(config, runtime);
       const adminRuntime = adminRuntimeRole(config, runtime);
       const adminReaders = adminReaderRoles(config, runtime);
+      const controlRuntime = controlRuntimeRole(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
         action.action === 'repair-audit-session-ids'
@@ -757,6 +817,7 @@ export async function handler(event: unknown) {
               }
             : {}),
           ...(adminReaders ? { adminReaders } : {}),
+          ...(controlRuntime ? { controlRuntime } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup
         // is closed), as an extra result field: the setup executor's initialize receipt copies

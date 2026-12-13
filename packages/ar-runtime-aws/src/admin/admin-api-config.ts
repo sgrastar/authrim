@@ -55,6 +55,37 @@ export function normalizeAwsAdminApiConfig(value: unknown): AwsAdminApiConfig {
   return { profile: profile as AwsAdminApiRouteProfile, mode: mode as 'read_only', origin };
 }
 
+/**
+ * Whether a route profile serves Admin API writes beyond signing in and out (and the setup
+ * enrolment, which ar-auth serves outside the release rollout fence). Total over the profiles, so
+ * a profile added later must say whether it writes. None does yet.
+ */
+export const AWS_ADMIN_API_PROFILE_WRITES = {
+  m0: false,
+  m0_setup: false,
+} as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+/** Whether this composition lets administrative writes reach ar-management's handlers. */
+export function awsAdminApiComposesWrites(config: AwsAdminApiConfig): boolean {
+  return (config.mode as string) !== 'read_only' || AWS_ADMIN_API_PROFILE_WRITES[config.profile];
+}
+
+export const AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED = 'aws_admin_api_control_database_required';
+
+/**
+ * A fresh environment's Control rule, checked at startup: a composition that writes needs the
+ * Control database, because every admin write passes the release rollout fence and only a real
+ * Control database can answer it honestly (the no-rollout port refuses to be built for anything
+ * but a read-only Admin API). Read-only compositions run with or without it, as before.
+ */
+export function assertAwsAdminControlComposition(input: {
+  composesWrites: boolean;
+  controlDatabaseUrl: string | undefined;
+}): void {
+  if (input.composesWrites && input.controlDatabaseUrl === undefined)
+    throw new Error(AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED);
+}
+
 /** What the deployment secret must hold once `adminApi` is set. */
 export interface AwsAdminApiSecretFields {
   adminDatabaseUrl?: string;

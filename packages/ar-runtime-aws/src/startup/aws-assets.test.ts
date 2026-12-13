@@ -732,6 +732,45 @@ it('accepts an optional base64url cursor secret and rejects a short or malformed
     ).toThrow('aws_deployment_config_invalid');
 });
 
+it.each([['controlDatabaseUrl'], ['controlDatabaseOwnerUrl']])(
+  'refuses %s on a restored tenant (the Control database is for fresh environments only)',
+  async (field) => {
+    const value = fixture(undefined, undefined, undefined, adminApi);
+    value.getSecret.mockResolvedValue({
+      arn: value.location.secretArn,
+      versionId: value.location.secretVersionId,
+      value: JSON.stringify({
+        ...secret,
+        ...adminSecrets,
+        [field]: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+      }),
+    });
+    const loadTenant = adminLoader();
+    await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+      'aws_deployment_load_failed'
+    );
+    expect(loadTenant).not.toHaveBeenCalled();
+  }
+);
+
+it('accepts the Control URLs in the shared secret parser only over verified TLS', () => {
+  const control = {
+    controlDatabaseUrl: 'postgres://c_runtime:p@db.example.test/c?sslmode=verify-full',
+    controlDatabaseOwnerUrl: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+  };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, ...control }), TENANT)).toEqual({
+    ...secret,
+    ...control,
+  });
+  for (const field of Object.keys(control))
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(
+        JSON.stringify({ ...secret, [field]: 'postgres://c:p@db.example.test/c' }),
+        TENANT
+      )
+    ).toThrow('aws_deployment_config_invalid');
+});
+
 it('refuses an ingress verify secret on a restored tenant (it has no CloudFront admin ingress)', async () => {
   const value = fixture(undefined, undefined, undefined, adminApi);
   value.getSecret.mockResolvedValue({

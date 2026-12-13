@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AWS_ADMIN_API_PROFILE_WRITES,
   assertAwsAdminApiDeployment,
+  assertAwsAdminControlComposition,
+  awsAdminApiComposesWrites,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
@@ -156,5 +159,30 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
     )) as { sharesSetupAdminHost: (adminOrigin: string, issuer: string) => boolean };
     expect(sharesAwsAdminHost(adminOrigin, issuer)).toBe(shared);
     expect(setup.sharesSetupAdminHost(adminOrigin, issuer)).toBe(shared);
+  });
+});
+
+describe('the Control rule (writes need the Control database)', () => {
+  it('finds no writing composition among today’s profiles and mode', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({ m0: false, m0_setup: false });
+    for (const profile of ['m0', 'm0_setup'] as const)
+      expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
+    // Any mode other than read_only counts as writing, whatever the profile.
+    expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
+  });
+
+  it('refuses a writing composition without the Control database, by name', () => {
+    const url = 'postgres://p_control_runtime:p@db.example.test/p_control?sslmode=verify-full';
+    expect(() =>
+      assertAwsAdminControlComposition({ composesWrites: true, controlDatabaseUrl: undefined })
+    ).toThrow(/^aws_admin_api_control_database_required$/u);
+    for (const [composesWrites, controlDatabaseUrl] of [
+      [true, url],
+      [false, url],
+      [false, undefined],
+    ] as const)
+      expect(() =>
+        assertAwsAdminControlComposition({ composesWrites, controlDatabaseUrl })
+      ).not.toThrow();
   });
 });

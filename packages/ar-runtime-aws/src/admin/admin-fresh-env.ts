@@ -26,13 +26,19 @@
  * - `LOGIN_UI_ENABLED`, `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
+ * - `CONTROL` (composed by composeAwsAdminEnv): with the Control database, the real release
+ *   rollout read (createLocalControlReadPort) over its SELECT-only runtime role, for this
+ *   environment's name; without it, the no-rollout port, which only a read-only Admin API may
+ *   compose. Either offers getReleaseMigrationRolloutStatus alone.
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { createLocalControlReadPort } from '../control/local-control-port';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
+import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
@@ -79,6 +85,13 @@ export interface CreateAwsFreshAdminEnvInput {
 export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(input.environmentName))
     throw new Error('aws_fresh_admin_env_invalid');
+  // Rows are selected by environment id: Control's RPC uses the caller's environment name.
+  const control = input.databases.control
+    ? createLocalControlReadPort({
+        database: input.databases.control,
+        environmentId: input.environmentName,
+      })
+    : undefined;
   const base = {
     DEFAULT_TENANT_ID: PLATFORM_TENANT_ID,
     ENVIRONMENT: 'production',
@@ -112,6 +125,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     state: input.state,
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
     audit: input.audit,
+    ...(control ? { control } : {}),
   });
 }
 
@@ -137,6 +151,17 @@ export async function assertAwsFreshAdminDatabasesReady(
   ]);
   if (role?.id !== PLATFORM_SUPER_ADMIN_ROLE_ID || tenant?.id !== PLATFORM_TENANT_ID)
     throw new Error('aws_fresh_admin_schema_not_ready');
+  if (databases.control) await assertAwsFreshControlDatabaseReady(databases.control);
+}
+
+/**
+ * The Control database as initialise left it: each table the release rollout fence reads exists
+ * and the runtime role may SELECT it. The tables hold no seed rows (no rollout recorded is the
+ * honest state of a new environment), so readability is the whole check; any error fails it.
+ */
+export async function assertAwsFreshControlDatabaseReady(control: DatabaseAdapter): Promise<void> {
+  for (const table of CONTROL_ROLLOUT_READER_TABLES)
+    await control.query(`SELECT 1 AS present FROM ${table} LIMIT 1`, []);
 }
 
 export interface CreateAwsFreshAdminRuntimeInput {
@@ -152,6 +177,11 @@ export interface CreateAwsFreshAdminRuntimeInput {
   /** The SELECT-only Core and PII reader roles' URLs; never the owner URLs. */
   adminCoreDatabaseUrl: string;
   adminPiiDatabaseUrl: string;
+  /**
+   * The Control database's SELECT-only runtime role URL (deployment secret controlDatabaseUrl),
+   * where the environment has that family; never its owner URL.
+   */
+  controlDatabaseUrl?: string;
   loggingCursorHmacSecret: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
@@ -170,6 +200,9 @@ export function createAwsFreshAdminRuntime(
     adminDatabaseUrl: input.adminDatabaseUrl,
     adminCoreDatabaseUrl: input.adminCoreDatabaseUrl,
     adminPiiDatabaseUrl: input.adminPiiDatabaseUrl,
+    ...(input.controlDatabaseUrl !== undefined
+      ? { controlDatabaseUrl: input.controlDatabaseUrl }
+      : {}),
     ...(input.createDatabase ? { createDatabase: input.createDatabase } : {}),
     async assertReady() {
       runtime.env();
