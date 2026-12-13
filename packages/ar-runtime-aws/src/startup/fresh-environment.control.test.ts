@@ -5,6 +5,7 @@
 import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
 import { loadAwsFreshEnvironmentDeployment, type AwsAssetReader } from './aws-assets';
@@ -153,8 +154,17 @@ describe('loadAwsFreshEnvironmentDeployment with the Control database', () => {
     const value = assets(base);
     await expect(value.load()).rejects.toThrow(/^aws_admin_api_control_database_required$/u);
     expect(value.loadEnvironment).not.toHaveBeenCalled();
-    // With it, the same composition loads.
-    await assets(withControl).load();
+    // With it, the same composition still needs the admin audit log store, by name.
+    const controlOnly = assets(withControl);
+    await expect(controlOnly.load()).rejects.toThrow(/^aws_admin_api_audit_store_required$/u);
+    expect(controlOnly.loadEnvironment).not.toHaveBeenCalled();
+    // With both, it loads and hands the store to the environment.
+    const adminAuditLogStore = generateAwsAdminAuditLogStore();
+    const both = assets({ ...withControl, adminAuditLogStore });
+    await both.load();
+    expect(both.loadEnvironment).toHaveBeenCalledWith(
+      expect.objectContaining({ adminAuditLogStore })
+    );
   });
 });
 

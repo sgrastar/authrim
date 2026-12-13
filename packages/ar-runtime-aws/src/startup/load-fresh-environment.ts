@@ -20,6 +20,7 @@ import { createAwsFreshAdminRuntime } from '../admin/admin-fresh-env';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import type { AwsPlatformAdminRuntime } from '../http-runtime';
 import type { AwsAdminIngress } from '../admin/admin-http';
+import type { AwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -34,6 +35,8 @@ export interface LoadAwsFreshEnvironmentInput {
   ingress: AwsAdminIngress;
   /** The Control database's runtime role (deployment secret controlDatabaseUrl), where present. */
   control?: { connectionString: string };
+  /** The admin audit log store (deployment secret adminAuditLogStore), where present. */
+  adminAuditLogStore?: AwsAdminAuditLogStore;
 }
 
 export interface LoadAwsFreshEnvironmentDependencies {
@@ -89,6 +92,7 @@ export async function loadAwsFreshEnvironment(
       adminPiiDatabaseUrl: input.adminApi.adminPiiDatabaseUrl,
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
+      ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),
       assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),
       ...(dependencies.createDatabase ? { createDatabase: dependencies.createDatabase } : {}),
     });

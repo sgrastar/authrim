@@ -54,8 +54,12 @@ describe('the AWS Admin API profiles against every registered route', () => {
     ]);
   });
 
-  it('reaches the same reads under m1_settings as under m0', () => {
+  it('reaches the reads of m0 under m1_settings, plus the admin audit list (not its detail)', () => {
     const reads = registered(READS);
-    expect(reachable(reads, 'm1_settings')).toEqual(reachable(reads, 'm0'));
+    expect(reachable(reads, 'm1_settings')).toEqual(
+      [...reachable(reads, 'm0'), 'GET /api/admin/admin-audit-log'].sort()
+    );
+    expect(reads).toContain('GET /api/admin/admin-audit-log/id-1');
+    expect(reachable(reads, 'm1_settings')).not.toContain('GET /api/admin/admin-audit-log/id-1');
   });
 });

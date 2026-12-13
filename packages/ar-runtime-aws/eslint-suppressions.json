@@ -24,11 +24,6 @@
       "count": 1
     }
   },
-  "src/startup/deployment-config.ts": {
-    "@typescript-eslint/no-unnecessary-type-assertion": {
-      "count": 3
-    }
-  },
   "src/startup/load-activated-tenant.ts": {
     "@typescript-eslint/no-unnecessary-type-assertion": {
       "count": 1

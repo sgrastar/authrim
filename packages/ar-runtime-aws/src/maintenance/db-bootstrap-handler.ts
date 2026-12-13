@@ -22,6 +22,7 @@ import {
   type AwsS3ObjectPin,
 } from '../startup/deployment-config';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
+import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { loadActivatedAwsSamlTenant } from '../startup/load-activated-tenant';
 import { runSyntheticAwsAuthenticationRehearsal } from './authentication-rehearsal';
 import { prepareBrowserSp } from './prepare-browser-sp';
@@ -83,6 +84,12 @@ export interface MaintenanceConfiguration {
    * role that may only read the release rollout fence's tables. Absent keeps the bootstrap as before.
    */
   controlDatabase?: true;
+  /**
+   * Opt-in for the admin audit log store (fresh environments with the Admin database only): the
+   * first initialise generates its keys, storage generation and activation time into the runtime
+   * secret (`adminAuditLogStore`), never again. Absent keeps the bootstrap as before.
+   */
+  adminAuditStore?: true;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -175,6 +182,7 @@ export function parseMaintenanceConfiguration(
         }
       : {}),
     ...(environment.AUTHRIM_AWS_CONTROL_DATABASE ? { controlDatabase: true as const } : {}),
+    ...(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE ? { adminAuditStore: true as const } : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -209,7 +217,14 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_CONTROL_DATABASE) ||
     // The Control database serves the fresh environment's Admin API only: a restored tenant has
     // no use for it, so the opt-in there is refused rather than provisioned for nothing.
-    (value.controlDatabase && !fresh)
+    (value.controlDatabase && !fresh) ||
+    ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
+    // The audit store's records live in the Admin database of a fresh environment.
+    (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
+    // The settings grants serve the settings save, which commits only with its audit record and
+    // passes the release rollout fence: both families must be there.
+    (value.adminDatabaseProfile === 'settings' &&
+      (!value.adminAuditStore || !value.controlDatabase))
   )
     invalid();
   const prefix = `arn:aws:secretsmanager:${value.region}:${value.bucketOwner}:secret:`;
@@ -407,6 +422,8 @@ function databases(
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret') ||
     Boolean(config.controlDatabase) !== Object.hasOwn(secret, 'controlDatabaseUrl') ||
     Boolean(config.controlDatabase) !== Object.hasOwn(secret, 'controlDatabaseOwnerUrl') ||
+    // The audit store's keys exist exactly when it was opted into (never generated later).
+    Boolean(config.adminAuditStore) !== Object.hasOwn(secret, 'adminAuditLogStore') ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
@@ -732,6 +749,11 @@ export async function handler(event: unknown) {
                   }),
                   controlDatabaseOwnerUrl: urls.control,
                 }
+              : {}),
+            // Generated once, here, with the rest of the runtime secret; a later initialise reads it
+            // back from the pinned version and never regenerates it.
+            ...(config.adminAuditStore
+              ? { adminAuditLogStore: generateAwsAdminAuditLogStore() }
               : {}),
             ...('awsAdminIngressVerifySecret' in seed
               ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }

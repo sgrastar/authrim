@@ -16,7 +16,14 @@ import {
 import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-runtime';
 import { createAwsEventRuntimePorts } from '../event-runtime';
 import type { AwsAdminApiConfig } from './admin-api-config';
-import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
+import {
+  AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
+  AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  awsAdminApiComposesWrites,
+  normalizeAwsAdminApiConfig,
+  sharesAwsAdminHost,
+} from './admin-api-config';
+import { awsAdminAuditLogStoreEnv, type AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
 import { createAdminSetupClosedCheck } from './admin-setup-state';
 import type { RateLimitStore } from '../storage/state-ports';
@@ -28,6 +35,7 @@ import {
 /** The Admin API mode each configured mode composes (by value, never by default). */
 const ADMIN_API_MODES = {
   read_only: 'read_only',
+  read_write: 'read_write',
 } as const satisfies Record<AwsAdminApiConfig['mode'], string>;
 
 /** The bindings the admin Env adds or replaces; nothing else differs from the tenant Env. */
@@ -45,6 +53,24 @@ export const AWS_ADMIN_ENV_KEYS = [
   'CONTROL',
   // The admin side's own event port (ADMIN_EVENT_TYPE), over the same audit writer.
   'EVENT_RUNTIME_PORTS',
+] as const;
+
+/**
+ * The bindings the admin audit log store adds (admin-audit-store.ts): the hot-only log store's
+ * configuration and keys, and the switch that commits each settings change with its audit record.
+ * Present exactly when the store is composed; otherwise removed, whatever the base carried.
+ */
+export const AWS_ADMIN_AUDIT_STORE_ENV_KEYS = [
+  'AUTHRIM_LOG_ARCHIVE_MODE',
+  'AUTHRIM_LOG_ARCHIVE_HOT_ONLY',
+  'AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION',
+  'AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION',
+  'AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT',
+  'LOG_ARCHIVE_ROOT_KEYRING',
+  'OBJECT_ENCRYPTION_ROOT_KEY',
+  'OBJECT_ENCRYPTION_KEY_VERSION',
+  'LOG_ARCHIVE_CONTENT_HMAC_KEY',
+  'ADMIN_SETTINGS_AUDIT_CO_COMMIT',
 ] as const;
 
 /**
@@ -141,6 +167,11 @@ export interface ComposeAwsAdminEnvInput {
    * that has one). Absent: the no-rollout port, which only a read-only Admin API may compose.
    */
   control?: LocalControlReadPort;
+  /**
+   * The admin audit log store (a fresh environment that has one). Required by a composition that
+   * writes: each settings change then commits with its encrypted audit record or not at all.
+   */
+  auditStore?: AwsAdminAuditLogStore;
 }
 
 /**
@@ -155,8 +186,18 @@ export function composeAwsAdminEnv(
   const config = normalizeAwsAdminApiConfig(input.config);
   const mode = ADMIN_API_MODES[config.mode];
   if (typeof input.audit?.append !== 'function') throw new Error('aws_admin_env_audit_missing');
+  if (awsAdminApiComposesWrites(config)) {
+    if (!input.control) throw new Error(AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED);
+    if (!input.auditStore) throw new Error(AWS_ADMIN_API_AUDIT_STORE_REQUIRED);
+  }
   const env: Record<string, unknown> = { ...base };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
+  for (const name of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) delete env[name];
+  if (input.auditStore)
+    Object.assign(env, {
+      ...awsAdminAuditLogStoreEnv(input.auditStore),
+      ADMIN_SETTINGS_AUDIT_CO_COMMIT: 'enabled',
+    } satisfies Record<(typeof AWS_ADMIN_AUDIT_STORE_ENV_KEYS)[number], string>);
   Object.assign(env, {
     // The tenant directory the tenant list and tenant info read (ar-management admin-tenants.ts,
     // admin-info.ts accept a runtime adapter in place of D1): the admin-only Core connection.

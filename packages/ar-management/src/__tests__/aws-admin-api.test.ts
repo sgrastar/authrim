@@ -233,12 +233,16 @@ describe('AWS Admin API M1 (settings) surface', () => {
   beforeEach(() => vi.mocked(worker.fetch).mockReset());
   const SAVE: [string, string] = ['PATCH', '/api/admin/platform/settings/environment-banner'];
 
-  it.each([...M0_ROUTES, SAVE])('delegates %s %s to the existing worker', async (method, path) => {
-    expect(isAwsAdminApiRoute(method, path, 'm1_settings')).toBe(true);
-    const sent = request(method, path);
-    await fetchAwsAdminApi(sent, env, execution, 'm1_settings');
-    expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
-  });
+  const AUDIT_LIST: [string, string] = ['GET', '/api/admin/admin-audit-log'];
+  it.each([...M0_ROUTES, SAVE, AUDIT_LIST])(
+    'delegates %s %s to the existing worker',
+    async (method, path) => {
+      expect(isAwsAdminApiRoute(method, path, 'm1_settings')).toBe(true);
+      const sent = request(method, path);
+      await fetchAwsAdminApi(sent, env, execution, 'm1_settings');
+      expect(worker.fetch).toHaveBeenCalledWith(sent, env, execution);
+    }
+  );
 
   it('adds the save to M0 only under its own profile', async () => {
     expect(isAwsAdminApiRoute(...SAVE)).toBe(false);
@@ -262,6 +266,9 @@ describe('AWS Admin API M1 (settings) surface', () => {
     ['POST', '/api/admin/setup-token/verify'],
     ['POST', '/api/admin/users'],
     ['PATCH', '/api/admin/admins/admin-1'],
+    // The audit list's record detail writes its own sensitive-read record, best effort.
+    ['GET', '/api/admin/admin-audit-log/audit-1'],
+    ['GET', '/api/admin/admin-audit-log/stats/summary'],
   ])('answers %s %s with 404 before the worker runs', async (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm1_settings')).toBe(false);
     const response = await fetchAwsAdminApi(request(method, path), env, execution, 'm1_settings');

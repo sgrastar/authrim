@@ -30,6 +30,9 @@
  *   rollout read (createLocalControlReadPort) over its SELECT-only runtime role, for this
  *   environment's name; without it, the no-rollout port, which only a read-only Admin API may
  *   compose. Either offers getReleaseMigrationRolloutStatus alone.
+ * - The admin audit log store (composed by composeAwsAdminEnv, admin-audit-store.ts): with the
+ *   deployment secret's `adminAuditLogStore`, the hot-only log store's keys and configuration and
+ *   `ADMIN_SETTINGS_AUDIT_CO_COMMIT=enabled`; absent otherwise. The `m1_settings` profile needs it.
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
@@ -41,6 +44,7 @@ import { createAwsRuntimeDataPorts } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
 import type { AwsAdminApiConfig } from './admin-api-config';
+import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
   composeAwsAdminEnv,
@@ -79,6 +83,8 @@ export interface CreateAwsFreshAdminEnvInput {
   /** The deployment's Lookup read keys (no Lookup rows exist yet). */
   lookupReadKeys: readonly LookupBlindIndexKey[];
   loggingCursorHmacSecret: string;
+  /** The deployment secret's admin audit log store, where the environment has one. */
+  auditStore?: AwsAdminAuditLogStore;
 }
 
 /** Pure, like createAwsAdminEnv: it opens nothing. */
@@ -126,6 +132,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
     audit: input.audit,
     ...(control ? { control } : {}),
+    ...(input.auditStore ? { auditStore: input.auditStore } : {}),
   });
 }
 
@@ -183,6 +190,8 @@ export interface CreateAwsFreshAdminRuntimeInput {
    */
   controlDatabaseUrl?: string;
   loggingCursorHmacSecret: string;
+  /** The deployment secret's admin audit log store, where the environment has one. */
+  adminAuditLogStore?: AwsAdminAuditLogStore;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
@@ -219,6 +228,7 @@ export function createAwsFreshAdminRuntime(
         audit: input.audit,
         lookupReadKeys: input.lookupReadKeys,
         loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+        ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
       });
       databases = opened;
       return env;

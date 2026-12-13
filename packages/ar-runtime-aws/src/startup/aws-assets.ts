@@ -8,8 +8,11 @@ import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-sec
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { normalizeAwsAuthStateConfig } from '../storage/auth-state-config';
 import {
+  AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
   assertAwsAdminApiDeployment,
+  assertAwsAdminAuditComposition,
   assertAwsAdminApiSecrets,
   assertAwsAdminControlComposition,
   awsAdminApiComposesWrites,
@@ -267,7 +270,10 @@ export async function loadAwsSamlDeployment(input: {
       config.adminIngressVerifySecret !== undefined ||
       // Nor a Control database (provisioned for fresh environments only).
       config.controlDatabaseUrl !== undefined ||
-      config.controlDatabaseOwnerUrl !== undefined
+      config.controlDatabaseOwnerUrl !== undefined ||
+      // Nor an admin audit log store, nor (so) a writing Admin API.
+      config.adminAuditLogStore !== undefined ||
+      (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
     assertAwsAdminApiDeployment(manifest.adminApi, config, location.issuerOrigin);
@@ -389,6 +395,10 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       composesWrites: awsAdminApiComposesWrites(manifest.adminApi),
       controlDatabaseUrl,
     });
+    assertAwsAdminAuditComposition({
+      composesWrites: awsAdminApiComposesWrites(manifest.adminApi),
+      auditStorePresent: config.adminAuditLogStore !== undefined,
+    });
     const adminDatabaseUrl = config.adminDatabaseUrl as string;
     const adminCoreDatabaseUrl = config.adminCoreDatabaseUrl as string;
     const adminPiiDatabaseUrl = config.adminPiiDatabaseUrl as string;
@@ -429,10 +439,18 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       lookupReadKeys: config.lookupReadKeys,
       ingress: { originVerifySecret: config.adminIngressVerifySecret },
       ...(controlDatabaseUrl ? { control: { connectionString: controlDatabaseUrl } } : {}),
+      ...(config.adminAuditLogStore ? { adminAuditLogStore: config.adminAuditLogStore } : {}),
     });
   } catch (error) {
-    // The Control rule's refusal carries no secret and names the inconsistency.
-    if (error instanceof Error && error.message === AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED)
+    // The composition rules' refusals carry no secret and name the inconsistency.
+    if (
+      error instanceof Error &&
+      [
+        AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+        AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
+        AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
+      ].includes(error.message)
+    )
       throw error;
     throw new Error('aws_deployment_load_failed');
   }

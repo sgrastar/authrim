@@ -321,8 +321,9 @@ describe('fresh environment: the console host alone, through the real entry poin
 
 // The release rollout fence on a fresh environment with the Control database: the REAL fence
 // middleware of ar-management over the fresh admin Env's CONTROL, which is the real local Control
-// read port over a Control database migrated from its current stream with no rows. Writes are not
-// enabled yet, so the same write is still refused, and the test names where.
+// read port over a Control database migrated from its current stream with no rows. This runtime is
+// composed read-only, so the same write is still refused, and the test names where (the writing
+// composition is admin-fresh-http.writes.integration.test.ts).
 describe('fresh environment with the Control database: the release rollout fence', () => {
   const controlDb = migrated('control');
   // The D1 stream's triggers are not part of the read; the PostgreSQL stream has none.
@@ -383,7 +384,7 @@ describe('fresh environment with the Control database: the release rollout fence
   });
 
   it('is still refused: by the read-only Admin API before the fence, and by the route profile', async () => {
-    // ar-management's AWS entry with the m1_settings profile (not selectable on AWS yet) reaches
+    // ar-management's AWS entry with the m1_settings profile over a read-only admin Env reaches
     // the worker; the read-only middleware, mounted ahead of authentication and of the fence,
     // refuses the change.
     const viaWorker = await fetchAwsAdminApi(
