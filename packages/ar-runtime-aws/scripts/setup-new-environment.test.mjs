@@ -661,3 +661,47 @@ test('the runbook prints the operator path and never a token', async (t) => {
     ['deploy', 'console-ingress']
   );
 });
+
+test('the console origin must be servable by the generated ingress: no explicit port', () => {
+  const withOrigin = (baseUrl) => ({
+    ...base(),
+    ui: { login: { mode: 'disabled' }, admin: { mode: 'external', baseUrl } },
+  });
+  for (const baseUrl of [
+    'https://console.example.test:8443',
+    'https://console.example.test:444',
+    'https://console.example.test:80',
+  ])
+    assert.throws(() => configure(withOrigin(baseUrl)), {
+      code: 'aws_setup_admin_api_origin_port_unsupported',
+    });
+  // Path, query, userinfo, a trailing slash, an explicit :443 and plain HTTP are not origins.
+  for (const baseUrl of [
+    'https://console.example.test/admin',
+    'https://console.example.test/?x=1',
+    'https://user@console.example.test',
+    'https://console.example.test/',
+    'https://console.example.test:443',
+    'http://console.example.test',
+  ])
+    assert.throws(() => configure(withOrigin(baseUrl)), { code: 'aws_setup_ui_invalid' });
+  // The same rule holds for the Admin API of a restored deployment (it is the same function).
+  const rehearsal = {
+    ...base(),
+    mode: 'browser-rehearsal',
+    role: 'secondary',
+    adminDatabase: {},
+    adminApi: { enabled: true },
+    ui: {
+      login: { mode: 'disabled' },
+      admin: { mode: 'external', baseUrl: 'https://console.example.test:8443' },
+    },
+  };
+  delete rehearsal.freshEnvironment;
+  assert.throws(() => configure(rehearsal), {
+    code: 'aws_setup_admin_api_origin_port_unsupported',
+  });
+  // Without the Admin API switch an external console on a port is accepted, as before.
+  const { adminApi: _a, adminDatabase: _d, ...noSwitch } = rehearsal;
+  assert.equal(configure(noSwitch).ui.admin.baseUrl, 'https://console.example.test:8443');
+});

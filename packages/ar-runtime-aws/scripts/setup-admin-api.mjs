@@ -43,6 +43,11 @@ export function normalizeSetupAdminApi(config) {
     refuse('invalid');
   const selected = normalizeSetupUi(config.components, config.ui, config.mode);
   if (selected?.ui.admin.mode !== 'external') refuse('requires_external_admin_ui');
+  // The admin host is served by an API Gateway custom domain (behind CloudFront), on port 443
+  // only. The UI rule already makes it an HTTPS origin with no path, query or userinfo; a port
+  // here would be stripped from the domain but kept in the manifest, and the runtime's provenance
+  // check would then refuse every request.
+  if (new URL(selected.ui.admin.baseUrl).port !== '') refuse('origin_port_unsupported');
   const database = normalizeSetupAdminDatabase(config.adminDatabase);
   if (database === undefined) refuse('requires_admin_database');
   const open = value.setupEnrolment === 'open';
