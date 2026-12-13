@@ -68,6 +68,12 @@ export interface AwsSamlDeploymentSecrets {
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
    */
   loggingCursorHmacSecret?: string;
+  /**
+   * A fresh environment only: the CloudFront origin-verify secret its console host requires
+   * (base64url, 43-128 characters). A restored tenant's secret never has it (it has no admin
+   * ingress yet), and its loader refuses one.
+   */
+  adminIngressVerifySecret?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -271,8 +277,15 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? ['adminCoreDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
+      ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
+    if (
+      Object.hasOwn(value, 'adminIngressVerifySecret') &&
+      (typeof value.adminIngressVerifySecret !== 'string' ||
+        !/^[A-Za-z0-9_-]{43,128}$/u.test(value.adminIngressVerifySecret))
+    )
+      invalid();
     // The same shape setup generates for LOGGING_CURSOR_HMAC_SECRET (base64url, 32+ characters).
     if (
       Object.hasOwn(value, 'loggingCursorHmacSecret') &&

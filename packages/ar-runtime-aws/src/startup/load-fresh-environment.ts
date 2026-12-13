@@ -17,6 +17,7 @@ import { assertAwsRuntimeSchemaReady } from '../import/aws-schema-bootstrap';
 import { createAwsFreshAdminRuntime } from '../admin/admin-fresh-env';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import type { AwsPlatformAdminRuntime } from '../http-runtime';
+import type { AwsAdminIngress } from '../admin/admin-http';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -27,6 +28,8 @@ export interface LoadAwsFreshEnvironmentInput {
   /** The state database (deployment secret stateDatabaseUrl), as a restored tenant uses it. */
   state: { connectionString: string };
   lookupReadKeys: readonly LookupBlindIndexKey[];
+  /** The CloudFront hop's origin-verify secret: the console host is served behind it only. */
+  ingress: AwsAdminIngress;
 }
 
 export interface LoadAwsFreshEnvironmentDependencies {
@@ -86,7 +89,10 @@ export async function loadAwsFreshEnvironment(
     });
     cleanup.push(() => admin.close());
     await admin.assertReady();
-    return { platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin }, close };
+    return {
+      platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin, ingress: { ...input.ingress } },
+      close,
+    };
   } catch {
     await close();
     throw new Error('aws_fresh_environment_load_failed');

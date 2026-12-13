@@ -347,9 +347,21 @@ test('the console host carries /api/admin/* to the serving API with Host forward
   assert.equal(behavior.TargetOriginId, 'admin-api');
   assert.equal(behavior.ViewerProtocolPolicy, 'https-only');
   assert.equal(behavior.CachePolicyId['Fn::FindInMap'][2], 'CachingDisabled');
-  // API Gateway picks the console host's custom domain by Host; the runtime routes by that domain.
-  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewer');
-  assert.equal(managed.AllViewer, '216adef6-5c7f-47e4-b989-5492eafa07d3');
+  // API Gateway picks the console host's custom domain by Host (all viewer headers); the runtime
+  // routes by that domain and takes the client from CloudFront-Viewer-Address, which only this
+  // managed policy adds (AllViewer does not).
+  assert.equal(behavior.OriginRequestPolicyId['Fn::FindInMap'][2], 'AllViewerAndCloudFrontHeaders');
+  assert.equal(managed.AllViewerAndCloudFrontHeaders, '33f36d7e-f396-46d9-90e0-52428a34d9dc');
+  // The origin-verify secret: a NoEcho parameter sent as an origin custom header, never an output.
+  const secret = template.Parameters.AdminApiOriginVerifySecret;
+  assert.equal(secret.NoEcho, true);
+  assert.equal(secret.Default, '');
+  assert.equal(secret.AllowedPattern, '^$|^[A-Za-z0-9_-]{43,128}$');
+  assert.deepEqual(origin[1].OriginCustomHeaders, [
+    { HeaderName: 'X-Authrim-Origin-Verify', HeaderValue: { Ref: 'AdminApiOriginVerifySecret' } },
+  ]);
+  assert.ok(!JSON.stringify(template.Outputs ?? {}).includes('AdminApiOriginVerifySecret'));
+  assert.ok(template.Rules.AdminApiNeedsOriginVerifySecret);
   assert.match(
     'd-abc123.execute-api.ap-northeast-1.amazonaws.com',
     new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')

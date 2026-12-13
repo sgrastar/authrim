@@ -25,13 +25,19 @@ vi.mock('@authrim/ar-auth/aws-admin-setup', () => ({
 }));
 
 const ADMIN_HOST = 'admin.example.test';
+const VERIFY = 'V'.repeat(43);
 
 function event(
   host: string,
   rawPath: string,
-  options: { method?: string; headers?: Record<string, string> } = {}
+  options: { method?: string; headers?: Record<string, string>; viaCloudFront?: boolean } = {}
 ): LambdaEvent {
   const method = options.method ?? 'GET';
+  // The console host is reached through CloudFront: the origin-verify header and viewer address.
+  const hop =
+    options.viaCloudFront === false
+      ? {}
+      : { 'x-authrim-origin-verify': VERIFY, 'cloudfront-viewer-address': '198.51.100.10:46532' };
   return {
     version: '2.0',
     routeKey: '$default',
@@ -39,6 +45,7 @@ function event(
     rawQueryString: '',
     headers: {
       host,
+      ...hop,
       ...(method === 'GET'
         ? {}
         : { origin: `https://${host}`, 'content-type': 'application/json' }),
@@ -63,7 +70,11 @@ function platformAdmin(
     isSetupClosed: vi.fn(async () => options.setupClosed ?? false),
     close: vi.fn(async () => undefined),
   };
-  return { tenantId: options.tenantId ?? 'default', admin };
+  return {
+    tenantId: options.tenantId ?? 'default',
+    admin,
+    ingress: { originVerifySecret: VERIFY },
+  };
 }
 
 function tenant(): AwsTenantRuntime {
@@ -199,6 +210,27 @@ describe('fresh environment through the lazy Lambda handler', () => {
         status: 404,
         body: { error: 'not_found' },
       });
+  });
+
+  it('refuses the console host reached without the CloudFront hop (straight to API Gateway)', async () => {
+    const { lambda, platform } = handler();
+    for (const path of ['/health/ready', '/api/admin/me/session'])
+      expect(
+        await body(await lambda.handler(event(ADMIN_HOST, path, { viaCloudFront: false })))
+      ).toEqual({ status: 403, body: { error: 'untrusted_ingress' } });
+    // A spoofed viewer address without the verify header changes nothing.
+    expect(
+      await body(
+        await lambda.handler(
+          event(ADMIN_HOST, '/api/admin/auth/passkey/options', {
+            method: 'POST',
+            viaCloudFront: false,
+            headers: { 'cloudfront-viewer-address': '198.51.100.10:1' },
+          })
+        )
+      )
+    ).toEqual({ status: 403, body: { error: 'untrusted_ingress' } });
+    expect(platform.admin.rateLimit.check).not.toHaveBeenCalled();
   });
 
   it('answers 404 on the setup routes once setup is closed', async () => {

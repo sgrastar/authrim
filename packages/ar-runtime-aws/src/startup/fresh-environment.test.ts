@@ -43,6 +43,7 @@ const secret = {
   adminCoreDatabaseUrl: url('authrim_core_reader', 'authrim_core'),
   adminPiiDatabaseUrl: url('authrim_pii_reader', 'authrim_pii'),
   loggingCursorHmacSecret: 'C'.repeat(43),
+  adminIngressVerifySecret: 'V'.repeat(43),
   flowHmacSecret: 'synthetic-flow-key-with-at-least-32-bytes',
   lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
 };
@@ -219,6 +220,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       },
       state: { connectionString: secret.stateDatabaseUrl },
       lookupReadKeys: secret.lookupReadKeys,
+      ingress: { originVerifySecret: secret.adminIngressVerifySecret },
     });
     const serialized = JSON.stringify(input);
     for (const owner of OWNER_URLS) expect(serialized).not.toContain(owner);
@@ -239,6 +241,12 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
     ['no Core reader URL', freshManifest(), { ...secret, adminCoreDatabaseUrl: undefined }],
     ['no PII reader URL', freshManifest(), { ...secret, adminPiiDatabaseUrl: undefined }],
     ['no cursor secret', freshManifest(), { ...secret, loggingCursorHmacSecret: undefined }],
+    ['no ingress secret', freshManifest(), { ...secret, adminIngressVerifySecret: undefined }],
+    [
+      'a short ingress secret',
+      freshManifest(),
+      { ...secret, adminIngressVerifySecret: 'V'.repeat(42) },
+    ],
     [
       'a Core reader that is the owner',
       freshManifest(),
@@ -337,6 +345,7 @@ function loaderHarness(options: { seeded?: boolean; stateReady?: boolean } = {})
     },
     state: { connectionString: secret.stateDatabaseUrl },
     lookupReadKeys: secret.lookupReadKeys,
+    ingress: { originVerifySecret: secret.adminIngressVerifySecret },
   };
   return { input, createDatabase, createStateDb, opened, end };
 }
@@ -354,6 +363,9 @@ describe('loadAwsFreshEnvironment', () => {
     expect(harness.createStateDb).toHaveBeenCalledWith(secret.stateDatabaseUrl);
     expect(loaded.platformAdmin.tenantId).toBe('default');
     expect(loaded.platformAdmin.admin.config).toEqual(adminApi);
+    expect(loaded.platformAdmin.ingress).toEqual({
+      originVerifySecret: secret.adminIngressVerifySecret,
+    });
     const env = loaded.platformAdmin.admin.env() as unknown as Record<string, unknown>;
     expect(env.DEFAULT_TENANT_ID).toBe('default');
     expect(env.ISSUER_URL).toBeUndefined();

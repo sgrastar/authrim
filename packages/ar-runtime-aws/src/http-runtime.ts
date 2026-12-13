@@ -129,7 +129,11 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     if (adminTenant) {
       // A fresh environment has no tenant host to answer readiness on: its console host does.
       if (platformAdmin && c.req.method === 'GET' && url.pathname === '/health/ready') {
-        return fetchAwsAdminReadiness(c.req.raw, adminTenant);
+        return fetchAwsAdminReadiness(
+          c.req.raw,
+          adminTenant,
+          c.env?.requestContext?.http?.sourceIp
+        );
       }
       return fetchAwsAdminRequest(c.req.raw, adminTenant, c.env?.requestContext?.http?.sourceIp);
     }

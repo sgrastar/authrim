@@ -247,19 +247,26 @@ const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
   'repair-audit-session-ids',
 ]);
 /**
- * A fresh environment's job input secret: the Flow HMAC and Lookup read keys only (nothing to
- * decrypt, so no backup passphrase). Exact keys; anything else, a restored environment's input
- * secret included, is refused.
+ * A fresh environment's job input secret: the Flow HMAC and Lookup read keys, and the CloudFront
+ * origin-verify secret of its console host (the operator also gives that value to the console
+ * stack's NoEcho parameter). Nothing to decrypt, so no backup passphrase. Exact keys; anything
+ * else, a restored environment's input secret included, is refused.
  */
 function freshEnvironmentSeed(raw: string): {
   awsFlowRuntimeHmacSecret: string;
   awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+  awsAdminIngressVerifySecret: string;
 } {
   const value = JSON.parse(raw) as {
     awsFlowRuntimeHmacSecret: string;
     awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+    awsAdminIngressVerifySecret: string;
   };
-  exactKeys(value, ['awsFlowRuntimeHmacSecret', 'awsLookupReadKeys']);
+  exactKeys(value, [
+    'awsFlowRuntimeHmacSecret',
+    'awsLookupReadKeys',
+    'awsAdminIngressVerifySecret',
+  ]);
   return value;
 }
 export function parseMaintenanceAction(event: unknown): {
@@ -382,7 +389,9 @@ function databases(
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminCoreDatabaseUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl') ||
-    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret')
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret') ||
+    // The ingress secret exists exactly in a fresh environment's runtime secret.
+    Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -662,6 +671,9 @@ export async function handler(event: unknown) {
                   // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
                   loggingCursorHmacSecret: password(),
                 }
+              : {}),
+            ...('awsAdminIngressVerifySecret' in seed
+              ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }
               : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,

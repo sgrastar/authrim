@@ -256,7 +256,9 @@ export async function loadAwsSamlDeployment(input: {
     );
     if (
       (manifest.replicationWriter === undefined) !==
-      (config.replicationWriterSecret === undefined)
+        (config.replicationWriterSecret === undefined) ||
+      // A restored tenant has no CloudFront admin ingress yet: its secret must not carry one.
+      config.adminIngressVerifySecret !== undefined
     )
       invalid();
     assertAwsAdminApiDeployment(manifest.adminApi, config, location.issuerOrigin);
@@ -363,8 +365,12 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       await readPinnedSecret(input.reader, location, signal),
       PLATFORM_TENANT_ID
     );
-    // Nothing is replicated from a fresh environment.
-    if (config.replicationWriterSecret !== undefined) invalid();
+    // Nothing is replicated from a fresh environment; its console host is behind CloudFront only.
+    if (
+      config.replicationWriterSecret !== undefined ||
+      config.adminIngressVerifySecret === undefined
+    )
+      invalid();
     assertAwsAdminApiSecrets(config);
     const adminDatabaseUrl = config.adminDatabaseUrl as string;
     const adminCoreDatabaseUrl = config.adminCoreDatabaseUrl as string;
@@ -398,6 +404,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       },
       state: { connectionString: config.stateDatabaseUrl },
       lookupReadKeys: config.lookupReadKeys,
+      ingress: { originVerifySecret: config.adminIngressVerifySecret },
     });
   } catch {
     throw new Error('aws_deployment_load_failed');

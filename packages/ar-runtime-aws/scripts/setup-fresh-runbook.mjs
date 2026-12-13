@@ -89,9 +89,11 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       id: 'console-ingress',
       note:
         'Deploy (or update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
-        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn and AdminApiDomainName, then point ' +
-        "the console host's DNS at the distribution. /api/admin/* then reaches the serving " +
-        'function on the console host itself.',
+        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the NoEcho ' +
+        'AdminApiOriginVerifySecret (the awsAdminIngressVerifySecret value of your input secret; ' +
+        'this tooling never reads it), then point the console host DNS at the distribution. ' +
+        '/api/admin/* then reaches the serving function on the console host itself; requests ' +
+        'that reach API Gateway without CloudFront are refused.',
       consoleOrigin: adminApi.origin,
       adminApiDomainName: regionalDomain,
     },

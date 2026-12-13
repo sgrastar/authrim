@@ -16,6 +16,7 @@
  * The entry points (and with them the whole ar-management app) are loaded on the first admin
  * request only, so a deployment without `adminApi` evaluates none of it.
  */
+import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import type { AwsTenantRuntime } from '../http-runtime';
 import type { AwsAdminRuntime } from './admin-env';
@@ -31,7 +32,74 @@ type AwsAdminTenant = AwsTenantRuntime & { admin: AwsAdminRuntime };
 export interface AwsAdminHost {
   readonly tenantId: string;
   readonly admin: AwsAdminRuntime;
+  /**
+   * Set when the console host is served behind CloudFront (a fresh environment today; a restored
+   * tenant once it has admin ingress): every request must carry the origin-verify header and
+   * the viewer address CloudFront adds. Absent: API Gateway's source IP, as before.
+   */
+  readonly ingress?: AwsAdminIngress;
 }
+
+/** The CloudFront hop's shared secret (CloudFront origin custom header) and nothing else. */
+export interface AwsAdminIngress {
+  readonly originVerifySecret: string;
+}
+
+/** CloudFront origin custom header carrying `AwsAdminIngress.originVerifySecret`. */
+export const ADMIN_ORIGIN_VERIFY_HEADER = 'x-authrim-origin-verify';
+/** Added by CloudFront (origin request policy AllViewerAndCloudFrontHeaders-2022-06). */
+export const VIEWER_ADDRESS_HEADER = 'cloudfront-viewer-address';
+/** The origin-verify secret's shape: base64url, 256 bits or more. */
+export const ADMIN_ORIGIN_VERIFY_SECRET = /^[A-Za-z0-9_-]{43,128}$/u;
+
+/**
+ * `CloudFront-Viewer-Address`: `<ip>:<port>`. CloudFront writes IPv6 without brackets
+ * (`2001:db8::1:46532`), so the port is after the last colon; a bracketed form is accepted too.
+ * Anything else (a second value joined by a comma included) is refused.
+ */
+export function parseViewerAddress(value: string | null): string | undefined {
+  if (value === null) return undefined;
+  const match = /^(?:\[([0-9A-Fa-f:.]+)\]|([0-9A-Fa-f:.]+)):([0-9]{1,5})$/u.exec(value);
+  if (!match) return undefined;
+  const ip = match[1] ?? match[2];
+  const port = Number(match[3]);
+  if (!ip || port < 1 || port > 65_535 || isIP(ip) === 0) return undefined;
+  // An IPv4 address is never bracketed; brackets are for IPv6 only.
+  if (match[1] !== undefined && isIP(ip) !== 6) return undefined;
+  return ip;
+}
+
+function verifiesOrigin(raw: Request, ingress: AwsAdminIngress): boolean {
+  const presented = raw.headers.get(ADMIN_ORIGIN_VERIFY_HEADER);
+  if (presented === null) return false;
+  const encoder = new TextEncoder();
+  const expected = encoder.encode(ingress.originVerifySecret);
+  const actual = encoder.encode(presented);
+  // Equal lengths first (timingSafeEqual needs them); the secret's length is not a secret.
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/**
+ * The client of an admin request. Behind the CloudFront hop: refused unless the origin-verify
+ * header matches (so API Gateway reached directly, with any Host, is refused before anything
+ * else), and then only the viewer address CloudFront added counts; API Gateway's source IP is a
+ * CloudFront address there and is never used. Without the hop: API Gateway's source IP.
+ */
+type AdminClient = { ok: true; ip: string } | { ok: false; response: Response };
+function adminClient(raw: Request, host: AwsAdminHost, sourceIp: string | undefined): AdminClient {
+  if (host.ingress) {
+    if (!verifiesOrigin(raw, host.ingress))
+      return { ok: false, response: refuse('untrusted_ingress', 403) };
+    const ip = parseViewerAddress(raw.headers.get(VIEWER_ADDRESS_HEADER));
+    return ip ? { ok: true, ip } : { ok: false, response: refuse('untrusted_ingress', 400) };
+  }
+  return sourceIp && isIP(sourceIp)
+    ? { ok: true, ip: sourceIp }
+    : { ok: false, response: refuse('untrusted_ingress', 400) };
+}
+
+/** The hop's own headers never reach the shared apps. */
+const INGRESS_HEADERS = [ADMIN_ORIGIN_VERIFY_HEADER, VIEWER_ADDRESS_HEADER] as const;
 
 /**
  * Anonymous sign-in POSTs (passkey options and verify together) per API Gateway source IP; each
@@ -170,7 +238,10 @@ export function indexAwsPlatformAdminHost(platform: AwsAdminHost): Map<string, A
   if (
     url.protocol !== 'https:' ||
     url.origin !== origin ||
-    platform.tenantId !== PLATFORM_TENANT_ID
+    platform.tenantId !== PLATFORM_TENANT_ID ||
+    // A fresh environment's console host is served behind CloudFront only.
+    !platform.ingress ||
+    !ADMIN_ORIGIN_VERIFY_SECRET.test(platform.ingress.originVerifySecret)
   ) {
     throw new Error('aws_tenant_inventory_invalid');
   }
@@ -198,8 +269,11 @@ function hasAdminProvenance(raw: Request, tenant: AwsAdminHost): boolean {
  */
 export async function fetchAwsAdminReadiness(
   raw: Request,
-  tenant: AwsAdminHost
+  tenant: AwsAdminHost,
+  sourceIp?: string
 ): Promise<Response> {
+  const client = adminClient(raw, tenant, sourceIp);
+  if (tenant.ingress && !client.ok) return client.response;
   if (!hasAdminProvenance(raw, tenant)) return refuse('not_found', 404);
   try {
     await tenant.admin.assertReady();
@@ -218,6 +292,9 @@ export async function fetchAwsAdminRequest(
 ): Promise<Response> {
   const admin = tenant.admin;
   const url = new URL(raw.url);
+  // Behind the CloudFront hop, the origin-verify check comes before anything else.
+  const client = adminClient(raw, tenant, sourceIp);
+  if (tenant.ingress && !client.ok) return client.response;
   if (!hasAdminProvenance(raw, tenant)) {
     return refuse('not_found', 404);
   }
@@ -253,10 +330,12 @@ export async function fetchAwsAdminRequest(
   }
   if (raw.headers.has('authorization')) return refuse('invalid_token', 401);
 
-  if (!sourceIp || !isIP(sourceIp)) return refuse('untrusted_ingress', 400);
+  if (!client.ok) return client.response;
+  const clientIp = client.ip;
   const headers = new Headers(raw.headers);
   for (const header of UNTRUSTED_HEADERS) headers.delete(header);
-  headers.set('x-forwarded-for', sourceIp);
+  if (tenant.ingress) for (const header of INGRESS_HEADERS) headers.delete(header);
+  headers.set('x-forwarded-for', clientIp);
   headers.set('x-forwarded-proto', 'https');
   const request = new Request(raw, { headers });
 
@@ -268,7 +347,7 @@ export async function fetchAwsAdminRequest(
     try {
       limit = await admin.rateLimit.check({
         tenantId: tenant.tenantId,
-        key: `${isSetup ? SETUP_RATE_LIMIT_KEY_PREFIX : SIGN_IN_RATE_LIMIT_KEY_PREFIX}${sourceIp}`,
+        key: `${isSetup ? SETUP_RATE_LIMIT_KEY_PREFIX : SIGN_IN_RATE_LIMIT_KEY_PREFIX}${clientIp}`,
         windowSeconds,
         maxRequests: isSetup ? SETUP_RATE_LIMIT_MAX_REQUESTS : SIGN_IN_RATE_LIMIT_MAX_REQUESTS,
       });

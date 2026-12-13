@@ -108,7 +108,30 @@ Parameters:
       Regional domain name (workload output RegionalDomainName) of the serving API's custom domain
       for the console host. Set, /api/admin/* on the console host goes to the Authrim serving
       function with the viewer Host forwarded, so the runtime sees the console host.
+  AdminApiOriginVerifySecret:
+    Type: String
+    Default: ''
+    NoEcho: true
+    AllowedPattern: ^$|^[A-Za-z0-9_-]{43,128}$
+    Description: >-
+      The serving function's origin-verify secret (the operator's input secret field
+      awsAdminIngressVerifySecret), sent to the Admin API origin as X-Authrim-Origin-Verify. The
+      function refuses every console-host request without it, so API Gateway cannot be used
+      directly. Required with AdminApiDomainName.
 Rules:
+  AdminApiNeedsOriginVerifySecret:
+    RuleCondition:
+      Fn::Not:
+        - Fn::Equals:
+            - Ref: AdminApiDomainName
+            - ''
+    Assertions:
+      - Assert:
+          Fn::Not:
+            - Fn::Equals:
+                - Ref: AdminApiOriginVerifySecret
+                - ''
+        AssertDescription: AdminApiDomainName needs AdminApiOriginVerifySecret.
   ConsoleAliasNeedsOrigin:
     RuleCondition:
       Fn::Not:
@@ -210,7 +233,7 @@ Mappings:
       CachingOptimized: 658327ea-f89d-4fab-a63d-7e88639e58f6
       CachingDisabled: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
       AllViewerExceptHostHeader: b689b0a8-53d0-40ab-baf2-68738e2966ac
-      AllViewer: 216adef6-5c7f-47e4-b989-5492eafa07d3
+      AllViewerAndCloudFrontHeaders: 33f36d7e-f396-46d9-90e0-52428a34d9dc
 Resources:
   ConsoleApi:
     Type: AWS::ApiGatewayV2::Api
@@ -442,6 +465,10 @@ Resources:
               - Id: admin-api
                 DomainName:
                   Ref: AdminApiDomainName
+                OriginCustomHeaders:
+                  - HeaderName: X-Authrim-Origin-Verify
+                    HeaderValue:
+                      Ref: AdminApiOriginVerifySecret
                 CustomOriginConfig:
                   OriginProtocolPolicy: https-only
                   OriginSSLProtocols:
@@ -468,8 +495,9 @@ Resources:
               Ref: StaticResponseHeadersPolicy
           - Fn::If:
               - HasAdminApiOrigin
-              # The Host header is forwarded: API Gateway selects the console host's custom domain
-              # by it, and the runtime routes admin requests by that domain. Never cached.
+              # All viewer headers (Host included: API Gateway selects the console host's custom
+              # domain by it) plus CloudFront's own, among them CloudFront-Viewer-Address, the
+              # client address the runtime uses. Never cached.
               - PathPattern: /api/admin/*
                 TargetOriginId: admin-api
                 ViewerProtocolPolicy: https-only
@@ -491,7 +519,7 @@ Resources:
                   Fn::FindInMap:
                     - ManagedPolicies
                     - Ids
-                    - AllViewer
+                    - AllViewerAndCloudFrontHeaders
               - Ref: AWS::NoValue
         DefaultCacheBehavior:
           TargetOriginId: console

@@ -16,7 +16,10 @@ import { createAwsFreshAdminRuntime } from './admin-fresh-env';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const ADMIN = 'https://admin.example.test';
-const SOURCE_IP = '203.0.113.8';
+/** API Gateway sees CloudFront's edge address; the viewer's address comes in its header. */
+const EDGE_IP = '130.176.0.1';
+const VIEWER_IP = '198.51.100.10';
+const VERIFY = 'V'.repeat(43);
 const TOKEN = 'setup-token-0123456789abcdefghijklmnopqrstuv';
 const FIRST = 'first-admin';
 
@@ -80,15 +83,27 @@ const admin = createAwsFreshAdminRuntime({
 });
 const { app } = createAwsSamlRuntime({
   tenants: [],
-  platformAdmin: { tenantId: 'default', admin },
+  platformAdmin: { tenantId: 'default', admin, ingress: { originVerifySecret: VERIFY } },
 });
 
 async function send(
   path: string,
-  init: { method?: string; body?: unknown; cookie?: string; host?: string; tenant?: string } = {}
+  init: {
+    method?: string;
+    body?: unknown;
+    cookie?: string;
+    host?: string;
+    tenant?: string;
+    direct?: boolean;
+  } = {}
 ) {
   const method = init.method ?? (init.body === undefined ? 'GET' : 'POST');
   const headers: Record<string, string> = { accept: 'application/json' };
+  // Through CloudFront: its origin custom header and the viewer address it adds.
+  if (!init.direct) {
+    headers['x-authrim-origin-verify'] = VERIFY;
+    headers['cloudfront-viewer-address'] = `${VIEWER_IP}:46532`;
+  }
   if (method !== 'GET') headers.origin = ADMIN;
   if (init.body !== undefined) headers['content-type'] = 'application/json';
   if (init.cookie) headers.cookie = init.cookie;
@@ -99,7 +114,7 @@ async function send(
       headers,
       ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
     }),
-    { requestContext: { http: { sourceIp: SOURCE_IP } } }
+    { requestContext: { http: { sourceIp: EDGE_IP } } }
   );
   const text = await response.text();
   return {
@@ -118,6 +133,14 @@ describe('fresh environment: the console host alone, through the real entry poin
     expect(coreDb.prepare("SELECT id FROM tenants WHERE id = 'default'").get()).toEqual({
       id: 'default',
     });
+  });
+
+  it('refuses the console host reached straight through API Gateway (no origin-verify header)', async () => {
+    for (const path of ['/health/ready', '/api/admin/auth/methods'])
+      expect(await send(path, { direct: true })).toMatchObject({
+        status: 403,
+        body: { error: 'untrusted_ingress' },
+      });
   });
 
   it('answers readiness on the console host only, and refuses every other host', async () => {
@@ -177,6 +200,10 @@ describe('fresh environment: the console host alone, through the real entry poin
       },
     });
     expect(completed).toMatchObject({ status: 200, body: { success: true, user: { id: FIRST } } });
+    // The token records the viewer's address, not CloudFront's edge address.
+    expect(
+      adminDb.prepare('SELECT status, used_ip FROM admin_setup_tokens WHERE id = ?').get(TOKEN)
+    ).toEqual({ status: 'used', used_ip: VIEWER_IP });
 
     // Setup is closed once the first administrator holds an active passkey: the routes are gone.
     expect(await send('/api/admin/setup-token/verify', { body: { token: TOKEN } })).toEqual({

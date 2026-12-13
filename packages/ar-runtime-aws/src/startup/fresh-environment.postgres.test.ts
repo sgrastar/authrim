@@ -135,10 +135,16 @@ postgresIt(
         },
         state: { connectionString: targets.state.connectionString },
         lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],
+        ingress: { originVerifySecret: 'V'.repeat(43) },
       });
       const { app } = createAwsSamlRuntime({ tenants: [], platformAdmin: loaded.platformAdmin });
       const send = async (path: string, body?: unknown, cookie?: string) => {
-        const headers: Record<string, string> = { accept: 'application/json' };
+        // As CloudFront forwards it: the origin-verify header and the viewer address.
+        const headers: Record<string, string> = {
+          accept: 'application/json',
+          'x-authrim-origin-verify': 'V'.repeat(43),
+          'cloudfront-viewer-address': `${SOURCE_IP}:46532`,
+        };
         if (body !== undefined) {
           headers.origin = ADMIN;
           headers['content-type'] = 'application/json';
@@ -150,7 +156,7 @@ postgresIt(
             headers,
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
           }),
-          { requestContext: { http: { sourceIp: SOURCE_IP } } }
+          { requestContext: { http: { sourceIp: '130.176.0.1' } } }
         );
         const text = await response.text();
         return {

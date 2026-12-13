@@ -87,6 +87,7 @@ const secretArn = (name: string) => `arn:aws:secretsmanager:${REGION}:${OWNER}:s
 const SEED = {
   awsFlowRuntimeHmacSecret: 'f'.repeat(43),
   awsLookupReadKeys: [{ generation: 1, secret: 'l'.repeat(43) }],
+  awsAdminIngressVerifySecret: 'v'.repeat(43),
 };
 
 function freshEnv(overrides: Record<string, string | undefined> = {}) {
@@ -256,6 +257,8 @@ describe('fresh environment actions', () => {
     expect(stored.tenantId).toBe('default');
     expect(stored.flowHmacSecret).toBe(SEED.awsFlowRuntimeHmacSecret);
     expect(stored.lookupReadKeys).toEqual(SEED.awsLookupReadKeys);
+    // Copied from the operator's input secret: the console stack gets the same value.
+    expect(stored.adminIngressVerifySecret).toBe(SEED.awsAdminIngressVerifySecret);
     // Generated, never taken from the input secret.
     expect(stored.backupPassphrase).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     expect(stored).not.toHaveProperty('replicationWriterSecret');
@@ -267,6 +270,14 @@ describe('fresh environment actions', () => {
   it.each([
     ['a restored input secret (with a backup passphrase)', { ...SEED, backupPassphrase: 'x' }],
     ['a missing Lookup key list', { awsFlowRuntimeHmacSecret: SEED.awsFlowRuntimeHmacSecret }],
+    [
+      'a missing ingress verify secret',
+      {
+        awsFlowRuntimeHmacSecret: SEED.awsFlowRuntimeHmacSecret,
+        awsLookupReadKeys: SEED.awsLookupReadKeys,
+      },
+    ],
+    ['a short ingress verify secret', { ...SEED, awsAdminIngressVerifySecret: 'v'.repeat(42) }],
     ['a non-object', ['x']],
   ])('refuses %s as the input secret and writes nothing', async (_label, seed) => {
     state.seed = seed;
@@ -352,6 +363,7 @@ describe('contract: the fresh bootstrap’s secret passes the fresh serving load
       },
       state: { connectionString: stored.stateDatabaseUrl },
       lookupReadKeys: SEED.awsLookupReadKeys,
+      ingress: { originVerifySecret: SEED.awsAdminIngressVerifySecret },
     });
   });
 });
