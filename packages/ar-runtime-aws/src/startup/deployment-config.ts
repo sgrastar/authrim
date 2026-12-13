@@ -34,7 +34,10 @@ export interface AwsSamlDeploymentManifest {
   destinationUi?: AwsRuntimeUiConfig;
   authState?: AwsAuthStateConfig;
   replicationWriter?: ReplicationWriterConfiguration;
-  /** Absent: no Admin API. Present: also needs adminDatabaseUrl and loggingCursorHmacSecret. */
+  /**
+   * Absent: no Admin API. Present: also needs adminDatabaseUrl, adminCoreDatabaseUrl,
+   * adminPiiDatabaseUrl and loggingCursorHmacSecret.
+   */
   adminApi?: AwsAdminApiConfig;
   spEntityIds: readonly string[];
   allocationScope: LoadActivatedAwsSamlTenantInput['allocationScope'];
@@ -54,6 +57,12 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminDatabaseUrl?: string;
   adminDatabaseOwnerUrl?: string;
+  /**
+   * Present only with the separate Admin database: the admin console's SELECT-only login roles on
+   * the tenant's Core and PII databases. The Admin API never uses the owner URLs above.
+   */
+  adminCoreDatabaseUrl?: string;
+  adminPiiDatabaseUrl?: string;
   /**
    * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
@@ -200,6 +209,8 @@ export function parseAwsSamlDeploymentSecrets(
       'lookupReadKeys',
       ...(Object.hasOwn(value, 'adminDatabaseUrl') ? ['adminDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? ['adminDatabaseOwnerUrl'] : []),
+      ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? ['adminCoreDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
@@ -234,6 +245,8 @@ export function parseAwsSamlDeploymentSecrets(
       value.stateDatabaseUrl,
       ...(Object.hasOwn(value, 'adminDatabaseUrl') ? [value.adminDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? [value.adminDatabaseOwnerUrl] : []),
+      ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? [value.adminCoreDatabaseUrl] : []),
+      ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? [value.adminPiiDatabaseUrl] : []),
     ])
       assertAwsDatabaseTlsUrl(url);
     const generations = new Set<number>();

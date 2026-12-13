@@ -4,7 +4,10 @@ import { Client, type QueryResultRow } from 'pg';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CORE_RUNTIME_PERMISSION_MANIFEST,
+  PII_RUNTIME_PERMISSION_MANIFEST,
   buildPostgresRuntimeGrantStatements,
+  buildPostgresSelectOnlyGrantStatements,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
@@ -62,6 +65,29 @@ export function adminRuntimeGrantStatements(role: string, profile: AdminDatabase
   identifier(role);
   if (profile !== 'read_write' && profile !== 'read_only') invalid();
   return buildPostgresRuntimeGrantStatements(ADMIN_RUNTIME_PERMISSION_MANIFEST, role, profile);
+}
+/**
+ * The tenant families the admin console reads through its own SELECT-only login roles
+ * (`<database>_admin_reader`), created only when the Admin database family takes part.
+ */
+export const ADMIN_READER_FAMILIES = ['core', 'pii'] as const;
+export type AdminReaderFamily = (typeof ADMIN_READER_FAMILIES)[number];
+/** A login role that may only SELECT its family's manifest tables; never any write. */
+export interface MaintenanceReaderRole {
+  user: string;
+  password: string;
+  connectionString: string;
+}
+export type MaintenanceAdminReaders = Record<AdminReaderFamily, MaintenanceReaderRole>;
+const ADMIN_READER_MANIFESTS = {
+  core: CORE_RUNTIME_PERMISSION_MANIFEST,
+  pii: PII_RUNTIME_PERMISSION_MANIFEST,
+} as const;
+/** The statements that set an admin reader role's rights: revoke everything, then SELECT only. */
+export function adminReaderGrantStatements(family: AdminReaderFamily, role: string): string[] {
+  identifier(role);
+  const manifest = ADMIN_READER_MANIFESTS[family] ?? invalid();
+  return buildPostgresSelectOnlyGrantStatements(manifest, role);
 }
 export interface MaintenanceSqlClient {
   connect(this: void): Promise<void>;
@@ -257,6 +283,8 @@ export async function initializeMaintenanceDatabases(input: {
   migrations: MaintenanceMigrations;
   /** Required exactly when the admin family takes part. */
   adminRuntime?: MaintenanceRuntimeRole;
+  /** The SELECT-only Core and PII roles of the admin console; required exactly with adminRuntime. */
+  adminReaders?: MaintenanceAdminReaders;
   clientFactory?: MaintenanceSqlFactory;
 }): Promise<Array<{ family: MaintenanceDatabaseFamily; database: string; schemaSha256: string }>> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.initializationId)) invalid();
@@ -282,11 +310,27 @@ export async function initializeMaintenanceDatabases(input: {
       !(ADMIN_DATABASE_PROFILES as readonly string[]).includes(runtime.profile))
   )
     invalid();
+  const readers = input.adminReaders;
+  if ((readers === undefined) !== (runtime === undefined)) invalid();
+  const readerRoles = readers
+    ? ADMIN_READER_FAMILIES.map((family) => ({ family, role: readers[family] ?? invalid() }))
+    : [];
+  for (const { family, role } of readerRoles) {
+    if (
+      role.user !== `${target(family).name}_admin_reader` ||
+      names.includes(role.user) ||
+      role.user === runtime?.user ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(role.password)
+    )
+      invalid();
+    identifier(role.user);
+  }
   const marker = `authrim-initialization:${input.initializationId}`;
-  const before = await inspectMaintenanceTargets(
-    input.master,
-    runtime ? [...names, runtime.user] : names
-  );
+  const before = await inspectMaintenanceTargets(input.master, [
+    ...names,
+    ...(runtime ? [runtime.user] : []),
+    ...readerRoles.map(({ role }) => role.user),
+  ]);
   // Preflight all destinations before changing any one of them.
   for (const family of families) {
     const db = target(family);
@@ -309,6 +353,14 @@ export async function initializeMaintenanceDatabases(input: {
     if (
       (role && (role.marker !== marker || !role.safe)) ||
       before.databases.some((row) => row.name === runtime.user)
+    )
+      invalid();
+  }
+  for (const { role: reader } of readerRoles) {
+    const role = before.roles.find((row) => row.name === reader.user);
+    if (
+      (role && (role.marker !== marker || !role.safe)) ||
+      before.databases.some((row) => row.name === reader.user)
     )
       invalid();
   }
@@ -398,29 +450,45 @@ export async function initializeMaintenanceDatabases(input: {
     }
   }
   if (runtime)
-    await applyAdminRuntimeRole({
+    await applyRuntimeRole({
       master: input.master,
       owner: target('admin'),
       runtime,
+      statements: adminRuntimeGrantStatements(runtime.user, runtime.profile),
       marker,
       exists: before.roles.some((role) => role.name === runtime.user),
+      factory,
+    });
+  for (const { family, role } of readerRoles)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target(family),
+      runtime: role,
+      statements: adminReaderGrantStatements(family, role.user),
+      marker,
+      exists: before.roles.some((row) => row.name === role.user),
       factory,
     });
   return receipt;
 }
 
-/** Creates the Admin runtime role once and re-applies its rights on every run. */
-async function applyAdminRuntimeRole({
+/**
+ * Creates a restricted login role once and re-applies its rights on every run: CONNECT on its
+ * own database only, and the given table statements run as that database's owner.
+ */
+async function applyRuntimeRole({
   master,
   owner,
   runtime,
+  statements,
   marker,
   exists,
   factory,
 }: {
   master: MaintenanceSqlClient;
   owner: MaintenanceDatabase;
-  runtime: MaintenanceRuntimeRole;
+  runtime: Pick<MaintenanceRuntimeRole, 'user' | 'password'>;
+  statements: readonly string[];
   marker: string;
   exists: boolean;
   factory: MaintenanceSqlFactory;
@@ -452,8 +520,7 @@ async function applyAdminRuntimeRole({
     await assertMaintenanceTls(client);
     await client.query('BEGIN');
     try {
-      for (const sql of adminRuntimeGrantStatements(runtime.user, runtime.profile))
-        await client.query(sql);
+      for (const sql of statements) await client.query(sql);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

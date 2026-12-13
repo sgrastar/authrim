@@ -5,6 +5,11 @@ const valid = { profile: 'm0', mode: 'read_only', origin: 'https://admin.example
 const ISSUER = 'https://tenant-a.example.test';
 const secrets = {
   adminDatabaseUrl: 'postgres://u:p@admin.example.test/admin?sslmode=verify-full',
+  adminCoreDatabaseUrl:
+    'postgres://p_core_admin_reader:p@db.example.test/p_core?sslmode=verify-full',
+  adminPiiDatabaseUrl: 'postgres://p_pii_admin_reader:p@db.example.test/p_pii?sslmode=verify-full',
+  coreDatabaseUrl: 'postgres://p_core:p@db.example.test/p_core?sslmode=verify-full',
+  piiDatabaseUrl: 'postgres://p_pii:p@db.example.test/p_pii?sslmode=verify-full',
   loggingCursorHmacSecret: 'A'.repeat(43),
 };
 
@@ -45,7 +50,7 @@ describe('assertAwsAdminApiDeployment', () => {
     expect(() => assertAwsAdminApiDeployment(undefined, secrets, ISSUER)).not.toThrow();
   });
 
-  it('accepts adminApi with both secrets', () => {
+  it('accepts adminApi with every required secret', () => {
     expect(() => assertAwsAdminApiDeployment(config, secrets, ISSUER)).not.toThrow();
   });
 
@@ -65,6 +70,28 @@ describe('assertAwsAdminApiDeployment', () => {
     ).toThrow('aws_admin_api_logging_cursor_secret_required');
   });
 
+  it.each([
+    ['adminCoreDatabaseUrl', 'aws_admin_api_core_database_url_required'],
+    ['adminPiiDatabaseUrl', 'aws_admin_api_pii_database_url_required'],
+  ] as const)('refuses adminApi without %s (no owner-URL fallback)', (field, error) => {
+    const { [field]: _omitted, ...rest } = secrets;
+    // The tenant's owner URLs are present and must not stand in for the reader.
+    expect(rest.coreDatabaseUrl).toBeDefined();
+    expect(() => assertAwsAdminApiDeployment(config, rest, ISSUER)).toThrow(error);
+  });
+
+  it.each([
+    ['the Core owner as Core reader', { adminCoreDatabaseUrl: secrets.coreDatabaseUrl }],
+    ['the PII owner as PII reader', { adminPiiDatabaseUrl: secrets.piiDatabaseUrl }],
+    ['the Core owner as PII reader', { adminPiiDatabaseUrl: secrets.coreDatabaseUrl }],
+    ['a reader URL without a user', { adminCoreDatabaseUrl: 'postgres://db.example.test/p_core' }],
+    ['a reader value that is not a URL', { adminPiiDatabaseUrl: 'not a url' }],
+  ])('refuses %s', (_label, change) => {
+    expect(() => assertAwsAdminApiDeployment(config, { ...secrets, ...change }, ISSUER)).toThrow(
+      'aws_admin_api_reader_database_url_invalid'
+    );
+  });
+
   it('refuses an admin console on the tenant issuer origin', () => {
     expect(() =>
       assertAwsAdminApiDeployment({ ...config, origin: ISSUER }, secrets, ISSUER)
@@ -73,7 +100,6 @@ describe('assertAwsAdminApiDeployment', () => {
 
   it('refuses an admin console on the issuer host under another port, and a non-URL issuer', () => {
     const config = { profile: 'm0', mode: 'read_only', origin: 'https://id.example.test:8443' };
-    const secrets = { adminDatabaseUrl: 'postgres://x', loggingCursorHmacSecret: 's' };
     expect(() =>
       assertAwsAdminApiDeployment(config as never, secrets, 'https://id.example.test')
     ).toThrow('aws_admin_api_origin_conflict');

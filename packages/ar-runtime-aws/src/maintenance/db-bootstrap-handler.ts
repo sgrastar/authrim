@@ -43,7 +43,9 @@ import {
   maintenanceDatabaseUrl,
   withMaintenanceLock,
   ADMIN_DATABASE_PROFILES,
+  ADMIN_READER_FAMILIES,
   type AdminDatabaseProfile,
+  type MaintenanceAdminReaders,
   type MaintenanceDatabaseFamily,
   type MaintenanceDatabases,
   type MaintenanceMigrations,
@@ -319,7 +321,9 @@ function databases(
   // The opt-in and the stored admin credentials must agree: never adopt or drop one silently.
   if (
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseUrl') ||
-    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl')
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl') ||
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminCoreDatabaseUrl') ||
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl')
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -379,6 +383,41 @@ function adminRuntimeRole(
     connectionString,
     profile: config.adminDatabaseProfile,
   };
+}
+/**
+ * The admin console's SELECT-only readers stored as adminCoreDatabaseUrl / adminPiiDatabaseUrl:
+ * the tenant's Core or PII database, `<database>_admin_reader` user. Only with the Admin database.
+ */
+function adminReaderRoles(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceAdminReaders | undefined {
+  if (!config.adminDatabase) return undefined;
+  const stored = { core: secret.adminCoreDatabaseUrl, pii: secret.adminPiiDatabaseUrl };
+  return Object.fromEntries(
+    ADMIN_READER_FAMILIES.map((family) => {
+      const name = `${config.databasePrefix}_${family}`;
+      const connectionString = stored[family];
+      if (typeof connectionString !== 'string') invalid();
+      const url = new URL(connectionString);
+      if (
+        url.hostname !== config.host ||
+        Number(url.port) !== config.port ||
+        url.pathname !== `/${name}` ||
+        decodeURIComponent(url.username) !== `${name}_admin_reader` ||
+        !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+      )
+        invalid();
+      return [
+        family,
+        {
+          user: `${name}_admin_reader`,
+          password: decodeURIComponent(url.password),
+          connectionString,
+        },
+      ];
+    })
+  ) as MaintenanceAdminReaders;
 }
 const sdkConfiguration = () => ({
   region: process.env.AWS_REGION,
@@ -472,7 +511,14 @@ export async function handler(event: unknown) {
           invalid();
         const targets = await inspectMaintenanceTargets(admin, [
           ...maintenanceFamilies(config).map((family) => `${config.databasePrefix}_${family}`),
-          ...(config.adminDatabase ? [`${config.databasePrefix}_admin_runtime`] : []),
+          ...(config.adminDatabase
+            ? [
+                `${config.databasePrefix}_admin_runtime`,
+                ...ADMIN_READER_FAMILIES.map(
+                  (family) => `${config.databasePrefix}_${family}_admin_reader`
+                ),
+              ]
+            : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
         const seed = JSON.parse(
@@ -517,6 +563,20 @@ export async function handler(event: unknown) {
                     password: password(),
                   }),
                   adminDatabaseOwnerUrl: urls.admin,
+                  adminCoreDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_core`,
+                    username: `${config.databasePrefix}_core_admin_reader`,
+                    password: password(),
+                  }),
+                  adminPiiDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_pii`,
+                    username: `${config.databasePrefix}_pii_admin_reader`,
+                    password: password(),
+                  }),
                 }
               : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
@@ -537,6 +597,7 @@ export async function handler(event: unknown) {
       }
       const targets = databases(config, runtime);
       const adminRuntime = adminRuntimeRole(config, runtime);
+      const adminReaders = adminReaderRoles(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
         action.action === 'repair-audit-session-ids'
@@ -573,6 +634,7 @@ export async function handler(event: unknown) {
           databases: targets,
           migrations,
           ...(adminRuntime ? { adminRuntime } : {}),
+          ...(adminReaders ? { adminReaders } : {}),
         });
         return {
           status: 'initialized',
