@@ -46,7 +46,15 @@ export function createSetupConfiguration(input, outputPath) {
   ];
   keys(
     input,
-    [...required, 'issuer', 'fixture', 'authState', 'dynamoDbGatewayPrefixListId', 'adminDatabase'],
+    [
+      ...required,
+      'issuer',
+      'fixture',
+      'authState',
+      'dynamoDbGatewayPrefixListId',
+      'adminDatabase',
+      'adminApi',
+    ],
     required
   );
   if (input.database !== 'postgresql') fail();
@@ -116,5 +124,6 @@ export function createSetupConfiguration(input, outputPath) {
     ui: input.ui,
     ...(input.authState === undefined ? {} : { authState: input.authState }),
     ...(input.adminDatabase === undefined ? {} : { adminDatabase: input.adminDatabase }),
+    ...(input.adminApi === undefined ? {} : { adminApi: input.adminApi }),
   });
 }

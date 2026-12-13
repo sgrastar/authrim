@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { canonicalRestoreJson, restoreEvidenceDigest } from '../import/restore-evidence';
 import { maintenanceDatabaseUrl } from './database';
+import { assertAwsAdminApiDeployment } from '../admin/admin-api-config';
+import { parseAwsSamlDeploymentSecrets } from '../startup/deployment-config';
 
 const h = vi.hoisted(() => {
   class ResourceNotFoundException extends Error {
@@ -2296,6 +2298,19 @@ describe('optional admin database family', () => {
       // deployment-config accepts 32-4096 characters of [A-Za-z0-9_-]; 43 is 256 random bits.
       expect(stored.loggingCursorHmacSecret).toMatch(/^[A-Za-z0-9_-]{43}$/u);
       expect(JSON.stringify(result)).not.toContain(stored.loggingCursorHmacSecret);
+      // The contract with startup: the secret this initialize wrote satisfies a setup-produced
+      // adminApi manifest without any hand-added field.
+      const secrets = parseAwsSamlDeploymentSecrets(
+        h.putSecret.mock.calls[0][0].SecretString,
+        stored.tenantId
+      );
+      expect(() =>
+        assertAwsAdminApiDeployment(
+          { profile: 'm0', mode: 'read_only', origin: 'https://console.example' },
+          secrets,
+          'https://idp.example'
+        )
+      ).not.toThrow();
       for (const log of logs) expect(log).not.toHaveBeenCalled();
     } finally {
       for (const log of logs) log.mockRestore();

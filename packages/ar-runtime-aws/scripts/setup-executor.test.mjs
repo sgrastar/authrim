@@ -746,19 +746,32 @@ test('lost restore response resumes with inspection, never a second restore', as
   assert.equal(state.stages.restore.recoveredByInspection, true);
 });
 
-for (const [authBackend, adminProfile] of [
+for (const [authBackend, adminProfile, adminConsole] of [
   ['legacy-postgresql'],
   ['postgresql'],
   ['dynamodb'],
   ['postgresql', 'read_only'],
   ['postgresql', 'read_write'],
   ['postgresql', 'setup'],
+  // console: the external admin console without the Admin API switch; api: with it.
+  ['postgresql', 'read_only', 'console'],
+  ['postgresql', 'read_only', 'api'],
+  ['postgresql', 'read_only', 'conflict'],
 ])
-  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''} resumes without duplicate writes`, async (t) => {
+  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''}${adminConsole ? ` (${adminConsole} admin console)` : ''} resumes without duplicate writes`, async (t) => {
     const directory = await temporary(t);
     const cfg = config(directory);
     if (authBackend !== 'legacy-postgresql') cfg.authState = { backend: authBackend };
     if (adminProfile) cfg.adminDatabase = { profile: adminProfile };
+    const consoleOrigin =
+      adminConsole === 'conflict'
+        ? `https://abcdefghij.execute-api.${region}.amazonaws.com`
+        : 'https://console.example.test';
+    if (adminConsole) {
+      cfg.components = { loginUi: false, adminUi: false };
+      cfg.ui = { login: { mode: 'disabled' }, admin: { mode: 'external', baseUrl: consoleOrigin } };
+    }
+    if (adminConsole === 'api' || adminConsole === 'conflict') cfg.adminApi = { enabled: true };
     if (authBackend === 'dynamodb')
       cfg.stacks.foundation.parameters.DynamoDbGatewayPrefixListId = 'pl-87654321';
     const templates = {};
@@ -1043,6 +1056,31 @@ for (const [authBackend, adminProfile] of [
       createAws: (target) => createAwsSetupCli(target, { runProcess }),
       prepare,
     };
+    if (adminConsole === 'conflict') {
+      // The rehearsal's issuer origin is known after the endpoint stage: refused before the next write.
+      await assert.rejects(
+        async () => {
+          let blocked = await executeAwsSetup(
+            { mode: 'apply', plan, planSha256: hash, statePath, root },
+            dependencies
+          );
+          for (let attempt = 0; blocked.status === 'inProgress' && attempt < 30; attempt += 1)
+            blocked = await executeAwsSetup(
+              { mode: 'resume', plan, planSha256: hash, statePath, root },
+              dependencies
+            );
+        },
+        { code: 'aws_setup_admin_api_origin_conflict' }
+      );
+      const blocked = await readSetupJson(statePath);
+      assert.equal(blocked.status, 'blocked');
+      assert.equal(blocked.currentStage, 'access-bind');
+      assert.equal(blocked.code, 'aws_setup_admin_api_origin_conflict');
+      assert.equal(blocked.stages.endpoint.status, 'complete');
+      assert.equal(calls.filter((call) => call.action === 'create-change-set').length, 4);
+      assert.ok(!calls.some((call) => ['put-object', 'invoke'].includes(call.action)));
+      return;
+    }
     let result = await executeAwsSetup(
       { mode: 'apply', plan, planSha256: hash, statePath, root },
       dependencies
@@ -1103,6 +1141,16 @@ for (const [authBackend, adminProfile] of [
     );
     const cloudFixture = await readSetupJson(`${statePath}.assets/cloud-fixture.json`);
     assert.deepEqual(cloudFixture.authState, JSON.parse(manifest).authState);
+    // Only the switch adds adminApi, derived from the console's origin; the console alone does not.
+    const adminApi =
+      adminConsole === 'api'
+        ? { profile: 'm0', mode: 'read_only', origin: consoleOrigin }
+        : undefined;
+    assert.equal(Object.hasOwn(cloudFixture, 'adminApi'), adminApi !== undefined);
+    assert.equal(Object.hasOwn(JSON.parse(manifest), 'adminApi'), adminApi !== undefined);
+    assert.deepEqual(cloudFixture.adminApi, adminApi);
+    assert.deepEqual(JSON.parse(manifest).adminApi, adminApi);
+    assert.equal(Object.hasOwn(cloudFixture, 'destinationUi'), adminConsole !== undefined);
     assert.equal(Object.hasOwn(cloudFixture, 'authState'), authBackend !== 'legacy-postgresql');
     assert.equal(
       Object.hasOwn(JSON.parse(manifest), 'authState'),
