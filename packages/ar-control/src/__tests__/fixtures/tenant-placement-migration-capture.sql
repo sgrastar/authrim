@@ -3,7 +3,7 @@
 
 CREATE TABLE IF NOT EXISTS core_coordination_state (
   scope_id TEXT NOT NULL,
-  namespace TEXT NOT NULL CHECK (namespace IN ('shard_metadata', 'schema_metadata', 'runtime_probe', 'guest_mutation_epoch', 'dynamic_group_epoch', 'policy_rules_version', 'refresh_token_shard_config', 'profile_registry', 'did_document_cache', 'consent_retention_permit', 'directory_release_advisory', 'tenant_placement_capture', 'migration_state')),
+  namespace TEXT NOT NULL CHECK (namespace IN ('shard_metadata', 'schema_metadata', 'runtime_probe', 'guest_mutation_epoch', 'dynamic_group_epoch', 'policy_rules_version', 'refresh_token_shard_config', 'profile_registry', 'did_document_cache', 'consent_retention_permit', 'directory_release_advisory', 'tenant_placement_capture', 'migration_state', 'key_manager_state')),
   state_key TEXT NOT NULL,
   status TEXT,
   epoch_or_version INTEGER NOT NULL DEFAULT 0,

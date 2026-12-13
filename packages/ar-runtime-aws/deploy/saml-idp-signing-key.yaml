@@ -1,0 +1,55 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim signing-key state KMS key; deployed by the bootstrap administrator only when the
+  signing-key store is selected. It grants nothing: only the database job role and its boundary
+  name its exact ARN.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: One retained symmetric KMS key and its alias, owned by the bootstrap administrator.
+    must:
+      - Never delete or replace the key; without it the stored signing keys cannot be opened.
+      - The key policy only delegates to the account's IAM policies; grants name the exact ARN.
+      - No IAM policy here; no deployment role gets kms rights on this key.
+
+Resources:
+  SigningKeyStateKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Wraps the per-seal data keys of the sealed OIDC signing-key state in the core database.
+    Properties:
+      Description: Authrim sealed OIDC signing-key state data key wrapping
+      KeySpec: SYMMETRIC_DEFAULT
+      KeyUsage: ENCRYPT_DECRYPT
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AccountIamPolicies
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: kms:*
+            Resource: '*'
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+  SigningKeyStateKeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub 'alias/${AWS::StackName}-signing-key-state'
+      TargetKeyId: !Ref SigningKeyStateKey
+
+Outputs:
+  SigningKeyKmsKeyArn:
+    Description: >-
+      Pass to the database job (SigningKeyKmsKeyArn) and its boundary
+      (DbBootstrapSigningKeyKmsKeyArn); a later serving grant is Decrypt only, with the same
+      purpose condition.
+    Value: !GetAtt SigningKeyStateKey.Arn

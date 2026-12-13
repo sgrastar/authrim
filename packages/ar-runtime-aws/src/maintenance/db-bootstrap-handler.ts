@@ -8,6 +8,7 @@ import {
   ResourceNotFoundException,
   SecretsManagerClient,
 } from '@aws-sdk/client-secrets-manager';
+import { KMSClient } from '@aws-sdk/client-kms';
 import { createAwsSamlRuntime } from '../http-runtime';
 import {
   restoreOfflineAwsSamlTenant,
@@ -34,6 +35,17 @@ import {
   parseIssueAdminSetupInput,
   type IssueAdminSetupInput,
 } from './admin-setup';
+import {
+  createMaintenanceCoreAdapter,
+  initializeSigningKeys,
+  parseSigningKeyActionInput,
+  rotateSigningKeys,
+  SIGNING_KEY_ACTIONS,
+  SigningKeyMaintenanceError,
+  signingKeyFailureName,
+  type SigningKeyActionInput,
+} from './signing-keys';
+import { createKmsKeyStateDataKeys, KMS_KEY_ARN } from '../keys/kms-data-keys';
 import {
   countLegacyAuditSessionIds,
   repairLegacyAuditSessionIds,
@@ -90,6 +102,12 @@ export interface MaintenanceConfiguration {
    * secret (`adminAuditLogStore`), never again. Absent keeps the bootstrap as before.
    */
   adminAuditStore?: true;
+  /**
+   * The KMS key (a key ARN) that wraps the data keys of the sealed signing-key state
+   * (`AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN`, fresh environments only). Absent: the signing-key
+   * actions refuse with `aws_signing_keys_kms_key_not_configured`.
+   */
+  signingKeyKmsKeyArn?: string;
   initializationId: string;
   databasePrefix: string;
   bucket: string;
@@ -183,6 +201,9 @@ export function parseMaintenanceConfiguration(
       : {}),
     ...(environment.AUTHRIM_AWS_CONTROL_DATABASE ? { controlDatabase: true as const } : {}),
     ...(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE ? { adminAuditStore: true as const } : {}),
+    ...(environment.AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN
+      ? { signingKeyKmsKeyArn: environment.AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN }
+      : {}),
     initializationId: read('INITIALIZATION_ID'),
     databasePrefix: read('DATABASE_PREFIX'),
     bucket: read('ASSETS_BUCKET'),
@@ -224,7 +245,14 @@ export function parseMaintenanceConfiguration(
     // The settings grants serve the settings save, which commits only with its audit record and
     // passes the release rollout fence: both families must be there.
     (value.adminDatabaseProfile === 'settings' &&
-      (!value.adminAuditStore || !value.controlDatabase))
+      (!value.adminAuditStore || !value.controlDatabase)) ||
+    // The signing-key store serves the fresh environment's own tenant only, with a key of this
+    // account and Region.
+    (value.signingKeyKmsKeyArn !== undefined &&
+      (!fresh ||
+        !KMS_KEY_ARN.test(value.signingKeyKmsKeyArn) ||
+        value.signingKeyKmsKeyArn.split(':')[3] !== value.region ||
+        value.signingKeyKmsKeyArn.split(':')[4] !== value.bucketOwner))
   )
     invalid();
   const prefix = `arn:aws:secretsmanager:${value.region}:${value.bucketOwner}:secret:`;
@@ -253,6 +281,7 @@ const MAINTENANCE_ACTIONS = [
   'repair-audit-session-ids',
   'issue-admin-setup',
   'close-admin-setup',
+  ...SIGNING_KEY_ACTIONS,
 ] as const;
 export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
 /** Actions on the Admin database family; refused unless the environment opted into it. */
@@ -261,17 +290,24 @@ const ADMIN_SETUP_ACTIONS: ReadonlySet<string> = new Set([
   'close-admin-setup',
 ]);
 /**
- * What a fresh environment (no fixture) may run: initialization, the first administrator's setup
- * and the state-only audit repair. Restore, inspection, verification, authentication and browser
- * SP preparation all read the fixture and are refused with a named error.
+ * What a fresh environment (no fixture) may run: initialization, the first administrator's setup,
+ * the signing-key actions and the state-only audit repair. Restore, inspection, verification,
+ * authentication and browser SP preparation all read the fixture and are refused with a named
+ * error.
  */
 const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
   'initialize',
   'issue-admin-setup',
   'close-admin-setup',
+  ...SIGNING_KEY_ACTIONS,
   'inspect-audit-session-ids',
   'repair-audit-session-ids',
 ]);
+/**
+ * Actions on the sealed signing-key state of the core database; a fresh environment only (a
+ * restored tenant keeps the keys its restore brought), and only with the KMS key configured.
+ */
+const SIGNING_KEY_ACTION_SET: ReadonlySet<string> = new Set(SIGNING_KEY_ACTIONS);
 /**
  * A fresh environment's job input secret: the Flow HMAC and Lookup read keys, and the CloudFront
  * origin-verify secret of its console host (the operator also gives that value to the console
@@ -299,6 +335,7 @@ export function parseMaintenanceAction(event: unknown): {
   action: MaintenanceAction;
   evidence?: AwsRestoreActivationEvidence;
   adminSetup?: IssueAdminSetupInput;
+  signingKeys?: SigningKeyActionInput;
 } {
   if (!event || typeof event !== 'object' || Array.isArray(event)) invalid();
   const input = event as { action?: unknown; evidence?: AwsRestoreActivationEvidence };
@@ -306,6 +343,9 @@ export function parseMaintenanceAction(event: unknown): {
   const action = input.action as MaintenanceAction;
   if (action === 'issue-admin-setup') {
     return { action, adminSetup: parseIssueAdminSetupInput(input) };
+  }
+  if (SIGNING_KEY_ACTION_SET.has(action)) {
+    return { action, signingKeys: parseSigningKeyActionInput(input) };
   }
   const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(action);
   exactKeys(input, requiresEvidence ? ['action', 'evidence'] : ['action']);
@@ -557,6 +597,7 @@ const sdkConfiguration = () => ({
   requestHandler: { connectionTimeout: 3_000, requestTimeout: 30_000 },
 });
 let secretClient: SecretsManagerClient | undefined;
+let kmsClient: KMSClient | undefined;
 let assetReader: AwsAssetReader | undefined;
 
 /** Manual-only private maintenance entry. It accepts no SQL, URLs, credentials or database names. */
@@ -578,6 +619,14 @@ export async function handler(event: unknown) {
     if (action.action === 'issue-admin-setup' && config.adminDatabaseProfile !== 'setup') {
       stage = 'issue-admin-setup';
       throw new Error('aws_admin_setup_profile_not_setup');
+    }
+    if (SIGNING_KEY_ACTION_SET.has(action.action)) {
+      // Fresh environments only: a restored tenant's keys came with its restore.
+      if (!config.freshEnvironment) invalid();
+      if (!config.signingKeyKmsKeyArn) {
+        stage = action.action;
+        throw new SigningKeyMaintenanceError('kms_key_not_configured');
+      }
     }
     // Fail before any secret/database access if the reviewed CA file was omitted from the ZIP.
     if (!(await readFile('/var/task/certs/rds-ca.pem', 'utf8')).includes('BEGIN CERTIFICATE'))
@@ -814,6 +863,53 @@ export async function handler(event: unknown) {
           await adminDb.end();
         }
       }
+      if (action.action === 'initialize-signing-keys' || action.action === 'rotate-signing-keys') {
+        stage = action.action;
+        const input = action.signingKeys ?? invalid();
+        const dataKeys = createKmsKeyStateDataKeys({
+          client: (kmsClient ??= new KMSClient(sdkConfiguration())),
+          keyId: config.signingKeyKmsKeyArn ?? invalid(),
+        });
+        // As the core database's owner (the restricted roles cannot write key state or audit),
+        // the connection `initialize` migrated it with.
+        const coreDb = createMaintenanceCoreAdapter(targets.core.connectionString);
+        try {
+          if (input.action === 'initialize-signing-keys') {
+            const result = await initializeSigningKeys({
+              adapter: coreDb,
+              dataKeys,
+              tenantId: input.tenantId,
+              now: Date.now(),
+            });
+            return {
+              tenantId: result.tenantId,
+              changed: result.changed,
+              previousRevision: result.previousRevision,
+              revision: result.revision,
+              created: result.created,
+            };
+          }
+          const result = await rotateSigningKeys({
+            adapter: coreDb,
+            dataKeys,
+            tenantId: input.tenantId,
+            now: Date.now(),
+            mode: input.mode,
+            ...(input.purposes ? { purposes: input.purposes } : {}),
+            ...(input.reason !== undefined ? { reason: input.reason } : {}),
+          });
+          return {
+            tenantId: result.tenantId,
+            changed: result.changed,
+            previousRevision: result.previousRevision,
+            revision: result.revision,
+            rotated: result.rotated,
+            tombstoned: result.tombstoned,
+          };
+        } finally {
+          await coreDb.close();
+        }
+      }
       if (action.action === 'initialize') {
         stage = 'initialize_databases';
         const migrations = Object.fromEntries(
@@ -1022,6 +1118,12 @@ export async function handler(event: unknown) {
       /^aws_admin_setup_[a-z_]{1,40}$/u.test(error.message)
     ) {
       throw new Error(`aws_database_maintenance_failed:${stage}:${error.message}`);
+    }
+    const signingKeyFailure = SIGNING_KEY_ACTION_SET.has(stage)
+      ? signingKeyFailureName(error)
+      : undefined;
+    if (signingKeyFailure && /^aws_signing_keys_[a-z_]{1,60}$/u.test(signingKeyFailure)) {
+      throw new Error(`aws_database_maintenance_failed:${stage}:${signingKeyFailure}`);
     }
     if (
       stage === 'authenticate' &&

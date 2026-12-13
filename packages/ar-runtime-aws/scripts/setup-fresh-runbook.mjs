@@ -11,6 +11,7 @@ import { AwsSetupError } from './setup-aws-cli.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
 import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
+import { normalizeSetupSigningKeyStore } from './setup-signing-key-store.mjs';
 import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
 import { databaseEngineWarnings } from './setup-database-engine.mjs';
@@ -40,6 +41,48 @@ function invoke(config, functionArn, payload) {
     '--payload',
     JSON.stringify(payload),
     '/dev/stdout',
+  ];
+}
+
+/** The fresh environment's own tenant (src/admin/admin-setup-state.ts PLATFORM_TENANT_ID). */
+const PLATFORM_TENANT_ID = 'default';
+
+/**
+ * The signing-key store's two operator commands, appended after the other steps only when the
+ * plan selects the store (so a plan without it prints exactly what it printed before).
+ */
+function signingKeySteps(config, jobFunctionArn, first) {
+  if (normalizeSetupSigningKeyStore(config) === undefined) return [];
+  return [
+    {
+      step: first,
+      id: 'initialize-signing-keys',
+      identity: 'operator',
+      command: invoke(config, jobFunctionArn, {
+        action: 'initialize-signing-keys',
+        tenantId: PLATFORM_TENANT_ID,
+      }),
+      note:
+        'Creates the OIDC signing keys of the platform tenant, sealed under a KMS-wrapped data key ' +
+        'in the core database, with an audit record in the same commit. Running it again changes ' +
+        'nothing. The response holds only revisions, purposes and key ids.',
+    },
+    {
+      step: first + 1,
+      id: 'rotate-signing-keys',
+      identity: 'operator',
+      command: invoke(config, jobFunctionArn, {
+        action: 'rotate-signing-keys',
+        tenantId: PLATFORM_TENANT_ID,
+        mode: 'routine',
+      }),
+      note:
+        'When a rotation is due: each previous key keeps verifying for 24 hours. For a suspected ' +
+        'exposure use "mode": "emergency" with a "reason" (1-200 characters): the previous keys ' +
+        'are revoked at once. Optional "purposes" limits the rotation (rsa, oidcEs256, oidcPs256, ' +
+        'requestObjectEnc). A concurrent change is refused (aws_signing_keys_conflict); run it ' +
+        'again.',
+    },
   ];
 }
 
@@ -130,7 +173,8 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       adminApiDomainName: regionalDomain,
     },
   ];
-  if (!open)
+  if (!open) {
+    steps.push(...signingKeySteps(config, jobFunctionArn, steps.length + 1));
     return {
       status: 'runbook',
       mode: config.mode,
@@ -139,6 +183,7 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       ...notes,
       steps,
     };
+  }
   steps.push(
     {
       step: 3,
@@ -185,6 +230,7 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         'stays m0_setup.',
     }
   );
+  steps.push(...signingKeySteps(config, jobFunctionArn, steps.length + 1));
   return {
     status: 'runbook',
     mode: config.mode,

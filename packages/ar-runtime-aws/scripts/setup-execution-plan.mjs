@@ -14,6 +14,11 @@ import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
 import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
+import {
+  normalizeSetupSigningKeyStore,
+  SIGNING_KEY_STACK,
+  SIGNING_KEY_TEMPLATE,
+} from './setup-signing-key-store.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   AURORA_ROLES_STACK,
@@ -85,13 +90,22 @@ const PARAMETERS = {
   database: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
   [AURORA_ROLES_STACK]: [],
+  [SIGNING_KEY_STACK]: [],
 };
 
-/** The templates a plan pins: the Aurora roles template only for an Aurora plan. */
+/**
+ * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
+ * template only with the signing-key store.
+ */
 export function executionTemplates(config) {
-  return planDatabaseEngine(config) === 'aurora-postgresql'
-    ? { ...EXECUTION_TEMPLATES, [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE }
-    : EXECUTION_TEMPLATES;
+  const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+  const signingKeys = config.signingKeyStore !== undefined;
+  if (!aurora && !signingKeys) return EXECUTION_TEMPLATES;
+  return {
+    ...EXECUTION_TEMPLATES,
+    ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
+    ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
+  };
 }
 
 /** Configuration contains locations and public parameters only. Credentials stay in AWS profiles/secrets. */
@@ -116,6 +130,7 @@ export function normalizeExecutionConfig(input) {
     'freshEnvironment',
     'controlDatabase',
     'adminAudit',
+    'signingKeyStore',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -132,6 +147,8 @@ export function normalizeExecutionConfig(input) {
   const controlDatabase = normalizeSetupControlDatabase(input);
   // `{}` only; a new environment with the Admin database (refused by name otherwise).
   const adminAudit = normalizeSetupAdminAudit(input);
+  // `{}` only; a new environment (refused by name otherwise).
+  const signingKeyStore = normalizeSetupSigningKeyStore(input);
   const adminApi = normalizeSetupAdminApi(input);
   if (fresh) {
     // A new environment exists for its console: the Admin API (hence the external console and
@@ -171,12 +188,24 @@ export function normalizeExecutionConfig(input) {
     'database',
     'workload',
     AURORA_ROLES_STACK,
+    SIGNING_KEY_STACK,
   ]);
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
     'aurora-postgresql';
   // The Aurora roles stack exists exactly when the foundation is Aurora.
   if (!aurora && input.stacks[AURORA_ROLES_STACK] !== undefined) fail();
+  // The signing-key stack exists exactly when the signing-key store is selected.
+  if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_STACK] !== undefined)) fail();
+  // A reused stack is checked against its recorded parameters only, so it could not be told to
+  // add the KMS endpoint or the job's KMS permission: with the store, these stacks are created.
+  if (
+    signingKeyStore !== undefined &&
+    ['bootstrap', 'foundation', 'database'].some(
+      (name) => input.stacks[name]?.disposition !== 'create'
+    )
+  )
+    fail();
   // A new environment has no browser access stack (nothing to sign in to).
   if (fresh && input.stacks.access !== undefined) fail();
   const names = [];
@@ -187,6 +216,7 @@ export function normalizeExecutionConfig(input) {
     'workload',
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
+    ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -290,6 +320,7 @@ export function normalizeExecutionConfig(input) {
       ...(adminDatabase === undefined ? {} : { adminDatabase }),
       ...(controlDatabase === undefined ? {} : { controlDatabase }),
       ...(adminAudit === undefined ? {} : { adminAudit }),
+      ...(signingKeyStore === undefined ? {} : { signingKeyStore }),
     })
   );
 }

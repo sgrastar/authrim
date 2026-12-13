@@ -136,7 +136,7 @@ export interface KeyManagerTenantBackupSnapshot {
 const REQUEST_OBJECT_ENC_ALG = 'RSA-OAEP-256';
 
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
-const MAX_KEYS_PER_STATE = 128;
+export const MAX_KEYS_PER_STATE = 128;
 /** Public halves retained for 365 days after normal rotation; matches KeyManager's own cap. */
 export const MAX_RETIRED_PUBLIC_KEYS = 1024;
 /** Tombstones are counted per purpose, apart from the keys and retained public keys. */

@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Authrim deployment roles and separate runtime/maintenance boundaries; no application or credentials.
+Description: Authrim deployment roles and boundaries; an empty optional binding denies its access.
 
 Metadata:
   AWSToolsMetrics:
@@ -16,12 +16,11 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):dynamodb:[a-z0-9-]+:[0-9]{12}:table/[A-Za-z0-9_.-]{3,255}$'
-    Description: Exact auth-state table ARN; empty keeps PostgreSQL.
+    Description: Empty keeps PostgreSQL.
   OperatorPrincipalArn:
     Type: String
     Default: ''
-    Description: >-
-      Same-account human/federated role ARN; empty creates dormant trust.
+    Description: Same-account principal; empty creates dormant trust.
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:(user|role)/[A-Za-z0-9+=,.@_/-]+$'
   OperatorPrincipalMode:
     Type: String
@@ -29,60 +28,49 @@ Parameters:
     AllowedValues:
       - iam-user
       - federated-role
-    Description: >-
-      IAM users require MFA; federated roles require identity-provider MFA.
+    Description: Federated roles require identity-provider MFA.
   FoundationStackName:
     Type: String
     Default: authrim-dr-foundation
     MaxLength: 28
     AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,127}$'
-    Description: Foundation stack name.
   WorkloadStackName:
     Type: String
     Default: authrim-dr-saml
     MaxLength: 56
     AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,127}$'
-    Description: Single-issuer workload stack name.
   AssetsBucketName:
     Type: String
     Default: ''
     AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    Description: Exact bucket; empty denies serving S3 reads.
   AssetObjectPrefix:
     Type: String
     Default: ''
     AllowedPattern: "^$|^[A-Za-z0-9!_.'()-]+(/[A-Za-z0-9!_.'()-]+)*/$"
-    Description: ZIP/manifest/backup prefix; empty denies serving S3 reads.
   RuntimeSecretArn:
     Type: String
     Default: ''
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@-]+$'
-    Description: Exact runtime secret; empty denies reads.
   FoundationVpcId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^vpc-[0-9a-f]+$'
-    Description: Foundation VpcId; empty denies workload group creation.
   DatabaseSecurityGroupId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
-    Description: Foundation DatabaseSecurityGroupId; empty denies ingress edits.
   SecretsEndpointSecurityGroupId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
-    Description: Foundation SecretsEndpointSecurityGroupId; empty denies ingress edits.
   HttpApiId:
     Type: String
     Default: ''
     AllowedPattern: '^$|^[a-z0-9]+$'
-    Description: Foundation HttpApiId; empty denies API child writes.
   IssuerHost:
     Type: String
     Default: ''
     AllowedPattern: '^$|^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
-    Description: Existing issuer host; empty denies domain writes.
   RuntimeSecretKmsKeyArn:
     Type: String
     Default: ''
@@ -127,6 +115,10 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^$|^sg-[0-9a-f]+$'
+  DbBootstrapSigningKeyKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
 
 Rules:
   SeparateMaintenanceInputSecret:
@@ -167,9 +159,10 @@ Conditions:
     - !Not [!Equals [!Ref DbBootstrapVpcId, '']]
     - !Not [!Equals [!Select [0, !Ref DbBootstrapSubnetIds], '']]
     - !Not [!Equals [!Ref DbBootstrapSecurityGroupId, '']]
+  HasDbBootstrapSigningKey: !Not [!Equals [!Ref DbBootstrapSigningKeyKmsKeyArn, '']]
 
 Resources:
-  # Compact IAM action arrays keep this reviewed template within the 51,200-byte inline limit.
+  # Compact action arrays fit the 51,200-byte inline limit.
   RuntimePermissionsBoundary:
     Type: AWS::IAM::ManagedPolicy
     Metadata:
@@ -755,6 +748,15 @@ Resources:
           - Effect: Allow
             Action: s3:GetObjectVersion
             Resource: !Sub 'arn:${AWS::Partition}:s3:::${DbBootstrapAssetsBucketName}/${DbBootstrapAssetPrefix}*'
+          - Fn::If:
+              - HasDbBootstrapSigningKey
+              - Effect: Allow
+                Action: [kms:GenerateDataKey, kms:Decrypt]
+                Resource: !Ref DbBootstrapSigningKeyKmsKeyArn
+                Condition:
+                  StringEquals:
+                    kms:EncryptionContext:purpose: authrim-key-manager-state
+              - Ref: AWS::NoValue
           - Effect: Deny
             # prettier-ignore
             Action:
@@ -1030,14 +1032,14 @@ Outputs:
     Condition: HasDbBootstrapBinding
     Value: !Ref DbBootstrapPermissionsBoundary
   OperatorRoleArn:
-    Description: Dormant until an authorized same-account principal is bound.
+    Description: Dormant until a principal is bound.
     Value: !GetAtt OperatorRole.Arn
   FoundationCfnServiceRoleArn:
-    Description: Supply for change sets on FoundationStackName only.
+    Description: For FoundationStackName only.
     Value: !GetAtt FoundationCfnServiceRole.Arn
   WorkloadCfnServiceRoleArn:
-    Description: Supply for change sets on WorkloadStackName only.
+    Description: For WorkloadStackName only.
     Value: !GetAtt WorkloadCfnServiceRole.Arn
   RuntimePermissionsBoundaryArn:
-    Description: Required RuntimePermissionsBoundaryArn workload parameter.
+    Description: Workload boundary parameter.
     Value: !Ref RuntimePermissionsBoundary

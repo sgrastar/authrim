@@ -247,6 +247,10 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
       { value: 'directory_release_advisory', kind: 'rebuild' },
       { value: 'tenant_placement_capture', kind: 'rebuild' },
       { value: 'migration_state', kind: 'rebuild' },
+      // Sealed signing-key state bound to one deployment's key-wrapping key. The row is never
+      // copied; key state travels as the portable credentials.key_manager_tenant_state dataset
+      // and the target seals it again under its own key.
+      { value: 'key_manager_state', kind: 'rebuild' },
     ],
   },
   {
