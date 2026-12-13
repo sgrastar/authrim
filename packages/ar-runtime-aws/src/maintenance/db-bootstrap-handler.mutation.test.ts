@@ -1799,10 +1799,7 @@ describe('optional admin database family', () => {
     profile,
   });
   const READER_PASSWORD = 'F'.repeat(43);
-  const readerUrl = (
-    family: 'core' | 'pii',
-    username = `authrim_dr_rehearsal_${family}_reader`
-  ) =>
+  const readerUrl = (family: 'core' | 'pii', username = `authrim_dr_rehearsal_${family}_reader`) =>
     maintenanceDatabaseUrl({
       host: HOST,
       port: 5432,
@@ -1972,11 +1969,7 @@ describe('optional admin database family', () => {
   it.each([
     ['the Core owner user', 'core', () => readerUrl('core', 'authrim_dr_rehearsal_core')],
     ['the PII owner user', 'pii', () => readerUrl('pii', 'authrim_dr_rehearsal_pii')],
-    [
-      'the other family reader',
-      'core',
-      () => readerUrl('core', 'authrim_dr_rehearsal_pii_reader'),
-    ],
+    ['the other family reader', 'core', () => readerUrl('core', 'authrim_dr_rehearsal_pii_reader')],
     ['the admin runtime user', 'pii', () => readerUrl('pii', 'authrim_dr_rehearsal_admin_runtime')],
     [
       'the other family database',

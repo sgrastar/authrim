@@ -5,8 +5,7 @@ const valid = { profile: 'm0', mode: 'read_only', origin: 'https://admin.example
 const ISSUER = 'https://tenant-a.example.test';
 const secrets = {
   adminDatabaseUrl: 'postgres://u:p@admin.example.test/admin?sslmode=verify-full',
-  adminCoreDatabaseUrl:
-    'postgres://p_core_reader:p@db.example.test/p_core?sslmode=verify-full',
+  adminCoreDatabaseUrl: 'postgres://p_core_reader:p@db.example.test/p_core?sslmode=verify-full',
   adminPiiDatabaseUrl: 'postgres://p_pii_reader:p@db.example.test/p_pii?sslmode=verify-full',
   coreDatabaseUrl: 'postgres://p_core:p@db.example.test/p_core?sslmode=verify-full',
   piiDatabaseUrl: 'postgres://p_pii:p@db.example.test/p_pii?sslmode=verify-full',
