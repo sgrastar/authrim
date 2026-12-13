@@ -13,7 +13,14 @@ export {
   AdminRoleAssignmentRepository,
   type AdminRoleAssignmentWithUser,
 } from './admin-role';
-export { ADMIN_GUARD_NOW_MS, allOfGuards, guardClause, type AdminWriteGuard } from './write-guard';
+export {
+  ADMIN_GUARD_NOW_MS,
+  ADMIN_GUARD_POSTGRES_NOW_MS,
+  adminGuardNowMs,
+  allOfGuards,
+  guardClause,
+  type AdminWriteGuard,
+} from './write-guard';
 export {
   ADMIN_EFFECTIVE_ROLE_ASSIGNMENTS,
   AdminGroupRepository,

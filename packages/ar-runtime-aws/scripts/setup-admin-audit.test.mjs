@@ -1,6 +1,7 @@
 // The admin audit store opt-in and the Admin API write pairing of the setup tooling: input shape,
-// the new-environment and Admin database requirements, the settings profile, the m1_settings
-// manifest, the template wiring and the unchanged bytes of every configuration without them.
+// the new-environment and Admin database requirements, the settings and administration profiles,
+// the m1_settings and m2_admin manifests, the template wiring and the unchanged bytes of every
+// configuration without them.
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { readFile } from 'node:fs/promises';
@@ -55,6 +56,12 @@ const writes = (extra = {}) =>
     controlDatabase: {},
     adminAudit: {},
     adminApi: { enabled: true, writes: 'settings' },
+    ...extra,
+  });
+const administration = (extra = {}) =>
+  writes({
+    adminDatabase: { profile: 'administration' },
+    adminApi: { enabled: true, writes: 'administration' },
     ...extra,
   });
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
@@ -155,6 +162,106 @@ test('the full write combination gives the m1_settings read_write manifest', () 
   assert.equal(normalizeSetupAdminApi(audit).profile, 'm0');
 });
 
+test('the administration profile is an Admin database profile and reaches stack and job', () => {
+  assert.deepEqual(normalizeSetupAdminDatabase({ profile: 'administration' }), {
+    profile: 'administration',
+  });
+  const config = configure(administration());
+  assert.deepEqual(adminDatabaseStackParameters(config), {
+    AdminDatabase: 'enabled',
+    AdminDatabaseProfile: 'administration',
+  });
+  assert.equal(
+    adminDatabaseEnvironment(config).AUTHRIM_AWS_ADMIN_DATABASE_PROFILE,
+    'administration'
+  );
+  for (const profile of ['admin', 'Administration', 'm2_admin'])
+    assert.throws(() => normalizeSetupAdminDatabase({ profile }), {
+      code: 'aws_setup_admin_database_invalid',
+    });
+});
+
+test('writes: administration gives the m2_admin read_write manifest', () => {
+  const config = configure(administration());
+  assert.deepEqual(normalizeExecutionConfig(config), config);
+  assert.deepEqual(normalizeSetupAdminApi(config), {
+    profile: 'm2_admin',
+    mode: 'read_write',
+    origin: CONSOLE,
+  });
+});
+
+test('the administration pairing is refused by name, both directions', () => {
+  const api = (extra) => ({ enabled: true, ...extra });
+  const cases = [
+    // writes: administration needs the administration profile ...
+    [
+      administration({ adminDatabase: { profile: 'settings' } }),
+      'writes_requires_administration_profile',
+    ],
+    [
+      administration({ adminDatabase: { profile: 'read_only' } }),
+      'writes_requires_administration_profile',
+    ],
+    [
+      administration({ adminDatabase: { profile: 'read_write' } }),
+      'writes_requires_administration_profile',
+    ],
+    // ... writes: settings does not take it ...
+    [writes({ adminDatabase: { profile: 'administration' } }), 'writes_requires_settings_profile'],
+    // ... and the administration profile needs writes.
+    [
+      base({ adminDatabase: { profile: 'administration' }, adminApi: api({}) }),
+      'administration_profile_requires_writes',
+    ],
+    [
+      base({
+        adminDatabase: { profile: 'administration' },
+        adminApi: api({ setupEnrolment: 'closed' }),
+      }),
+      'administration_profile_requires_writes',
+    ],
+    // open enrolment excludes writes
+    [
+      administration({ adminApi: api({ writes: 'administration', setupEnrolment: 'open' }) }),
+      'writes_require_closed_enrolment',
+    ],
+    // writes need the Control database and the admin audit store
+    [
+      (() => {
+        const x = administration();
+        delete x.controlDatabase;
+        return x;
+      })(),
+      'writes_requires_control_database',
+    ],
+    [
+      (() => {
+        const x = administration();
+        delete x.adminAudit;
+        return x;
+      })(),
+      'writes_requires_admin_audit',
+    ],
+    // only the two named write sets
+    [administration({ adminApi: api({ writes: 'm2_admin' }) }), 'invalid'],
+    [administration({ adminApi: api({ writes: 'Administration' }) }), 'invalid'],
+  ];
+  for (const [input, code] of cases) refused(input, `aws_setup_admin_api_${code}`);
+});
+
+test('the database bootstrap template allows the administration profile setup passes it', async () => {
+  const template = await readFile(
+    new URL('../deploy/saml-idp-db-bootstrap.yaml', import.meta.url),
+    'utf8'
+  );
+  // adminDatabaseStackParameters hands AdminDatabaseProfile: administration to this stack.
+  assert.match(
+    template,
+    /\n {2}AdminDatabaseProfile:\n {4}Type: String\n {4}Default: read_only\n {4}AllowedValues: \[read_only, read_write, setup, settings, administration\]\n/u
+  );
+});
+
 test('the write pairing is refused by name', () => {
   const api = (extra) => ({ enabled: true, ...extra });
   const cases = [
@@ -199,7 +306,10 @@ test('the database bootstrap template wires the parameter, rule, condition and j
     new URL('../deploy/saml-idp-db-bootstrap.yaml', import.meta.url),
     'utf8'
   );
-  assert.match(template, /AllowedValues: \[read_only, read_write, setup, settings\]\n/u);
+  assert.match(
+    template,
+    /AllowedValues: \[read_only, read_write, setup, settings, administration\]\n/u
+  );
   assert.match(
     template,
     /\n {2}AdminAuditStore:\n {4}Type: String\n {4}Default: disabled\n {4}AllowedValues: \[disabled, enabled\]\n/u

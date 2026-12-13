@@ -180,8 +180,25 @@ export async function assertAwsFreshControlDatabaseReady(control: DatabaseAdapte
 export const AWS_FRESH_ADMIN_GRANTS_NOT_READY = 'aws_fresh_admin_grants_not_ready';
 export const AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED =
   'aws_fresh_admin_grants_engine_unsupported';
-/** The Admin database grant profile a writing composition (`m1_settings`) needs. */
-export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE = 'settings' satisfies RuntimeDatabaseProfile;
+/** The Admin database grant profile each writing route profile needs, exactly. */
+export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES = {
+  m1_settings: 'settings',
+  m2_admin: 'administration',
+} as const satisfies Partial<Record<AwsAdminApiConfig['profile'], RuntimeDatabaseProfile>>;
+/** The grant profile of `m1_settings`, the default of assertAwsFreshAdminGrantsReady. */
+export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE =
+  AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES.m1_settings;
+
+/** The grant profile a writing composition's route profile needs; a profile without one throws. */
+export function awsFreshAdminWritingGrantProfile(
+  config: AwsAdminApiConfig
+): RuntimeDatabaseProfile {
+  const profile = (
+    AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES as Partial<Record<string, RuntimeDatabaseProfile>>
+  )[config.profile];
+  if (profile === undefined) throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+  return profile;
+}
 /** The audit tables the Admin runtime role must never delete from, whatever its profile. */
 export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log'] as const;
 
@@ -348,12 +365,12 @@ export function createAwsFreshAdminRuntime(
       runtime.env();
       if (!databases) throw new Error('aws_admin_runtime_closed');
       const ready = [assertAwsFreshAdminDatabasesReady(databases), input.assertStateReady()];
-      // A writing composition also needs the Admin role's `settings` grants, exactly.
+      // A writing composition also needs the Admin role's grants for its route profile, exactly.
       if (awsAdminApiComposesWrites(input.config))
         ready.push(
           (input.assertAdminGrantsReady ?? assertAwsFreshAdminGrantsReady)(
             databases.admin,
-            AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
+            awsFreshAdminWritingGrantProfile(input.config)
           )
         );
       await Promise.all(ready);

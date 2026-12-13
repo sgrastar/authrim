@@ -41,6 +41,19 @@ describe('normalizeAwsAdminApiConfig', () => {
       );
   });
 
+  it('accepts m2_admin with read_write only; read_write still refuses the read-only profiles', () => {
+    const writing = { ...valid, profile: 'm2_admin', mode: 'read_write' };
+    expect(normalizeAwsAdminApiConfig(writing)).toEqual(writing);
+    for (const value of [
+      { ...valid, profile: 'm2_admin' },
+      { ...valid, profile: 'm0', mode: 'read_write' },
+      { ...valid, profile: 'm0_setup', mode: 'read_write' },
+    ])
+      expect(() => normalizeAwsAdminApiConfig(value)).toThrow(
+        /^aws_admin_api_mode_profile_mismatch$/u
+      );
+  });
+
   it('accepts the m0_setup profile, still read-only', () => {
     expect(normalizeAwsAdminApiConfig({ ...valid, profile: 'm0_setup' })).toEqual({
       ...valid,
@@ -52,6 +65,9 @@ describe('normalizeAwsAdminApiConfig', () => {
     ['an unknown mode', { ...valid, mode: 'readonly' }],
     ['a near spelling of m1_settings', { ...valid, profile: 'M1_settings', mode: 'read_write' }],
     ['an unknown profile', { ...valid, profile: 'm1' }],
+    ['a near spelling of m2_admin', { ...valid, profile: 'M2_admin', mode: 'read_write' }],
+    ['a dashed m2_admin', { ...valid, profile: 'm2-admin', mode: 'read_write' }],
+    ['a bare administration profile', { ...valid, profile: 'administration', mode: 'read_write' }],
     ['a non-string profile', { ...valid, profile: 0 }],
     ['a near spelling of m0_setup', { ...valid, profile: 'M0_setup' }],
     ['a dashed m0_setup', { ...valid, profile: 'm0-setup' }],
@@ -176,13 +192,17 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
 });
 
 describe('the Control rule (writes need the Control database)', () => {
-  it('finds one writing composition: m1_settings with read_write', () => {
-    expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({ m0: false, m0_setup: false, m1_settings: true });
+  it('finds two writing compositions: m1_settings and m2_admin, each with read_write', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({
+      m0: false,
+      m0_setup: false,
+      m1_settings: true,
+      m2_admin: true,
+    });
     for (const profile of ['m0', 'm0_setup'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
-    expect(
-      awsAdminApiComposesWrites({ ...valid, profile: 'm1_settings', mode: 'read_write' })
-    ).toBe(true);
+    for (const profile of ['m1_settings', 'm2_admin'] as const)
+      expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_write' })).toBe(true);
     // Any mode other than read_only counts as writing, whatever the profile.
     expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
   });

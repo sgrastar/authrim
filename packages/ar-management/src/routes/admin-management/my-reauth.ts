@@ -41,7 +41,7 @@ import {
   verifyAuthenticationResponse,
 } from '@simplewebauthn/server';
 import type { AuthenticationResponseJSON, AuthenticatorTransport } from '@simplewebauthn/server';
-import { writeAdminAuditLog } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
@@ -132,6 +132,9 @@ function toBase64URL(value: string): string {
 function reauthLog(c: AdminContext) {
   return getLogger(c as unknown as Context<{ Bindings: Env }>).module('ADMIN-REAUTH');
 }
+
+/** What the re-authentication write answers: refused, or recorded at this time. */
+type ReauthRecorded = { recorded: false } | { recorded: true; verifiedAt: number };
 
 function verificationFailed(c: AdminContext): Response {
   return c.json(
@@ -318,27 +321,42 @@ myReauthRouter.post('/passkey/verify', async (c) => {
 
     // The library already refused a counter that went backwards; a zero counter (platform
     // passkeys) leaves the row unchanged, as at sign-in.
-    await passkeyRepo.updateCounter(passkey.id, verification.authenticationInfo.newCounter);
+    const outcome = await runAuditedAdminMutation<ReauthRecorded>(c, adapter, async (db) => {
+      // Still this administrator's active passkey when the session is marked: one removed since
+      // the signature was checked proves nothing any more.
+      const current = await new AdminPasskeyRepository(db).getPasskey(passkey.id);
+      if (!current || current.admin_user_id !== auth.userId) {
+        return { value: { recorded: false as const }, audit: null };
+      }
+      await new AdminPasskeyRepository(db).updateCounter(
+        passkey.id,
+        verification.authenticationInfo.newCounter
+      );
 
-    const verifiedAt = Date.now();
-    const sessionRepo = new AdminSessionRepository(adapter, auth.tenantId);
-    const recorded = await sessionRepo.recordPasskeyVerification(
-      auth.sessionId,
-      passkey.credential_id,
-      verifiedAt
-    );
-    if (!recorded) {
-      // The session ended between the middleware check and this write.
+      const verifiedAt = Date.now();
+      const recorded = await new AdminSessionRepository(
+        db,
+        auth.tenantId
+      ).recordPasskeyVerification(auth.sessionId, passkey.credential_id, verifiedAt);
+      if (!recorded) {
+        // The session ended between the middleware check and this write.
+        return { value: { recorded: false as const }, audit: null };
+      }
+      return {
+        value: { recorded: true as const, verifiedAt },
+        audit: {
+          action: 'admin.reauthenticated',
+          resourceType: 'admin_session',
+          resourceId: auth.sessionId,
+          result: 'success' as const,
+          metadata: { method: 'passkey', passkey_id: passkey.id },
+        },
+      };
+    });
+    if (!outcome.recorded) {
       return createErrorResponse(c, AR_ERROR_CODES.ADMIN_AUTH_REQUIRED);
     }
-
-    await writeAdminAuditLog(c, {
-      action: 'admin.reauthenticated',
-      resourceType: 'admin_session',
-      resourceId: auth.sessionId,
-      result: 'success',
-      metadata: { method: 'passkey', passkey_id: passkey.id },
-    });
+    const verifiedAt = outcome.verifiedAt;
 
     return c.json({ verified: true, authenticated_at: verifiedAt });
   } catch (error) {
@@ -543,35 +561,45 @@ myReauthRouter.post('/second-factor/verify', async (c) => {
 
     // Both writes are conditional: a concurrent use of the same factor (the counter moved) or its
     // revocation in the meantime leaves the session without this evidence.
-    const verifiedAt = Date.now();
-    const used = await factorRepo.recordUse(factor.id, {
-      expectedCounter: factor.counter,
-      counter: verification.authenticationInfo.newCounter,
-      backupState: false,
-      usedAt: verifiedAt,
+    const outcome = await runAuditedAdminMutation<ReauthRecorded>(c, adapter, async (db) => {
+      const verifiedAt = Date.now();
+      const used = await new AdminSecondFactorRepository(db).recordUse(factor.id, {
+        expectedCounter: factor.counter,
+        counter: verification.authenticationInfo.newCounter,
+        backupState: false,
+        usedAt: verifiedAt,
+      });
+      if (!used) {
+        return { value: { recorded: false as const }, audit: null };
+      }
+
+      const recorded = await new AdminSessionRepository(
+        db,
+        auth.tenantId
+      ).recordSecondFactorVerification(
+        auth.sessionId,
+        { adminUserId: auth.userId, secondFactorId: factor.id },
+        verifiedAt
+      );
+      if (!recorded) {
+        // The session ended, or the factor was revoked, after the checks above.
+        return { value: { recorded: false as const }, audit: null };
+      }
+      return {
+        value: { recorded: true as const, verifiedAt },
+        audit: {
+          action: 'admin.second_factor.verified',
+          resourceType: 'admin_session',
+          resourceId: auth.sessionId,
+          result: 'success' as const,
+          metadata: { second_factor_id: factor.id, kind: factor.kind },
+        },
+      };
     });
-    if (!used) {
+    if (!outcome.recorded) {
       return verificationFailed(c);
     }
-
-    const sessionRepo = new AdminSessionRepository(adapter, auth.tenantId);
-    const recorded = await sessionRepo.recordSecondFactorVerification(
-      auth.sessionId,
-      { adminUserId: auth.userId, secondFactorId: factor.id },
-      verifiedAt
-    );
-    if (!recorded) {
-      // The session ended, or the factor was revoked, after the checks above.
-      return verificationFailed(c);
-    }
-
-    await writeAdminAuditLog(c, {
-      action: 'admin.second_factor.verified',
-      resourceType: 'admin_session',
-      resourceId: auth.sessionId,
-      result: 'success',
-      metadata: { second_factor_id: factor.id, kind: factor.kind },
-    });
+    const verifiedAt = outcome.verifiedAt;
 
     return c.json({ verified: true, verified_at: verifiedAt });
   } catch (error) {

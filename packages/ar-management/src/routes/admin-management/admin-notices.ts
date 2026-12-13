@@ -48,7 +48,7 @@ import {
   isAdminStepUpHumanSession,
   requireDedicatedAdminDatabaseAdapter,
 } from '@authrim/ar-lib-core';
-import { writeAdminAuditLog } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
@@ -325,26 +325,34 @@ adminNoticesRouter.post('/:id/resolve', async (c) => {
       notice.source === 'system' && notice.deduplication_key?.startsWith('ine:')
         ? notice.source_ref
         : null;
-    const result = eventId
-      ? await repo.resolveWithEvent(notice.id, eventId, auth.userId)
-      : await repo.resolve(notice.id, auth.userId);
+    const result = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const txRepo = new AdminNoticeRepository(db);
+      const resolved = eventId
+        ? await txRepo.resolveWithEvent(notice.id, eventId, auth.userId)
+        : await txRepo.resolve(notice.id, auth.userId);
+      return {
+        value: resolved,
+        audit: resolved.resolved
+          ? {
+              action: 'admin.notice.resolved',
+              resourceType: 'admin_notice',
+              resourceId: notice.id,
+              result: 'success' as const,
+              metadata: {
+                scope_type: notice.scope_type,
+                tenant_id: notice.tenant_id,
+                category: notice.category,
+                severity: notice.severity,
+              },
+            }
+          : null,
+      };
+    });
     if (!result.resolved) {
       return result.reason === 'not_found'
         ? notFound(c)
         : c.json({ error: 'notice_resolved', error_description: 'Already resolved' }, 409);
     }
-    await writeAdminAuditLog(c, {
-      action: 'admin.notice.resolved',
-      resourceType: 'admin_notice',
-      resourceId: notice.id,
-      result: 'success',
-      metadata: {
-        scope_type: notice.scope_type,
-        tenant_id: notice.tenant_id,
-        category: notice.category,
-        severity: notice.severity,
-      },
-    });
     return c.json({ notice: presentNotice(result.notice) });
   } catch (error) {
     noticesLog(c).error('Failed to resolve an admin notice', {
@@ -491,35 +499,40 @@ adminNoticesRouter.post('/', async (c) => {
       }
       tenantId = addressee.tenant_id;
     }
-    const notice = await new AdminNoticeRepository(adapter).create(
-      {
-        scope_type: input.scope_type,
-        tenant_id: tenantId,
-        client_id: input.client_id,
-        admin_user_id: input.admin_user_id,
-        severity: input.severity,
-        source: 'announcement',
-        category: 'announcement',
-        title: input.title,
-        body: input.body,
-        link: input.link,
-        created_by: auth.userId,
-        expires_at: input.expires_at,
-      },
-      now
-    );
-    await writeAdminAuditLog(c, {
-      action: 'admin.notice.published',
-      resourceType: 'admin_notice',
-      resourceId: notice.id,
-      result: 'success',
-      metadata: {
-        scope_type: notice.scope_type,
-        tenant_id: notice.tenant_id,
-        client_id: notice.client_id,
-        admin_user_id: notice.admin_user_id,
-        severity: notice.severity,
-      },
+    const notice = await runAuditedAdminMutation(c, adapter, async (db) => {
+      const created = await new AdminNoticeRepository(db).create(
+        {
+          scope_type: input.scope_type,
+          tenant_id: tenantId,
+          client_id: input.client_id,
+          admin_user_id: input.admin_user_id,
+          severity: input.severity,
+          source: 'announcement',
+          category: 'announcement',
+          title: input.title,
+          body: input.body,
+          link: input.link,
+          created_by: auth.userId,
+          expires_at: input.expires_at,
+        },
+        now
+      );
+      return {
+        value: created,
+        audit: {
+          action: 'admin.notice.published',
+          resourceType: 'admin_notice',
+          resourceId: created.id,
+          result: 'success' as const,
+          metadata: {
+            scope_type: created.scope_type,
+            tenant_id: created.tenant_id,
+            client_id: created.client_id,
+            admin_user_id: created.admin_user_id,
+            severity: created.severity,
+          },
+        },
+      };
     });
     return c.json({ notice: presentNotice(notice) }, 201);
   } catch (error) {

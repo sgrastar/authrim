@@ -55,7 +55,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
 import type { RegistrationResponseJSON } from '@simplewebauthn/server';
-import { writeAdminAuditLog } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { refuseAdminFreshAuth, requireAdminStepUp } from '../../admin-step-up-gate';
 import {
   fileRecoveryRequest,
@@ -548,26 +548,45 @@ mySecondFactorsRouter.post('/webauthn/verify', async (c) => {
         403
       );
     }
-    const result = await repo.insertWebAuthn(
-      {
-        admin_user_id: auth.userId,
-        credential_id: info.credential.id,
-        public_key: bytesToBase64(info.credential.publicKey),
-        counter: info.credential.counter,
-        transports,
-        aaguid: info.aaguid ?? null,
-        backup_eligible: false,
-        backup_state: false,
-        label: metadata.label ?? null,
-      },
-      {
-        firstOnly: metadata.mode === 'first',
-        sessionId: auth.sessionId,
-        ...(metadata.mode === 'step_up' && metadata.approvingFactorId
-          ? { approvedBy: { factorId: metadata.approvingFactorId, sessionId: auth.sessionId } }
-          : {}),
+    const result = await runAuditedAdminMutation(
+      c,
+      requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management'),
+      async (db) => {
+        const inserted = await new AdminSecondFactorRepository(db).insertWebAuthn(
+          {
+            admin_user_id: auth.userId,
+            credential_id: info.credential.id,
+            public_key: bytesToBase64(info.credential.publicKey),
+            counter: info.credential.counter,
+            transports,
+            aaguid: info.aaguid ?? null,
+            backup_eligible: false,
+            backup_state: false,
+            label: metadata.label ?? null,
+          },
+          {
+            firstOnly: metadata.mode === 'first',
+            sessionId: auth.sessionId,
+            ...(metadata.mode === 'step_up' && metadata.approvingFactorId
+              ? { approvedBy: { factorId: metadata.approvingFactorId, sessionId: auth.sessionId } }
+              : {}),
+          }
+        );
+        return {
+          value: inserted,
+          audit: inserted.inserted
+            ? {
+                action: 'admin.second_factor.added',
+                resourceType: 'admin_second_factor',
+                resourceId: inserted.factor.id,
+                result: 'success' as const,
+                metadata: { kind: inserted.factor.kind, mode: metadata.mode },
+              }
+            : null,
+        };
       }
     );
+
     if (!result.inserted && result.reason === 'approval_revoked') {
       return c.json(
         {
@@ -606,14 +625,6 @@ mySecondFactorsRouter.post('/webauthn/verify', async (c) => {
         409
       );
     }
-
-    await writeAdminAuditLog(c, {
-      action: 'admin.second_factor.added',
-      resourceType: 'admin_second_factor',
-      resourceId: result.factor.id,
-      result: 'success',
-      metadata: { kind: result.factor.kind, mode: metadata.mode },
-    });
 
     return c.json({ second_factor: presentSecondFactor(result.factor) }, 201);
   } catch (error) {
@@ -668,19 +679,32 @@ mySecondFactorsRouter.delete('/:id', async (c) => {
     });
     if (refused) return refused;
 
-    const result = await repo.revoke(auth.userId, id, { countedKinds });
+    const result = await runAuditedAdminMutation(
+      c,
+      requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management'),
+      async (db) => {
+        const revoked = await new AdminSecondFactorRepository(db).revoke(auth.userId, id, {
+          countedKinds,
+        });
+        return {
+          value: revoked,
+          audit: revoked.revoked
+            ? {
+                action: 'admin.second_factor.revoked',
+                resourceType: 'admin_second_factor',
+                resourceId: id,
+                result: 'success' as const,
+              }
+            : null,
+        };
+      }
+    );
     if (!result.revoked) {
       return result.reason === 'minimum_reached'
         ? minimumReached(c)
         : c.json({ error: 'not_found', error_description: 'Second factor not found' }, 404);
     }
 
-    await writeAdminAuditLog(c, {
-      action: 'admin.second_factor.revoked',
-      resourceType: 'admin_second_factor',
-      resourceId: id,
-      result: 'success',
-    });
     return c.json({ revoked: true });
   } catch (error) {
     secondFactorLog(c).error('Failed to revoke a second factor', {

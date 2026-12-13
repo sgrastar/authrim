@@ -16,7 +16,7 @@
 
 import type { Context } from 'hono';
 import {
-  ADMIN_GUARD_NOW_MS,
+  adminGuardNowMs,
   ADMIN_ROLES,
   allOfGuards,
   type AdminWriteGuard,
@@ -94,6 +94,7 @@ function exclusionNewExpiry(exclusion: LastTenantAdminExclusion): number | undef
 
 /** The count of the tenant's administrators as a SELECT, with the parameters it binds. */
 function tenantAdminCount(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
   tenantId: string,
   permanentOnly: boolean,
   exclusion?: LastTenantAdminExclusion,
@@ -106,7 +107,7 @@ function tenantAdminCount(
     // A guard is decided when the write runs, so it reads the clock there, not the request's.
     lifetime =
       clock === 'database'
-        ? `AND (ra.expires_at IS NULL OR ra.expires_at > ${ADMIN_GUARD_NOW_MS})`
+        ? `AND (ra.expires_at IS NULL OR ra.expires_at > ${adminGuardNowMs(adapter)})`
         : 'AND (ra.expires_at IS NULL OR ra.expires_at > ?)';
     if (clock === 'request') {
       params.push(Date.now());
@@ -147,7 +148,7 @@ async function countTenantAdmins(
   permanentOnly: boolean,
   exclusion?: LastTenantAdminExclusion
 ): Promise<number> {
-  const { sql, params } = tenantAdminCount(tenantId, permanentOnly, exclusion);
+  const { sql, params } = tenantAdminCount(adapter, tenantId, permanentOnly, exclusion);
   const row = await adapter.queryOne<{ count: number }>(sql, params);
   return Number(row?.count ?? 0);
 }
@@ -160,13 +161,14 @@ async function countTenantAdmins(
  * not both go through.
  */
 export function tenantKeepsAdminGuard(
+  adapter: Pick<DatabaseAdapter, 'getType'>,
   tenantId: string,
   exclusion: LastTenantAdminExclusion
 ): AdminWriteGuard {
   const stillCurrent = 'assignmentId' in exclusion && exclusion.stillCurrent === true;
   const keeps = (permanentOnly: boolean): AdminWriteGuard => {
-    const others = tenantAdminCount(tenantId, permanentOnly, exclusion, 'database');
-    const all = tenantAdminCount(tenantId, permanentOnly, undefined, 'database');
+    const others = tenantAdminCount(adapter, tenantId, permanentOnly, exclusion, 'database');
+    const all = tenantAdminCount(adapter, tenantId, permanentOnly, undefined, 'database');
     return {
       sql: `(${others.sql}) >= 1 OR (${all.sql}) = 0`,
       params: [...others.params, ...all.params],
@@ -179,7 +181,8 @@ export function tenantKeepsAdminGuard(
     // is the database's call when the write runs.
     const others = keeps(false);
     current = {
-      sql: `? > ${ADMIN_GUARD_NOW_MS} OR ${others.sql}`,
+      // The cast names the parameter's type for PostgreSQL.
+      sql: `CAST(? AS BIGINT) > ${adminGuardNowMs(adapter)} OR ${others.sql}`,
       params: [newExpiresAt, ...others.params],
     };
   } else if (!stillCurrent) {

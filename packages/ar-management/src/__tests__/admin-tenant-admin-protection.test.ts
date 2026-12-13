@@ -606,7 +606,7 @@ describe('two changes that each leave one tenant administrator', () => {
     expire(t.b.userId, Date.now() - 1000);
     // The request, built a little earlier, still reckons B as current.
     const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() - 10_000);
-    const guard = tenantKeepsAdminGuard(TENANT, { adminUserId: t.a.userId });
+    const guard = tenantKeepsAdminGuard(t.context.adapter, TENANT, { adminUserId: t.a.userId });
     clock.mockRestore();
 
     const suspended = await new AdminUserRepository(t.context.adapter).suspendAccount(
@@ -629,7 +629,7 @@ describe('two changes that each leave one tenant administrator', () => {
     expire(t.b.userId, Date.now() + 86_400_000);
     // A is given an expiry that was still to come when the request was made, and is over by the write.
     const newExpiry = Date.now() + 5;
-    const guard = tenantKeepsAdminGuard(TENANT, {
+    const guard = tenantKeepsAdminGuard(t.context.adapter, TENANT, {
       assignmentId: assignmentOf(t.a.userId),
       stillCurrent: true,
       newExpiresAt: newExpiry,
@@ -666,7 +666,7 @@ describe('two changes that each leave one tenant administrator', () => {
 
     const suspended = await new AdminUserRepository(t.context.adapter).suspendAccount(
       t.a.userId,
-      tenantKeepsAdminGuard(TENANT, { adminUserId: t.a.userId })
+      tenantKeepsAdminGuard(t.context.adapter, TENANT, { adminUserId: t.a.userId })
     );
 
     expect(suspended).toBe(false);
@@ -690,7 +690,7 @@ describe('the last platform administrator under the same race', () => {
     const first = signIn(context.db, GLOBAL_SUPER_ADMIN);
     const second = signIn(context.db, GLOBAL_SUPER_ADMIN);
     const repository = new AdminRoleAssignmentRepository(context.adapter, TENANT);
-    const guard = roleKeepsHolderGuard(TENANT, 'role_ar_super_admin', true);
+    const guard = roleKeepsHolderGuard(context.adapter, TENANT, 'role_ar_super_admin', true);
 
     // Both were told "one other remains" before either wrote; the write decides.
     const removedFirst = await repository.removeAssignmentById(assignmentOf(first.userId), guard);
@@ -708,11 +708,11 @@ describe('the last platform administrator under the same race', () => {
 
     const suspendedFirst = await repository.suspendAccount(
       first.userId,
-      platformAdminKeptGuard(TENANT, first.userId)
+      platformAdminKeptGuard(context.adapter, TENANT, first.userId)
     );
     const suspendedSecond = await repository.suspendAccount(
       second.userId,
-      platformAdminKeptGuard(TENANT, second.userId)
+      platformAdminKeptGuard(context.adapter, TENANT, second.userId)
     );
 
     expect([suspendedFirst, suspendedSecond]).toEqual([true, false]);
@@ -753,10 +753,16 @@ describe('the last platform administrator under the same race', () => {
     const repository = new AdminUserRepository(context.adapter);
 
     expect(
-      await repository.suspendAccount(help.userId, platformAdminKeptGuard(TENANT, help.userId))
+      await repository.suspendAccount(
+        help.userId,
+        platformAdminKeptGuard(context.adapter, TENANT, help.userId)
+      )
     ).toBe(true);
     expect(
-      await repository.suspendAccount(only.userId, platformAdminKeptGuard(TENANT, only.userId))
+      await repository.suspendAccount(
+        only.userId,
+        platformAdminKeptGuard(context.adapter, TENANT, only.userId)
+      )
     ).toBe(false);
   });
 });

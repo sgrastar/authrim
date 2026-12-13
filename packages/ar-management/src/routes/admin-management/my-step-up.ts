@@ -35,7 +35,7 @@ import {
   type AdminStepUpOperation,
   type AdminStepUpPolicy,
 } from '@authrim/ar-lib-core';
-import { writeAdminAuditLog } from '../../admin-shared';
+import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 
 type AdminContext = Context<{ Bindings: Env; Variables: { adminAuth?: AdminAuthContext } }>;
 
@@ -163,13 +163,18 @@ myStepUpRouter.post('/receipts', async (c) => {
   }
 
   try {
+    const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management');
+    // Issued before the audit transaction, not inside it: the receipt lives in the challenge
+    // store, and the policy read below goes through the settings store, which on a deployment
+    // that keeps settings in the Admin database would wait for the transaction's own connection.
     const issued = await issueAdminStepUpReceipt(c.env, {
       stepUpId: body.step_up_id,
       auth,
       isSecondFactorActive: async (adminUserId, secondFactorId, binding) => {
-        const factor = await new AdminSecondFactorRepository(
-          requireDedicatedAdminDatabaseAdapter(c.env, 'admin-management')
-        ).findActive(adminUserId, secondFactorId);
+        const factor = await new AdminSecondFactorRepository(adapter).findActive(
+          adminUserId,
+          secondFactorId
+        );
         if (!factor) return false;
         // The receipt is for the tenant being acted on, and so is the list of kinds it accepts.
         const policy = await readAdminStepUpPolicy(c.env, binding.targetTenantId);
@@ -179,17 +184,22 @@ myStepUpRouter.post('/receipts', async (c) => {
         );
       },
     });
-    await writeAdminAuditLog(c, {
-      action: 'admin.step_up.receipt_issued',
-      resourceType: 'admin_session',
-      resourceId: issued.binding.sessionId,
-      result: 'success',
-      metadata: {
-        operation: issued.binding.operation,
-        level: issued.binding.level,
-        target_tenant_id: issued.binding.targetTenantId,
+    // Where the record commits with the change, a receipt whose record cannot be written is not
+    // handed out: the helper throws, and the stored receipt expires unused.
+    await runAuditedAdminMutation(c, adapter, async () => ({
+      value: undefined,
+      audit: {
+        action: 'admin.step_up.receipt_issued',
+        resourceType: 'admin_session',
+        resourceId: issued.binding.sessionId,
+        result: 'success' as const,
+        metadata: {
+          operation: issued.binding.operation,
+          level: issued.binding.level,
+          target_tenant_id: issued.binding.targetTenantId,
+        },
       },
-    });
+    }));
     return c.json({ step_up_receipt: issued.receipt, expires_at: issued.expiresAt });
   } catch (error) {
     if (error instanceof AdminStepUpError) {

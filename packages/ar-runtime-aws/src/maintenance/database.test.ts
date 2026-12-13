@@ -636,6 +636,31 @@ describe('optional admin database family', () => {
       'GRANT INSERT ON TABLE "admin_audit_log" TO "test_admin_runtime"',
       'GRANT UPDATE ("receipt_hmac") ON TABLE "admin_audit_log" TO "test_admin_runtime"',
     ];
+    // The settings grants plus managing the administrators, each change with its audit record.
+    const ADMINISTRATION = [
+      ...SETTINGS,
+      'GRANT UPDATE ("email", "name", "status", "mfa_enabled", "is_active", "failed_login_count", "locked_until", "second_factor_reenroll_until", "updated_at") ON TABLE "admin_users" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_credentials" TO "test_admin_runtime"',
+      'GRANT UPDATE ("device_name", "backup_state", "status", "revoked_at", "updated_at") ON TABLE "admin_credentials" TO "test_admin_runtime"',
+      'GRANT UPDATE ("passkey_verified_at", "passkey_credential_id", "second_factor_id", "second_factor_verified_at") ON TABLE "admin_sessions" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_roles" TO "test_admin_runtime"',
+      'GRANT UPDATE ("display_name", "description", "permissions_json", "hierarchy_level", "inherits_from", "updated_at") ON TABLE "admin_roles" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_role_assignments" TO "test_admin_runtime"',
+      'GRANT UPDATE ("scope_type", "scope_id", "expires_at") ON TABLE "admin_role_assignments" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_groups" TO "test_admin_runtime"',
+      'GRANT UPDATE ("display_name", "description", "revision", "updated_at") ON TABLE "admin_groups" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_group_members" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_group_role_grants" TO "test_admin_runtime"',
+      'GRANT UPDATE ("expires_at", "updated_at") ON TABLE "admin_group_role_grants" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_ip_allowlist" TO "test_admin_runtime"',
+      'GRANT UPDATE ("ip_range", "ip_version", "description", "enabled", "updated_at") ON TABLE "admin_ip_allowlist" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "admin_notices" TO "test_admin_runtime"',
+      'GRANT UPDATE ("resolved_at", "resolved_by") ON TABLE "admin_notices" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "admin_notice_deliveries" TO "test_admin_runtime"',
+      'GRANT UPDATE ("status", "updated_at", "last_error", "next_attempt_at") ON TABLE "internal_notification_events" TO "test_admin_runtime"',
+      'GRANT UPDATE ("status", "updated_at") ON TABLE "admin_coordination_state" TO "test_admin_runtime"',
+      'GRANT INSERT, DELETE ON TABLE "admin_onboarding_progress" TO "test_admin_runtime"',
+    ];
     const READ_WRITE = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
@@ -690,7 +715,18 @@ describe('optional admin database family', () => {
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'setup')).toEqual(SETUP);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'settings')).toEqual(SETTINGS);
-      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP, ...SETTINGS])
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'administration')).toEqual(
+        ADMINISTRATION
+      );
+      // Nothing on the audit tables beyond what `settings` grants, and never an admin account
+      // created or removed, nor a setup token or invitation touched.
+      const added = ADMINISTRATION.slice(SETTINGS.length).join('\n');
+      expect(added).not.toMatch(/"(?:log_iceberg_records|admin_audit_log|settings_documents)"/u);
+      expect(added).not.toMatch(
+        /GRANT [A-Z, ]*\b(?:INSERT|DELETE)\b[A-Z, ]* ON TABLE "admin_users"/u
+      );
+      expect(added).not.toMatch(/"(?:admin_setup_tokens|admin_invitations)"/u);
+      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP, ...SETTINGS, ...ADMINISTRATION])
         expect(sql).not.toMatch(/TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES/u);
     });
     it('creates the runtime role and grants the read_only profile after the schema', async () => {
@@ -759,8 +795,15 @@ describe('optional admin database family', () => {
       expect(result.admin[begin + 1]).toContain('FROM admin_role_assignments');
       expect(result.admin.at(-1)).toBe('COMMIT');
     });
+    it('grants the administration profile on a re-run, and back to read_only', async () => {
+      const toAdministration = await run({ existing: true }, { profile: 'administration' });
+      expect(grantsOf(toAdministration.admin)).toEqual(ADMINISTRATION);
+      expect(toAdministration.applied).toEqual(['administration']);
+      const back = await run({ existing: true }, { profile: 'read_only' });
+      expect(grantsOf(back.admin)).toEqual(READ_ONLY);
+    });
     it('checks closure only for the setup profile', async () => {
-      for (const profile of ['read_only', 'read_write']) {
+      for (const profile of ['read_only', 'read_write', 'settings', 'administration']) {
         const result = await run({ existing: true }, { profile }, true);
         expect(result.closureChecks).toEqual([]);
         expect(result.applied).toEqual([profile]);

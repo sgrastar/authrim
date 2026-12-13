@@ -1,3 +1,5 @@
+import type { DatabaseAdapter } from '../../db/adapter';
+
 /**
  * A condition a write must still hold at the moment it runs.
  *
@@ -19,6 +21,20 @@ export interface AdminWriteGuard {
  */
 export const ADMIN_GUARD_NOW_MS =
   "(CAST(strftime('%s', 'now') AS INTEGER) * 1000 + CAST(substr(strftime('%f', 'now'), 4, 3) AS INTEGER))";
+
+/** The same database clock on PostgreSQL: epoch milliseconds read on the database server. */
+export const ADMIN_GUARD_POSTGRES_NOW_MS =
+  'CAST(FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000) AS BIGINT)';
+
+/**
+ * The database clock as SQL for the engine of `adapter` (same engine test as `logIcebergDbNow`).
+ * D1/SQLite keep `ADMIN_GUARD_NOW_MS` byte for byte.
+ */
+export function adminGuardNowMs(adapter: Pick<DatabaseAdapter, 'getType'>): string {
+  return /postgres|hyperdrive/u.test(adapter.getType())
+    ? ADMIN_GUARD_POSTGRES_NOW_MS
+    : ADMIN_GUARD_NOW_MS;
+}
 
 /** The guards that all have to hold, as one; `undefined` when there is none. */
 export function allOfGuards(
