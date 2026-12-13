@@ -161,6 +161,39 @@ function refusedOnItsOnlyTry(error: unknown): boolean {
   });
 }
 
+/**
+ * Whether the batch was refused, on its only try, by a unique key of the settings document itself:
+ * its primary key or the canonical document key (`ux_settings_docs_canonical`). That is what a
+ * concurrent first save of the same document causes; any other constraint (an audit row's, say) is
+ * not. PostgreSQL names the constraint (`code` 23505 with `table`/`constraint`); SQLite and D1
+ * name the columns in the message ("UNIQUE constraint failed: settings_documents.id").
+ */
+function refusedByDocumentKey(error: unknown): boolean {
+  const chain: unknown[] = [];
+  for (let current: unknown = error; current && chain.length < 5; ) {
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  const field = (value: unknown, key: string): unknown =>
+    value && typeof value === 'object' && key in value
+      ? (value as Record<string, unknown>)[key]
+      : undefined;
+  if (chain.some((item) => Number(field(item, 'attempts')) > 1)) return false;
+  return chain.some((item) => {
+    if (field(item, 'code') === '23505')
+      return (
+        field(item, 'table') === 'settings_documents' &&
+        ['settings_documents_pkey', 'ux_settings_docs_canonical'].includes(
+          String(field(item, 'constraint'))
+        )
+      );
+    const message = item instanceof Error ? item.message : '';
+    return /UNIQUE constraint failed: settings_documents\.(?:id|scope_kind, settings_documents\.tenant_id, settings_documents\.scope_id, settings_documents\.category_or_key)(?![\w.,])/u.test(
+      message
+    );
+  });
+}
+
 export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
   constructor(
     private readonly database: Database,
@@ -523,7 +556,9 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
    * (the deterministic id and the document key), so when another save created the document
    * first, committed or not, the INSERT breaks that constraint and the whole batch rolls back:
    * of two first saves exactly one commits. True when the batch committed. False only for that
-   * refusal: a table constraint refused the batch on its only try and a document now exists.
+   * refusal: the document's own key refused the batch on its only try and a document now exists
+   * (refusedByDocumentKey). A caller statement's constraint (the audit record's) is thrown even
+   * when another save has since created the document.
    * Anything else is thrown with nothing of it saved (no document is left behind by a failing
    * statement), and an outcome that cannot be told is thrown too.
    */
@@ -572,9 +607,9 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
         key.params,
         { consistencyClass: 'primary_required' }
       );
-      // A constraint refused the batch on its only try: rolled back, nothing of it saved. With a
-      // document there now, another save created it first.
-      if (current && refusedOnItsOnlyTry(error)) return false;
+      // The document's key refused the batch on its only try: rolled back, nothing of it saved.
+      // With a document there now, another save created it first.
+      if (current && refusedByDocumentKey(error)) return false;
       throw error;
     }
   }

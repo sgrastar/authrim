@@ -805,6 +805,50 @@ describe.each(['scheduled', 'pipeline'] as const)('DatabaseSettingsCanonicalStor
         ).rejects.toThrow();
         expect(documentRows()).toEqual({ n: 0 });
       });
+
+      it('throws the record failure even when another save creates the document before it is read back', async () => {
+        db.prepare(
+          "INSERT INTO admin_audit_log (id, tenant_id, action, result, created_at) VALUES ('taken', 'tenant-a', 'fixture.audit', 'success', 1)"
+        ).run();
+        const other = { 'security.enabled': true, extra: 1 };
+        const base = adapter(db);
+        // Request A's batch fails on its audit row's key; request B's first save of the same
+        // document commits before A reads the document back.
+        const racing = {
+          ...base,
+          async batch(statements: PreparedStatement[]) {
+            try {
+              return await base.batch(statements);
+            } catch (error) {
+              await store.compareAndSet(
+                'security',
+                tenant,
+                generateVersion({}),
+                { data: other, version: generateVersion(other) },
+                undefined,
+                { ...audited('b1'), createsDocument: true }
+              );
+              throw error;
+            }
+          },
+        };
+        const data = { 'security.enabled': false };
+        await expect(
+          new DatabaseSettingsCanonicalStore(racing, () => now++).compareAndSet(
+            'security',
+            tenant,
+            generateVersion({}),
+            { data, version: generateVersion(data) },
+            undefined,
+            { ...audited('taken'), createsDocument: true }
+          )
+        ).rejects.toThrow(/admin_audit_log/u);
+        expect((await store.load('security', tenant))?.version).toBe(generateVersion(other));
+        expect(auditRows()).toEqual([
+          { id: 'taken', action: 'fixture.audit', resource_id: null },
+          { id: 'b1', action: 'fixture.audit', resource_id: null },
+        ]);
+      });
     });
   });
 

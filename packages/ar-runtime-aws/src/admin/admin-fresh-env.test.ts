@@ -29,12 +29,23 @@ function catalogue(held: Set<string>, type = 'postgres') {
     let next = 0;
     for (const [index, part] of sql
       .replace(/^SELECT /u, '')
-      .split(/, (?=has_)/u)
+      .split(/, (?=has_|EXISTS\()/u)
       .entries()) {
-      const column = part.startsWith('has_column_privilege');
-      const values = params.slice(next, next + (column ? 3 : 2)) as string[];
-      next += column ? 3 : 2;
+      const count = part.split('?').length - 1;
+      const values = params.slice(next, next + count) as string[];
+      next += count;
       expect(part).toMatch(new RegExp(`current_user.* AS c${index}$`, 'u'));
+      if (part.startsWith('EXISTS(')) {
+        // Any UPDATE on the table (table-level, or a column outside the listed ones) held.
+        const [table, ...rest] = values;
+        const allowed = new Set(rest.slice(0, -1));
+        row[`c${index}`] = [...held].some((item) => {
+          const [t, privilege, column] = item.split('|');
+          return t === table && privilege === 'UPDATE' && (column === '' || !allowed.has(column));
+        });
+        continue;
+      }
+      const column = part.startsWith('has_column_privilege');
       const table = String(values[0]).replace(/^public\./u, '');
       row[`c${index}`] = column
         ? held.has(key(table, String(values[2]), values[1])) ||
@@ -84,6 +95,35 @@ describe('the Admin role grant check of a writing fresh composition', () => {
       );
     }
   );
+
+  it.each([
+    ['log_iceberg_records', 'TRUNCATE', undefined],
+    ['admin_audit_log', 'TRUNCATE', undefined],
+    ['log_iceberg_records', 'UPDATE', undefined],
+    ['admin_audit_log', 'UPDATE', undefined],
+    ['log_iceberg_records', 'UPDATE', 'parts_json'],
+    ['admin_audit_log', 'UPDATE', 'metadata_json'],
+  ] as const)(
+    'refuses a role that also holds %s %s %s on an audit table',
+    async (table, privilege, column) => {
+      const held = SETTINGS_GRANTS();
+      held.add(key(table, privilege, column));
+      await expect(assertAwsFreshAdminGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+        AWS_FRESH_ADMIN_GRANTS_NOT_READY
+      );
+    }
+  );
+
+  it('asks for the audit tables in the same one query, allowing only the listed UPDATE columns', async () => {
+    const { adapter, queryOne } = catalogue(SETTINGS_GRANTS());
+    await assertAwsFreshAdminGrantsReady(adapter);
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    const [sql, params] = queryOne.mock.calls[0] ?? [];
+    expect(sql).toContain('information_schema.columns');
+    expect(params).toEqual(
+      expect.arrayContaining(['public.log_iceberg_records', 'TRUNCATE', 'state', 'receipt_hmac'])
+    );
+  });
 
   it('refuses an empty answer, and any engine but PostgreSQL without asking it', async () => {
     const empty = { getType: () => 'postgres', queryOne: async () => null };

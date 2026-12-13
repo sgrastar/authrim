@@ -188,40 +188,66 @@ export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log']
 /**
  * The connected Admin runtime role holds exactly what a writing composition relies on: every
  * privilege the maintenance grants give the profile (runtimeRolePrivileges, read from the same
- * manifest as those grants), and no DELETE on the audit tables (a role granted more than
- * initialise left is not ready either). One query of PostgreSQL's catalogue functions on
- * `current_user`, which an unprivileged role may call. PostgreSQL only: any other engine is
- * refused, never skipped (tests over another engine replace this function through the runtime's
- * `assertAdminGrantsReady` seam).
+ * manifest as those grants), and nothing on the audit tables that could destroy or rewrite a
+ * record: no DELETE, no TRUNCATE, no table-level UPDATE, and no UPDATE of any column the manifest
+ * does not list for the profile (a role granted more than initialise left is not ready either).
+ * The columns are enumerated from `information_schema.columns` (the manifest lists tables, not
+ * their columns), which shows the role every column of a table it may SELECT. One query of
+ * PostgreSQL's catalogue functions on `current_user`, which an unprivileged role may call.
+ * PostgreSQL only: any other engine is refused, never skipped (tests over another engine replace
+ * this function through the runtime's `assertAdminGrantsReady` seam).
  */
 export async function assertAwsFreshAdminGrantsReady(
   admin: DatabaseAdapter,
   profile: RuntimeDatabaseProfile = AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
 ): Promise<void> {
   if (admin.getType() !== 'postgres') throw new Error(AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED);
-  const checks = [
-    ...runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile).map((held) => ({
-      ...held,
-      held: true,
-    })),
-    ...AWS_ADMIN_AUDIT_TABLES.map((table) => ({
-      table,
-      privilege: 'DELETE' as const,
-      column: undefined,
-      held: false,
-    })),
-  ];
-  const params: string[] = [];
-  const columns = checks.map((check, index) => {
-    if (check.column === undefined) {
-      params.push(`public.${check.table}`, check.privilege);
-      return `has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT)) AS c${index}`;
-    }
-    params.push(`public.${check.table}`, check.column, check.privilege);
-    return `has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT)) AS c${index}`;
-  });
+  const granted = runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile);
+  const params: unknown[] = [];
+  const columns: string[] = [];
+  const held: boolean[] = [];
+  const add = (sql: string, values: unknown[], expected: boolean) => {
+    columns.push(`${sql} AS c${columns.length}`);
+    params.push(...values);
+    held.push(expected);
+  };
+  for (const check of granted) {
+    if (check.column === undefined)
+      add(
+        'has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${check.table}`, check.privilege],
+        true
+      );
+    else
+      add(
+        'has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${check.table}`, check.column, check.privilege],
+        true
+      );
+  }
+  for (const table of AWS_ADMIN_AUDIT_TABLES) {
+    for (const privilege of ['DELETE', 'TRUNCATE', 'UPDATE'] as const)
+      add(
+        'has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))',
+        [`public.${table}`, privilege],
+        false
+      );
+    // No UPDATE of a column beyond the manifest's for this profile.
+    const allowed = granted
+      .filter((item) => item.table === table && item.privilege === 'UPDATE' && item.column)
+      .map((item) => item.column as string);
+    add(
+      `EXISTS(SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = CAST(? AS TEXT)${
+        allowed.length
+          ? ` AND column_name NOT IN (${allowed.map(() => 'CAST(? AS TEXT)').join(', ')})`
+          : ''
+      } AND has_column_privilege(current_user, CAST(? AS TEXT), CAST(column_name AS TEXT), 'UPDATE'))`,
+      [table, ...allowed, `public.${table}`],
+      false
+    );
+  }
   const row = await admin.queryOne<Record<string, unknown>>(`SELECT ${columns.join(', ')}`, params);
-  if (!row || checks.some((check, index) => (row[`c${index}`] === true) !== check.held))
+  if (!row || held.some((expected, index) => (row[`c${index}`] === true) !== expected))
     throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
 }
 

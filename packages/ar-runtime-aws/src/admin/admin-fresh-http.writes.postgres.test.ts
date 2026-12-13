@@ -14,6 +14,9 @@ import { resolve } from 'node:path';
 import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import type { PreparedStatement } from '@authrim/ar-lib-core/db/adapter';
+import { DatabaseSettingsCanonicalStore } from '@authrim/ar-lib-core/services/settings-canonical-store';
+import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
@@ -327,6 +330,95 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       await expect(writing.admin.assertReady()).resolves.toBeUndefined();
     }
   );
+
+  it.each([
+    ['TRUNCATE ON TABLE log_iceberg_records', 'TRUNCATE ON TABLE log_iceberg_records'],
+    ['TRUNCATE ON TABLE admin_audit_log', 'TRUNCATE ON TABLE admin_audit_log'],
+    ['UPDATE ON TABLE log_iceberg_records', 'UPDATE ON TABLE log_iceberg_records'],
+    [
+      'UPDATE (parts_json) ON TABLE log_iceberg_records',
+      'UPDATE (parts_json) ON TABLE log_iceberg_records',
+    ],
+    [
+      'UPDATE (metadata_json) ON TABLE admin_audit_log',
+      'UPDATE (metadata_json) ON TABLE admin_audit_log',
+    ],
+  ])('is not ready when the role also holds %s', async (_name, grant) => {
+    await owner.query(`GRANT ${grant} TO "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await owner.query(`REVOKE ${grant} FROM "${role}"`);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it('tells a first save refused by the document key from one refused by its audit row', async () => {
+    const runtimeAdapter = adapters['postgresql://runtime@db/admin'];
+    const scope = { type: 'tenant', id: 'default' } as const;
+    const audited = (id: string) => ({
+      statements: [
+        {
+          sql: `INSERT INTO admin_audit_log (id, tenant_id, action, result, metadata_json, created_at)
+                VALUES (?, 'default', 'fixture.audit', 'success', '{}', 1)`,
+          params: [id],
+        },
+      ],
+      createsDocument: true as const,
+    });
+    const save = (
+      store: DatabaseSettingsCanonicalStore,
+      category: string,
+      data: Record<string, unknown>,
+      auditId: string
+    ) =>
+      store.compareAndSet(
+        category,
+        scope,
+        generateVersion({}),
+        { data, version: generateVersion(data) },
+        undefined,
+        audited(auditId)
+      );
+    const plain = new DatabaseSettingsCanonicalStore(runtimeAdapter);
+    // The document's own key (a real 23505 on settings_documents): a creation conflict.
+    await expect(save(plain, 'fixture-race-a', { first: 1 }, 'race-a1')).resolves.toBe(true);
+    await expect(save(plain, 'fixture-race-a', { second: 1 }, 'race-a2')).resolves.toBe(false);
+    // The audit row's key (a real 23505 on admin_audit_log), while another save creates the
+    // document before this one reads it back: the audit failure is thrown, not a conflict.
+    await owner.query(
+      `INSERT INTO admin_audit_log (id, tenant_id, action, result, metadata_json, created_at)
+       VALUES ('race-taken', 'default', 'fixture.audit', 'success', '{}', 1)`
+    );
+    const racing = new Proxy(runtimeAdapter, {
+      get: (target, key) => {
+        if (key === 'batch')
+          return async (statements: PreparedStatement[], options?: unknown) => {
+            try {
+              return await target.batch(statements, options as never);
+            } catch (error) {
+              await save(plain, 'fixture-race-b', { other: 1 }, 'race-b1');
+              throw error;
+            }
+          };
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === 'function'
+          ? (value as (...args: unknown[]) => unknown).bind(target)
+          : value;
+      },
+    });
+    await expect(
+      save(new DatabaseSettingsCanonicalStore(racing), 'fixture-race-b', { mine: 1 }, 'race-taken')
+    ).rejects.toMatchObject({ code: '23505', table: 'admin_audit_log' });
+    const { rows } = await owner.query<{ document_json: string }>(
+      "SELECT document_json FROM settings_documents WHERE category_or_key='fixture-race-b'"
+    );
+    expect(rows.map((row) => row.document_json)).toEqual([JSON.stringify({ other: 1 })]);
+    await owner.query(
+      "DELETE FROM settings_documents WHERE category_or_key IN ('fixture-race-a','fixture-race-b')"
+    );
+    await owner.query("DELETE FROM admin_audit_log WHERE action='fixture.audit'");
+  });
 
   it('shows the banner of an empty database without storing anything', async () => {
     const view = await send(writing.app, BANNER, { cookie });
