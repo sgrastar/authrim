@@ -5,6 +5,10 @@ import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
+import {
+  controlDatabaseEnvironment,
+  controlDatabaseStackParameters,
+} from './setup-control-database.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   EXECUTION_STAGES,
@@ -501,6 +505,7 @@ export async function executeAwsSetup(
             JobConfigSecretVersionId: inputVersion(),
             ...authStateParams(),
             ...adminDatabaseStackParameters(config),
+            ...controlDatabaseStackParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -536,6 +541,7 @@ export async function executeAwsSetup(
             AUTHRIM_AWS_ASSET_PREFIX: config.assets.prefix,
             NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
             ...adminDatabaseEnvironment(config),
+            ...controlDatabaseEnvironment(config),
           };
           return {
             receipt: await executeSetupMaintenance({

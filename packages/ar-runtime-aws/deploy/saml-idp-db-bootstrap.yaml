@@ -73,6 +73,11 @@ Parameters:
     Default: read_only
     AllowedValues: [read_only, read_write, setup]
     Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment. Used only with AdminDatabase enabled.
+  ControlDatabase:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in separate Control database (control suffix) whose control_runtime role may only read the release rollout fence's tables; fresh_environment only, set only on a new InitializationId.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -140,6 +145,11 @@ Rules:
           - !Equals [!Ref BrowserSpSecretArn, '']
           - !Equals [!Ref AuthStateTableArn, '']
         AssertDescription: A fresh environment has no browser SP secret and keeps PostgreSQL state.
+  ControlDatabaseRequiresFreshEnvironment:
+    RuleCondition: !Equals [!Ref ControlDatabase, enabled]
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The Control database family is for a fresh environment only.
 Conditions:
   HasAuthStateTable:
     Fn::Not:
@@ -152,6 +162,7 @@ Conditions:
   HasAdminNonDefaultProfile: !And
     - !Condition HasAdminDatabase
     - !Not [!Equals [!Ref AdminDatabaseProfile, read_only]]
+  HasControlDatabase: !Equals [!Ref ControlDatabase, enabled]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -324,6 +335,7 @@ Resources:
           AUTHRIM_AWS_ADMIN_DATABASE: !If [HasAdminDatabase, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_ADMIN_DATABASE_PROFILE:
             !If [HasAdminNonDefaultProfile, !Ref AdminDatabaseProfile, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_CONTROL_DATABASE: !If [HasControlDatabase, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix
