@@ -59,6 +59,9 @@ export interface LoadActivatedAwsSamlTenantInput {
   adminApi?: {
     config: AwsAdminApiConfig;
     adminDatabaseUrl: string;
+    /** The admin console's SELECT-only Core and PII roles; never the owner URLs above. */
+    adminCoreDatabaseUrl: string;
+    adminPiiDatabaseUrl: string;
     loggingCursorHmacSecret: string;
   };
 }
@@ -318,15 +321,7 @@ async function load(
       ...awsRuntimeUiConfigurationEvidence(plan.destinationUi),
       awsLookupReadKeys: plan.awsLookupReadKeys,
       assertSnapshotReady,
-      ...(plan.adminApi === undefined
-        ? {}
-        : {
-            adminApi: {
-              ...plan.adminApi,
-              coreDatabaseUrl: plan.core.connectionString,
-              piiDatabaseUrl: plan.pii.connectionString,
-            },
-          }),
+      ...(plan.adminApi === undefined ? {} : { adminApi: plan.adminApi }),
     });
     // The admin connections (opened on first admin use) close with the tenant's own.
     const admin = runtime.admin;

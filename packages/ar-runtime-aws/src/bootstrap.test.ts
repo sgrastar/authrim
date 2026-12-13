@@ -289,8 +289,8 @@ describe('AWS SAML tenant bootstrap', () => {
     options.adminApi = {
       config: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
       adminDatabaseUrl: url('admin'),
-      coreDatabaseUrl: url('core'),
-      piiDatabaseUrl: url('pii'),
+      adminCoreDatabaseUrl: url('core'),
+      adminPiiDatabaseUrl: url('pii'),
       loggingCursorHmacSecret: 'C'.repeat(43),
     };
     const tenant = createAwsSamlTenant(options);
@@ -339,8 +339,8 @@ describe('AWS SAML tenant bootstrap', () => {
     options.adminApi = {
       config: { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' },
       adminDatabaseUrl: 'postgres://user:test@admin.example.test/admin',
-      coreDatabaseUrl: 'postgres://user:test@core.example.test/core',
-      piiDatabaseUrl: 'postgres://user:test@pii.example.test/pii',
+      adminCoreDatabaseUrl: 'postgres://user:test@core.example.test/core',
+      adminPiiDatabaseUrl: 'postgres://user:test@pii.example.test/pii',
       loggingCursorHmacSecret: 'C'.repeat(43),
     };
     // A login-flow setting the SAML readiness refuses.

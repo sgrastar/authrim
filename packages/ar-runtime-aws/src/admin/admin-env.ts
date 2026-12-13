@@ -61,9 +61,9 @@ export const AWS_ADMIN_ENV_UNSET = [
 
 export interface AwsAdminDatabases {
   admin: DatabaseAdapter;
-  /** Admin-only connection to the tenant's Core database (int8 as numbers). */
+  /** Admin-only SELECT-only connection to the tenant's Core database (int8 as numbers). */
   core: DatabaseAdapter;
-  /** Admin-only connection to the tenant's PII database (int8 as numbers). */
+  /** Admin-only SELECT-only connection to the tenant's PII database (int8 as numbers). */
   pii: DatabaseAdapter;
 }
 
@@ -166,8 +166,10 @@ export interface CreateAwsAdminRuntimeInput {
   rateLimit: RateLimitStore;
   /** The restricted Admin runtime role's URL (deployment secret adminDatabaseUrl). */
   adminDatabaseUrl: string;
-  coreDatabaseUrl: string;
-  piiDatabaseUrl: string;
+  /** The SELECT-only Core reader role's URL (deployment secret adminCoreDatabaseUrl). */
+  adminCoreDatabaseUrl: string;
+  /** The SELECT-only PII reader role's URL (deployment secret adminPiiDatabaseUrl). */
+  adminPiiDatabaseUrl: string;
   loggingCursorHmacSecret: string;
   /** Test seam; production uses the bounded int8-as-number adapter. */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
@@ -189,8 +191,8 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
       if (built) return built;
       const databases = {
         admin: createDatabase(input.adminDatabaseUrl),
-        core: createDatabase(input.coreDatabaseUrl),
-        pii: createDatabase(input.piiDatabaseUrl),
+        core: createDatabase(input.adminCoreDatabaseUrl),
+        pii: createDatabase(input.adminPiiDatabaseUrl),
       };
       opened.push(databases.admin, databases.core, databases.pii);
       try {

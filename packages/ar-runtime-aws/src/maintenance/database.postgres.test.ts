@@ -10,6 +10,7 @@ import {
   type AdminDatabaseProfile,
   type DatabaseFamily,
   type MaintenanceDatabase,
+  type MaintenanceReaderRole,
   type MaintenanceSqlClient,
 } from './database';
 
@@ -189,6 +190,22 @@ postgresIt(
       connectionString: runtimeUrl.toString(),
       profile,
     });
+    const readerFamilies = ['core', 'pii'] as const;
+    const readers = Object.fromEntries(
+      readerFamilies.map((family) => {
+        const url = new URL(targets[family].connectionString);
+        url.username = `${targets[family].name}_reader`;
+        url.password = (family === 'core' ? 'c' : 'p').repeat(43);
+        return [
+          family,
+          {
+            user: url.username,
+            password: url.password,
+            connectionString: url.toString(),
+          },
+        ];
+      })
+    ) as Record<(typeof readerFamilies)[number], MaintenanceReaderRole>;
     const superuser = new Client({ connectionString: source.toString() });
     await superuser.connect();
     let administratorCreated = false;
@@ -218,6 +235,7 @@ postgresIt(
             databases: targets,
             migrations,
             adminRuntime: runtimeRole(profile),
+            adminReaders: readers,
           })
         );
       const first = await initialize();
@@ -324,6 +342,65 @@ postgresIt(
         ).rejects.toThrow(refused);
         await expect(runtime.query(`UPDATE admin_users SET name = 'x'`)).rejects.toThrow(refused);
       });
+      // The admin console's Core and PII readers: SELECT on their family's manifest only.
+      const readerProbe = {
+        core: { table: 'identity_accounts', other: 'pii' },
+        pii: { table: 'account_pii_records', other: 'core' },
+      } as const;
+      for (const family of readerFamilies) {
+        const { table, other } = readerProbe[family];
+        const owner = createMaintenanceSqlClient(targets[family].connectionString);
+        await owner.connect();
+        try {
+          // The probes below must hit existing tables, so a denial is a permission denial.
+          expect(
+            (
+              await owner.query<{ present: boolean }>(
+                `SELECT to_regclass('public.migration_metadata') IS NOT NULL AS present`
+              )
+            ).rows
+          ).toEqual([{ present: true }]);
+        } finally {
+          await owner.end();
+        }
+        const reader = createMaintenanceSqlClient(readers[family].connectionString);
+        await reader.connect();
+        try {
+          expect((await reader.query(`SELECT count(*)::int AS n FROM ${table}`)).rows).toEqual([
+            { n: 0 },
+          ]);
+          await expect(reader.query(`INSERT INTO ${table} DEFAULT VALUES`)).rejects.toThrow(
+            refused
+          );
+          await expect(
+            reader.query(`UPDATE ${table} SET tenant_id = tenant_id WHERE false`)
+          ).rejects.toThrow(refused);
+          await expect(reader.query(`DELETE FROM ${table} WHERE false`)).rejects.toThrow(refused);
+          await expect(reader.query(`TRUNCATE ${table}`)).rejects.toThrow(refused);
+          await expect(reader.query('SELECT * FROM migration_metadata')).rejects.toThrow(refused);
+          await expect(
+            reader.query('SELECT * FROM authrim_aws_schema_initialization')
+          ).rejects.toThrow(refused);
+          await expect(reader.query('CREATE TABLE reader_probe (id text)')).rejects.toThrow(
+            refused
+          );
+          await expect(reader.query('CREATE TEMP TABLE reader_probe (id text)')).rejects.toThrow(
+            refused
+          );
+        } finally {
+          await reader.end();
+        }
+        for (const to of [other, 'admin'] as const) {
+          const crossDatabase = new URL(readers[family].connectionString);
+          crossDatabase.pathname = `/${targets[to].name}`;
+          const denied = createMaintenanceSqlClient(crossDatabase.toString());
+          try {
+            await expect(denied.connect()).rejects.toThrow(/permission denied for database/u);
+          } finally {
+            await denied.end();
+          }
+        }
+      }
       for (const [from, to] of [
         ['core', 'admin'],
         ['admin', 'core'],
@@ -344,6 +421,8 @@ postgresIt(
         await superuser.query(`DROP ROLE IF EXISTS "${target.user}"`);
       }
       await superuser.query(`DROP ROLE IF EXISTS "${targets.admin.name}_runtime"`);
+      for (const reader of Object.values(readers))
+        await superuser.query(`DROP ROLE IF EXISTS "${reader.user}"`);
       if (administratorCreated) await superuser.query(`DROP ROLE "${administrator}"`);
       await superuser.end();
     }
