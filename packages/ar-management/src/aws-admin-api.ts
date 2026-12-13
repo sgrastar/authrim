@@ -82,8 +82,19 @@ const M0: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M1 (settings): M0 plus saving the one platform settings category the M0 console shows, the
+ * environment banner. Only that exact path: each further category is added here on purpose once
+ * what its save touches has been checked on AWS. Its preflight follows from the GET above.
+ */
+const M1_SETTINGS: AwsAdminApiProfile = {
+  exact: new Set([...M0.exact, 'PATCH /api/admin/platform/settings/environment-banner']),
+  patterns: M0.patterns,
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
+  m1_settings: M1_SETTINGS,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;
