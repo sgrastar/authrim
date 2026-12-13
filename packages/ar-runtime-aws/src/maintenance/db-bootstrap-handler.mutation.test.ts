@@ -1949,6 +1949,35 @@ describe('optional admin database family', () => {
       query: vi.fn(),
     });
     const issue = { action: 'issue-admin-setup', email: 'Admin@Example.com', ttlSeconds: 900 };
+    const setupOptIn = { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'setup' };
+    it.each([
+      ['read_only (default)', optIn],
+      ['read_only', { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only' }],
+      ['read_write', { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write' }],
+    ])(
+      'refuses to issue a token under the %s profile before any secret or database access',
+      async (_label, environment) => {
+        await setup(environment);
+        storeAdmin();
+        const error = await run(issue).then(
+          () => undefined,
+          (e: unknown) => e as Error
+        );
+        expect(error?.message).toBe(
+          `${PUBLIC('issue-admin-setup')}:aws_admin_setup_profile_not_setup`
+        );
+        expect(h.withLock).not.toHaveBeenCalled();
+        expect(h.createSql).not.toHaveBeenCalled();
+        expect(h.issueSetup).not.toHaveBeenCalled();
+      }
+    );
+    it('closes setup under any profile (it re-applies read_only itself)', async () => {
+      await setup(optIn);
+      storeAdmin();
+      h.createSql.mockReturnValue(adminDb());
+      await run({ action: 'close-admin-setup' });
+      expect(h.closeSetup).toHaveBeenCalledOnce();
+    });
     it.each([issue, { action: 'close-admin-setup' }])(
       'refuses %j without the Admin database opt-in before any secret or database access',
       async (event) => {
@@ -1960,7 +1989,7 @@ describe('optional admin database family', () => {
       }
     );
     it('issues through a verified-TLS owner connection under the lock and closes it', async () => {
-      await setup(optIn);
+      await setup(setupOptIn);
       storeAdmin();
       const db = adminDb();
       h.createSql.mockReturnValue(db);
@@ -2011,7 +2040,7 @@ describe('optional admin database family', () => {
         'aws_admin_setup_not_enrolled',
       ],
     ] as const)('names a %s refusal and closes the connection', async (stage, event, fn, code) => {
-      await setup(optIn);
+      await setup(setupOptIn);
       storeAdmin();
       const db = adminDb();
       h.createSql.mockReturnValue(db);
@@ -2028,7 +2057,7 @@ describe('optional admin database family', () => {
       ['a non-error', 'boom'],
       ['an unnamed admin setup message', new Error('aws_admin_setup_Closed')],
     ])('hides %s behind the stage name', async (_label, failure) => {
-      await setup(optIn);
+      await setup(setupOptIn);
       storeAdmin();
       h.createSql.mockReturnValue(adminDb());
       h.issueSetup.mockRejectedValueOnce(failure);

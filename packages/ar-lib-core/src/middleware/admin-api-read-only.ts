@@ -19,6 +19,14 @@
  * refused as well, until each is made to read without writing. That list is the one part of the
  * rule that is not deny by default: a new read that writes has to be added to it.
  *
+ * A deployment that is being given its first administrator on a fresh Admin database (the AWS
+ * runtime's `m0_setup` profile) also sets `ADMIN_API_READ_ONLY_SETUP_ENROLMENT=enabled`. Its
+ * read-only Admin API then also takes the three setup-token requests in
+ * `ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES` (check the token, start and finish registering the
+ * first passkey), and nothing else. Any other value, or none, leaves the rule as above. Issuing a
+ * setup token (`setup-token/generate`) stays refused. The database role behind such a deployment
+ * is what bounds the writes those requests make; this key only lets them reach their handlers.
+ *
  * The mode comes from the deployment's environment only. It is deliberately not read from the
  * settings store: on a copy, that store holds the primary's settings, so a value kept there
  * would carry the primary's "changes allowed" over to the copy.
@@ -43,6 +51,16 @@ export const ADMIN_API_READ_ONLY_ALLOWED_WRITES: ReadonlySet<string> = new Set([
   'POST /api/admin/auth/passkey/options',
   'POST /api/admin/auth/passkey/verify',
   'POST /api/admin/logout',
+]);
+
+/**
+ * Taken in addition only when `ADMIN_API_READ_ONLY_SETUP_ENROLMENT` is exactly `enabled`: the
+ * first administrator's enrolment with a setup token. Exact method and path, as above.
+ */
+export const ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES: ReadonlySet<string> = new Set([
+  'POST /api/admin/setup-token/verify',
+  'POST /api/admin/setup-token/passkey/options',
+  'POST /api/admin/setup-token/passkey/complete',
 ]);
 
 const TENANT = '/api/admin/tenants/:tenantId';
@@ -114,13 +132,31 @@ export function resolveAdminApiMode(env: Pick<Env, 'ADMIN_API_MODE'>): AdminApiM
   return 'read_only';
 }
 
+/**
+ * Whether a read-only Admin API also takes the setup-token enrolment requests. Only the exact
+ * value `enabled` turns it on (no trimming or case folding); anything else leaves it off.
+ */
+export function isReadOnlySetupEnrolmentEnabled(
+  env: Pick<Env, 'ADMIN_API_READ_ONLY_SETUP_ENROLMENT'>
+): boolean {
+  return env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === 'enabled';
+}
+
 /** Whether a read-only Admin API takes this request. `path` is the routed path (`c.req.path`). */
-export function isAllowedOnReadOnlyAdminApi(method: string, path: string): boolean {
+export function isAllowedOnReadOnlyAdminApi(
+  method: string,
+  path: string,
+  options: { setupEnrolment?: boolean } = {}
+): boolean {
   const verb = method.toUpperCase();
   if (READ_METHODS.has(verb)) {
     return verb === 'OPTIONS' || !REFUSED_READ_PATTERNS.some((pattern) => pattern.test(path));
   }
-  return ADMIN_API_READ_ONLY_ALLOWED_WRITES.has(`${verb} ${path}`);
+  const request = `${verb} ${path}`;
+  return (
+    ADMIN_API_READ_ONLY_ALLOWED_WRITES.has(request) ||
+    (options.setupEnrolment === true && ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES.has(request))
+  );
 }
 
 function refuse(c: Context): Response {
@@ -141,14 +177,21 @@ function refuse(c: Context): Response {
  * refused request then reads no credential and no database.
  *
  * `mode` fixes the mode in code, for a composition that must be read-only whatever its
- * environment says. Without it the mode is read from the environment on each request.
+ * environment says. Without it the mode is read from the environment on each request. The setup
+ * enrolment opt-in is always read from the environment.
  */
 export function adminApiReadOnlyMiddleware(
   options: { mode?: AdminApiMode } = {}
 ): MiddlewareHandler<{ Bindings: Env }> {
   return async (c, next) => {
-    const mode = options.mode ?? resolveAdminApiMode(c.env ?? {});
-    if (mode === 'read_write' || isAllowedOnReadOnlyAdminApi(c.req.method, c.req.path)) {
+    const env = c.env ?? {};
+    const mode = options.mode ?? resolveAdminApiMode(env);
+    if (
+      mode === 'read_write' ||
+      isAllowedOnReadOnlyAdminApi(c.req.method, c.req.path, {
+        setupEnrolment: isReadOnlySetupEnrolmentEnabled(env),
+      })
+    ) {
       return next();
     }
     return refuse(c);

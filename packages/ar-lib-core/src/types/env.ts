@@ -846,6 +846,11 @@ export interface Env extends LogIcebergSettingsEnv {
    */
   ADMIN_WEBAUTHN_CHALLENGE_STORE?: AdminWebAuthnChallengeStore;
   ADMIN_API_MODE?: string;
+  /**
+   * Deployment composition only (never KV): exactly `enabled` lets a read-only Admin API also take
+   * the three setup-token enrolment requests (see middleware/admin-api-read-only.ts).
+   */
+  ADMIN_API_READ_ONLY_SETUP_ENROLMENT?: string;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

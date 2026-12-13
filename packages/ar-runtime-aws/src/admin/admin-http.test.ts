@@ -63,6 +63,7 @@ function adminTenant() {
     assertReady: vi.fn(async () => {}),
     rateLimit: memoryRateLimit(),
     env: vi.fn(() => adminEnv),
+    isSetupClosed: vi.fn(async () => true),
     close: vi.fn(async () => {}),
   };
   return {

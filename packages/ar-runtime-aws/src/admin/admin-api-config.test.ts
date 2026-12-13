@@ -20,11 +20,23 @@ describe('normalizeAwsAdminApiConfig', () => {
     expect(config).not.toBe(input);
   });
 
+  it('accepts the m0_setup profile, still read-only', () => {
+    expect(normalizeAwsAdminApiConfig({ ...valid, profile: 'm0_setup' })).toEqual({
+      ...valid,
+      profile: 'm0_setup',
+    });
+  });
+
   it.each([
     ['read_write mode (added when AWS becomes primary)', { ...valid, mode: 'read_write' }],
     ['an unknown mode', { ...valid, mode: 'readonly' }],
     ['an unknown profile', { ...valid, profile: 'm1' }],
     ['a non-string profile', { ...valid, profile: 0 }],
+    ['a setup profile with read_write', { ...valid, profile: 'm0_setup', mode: 'read_write' }],
+    ['a near spelling of m0_setup', { ...valid, profile: 'M0_setup' }],
+    ['a dashed m0_setup', { ...valid, profile: 'm0-setup' }],
+    ['a padded m0_setup', { ...valid, profile: ' m0_setup' }],
+    ['a bare setup profile', { ...valid, profile: 'setup' }],
     ['an http origin', { ...valid, origin: 'http://admin.example.test' }],
     ['an origin with a path', { ...valid, origin: 'https://admin.example.test/console' }],
     ['an origin with a trailing slash', { ...valid, origin: 'https://admin.example.test/' }],

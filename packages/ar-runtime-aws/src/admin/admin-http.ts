@@ -32,7 +32,26 @@ const SIGN_IN_RATE_LIMIT_WINDOW_SECONDS = 60;
 /** Distinct from every other limiter key (`tenant:…:rate-limit…`, `rate-limit:…`, a bare IP). */
 const SIGN_IN_RATE_LIMIT_KEY_PREFIX = 'aws-admin-sign-in:ip:';
 
-type FailureStage = 'load' | 'rate_limit' | 'ready' | 'env' | 'handler' | 'background';
+/**
+ * Setup-token enrolment POSTs (`m0_setup` only) per API Gateway source IP, counted apart from
+ * sign-in. Each guesses a token or writes a challenge; an operator enrolling needs three. A code
+ * default, like the sign-in limit.
+ */
+const SETUP_RATE_LIMIT_MAX_REQUESTS = 10;
+const SETUP_RATE_LIMIT_WINDOW_SECONDS = 60;
+const SETUP_RATE_LIMIT_KEY_PREFIX = 'aws-admin-setup:ip:';
+
+/** The ar-management Admin API profile each route profile serves. */
+const API_PROFILES = { m0: 'm0', m0_setup: 'm0' } as const;
+
+type FailureStage =
+  | 'load'
+  | 'rate_limit'
+  | 'ready'
+  | 'env'
+  | 'setup_state'
+  | 'handler'
+  | 'background';
 
 /**
  * One structured line per failure, in the runtime's diagnostic format (see
@@ -149,13 +168,17 @@ export async function fetchAwsAdminRequest(
     return refuse('not_found', 404);
   }
 
+  const routeProfile = admin.config.profile;
+  const profile = API_PROFILES[routeProfile];
   let entries;
   try {
-    const [api, signIn] = await Promise.all([
+    const [api, signIn, setup] = await Promise.all([
       import('@authrim/ar-management/aws-admin-api'),
       import('@authrim/ar-auth/aws-admin-sign-in'),
+      // Loaded only while the deployment is in its setup profile.
+      routeProfile === 'm0_setup' ? import('@authrim/ar-auth/aws-admin-setup') : undefined,
     ]);
-    entries = { api, signIn };
+    entries = { api, signIn, setup };
   } catch (error) {
     logFailure('load', tenant.tenantId, error);
     return refuse('temporarily_unavailable', 503);
@@ -163,9 +186,9 @@ export async function fetchAwsAdminRequest(
 
   // The pathname exactly as the URL parser gives it; the entry points do no folding either.
   const method = raw.method.toUpperCase();
-  const profile = admin.config.profile;
-  const isSignIn = entries.signIn.isAwsAdminSignInRoute(method, url.pathname);
-  if (!isSignIn && !entries.api.isAwsAdminApiRoute(method, url.pathname, profile)) {
+  const isSetup = entries.setup?.isAwsAdminSetupRoute(method, url.pathname) === true;
+  const isSignIn = !isSetup && entries.signIn.isAwsAdminSignInRoute(method, url.pathname);
+  if (!isSetup && !isSignIn && !entries.api.isAwsAdminApiRoute(method, url.pathname, profile)) {
     return refuse('not_found', 404);
   }
 
@@ -183,14 +206,17 @@ export async function fetchAwsAdminRequest(
   headers.set('x-forwarded-proto', 'https');
   const request = new Request(raw, { headers });
 
-  if (isSignIn && method === 'POST') {
+  if ((isSignIn || isSetup) && method === 'POST') {
+    const windowSeconds = isSetup
+      ? SETUP_RATE_LIMIT_WINDOW_SECONDS
+      : SIGN_IN_RATE_LIMIT_WINDOW_SECONDS;
     let limit;
     try {
       limit = await admin.rateLimit.check({
         tenantId: tenant.tenantId,
-        key: `${SIGN_IN_RATE_LIMIT_KEY_PREFIX}${sourceIp}`,
-        windowSeconds: SIGN_IN_RATE_LIMIT_WINDOW_SECONDS,
-        maxRequests: SIGN_IN_RATE_LIMIT_MAX_REQUESTS,
+        key: `${isSetup ? SETUP_RATE_LIMIT_KEY_PREFIX : SIGN_IN_RATE_LIMIT_KEY_PREFIX}${sourceIp}`,
+        windowSeconds,
+        maxRequests: isSetup ? SETUP_RATE_LIMIT_MAX_REQUESTS : SIGN_IN_RATE_LIMIT_MAX_REQUESTS,
       });
     } catch (error) {
       logFailure('rate_limit', tenant.tenantId, error);
@@ -199,7 +225,7 @@ export async function fetchAwsAdminRequest(
     if (!limit.allowed) {
       // resetAt is epoch seconds from the store's clock; bounded by the window against skew.
       const retryAfter = Math.min(
-        SIGN_IN_RATE_LIMIT_WINDOW_SECONDS,
+        windowSeconds,
         Math.max(1, Math.ceil(limit.resetAt - Date.now() / 1000))
       );
       return Response.json(
@@ -215,10 +241,17 @@ export async function fetchAwsAdminRequest(
     await admin.assertReady();
     stage = 'env';
     const env = admin.env();
+    if (isSetup) {
+      // Asked on every setup request; once the first administrator exists the routes are gone.
+      stage = 'setup_state';
+      if (await admin.isSetupClosed()) return refuse('not_found', 404);
+    }
     stage = 'handler';
-    const response = await (isSignIn
-      ? entries.signIn.fetchAwsAdminSignIn(request, env, execution)
-      : entries.api.fetchAwsAdminApi(request, env, execution, profile));
+    const response = await (isSetup && entries.setup
+      ? entries.setup.fetchAwsAdminSetup(request, env, execution)
+      : isSignIn
+        ? entries.signIn.fetchAwsAdminSignIn(request, env, execution)
+        : entries.api.fetchAwsAdminApi(request, env, execution, profile));
     stage = 'background';
     for (let index = 0; index < pending.length; index += 1) {
       const result = await pending[index];

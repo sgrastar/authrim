@@ -9,6 +9,8 @@
  * Read-only SQL in portable form; `placeholder` is the driver's parameter for the current time in
  * epoch milliseconds (`?` for a DatabaseAdapter, `$1` for a raw node-pg client).
  */
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+
 export const PLATFORM_SUPER_ADMIN_ROLE_ID = 'role_ar_super_admin';
 export const PLATFORM_TENANT_ID = 'default';
 
@@ -27,4 +29,23 @@ export function adminSetupClosedSql(placeholder: '?' | `$${number}`): string {
             AND c.status = 'active'
        )
      LIMIT 1`;
+}
+
+/**
+ * The admin host's per-request check for `m0_setup`. Only "closed" is remembered (for the life of
+ * the Lambda instance): once the first administrator exists the answer never goes back to "open"
+ * here, and an "open" answer is asked again on the next request. A failed query rejects; the
+ * caller refuses the request.
+ */
+export function createAdminSetupClosedCheck(
+  db: Pick<DatabaseAdapter, 'queryOne'>,
+  now: () => number = Date.now
+): () => Promise<boolean> {
+  let closed = false;
+  return async () => {
+    if (closed) return true;
+    const row = await db.queryOne<{ closed: unknown }>(adminSetupClosedSql('?'), [now()]);
+    if (row !== null && row !== undefined) closed = true;
+    return closed;
+  };
 }

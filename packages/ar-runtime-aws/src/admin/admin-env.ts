@@ -12,6 +12,7 @@ import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
+import { createAdminSetupClosedCheck } from './admin-setup-state';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   createAwsAdminWebAuthnChallengeStore,
@@ -28,6 +29,8 @@ export const AWS_ADMIN_ENV_KEYS = [
   'DB',
   'DB_ADMIN',
   'ADMIN_API_MODE',
+  // Set (to `enabled`) under the `m0_setup` profile only; removed under `m0`.
+  'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
   'ADMIN_WEBAUTHN_CHALLENGE_STORE',
   'ADMIN_UI_URL',
   'ALLOWED_ORIGINS',
@@ -119,6 +122,9 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
     DB: input.databases.core,
     DB_ADMIN: input.databases.admin,
     ADMIN_API_MODE: mode,
+    // Lets the read-only Admin API take the three setup-token enrolment requests. Composed from
+    // the route profile only; under `m0` it is deleted below, whatever the tenant Env carried.
+    ADMIN_API_READ_ONLY_SETUP_ENROLMENT: config.profile === 'm0_setup' ? 'enabled' : undefined,
     ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
       state: input.state,
       tenantId: input.tenantId,
@@ -137,6 +143,8 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
     // No Control database: answers "no rollout", which it only builds for a read-only Admin API.
     CONTROL: createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
   } satisfies Record<(typeof AWS_ADMIN_ENV_KEYS)[number], unknown>);
+  if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
+    delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
   return env as unknown as Env;
 }
 
@@ -152,6 +160,11 @@ export interface AwsAdminRuntime {
   readonly rateLimit: RateLimitStore;
   /** The admin Env, built on first use and reused for the life of the Lambda instance. */
   env(): Env;
+  /**
+   * Whether the first platform administrator has enrolled (admin-setup-state.ts), read through
+   * the admin Env's Admin database. Only "closed" is cached. Used by the `m0_setup` routes.
+   */
+  isSetupClosed(this: void): Promise<boolean>;
   /** Closes the admin connections; called with the tenant runtime's own close. */
   close(): Promise<void>;
 }
@@ -181,8 +194,9 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
   const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
   const opened: Array<{ close(): Promise<void> }> = [];
   let built: Env | undefined;
+  let setupClosed: (() => Promise<boolean>) | undefined;
   let closed = false;
-  return {
+  const runtime: AwsAdminRuntime = {
     config,
     assertReady: input.assertReady,
     rateLimit: input.rateLimit,
@@ -205,12 +219,18 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
           state: input.state,
           loggingCursorHmacSecret: input.loggingCursorHmacSecret,
         });
+        setupClosed ??= createAdminSetupClosedCheck(databases.admin);
       } catch (error) {
         const failed = opened.splice(0);
         void Promise.allSettled(failed.map((db) => db.close()));
         throw error;
       }
       return built;
+    },
+    async isSetupClosed() {
+      runtime.env();
+      if (!setupClosed) throw new Error('aws_admin_runtime_closed');
+      return setupClosed();
     },
     async close() {
       if (closed) return;
@@ -219,4 +239,5 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
       await Promise.allSettled(opened.splice(0).map((db) => db.close()));
     },
   };
+  return runtime;
 }

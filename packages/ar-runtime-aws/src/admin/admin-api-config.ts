@@ -2,14 +2,22 @@
  * Deployment-owned opt-in for the Admin API on the AWS runtime (manifest key `adminApi`).
  *
  * Absent: the runtime serves no Admin API, as before. Present: an admin Env is composed for the
- * named route profile and Admin API mode. Only the read-only M0 profile exists today; the mode is
- * still named so that a wider one is added here, as configuration, when AWS becomes the primary.
+ * named route profile and Admin API mode. Two read-only profiles exist: `m0`, and `m0_setup`, which
+ * is `m0` plus the three setup-token routes that enrol the first administrator on a fresh Admin
+ * database (paired with the Admin database's `setup` grant; both go back to `m0`/`read_only` once
+ * `close-admin-setup` has run). The mode is still named so that a wider one is added here, as
+ * configuration, when AWS becomes the primary.
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
+export type AwsAdminApiRouteProfile = 'm0' | 'm0_setup';
+
 export interface AwsAdminApiConfig {
-  /** The Admin API route profile the AWS ingress exposes (ar-management `AWS_ADMIN_API_PROFILES`). */
-  profile: 'm0';
+  /**
+   * The route profile the AWS ingress exposes. Both serve ar-management's `m0` Admin API profile;
+   * `m0_setup` also serves the setup-token enrolment routes until the first administrator exists.
+   */
+  profile: AwsAdminApiRouteProfile;
   /**
    * The Admin API mode. Only `read_only` is accepted: `read_write` is added when AWS becomes the
    * primary, together with a Control database for the release rollout fence.
@@ -19,7 +27,7 @@ export interface AwsAdminApiConfig {
   origin: string;
 }
 
-const PROFILES: ReadonlySet<string> = new Set(['m0']);
+const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>(['m0', 'm0_setup']);
 const MODES: ReadonlySet<string> = new Set(['read_only']);
 
 function invalid(): never {
@@ -44,7 +52,7 @@ export function normalizeAwsAdminApiConfig(value: unknown): AwsAdminApiConfig {
     !isAwsUiOrigin(origin)
   )
     invalid();
-  return { profile: profile as 'm0', mode: mode as 'read_only', origin };
+  return { profile: profile as AwsAdminApiRouteProfile, mode: mode as 'read_only', origin };
 }
 
 /** What the deployment secret must hold once `adminApi` is set. */

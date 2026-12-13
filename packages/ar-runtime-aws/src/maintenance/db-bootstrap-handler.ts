@@ -434,6 +434,13 @@ export async function handler(event: unknown) {
     const config = parseMaintenanceConfiguration(process.env);
     if (action.action === 'prepare-browser-sp' && !config.browserSpSecretArn) invalid();
     if (ADMIN_SETUP_ACTIONS.has(action.action) && !config.adminDatabase) invalid();
+    // A token is only redeemable while the runtime role holds the `setup` grant; refuse to issue
+    // one the configured profile could not consume. (The grant itself is what `initialize`
+    // applied last; this checks the stack's parameter, which `initialize` applies.)
+    if (action.action === 'issue-admin-setup' && config.adminDatabaseProfile !== 'setup') {
+      stage = 'issue-admin-setup';
+      throw new Error('aws_admin_setup_profile_not_setup');
+    }
     // Fail before any secret/database access if the reviewed CA file was omitted from the ZIP.
     if (!(await readFile('/var/task/certs/rds-ca.pem', 'utf8')).includes('BEGIN CERTIFICATE'))
       invalid();

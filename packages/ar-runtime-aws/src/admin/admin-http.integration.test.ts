@@ -7,11 +7,16 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
-import { readRenderedMigrationSql } from '../../../../test/helpers/migration-source.mjs';
+import {
+  readCurrentStreamSql,
+  readRenderedMigrationSql,
+} from '../../../../test/helpers/migration-source.mjs';
 import type { AwsDataTenantInventory } from '../data-runtime';
 import type { AwsTenantRuntime } from '../http-runtime';
+import { fetchAwsAdminSetup } from '@authrim/ar-auth/aws-admin-setup';
 import { createAwsAdminEnv, type AwsAdminRuntime } from './admin-env';
 import { fetchAwsAdminRequest } from './admin-http';
+import { createAdminSetupClosedCheck } from './admin-setup-state';
 
 type SQLInputValue = null | number | bigint | string | Uint8Array;
 interface SQLiteDatabase {
@@ -48,8 +53,26 @@ function sqliteAdapter(db: SQLiteDatabase, type = 'postgres'): DatabaseAdapter {
     async transaction<T>(fn: (tx: unknown) => Promise<T>): Promise<T> {
       return fn(adapter);
     },
-    async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
-      return Promise.all(statements.map((item) => adapter.execute(item.sql, item.params)));
+    // Atomic, like the PostgreSQL adapter: a row count other than `expectedRowsAffected` rolls
+    // the whole batch back.
+    async batch(
+      statements: Array<{ sql: string; params?: unknown[]; expectedRowsAffected?: number }>
+    ) {
+      db.exec('BEGIN');
+      try {
+        const results = [];
+        for (const item of statements) {
+          const rowsAffected = Number(db.prepare(item.sql).run(...bind(item.params)).changes);
+          if (item.expectedRowsAffected !== undefined && rowsAffected !== item.expectedRowsAffected)
+            throw new Error('database_batch_rows_affected_mismatch');
+          results.push({ rowsAffected, success: true });
+        }
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
     },
     async isHealthy() {
       return { healthy: true, latencyMs: 1, type: 'sqlite' };
@@ -61,10 +84,10 @@ function sqliteAdapter(db: SQLiteDatabase, type = 'postgres'): DatabaseAdapter {
 }
 
 const adminDb = new DatabaseSync(':memory:');
-const coreDb = new DatabaseSync(':memory:');
 for (const file of ['001_0_5_0_admin_baseline.sql', '012_admin_groups.sql']) {
   adminDb.exec(readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/admin/d1/'), file));
 }
+const coreDb = new DatabaseSync(':memory:');
 coreDb.exec(
   readRenderedMigrationSql(resolve(REPO_ROOT, 'migrations/core/d1/'), '001_0_5_0_core_baseline.sql')
 );
@@ -150,6 +173,7 @@ const admin: AwsAdminRuntime = {
   assertReady: async () => undefined,
   rateLimit: { check: vi.fn() },
   env: () => adminEnv,
+  isSetupClosed: async () => true,
   close: async () => undefined,
 };
 const tenant = {
@@ -190,5 +214,183 @@ describe('admin host through the real entry points and the admin Env', () => {
         body: { tenant_id: TENANT },
       });
     }
+  });
+});
+
+describe('the atomic test batch', () => {
+  it('rolls every statement back when a row count does not match', async () => {
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE t (id TEXT PRIMARY KEY)');
+    const adapter = sqliteAdapter(db);
+    await expect(
+      adapter.batch([
+        { sql: "INSERT INTO t (id) VALUES ('a')", params: [], expectedRowsAffected: 1 },
+        { sql: "UPDATE t SET id = 'b' WHERE id = 'missing'", params: [], expectedRowsAffected: 1 },
+      ])
+    ).rejects.toThrow('database_batch_rows_affected_mismatch');
+    expect(db.prepare('SELECT COUNT(*) AS n FROM t').get()).toEqual({ n: 0 });
+  });
+});
+
+describe('m0_setup through the real entry points and the shared read-only gate', () => {
+  // The complete current Admin stream (admin_credentials comes after the baseline).
+  const setupDb = new DatabaseSync(':memory:');
+  for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/admin/d1/'))) {
+    setupDb.exec(sql);
+  }
+  const setupAdmin = sqliteAdapter(setupDb);
+  const FIRST = 'first-admin';
+  const TOKEN = 'setup-token-0123456789abcdefghijklmnopqrstuv';
+  {
+    const now = Date.now();
+    setupDb
+      .prepare(
+        `INSERT INTO admin_users (id, tenant_id, email, name, is_active, status, created_at, updated_at)
+         VALUES (?, 'default', 'first@example.test', 'First', 1, 'active', ?, ?)`
+      )
+      .run(FIRST, now, now);
+    setupDb
+      .prepare(
+        `INSERT INTO admin_role_assignments (id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, created_at)
+         VALUES ('assignment-first', 'default', ?, 'role_ar_super_admin', 'global', NULL, ?)`
+      )
+      .run(FIRST, now);
+    setupDb
+      .prepare(
+        `INSERT INTO admin_setup_tokens (id, tenant_id, admin_user_id, status, expires_at, created_at, created_by)
+         VALUES (?, 'default', ?, 'pending', ?, ?, 'initial_setup')`
+      )
+      .run(TOKEN, FIRST, now + 3_600_000, now);
+  }
+  const keys = new Map<string, string>();
+  const state = {
+    putKey: vi.fn(async (input: { key: string; value: string }) => {
+      keys.set(input.key, input.value);
+    }),
+    getKey: vi.fn(async (input: { key: string }) => keys.get(input.key) ?? null),
+    deleteKey: vi.fn(async (input: { key: string }) => keys.delete(input.key)),
+  };
+  function setupEnv(profile: 'm0' | 'm0_setup') {
+    return createAwsAdminEnv({
+      tenantEnv,
+      tenantId: TENANT,
+      config: { ...config, profile },
+      databases: { admin: setupAdmin, core, pii: sqliteAdapter(new DatabaseSync(':memory:')) },
+      inventory,
+      state,
+      loggingCursorHmacSecret: 'C'.repeat(43),
+    });
+  }
+  function setupTenant(profile: 'm0' | 'm0_setup') {
+    const env = setupEnv(profile);
+    const runtime: AwsAdminRuntime = {
+      config: { ...config, profile },
+      assertReady: async () => undefined,
+      rateLimit: {
+        check: vi.fn(async () => ({ allowed: true, remaining: 9, resetAt: Date.now() / 1000 })),
+      },
+      env: () => env,
+      isSetupClosed: createAdminSetupClosedCheck(setupAdmin),
+      close: async () => undefined,
+    };
+    return {
+      tenantId: TENANT,
+      origin: ISSUER,
+      env: tenantEnv,
+      admin: runtime,
+      assertReady: async () => undefined,
+    } satisfies AwsTenantRuntime;
+  }
+  const open = setupTenant('m0_setup');
+  async function post(path: string, body: unknown, target = open) {
+    const response = await fetchAwsAdminRequest(
+      new Request(`${ADMIN}${path}`, {
+        method: 'POST',
+        headers: { origin: ADMIN, 'content-type': 'application/json', 'x-tenant-id': TENANT },
+        body: JSON.stringify(body),
+      }),
+      target,
+      '203.0.113.8'
+    );
+    return { status: response.status, body: await response.json<Record<string, unknown>>() };
+  }
+
+  it('verifies a pending token through the read-only Admin API', async () => {
+    const { status, body } = await post('/api/admin/setup-token/verify', { token: TOKEN });
+    expect({ status, body }).toEqual({
+      status: 200,
+      body: { valid: true, user: { id: FIRST, email: 'first@example.test', name: 'First' } },
+    });
+  }, 30_000);
+
+  it('starts a passkey registration and stores the challenge in the admin challenge store', async () => {
+    const { status, body } = await post('/api/admin/setup-token/passkey/options', {
+      token: TOKEN,
+      rp_id: 'admin.example.test',
+    });
+    expect(status).toBe(200);
+    expect(typeof body.challenge_id).toBe('string');
+    expect([...keys.keys()]).toEqual([
+      `aws-admin-webauthn-challenge:admin_setup:${String(body.challenge_id)}`,
+    ]);
+  });
+
+  it('reaches the completion handler (not the read-only refusal)', async () => {
+    const { status, body } = await post('/api/admin/setup-token/passkey/complete', {
+      token: TOKEN,
+      challenge_id: 'unknown-challenge',
+      passkey_response: { id: 'x', rawId: 'x', response: {}, type: 'public-key' },
+      origin: ADMIN,
+    });
+    expect({ status, error: body.error }).toEqual({ status: 400, error: 'invalid_request' });
+    expect(
+      setupDb.prepare('SELECT status FROM admin_setup_tokens WHERE id = ?').get(TOKEN)
+    ).toEqual({ status: 'pending' });
+  });
+
+  it('does not issue tokens: generate is not routed', async () => {
+    expect((await post('/api/admin/setup-token/generate', { recovery_key: 'x' })).status).toBe(404);
+  });
+
+  it('serves none of it under m0, and the shared gate refuses it without the opt-in', async () => {
+    expect(
+      (await post('/api/admin/setup-token/verify', { token: TOKEN }, setupTenant('m0'))).status
+    ).toBe(404);
+    const refused = await fetchAwsAdminSetup(
+      new Request(`${ADMIN}/api/admin/setup-token/verify`, {
+        method: 'POST',
+        headers: {
+          origin: ADMIN,
+          'content-type': 'application/json',
+          'x-forwarded-for': '203.0.113.8',
+        },
+        body: JSON.stringify({ token: TOKEN }),
+      }),
+      setupEnv('m0'),
+      {
+        waitUntil: () => undefined,
+        passThroughOnException: () => undefined,
+        props: {},
+      } as unknown as ExecutionContext
+    );
+    expect(refused.status).toBe(403);
+    expect(await refused.json()).toMatchObject({ error: 'ADMIN_API_READ_ONLY' });
+  });
+
+  it('answers 404 once the first administrator has an active passkey', async () => {
+    const now = Date.now();
+    setupDb
+      .prepare(
+        `INSERT INTO admin_credentials (id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, counter, created_at, updated_at)
+         VALUES ('cred-first', 'default', ?, 'primary_passkey', 'active', 'cred-id', 'pk', 0, ?, ?)`
+      )
+      .run(FIRST, now, now);
+    expect(await post('/api/admin/setup-token/verify', { token: TOKEN })).toEqual({
+      status: 404,
+      body: { error: 'not_found' },
+    });
+    // Cached: removing the passkey again does not reopen setup on this instance.
+    setupDb.prepare("DELETE FROM admin_credentials WHERE id = 'cred-first'").run();
+    expect((await post('/api/admin/setup-token/verify', { token: TOKEN })).status).toBe(404);
   });
 });

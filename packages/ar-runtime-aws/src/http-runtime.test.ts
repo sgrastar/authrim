@@ -267,6 +267,7 @@ describe('AWS admin host routing', () => {
       assertReady: vi.fn(async () => {}),
       rateLimit: { check: vi.fn() },
       env: vi.fn(() => adminEnv),
+      isSetupClosed: vi.fn(async () => true),
       close: vi.fn(async () => {}),
     };
     return { ...tenant(), admin };
