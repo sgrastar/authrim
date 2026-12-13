@@ -752,6 +752,7 @@ for (const [authBackend, adminProfile] of [
   ['dynamodb'],
   ['postgresql', 'read_only'],
   ['postgresql', 'read_write'],
+  ['postgresql', 'setup'],
 ])
   test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''} resumes without duplicate writes`, async (t) => {
     const directory = await temporary(t);
@@ -939,10 +940,10 @@ for (const [authBackend, adminProfile] of [
             BROWSER_SP_SECRET_ARN: 'BrowserSpSecretArn',
           }).map(([key, value]) => [`AUTHRIM_AWS_${key}`, p[value]])
         );
-        // The template sets these from the stack parameters; the profile only for read_write.
+        // The template sets these from the stack parameters; the profile only when not read_only.
         if (p.AdminDatabase === 'enabled') env.AUTHRIM_AWS_ADMIN_DATABASE = 'enabled';
-        if (p.AdminDatabase === 'enabled' && p.AdminDatabaseProfile === 'read_write')
-          env.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE = 'read_write';
+        if (p.AdminDatabase === 'enabled' && p.AdminDatabaseProfile !== 'read_only')
+          env.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE = p.AdminDatabaseProfile;
         env.AUTHRIM_AWS_RUNTIME_SECRET_ARN = secret('runtime');
         env.NODE_EXTRA_CA_CERTS = '/var/task/certs/rds-ca.pem';
         return okay({

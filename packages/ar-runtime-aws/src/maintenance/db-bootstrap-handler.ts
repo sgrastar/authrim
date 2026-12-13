@@ -27,6 +27,12 @@ import { prepareBrowserSp } from './prepare-browser-sp';
 import { readBrowserRehearsalSnapshot } from './browser-rehearsal-snapshot';
 import { readCommittedMaintenanceActivation } from './inspect-restore';
 import {
+  closeAdminSetup,
+  issueAdminSetup,
+  parseIssueAdminSetupInput,
+  type IssueAdminSetupInput,
+} from './admin-setup';
+import {
   countLegacyAuditSessionIds,
   repairLegacyAuditSessionIds,
 } from '../storage/repair-audit-session-ids';
@@ -176,50 +182,40 @@ export function parseMaintenanceConfiguration(
     invalid();
   return value;
 }
+const MAINTENANCE_ACTIONS = [
+  'initialize',
+  'restore',
+  'inspect-restore',
+  'verify',
+  'authenticate',
+  'prepare-browser-sp',
+  'inspect-audit-session-ids',
+  'repair-audit-session-ids',
+  'issue-admin-setup',
+  'close-admin-setup',
+] as const;
+export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
+/** Actions on the Admin database family; refused unless the environment opted into it. */
+const ADMIN_SETUP_ACTIONS: ReadonlySet<string> = new Set([
+  'issue-admin-setup',
+  'close-admin-setup',
+]);
 export function parseMaintenanceAction(event: unknown): {
-  action:
-    | 'initialize'
-    | 'restore'
-    | 'inspect-restore'
-    | 'verify'
-    | 'authenticate'
-    | 'prepare-browser-sp'
-    | 'inspect-audit-session-ids'
-    | 'repair-audit-session-ids';
+  action: MaintenanceAction;
   evidence?: AwsRestoreActivationEvidence;
+  adminSetup?: IssueAdminSetupInput;
 } {
   if (!event || typeof event !== 'object' || Array.isArray(event)) invalid();
   const input = event as { action?: unknown; evidence?: AwsRestoreActivationEvidence };
-  if (
-    ![
-      'initialize',
-      'restore',
-      'inspect-restore',
-      'verify',
-      'authenticate',
-      'prepare-browser-sp',
-      'inspect-audit-session-ids',
-      'repair-audit-session-ids',
-    ].includes(String(input.action))
-  )
-    invalid();
-  const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(
-    String(input.action)
-  );
+  if (!(MAINTENANCE_ACTIONS as readonly string[]).includes(String(input.action))) invalid();
+  const action = input.action as MaintenanceAction;
+  if (action === 'issue-admin-setup') {
+    return { action, adminSetup: parseIssueAdminSetupInput(input) };
+  }
+  const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(action);
   exactKeys(input, requiresEvidence ? ['action', 'evidence'] : ['action']);
   if (requiresEvidence && (!input.evidence || typeof input.evidence !== 'object')) invalid();
-  return input as {
-    action:
-      | 'initialize'
-      | 'restore'
-      | 'inspect-restore'
-      | 'verify'
-      | 'authenticate'
-      | 'prepare-browser-sp'
-      | 'inspect-audit-session-ids'
-      | 'repair-audit-session-ids';
-    evidence?: AwsRestoreActivationEvidence;
-  };
+  return input as { action: MaintenanceAction; evidence?: AwsRestoreActivationEvidence };
 }
 
 async function assetBytes(
@@ -437,6 +433,7 @@ export async function handler(event: unknown) {
     const action = parseMaintenanceAction(event);
     const config = parseMaintenanceConfiguration(process.env);
     if (action.action === 'prepare-browser-sp' && !config.browserSpSecretArn) invalid();
+    if (ADMIN_SETUP_ACTIONS.has(action.action) && !config.adminDatabase) invalid();
     // Fail before any secret/database access if the reviewed CA file was omitted from the ZIP.
     if (!(await readFile('/var/task/certs/rds-ca.pem', 'utf8')).includes('BEGIN CERTIFICATE'))
       invalid();
@@ -619,6 +616,22 @@ export async function handler(event: unknown) {
           return { status: 'audit-session-ids-repaired', before, ...result };
         } finally {
           await stateDb.end();
+        }
+      }
+      if (action.action === 'issue-admin-setup' || action.action === 'close-admin-setup') {
+        stage = action.action;
+        // As the Admin database's owner: the runtime role cannot create users or assignments.
+        const owner = targets.admin;
+        if (!owner || !adminRuntime) invalid();
+        const adminDb = createMaintenanceSqlClient(owner.connectionString);
+        await adminDb.connect();
+        try {
+          await assertMaintenanceTls(adminDb);
+          if (action.action === 'close-admin-setup')
+            return await closeAdminSetup(adminDb, adminRuntime.user);
+          return await issueAdminSetup(adminDb, action.adminSetup ?? invalid());
+        } finally {
+          await adminDb.end();
         }
       }
       if (action.action === 'initialize') {
@@ -808,6 +821,13 @@ export async function handler(event: unknown) {
     });
   } catch (error) {
     // Raw SDK/SQL messages may contain secret material; never log, wrap or return those errors.
+    if (
+      ADMIN_SETUP_ACTIONS.has(stage) &&
+      error instanceof Error &&
+      /^aws_admin_setup_[a-z_]{1,40}$/u.test(error.message)
+    ) {
+      throw new Error(`aws_database_maintenance_failed:${stage}:${error.message}`);
+    }
     if (
       stage === 'authenticate' &&
       error instanceof Error &&

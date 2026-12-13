@@ -613,6 +613,12 @@ describe('optional admin database family', () => {
       'GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO "test_admin_runtime"',
       'GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_credentials" TO "test_admin_runtime"',
     ];
+    const SETUP = [
+      ...READ_ONLY,
+      'GRANT UPDATE ("status", "used_at", "used_ip") ON TABLE "admin_setup_tokens" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "admin_credentials" TO "test_admin_runtime"',
+      'GRANT UPDATE ("passkey_setup_completed", "updated_at") ON TABLE "admin_users" TO "test_admin_runtime"',
+    ];
     const READ_WRITE = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
@@ -651,7 +657,8 @@ describe('optional admin database family', () => {
       expect(ADMIN_RUNTIME_TABLES).not.toContain('migration_metadata');
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_only')).toEqual(READ_ONLY);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
-      for (const sql of [...READ_ONLY, ...READ_WRITE])
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'setup')).toEqual(SETUP);
+      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP])
         expect(sql).not.toMatch(/TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES/u);
     });
     it('creates the runtime role and grants the read_only profile after the schema', async () => {
@@ -691,6 +698,14 @@ describe('optional admin database family', () => {
       // Everything is revoked before the narrower rights are granted, in one transaction.
       expect(grants.indexOf(READ_ONLY[1])).toBeLessThan(grants.indexOf(SELECT_ALL));
       expect(grants.some((sql) => sql.includes('INSERT, UPDATE'))).toBe(false);
+    });
+    it('converges from setup back to read_only', async () => {
+      const toSetup = await run({ existing: true }, { profile: 'setup' });
+      expect(grantsOf(toSetup.admin)).toEqual(SETUP);
+      const back = await run({ existing: true }, { profile: 'read_only' });
+      expect(grantsOf(back.admin)).toEqual(READ_ONLY);
+      for (const sql of SETUP.slice(READ_ONLY.length))
+        expect(grantsOf(back.admin)).not.toContain(sql);
     });
     it.each([
       ['an unknown profile', { profile: 'admin' }],

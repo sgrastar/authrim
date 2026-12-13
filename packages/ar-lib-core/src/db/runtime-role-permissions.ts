@@ -1,6 +1,10 @@
 import type { MigrationSchemaFamily } from '../services/control-plane/migration-stream-contract';
 
-export type RuntimeDatabaseProfile = 'read_write' | 'read_only';
+/**
+ * `setup` exists for the Admin family only: `read_only` plus the writes that enrol the first
+ * platform administrator's passkey through a setup token (see `setupWriteExceptions`).
+ */
+export type RuntimeDatabaseProfile = 'read_write' | 'read_only' | 'setup';
 
 export interface StandbyWriteException {
   table: string;
@@ -20,6 +24,11 @@ export interface RuntimeRolePermissionManifest {
   migrationTables?: readonly string[];
   /** Minimal write exceptions permitted when the runtime is mounted in `read_only` mode. */
   readOnlyWriteExceptions: readonly StandbyWriteException[];
+  /**
+   * The writes the `setup` profile adds to `read_only`. A family without this list refuses the
+   * `setup` profile.
+   */
+  setupWriteExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -31,17 +40,40 @@ function pgIdentifier(name: string): string {
   return `"${name}"`;
 }
 
+function exceptionGrantStatements(
+  exceptions: readonly StandbyWriteException[],
+  grantee: string
+): string[] {
+  const statements: string[] = [];
+  for (const exception of exceptions) {
+    const targetTable = pgIdentifier(exception.table);
+    if (exception.tablePrivileges && exception.tablePrivileges.length > 0) {
+      statements.push(
+        `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
+      );
+    }
+    if (exception.updatableColumns && exception.updatableColumns.length > 0) {
+      const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
+      statements.push(`GRANT UPDATE (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
+    }
+  }
+  return statements;
+}
+
 /**
  * Generate revocable, idempotent PostgreSQL GRANT statements for a family's runtime role.
- * Everything in `public` is revoked first in the same transaction so switching from
- * `read_write` to `read_only` (or dropping a column/table) converges cleanly.
+ * Everything in `public` is revoked first in the same transaction so switching between
+ * `read_write`, `read_only` and `setup` (or dropping a column/table) converges cleanly.
  */
 export function buildPostgresRuntimeGrantStatements(
   manifest: RuntimeRolePermissionManifest,
   granteeRole: string,
   profile: RuntimeDatabaseProfile
 ): string[] {
-  if (profile !== 'read_write' && profile !== 'read_only') {
+  if (
+    (profile !== 'read_write' && profile !== 'read_only' && profile !== 'setup') ||
+    (profile === 'setup' && !manifest.setupWriteExceptions?.length)
+  ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
   const grantee = pgIdentifier(granteeRole);
@@ -68,17 +100,9 @@ export function buildPostgresRuntimeGrantStatements(
   if (readTargets.length > 0) {
     statements.push(`GRANT SELECT ON TABLE ${readTargets.join(', ')} TO ${grantee}`);
   }
-  for (const exception of manifest.readOnlyWriteExceptions) {
-    const targetTable = pgIdentifier(exception.table);
-    if (exception.tablePrivileges && exception.tablePrivileges.length > 0) {
-      statements.push(
-        `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
-      );
-    }
-    if (exception.updatableColumns && exception.updatableColumns.length > 0) {
-      const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
-      statements.push(`GRANT UPDATE (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
-    }
+  statements.push(...exceptionGrantStatements(manifest.readOnlyWriteExceptions, grantee));
+  if (profile === 'setup') {
+    statements.push(...exceptionGrantStatements(manifest.setupWriteExceptions ?? [], grantee));
   }
   return statements;
 }
@@ -202,6 +226,24 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
     {
       table: 'admin_credentials',
       updatableColumns: ['counter', 'last_used_at'],
+    },
+  ],
+  // Setup-token passkey enrolment (ar-auth admin-setup-api.ts, consumed atomically by
+  // AdminPasskeyRepository.createFirstPasskeyConsumingSetupToken): mark the token used, insert
+  // the credential, mark the admin's passkey setup complete. Its WHERE/EXISTS reads are SELECT.
+  // No admin_users or admin_role_assignments INSERT and no DELETE: those stay with the owner.
+  setupWriteExceptions: [
+    {
+      table: 'admin_setup_tokens',
+      updatableColumns: ['status', 'used_at', 'used_ip'],
+    },
+    {
+      table: 'admin_credentials',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      table: 'admin_users',
+      updatableColumns: ['passkey_setup_completed', 'updated_at'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;
