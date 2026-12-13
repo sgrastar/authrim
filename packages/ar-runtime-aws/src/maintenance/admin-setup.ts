@@ -161,7 +161,7 @@ export async function issueAdminSetup(
     const conflict = await client.query(
       `SELECT 1 FROM admin_role_assignments ra
          JOIN admin_users u ON u.id = ra.admin_user_id
-        WHERE ra.admin_role_id = $1 AND u.email <> $2
+        WHERE ra.admin_role_id = $1 AND ra.scope_type = 'global' AND u.email <> $2
         LIMIT 1`,
       [PLATFORM_SUPER_ADMIN_ROLE_ID, input.email]
     );

@@ -231,7 +231,7 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
   // Setup-token passkey enrolment (ar-auth admin-setup-api.ts, consumed atomically by
   // AdminPasskeyRepository.createFirstPasskeyConsumingSetupToken): mark the token used, insert
   // the credential, mark the admin's passkey setup complete. Its WHERE/EXISTS reads are SELECT.
-  // No admin_users or admin_role_assignments INSERT and no DELETE: those stay with the owner.
+  // No INSERT of an admin user or of a role assignment, and no DELETE: those stay with the owner.
   setupWriteExceptions: [
     {
       table: 'admin_setup_tokens',
