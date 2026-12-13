@@ -90,6 +90,10 @@
             {
               "path": "008_consolidate_admin_schema.sql",
               "checksum": "b1984a61469c35c103988f5768b5b4f23d989a1deba788377a7d4a935866d240"
+            },
+            {
+              "path": "009_log_iceberg_outbox_neighbours_index.sql",
+              "checksum": "c4d758ac538c4ac6026018814e06df136253fcff1359e8e4bd9129b0b74dd65e"
             }
           ]
         },
@@ -241,6 +245,10 @@
             {
               "path": "005_consolidate_admin_schema.sql",
               "checksum": "d2ecc7f29e68cab5c192344778dcf033d4cbdf8f0060b34b78ae176d3917bb73"
+            },
+            {
+              "path": "006_log_iceberg_outbox_neighbours_index.sql",
+              "checksum": "402d65103085dd104105f0d8061e5ad94d3c30d96b25acf46d8d8d2e51f5ce28"
             }
           ]
         },
@@ -644,6 +652,10 @@
         {
           "path": "008_consolidate_admin_schema.sql",
           "checksum": "b1984a61469c35c103988f5768b5b4f23d989a1deba788377a7d4a935866d240"
+        },
+        {
+          "path": "009_log_iceberg_outbox_neighbours_index.sql",
+          "checksum": "c4d758ac538c4ac6026018814e06df136253fcff1359e8e4bd9129b0b74dd65e"
         }
       ]
     },
@@ -944,6 +956,10 @@
         {
           "path": "005_consolidate_admin_schema.sql",
           "checksum": "d2ecc7f29e68cab5c192344778dcf033d4cbdf8f0060b34b78ae176d3917bb73"
+        },
+        {
+          "path": "006_log_iceberg_outbox_neighbours_index.sql",
+          "checksum": "402d65103085dd104105f0d8061e5ad94d3c30d96b25acf46d8d8d2e51f5ce28"
         }
       ]
     },
