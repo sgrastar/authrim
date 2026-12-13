@@ -155,7 +155,16 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       createDatabase: (url: string) => {
         const adapter = adapters[url];
         if (!adapter) throw new Error('unexpected database');
-        return { ...adapter, close: async () => undefined };
+        // Forward to the one adapter (its methods and lazy pool live on the instance); only close is inert.
+        return new Proxy(adapter, {
+          get: (target, key) => {
+            if (key === 'close') return async () => undefined;
+            const value: unknown = Reflect.get(target, key, target);
+            return typeof value === 'function'
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        });
       },
     });
     const { app } = createAwsSamlRuntime({
