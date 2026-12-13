@@ -6,12 +6,12 @@
 // signs out.
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createSoftwarePasskey } from '../__tests__/software-passkey';
 import { openSqlite, sqliteAdapter } from '../__tests__/sqlite-adapter';
 import { createAwsSamlRuntime } from '../http-runtime';
+import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { createAwsFreshAdminRuntime } from './admin-fresh-env';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
@@ -49,7 +49,18 @@ const state = {
   deleteKey: vi.fn(async (input: { key: string }) => keys.delete(input.key)),
 };
 const allow = vi.fn(async () => ({ allowed: true, remaining: 9, resetAt: Date.now() / 1000 + 60 }));
-const audit: AuditRuntimePorts = { append: vi.fn(async () => undefined) };
+// The real PostgreSQL audit writer (its checks included) over a recorder of its INSERTs.
+const auditRows: { tenantId: string; action: string; payload: string }[] = [];
+const audit = createPostgresAuditRuntimePorts(
+  {
+    query: vi.fn(async (_sql: string, values: unknown[]) => {
+      const [tenantId, id, , action, payload] = values as [string, string, number, string, string];
+      auditRows.push({ tenantId, action, payload });
+      return { rows: [{ id }], rowCount: 1 } as never;
+    }),
+  },
+  ['default']
+);
 const assertStateReady = vi.fn(async () => undefined);
 
 const admin = createAwsFreshAdminRuntime({
@@ -232,9 +243,20 @@ describe('fresh environment: the console host alone, through the real entry poin
       200
     );
     expect((await send('/api/admin/me/session', { cookie })).status).toBe(401);
-    // Sign-out's events reach the platform tenant's durable audit writer.
-    expect(audit.append).toHaveBeenCalledWith(
-      expect.objectContaining({ tenantId: 'default', action: 'user.logout' })
+    // Sign-out's events pass the real audit writer's checks for the platform tenant; the
+    // session event names its session by digest, and no row holds the session cookie's value.
+    expect(auditRows.map((row) => [row.tenantId, row.action])).toEqual(
+      expect.arrayContaining([
+        ['default', 'user.logout'],
+        ['default', 'session.user.destroyed'],
+      ])
     );
+    const destroyed = auditRows.find((row) => row.action === 'session.user.destroyed');
+    const recorded = JSON.parse(destroyed?.payload ?? '{}') as Record<string, unknown>;
+    expect(recorded.resource).toBe('session');
+    expect(recorded.resourceId).toMatch(/^sid_[0-9a-f]{64}$/u);
+    const cookieValue = cookie?.split('=')[1] ?? '';
+    expect(cookieValue).not.toBe('');
+    for (const row of auditRows) expect(row.payload).not.toContain(cookieValue);
   }, 60_000);
 });

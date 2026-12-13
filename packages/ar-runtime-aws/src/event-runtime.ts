@@ -5,6 +5,7 @@ import {
   getGlobalHandlerRegistry,
   getGlobalHookRegistry,
 } from '@authrim/ar-lib-core/utils/event-dispatcher-factory';
+import { sessionDigest } from '@authrim/ar-lib-core/utils/audit-log-subject';
 
 function eventData(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -37,22 +38,39 @@ export function createAwsEventRuntimePorts(input: {
         throw new Error('aws_event_delivery_unsupported');
       }
       const data = eventData(payload.data);
+      const resource = payload.type.split('.')[0] ?? 'event';
+      // A session ID is the session cookie's value: a session event names its session by digest
+      // only (as the Cloudflare audit mirror does), and no raw ID goes into the entry.
+      const rawSessionId = data.sessionId;
+      const metadata = Object.fromEntries(
+        Object.entries(data).filter(
+          ([key]) => key.toLowerCase().replace(/[-_]/gu, '') !== 'sessionid'
+        )
+      );
+      let resourceId: string;
+      if (resource === 'session') {
+        if (typeof rawSessionId !== 'string' || rawSessionId === '') {
+          throw new Error('aws_event_session_reference_missing');
+        }
+        resourceId = await sessionDigest(rawSessionId);
+      } else {
+        resourceId =
+          (typeof data.clientId === 'string' && data.clientId) ||
+          (typeof data.userId === 'string' && data.userId) ||
+          'event';
+      }
       const eventId = `evt_${crypto.randomUUID().replace(/-/gu, '')}`;
       const timestamp = Date.now();
-      const resourceId =
-        (typeof data.clientId === 'string' && data.clientId) ||
-        (typeof data.userId === 'string' && data.userId) ||
-        'event';
       await input.audit.append({
         id: eventId,
         tenantId: payload.tenantId,
         userId: payload.metadata?.actor?.id ?? 'system',
         action: payload.type,
-        resource: payload.type.split('.')[0] ?? 'event',
+        resource,
         resourceId,
         ipAddress: 'system',
         userAgent: 'event-dispatcher',
-        metadata: JSON.stringify(data),
+        metadata: JSON.stringify(metadata),
         severity: 'info',
         createdAt: timestamp,
       });
