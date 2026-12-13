@@ -860,6 +860,7 @@ describe('handler fixture and master secret', () => {
     ['another host', { host: 'other.rds.amazonaws.com' }],
     ['another port', { port: 5433 }],
     ['another engine', { engine: 'mysql' }],
+    ['the Aurora MySQL engine', { engine: 'aurora-mysql' }],
     ['a numeric username', { username: 5 }],
     ['a missing username', { username: undefined }],
     ['a numeric password', { password: 5 }],
@@ -876,10 +877,13 @@ describe('handler fixture and master secret', () => {
     await fails({ action: 'initialize' }, 'read_master');
     expect(h.withLock).not.toHaveBeenCalled();
   });
-  it('accepts a master secret that states the matching host, port and engine', async () => {
-    ctx.master = { ...ctx.master, host: HOST, port: 5432, engine: 'postgres' };
-    await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
-  });
+  it.each(['postgres', 'aurora-postgresql'])(
+    'accepts a master secret that states the matching host, port and engine %s',
+    async (engine) => {
+      ctx.master = { ...ctx.master, host: HOST, port: 5432, engine };
+      await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
+    }
+  );
   it('reports a lock failure as connect_master', async () => {
     h.withLock.mockRejectedValue(new Error('aws_database_maintenance_busy private'));
     await fails({ action: 'initialize' }, 'connect_master');

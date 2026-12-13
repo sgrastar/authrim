@@ -562,7 +562,9 @@ export async function handler(event: unknown) {
     if (
       (master.host && master.host !== config.host) ||
       (master.port && master.port !== config.port) ||
-      (master.engine && master.engine !== 'postgres') ||
+      // RDS-managed secrets carry only username and password; a self-described engine must be
+      // PostgreSQL (an RDS instance or an Aurora PostgreSQL cluster).
+      (master.engine && !['postgres', 'aurora-postgresql'].includes(master.engine)) ||
       typeof master.username !== 'string' ||
       typeof master.password !== 'string'
     )
