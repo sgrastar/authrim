@@ -336,9 +336,10 @@ export function decodeCursor(
       if (
         decoded.v !== 2 ||
         typeof decoded.snapshotId !== 'string' ||
-        // A snapshot id, a composite pin (hot and cold snapshots plus the completed-day digest), or
-        // the R2 SQL composite pin (the completed-day digest alone).
-        !/^(\d{1,20}|r2sql\.[0-9a-z]{1,8}|c1\.(\d{1,20}|-)\.(\d{1,20}|-)\.[0-9a-z]{1,8})$/.test(
+        // A snapshot id, a composite pin (hot and cold snapshots plus the completed-day digest),
+        // the R2 SQL composite pin (the completed-day digest alone), or the marker of a store with
+        // no remote archive (LOG_ICEBERG_HOT_STORE_POSITION_MARKER: a position, no snapshot).
+        !/^(\d{1,20}|hot\.0|r2sql\.[0-9a-z]{1,8}|c1\.(\d{1,20}|-)\.(\d{1,20}|-)\.[0-9a-z]{1,8})$/.test(
           decoded.snapshotId
         )
       )
@@ -798,7 +799,11 @@ export function createLogReadAdapter(input: {
               break;
             }
             after = chunk.last;
-            size = Math.min(1000, size * 2);
+            // A chunk cut by bytes holds large rows: asking for twice as many would only gather
+            // more bytes than this adapter may hold, so ask for the rows still missing.
+            size = chunk.byteCut
+              ? Math.max(1, page.limit + 1 - found.length)
+              : Math.min(1000, size * 2);
           }
         } catch (error) {
           if (error instanceof LogIcebergSnapshotExpiredError)

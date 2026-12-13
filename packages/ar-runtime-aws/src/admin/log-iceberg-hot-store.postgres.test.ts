@@ -377,6 +377,39 @@ const env = {
     await adapter.batch((await prepareLogIcebergRowWrite(env, adapter, row)).statements);
   }
 
+  it('pages the records newest first by position, ids ordered by byte within one instant', async () => {
+    // Every record of this file shares one event time, so the id alone orders them. 'B' sorts
+    // before 'a' by byte and after it in most locales: the page order must be the byte order.
+    for (const id of ['page-a', 'page-B', 'page-c']) {
+      const prepared = await prepareLogIcebergRowWrite(env, adapter, input(id));
+      await adapter.batch(prepared.statements);
+    }
+    const store = new SqlLogIcebergRecordStore(adapter);
+    const scope = { tenantId: TENANT, tenantKey: TENANT_KEY, sourceDataset: DATASET };
+    const all = (await store.readTenant({ ...scope, now: Date.now() })).map(
+      (record) => record.event_id
+    );
+    const expected = [...all].sort((a, b) => (a < b ? 1 : a > b ? -1 : 0));
+    expect(expected.indexOf('page-c')).toBeLessThan(expected.indexOf('page-a'));
+    expect(expected.indexOf('page-a')).toBeLessThan(expected.indexOf('page-B'));
+    const got: string[] = [];
+    let after: { at: number; id: string } | undefined;
+    for (let guard = 0; guard < 50; guard++) {
+      const page = await store.readTenantNewestFirst({
+        ...scope,
+        now: Date.now(),
+        limit: 2,
+        ...(after ? { after } : {}),
+      });
+      expect(page.ordered).toBe(true);
+      got.push(...page.records.map((record) => record.event_id));
+      if (!page.hasMore) break;
+      expect(page.records).toHaveLength(2);
+      after = page.last;
+    }
+    expect(got).toEqual(expected);
+  });
+
   it('expires only records whose expiry passed by the database clock, keeping records without one', async () => {
     const past = Date.now() - 60_000;
     await write(input('expiry-past', past));
