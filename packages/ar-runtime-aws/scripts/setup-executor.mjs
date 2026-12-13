@@ -12,6 +12,11 @@ import {
   verifyExecutionPlan,
 } from './setup-execution-plan.mjs';
 import {
+  AURORA_ROLES_RECORD,
+  AURORA_ROLES_STACK,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
+import {
   canonicalSetupJson,
   lockSetupState,
   readSetupFile,
@@ -273,6 +278,14 @@ export async function executeAwsSetup(
     const browser = config.mode === 'browser-rehearsal';
     // A new environment: no fixture, nothing restored, the console host is its only public host.
     const fresh = config.mode === NEW_ENVIRONMENT_MODE;
+    // Aurora: the bootstrap stage also attaches the foundation role's Aurora rights (its own
+    // stack, recorded as AURORA_ROLES_RECORD), so the foundation never starts without them.
+    const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+    const stageComplete = (stage) =>
+      state.stages[stage]?.status === 'complete' &&
+      (stage !== 'bootstrap' ||
+        !aurora ||
+        state.stages[AURORA_ROLES_RECORD]?.status === 'complete');
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
     const publicHost = () => (fresh ? new URL(consoleOrigin()).hostname : config.issuer.host);
     const directory = `${resolve(statePath)}.assets`;
@@ -379,7 +392,20 @@ export async function executeAwsSetup(
       });
     }
     async function run(stage) {
-      if (stage === 'bootstrap') return stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
+      if (stage === 'bootstrap') {
+        const roles = await stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
+        if (!aurora || roles.status !== 'complete') return roles;
+        const auroraRoles = await stack(
+          AURORA_ROLES_RECORD,
+          AURORA_ROLES_STACK,
+          {
+            FoundationStackName: config.stacks.foundation.name,
+            FoundationCfnServiceRoleName: boot('FoundationCfnServiceRoleArn').split('/').at(-1),
+          },
+          'bootstrap'
+        );
+        return auroraRoles.status === 'complete' ? roles : auroraRoles;
+      }
       if (stage === 'foundation')
         return stack(
           stage,
@@ -710,7 +736,7 @@ export async function executeAwsSetup(
       fail('stage_unknown');
     }
     for (const stage of EXECUTION_STAGES.slice(0, EXECUTION_STAGES.indexOf(through) + 1)) {
-      if (state.stages[stage]?.status === 'complete') continue;
+      if (stageComplete(stage)) continue;
       state.currentStage = stage;
       state.status = 'inProgress';
       await save();

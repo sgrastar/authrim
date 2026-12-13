@@ -79,10 +79,12 @@ Parameters:
     Description: RDS PostgreSQL instance, or Aurora PostgreSQL cluster with one Serverless v2 writer.
   AuroraMinCapacity:
     Type: Number
-    Default: 0
+    Default: 0.5
     MinValue: 0
     MaxValue: 128
-    Description: Aurora Serverless v2 minimum ACUs in half steps; 0 auto-pauses an idle writer.
+    Description: >-
+      Aurora Serverless v2 minimum ACUs in half steps; 0 auto-pauses an idle writer, whose ~15 s
+      resume exceeds the 5 s / 10 s database connect timeouts.
   AuroraMaxCapacity:
     Type: Number
     Default: 2

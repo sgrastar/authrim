@@ -5,8 +5,22 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { parse } from 'yaml';
 import { createSetupConfiguration } from './setup-config.mjs';
-import { normalizeExecutionConfig } from './setup-execution-plan.mjs';
-import { AURORA_CAPACITY_DEFAULTS } from './setup-database-engine.mjs';
+import {
+  EXECUTION_TEMPLATES,
+  executionTemplates,
+  normalizeExecutionConfig,
+} from './setup-execution-plan.mjs';
+import {
+  AURORA_CAPACITY_DEFAULTS,
+  AURORA_COLD_RESUME_WARNING,
+  databaseEngineWarnings,
+} from './setup-database-engine.mjs';
+import { freshEnvironmentRunbook } from './setup-fresh-runbook.mjs';
+import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
+import { runExecutionCommand } from './setup-execute.mjs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const account = '123456789012';
 const region = 'ap-northeast-1';
@@ -61,7 +75,7 @@ const modes = {
 const configure = (input) => createSetupConfiguration(input, '/tmp/config-id/config.json');
 const foundation = (config) => config.stacks.foundation.parameters;
 
-test('aurora-postgresql is accepted in every mode and adds only the foundation engine parameters', () => {
+test('aurora-postgresql is accepted in every mode: foundation engine parameters and the Aurora roles stack', () => {
   for (const [mode, input] of Object.entries(modes)) {
     const postgres = configure(input());
     const aurora = configure({ ...input(), database: 'aurora-postgresql' });
@@ -71,12 +85,26 @@ test('aurora-postgresql is accepted in every mode and adds only the foundation e
       AuroraMinCapacity: String(AURORA_CAPACITY_DEFAULTS.minCapacity),
       AuroraMaxCapacity: String(AURORA_CAPACITY_DEFAULTS.maxCapacity),
     });
-    // Nothing else in the plan knows the engine.
-    const strip = (config) => ({
-      ...config,
-      stacks: { ...config.stacks, foundation: { ...config.stacks.foundation, parameters: {} } },
+    // The foundation role's Aurora rights: a create-only stack named after the bootstrap stack.
+    assert.deepEqual(aurora.stacks.auroraRoles, {
+      name: 'engine-test-bootstrap-aurora',
+      disposition: 'create',
     });
+    assert.equal(Object.hasOwn(postgres.stacks, 'auroraRoles'), false);
+    // Nothing else in the plan knows the engine.
+    const strip = (config) => {
+      const { auroraRoles: _roles, ...stacks } = config.stacks;
+      return {
+        ...config,
+        stacks: { ...stacks, foundation: { ...config.stacks.foundation, parameters: {} } },
+      };
+    };
     assert.deepEqual(strip(aurora), strip(postgres), mode);
+    assert.deepEqual(executionTemplates(postgres), EXECUTION_TEMPLATES);
+    assert.deepEqual(executionTemplates(aurora), {
+      ...EXECUTION_TEMPLATES,
+      auroraRoles: 'saml-idp-bootstrap-roles-aurora.yaml',
+    });
     assert.deepEqual(normalizeExecutionConfig(aurora), aurora, mode);
     // postgresql spells the engine by absence: its plan bytes are those from before the choice.
     assert.equal(Object.hasOwn(foundation(postgres), 'DatabaseEngine'), false);
@@ -92,12 +120,13 @@ test('Aurora capacity is optional, half-step ACUs, 0 to 128, max at least 1 and 
       p.AuroraMaxCapacity,
     ]),
     [
-      ['0', '2'],
+      ['0.5', '2'],
       ['0.5', '2'],
       ['1', '1'],
     ]
   );
   assert.equal(at({ minCapacity: 0, maxCapacity: 128 }).AuroraMaxCapacity, '128');
+  assert.equal(at({ minCapacity: 0 }).AuroraMinCapacity, '0');
   assert.equal(at({ minCapacity: 2.5, maxCapacity: 16.5 }).AuroraMinCapacity, '2.5');
   for (const aurora of [
     null,
@@ -122,6 +151,68 @@ test('Aurora capacity is optional, half-step ACUs, 0 to 128, max at least 1 and 
   assert.throws(() => configure({ ...rehearsal(), aurora: {} }), {
     code: 'aws_setup_configuration_input_invalid',
   });
+});
+
+test('the Aurora roles stack exists exactly with Aurora and only as a fresh create', () => {
+  const aurora = configure({ ...rehearsal(), database: 'aurora-postgresql' });
+  const postgres = configure(rehearsal());
+  for (const [config, change] of [
+    [aurora, (c) => delete c.stacks.auroraRoles],
+    [postgres, (c) => (c.stacks.auroraRoles = { name: 'engine-test-x', disposition: 'create' })],
+    [aurora, (c) => (c.stacks.auroraRoles.disposition = 'reuse')],
+    [aurora, (c) => (c.stacks.auroraRoles.name = c.stacks.bootstrap.name)],
+    [aurora, (c) => (c.stacks.auroraRoles.parameters = { FoundationStackName: 'other' })],
+  ]) {
+    const copy = structuredClone(config);
+    change(copy);
+    assert.throws(() => normalizeExecutionConfig(copy), { code: 'aws_setup_config_invalid' });
+  }
+});
+
+test('auto-pause at 0 ACUs is accepted with a plain cold-resume warning in plan and runbook', () => {
+  const at = (aurora, input = rehearsal) =>
+    configure({ ...input(), database: 'aurora-postgresql', aurora });
+  assert.deepEqual(databaseEngineWarnings(configure(rehearsal())), []);
+  assert.deepEqual(databaseEngineWarnings(at({})), []);
+  assert.deepEqual(databaseEngineWarnings(at({ minCapacity: 0 })), [AURORA_COLD_RESUME_WARNING]);
+  assert.match(AURORA_COLD_RESUME_WARNING, /15 seconds.*5 s.*10 s/su);
+  const runbook = (config) => {
+    const plan = { formatVersion: 2, config };
+    return freshEnvironmentRunbook({
+      plan,
+      planSha256: setupDigest(canonicalSetupJson(plan)),
+      paths: { plan: '/tmp/plan.json', state: '/tmp/state.json' },
+    });
+  };
+  assert.deepEqual(runbook(at({ minCapacity: 0 }, fresh)).warnings, [AURORA_COLD_RESUME_WARNING]);
+  for (const config of [configure(fresh()), at({}, fresh)])
+    assert.equal(Object.hasOwn(runbook(config), 'warnings'), false);
+});
+
+test('the configure command prints the cold-resume warning only for 0 ACUs', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'authrim-engine-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const run = async (name, input) => {
+    await writeFile(join(directory, `${name}.json`), JSON.stringify(input));
+    return runExecutionCommand([
+      'configure',
+      '--input',
+      join(directory, `${name}.json`),
+      '--out',
+      join(directory, `${name}-config.json`),
+    ]);
+  };
+  const paused = await run('paused', {
+    ...rehearsal(),
+    database: 'aurora-postgresql',
+    aurora: { minCapacity: 0 },
+  });
+  assert.deepEqual(paused.warnings, [AURORA_COLD_RESUME_WARNING]);
+  for (const [name, input] of [
+    ['postgres', rehearsal()],
+    ['aurora', { ...rehearsal(), database: 'aurora-postgresql' }],
+  ])
+    assert.equal(Object.hasOwn(await run(name, input), 'warnings'), false, name);
 });
 
 test('a hand-written plan cannot mix engines, misspell them or carry bad capacity', () => {
@@ -289,7 +380,7 @@ test('foundation template: the Aurora cluster is private, encrypted, TLS-only an
   const { AuroraMinCapacity: min, AuroraMaxCapacity: max } = template.Parameters;
   assert.deepEqual(
     [min.Default, min.MinValue, min.MaxValue, max.Default, max.MinValue, max.MaxValue],
-    [0, 0, 128, 2, 1, 128]
+    [0.5, 0, 128, 2, 1, 128]
   );
 });
 
@@ -321,4 +412,86 @@ test('foundation template: outputs keep their names and pick the chosen engine',
     if (output.Value?.['Fn::If']?.[0] === 'IsAurora') continue;
     assert.ok(!/"(?:Database|AuroraCluster|AuroraWriter)"/u.test(JSON.stringify(output)), name);
   }
+});
+
+const rolesBody = await readFile(
+  new URL('../deploy/saml-idp-bootstrap-roles-aurora.yaml', import.meta.url),
+  'utf8'
+);
+const roles = parse(rolesBody, { customTags });
+
+test('Aurora roles template: one retained managed policy on the foundation role, exact ARNs, both guards', () => {
+  assert.ok(Buffer.byteLength(rolesBody) <= 51_200);
+  assert.deepEqual(Object.keys(roles.Resources), ['FoundationAuroraPolicy']);
+  const resource = roles.Resources.FoundationAuroraPolicy;
+  assert.equal(resource.Type, 'AWS::IAM::ManagedPolicy');
+  assert.equal(resource.DeletionPolicy, 'Retain');
+  assert.equal(resource.UpdateReplacePolicy, 'Retain');
+  assert.deepEqual(resource.Properties.Roles, [{ Ref: 'FoundationCfnServiceRoleName' }]);
+  assert.equal(resource.Properties.Path, '/authrim-dr/cfn/');
+  assert.match(
+    'engine-test-bootstrap-foundation-cfn',
+    new RegExp(roles.Parameters.FoundationCfnServiceRoleName.AllowedPattern, 'u')
+  );
+  const arn = (suffix) => ({
+    'Fn::Sub': `arn:\${AWS::Partition}:rds:\${AWS::Region}:\${AWS::AccountId}:${suffix}`,
+  });
+  const statements = Object.fromEntries(
+    resource.Properties.PolicyDocument.Statement.map((s) => [s.Sid, s])
+  );
+  assert.deepEqual(Object.keys(statements), [
+    'ManageNamedFoundationAurora',
+    'CreateWithEngineDefaultGroups',
+    'DenyUnmanagedClusterMasterPasswordAtCreation',
+    'DenyDisablingClusterManagedMasterPassword',
+  ]);
+  const manage = statements.ManageNamedFoundationAurora;
+  assert.equal(manage.Effect, 'Allow');
+  assert.deepEqual(manage.Resource, [
+    arn('cluster:${FoundationStackName}-aurora'),
+    arn('db:${FoundationStackName}-aurora-1'),
+    arn('cluster-pg:${FoundationStackName}-*'),
+    arn('subgrp:${FoundationStackName}-db-subnets'),
+  ]);
+  for (const action of [
+    'rds:CreateDBCluster',
+    'rds:ModifyDBCluster',
+    'rds:DescribeDBClusters',
+    'rds:CreateDBClusterParameterGroup',
+    'rds:CreateDBInstance',
+    'rds:AddTagsToResource',
+  ])
+    assert.ok(manage.Action.includes(action), action);
+  assert.ok(manage.Action.every((action) => /^rds:[A-Za-z]+$/u.test(action)));
+  const defaults = statements.CreateWithEngineDefaultGroups;
+  assert.deepEqual(defaults.Action, ['rds:CreateDBCluster', 'rds:CreateDBInstance']);
+  assert.deepEqual(defaults.Resource, [
+    arn('og:default:aurora-postgresql-17'),
+    arn('pg:default.aurora-postgresql17'),
+  ]);
+  const cluster = arn('cluster:${FoundationStackName}-aurora');
+  assert.deepEqual(statements.DenyUnmanagedClusterMasterPasswordAtCreation, {
+    Sid: 'DenyUnmanagedClusterMasterPasswordAtCreation',
+    Effect: 'Deny',
+    Action: 'rds:CreateDBCluster',
+    Resource: cluster,
+    Condition: { BoolIfExists: { 'rds:ManageMasterUserPassword': 'false' } },
+  });
+  assert.deepEqual(statements.DenyDisablingClusterManagedMasterPassword, {
+    Sid: 'DenyDisablingClusterManagedMasterPassword',
+    Effect: 'Deny',
+    Action: 'rds:ModifyDBCluster',
+    Resource: cluster,
+    Condition: { Bool: { 'rds:ManageMasterUserPassword': 'false' } },
+  });
+  // The identifiers match the foundation template's Aurora resources.
+  assert.deepEqual(resources.AuroraCluster.Properties.DBClusterIdentifier, {
+    'Fn::Sub': '${AWS::StackName}-aurora',
+  });
+  assert.deepEqual(resources.AuroraWriter.Properties.DBInstanceIdentifier, {
+    'Fn::Sub': '${AWS::StackName}-aurora-1',
+  });
+  assert.deepEqual(resources.DatabaseSubnetGroup.Properties.DBSubnetGroupName, {
+    'Fn::Sub': '${AWS::StackName}-db-subnets',
+  });
 });

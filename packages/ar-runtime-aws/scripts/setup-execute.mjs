@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { createExecutionPlan } from './setup-execution-plan.mjs';
+import { databaseEngineWarnings } from './setup-database-engine.mjs';
 import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
 import { executeAwsSetup } from './setup-executor.mjs';
 import { adoptExecutionPlan } from './setup-plan-adoption.mjs';
@@ -55,7 +56,12 @@ export async function runExecutionCommand(args, root = process.cwd()) {
     } finally {
       await file.close();
     }
-    return { status: 'configured', configSha256: setupDigest(serialized) };
+    const warnings = databaseEngineWarnings(config);
+    return {
+      status: 'configured',
+      configSha256: setupDigest(serialized),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
   if (mode === 'adopt-plan') {
     if (allowed.some((key) => !options[key]))
@@ -94,6 +100,9 @@ export async function runExecutionCommand(args, root = process.cwd()) {
       target: config.target,
       backend: config.backend,
       role: config.role,
+      ...(databaseEngineWarnings(plan.config).length > 0
+        ? { warnings: databaseEngineWarnings(plan.config) }
+        : {}),
     };
   }
   if (mode === 'runbook') {

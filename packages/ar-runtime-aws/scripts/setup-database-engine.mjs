@@ -7,8 +7,22 @@ import { AwsSetupError } from './setup-aws-cli.mjs';
  */
 export const SETUP_DATABASE_ENGINES = Object.freeze(['postgresql', 'aurora-postgresql']);
 const UNSUPPORTED = ['aurora-dsql'];
-/** Cheapest test default: auto-pause at 0 ACUs (Aurora PostgreSQL 17.4+), at most 2 ACUs. */
-export const AURORA_CAPACITY_DEFAULTS = Object.freeze({ minCapacity: 0, maxCapacity: 2 });
+/**
+ * Test default: 0.5 ACU always on, at most 2 ACUs. 0 (auto-pause) is accepted explicitly, but a
+ * paused writer takes about 15 s to resume (30 s or more after a day), longer than the serving
+ * (5 s) and maintenance (10 s) connect timeouts, so the first request after a pause fails.
+ */
+export const AURORA_CAPACITY_DEFAULTS = Object.freeze({ minCapacity: 0.5, maxCapacity: 2 });
+/** The bootstrap-administrator stack that grants the foundation service role its Aurora rights. */
+export const AURORA_ROLES_STACK = 'auroraRoles';
+export const AURORA_ROLES_TEMPLATE = 'saml-idp-bootstrap-roles-aurora.yaml';
+/** Its record in the setup state: part of the bootstrap stage, which completes only after it. */
+export const AURORA_ROLES_RECORD = 'bootstrap-aurora';
+export const AURORA_COLD_RESUME_WARNING =
+  'aws_setup_aurora_auto_pause: AuroraMinCapacity is 0, so the Aurora writer pauses when idle. ' +
+  'Resuming takes about 15 seconds (30 seconds or more after a day paused), longer than the ' +
+  'serving (5 s) and maintenance (10 s) database connect timeouts: the first request after a ' +
+  'pause fails until the writer has resumed. Use a minimum of 0.5 ACU to avoid this.';
 // CloudFormation's ServerlessV2ScalingConfiguration reference caps MaxCapacity at 128.
 const MAX_ACU = 128;
 const AURORA_PARAMETERS = ['DatabaseEngine', 'AuroraMinCapacity', 'AuroraMaxCapacity'];
@@ -75,4 +89,17 @@ export function normalizeDatabaseEngineParameters(parameters = {}, invalid) {
   const max = number(parameters.AuroraMaxCapacity);
   capacityRange(min, max);
   return engine;
+}
+
+/** The foundation's engine as a plan states it ('postgresql' when unstated). */
+export function planDatabaseEngine(config) {
+  return config?.stacks?.foundation?.parameters?.DatabaseEngine ?? 'postgresql';
+}
+
+/** Plain-text warnings a plan or runbook prints for its engine choice (none for postgresql). */
+export function databaseEngineWarnings(config) {
+  return planDatabaseEngine(config) === 'aurora-postgresql' &&
+    config.stacks.foundation.parameters.AuroraMinCapacity === '0'
+    ? [AURORA_COLD_RESUME_WARNING]
+    : [];
 }

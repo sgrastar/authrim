@@ -20,6 +20,7 @@ import {
 } from './setup-execution-state.mjs';
 import {
   EXECUTION_TEMPLATES,
+  executionTemplates,
   normalizeExecutionConfig,
   verifyExecutionPlan,
 } from './setup-execution-plan.mjs';
@@ -768,7 +769,10 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       AuroraMinCapacity: '0',
       AuroraMaxCapacity: '2',
     };
-    if (engine) Object.assign(cfg.stacks.foundation.parameters, auroraParameters);
+    if (engine) {
+      Object.assign(cfg.stacks.foundation.parameters, auroraParameters);
+      cfg.stacks.auroraRoles = { name: 'example-auroraRoles', disposition: 'create' };
+    }
     if (authBackend !== 'legacy-postgresql') cfg.authState = { backend: authBackend };
     if (adminProfile) cfg.adminDatabase = { profile: adminProfile };
     const consoleOrigin =
@@ -783,7 +787,7 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     if (authBackend === 'dynamodb')
       cfg.stacks.foundation.parameters.DynamoDbGatewayPrefixListId = 'pl-87654321';
     const templates = {};
-    for (const [id, file] of Object.entries(EXECUTION_TEMPLATES)) {
+    for (const [id, file] of Object.entries(executionTemplates(cfg))) {
       const bytes = await readFile(join(root, 'packages/ar-runtime-aws/deploy', file));
       templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
     }
@@ -802,6 +806,9 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
         FoundationCfnServiceRoleArn: role('foundation'),
         WorkloadCfnServiceRoleArn: role('workload'),
         RuntimePermissionsBoundaryArn: role('boundary'),
+      },
+      auroraRoles: {
+        FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/example-auroraRoles`,
       },
       foundation: {
         ...(authBackend === 'dynamodb'
@@ -1134,7 +1141,10 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
       before
     );
     assert.equal(calls.filter((call) => call.action === 'invoke').length, 4);
-    assert.equal(calls.filter((call) => call.action === 'create-change-set').length, 7);
+    assert.equal(
+      calls.filter((call) => call.action === 'create-change-set').length,
+      engine ? 8 : 7
+    );
     assert.ok(!JSON.stringify(state).includes('fixture-secret'));
     const manifest = await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8');
     assert.equal(manifest, canonicalSetupJson(JSON.parse(manifest)));
@@ -1184,6 +1194,27 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     );
     for (const [key, value] of Object.entries(auroraParameters))
       assert.equal(foundationParameters[key], engine ? value : undefined, key);
+    // Aurora: the role's Aurora rights are deployed by the bootstrap identity, without a service
+    // role, inside the bootstrap stage and strictly before the foundation change set.
+    const created = calls
+      .filter((call) => call.action === 'create-change-set')
+      .map((call) => call.input.StackName);
+    assert.deepEqual(
+      created.slice(0, engine ? 3 : 2),
+      engine
+        ? ['example-bootstrap', 'example-auroraRoles', 'example-foundation']
+        : ['example-bootstrap', 'example-foundation']
+    );
+    assert.equal(Object.hasOwn(state.stages, 'bootstrap-aurora'), Boolean(engine));
+    if (engine) {
+      const policy = lookup('example-auroraRoles');
+      assert.equal(policy.RoleARN, undefined);
+      assert.deepEqual(
+        Object.fromEntries(policy.Parameters.map((x) => [x.ParameterKey, x.ParameterValue])),
+        { FoundationCfnServiceRoleName: 'foundation', FoundationStackName: 'example-foundation' }
+      );
+      assert.equal(state.stages['bootstrap-aurora'].status, 'complete');
+    }
     // The same outputs reach the maintenance job and the access stack, whatever the engine.
     const jobParameters = Object.fromEntries(
       lookup('example-database').Parameters.map((item) => [item.ParameterKey, item.ParameterValue])

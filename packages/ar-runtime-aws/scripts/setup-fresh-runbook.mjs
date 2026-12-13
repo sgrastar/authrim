@@ -11,6 +11,7 @@ import { AwsSetupError } from './setup-aws-cli.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
+import { databaseEngineWarnings } from './setup-database-engine.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
@@ -51,6 +52,9 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
   if (state !== undefined && state.planSha256 !== planSha256) fail('state_plan_mismatch');
   const adminApi = normalizeSetupAdminApi(config);
   const open = adminApi.profile === 'm0_setup';
+  // Plain text only (for example Aurora auto-pause vs the connect timeouts); none for most plans.
+  const warnings = databaseEngineWarnings(config);
+  const notes = warnings.length > 0 ? { warnings } : {};
   const output = (stage, key, placeholder) =>
     state?.stages?.[stage]?.status === 'complete' &&
     typeof state.stages[stage].outputs?.[key] === 'string'
@@ -104,6 +108,7 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       mode: config.mode,
       setupEnrolment: 'closed',
       consoleOrigin: adminApi.origin,
+      ...notes,
       steps,
     };
   steps.push(
@@ -157,6 +162,7 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
     mode: config.mode,
     setupEnrolment: 'open',
     consoleOrigin: adminApi.origin,
+    ...notes,
     steps,
   };
 }

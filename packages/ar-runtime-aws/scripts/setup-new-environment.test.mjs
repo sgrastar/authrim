@@ -13,7 +13,7 @@ import { createSetupConfiguration } from './setup-config.mjs';
 import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
 import {
   EXECUTION_STAGES,
-  EXECUTION_TEMPLATES,
+  executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
 import { executeAwsSetup } from './setup-executor.mjs';
@@ -288,7 +288,7 @@ async function runPipeline(t, input) {
   const directory = await temporary(t);
   const cfg = configure(input);
   const templates = {};
-  for (const [id, file] of Object.entries(EXECUTION_TEMPLATES)) {
+  for (const [id, file] of Object.entries(executionTemplates(cfg))) {
     const bytes = await readFile(join(root, 'packages/ar-runtime-aws/deploy', file));
     templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
   }
@@ -308,6 +308,9 @@ async function runPipeline(t, input) {
       RuntimePermissionsBoundaryArn: role('boundary'),
       DbBootstrapCfnServiceRoleArn: role('job'),
       DbBootstrapPermissionsBoundaryArn: role('job-boundary'),
+    },
+    'bootstrap-aurora': {
+      FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/fresh-aurora`,
     },
     foundation: {
       AssetsBucketName: 'fresh-assets',
@@ -494,7 +497,7 @@ async function runPipeline(t, input) {
 }
 
 test('new-environment on Aurora PostgreSQL: only the foundation stack learns the engine', async (t) => {
-  const { result, parameters } = await runPipeline(t, {
+  const { result, parameters, calls, statePath } = await runPipeline(t, {
     ...base(),
     database: 'aurora-postgresql',
     aurora: { minCapacity: 0.5, maxCapacity: 4 },
@@ -504,6 +507,19 @@ test('new-environment on Aurora PostgreSQL: only the foundation stack learns the
   assert.equal(foundation.DatabaseEngine, 'aurora-postgresql');
   assert.equal(foundation.AuroraMinCapacity, '0.5');
   assert.equal(foundation.AuroraMaxCapacity, '4');
+  // The foundation role's Aurora rights come first, in the bootstrap stage.
+  assert.deepEqual(
+    calls
+      .filter((call) => call.action === 'create-change-set')
+      .slice(0, 3)
+      .map((call) => call.input.StackName),
+    ['fresh-test-bootstrap', 'fresh-test-bootstrap-aurora', 'fresh-test']
+  );
+  assert.deepEqual(parameters('fresh-test-bootstrap-aurora'), {
+    FoundationCfnServiceRoleName: 'foundation',
+    FoundationStackName: 'fresh-test',
+  });
+  assert.equal((await readSetupJson(statePath)).stages['bootstrap-aurora'].status, 'complete');
   for (const name of ['fresh-test-bootstrap', 'fresh-test-db', 'fresh-test-workload'])
     assert.ok(!Object.keys(parameters(name)).some((key) => /Engine|Aurora/u.test(key)), name);
   assert.equal(parameters('fresh-test-db').DatabaseHost, `fresh.${region}.rds.amazonaws.com`);

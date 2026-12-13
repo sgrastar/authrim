@@ -13,7 +13,12 @@ import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
-import { normalizeDatabaseEngineParameters } from './setup-database-engine.mjs';
+import {
+  AURORA_ROLES_STACK,
+  AURORA_ROLES_TEMPLATE,
+  normalizeDatabaseEngineParameters,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -77,7 +82,15 @@ const PARAMETERS = {
   access: ['InputSecretName', 'SpSecretName'],
   database: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
+  [AURORA_ROLES_STACK]: [],
 };
+
+/** The templates a plan pins: the Aurora roles template only for an Aurora plan. */
+export function executionTemplates(config) {
+  return planDatabaseEngine(config) === 'aurora-postgresql'
+    ? { ...EXECUTION_TEMPLATES, [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE }
+    : EXECUTION_TEMPLATES;
+}
 
 /** Configuration contains locations and public parameters only. Credentials stay in AWS profiles/secrets. */
 export function normalizeExecutionConfig(input) {
@@ -143,7 +156,19 @@ export function normalizeExecutionConfig(input) {
     );
     if (name === 'operator' && !identity.principalArn.includes(':role/')) fail();
   }
-  keys(input.stacks, ['bootstrap', 'foundation', 'access', 'database', 'workload']);
+  keys(input.stacks, [
+    'bootstrap',
+    'foundation',
+    'access',
+    'database',
+    'workload',
+    AURORA_ROLES_STACK,
+  ]);
+  const aurora =
+    normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
+    'aurora-postgresql';
+  // The Aurora roles stack exists exactly when the foundation is Aurora.
+  if (!aurora && input.stacks[AURORA_ROLES_STACK] !== undefined) fail();
   // A new environment has no browser access stack (nothing to sign in to).
   if (fresh && input.stacks.access !== undefined) fail();
   const names = [];
@@ -153,6 +178,7 @@ export function normalizeExecutionConfig(input) {
     'database',
     'workload',
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
+    ...(aurora ? [AURORA_ROLES_STACK] : []),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -177,7 +203,6 @@ export function normalizeExecutionConfig(input) {
       text(value, /^[A-Za-z0-9/:_.,=+@-]{1,2048}$/u);
   }
   if (new Set(names).size !== names.length) fail();
-  normalizeDatabaseEngineParameters(input.stacks.foundation.parameters, fail);
   if (input.stacks.bootstrap.disposition === 'create') {
     const parameters = input.stacks.bootstrap.parameters;
     text(
@@ -318,7 +343,7 @@ export async function executionSourceDigest(root) {
 export async function createExecutionPlan(config, root, { rebuild = true } = {}) {
   config = normalizeExecutionConfig(config);
   const templates = {};
-  for (const [id, filename] of Object.entries(EXECUTION_TEMPLATES)) {
+  for (const [id, filename] of Object.entries(executionTemplates(config))) {
     const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', filename), {
       maxBytes: 51_200,
     });

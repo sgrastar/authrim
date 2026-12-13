@@ -18,7 +18,7 @@ const sha = (value) => setupDigest(canonicalSetupJson(value));
 const pairs = (values, key, value) =>
   Object.entries(values).map(([k, v]) => ({ [key]: k, [value]: v }));
 
-async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi } = {}) {
+async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, aurora } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'authrim-plan-adoption-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const previousStatePath = join(root, 'previous-state.json');
@@ -49,6 +49,14 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi }
     databasePrefix: 'authrim_dr_browser',
   };
   if (admin) config.adminDatabase = admin;
+  if (aurora) {
+    config.stacks.foundation.parameters = {
+      DatabaseEngine: 'aurora-postgresql',
+      AuroraMinCapacity: '0.5',
+      AuroraMaxCapacity: '2',
+    };
+    config.stacks.auroraRoles = { name: 'example-auroraRoles', disposition: 'create' };
+  }
   if (withUi) {
     // A plan that selects the destination UI: the upload writes it into the cloud fixture too.
     config.components = { loginUi: false, adminUi: false };
@@ -68,7 +76,15 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi }
     OperatorPrincipalMode: 'iam-user',
   };
   const templates = Object.fromEntries(
-    ['bootstrap', 'foundation', 'access', 'database', 'browser', 'workload'].map((kind) => [
+    [
+      'bootstrap',
+      'foundation',
+      'access',
+      'database',
+      'browser',
+      'workload',
+      ...(aurora ? ['auroraRoles'] : []),
+    ].map((kind) => [
       kind,
       { file: `${kind}.yaml`, sha256: setupDigest(`template-${kind}`), bytes: 20 },
     ])
@@ -115,11 +131,17 @@ async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi }
       },
     },
   };
+  if (aurora)
+    stages['bootstrap-aurora'] = {
+      outputs: { FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/example-auroraRoles` },
+      parameters: { FoundationStackName: 'example-foundation', FoundationCfnServiceRoleName: 'x' },
+    };
   stages['access-bind'] = structuredClone(stages.access);
   stages['access-bind'].outputs.BoundApiId = 'abcdefghij';
   const stackMap = new Map();
   for (const [stage, kind, template, role] of [
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
+    ...(aurora ? [['bootstrap-aurora', 'auroraRoles', 'auroraRoles', undefined]] : []),
     ['foundation', 'foundation', 'foundation', iam('foundation-cfn')],
     ['access-bind', 'access', 'access', undefined],
     ['endpoint', 'workload', 'browser', iam('browser-cfn')],
@@ -479,6 +501,29 @@ test('explicit adoption preserves old evidence and resumes initialize without re
   assert.equal(after.stages.initialize.status, 'complete');
   assert.equal(f.calls.filter((c) => c.action === 'invoke').length, 1);
   assert.deepEqual(await readFile(f.options.previousStatePath), before);
+});
+
+test('adoption of an Aurora plan reconciles the Aurora roles stack like the other stacks', async (t) => {
+  const f = await fixture(t, { aurora: true });
+  assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+  assert.ok(
+    f.calls.some(
+      (c) => c.action === 'describe-stacks' && c.input.StackName.includes('/example-auroraRoles/')
+    )
+  );
+  // A drifted Aurora roles stack is refused, as any other stack is.
+  const drifted = await fixture(t, { aurora: true });
+  drifted.stackMap.get(drifted.state.stages['bootstrap-aurora'].stackId).StackStatus =
+    'UPDATE_ROLLBACK_COMPLETE';
+  await assert.rejects(adoptExecutionPlan(drifted.options, drifted.dependencies), /stack_changed/u);
+  // Its record is required for an Aurora plan.
+  const missing = await fixture(t, { aurora: true });
+  delete missing.state.stages['bootstrap-aurora'];
+  await missing.save();
+  await assert.rejects(
+    adoptExecutionPlan(missing.options, missing.dependencies),
+    /state_unsupported/u
+  );
 });
 
 test('adoption accepts the destination UI the upload wrote into the cloud fixture', async (t) => {

@@ -1,7 +1,7 @@
 import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
-import { databaseEngineInputParameters } from './setup-database-engine.mjs';
+import { AURORA_ROLES_STACK, databaseEngineInputParameters } from './setup-database-engine.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -127,6 +127,10 @@ export function createSetupConfiguration(input, outputPath) {
       },
       ...(input.mode === 'browser-rehearsal'
         ? { access: { name: `${prefix}-access`, disposition: 'create' } }
+        : {}),
+      // Aurora only: the foundation service role's Aurora rights, before the foundation stage.
+      ...(engineParameters.DatabaseEngine === 'aurora-postgresql'
+        ? { [AURORA_ROLES_STACK]: { name: `${bootstrap}-aurora`, disposition: 'create' } }
         : {}),
       database: { name: `${prefix}-db`, disposition: 'create' },
       workload: { name: `${prefix}-workload`, disposition: 'create' },
