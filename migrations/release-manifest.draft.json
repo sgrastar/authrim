@@ -40,6 +40,10 @@
             {
               "path": "008_consolidate_core_schema.sql",
               "checksum": "223a38a9dd546d9875f7377f0383dc2277be2355f462b86ed2a9d5341fa1c8e2"
+            },
+            {
+              "path": "009_core_coordination_key_manager_state.sql",
+              "checksum": "e3ca9709717a69833e281badbda4484b8ee6767cb4aa46fd4995a0909b156715"
             }
           ]
         },
@@ -174,6 +178,10 @@
             {
               "path": "008_consolidate_core_schema.sql",
               "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
+            },
+            {
+              "path": "009_core_coordination_key_manager_state.sql",
+              "checksum": "380c9c2802b7d44ae35392e5bad05dc17e11850b1b4301148f38f54a65a48b46"
             }
           ]
         },
@@ -424,6 +432,10 @@
         {
           "path": "008_consolidate_core_schema.sql",
           "checksum": "223a38a9dd546d9875f7377f0383dc2277be2355f462b86ed2a9d5341fa1c8e2"
+        },
+        {
+          "path": "009_core_coordination_key_manager_state.sql",
+          "checksum": "e3ca9709717a69833e281badbda4484b8ee6767cb4aa46fd4995a0909b156715"
         }
       ]
     },
@@ -854,6 +866,10 @@
         {
           "path": "008_consolidate_core_schema.sql",
           "checksum": "f87371e6d0c1f6cd47a56e1b14b3efffc721f9456f80e7359a307ddf2b16b302"
+        },
+        {
+          "path": "009_core_coordination_key_manager_state.sql",
+          "checksum": "380c9c2802b7d44ae35392e5bad05dc17e11850b1b4301148f38f54a65a48b46"
         }
       ]
     },
