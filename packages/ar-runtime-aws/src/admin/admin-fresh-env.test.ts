@@ -35,6 +35,19 @@ function catalogue(held: Set<string>, type = 'postgres') {
       const values = params.slice(next, next + count) as string[];
       next += count;
       expect(part).toMatch(new RegExp(`current_user.* AS c${index}$`, 'u'));
+      // The role itself: a membership, a refused attribute, or the ownership of a listed table.
+      if (part.includes('pg_auth_members')) {
+        row[`c${index}`] = held.has('role|member');
+        continue;
+      }
+      if (part.includes('rolsuper')) {
+        row[`c${index}`] = held.has('role|attribute');
+        continue;
+      }
+      if (part.includes('relowner')) {
+        row[`c${index}`] = values.some((table) => held.has(`owner|${table}`));
+        continue;
+      }
       if (part.startsWith('EXISTS(')) {
         // Any UPDATE on the table (table-level, or a column outside the listed ones) held.
         const [table, ...rest] = values;
@@ -122,6 +135,28 @@ describe('the Admin role grant check of a writing fresh composition', () => {
     expect(sql).toContain('information_schema.columns');
     expect(params).toEqual(
       expect.arrayContaining(['public.log_iceberg_records', 'TRUNCATE', 'state', 'receipt_hmac'])
+    );
+  });
+
+  it.each([
+    ['is a member of another role (SET ROLE reaches it, INHERIT FALSE or not)', 'role|member'],
+    ['is superuser or holds CREATEROLE, CREATEDB, REPLICATION or BYPASSRLS', 'role|attribute'],
+    ['owns log_iceberg_records', 'owner|log_iceberg_records'],
+    ['owns admin_audit_log', 'owner|admin_audit_log'],
+    ['owns settings_documents', 'owner|settings_documents'],
+  ])('refuses a role that %s, in the same one query', async (_name, fact) => {
+    const held = SETTINGS_GRANTS();
+    held.add(fact);
+    const { adapter, queryOne } = catalogue(held);
+    await expect(assertAwsFreshAdminGrantsReady(adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_NOT_READY
+    );
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    const [sql, params] = queryOne.mock.calls[0] ?? [];
+    expect(sql).toContain('pg_auth_members');
+    expect(sql).toContain('rolbypassrls');
+    expect(params).toEqual(
+      expect.arrayContaining(['log_iceberg_records', 'admin_audit_log', 'settings_documents'])
     );
   });
 

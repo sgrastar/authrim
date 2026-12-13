@@ -355,6 +355,51 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     await expect(writing.admin.assertReady()).resolves.toBeUndefined();
   });
 
+  it('is not ready when the role is a member of another role, even with INHERIT FALSE', async () => {
+    // SET ROLE reaches the other role's privileges whatever INHERIT says.
+    const other = `${role}_other`;
+    await master.query(`CREATE ROLE "${other}" NOLOGIN`);
+    try {
+      await master.query(`GRANT "${other}" TO "${role}" WITH INHERIT FALSE`);
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await master.query(`REVOKE "${other}" FROM "${role}"`).catch(() => undefined);
+      await master.query(`DROP ROLE IF EXISTS "${other}"`);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it('is not ready when the role may create roles', async () => {
+    await master.query(`ALTER ROLE "${role}" CREATEROLE`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await master.query(`ALTER ROLE "${role}" NOCREATEROLE`);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it.each(['settings_documents', 'admin_audit_log', 'log_iceberg_records'])(
+    'is not ready when the role owns %s',
+    async (table) => {
+      const { rows } = await owner.query<{ owner: string }>(
+        "SELECT tableowner AS owner FROM pg_tables WHERE schemaname = 'public' AND tablename = $1",
+        [table]
+      );
+      const previous = rows[0]?.owner;
+      expect(previous).toBeDefined();
+      // The gated URL's user is a superuser (CI: postgres), which may hand a table to any role.
+      await owner.query(`ALTER TABLE ${table} OWNER TO "${role}"`);
+      try {
+        await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+      } finally {
+        await owner.query(`ALTER TABLE ${table} OWNER TO "${previous}"`);
+        for (const sql of adminRuntimeGrantStatements(role, 'settings')) await owner.query(sql);
+      }
+      await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+    }
+  );
+
   it('tells a first save refused by the document key from one refused by its audit row', async () => {
     const runtimeAdapter = adapters['postgresql://runtime@db/admin'];
     const scope = { type: 'tenant', id: 'default' } as const;

@@ -192,8 +192,15 @@ export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log']
  * record: no DELETE, no TRUNCATE, no table-level UPDATE, and no UPDATE of any column the manifest
  * does not list for the profile (a role granted more than initialise left is not ready either).
  * The columns are enumerated from `information_schema.columns` (the manifest lists tables, not
- * their columns), which shows the role every column of a table it may SELECT. One query of
- * PostgreSQL's catalogue functions on `current_user`, which an unprivileged role may call.
+ * their columns), which shows the role every column of a table it may SELECT.
+ *
+ * The role must also have no other way to reach more: it is a member of no role at all (`SET ROLE`
+ * reaches a granted role's privileges even with `INHERIT FALSE`, so `has_*_privilege` on the role
+ * itself would not show them; the bootstrap refuses any membership too), it owns neither audit
+ * table nor `settings_documents` (an owner can grant itself anything there), and it has none of
+ * the attributes the bootstrap refuses (superuser, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS).
+ * One query of PostgreSQL's catalogue functions and of `pg_roles`, `pg_auth_members` and
+ * `pg_class` on `current_user`, all of which an unprivileged role may read.
  * PostgreSQL only: any other engine is refused, never skipped (tests over another engine replace
  * this function through the runtime's `assertAdminGrantsReady` seam).
  */
@@ -246,6 +253,25 @@ export async function assertAwsFreshAdminGrantsReady(
       false
     );
   }
+  // No membership of any role: SET ROLE would reach its privileges, INHERIT FALSE or not.
+  add(
+    'EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user)',
+    [],
+    false
+  );
+  add(
+    'EXISTS(SELECT 1 FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls))',
+    [],
+    false
+  );
+  const owned = [...AWS_ADMIN_AUDIT_TABLES, 'settings_documents'];
+  add(
+    `EXISTS(SELECT 1 FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace JOIN pg_roles r ON r.oid = t.relowner WHERE n.nspname = 'public' AND r.rolname = current_user AND t.relname IN (${owned
+      .map(() => 'CAST(? AS TEXT)')
+      .join(', ')}))`,
+    owned,
+    false
+  );
   const row = await admin.queryOne<Record<string, unknown>>(`SELECT ${columns.join(', ')}`, params);
   if (!row || held.some((expected, index) => (row[`c${index}`] === true) !== expected))
     throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
