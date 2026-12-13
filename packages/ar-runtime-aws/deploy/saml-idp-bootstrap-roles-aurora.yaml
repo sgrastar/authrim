@@ -1,0 +1,91 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Aurora PostgreSQL permissions for the Authrim foundation CloudFormation service role; deployed
+  by the bootstrap administrator only when the foundation's DatabaseEngine is aurora-postgresql.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: One customer managed policy attached to the existing foundation service role.
+    must:
+      - Grant only the foundation's exact Aurora cluster, writer and cluster parameter groups.
+      - Keep both managed-master-password Deny guards; never allow an unmanaged master password.
+      - Retain the policy and its attachment while retained Aurora resources may still exist.
+      - A managed policy, not inline - the role's inline policies are near the 10,240-character quota.
+
+Parameters:
+  FoundationStackName:
+    Type: String
+    MaxLength: 28
+    AllowedPattern: '^[a-z][a-z0-9-]{0,27}$'
+    Description: Foundation stack name; the Aurora identifiers are derived from it.
+  FoundationCfnServiceRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,44}-foundation-cfn$'
+    Description: Name of the bootstrap stack's foundation CloudFormation service role.
+
+Resources:
+  FoundationAuroraPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the foundation service role build one Aurora cluster with one Serverless v2 writer.
+        must:
+          - Same resource scoping as the instance statement; no wildcard beyond the stack-name scheme.
+          - Engine-default option and parameter group ARNs are to be confirmed on a real deployment.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}'
+      Path: /authrim-dr/cfn/
+      Description: Aurora PostgreSQL lifecycle for the named foundation cluster only.
+      Roles:
+        - !Ref FoundationCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageNamedFoundationAurora
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [rds:CreateDBCluster, rds:DeleteDBCluster, rds:ModifyDBCluster,
+               rds:DescribeDBClusters, rds:CreateDBClusterParameterGroup,
+               rds:DeleteDBClusterParameterGroup, rds:ModifyDBClusterParameterGroup,
+               rds:DescribeDBClusterParameterGroups, rds:DescribeDBClusterParameters,
+               rds:CreateDBInstance, rds:DeleteDBInstance, rds:ModifyDBInstance,
+               rds:DescribeDBInstances, rds:AddTagsToResource, rds:RemoveTagsFromResource,
+               rds:ListTagsForResource]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${FoundationStackName}-aurora'
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:db:${FoundationStackName}-aurora-1'
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster-pg:${FoundationStackName}-*'
+              # CreateDBCluster also authorizes the subnet group it places the cluster in.
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:subgrp:${FoundationStackName}-db-subnets'
+          - Sid: CreateWithEngineDefaultGroups
+            Effect: Allow
+            Action: [rds:CreateDBCluster, rds:CreateDBInstance]
+            # To confirm on a real deployment: whether RDS authorizes these engine-default groups
+            # (og* is listed as required for CreateDBCluster) and under exactly these names.
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:og:default:aurora-postgresql-17'
+              - !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:pg:default.aurora-postgresql17'
+          - Sid: DenyUnmanagedClusterMasterPasswordAtCreation
+            Effect: Deny
+            Action: rds:CreateDBCluster
+            Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${FoundationStackName}-aurora'
+            Condition:
+              BoolIfExists:
+                rds:ManageMasterUserPassword: 'false'
+          - Sid: DenyDisablingClusterManagedMasterPassword
+            Effect: Deny
+            Action: rds:ModifyDBCluster
+            Resource: !Sub 'arn:${AWS::Partition}:rds:${AWS::Region}:${AWS::AccountId}:cluster:${FoundationStackName}-aurora'
+            Condition:
+              Bool:
+                rds:ManageMasterUserPassword: 'false'
+
+Outputs:
+  FoundationAuroraPolicyArn:
+    Description: Managed policy attached to the foundation service role.
+    Value: !Ref FoundationAuroraPolicy

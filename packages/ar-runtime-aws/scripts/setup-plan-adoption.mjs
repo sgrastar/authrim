@@ -9,6 +9,11 @@ import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
 import { executionAdminApi } from './setup-admin-api.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
+import {
+  AURORA_ROLES_RECORD,
+  AURORA_ROLES_STACK,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import {
   canonicalSetupJson,
@@ -124,9 +129,14 @@ export function validatePlanAdoption({
   )
     fail('state_unsupported');
   const stages = record(state.stages);
+  // An Aurora plan's bootstrap stage also recorded the foundation role's Aurora rights stack.
+  const completed = [
+    ...COMPLETED,
+    ...(planDatabaseEngine(plan.config) === 'aurora-postgresql' ? [AURORA_ROLES_RECORD] : []),
+  ];
   if (
-    Object.keys(stages).sort().join() !== [...COMPLETED, 'initialize'].sort().join() ||
-    COMPLETED.some((stage) => stages[stage]?.status !== 'complete') ||
+    Object.keys(stages).sort().join() !== [...completed, 'initialize'].sort().join() ||
+    completed.some((stage) => stages[stage]?.status !== 'complete') ||
     stages.initialize?.status !== 'failed' ||
     stages.initialize.action !== 'initialize' ||
     !HASH.test(stages.initialize.inputHash ?? '') ||
@@ -141,6 +151,9 @@ async function reconcileStacks({ aws, plan, state }) {
   const stages = state.stages;
   const definitions = [
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
+    ...(planDatabaseEngine(config) === 'aurora-postgresql'
+      ? [[AURORA_ROLES_RECORD, AURORA_ROLES_STACK, AURORA_ROLES_STACK, undefined]]
+      : []),
     [
       'foundation',
       'foundation',

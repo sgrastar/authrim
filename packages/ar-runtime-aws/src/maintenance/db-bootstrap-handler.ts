@@ -21,11 +21,18 @@ import {
   type AwsSamlDeploymentSecrets,
   type AwsS3ObjectPin,
 } from '../startup/deployment-config';
+import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import { loadActivatedAwsSamlTenant } from '../startup/load-activated-tenant';
 import { runSyntheticAwsAuthenticationRehearsal } from './authentication-rehearsal';
 import { prepareBrowserSp } from './prepare-browser-sp';
 import { readBrowserRehearsalSnapshot } from './browser-rehearsal-snapshot';
 import { readCommittedMaintenanceActivation } from './inspect-restore';
+import {
+  closeAdminSetup,
+  issueAdminSetup,
+  parseIssueAdminSetupInput,
+  type IssueAdminSetupInput,
+} from './admin-setup';
 import {
   countLegacyAuditSessionIds,
   repairLegacyAuditSessionIds,
@@ -53,6 +60,8 @@ import {
 } from './database';
 
 const HASH = /^[a-f0-9]{64}$/u;
+/** The serving side's AWS_FRESH_ENVIRONMENT_KIND (deployment-config.ts); a test keeps them equal. */
+export const MAINTENANCE_FRESH_ENVIRONMENT_KIND = 'fresh_environment';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const MAX_ASSET_BYTES = 256 * 1024 * 1024;
 export interface MaintenanceConfiguration {
@@ -73,9 +82,16 @@ export interface MaintenanceConfiguration {
   bucket: string;
   bucketOwner: string;
   assetPrefix: string;
-  fixtureKey: string;
-  fixtureVersionId: string;
-  fixtureSha256: string;
+  /**
+   * Set (from `AUTHRIM_AWS_DEPLOYMENT_KIND=fresh_environment`) for a brand-new environment with no
+   * restored backup: there is no fixture, the platform tenant `default` owns the runtime secret,
+   * the Admin database family is required, and only FRESH_ENVIRONMENT_ACTIONS run.
+   */
+  freshEnvironment?: true;
+  /** The pinned fixture; present exactly when `freshEnvironment` is not. */
+  fixtureKey?: string;
+  fixtureVersionId?: string;
+  fixtureSha256?: string;
 }
 interface MaintenanceFixture {
   formatVersion: 1;
@@ -109,6 +125,31 @@ export function parseMaintenanceConfiguration(
   environment: Readonly<Record<string, string | undefined>>
 ): MaintenanceConfiguration {
   const read = (key: string) => environment[`AUTHRIM_AWS_${key}`] || invalid();
+  // An explicit switch, never inferred from a missing fixture: absent is the restored kind (the
+  // original shape, unchanged); any other value is refused.
+  const kind = environment.AUTHRIM_AWS_DEPLOYMENT_KIND;
+  if (kind !== undefined && kind !== MAINTENANCE_FRESH_ENVIRONMENT_KIND) invalid();
+  const fresh = kind === MAINTENANCE_FRESH_ENVIRONMENT_KIND;
+  if (fresh) {
+    // A fresh environment has no fixture and no browser rehearsal, and exists for the console:
+    // the Admin database family (with its readers) is required. Every inconsistent combination
+    // is refused rather than ignored.
+    if (
+      environment.AUTHRIM_AWS_FIXTURE_KEY !== undefined ||
+      environment.AUTHRIM_AWS_FIXTURE_VERSION_ID !== undefined ||
+      environment.AUTHRIM_AWS_FIXTURE_SHA256 !== undefined ||
+      environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN !== undefined ||
+      environment.AUTHRIM_AWS_ADMIN_DATABASE !== 'enabled'
+    )
+      invalid();
+  }
+  const fixture = fresh
+    ? { freshEnvironment: true as const }
+    : {
+        fixtureKey: read('FIXTURE_KEY'),
+        fixtureVersionId: read('FIXTURE_VERSION_ID'),
+        fixtureSha256: read('FIXTURE_SHA256'),
+      };
   const value: MaintenanceConfiguration = {
     region: environment.AWS_REGION || invalid(),
     host: read('DB_HOST'),
@@ -132,9 +173,7 @@ export function parseMaintenanceConfiguration(
     bucket: read('ASSETS_BUCKET'),
     bucketOwner: read('BUCKET_OWNER'),
     assetPrefix: read('ASSET_PREFIX'),
-    fixtureKey: read('FIXTURE_KEY'),
-    fixtureVersionId: read('FIXTURE_VERSION_ID'),
-    fixtureSha256: read('FIXTURE_SHA256'),
+    ...fixture,
   };
   if (
     !/^[a-z]{2}-[a-z]+-\d$/u.test(value.region) ||
@@ -146,11 +185,12 @@ export function parseMaintenanceConfiguration(
     !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(value.bucket) ||
     !/^[a-zA-Z0-9][a-zA-Z0-9_./-]*\/$/u.test(value.assetPrefix) ||
     value.assetPrefix.includes('..') ||
-    !value.fixtureKey.startsWith(value.assetPrefix) ||
-    value.fixtureKey.includes('..') ||
-    !HASH.test(value.fixtureSha256) ||
-    !value.fixtureVersionId ||
-    value.fixtureVersionId === 'null' ||
+    (!fresh &&
+      (!value.fixtureKey?.startsWith(value.assetPrefix) ||
+        value.fixtureKey.includes('..') ||
+        !HASH.test(value.fixtureSha256 ?? '') ||
+        !value.fixtureVersionId ||
+        value.fixtureVersionId === 'null')) ||
     !/^[A-Za-z0-9-]{32,64}$/u.test(value.configSecretVersionId) ||
     environment.NODE_EXTRA_CA_CERTS !== '/var/task/certs/rds-ca.pem' ||
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_DATABASE) ||
@@ -176,50 +216,75 @@ export function parseMaintenanceConfiguration(
     invalid();
   return value;
 }
+const MAINTENANCE_ACTIONS = [
+  'initialize',
+  'restore',
+  'inspect-restore',
+  'verify',
+  'authenticate',
+  'prepare-browser-sp',
+  'inspect-audit-session-ids',
+  'repair-audit-session-ids',
+  'issue-admin-setup',
+  'close-admin-setup',
+] as const;
+export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
+/** Actions on the Admin database family; refused unless the environment opted into it. */
+const ADMIN_SETUP_ACTIONS: ReadonlySet<string> = new Set([
+  'issue-admin-setup',
+  'close-admin-setup',
+]);
+/**
+ * What a fresh environment (no fixture) may run: initialization, the first administrator's setup
+ * and the state-only audit repair. Restore, inspection, verification, authentication and browser
+ * SP preparation all read the fixture and are refused with a named error.
+ */
+const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
+  'initialize',
+  'issue-admin-setup',
+  'close-admin-setup',
+  'inspect-audit-session-ids',
+  'repair-audit-session-ids',
+]);
+/**
+ * A fresh environment's job input secret: the Flow HMAC and Lookup read keys, and the CloudFront
+ * origin-verify secret of its console host (the operator also gives that value to the console
+ * stack's NoEcho parameter). Nothing to decrypt, so no backup passphrase. Exact keys; anything
+ * else, a restored environment's input secret included, is refused.
+ */
+function freshEnvironmentSeed(raw: string): {
+  awsFlowRuntimeHmacSecret: string;
+  awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+  awsAdminIngressVerifySecret: string;
+} {
+  const value = JSON.parse(raw) as {
+    awsFlowRuntimeHmacSecret: string;
+    awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+    awsAdminIngressVerifySecret: string;
+  };
+  exactKeys(value, [
+    'awsFlowRuntimeHmacSecret',
+    'awsLookupReadKeys',
+    'awsAdminIngressVerifySecret',
+  ]);
+  return value;
+}
 export function parseMaintenanceAction(event: unknown): {
-  action:
-    | 'initialize'
-    | 'restore'
-    | 'inspect-restore'
-    | 'verify'
-    | 'authenticate'
-    | 'prepare-browser-sp'
-    | 'inspect-audit-session-ids'
-    | 'repair-audit-session-ids';
+  action: MaintenanceAction;
   evidence?: AwsRestoreActivationEvidence;
+  adminSetup?: IssueAdminSetupInput;
 } {
   if (!event || typeof event !== 'object' || Array.isArray(event)) invalid();
   const input = event as { action?: unknown; evidence?: AwsRestoreActivationEvidence };
-  if (
-    ![
-      'initialize',
-      'restore',
-      'inspect-restore',
-      'verify',
-      'authenticate',
-      'prepare-browser-sp',
-      'inspect-audit-session-ids',
-      'repair-audit-session-ids',
-    ].includes(String(input.action))
-  )
-    invalid();
-  const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(
-    String(input.action)
-  );
+  if (!(MAINTENANCE_ACTIONS as readonly string[]).includes(String(input.action))) invalid();
+  const action = input.action as MaintenanceAction;
+  if (action === 'issue-admin-setup') {
+    return { action, adminSetup: parseIssueAdminSetupInput(input) };
+  }
+  const requiresEvidence = ['verify', 'authenticate', 'prepare-browser-sp'].includes(action);
   exactKeys(input, requiresEvidence ? ['action', 'evidence'] : ['action']);
   if (requiresEvidence && (!input.evidence || typeof input.evidence !== 'object')) invalid();
-  return input as {
-    action:
-      | 'initialize'
-      | 'restore'
-      | 'inspect-restore'
-      | 'verify'
-      | 'authenticate'
-      | 'prepare-browser-sp'
-      | 'inspect-audit-session-ids'
-      | 'repair-audit-session-ids';
-    evidence?: AwsRestoreActivationEvidence;
-  };
+  return input as { action: MaintenanceAction; evidence?: AwsRestoreActivationEvidence };
 }
 
 async function assetBytes(
@@ -324,7 +389,9 @@ function databases(
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminCoreDatabaseUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl') ||
-    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret')
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret') ||
+    // The ingress secret exists exactly in a fresh environment's runtime secret.
+    Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -436,7 +503,19 @@ export async function handler(event: unknown) {
   try {
     const action = parseMaintenanceAction(event);
     const config = parseMaintenanceConfiguration(process.env);
+    if (config.freshEnvironment && !FRESH_ENVIRONMENT_ACTIONS.has(action.action)) {
+      stage = 'fresh_environment_action_refused';
+      invalid();
+    }
     if (action.action === 'prepare-browser-sp' && !config.browserSpSecretArn) invalid();
+    if (ADMIN_SETUP_ACTIONS.has(action.action) && !config.adminDatabase) invalid();
+    // A token is only redeemable while the runtime role holds the `setup` grant; refuse to issue
+    // one the configured profile could not consume. (The grant itself is what `initialize`
+    // applied last; this checks the stack's parameter, which `initialize` applies.)
+    if (action.action === 'issue-admin-setup' && config.adminDatabaseProfile !== 'setup') {
+      stage = 'issue-admin-setup';
+      throw new Error('aws_admin_setup_profile_not_setup');
+    }
     // Fail before any secret/database access if the reviewed CA file was omitted from the ZIP.
     if (!(await readFile('/var/task/certs/rds-ca.pem', 'utf8')).includes('BEGIN CERTIFICATE'))
       invalid();
@@ -454,19 +533,24 @@ export async function handler(event: unknown) {
         invalid();
       return response.SecretString;
     };
-    stage = 'read_fixture';
-    const fixture = parseFixture(
-      await assetBytes(
-        reader,
-        config,
-        {
-          key: config.fixtureKey,
-          versionId: config.fixtureVersionId,
-          sha256: config.fixtureSha256,
-        },
-        2 * 1024 * 1024
-      )
-    );
+    // A fresh environment has no fixture: its runtime secret belongs to the platform tenant.
+    let fixture: MaintenanceFixture | undefined;
+    if (!config.freshEnvironment) {
+      stage = 'read_fixture';
+      fixture = parseFixture(
+        await assetBytes(
+          reader,
+          config,
+          {
+            key: config.fixtureKey ?? invalid(),
+            versionId: config.fixtureVersionId ?? invalid(),
+            sha256: config.fixtureSha256 ?? invalid(),
+          },
+          2 * 1024 * 1024
+        )
+      );
+    }
+    const tenantId = fixture ? fixture.manifest.source.tenantId : PLATFORM_TENANT_ID;
     stage = 'read_master';
     const master = JSON.parse(await getSecret(config.masterSecretArn)) as {
       username: string;
@@ -478,7 +562,9 @@ export async function handler(event: unknown) {
     if (
       (master.host && master.host !== config.host) ||
       (master.port && master.port !== config.port) ||
-      (master.engine && master.engine !== 'postgres') ||
+      // RDS-managed secrets carry only username and password; a self-described engine must be
+      // PostgreSQL (an RDS instance or an Aurora PostgreSQL cluster).
+      (master.engine && !['postgres', 'aurora-postgresql'].includes(master.engine)) ||
       typeof master.username !== 'string' ||
       typeof master.password !== 'string'
     )
@@ -497,7 +583,7 @@ export async function handler(event: unknown) {
       try {
         runtime = parseAwsSamlDeploymentSecrets(
           await getSecret(config.runtimeSecretArn, config.initializationId),
-          fixture.manifest.source.tenantId
+          tenantId
         );
       } catch (error) {
         if (!(error instanceof ResourceNotFoundException) || action.action !== 'initialize')
@@ -522,18 +608,24 @@ export async function handler(event: unknown) {
             : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
-        const seed = JSON.parse(
-          await getSecret(config.configSecretArn, config.configSecretVersionId)
-        ) as {
-          backupPassphrase: string;
-          awsFlowRuntimeHmacSecret: string;
-          awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
-        };
+        const seedText = await getSecret(config.configSecretArn, config.configSecretVersionId);
         const password = () =>
           btoa(String.fromCharCode(...randomBytes(32)))
             .replaceAll('+', '-')
             .replaceAll('/', '_')
             .replaceAll('=', '');
+        const seed = config.freshEnvironment
+          ? {
+              ...freshEnvironmentSeed(seedText),
+              // The secret's shape requires a passphrase; a fresh environment never decrypts a
+              // backup with it. 256 random bits, never derived from another secret.
+              backupPassphrase: password(),
+            }
+          : (JSON.parse(seedText) as {
+              backupPassphrase: string;
+              awsFlowRuntimeHmacSecret: string;
+              awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+            });
         const urls = Object.fromEntries(
           maintenanceFamilies(config).map((family) => [
             family,
@@ -549,7 +641,7 @@ export async function handler(event: unknown) {
         runtime = parseAwsSamlDeploymentSecrets(
           JSON.stringify({
             formatVersion: 1,
-            tenantId: fixture.manifest.source.tenantId,
+            tenantId,
             backupPassphrase: seed.backupPassphrase,
             coreDatabaseUrl: urls.core,
             piiDatabaseUrl: urls.pii,
@@ -582,10 +674,13 @@ export async function handler(event: unknown) {
                   loggingCursorHmacSecret: password(),
                 }
               : {}),
+            ...('awsAdminIngressVerifySecret' in seed
+              ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }
+              : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,
           }),
-          fixture.manifest.source.tenantId
+          tenantId
         );
         stage = 'persist_credentials';
         const saved = await secrets.send(
@@ -621,6 +716,22 @@ export async function handler(event: unknown) {
           await stateDb.end();
         }
       }
+      if (action.action === 'issue-admin-setup' || action.action === 'close-admin-setup') {
+        stage = action.action;
+        // As the Admin database's owner: the runtime role cannot create users or assignments.
+        const owner = targets.admin;
+        if (!owner || !adminRuntime) invalid();
+        const adminDb = createMaintenanceSqlClient(owner.connectionString);
+        await adminDb.connect();
+        try {
+          await assertMaintenanceTls(adminDb);
+          if (action.action === 'close-admin-setup')
+            return await closeAdminSetup(adminDb, adminRuntime.user);
+          return await issueAdminSetup(adminDb, action.adminSetup ?? invalid());
+        } finally {
+          await adminDb.end();
+        }
+      }
       if (action.action === 'initialize') {
         stage = 'initialize_databases';
         const migrations = Object.fromEntries(
@@ -631,21 +742,35 @@ export async function handler(event: unknown) {
             ])
           )
         ) as MaintenanceMigrations;
+        let adminRuntimeProfile: AdminDatabaseProfile | undefined;
         const schema = await initializeMaintenanceDatabases({
           master: admin,
           initializationId: config.initializationId,
           databases: targets,
           migrations,
-          ...(adminRuntime ? { adminRuntime } : {}),
+          ...(adminRuntime
+            ? {
+                adminRuntime,
+                onAdminRuntimeProfile: (profile: AdminDatabaseProfile) => {
+                  adminRuntimeProfile = profile;
+                },
+              }
+            : {}),
           ...(adminReaders ? { adminReaders } : {}),
         });
+        // The profile actually granted (`read_only` instead of the configured `setup` once setup
+        // is closed), as an extra result field: the setup executor's initialize receipt copies
+        // only the fields it checks and ignores others, so its receipt is unchanged.
         return {
           status: 'initialized',
           initializationId: config.initializationId,
           runtimeSecretVersionId: config.initializationId,
           schema,
+          ...(adminRuntimeProfile !== undefined ? { adminRuntimeProfile } : {}),
         };
       }
+      // Everything below reads the fixture (FRESH_ENVIRONMENT_ACTIONS has returned above).
+      if (!fixture) invalid();
       stage = 'download_backup';
       directory = await mkdtemp(join(tmpdir(), 'authrim-maintenance-'));
       const partPaths: string[] = [];
@@ -808,6 +933,13 @@ export async function handler(event: unknown) {
     });
   } catch (error) {
     // Raw SDK/SQL messages may contain secret material; never log, wrap or return those errors.
+    if (
+      ADMIN_SETUP_ACTIONS.has(stage) &&
+      error instanceof Error &&
+      /^aws_admin_setup_[a-z_]{1,40}$/u.test(error.message)
+    ) {
+      throw new Error(`aws_database_maintenance_failed:${stage}:${error.message}`);
+    }
     if (
       stage === 'authenticate' &&
       error instanceof Error &&

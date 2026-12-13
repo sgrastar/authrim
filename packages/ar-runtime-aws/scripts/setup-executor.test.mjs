@@ -20,6 +20,7 @@ import {
 } from './setup-execution-state.mjs';
 import {
   EXECUTION_TEMPLATES,
+  executionTemplates,
   normalizeExecutionConfig,
   verifyExecutionPlan,
 } from './setup-execution-plan.mjs';
@@ -746,20 +747,32 @@ test('lost restore response resumes with inspection, never a second restore', as
   assert.equal(state.stages.restore.recoveredByInspection, true);
 });
 
-for (const [authBackend, adminProfile, adminConsole] of [
+for (const [authBackend, adminProfile, adminConsole, engine] of [
   ['legacy-postgresql'],
   ['postgresql'],
   ['dynamodb'],
   ['postgresql', 'read_only'],
   ['postgresql', 'read_write'],
+  ['postgresql', 'setup'],
   // console: the external admin console without the Admin API switch; api: with it.
   ['postgresql', 'read_only', 'console'],
   ['postgresql', 'read_only', 'api'],
   ['postgresql', 'read_only', 'conflict'],
+  // The engine is a foundation parameter only: everything downstream reads the same outputs.
+  ['postgresql', 'read_only', undefined, 'aurora-postgresql'],
 ])
-  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''}${adminConsole ? ` (${adminConsole} admin console)` : ''} resumes without duplicate writes`, async (t) => {
+  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''}${adminConsole ? ` (${adminConsole} admin console)` : ''}${engine ? ` on ${engine}` : ''} resumes without duplicate writes`, async (t) => {
     const directory = await temporary(t);
     const cfg = config(directory);
+    const auroraParameters = {
+      DatabaseEngine: 'aurora-postgresql',
+      AuroraMinCapacity: '0',
+      AuroraMaxCapacity: '2',
+    };
+    if (engine) {
+      Object.assign(cfg.stacks.foundation.parameters, auroraParameters);
+      cfg.stacks.auroraRoles = { name: 'example-auroraRoles', disposition: 'create' };
+    }
     if (authBackend !== 'legacy-postgresql') cfg.authState = { backend: authBackend };
     if (adminProfile) cfg.adminDatabase = { profile: adminProfile };
     const consoleOrigin =
@@ -774,7 +787,7 @@ for (const [authBackend, adminProfile, adminConsole] of [
     if (authBackend === 'dynamodb')
       cfg.stacks.foundation.parameters.DynamoDbGatewayPrefixListId = 'pl-87654321';
     const templates = {};
-    for (const [id, file] of Object.entries(EXECUTION_TEMPLATES)) {
+    for (const [id, file] of Object.entries(executionTemplates(cfg))) {
       const bytes = await readFile(join(root, 'packages/ar-runtime-aws/deploy', file));
       templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
     }
@@ -794,6 +807,9 @@ for (const [authBackend, adminProfile, adminConsole] of [
         WorkloadCfnServiceRoleArn: role('workload'),
         RuntimePermissionsBoundaryArn: role('boundary'),
       },
+      auroraRoles: {
+        FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/example-auroraRoles`,
+      },
       foundation: {
         ...(authBackend === 'dynamodb'
           ? {
@@ -805,8 +821,12 @@ for (const [authBackend, adminProfile, adminConsole] of [
         VpcId: 'vpc-123',
         PrivateSubnetIds: 'subnet-a,subnet-b',
         BootstrapSecurityGroupId: 'sg-123',
-        DatabaseEndpointAddress: `example.${region}.rds.amazonaws.com`,
-        DatabaseMasterSecretArn: secret('master'),
+        DatabaseEndpointAddress: engine
+          ? `example-aurora.cluster-abc123.${region}.rds.amazonaws.com`
+          : `example.${region}.rds.amazonaws.com`,
+        DatabaseMasterSecretArn: engine
+          ? `arn:aws:secretsmanager:${region}:${account}:secret:rds!cluster-1111-abcdef`
+          : secret('master'),
       },
       access: {
         BrowserCfnServiceRoleArn: role('browser'),
@@ -952,10 +972,10 @@ for (const [authBackend, adminProfile, adminConsole] of [
             BROWSER_SP_SECRET_ARN: 'BrowserSpSecretArn',
           }).map(([key, value]) => [`AUTHRIM_AWS_${key}`, p[value]])
         );
-        // The template sets these from the stack parameters; the profile only for read_write.
+        // The template sets these from the stack parameters; the profile only when not read_only.
         if (p.AdminDatabase === 'enabled') env.AUTHRIM_AWS_ADMIN_DATABASE = 'enabled';
-        if (p.AdminDatabase === 'enabled' && p.AdminDatabaseProfile === 'read_write')
-          env.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE = 'read_write';
+        if (p.AdminDatabase === 'enabled' && p.AdminDatabaseProfile !== 'read_only')
+          env.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE = p.AdminDatabaseProfile;
         env.AUTHRIM_AWS_RUNTIME_SECRET_ARN = secret('runtime');
         env.NODE_EXTRA_CA_CERTS = '/var/task/certs/rds-ca.pem';
         return okay({
@@ -1121,7 +1141,10 @@ for (const [authBackend, adminProfile, adminConsole] of [
       before
     );
     assert.equal(calls.filter((call) => call.action === 'invoke').length, 4);
-    assert.equal(calls.filter((call) => call.action === 'create-change-set').length, 7);
+    assert.equal(
+      calls.filter((call) => call.action === 'create-change-set').length,
+      engine ? 8 : 7
+    );
     assert.ok(!JSON.stringify(state).includes('fixture-secret'));
     const manifest = await readFile(`${statePath}.assets/runtime-manifest.json`, 'utf8');
     assert.equal(manifest, canonicalSetupJson(JSON.parse(manifest)));
@@ -1169,6 +1192,35 @@ for (const [authBackend, adminProfile, adminConsole] of [
       foundationParameters.DynamoDbGatewayPrefixListId,
       authBackend === 'dynamodb' ? 'pl-87654321' : undefined
     );
+    for (const [key, value] of Object.entries(auroraParameters))
+      assert.equal(foundationParameters[key], engine ? value : undefined, key);
+    // Aurora: the role's Aurora rights are deployed by the bootstrap identity, without a service
+    // role, inside the bootstrap stage and strictly before the foundation change set.
+    const created = calls
+      .filter((call) => call.action === 'create-change-set')
+      .map((call) => call.input.StackName);
+    assert.deepEqual(
+      created.slice(0, engine ? 3 : 2),
+      engine
+        ? ['example-bootstrap', 'example-auroraRoles', 'example-foundation']
+        : ['example-bootstrap', 'example-foundation']
+    );
+    assert.equal(Object.hasOwn(state.stages, 'bootstrap-aurora'), Boolean(engine));
+    if (engine) {
+      const policy = lookup('example-auroraRoles');
+      assert.equal(policy.RoleARN, undefined);
+      assert.deepEqual(
+        Object.fromEntries(policy.Parameters.map((x) => [x.ParameterKey, x.ParameterValue])),
+        { FoundationCfnServiceRoleName: 'foundation', FoundationStackName: 'example-foundation' }
+      );
+      assert.equal(state.stages['bootstrap-aurora'].status, 'complete');
+    }
+    // The same outputs reach the maintenance job and the access stack, whatever the engine.
+    const jobParameters = Object.fromEntries(
+      lookup('example-database').Parameters.map((item) => [item.ParameterKey, item.ParameterValue])
+    );
+    assert.equal(jobParameters.DatabaseHost, outputValues.foundation.DatabaseEndpointAddress);
+    assert.equal(jobParameters.MasterSecretArn, outputValues.foundation.DatabaseMasterSecretArn);
     for (const stackName of ['example-access', 'example-database', 'example-workload']) {
       const parameters = Object.fromEntries(
         lookup(stackName).Parameters.map((item) => [item.ParameterKey, item.ParameterValue])

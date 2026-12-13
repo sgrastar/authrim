@@ -66,6 +66,8 @@ const h = vi.hoisted(() => {
     withLock: vi.fn(),
     getSecret: vi.fn(),
     putSecret: vi.fn(),
+    issueSetup: vi.fn(),
+    closeSetup: vi.fn(),
   };
 });
 
@@ -100,6 +102,11 @@ vi.mock('./inspect-restore', () => ({ readCommittedMaintenanceActivation: h.insp
 vi.mock('../storage/repair-audit-session-ids', () => ({
   countLegacyAuditSessionIds: h.countAudit,
   repairLegacyAuditSessionIds: h.repairAudit,
+}));
+vi.mock('./admin-setup', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./admin-setup')>()),
+  issueAdminSetup: h.issueSetup,
+  closeAdminSetup: h.closeSetup,
 }));
 vi.mock('../ui/runtime-ui-config', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../ui/runtime-ui-config')>();
@@ -389,10 +396,38 @@ describe('parseMaintenanceAction', () => {
     'inspect-restore',
     'inspect-audit-session-ids',
     'repair-audit-session-ids',
+    'close-admin-setup',
   ])('accepts %s with no extra keys and refuses evidence', (action) => {
     expect(mod.parseMaintenanceAction({ action })).toStrictEqual({ action });
     expect(() => mod.parseMaintenanceAction({ action, evidence: {} })).toThrow(INVALID);
     expect(() => mod.parseMaintenanceAction({ action, extra: 1 })).toThrow(INVALID);
+  });
+  it('parses issue-admin-setup input and refuses anything else', () => {
+    expect(
+      mod.parseMaintenanceAction({
+        action: 'issue-admin-setup',
+        email: 'Admin@Example.com',
+        displayName: 'First',
+        ttlSeconds: 900,
+      })
+    ).toStrictEqual({
+      action: 'issue-admin-setup',
+      adminSetup: { email: 'admin@example.com', displayName: 'First', ttlSeconds: 900 },
+    });
+    expect(
+      mod.parseMaintenanceAction({ action: 'issue-admin-setup', email: 'a@b.example' })
+    ).toStrictEqual({
+      action: 'issue-admin-setup',
+      adminSetup: { email: 'a@b.example', ttlSeconds: 3600 },
+    });
+    for (const event of [
+      { action: 'issue-admin-setup' },
+      { action: 'issue-admin-setup', email: 'a@b.example', evidence: {} },
+      { action: 'issue-admin-setup', email: 'a@b.example', ttlSeconds: 60 },
+      { action: 'issue-admin-setup', email: 'not-an-email' },
+      { action: 'close-admin-setup', email: 'a@b.example' },
+    ])
+      expect(() => mod.parseMaintenanceAction(event)).toThrow(INVALID);
   });
   it.each(['verify', 'authenticate', 'prepare-browser-sp'])(
     'requires an evidence object for %s and nothing else',
@@ -623,6 +658,19 @@ async function setup(envOverrides: Record<string, string | undefined> = {}) {
     ARN: input.SecretId,
     VersionId: input.ClientRequestToken,
   }));
+  h.issueSetup.mockResolvedValue({
+    status: 'admin-setup-issued',
+    adminUserId: 'admin-1',
+    email: 'admin@example.com',
+    createdAdminUser: true,
+    token: 'SETUP-TOKEN-SECRET-VALUE-0000000000000000000',
+    expiresAt: 1_800_000_000_000,
+  });
+  h.closeSetup.mockResolvedValue({
+    status: 'admin-setup-closed',
+    runtimeProfile: 'read_only',
+    revokedTokens: 1,
+  });
   h.sender.send = async (command: any) =>
     command instanceof h.GetSecretValueCommand
       ? h.getSecret(command.input)
@@ -812,6 +860,7 @@ describe('handler fixture and master secret', () => {
     ['another host', { host: 'other.rds.amazonaws.com' }],
     ['another port', { port: 5433 }],
     ['another engine', { engine: 'mysql' }],
+    ['the Aurora MySQL engine', { engine: 'aurora-mysql' }],
     ['a numeric username', { username: 5 }],
     ['a missing username', { username: undefined }],
     ['a numeric password', { password: 5 }],
@@ -828,10 +877,13 @@ describe('handler fixture and master secret', () => {
     await fails({ action: 'initialize' }, 'read_master');
     expect(h.withLock).not.toHaveBeenCalled();
   });
-  it('accepts a master secret that states the matching host, port and engine', async () => {
-    ctx.master = { ...ctx.master, host: HOST, port: 5432, engine: 'postgres' };
-    await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
-  });
+  it.each(['postgres', 'aurora-postgresql'])(
+    'accepts a master secret that states the matching host, port and engine %s',
+    async (engine) => {
+      ctx.master = { ...ctx.master, host: HOST, port: 5432, engine };
+      await expect(run({ action: 'initialize' })).resolves.toMatchObject({ status: 'initialized' });
+    }
+  );
   it('reports a lock failure as connect_master', async () => {
     h.withLock.mockRejectedValue(new Error('aws_database_maintenance_busy private'));
     await fails({ action: 'initialize' }, 'connect_master');
@@ -1852,10 +1904,11 @@ describe('optional admin database family', () => {
     expect(profileOf('')).toBe('read_only');
     expect(profileOf('read_only')).toBe('read_only');
     expect(profileOf('read_write')).toBe('read_write');
+    expect(profileOf('setup')).toBe('setup');
     expect(mod.parseMaintenanceConfiguration(makeEnv())).not.toHaveProperty('adminDatabaseProfile');
     for (const value of ['READ_ONLY', 'read-write', 'write', 'owner'])
       expect(() => profileOf(value)).toThrow(INVALID_CONFIG);
-    for (const value of ['read_only', 'read_write'])
+    for (const value of ['read_only', 'read_write', 'setup'])
       expect(() =>
         mod.parseMaintenanceConfiguration(makeEnv({ AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: value }))
       ).toThrow(INVALID_CONFIG);
@@ -1877,6 +1930,21 @@ describe('optional admin database family', () => {
       },
       adminRuntime: runtimeRole(),
       adminReaders: readerRoles(),
+      onAdminRuntimeProfile: expect.any(Function),
+    });
+  });
+  it('reports the profile initialize actually granted as an extra result field', async () => {
+    await setup({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'setup' });
+    storeAdmin();
+    h.initDatabases.mockImplementationOnce(
+      async (input: { onAdminRuntimeProfile: (profile: string) => void }) => {
+        input.onAdminRuntimeProfile('read_only');
+        return [];
+      }
+    );
+    await expect(run({ action: 'initialize' })).resolves.toMatchObject({
+      status: 'initialized',
+      adminRuntimeProfile: 'read_only',
     });
   });
   it('passes the read_write profile through to the runtime role', async () => {
@@ -1886,6 +1954,146 @@ describe('optional admin database family', () => {
     expect(h.initDatabases).toHaveBeenCalledWith(
       expect.objectContaining({ adminRuntime: runtimeRole('read_write') })
     );
+  });
+  it('passes the setup profile through to the runtime role', async () => {
+    await setup({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'setup' });
+    storeAdmin();
+    await run({ action: 'initialize' });
+    expect(h.initDatabases).toHaveBeenCalledWith(
+      expect.objectContaining({ adminRuntime: runtimeRole('setup') })
+    );
+  });
+  describe('admin setup actions', () => {
+    const adminDb = () => ({
+      connect: vi.fn(async () => undefined),
+      end: vi.fn(async () => undefined),
+      query: vi.fn(),
+    });
+    const issue = { action: 'issue-admin-setup', email: 'Admin@Example.com', ttlSeconds: 900 };
+    const setupOptIn = { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'setup' };
+    it.each([
+      ['read_only (default)', optIn],
+      ['read_only', { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_only' }],
+      ['read_write', { ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write' }],
+    ])(
+      'refuses to issue a token under the %s profile before any secret or database access',
+      async (_label, environment) => {
+        await setup(environment);
+        storeAdmin();
+        const error = await run(issue).then(
+          () => undefined,
+          (e: unknown) => e as Error
+        );
+        expect(error?.message).toBe(
+          `${PUBLIC('issue-admin-setup')}:aws_admin_setup_profile_not_setup`
+        );
+        expect(h.withLock).not.toHaveBeenCalled();
+        expect(h.createSql).not.toHaveBeenCalled();
+        expect(h.issueSetup).not.toHaveBeenCalled();
+      }
+    );
+    it('closes setup under any profile (it re-applies read_only itself)', async () => {
+      await setup(optIn);
+      storeAdmin();
+      h.createSql.mockReturnValue(adminDb());
+      await run({ action: 'close-admin-setup' });
+      expect(h.closeSetup).toHaveBeenCalledOnce();
+    });
+    it.each([issue, { action: 'close-admin-setup' }])(
+      'refuses %j without the Admin database opt-in before any secret or database access',
+      async (event) => {
+        await setup();
+        await fails(event, 'validate');
+        expect(h.withLock).not.toHaveBeenCalled();
+        expect(h.issueSetup).not.toHaveBeenCalled();
+        expect(h.closeSetup).not.toHaveBeenCalled();
+      }
+    );
+    it('issues through a verified-TLS owner connection under the lock and closes it', async () => {
+      await setup(setupOptIn);
+      storeAdmin();
+      const db = adminDb();
+      h.createSql.mockReturnValue(db);
+      const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((name) =>
+        vi.spyOn(console, name).mockImplementation(() => undefined)
+      );
+      const writes = [
+        vi.spyOn(process.stdout, 'write').mockImplementation(() => true),
+        vi.spyOn(process.stderr, 'write').mockImplementation(() => true),
+      ];
+      try {
+        const result = await run(issue);
+        expect(result).toStrictEqual(await h.issueSetup.mock.results[0].value);
+        for (const spy of [...logs, ...writes]) expect(spy).not.toHaveBeenCalled();
+      } finally {
+        for (const spy of [...logs, ...writes]) spy.mockRestore();
+      }
+      expect(h.withLock).toHaveBeenCalledOnce();
+      expect(h.createSql).toHaveBeenCalledWith(adminUrl());
+      expect(h.assertTls).toHaveBeenCalledWith(db);
+      expect(h.issueSetup).toHaveBeenCalledWith(db, {
+        email: 'admin@example.com',
+        ttlSeconds: 900,
+      });
+      expect(db.end).toHaveBeenCalledOnce();
+      expect(h.initDatabases).not.toHaveBeenCalled();
+      expect(h.mkdtemp).not.toHaveBeenCalled();
+    });
+    it('closes with the runtime role name through the owner connection', async () => {
+      await setup(optIn);
+      storeAdmin();
+      const db = adminDb();
+      h.createSql.mockReturnValue(db);
+      await expect(run({ action: 'close-admin-setup' })).resolves.toStrictEqual({
+        status: 'admin-setup-closed',
+        runtimeProfile: 'read_only',
+        revokedTokens: 1,
+      });
+      expect(h.closeSetup).toHaveBeenCalledWith(db, 'authrim_dr_rehearsal_admin_runtime');
+      expect(db.end).toHaveBeenCalledOnce();
+    });
+    it.each([
+      ['issue-admin-setup', issue, h.issueSetup, 'aws_admin_setup_closed'],
+      [
+        'close-admin-setup',
+        { action: 'close-admin-setup' },
+        h.closeSetup,
+        'aws_admin_setup_not_enrolled',
+      ],
+    ] as const)('names a %s refusal and closes the connection', async (stage, event, fn, code) => {
+      await setup(setupOptIn);
+      storeAdmin();
+      const db = adminDb();
+      h.createSql.mockReturnValue(db);
+      fn.mockRejectedValueOnce(new Error(code));
+      const error = await run(event).then(
+        () => undefined,
+        (e: unknown) => e as Error
+      );
+      expect(error?.message).toBe(`${PUBLIC(stage)}:${code}`);
+      expect(db.end).toHaveBeenCalledOnce();
+    });
+    it.each([
+      ['a raw SQL error', new Error('duplicate key value violates "admin_users" (admin@x)')],
+      ['a non-error', 'boom'],
+      ['an unnamed admin setup message', new Error('aws_admin_setup_Closed')],
+    ])('hides %s behind the stage name', async (_label, failure) => {
+      await setup(setupOptIn);
+      storeAdmin();
+      h.createSql.mockReturnValue(adminDb());
+      h.issueSetup.mockRejectedValueOnce(failure);
+      await fails(issue, 'issue-admin-setup');
+    });
+    it('reports a failed TLS check in the action stage without running the action', async () => {
+      await setup(optIn);
+      storeAdmin();
+      const db = adminDb();
+      h.createSql.mockReturnValue(db);
+      h.assertTls.mockRejectedValueOnce(new Error('aws_database_tls_required'));
+      await fails({ action: 'close-admin-setup' }, 'close-admin-setup');
+      expect(h.closeSetup).not.toHaveBeenCalled();
+      expect(db.end).toHaveBeenCalledOnce();
+    });
   });
   it('does not pass admin targets to the three-family row counts', async () => {
     await setup(optIn);

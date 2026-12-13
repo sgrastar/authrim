@@ -4,6 +4,8 @@ import type { Env } from '../../types/env';
 import {
   ADMIN_API_READ_ONLY_ALLOWED_WRITES,
   ADMIN_API_READ_ONLY_REFUSED_READS,
+  ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES,
+  isReadOnlySetupEnrolmentEnabled,
   adminApiReadOnlyMiddleware,
   isAllowedOnReadOnlyAdminApi,
   resolveAdminApiMode,
@@ -235,6 +237,155 @@ describe('adminApiReadOnlyMiddleware', () => {
     const fixedOpen = app({ mode: 'read_write' });
     expect(
       (await fixedOpen.instance.request('/api/admin/settings', { method: 'PUT' }, READ_ONLY)).status
+    ).toBe(200);
+  });
+});
+
+describe('setup enrolment on a read-only deployment', () => {
+  const SETUP_ROUTES = [
+    '/api/admin/setup-token/verify',
+    '/api/admin/setup-token/passkey/options',
+    '/api/admin/setup-token/passkey/complete',
+  ];
+  const ENROLMENT = {
+    ADMIN_API_MODE: 'read_only',
+    ADMIN_API_READ_ONLY_SETUP_ENROLMENT: 'enabled',
+  } as Env;
+
+  it('lists exactly the three setup-token enrolment requests', () => {
+    expect([...ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES].sort()).toEqual(
+      SETUP_ROUTES.map((path) => `POST ${path}`).sort()
+    );
+  });
+
+  it.each([undefined, '', 'Enabled', 'ENABLED', ' enabled', 'enabled ', 'true', '1', 'on', 'yes'])(
+    'is off unless the setting is exactly "enabled" (%j)',
+    (value) => {
+      expect(isReadOnlySetupEnrolmentEnabled({ ADMIN_API_READ_ONLY_SETUP_ENROLMENT: value })).toBe(
+        false
+      );
+    }
+  );
+
+  it('is off when the setting is not a string', () => {
+    for (const value of [true, 1, null, { toString: () => 'enabled' }]) {
+      expect(
+        isReadOnlySetupEnrolmentEnabled({
+          ADMIN_API_READ_ONLY_SETUP_ENROLMENT: value as unknown as string,
+        })
+      ).toBe(false);
+    }
+  });
+
+  it.each(SETUP_ROUTES)('refuses POST %s by default', async (path) => {
+    const { instance, reached } = app();
+    for (const env of [
+      READ_ONLY,
+      { ...READ_ONLY, ADMIN_API_READ_ONLY_SETUP_ENROLMENT: 'Enabled' },
+      { ...READ_ONLY, ADMIN_API_READ_ONLY_SETUP_ENROLMENT: 'true' },
+    ]) {
+      expect((await instance.request(path, { method: 'POST' }, env)).status).toBe(403);
+    }
+    expect(reached).not.toHaveBeenCalled();
+  });
+
+  it.each(SETUP_ROUTES)('takes POST %s when enabled', async (path) => {
+    const { instance, reached } = app();
+    expect((await instance.request(path, { method: 'POST' }, ENROLMENT)).status).toBe(200);
+    expect(reached).toHaveBeenCalledWith('POST', path);
+  });
+
+  it('still refuses issuing a token and every other change when enabled', async () => {
+    const { instance, reached } = app();
+    for (const [method, path] of [
+      ['POST', '/api/admin/setup-token/generate'],
+      ['POST', '/api/admin/setup-token'],
+      ['POST', '/api/admin/setup-token/passkey'],
+      ['POST', '/api/admin/setup-token/passkey/register'],
+      ['POST', '/api/admin/invitations/redeem'],
+      ['POST', '/api/admin/users'],
+      ['PUT', '/api/admin/settings'],
+      ['DELETE', '/api/admin/sessions/s1'],
+      ['POST', '/api/admin/auth/wallet-login/start'],
+      ...SETUP_ROUTES.flatMap((path) => [
+        ['PUT', path],
+        ['PATCH', path],
+        ['DELETE', path],
+      ]),
+    ]) {
+      expect((await instance.request(path, { method }, ENROLMENT)).status).toBe(403);
+    }
+    expect(reached).not.toHaveBeenCalled();
+  });
+
+  it('refuses near spellings of the setup routes when enabled', async () => {
+    const { instance, reached } = app();
+    for (const path of SETUP_ROUTES) {
+      for (const near of [
+        `${path}/`,
+        `${path}/x`,
+        `${path}%2F`,
+        `${path}%2Fx`,
+        `${path}%00`,
+        path.toUpperCase(),
+        path.replace('setup-token', 'Setup-Token'),
+        `/x${path}`,
+        path.replace('/api/admin/', '/api/admin//'),
+      ]) {
+        expect(isAllowedOnReadOnlyAdminApi('POST', near, { setupEnrolment: true })).toBe(false);
+        // `/x…` is outside the mounted prefix (404); every other spelling is refused by the gate.
+        expect([403, 404]).toContain(
+          (await instance.request(near, { method: 'POST' }, ENROLMENT)).status
+        );
+      }
+    }
+    expect(reached).not.toHaveBeenCalled();
+  });
+
+  it('decides on the routed path: a raw encoded spelling is not matched as a string', () => {
+    // The gate compares `c.req.path`, which the router has already decoded; the raw text of an
+    // encoded URL never matches by itself.
+    expect(
+      isAllowedOnReadOnlyAdminApi('POST', '/api/admin/setup-token/%76erify', {
+        setupEnrolment: true,
+      })
+    ).toBe(false);
+  });
+
+  it('does not widen the standing list', () => {
+    expect(ADMIN_API_READ_ONLY_ALLOWED_WRITES.size).toBe(3);
+    for (const entry of ADMIN_API_READ_ONLY_SETUP_ENROLMENT_WRITES) {
+      expect(ADMIN_API_READ_ONLY_ALLOWED_WRITES.has(entry)).toBe(false);
+      const [method, path] = entry.split(' ');
+      expect(isAllowedOnReadOnlyAdminApi(method, path)).toBe(false);
+      expect(isAllowedOnReadOnlyAdminApi(method, path, { setupEnrolment: false })).toBe(false);
+    }
+  });
+
+  it('applies under a mode fixed in code too, and changes nothing on a read-write deployment', async () => {
+    const fixed = app({ mode: 'read_only' });
+    const enabledOnly = { ADMIN_API_READ_ONLY_SETUP_ENROLMENT: 'enabled' } as Env;
+    expect(
+      (await fixed.instance.request(SETUP_ROUTES[0], { method: 'POST' }, enabledOnly)).status
+    ).toBe(200);
+    expect(
+      (
+        await fixed.instance.request(
+          '/api/admin/setup-token/generate',
+          { method: 'POST' },
+          enabledOnly
+        )
+      ).status
+    ).toBe(403);
+    const open = app();
+    expect(
+      (
+        await open.instance.request(
+          '/api/admin/setup-token/generate',
+          { method: 'POST' },
+          enabledOnly
+        )
+      ).status
     ).toBe(200);
   });
 });

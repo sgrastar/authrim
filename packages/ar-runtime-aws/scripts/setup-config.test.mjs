@@ -186,6 +186,7 @@ test('Admin database selection is optional, defaults to read_only and leaves abs
     [{}, 'read_only'],
     [{ profile: 'read_only' }, 'read_only'],
     [{ profile: 'read_write' }, 'read_write'],
+    [{ profile: 'setup' }, 'setup'],
   ]) {
     const config = createSetupConfiguration({ ...input(), adminDatabase }, '/tmp/config.json');
     assert.deepEqual(config.adminDatabase, { profile });
@@ -201,12 +202,12 @@ test('Admin database selection is optional, defaults to read_only and leaves abs
     });
     assert.deepEqual(
       adminDatabaseEnvironment(config),
-      profile === 'read_write'
-        ? {
+      profile === 'read_only'
+        ? { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' }
+        : {
             AUTHRIM_AWS_ADMIN_DATABASE: 'enabled',
-            AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write',
+            AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: profile,
           }
-        : { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' }
     );
   }
   assert.deepEqual(adminDatabaseStackParameters(absent), {});
@@ -223,6 +224,7 @@ test('Admin database selection refuses unknown keys and values by name', () => {
     { profile: undefined },
     { profile: null },
     { profile: 'READ_ONLY' },
+    { profile: 'SETUP' },
     { profile: 'read_only', extra: 1 },
     { enabled: true },
   ]) {

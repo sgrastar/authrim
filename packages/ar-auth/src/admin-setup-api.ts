@@ -424,34 +424,31 @@ adminSetupApiApp.post('/api/admin/setup-token/passkey/complete', async (c) => {
       (t): t is AuthenticatorTransport => validTransports.includes(t as AuthenticatorTransport)
     );
 
-    // Store the passkey
-    const adminPasskeyRepo = new AdminPasskeyRepository(adminAdapter);
-    await adminPasskeyRepo.createPasskey({
-      admin_user_id: userId,
-      credential_id: credentialIdB64,
-      public_key: publicKeyB64,
-      counter,
-      transports,
-      aaguid: verification.registrationInfo.aaguid || undefined,
-      device_name: 'Admin UI Setup Passkey',
-    });
-
-    // Mark token as used
+    // Store the passkey, consume the token and complete the admin in one atomic batch, the token
+    // claim keyed on this request's own credential row: of two concurrent completions for one
+    // token only one enrols a credential, and a refused one leaves the token pending.
     const now = Date.now();
     const clientIp = c.req.header('cf-connecting-ip') || c.req.header('x-forwarded-for') || null;
-    await adminAdapter.execute(
-      'UPDATE admin_setup_tokens SET status = ?, used_at = ?, used_ip = ? WHERE id = ?',
-      ['used', now, clientIp, token]
-    );
-
-    // Mark passkey setup as completed
-    await adminAdapter.execute(
-      'UPDATE admin_users SET passkey_setup_completed = 1, updated_at = ? WHERE id = ?',
-      [now, userId]
+    const adminPasskeyRepo = new AdminPasskeyRepository(adminAdapter);
+    const created = await adminPasskeyRepo.createFirstPasskeyConsumingSetupToken(
+      {
+        admin_user_id: userId,
+        credential_id: credentialIdB64,
+        public_key: publicKeyB64,
+        counter,
+        transports,
+        aaguid: verification.registrationInfo.aaguid || undefined,
+        device_name: 'Admin UI Setup Passkey',
+      },
+      { id: token, usedAt: now, usedIp: clientIp }
     );
 
     // Clean up challenge
     await requireAdminWebAuthnChallengeStore(c.env).delete('admin_setup', challenge_id);
+
+    if (!created) {
+      return c.json({ error: 'invalid_token', error_description: 'Invalid or expired token' }, 401);
+    }
 
     // Get updated user info
     const adminUserRepo = new AdminUserRepository(adminAdapter);

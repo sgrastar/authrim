@@ -98,6 +98,20 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
       '`SELECT DISTINCT admin_user_id FROM admin_role_assignments',
     ],
   },
+  'packages/ar-runtime-aws/src/admin/admin-setup-state.ts': {
+    why: 'whether the first platform administrator exists: the platform role through a global assignment only (groups cannot give it)',
+    globalOnly: true,
+    lines: ['FROM admin_role_assignments ra'],
+  },
+  'packages/ar-runtime-aws/src/maintenance/admin-setup.ts': {
+    why: "issues the first platform administrator's own global assignment and looks for another holder of it",
+    globalOnly: true,
+    lines: [
+      '`SELECT 1 FROM admin_role_assignments ra',
+      '`INSERT INTO admin_role_assignments (',
+      'SELECT 1 FROM admin_role_assignments',
+    ],
+  },
   'packages/ar-management/src/tenant-backup-restore-authority.ts': {
     why: "restore authority for the table's own global rows",
     globalOnly: true,

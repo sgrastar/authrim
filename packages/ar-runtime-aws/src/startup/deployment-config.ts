@@ -68,6 +68,12 @@ export interface AwsSamlDeploymentSecrets {
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
    */
   loggingCursorHmacSecret?: string;
+  /**
+   * A fresh environment only: the CloudFront origin-verify secret its console host requires
+   * (base64url, 43-128 characters). A restored tenant's secret never has it (it has no admin
+   * ingress yet), and its loader refuses one.
+   */
+  adminIngressVerifySecret?: string;
   flowHmacSecret: string;
   lookupReadKeys: LoadActivatedAwsSamlTenantInput['awsLookupReadKeys'];
   replicationWriterSecret?: string;
@@ -83,6 +89,31 @@ export interface AwsSamlDeploymentLocation {
   manifestKey: string;
   manifestVersionId: string;
   manifestSha256: string;
+}
+
+/**
+ * The serving Lambda's deployment kind, from `AUTHRIM_AWS_DEPLOYMENT_KIND`. Absent: a restored
+ * tenant (the original shape, unchanged). `fresh_environment`: a brand-new environment with no
+ * restored backup, which serves only the Admin API's console host for the platform tenant.
+ */
+export const AWS_FRESH_ENVIRONMENT_KIND = 'fresh_environment';
+export type AwsDeploymentKind = 'restored_tenant' | typeof AWS_FRESH_ENVIRONMENT_KIND;
+const DEPLOYMENT_KIND_VARIABLE = 'AUTHRIM_AWS_DEPLOYMENT_KIND';
+
+/** Where a fresh environment's pinned secret and manifest are. It has no tenant issuer. */
+export type AwsFreshEnvironmentLocation = Omit<AwsSamlDeploymentLocation, 'issuerOrigin'>;
+
+/**
+ * The deployment manifest of a fresh environment: nothing restored, so no evidence, backup,
+ * supplement, SAML or UI material, and no replication. Its only purpose is the console, so
+ * `adminApi` is required. The platform tenant is fixed (`default`, seeded by the Core baseline)
+ * and the database URLs come from the pinned deployment secret, as for a restored tenant.
+ */
+export interface AwsFreshEnvironmentManifest {
+  kind: typeof AWS_FRESH_ENVIRONMENT_KIND;
+  formatVersion: 1;
+  environmentName: string;
+  adminApi: AwsAdminApiConfig;
 }
 
 export const MAX_AWS_STARTUP_ASSET_BYTES = 256 * 1024 * 1024;
@@ -116,20 +147,36 @@ export function assertS3Version(value: unknown): asserts value is string {
   if (!nonEmpty(value, 1024) || value === 'null') invalid();
 }
 
+/** Absent means a restored tenant; any value other than the fresh kind is refused. */
+export function parseAwsDeploymentKind(
+  environment: Readonly<Record<string, string | undefined>>
+): AwsDeploymentKind {
+  const kind = environment[DEPLOYMENT_KIND_VARIABLE];
+  if (kind === undefined) return 'restored_tenant';
+  if (kind !== AWS_FRESH_ENVIRONMENT_KIND) invalid();
+  return kind;
+}
+
+/** A fresh environment names its kind and has no issuer origin (setting one is refused). */
+export function parseAwsFreshEnvironmentLocation(
+  environment: Readonly<Record<string, string | undefined>>
+): AwsFreshEnvironmentLocation {
+  if (
+    parseAwsDeploymentKind(environment) !== AWS_FRESH_ENVIRONMENT_KIND ||
+    environment.AUTHRIM_AWS_ISSUER_ORIGIN !== undefined
+  )
+    invalid();
+  return parsePinnedLocation(environment);
+}
+
 export function parseAwsSamlDeploymentLocation(
   environment: Readonly<Record<string, string | undefined>>
 ): AwsSamlDeploymentLocation {
+  if (parseAwsDeploymentKind(environment) !== 'restored_tenant') invalid();
   const read = (name: string) => environment[name] ?? invalid();
   const result = {
-    region: read('AWS_REGION'),
+    ...parsePinnedLocation(environment),
     issuerOrigin: read('AUTHRIM_AWS_ISSUER_ORIGIN'),
-    secretArn: read('AUTHRIM_AWS_RUNTIME_SECRET_ARN'),
-    secretVersionId: read('AUTHRIM_AWS_RUNTIME_SECRET_VERSION_ID'),
-    bucket: read('AUTHRIM_AWS_MANIFEST_BUCKET'),
-    bucketOwner: read('AUTHRIM_AWS_BUCKET_OWNER'),
-    manifestKey: read('AUTHRIM_AWS_MANIFEST_KEY'),
-    manifestVersionId: read('AUTHRIM_AWS_MANIFEST_VERSION_ID'),
-    manifestSha256: read('AUTHRIM_AWS_MANIFEST_SHA256'),
   };
   let issuer: URL;
   try {
@@ -144,6 +191,24 @@ export function parseAwsSamlDeploymentLocation(
     issuer.password
   )
     invalid();
+  return result;
+}
+
+/** The pinned secret and manifest every deployment kind reads; no issuer. */
+function parsePinnedLocation(
+  environment: Readonly<Record<string, string | undefined>>
+): AwsFreshEnvironmentLocation {
+  const read = (name: string) => environment[name] ?? invalid();
+  const result = {
+    region: read('AWS_REGION'),
+    secretArn: read('AUTHRIM_AWS_RUNTIME_SECRET_ARN'),
+    secretVersionId: read('AUTHRIM_AWS_RUNTIME_SECRET_VERSION_ID'),
+    bucket: read('AUTHRIM_AWS_MANIFEST_BUCKET'),
+    bucketOwner: read('AUTHRIM_AWS_BUCKET_OWNER'),
+    manifestKey: read('AUTHRIM_AWS_MANIFEST_KEY'),
+    manifestVersionId: read('AUTHRIM_AWS_MANIFEST_VERSION_ID'),
+    manifestSha256: read('AUTHRIM_AWS_MANIFEST_SHA256'),
+  };
   const arn =
     /^arn:(aws|aws-us-gov|aws-cn):secretsmanager:([a-z0-9-]+):(\d{12}):secret:([A-Za-z0-9/_+=.@-]+)$/u.exec(
       result.secretArn
@@ -212,8 +277,15 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? ['adminCoreDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
+      ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'replicationWriterSecret') ? ['replicationWriterSecret'] : []),
     ]);
+    if (
+      Object.hasOwn(value, 'adminIngressVerifySecret') &&
+      (typeof value.adminIngressVerifySecret !== 'string' ||
+        !/^[A-Za-z0-9_-]{43,128}$/u.test(value.adminIngressVerifySecret))
+    )
+      invalid();
     // The same shape setup generates for LOGGING_CURSOR_HMAC_SECRET (base64url, 32+ characters).
     if (
       Object.hasOwn(value, 'loggingCursorHmacSecret') &&
@@ -262,6 +334,30 @@ export function parseAwsSamlDeploymentSecrets(
         invalid();
       generations.add(key.generation);
     }
+    return value;
+  } catch {
+    return invalid();
+  }
+}
+
+/**
+ * Exact keys, the fresh kind and the Admin API opt-in. A restored-tenant manifest (or any key of
+ * one) is refused here, and this manifest is refused by parseAwsSamlDeploymentManifest (`kind`
+ * is not one of its keys): the two kinds never mix.
+ */
+export function parseAwsFreshEnvironmentManifest(raw: string): AwsFreshEnvironmentManifest {
+  try {
+    if (new TextEncoder().encode(raw).byteLength > MAX_AWS_STARTUP_MANIFEST_BYTES) invalid();
+    const value = JSON.parse(raw) as AwsFreshEnvironmentManifest;
+    exact(value, ['kind', 'formatVersion', 'environmentName', 'adminApi']);
+    if (
+      value.kind !== AWS_FRESH_ENVIRONMENT_KIND ||
+      value.formatVersion !== 1 ||
+      typeof value.environmentName !== 'string' ||
+      !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u.test(value.environmentName)
+    )
+      invalid();
+    value.adminApi = normalizeAwsAdminApiConfig(value.adminApi);
     return value;
   } catch {
     return invalid();

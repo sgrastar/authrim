@@ -731,3 +731,17 @@ it('accepts an optional base64url cursor secret and rejects a short or malformed
       )
     ).toThrow('aws_deployment_config_invalid');
 });
+
+it('refuses an ingress verify secret on a restored tenant (it has no CloudFront admin ingress)', async () => {
+  const value = fixture(undefined, undefined, undefined, adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets, adminIngressVerifySecret: 'V'.repeat(43) }),
+  });
+  const loadTenant = adminLoader();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
+});

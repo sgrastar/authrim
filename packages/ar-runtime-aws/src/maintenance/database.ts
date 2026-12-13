@@ -11,6 +11,7 @@ import {
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { AWS_RUNTIME_SCHEMA_FILES } from '../import/aws-schema-bootstrap';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
+import { adminSetupClosedSql } from '../admin/admin-setup-state';
 
 export const DATABASE_FAMILIES = ['core', 'pii', 'state'] as const;
 export type DatabaseFamily = (typeof DATABASE_FAMILIES)[number];
@@ -38,10 +39,12 @@ export interface MaintenanceDatabase {
 }
 /**
  * What the Admin database's restricted runtime role may do. `read_only` allows only the writes
- * Admin sign-in, the session check and logout make; `read_write` is for an AWS side that later
- * becomes the writable primary. Neither profile allows DDL, TRUNCATE or ownership.
+ * Admin sign-in, the session check and logout make; `setup` adds the writes that enrol the first
+ * platform administrator's passkey through a setup token (closed again by `close-admin-setup`);
+ * `read_write` is for an AWS side that later becomes the writable primary. No profile allows DDL,
+ * TRUNCATE or ownership.
  */
-export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write'] as const;
+export const ADMIN_DATABASE_PROFILES = ['read_only', 'read_write', 'setup'] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
 export interface MaintenanceRuntimeRole {
@@ -63,7 +66,7 @@ export const ADMIN_RUNTIME_VIEWS = ADMIN_RUNTIME_PERMISSION_MANIFEST.views;
  */
 export function adminRuntimeGrantStatements(role: string, profile: AdminDatabaseProfile): string[] {
   identifier(role);
-  if (profile !== 'read_write' && profile !== 'read_only') invalid();
+  if (!(ADMIN_DATABASE_PROFILES as readonly string[]).includes(profile)) invalid();
   return buildPostgresRuntimeGrantStatements(ADMIN_RUNTIME_PERMISSION_MANIFEST, role, profile);
 }
 /**
@@ -286,6 +289,9 @@ export async function initializeMaintenanceDatabases(input: {
   /** The SELECT-only Core and PII roles of the admin console; required exactly with adminRuntime. */
   adminReaders?: MaintenanceAdminReaders;
   clientFactory?: MaintenanceSqlFactory;
+  /** Told the Admin runtime role's profile actually applied (see `effectiveAdminRuntimeProfile`). */
+  onAdminRuntimeProfile?: (profile: AdminDatabaseProfile) => void;
+  now?: () => number;
 }): Promise<Array<{ family: MaintenanceDatabaseFamily; database: string; schemaSha256: string }>> {
   if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.initializationId)) invalid();
   const factory = input.clientFactory ?? createMaintenanceSqlClient;
@@ -449,16 +455,24 @@ export async function initializeMaintenanceDatabases(input: {
       await client.end();
     }
   }
-  if (runtime)
+  if (runtime) {
+    const now = input.now ?? Date.now;
     await applyRuntimeRole({
       master: input.master,
       owner: target('admin'),
       runtime,
-      statements: adminRuntimeGrantStatements(runtime.user, runtime.profile),
+      // Chosen inside the grant transaction, under the maintenance lock that issue-admin-setup
+      // and close-admin-setup also hold: setup cannot close between the check and the grant.
+      statements: async (client) => {
+        const profile = await effectiveAdminRuntimeProfile(client, runtime.profile, now());
+        input.onAdminRuntimeProfile?.(profile);
+        return adminRuntimeGrantStatements(runtime.user, profile);
+      },
       marker,
       exists: before.roles.some((role) => role.name === runtime.user),
       factory,
     });
+  }
   for (const { family, role } of readerRoles)
     await applyRuntimeRole({
       master: input.master,
@@ -470,6 +484,23 @@ export async function initializeMaintenanceDatabases(input: {
       factory,
     });
   return receipt;
+}
+
+/**
+ * The Admin runtime profile `initialize` applies. `setup` falls back to `read_only` once setup is
+ * closed on the Admin database (the first administrator has a super-admin assignment and an
+ * active passkey: `adminSetupClosedSql`, the predicate of close-admin-setup and the m0_setup
+ * routes). So re-running `initialize` after close-admin-setup, with the stack still at the setup
+ * profile, never grants the setup writes again. A database with no administrator yet gets `setup`.
+ */
+export async function effectiveAdminRuntimeProfile(
+  client: MaintenanceSqlClient,
+  configured: AdminDatabaseProfile,
+  now: number
+): Promise<AdminDatabaseProfile> {
+  if (configured !== 'setup') return configured;
+  const closed = await client.query(adminSetupClosedSql('$1'), [now]);
+  return closed.rows.length > 0 ? 'read_only' : 'setup';
 }
 
 /**
@@ -488,7 +519,8 @@ async function applyRuntimeRole({
   master: MaintenanceSqlClient;
   owner: MaintenanceDatabase;
   runtime: Pick<MaintenanceRuntimeRole, 'user' | 'password'>;
-  statements: readonly string[];
+  /** Fixed statements, or chosen on the owner connection inside the grant transaction. */
+  statements: readonly string[] | ((client: MaintenanceSqlClient) => Promise<readonly string[]>);
   marker: string;
   exists: boolean;
   factory: MaintenanceSqlFactory;
@@ -520,7 +552,8 @@ async function applyRuntimeRole({
     await assertMaintenanceTls(client);
     await client.query('BEGIN');
     try {
-      for (const sql of statements) await client.query(sql);
+      const chosen = typeof statements === 'function' ? await statements(client) : statements;
+      for (const sql of chosen) await client.query(sql);
       await client.query('COMMIT');
     } catch (error) {
       await client.query('ROLLBACK');

@@ -7,7 +7,13 @@ import { createSAMLIdPApp } from '@authrim/ar-saml/idp-app';
 import { fetchAwsPasskeyIdpAuth, isAwsPasskeyIdpAuthRoute } from '@authrim/ar-auth/aws-passkey-idp';
 import { normalizeAwsRuntimeUiConfig, type AwsRuntimeUiConfig } from './ui/runtime-ui-config';
 import type { AwsAdminRuntime } from './admin/admin-env';
-import { fetchAwsAdminRequest, indexAwsAdminHosts } from './admin/admin-http';
+import {
+  fetchAwsAdminReadiness,
+  fetchAwsAdminRequest,
+  indexAwsAdminHosts,
+  indexAwsPlatformAdminHost,
+  type AwsAdminHost,
+} from './admin/admin-http';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 
 declare const AUTHRIM_AWS_EMBEDDED_UI: boolean;
@@ -25,8 +31,20 @@ export interface AwsTenantRuntime {
   assertReady(this: void): Promise<void>;
 }
 
+/**
+ * A fresh environment's only served component (no restored tenant): the Admin API's console host
+ * for the platform tenant `default` (startup/load-fresh-environment.ts).
+ */
+export type AwsPlatformAdminRuntime = AwsAdminHost;
+
 export interface AwsSamlRuntimeOptions {
+  /** Restored tenants. At least one, unless `platformAdmin` is given; then exactly none. */
   tenants: readonly AwsTenantRuntime[];
+  /**
+   * Fresh environment only. The runtime then serves the console host (its Admin routes and
+   * `GET /health/ready`) and nothing else: every other host is refused as an unknown host is.
+   */
+  platformAdmin?: AwsPlatformAdminRuntime;
 }
 
 const PROTOCOL_PATHS = new Set([
@@ -40,7 +58,11 @@ const PROTOCOL_PATHS = new Set([
 
 /** Compose real handlers; this factory does not create or seed authenticated sessions. */
 export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
-  if (options.tenants.length === 0) throw new Error('aws_tenant_inventory_required');
+  if (options.platformAdmin !== undefined) {
+    if (options.tenants.length !== 0) throw new Error('aws_tenant_inventory_invalid');
+  } else if (options.tenants.length === 0) {
+    throw new Error('aws_tenant_inventory_required');
+  }
   const tenants = new Map<string, AwsTenantRuntime>();
   for (const tenant of options.tenants) {
     const ui = normalizeAwsRuntimeUiConfig(tenant.ui);
@@ -76,7 +98,11 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     }
     tenants.set(url.host, tenant);
   }
-  const adminHosts = indexAwsAdminHosts(tenants);
+  const platformAdmin = options.platformAdmin;
+  const adminHosts: ReadonlyMap<string, AwsAdminHost> =
+    platformAdmin === undefined
+      ? indexAwsAdminHosts(tenants)
+      : indexAwsPlatformAdminHost(platformAdmin);
 
   const idp = createSAMLIdPApp({
     tenantMiddleware: async (c, next) => {
@@ -101,6 +127,14 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     const url = new URL(c.req.url);
     const adminTenant = adminHosts.get(url.host);
     if (adminTenant) {
+      // A fresh environment has no tenant host to answer readiness on: its console host does.
+      if (platformAdmin && c.req.method === 'GET' && url.pathname === '/health/ready') {
+        return fetchAwsAdminReadiness(
+          c.req.raw,
+          adminTenant,
+          c.env?.requestContext?.http?.sourceIp
+        );
+      }
       return fetchAwsAdminRequest(c.req.raw, adminTenant, c.env?.requestContext?.http?.sourceIp);
     }
     const tenant = tenants.get(url.host);

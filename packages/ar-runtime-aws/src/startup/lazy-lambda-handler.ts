@@ -1,10 +1,17 @@
 /** Lazy Lambda entrypoint. Deployment code supplies verified local inputs and secrets. */
 import type { LambdaContext, LambdaEvent } from 'hono/aws-lambda';
-import { createAwsSamlRuntime, type AwsTenantRuntime } from '../http-runtime';
+import {
+  createAwsSamlRuntime,
+  type AwsPlatformAdminRuntime,
+  type AwsTenantRuntime,
+} from '../http-runtime';
 import { assertAwsServingStartupReady } from './serving-startup-readiness';
 
 export interface LoadedAwsSamlTenants {
+  /** Empty only together with platformAdmin (a fresh environment). */
   tenants: readonly AwsTenantRuntime[];
+  /** A fresh environment's console host; see AwsSamlRuntimeOptions. */
+  platformAdmin?: AwsPlatformAdminRuntime;
   close(): Promise<void>;
 }
 
@@ -35,8 +42,13 @@ export function createLazyAwsSamlLambdaHandler(input: LazyAwsSamlLambdaHandlerIn
   const initialize = async () => {
     const loaded = await input.loadTenants();
     try {
-      const runtime = createAwsSamlRuntime({ tenants: loaded.tenants });
+      const runtime = createAwsSamlRuntime({
+        tenants: loaded.tenants,
+        ...(loaded.platformAdmin === undefined ? {} : { platformAdmin: loaded.platformAdmin }),
+      });
       await Promise.all(loaded.tenants.map(assertAwsServingStartupReady));
+      // A fresh environment serves nothing but the console: its readiness is required.
+      if (loaded.platformAdmin) await loaded.platformAdmin.admin.assertReady();
       return { loaded, handler: runtime.handler };
     } catch {
       await loaded.close().catch(() => undefined);

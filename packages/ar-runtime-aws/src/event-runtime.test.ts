@@ -4,6 +4,8 @@ import {
   getGlobalHandlerRegistry,
   getGlobalHookRegistry,
 } from '@authrim/ar-lib-core/utils/event-dispatcher-factory';
+import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
+import { sessionDigest } from '@authrim/ar-lib-core/utils/audit-log-subject';
 import { assertAwsEventPolicyReady, createAwsEventRuntimePorts } from './event-runtime';
 
 afterEach(() => {
@@ -31,6 +33,66 @@ describe('AWS local event delivery', () => {
         metadata: JSON.stringify({ userId: 'user-1', method: 'passkey' }),
       })
     );
+  });
+
+  it('refuses two-segment types by default and accepts them only with a caller pattern', async () => {
+    const append = vi.fn(async () => undefined);
+    const payload = { type: 'user.logout', tenantId: 'default', data: { userId: 'admin-1' } };
+    await expect(
+      createAwsEventRuntimePorts({ tenantId: 'default', audit: { append } }).publish(payload)
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+    expect(append).not.toHaveBeenCalled();
+    const admin = createAwsEventRuntimePorts({
+      tenantId: 'default',
+      audit: { append },
+      typePattern: /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u,
+    });
+    await expect(admin.publish(payload)).resolves.toMatchObject({ success: true });
+    expect(append).toHaveBeenCalledWith(expect.objectContaining({ action: 'user.logout' }));
+  });
+
+  it('names a session event by its session digest and keeps no raw session ID', async () => {
+    const append = vi.fn<AuditRuntimePorts['append']>(async () => undefined);
+    const ports = createAwsEventRuntimePorts({ tenantId: 'tenant-a', audit: { append } });
+    const rawSessionId = 'admin-session-cookie-value-1';
+    await ports.publish({
+      type: 'session.user.destroyed',
+      tenantId: 'tenant-a',
+      data: { sessionId: rawSessionId, userId: 'user-1', reason: 'logout' },
+    });
+    const entry = append.mock.calls[0]?.[0];
+    expect(entry).toMatchObject({
+      resource: 'session',
+      resourceId: await sessionDigest(rawSessionId),
+      metadata: JSON.stringify({ userId: 'user-1', reason: 'logout' }),
+    });
+    expect(entry?.resourceId).toMatch(/^sid_[0-9a-f]{64}$/u);
+    expect(JSON.stringify(entry)).not.toContain(rawSessionId);
+
+    // A non-session event keeps its resource ID; its data's session ID is dropped too.
+    await ports.publish({
+      type: 'user.session.revoked',
+      tenantId: 'tenant-a',
+      data: { session_id: rawSessionId, userId: 'user-1' },
+    });
+    const userEntry = append.mock.calls[1]?.[0];
+    expect(userEntry).toMatchObject({ resource: 'user', resourceId: 'user-1' });
+    expect(JSON.stringify(userEntry)).not.toContain(rawSessionId);
+  });
+
+  it('refuses a session event that names no session', async () => {
+    const append = vi.fn(async () => undefined);
+    const ports = createAwsEventRuntimePorts({ tenantId: 'tenant-a', audit: { append } });
+    for (const data of [
+      { userId: 'user-1' },
+      { sessionId: '', userId: 'user-1' },
+      { sessionId: 7 },
+    ]) {
+      await expect(
+        ports.publish({ type: 'session.user.destroyed', tenantId: 'tenant-a', data })
+      ).rejects.toThrow('aws_event_session_reference_missing');
+    }
+    expect(append).not.toHaveBeenCalled();
   });
 
   it('rejects cross-tenant events, skipped audits, and failed durable writes', async () => {

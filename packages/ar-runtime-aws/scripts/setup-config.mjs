@@ -1,6 +1,7 @@
 import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
-import { normalizeExecutionConfig } from './setup-execution-plan.mjs';
+import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
+import { AURORA_ROLES_STACK, databaseEngineInputParameters } from './setup-database-engine.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -22,7 +23,9 @@ function text(value, pattern) {
 /** Produce public, create-only configuration. No AWS calls, credentials, arbitrary templates or overwrite. */
 export function createSetupConfiguration(input, outputPath) {
   const shared = ['database', 'accountId', 'region'];
-  if (input?.database === 'aurora-dsql') {
+  // The DSQL probe configuration has no mode; a full setup always has one. A full setup on DSQL
+  // is refused by name (databaseEngineInputParameters), never read as a probe.
+  if (input?.database === 'aurora-dsql' && !Object.hasOwn(input, 'mode')) {
     keys(input, [...shared, 'hostname', 'user']);
     text(input.accountId, /^\d{12}$/u);
     text(input.region, /^[a-z]{2}(?:-[a-z]+)+-\d$/u);
@@ -44,20 +47,31 @@ export function createSetupConfiguration(input, outputPath) {
     'components',
     'ui',
   ];
-  keys(
-    input,
-    [
-      ...required,
-      'issuer',
-      'fixture',
-      'authState',
-      'dynamoDbGatewayPrefixListId',
-      'adminDatabase',
-      'adminApi',
-    ],
-    required
-  );
-  if (input.database !== 'postgresql') fail();
+  const fresh = input?.mode === NEW_ENVIRONMENT_MODE;
+  // A new environment restores nothing: no fixture, issuer or DynamoDB state, and its console
+  // (the Admin API on the Admin database) is the reason it exists.
+  if (fresh)
+    keys(
+      input,
+      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi', 'aurora'],
+      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi']
+    );
+  else
+    keys(
+      input,
+      [
+        ...required,
+        'issuer',
+        'fixture',
+        'authState',
+        'dynamoDbGatewayPrefixListId',
+        'adminDatabase',
+        'adminApi',
+        'aurora',
+      ],
+      required
+    );
+  const engineParameters = databaseEngineInputParameters(input.database, input.aurora, fail);
   const account = text(input.accountId, /^\d{12}$/u);
   const prefix = text(input.name, /^[a-z][a-z0-9-]{0,27}$/u);
   const principal = text(
@@ -68,7 +82,8 @@ export function createSetupConfiguration(input, outputPath) {
   text(input.s3GatewayPrefixListId, /^pl-[a-f0-9]{8,17}$/u);
   const bootstrap = `${prefix}-bootstrap`;
   let fixture;
-  if (input.mode === 'browser-rehearsal') {
+  if (fresh) fixture = undefined;
+  else if (input.mode === 'browser-rehearsal') {
     if (input.fixture !== undefined || input.issuer !== undefined) fail();
     fixture = { directory: join(dirname(outputPath), 'fixture'), generate: true };
   } else {
@@ -107,16 +122,21 @@ export function createSetupConfiguration(input, outputPath) {
             : {
                 DynamoDbGatewayPrefixListId: input.dynamoDbGatewayPrefixListId,
               }),
+          ...engineParameters,
         },
       },
       ...(input.mode === 'browser-rehearsal'
         ? { access: { name: `${prefix}-access`, disposition: 'create' } }
         : {}),
+      // Aurora only: the foundation service role's Aurora rights, before the foundation stage.
+      ...(engineParameters.DatabaseEngine === 'aurora-postgresql'
+        ? { [AURORA_ROLES_STACK]: { name: `${bootstrap}-aurora`, disposition: 'create' } }
+        : {}),
       database: { name: `${prefix}-db`, disposition: 'create' },
       workload: { name: `${prefix}-workload`, disposition: 'create' },
     },
     assets: { prefix: `${prefix}/`, caBundlePath: input.caBundlePath },
-    fixture,
+    ...(fixture === undefined ? {} : { fixture }),
     databasePrefix:
       input.mode === 'browser-rehearsal' ? 'authrim_dr_browser' : 'authrim_dr_runtime',
     ...(input.issuer ? { issuer: input.issuer } : {}),
@@ -125,5 +145,6 @@ export function createSetupConfiguration(input, outputPath) {
     ...(input.authState === undefined ? {} : { authState: input.authState }),
     ...(input.adminDatabase === undefined ? {} : { adminDatabase: input.adminDatabase }),
     ...(input.adminApi === undefined ? {} : { adminApi: input.adminApi }),
+    ...(fresh ? { freshEnvironment: input.freshEnvironment } : {}),
   });
 }

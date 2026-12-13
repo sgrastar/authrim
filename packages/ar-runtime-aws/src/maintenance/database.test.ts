@@ -84,10 +84,17 @@ function masterWith(options: { existing?: boolean; foreign?: boolean } = {}) {
 }
 function targetFor(
   family: string,
-  options: { initialized?: boolean; nonempty?: boolean; staleDigest?: boolean } = {}
+  options: {
+    initialized?: boolean;
+    nonempty?: boolean;
+    staleDigest?: boolean;
+    setupClosed?: boolean;
+  } = {}
 ) {
   return fakeClient((sql) => {
     if (sql.includes('FROM pg_stat_ssl')) return [{ ssl: true }];
+    if (sql.includes('FROM admin_role_assignments'))
+      return options.setupClosed ? [{ closed: 1 }] : [];
     if (sql.includes('FROM pg_class'))
       return options.initialized
         ? [{ name: 'authrim_aws_schema_initialization' }]
@@ -613,6 +620,12 @@ describe('optional admin database family', () => {
       'GRANT UPDATE ("last_activity_at") ON TABLE "admin_sessions" TO "test_admin_runtime"',
       'GRANT UPDATE ("counter", "last_used_at") ON TABLE "admin_credentials" TO "test_admin_runtime"',
     ];
+    const SETUP = [
+      ...READ_ONLY,
+      'GRANT UPDATE ("status", "used_at", "used_ip") ON TABLE "admin_setup_tokens" TO "test_admin_runtime"',
+      'GRANT INSERT ON TABLE "admin_credentials" TO "test_admin_runtime"',
+      'GRANT UPDATE ("passkey_setup_completed", "updated_at") ON TABLE "admin_users" TO "test_admin_runtime"',
+    ];
     const READ_WRITE = [
       'GRANT USAGE ON SCHEMA public TO "test_admin_runtime"',
       'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_runtime"',
@@ -621,10 +634,14 @@ describe('optional admin database family', () => {
     ];
     const run = async (
       options: Parameters<typeof masterOf>[0] = {},
-      runtime: typeof adminRuntime | { profile: string } = adminRuntime
+      runtime: typeof adminRuntime | { profile: string } = adminRuntime,
+      setupClosed = false
     ) => {
       const master = masterOf(options);
-      const clients = FOUR.map((family) => targetFor(family, { initialized: options.existing }));
+      const clients = FOUR.map((family) =>
+        targetFor(family, { initialized: options.existing, setupClosed })
+      );
+      const applied: string[] = [];
       await initializeMaintenanceDatabases({
         master,
         initializationId,
@@ -633,15 +650,25 @@ describe('optional admin database family', () => {
         adminRuntime: { ...adminRuntime, ...runtime } as typeof adminRuntime,
         adminReaders,
         clientFactory: pick(clients),
+        now: () => 1_700_000_000_000,
+        onAdminRuntimeProfile: (profile) => applied.push(profile),
       });
       return {
+        applied,
+        closureChecks: vi
+          .mocked(clients[3].query)
+          .mock.calls.filter(([sql]) => sql.includes('FROM admin_role_assignments')),
         master: vi.mocked(master.query).mock.calls.map(([sql]) => sql),
         admin: vi.mocked(clients[3].query).mock.calls.map(([sql]) => sql),
         core: vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql),
         pii: vi.mocked(clients[1].query).mock.calls.map(([sql]) => sql),
       };
     };
-    const grantsOf = (admin: string[]) => admin.slice(admin.lastIndexOf('BEGIN') + 1, -1);
+    // The grant transaction, without the setup-closure check that the setup profile runs first.
+    const grantsOf = (admin: string[]) =>
+      admin
+        .slice(admin.lastIndexOf('BEGIN') + 1, -1)
+        .filter((sql) => !sql.includes('FROM admin_role_assignments'));
 
     it('emits the exact statements of each profile', () => {
       expect(ADMIN_RUNTIME_TABLES).toHaveLength(74);
@@ -651,7 +678,8 @@ describe('optional admin database family', () => {
       expect(ADMIN_RUNTIME_TABLES).not.toContain('migration_metadata');
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_only')).toEqual(READ_ONLY);
       expect(adminRuntimeGrantStatements('test_admin_runtime', 'read_write')).toEqual(READ_WRITE);
-      for (const sql of [...READ_ONLY, ...READ_WRITE])
+      expect(adminRuntimeGrantStatements('test_admin_runtime', 'setup')).toEqual(SETUP);
+      for (const sql of [...READ_ONLY, ...READ_WRITE, ...SETUP])
         expect(sql).not.toMatch(/TRUNCATE|CREATE|REFERENCES|TRIGGER|MAINTAIN|ALL PRIVILEGES/u);
     });
     it('creates the runtime role and grants the read_only profile after the schema', async () => {
@@ -691,6 +719,41 @@ describe('optional admin database family', () => {
       // Everything is revoked before the narrower rights are granted, in one transaction.
       expect(grants.indexOf(READ_ONLY[1])).toBeLessThan(grants.indexOf(SELECT_ALL));
       expect(grants.some((sql) => sql.includes('INSERT, UPDATE'))).toBe(false);
+    });
+    it('converges from setup back to read_only', async () => {
+      const toSetup = await run({ existing: true }, { profile: 'setup' });
+      expect(grantsOf(toSetup.admin)).toEqual(SETUP);
+      const back = await run({ existing: true }, { profile: 'read_only' });
+      expect(grantsOf(back.admin)).toEqual(READ_ONLY);
+      for (const sql of SETUP.slice(READ_ONLY.length))
+        expect(grantsOf(back.admin)).not.toContain(sql);
+    });
+    it('grants setup while no administrator has enrolled (an empty database included)', async () => {
+      for (const existing of [false, true]) {
+        const result = await run({ existing }, { profile: 'setup' });
+        expect(grantsOf(result.admin)).toEqual(SETUP);
+        expect(result.applied).toEqual(['setup']);
+        expect(result.closureChecks).toEqual([
+          [expect.stringContaining("'role_ar_super_admin'"), [1_700_000_000_000]],
+        ]);
+      }
+    });
+    it('grants read_only instead of setup once setup is closed, checked inside the grant transaction', async () => {
+      const result = await run({ existing: true }, { profile: 'setup' }, true);
+      expect(grantsOf(result.admin)).toEqual(READ_ONLY);
+      for (const sql of SETUP.slice(READ_ONLY.length)) expect(result.admin).not.toContain(sql);
+      expect(result.applied).toEqual(['read_only']);
+      // BEGIN, the closure check, then the grants and COMMIT on the same owner connection.
+      const begin = result.admin.lastIndexOf('BEGIN');
+      expect(result.admin[begin + 1]).toContain('FROM admin_role_assignments');
+      expect(result.admin.at(-1)).toBe('COMMIT');
+    });
+    it('checks closure only for the setup profile', async () => {
+      for (const profile of ['read_only', 'read_write']) {
+        const result = await run({ existing: true }, { profile }, true);
+        expect(result.closureChecks).toEqual([]);
+        expect(result.applied).toEqual([profile]);
+      }
     });
     it.each([
       ['an unknown profile', { profile: 'admin' }],

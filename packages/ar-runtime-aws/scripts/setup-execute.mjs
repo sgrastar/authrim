@@ -3,10 +3,12 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { createExecutionPlan } from './setup-execution-plan.mjs';
+import { databaseEngineWarnings } from './setup-database-engine.mjs';
 import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
 import { executeAwsSetup } from './setup-executor.mjs';
 import { adoptExecutionPlan } from './setup-plan-adoption.mjs';
 import { createSetupConfiguration } from './setup-config.mjs';
+import { freshEnvironmentRunbook } from './setup-fresh-runbook.mjs';
 
 export async function runExecutionCommand(args, root = process.cwd()) {
   const [mode, ...rest] = args;
@@ -17,6 +19,7 @@ export async function runExecutionCommand(args, root = process.cwd()) {
     apply: ['plan', 'plan-sha256', 'state', 'through'],
     resume: ['plan', 'plan-sha256', 'state', 'through'],
     status: ['state'],
+    runbook: ['plan', 'plan-sha256', 'state'],
     'adopt-plan': [
       'previous-plan',
       'previous-plan-sha256',
@@ -53,7 +56,12 @@ export async function runExecutionCommand(args, root = process.cwd()) {
     } finally {
       await file.close();
     }
-    return { status: 'configured', configSha256: setupDigest(serialized) };
+    const warnings = databaseEngineWarnings(config);
+    return {
+      status: 'configured',
+      configSha256: setupDigest(serialized),
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
   }
   if (mode === 'adopt-plan') {
     if (allowed.some((key) => !options[key]))
@@ -92,7 +100,27 @@ export async function runExecutionCommand(args, root = process.cwd()) {
       target: config.target,
       backend: config.backend,
       role: config.role,
+      ...(databaseEngineWarnings(plan.config).length > 0
+        ? { warnings: databaseEngineWarnings(plan.config) }
+        : {}),
     };
+  }
+  if (mode === 'runbook') {
+    // Local only: prints the operator steps of a new environment; never invokes AWS.
+    if (!options.plan || !options['plan-sha256'] || !options.state)
+      throw new AwsSetupError('aws_setup_arguments_invalid');
+    let state;
+    try {
+      state = await readSetupJson(resolve(options.state), { privateFile: true });
+    } catch (error) {
+      if (error.code !== 'aws_setup_file_missing') throw error;
+    }
+    return freshEnvironmentRunbook({
+      plan: await readSetupJson(resolve(options.plan)),
+      planSha256: options['plan-sha256'],
+      state,
+      paths: { plan: resolve(options.plan), state: resolve(options.state) },
+    });
   }
   if (!options.state) throw new AwsSetupError('aws_setup_arguments_invalid');
   if (mode === 'status') {

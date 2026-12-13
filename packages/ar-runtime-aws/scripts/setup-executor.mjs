@@ -5,8 +5,17 @@ import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
-import { executionAdminApi } from './setup-admin-api.mjs';
-import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
+import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import {
+  EXECUTION_STAGES,
+  NEW_ENVIRONMENT_MODE,
+  verifyExecutionPlan,
+} from './setup-execution-plan.mjs';
+import {
+  AURORA_ROLES_RECORD,
+  AURORA_ROLES_STACK,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
 import {
   canonicalSetupJson,
   lockSetupState,
@@ -267,6 +276,18 @@ export async function executeAwsSetup(
     const config = plan.config;
     const authentication = normalizeSetupAuthState(config.authState);
     const browser = config.mode === 'browser-rehearsal';
+    // A new environment: no fixture, nothing restored, the console host is its only public host.
+    const fresh = config.mode === NEW_ENVIRONMENT_MODE;
+    // Aurora: the bootstrap stage also attaches the foundation role's Aurora rights (its own
+    // stack, recorded as AURORA_ROLES_RECORD), so the foundation never starts without them.
+    const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+    const stageComplete = (stage) =>
+      state.stages[stage]?.status === 'complete' &&
+      (stage !== 'bootstrap' ||
+        !aurora ||
+        state.stages[AURORA_ROLES_RECORD]?.status === 'complete');
+    const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
+    const publicHost = () => (fresh ? new URL(consoleOrigin()).hostname : config.issuer.host);
     const directory = `${resolve(statePath)}.assets`;
     const clients = new Map();
     async function client(name) {
@@ -295,11 +316,24 @@ export async function executeAwsSetup(
     const boot = (key) => output('bootstrap', key);
     const access = (key) => output('access-bind', key);
     const origin = () =>
-      browser ? output('endpoint', 'IssuerOrigin') : `https://${config.issuer.host}`;
+      browser
+        ? output('endpoint', 'IssuerOrigin')
+        : fresh
+          ? consoleOrigin()
+          : `https://${config.issuer.host}`;
     const asset = (name) => state.stages.upload.receipt.artifacts[name];
     const inputSecret = () =>
-      browser ? output('access', 'BrowserInputSecretArn') : config.issuer.inputSecretArn;
-    const inputVersion = () => (browser ? state.inputVersion : config.issuer.inputSecretVersionId);
+      browser
+        ? output('access', 'BrowserInputSecretArn')
+        : fresh
+          ? config.freshEnvironment.inputSecretArn
+          : config.issuer.inputSecretArn;
+    const inputVersion = () =>
+      browser
+        ? state.inputVersion
+        : fresh
+          ? config.freshEnvironment.inputSecretVersionId
+          : config.issuer.inputSecretVersionId;
     const network = () => ({
       PrivateSubnetIds: foundation('PrivateSubnetIds'),
       BootstrapSecurityGroupId: foundation('BootstrapSecurityGroupId'),
@@ -358,7 +392,20 @@ export async function executeAwsSetup(
       });
     }
     async function run(stage) {
-      if (stage === 'bootstrap') return stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
+      if (stage === 'bootstrap') {
+        const roles = await stack(stage, 'bootstrap', bootstrapParams(), 'bootstrap');
+        if (!aurora || roles.status !== 'complete') return roles;
+        const auroraRoles = await stack(
+          AURORA_ROLES_RECORD,
+          AURORA_ROLES_STACK,
+          {
+            FoundationStackName: config.stacks.foundation.name,
+            FoundationCfnServiceRoleName: boot('FoundationCfnServiceRoleArn').split('/').at(-1),
+          },
+          'bootstrap'
+        );
+        return auroraRoles.status === 'complete' ? roles : auroraRoles;
+      }
       if (stage === 'foundation')
         return stack(
           stage,
@@ -435,6 +482,11 @@ export async function executeAwsSetup(
         };
       if (stage === 'database') {
         const pin = state.stages.upload.receipt.fixture;
+        // The restored kind passes the fixture pin, as before; the fresh kind names itself and
+        // leaves the three Fixture parameters at their empty defaults (the template's rules).
+        const fixtureParams = fresh
+          ? { DeploymentKind: 'fresh_environment' }
+          : { FixtureKey: pin.key, FixtureVersionId: pin.versionId, FixtureSha256: pin.sha256 };
         return stack(
           stage,
           'database',
@@ -455,9 +507,7 @@ export async function executeAwsSetup(
               : output('access', 'DbBootstrapPermissionsBoundaryArn'),
             ArtifactKey: asset('job').key,
             ArtifactObjectVersion: asset('job').versionId,
-            FixtureKey: pin.key,
-            FixtureVersionId: pin.versionId,
-            FixtureSha256: pin.sha256,
+            ...fixtureParams,
           },
           'operator',
           browser
@@ -467,6 +517,40 @@ export async function executeAwsSetup(
       }
       if (['initialize', 'restore', 'verify', 'sp-prepare'].includes(stage)) {
         if (stage === 'sp-prepare' && !browser) return { skipped: true };
+        // Nothing to restore or verify in a new environment; `initialize` alone runs.
+        if (fresh && stage !== 'initialize') return { skipped: true };
+        if (fresh) {
+          // The job's environment as the template sets it for the fresh kind: no fixture.
+          const configuration = {
+            AUTHRIM_AWS_DEPLOYMENT_KIND: 'fresh_environment',
+            AUTHRIM_AWS_DB_HOST: foundation('DatabaseEndpointAddress'),
+            AUTHRIM_AWS_DB_PORT: '5432',
+            AUTHRIM_AWS_MASTER_SECRET_ARN: foundation('DatabaseMasterSecretArn'),
+            AUTHRIM_AWS_JOB_CONFIG_SECRET_ARN: inputSecret(),
+            AUTHRIM_AWS_JOB_CONFIG_SECRET_VERSION_ID: inputVersion(),
+            AUTHRIM_AWS_RUNTIME_SECRET_ARN: output('database', 'RuntimeSecretArn'),
+            AUTHRIM_AWS_INITIALIZATION_ID: state.initializationId,
+            AUTHRIM_AWS_DATABASE_PREFIX: config.databasePrefix,
+            AUTHRIM_AWS_ASSETS_BUCKET: foundation('AssetsBucketName'),
+            AUTHRIM_AWS_BUCKET_OWNER: config.target.accountId,
+            AUTHRIM_AWS_ASSET_PREFIX: config.assets.prefix,
+            NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
+            ...adminDatabaseEnvironment(config),
+          };
+          return {
+            receipt: await executeSetupMaintenance({
+              aws: await client('operator'),
+              state,
+              stage,
+              save,
+              directory,
+              functionArn: output('database', 'JobFunctionArn'),
+              configuration,
+              artifact: asset('job'),
+              expected: { initializationId: state.initializationId, origin: origin() },
+            }),
+          };
+        }
         const fixture = await readExecutionFixture(
           config.fixture.directory,
           state.stages.prepare.receipt.fixtureSha256
@@ -543,7 +627,9 @@ export async function executeAwsSetup(
                 DatabaseSecurityGroupId: foundation('DatabaseSecurityGroupId'),
                 SecretsEndpointSecurityGroupId: foundation('SecretsEndpointSecurityGroupId'),
                 HttpApiId: foundation('HttpApiId'),
-                IssuerHost: config.issuer.host,
+                // The one API Gateway domain the workload may create: the console host of a new
+                // environment, otherwise the issuer host.
+                IssuerHost: publicHost(),
                 ...authStateParams(),
               },
               'bootstrap',
@@ -589,8 +675,13 @@ export async function executeAwsSetup(
           'workload',
           {
             ...common,
-            IssuerHost: config.issuer.host,
-            CertificateArn: config.issuer.certificateArn,
+            // A new environment's workload serves the console host only (see the template's
+            // DeploymentKind); a restored tenant's parameters are unchanged.
+            ...(fresh ? { DeploymentKind: 'fresh_environment' } : {}),
+            IssuerHost: publicHost(),
+            CertificateArn: fresh
+              ? config.freshEnvironment.certificateArn
+              : config.issuer.certificateArn,
             HttpApiId: foundation('HttpApiId'),
             VpcId: foundation('VpcId'),
             PrivateSubnetIds: foundation('PrivateSubnetIds'),
@@ -645,7 +736,7 @@ export async function executeAwsSetup(
       fail('stage_unknown');
     }
     for (const stage of EXECUTION_STAGES.slice(0, EXECUTION_STAGES.indexOf(through) + 1)) {
-      if (state.stages[stage]?.status === 'complete') continue;
+      if (stageComplete(stage)) continue;
       state.currentStage = stage;
       state.status = 'inProgress';
       await save();

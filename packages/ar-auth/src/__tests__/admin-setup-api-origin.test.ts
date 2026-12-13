@@ -25,6 +25,9 @@ function createMockAdminDb(firstResults: unknown[], allResults: unknown[][] = []
       all: vi.fn(async () => ({ results: allQueue.shift() ?? [] })),
       run: vi.fn(async () => ({ success: true, meta: { changes: 1 } })),
     })),
+    batch: vi.fn(async (statements: unknown[]) =>
+      statements.map(() => ({ success: true, results: [], meta: { changes: 1 } }))
+    ),
   };
 }
 
