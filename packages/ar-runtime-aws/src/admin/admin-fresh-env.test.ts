@@ -1,0 +1,99 @@
+// The grant check of a writing fresh composition (assertAwsFreshAdminGrantsReady), over a stand-in
+// that answers PostgreSQL's has_table_privilege / has_column_privilege from a set of held grants.
+// The real catalogue answers are checked in admin-fresh-http.writes.postgres.test.ts.
+import { describe, expect, it, vi } from 'vitest';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  runtimeRolePrivileges,
+} from '@authrim/ar-lib-core/db/runtime-role-permissions';
+import {
+  AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED,
+  AWS_FRESH_ADMIN_GRANTS_NOT_READY,
+  assertAwsFreshAdminGrantsReady,
+} from './admin-fresh-env';
+
+const key = (table: string, privilege: string, column?: string) =>
+  `${table}|${privilege}|${column ?? ''}`;
+/** Exactly the maintenance `settings` grants. */
+const SETTINGS_GRANTS = () =>
+  new Set(
+    runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, 'settings').map((item) =>
+      key(item.table, item.privilege, item.column)
+    )
+  );
+
+function catalogue(held: Set<string>, type = 'postgres') {
+  const queryOne = vi.fn(async (sql: string, params: unknown[] = []) => {
+    const row: Record<string, boolean> = {};
+    let next = 0;
+    for (const [index, part] of sql
+      .replace(/^SELECT /u, '')
+      .split(/, (?=has_)/u)
+      .entries()) {
+      const column = part.startsWith('has_column_privilege');
+      const values = params.slice(next, next + (column ? 3 : 2)) as string[];
+      next += column ? 3 : 2;
+      expect(part).toMatch(new RegExp(`current_user.* AS c${index}$`, 'u'));
+      const table = String(values[0]).replace(/^public\./u, '');
+      row[`c${index}`] = column
+        ? held.has(key(table, String(values[2]), values[1])) ||
+          held.has(key(table, String(values[2])))
+        : held.has(key(table, String(values[1])));
+    }
+    expect(next).toBe(params.length);
+    return row;
+  });
+  return { adapter: { getType: () => type, queryOne } as unknown as DatabaseAdapter, queryOne };
+}
+
+describe('the Admin role grant check of a writing fresh composition', () => {
+  it('accepts a role with exactly the settings grants, in one catalogue query', async () => {
+    const { adapter, queryOne } = catalogue(SETTINGS_GRANTS());
+    await expect(assertAwsFreshAdminGrantsReady(adapter)).resolves.toBeUndefined();
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    const [sql, params] = queryOne.mock.calls[0] ?? [];
+    expect(sql).toContain('has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT))');
+    expect(sql).toContain(
+      'has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT))'
+    );
+    expect(params).toEqual(expect.arrayContaining(['public.settings_documents', 'INSERT']));
+  });
+
+  it.each([
+    ['settings_documents', 'INSERT', undefined],
+    ['settings_documents', 'UPDATE', 'projected_at'],
+    ['log_iceberg_records', 'INSERT', undefined],
+    ['admin_audit_log', 'UPDATE', 'receipt_hmac'],
+    ['admin_users', 'SELECT', undefined],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = SETTINGS_GRANTS();
+    held.delete(key(table, privilege, column));
+    await expect(assertAwsFreshAdminGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_NOT_READY
+    );
+  });
+
+  it.each(['log_iceberg_records', 'admin_audit_log'])(
+    'refuses a role that may DELETE from %s',
+    async (table) => {
+      const held = SETTINGS_GRANTS();
+      held.add(key(table, 'DELETE'));
+      await expect(assertAwsFreshAdminGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+        AWS_FRESH_ADMIN_GRANTS_NOT_READY
+      );
+    }
+  );
+
+  it('refuses an empty answer, and any engine but PostgreSQL without asking it', async () => {
+    const empty = { getType: () => 'postgres', queryOne: async () => null };
+    await expect(
+      assertAwsFreshAdminGrantsReady(empty as unknown as DatabaseAdapter)
+    ).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    const { adapter, queryOne } = catalogue(SETTINGS_GRANTS(), 'sqlite');
+    await expect(assertAwsFreshAdminGrantsReady(adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED
+    );
+    expect(queryOne).not.toHaveBeenCalled();
+  });
+});

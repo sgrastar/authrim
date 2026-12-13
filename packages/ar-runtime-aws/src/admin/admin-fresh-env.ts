@@ -39,11 +39,16 @@ import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime
 import type { AuthRuntimePorts } from '@authrim/ar-lib-core/types/auth-runtime-ports';
 import type { LookupBlindIndexKey } from '@authrim/ar-lib-core/services/lookup-directory/blind-index';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  runtimeRolePrivileges,
+  type RuntimeDatabaseProfile,
+} from '@authrim/ar-lib-core/db/runtime-role-permissions';
 import { createLocalControlReadPort } from '../control/local-control-port';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
-import type { AwsAdminApiConfig } from './admin-api-config';
+import { awsAdminApiComposesWrites, type AwsAdminApiConfig } from './admin-api-config';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
@@ -141,6 +146,7 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
  * connection answers with the schema and seed rows the maintenance initialise left (the Admin
  * baseline's platform role, the Core baseline's platform tenant, the PII baseline's table), and
  * the state database has the AWS runtime schema. Nothing here depends on a restored snapshot.
+ * A writing composition also checks the Admin role's grants (assertAwsFreshAdminGrantsReady).
  */
 export async function assertAwsFreshAdminDatabasesReady(
   databases: AwsAdminDatabases
@@ -171,6 +177,54 @@ export async function assertAwsFreshControlDatabaseReady(control: DatabaseAdapte
     await control.query(`SELECT 1 AS present FROM ${table} LIMIT 1`, []);
 }
 
+export const AWS_FRESH_ADMIN_GRANTS_NOT_READY = 'aws_fresh_admin_grants_not_ready';
+export const AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED =
+  'aws_fresh_admin_grants_engine_unsupported';
+/** The Admin database grant profile a writing composition (`m1_settings`) needs. */
+export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE = 'settings' satisfies RuntimeDatabaseProfile;
+/** The audit tables the Admin runtime role must never delete from, whatever its profile. */
+export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log'] as const;
+
+/**
+ * The connected Admin runtime role holds exactly what a writing composition relies on: every
+ * privilege the maintenance grants give the profile (runtimeRolePrivileges, read from the same
+ * manifest as those grants), and no DELETE on the audit tables (a role granted more than
+ * initialise left is not ready either). One query of PostgreSQL's catalogue functions on
+ * `current_user`, which an unprivileged role may call. PostgreSQL only: any other engine is
+ * refused, never skipped (tests over another engine replace this function through the runtime's
+ * `assertAdminGrantsReady` seam).
+ */
+export async function assertAwsFreshAdminGrantsReady(
+  admin: DatabaseAdapter,
+  profile: RuntimeDatabaseProfile = AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
+): Promise<void> {
+  if (admin.getType() !== 'postgres') throw new Error(AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED);
+  const checks = [
+    ...runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile).map((held) => ({
+      ...held,
+      held: true,
+    })),
+    ...AWS_ADMIN_AUDIT_TABLES.map((table) => ({
+      table,
+      privilege: 'DELETE' as const,
+      column: undefined,
+      held: false,
+    })),
+  ];
+  const params: string[] = [];
+  const columns = checks.map((check, index) => {
+    if (check.column === undefined) {
+      params.push(`public.${check.table}`, check.privilege);
+      return `has_table_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT)) AS c${index}`;
+    }
+    params.push(`public.${check.table}`, check.column, check.privilege);
+    return `has_column_privilege(current_user, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS TEXT)) AS c${index}`;
+  });
+  const row = await admin.queryOne<Record<string, unknown>>(`SELECT ${columns.join(', ')}`, params);
+  if (!row || checks.some((check, index) => (row[`c${index}`] === true) !== check.held))
+    throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+}
+
 export interface CreateAwsFreshAdminRuntimeInput {
   config: AwsAdminApiConfig;
   environmentName: string;
@@ -196,6 +250,15 @@ export interface CreateAwsFreshAdminRuntimeInput {
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  /**
+   * Test seam for the grant check of a writing composition; production (and the PostgreSQL test)
+   * uses assertAwsFreshAdminGrantsReady. A test over SQLite, which has no privilege catalogue,
+   * must pass its own: the real check refuses any engine but PostgreSQL.
+   */
+  assertAdminGrantsReady?: (
+    admin: DatabaseAdapter,
+    profile: RuntimeDatabaseProfile
+  ) => Promise<void>;
 }
 
 /** The same lazy runtime as a restored tenant's, composed without a tenant. */
@@ -216,7 +279,16 @@ export function createAwsFreshAdminRuntime(
     async assertReady() {
       runtime.env();
       if (!databases) throw new Error('aws_admin_runtime_closed');
-      await Promise.all([assertAwsFreshAdminDatabasesReady(databases), input.assertStateReady()]);
+      const ready = [assertAwsFreshAdminDatabasesReady(databases), input.assertStateReady()];
+      // A writing composition also needs the Admin role's `settings` grants, exactly.
+      if (awsAdminApiComposesWrites(input.config))
+        ready.push(
+          (input.assertAdminGrantsReady ?? assertAwsFreshAdminGrantsReady)(
+            databases.admin,
+            AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE
+          )
+        );
+      await Promise.all(ready);
     },
     compose(config, opened) {
       const env = createAwsFreshAdminEnv({

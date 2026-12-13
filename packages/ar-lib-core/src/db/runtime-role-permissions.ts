@@ -111,14 +111,65 @@ export function buildPostgresRuntimeGrantStatements(
   if (readTargets.length > 0) {
     statements.push(`GRANT SELECT ON TABLE ${readTargets.join(', ')} TO ${grantee}`);
   }
-  statements.push(...exceptionGrantStatements(manifest.readOnlyWriteExceptions, grantee));
-  if (profile === 'setup') {
-    statements.push(...exceptionGrantStatements(manifest.setupWriteExceptions ?? [], grantee));
-  }
-  if (profile === 'settings') {
-    statements.push(...exceptionGrantStatements(manifest.settingsWriteExceptions ?? [], grantee));
-  }
+  for (const exceptions of profileWriteExceptions(manifest, profile))
+    statements.push(...exceptionGrantStatements(exceptions, grantee));
   return statements;
+}
+
+/** The write exceptions a restricted profile grants, in grant order (`read_only`'s first). */
+function profileWriteExceptions(
+  manifest: RuntimeRolePermissionManifest,
+  profile: Exclude<RuntimeDatabaseProfile, 'read_write'>
+): ReadonlyArray<readonly StandbyWriteException[]> {
+  return [
+    manifest.readOnlyWriteExceptions,
+    ...(profile === 'setup' ? [manifest.setupWriteExceptions ?? []] : []),
+    ...(profile === 'settings' ? [manifest.settingsWriteExceptions ?? []] : []),
+  ];
+}
+
+/** One privilege a runtime role holds under a profile: on a table, or on one column of it. */
+export interface RuntimeRolePrivilege {
+  table: string;
+  privilege: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
+  /** Set for a column privilege (`UPDATE` of one column). */
+  column?: string;
+}
+
+/**
+ * Every privilege `buildPostgresRuntimeGrantStatements` grants for a profile, one per table (or
+ * column), read from the same manifest lists: what a role left as that profile's grants holds.
+ * For a readiness check of a connected role.
+ */
+export function runtimeRolePrivileges(
+  manifest: RuntimeRolePermissionManifest,
+  profile: RuntimeDatabaseProfile
+): RuntimeRolePrivilege[] {
+  // The same profile validation as the grant statements (unknown or unsupported profiles throw).
+  buildPostgresRuntimeGrantStatements(manifest, 'runtime_role_privileges_check', profile);
+  const targets = [...manifest.tables, ...manifest.views];
+  if (profile === 'read_write')
+    return [
+      ...manifest.tables.flatMap((table) =>
+        (['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const).map((privilege) => ({
+          table,
+          privilege,
+        }))
+      ),
+      ...manifest.views.map((table) => ({ table, privilege: 'SELECT' as const })),
+    ];
+  const privileges: RuntimeRolePrivilege[] = targets.map((table) => ({
+    table,
+    privilege: 'SELECT',
+  }));
+  for (const exceptions of profileWriteExceptions(manifest, profile))
+    for (const exception of exceptions) {
+      for (const privilege of exception.tablePrivileges ?? [])
+        privileges.push({ table: exception.table, privilege });
+      for (const column of exception.updatableColumns ?? [])
+        privileges.push({ table: exception.table, privilege: 'UPDATE', column });
+    }
+  return privileges;
 }
 
 /**
@@ -266,10 +317,11 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
   // users, roles, assignments or credentials beyond `read_only`.
   settingsWriteExceptions: [
     {
-      // INSERT: DatabaseSettingsCanonicalStore.create (a document's first save or first view,
-      // ON CONFLICT DO NOTHING) and compareAndSetWith's closing guard row (refused by NOT NULL
-      // unless the save won). UPDATE: compareAndSetWith's guarded update; markProjected and
-      // markPending after the projection.
+      // INSERT: DatabaseSettingsCanonicalStore.createWith (a document's first save, a plain INSERT
+      // in the batch of its record; no view creates one when the audit is co-committed) and
+      // compareAndSetWith's closing guard row (refused by NOT NULL unless the save won). UPDATE:
+      // compareAndSetWith's guarded update (all six columns); markProjected and markPending after
+      // the projection (projection_state, projected_at).
       table: 'settings_documents',
       tablePrivileges: ['INSERT'],
       updatableColumns: [

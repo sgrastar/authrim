@@ -2,7 +2,10 @@
 // real PostgreSQL Admin database reached through the restricted runtime role with the `settings`
 // grant profile, as the bootstrap creates it: the save, its encrypted audit record and the receipt
 // in one PostgreSQL transaction (expectedRowsAffected checked inside it), read back through the
-// audit list; a write the role may not make rolls the whole batch back. Core, PII and Control stay
+// audit list; a write the role may not make rolls the whole batch back. A view of an empty database
+// stores nothing, the first save creates the document with its record, and readiness checks the
+// role holds exactly the `settings` grants (assertAwsFreshAdminGrantsReady, the real catalogue
+// functions on the restricted role's own connection). Core, PII and Control stay
 // SQLite stand-ins (their side of the save is read-only). The first administrator is enrolled
 // through the setup profile over the owner connection. Skipped without AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
@@ -23,7 +26,11 @@ import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { generateAwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
-import { createAwsFreshAdminRuntime } from './admin-fresh-env';
+import {
+  AWS_FRESH_ADMIN_GRANTS_NOT_READY,
+  assertAwsFreshAdminGrantsReady,
+  createAwsFreshAdminRuntime,
+} from './admin-fresh-env';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const adminMigrations = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
@@ -135,7 +142,12 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     }
   });
 
-  function runtime(config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>, adminUrl: string) {
+  function runtime(
+    config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>,
+    adminUrl: string,
+    /** Replaces the real grant check (only where a test changes the grants on purpose). */
+    assertAdminGrantsReady?: () => Promise<void>
+  ) {
     const admin = createAwsFreshAdminRuntime({
       config: { ...config, origin: ADMIN },
       environmentName: 'env-pg',
@@ -151,6 +163,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       loggingCursorHmacSecret: 'C'.repeat(43),
       ...(config.mode === 'read_write' ? { adminAuditLogStore: store } : {}),
       assertStateReady: async () => undefined,
+      ...(assertAdminGrantsReady ? { assertAdminGrantsReady } : {}),
       // The adapters outlive each runtime: closing a runtime must not close them.
       createDatabase: (url: string) => {
         const adapter = adapters[url];
@@ -211,6 +224,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     await count("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'"),
     await count("SELECT COUNT(*) AS n FROM admin_audit_log WHERE event_kind='receipt'"),
   ];
+  const documents = async () => count('SELECT COUNT(*) AS n FROM settings_documents');
   const banner = async () =>
     (
       await owner.query<{ version_hash: string; document_json: string }>(
@@ -277,9 +291,55 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     expect(cookie).toBeDefined();
   }, 60_000);
 
-  it('saves the banner with its record and receipt through the settings grants', async () => {
+  it('is ready with exactly the settings grants, checked on the role itself', async () => {
+    // The sign-in above already passed the real check on every request.
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+    await expect(
+      assertAwsFreshAdminGrantsReady(adapters['postgresql://runtime@db/admin'])
+    ).resolves.toBeUndefined();
+  });
+
+  it('is not ready when the role lacks a privilege of the settings grants', async () => {
+    await owner.query(`REVOKE UPDATE (projected_at) ON TABLE settings_documents FROM "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await owner.query(`GRANT UPDATE (projected_at) ON TABLE settings_documents TO "${role}"`);
+    }
+    await owner.query(`REVOKE INSERT ON TABLE admin_audit_log FROM "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await owner.query(`GRANT INSERT ON TABLE admin_audit_log TO "${role}"`);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it.each(['log_iceberg_records', 'admin_audit_log'])(
+    'is not ready when the role may DELETE from %s',
+    async (table) => {
+      await owner.query(`GRANT DELETE ON TABLE ${table} TO "${role}"`);
+      try {
+        await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+      } finally {
+        await owner.query(`REVOKE DELETE ON TABLE ${table} FROM "${role}"`);
+      }
+      await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+    }
+  );
+
+  it('shows the banner of an empty database without storing anything', async () => {
     const view = await send(writing.app, BANNER, { cookie });
     expect(view.status).toBe(200);
+    expect((await send(writing.app, '/api/admin/me/session', { cookie })).status).toBe(200);
+    expect(await documents()).toBe(0);
+    expect(await auditRows()).toEqual([0, 0, 0]);
+  });
+
+  it('creates the banner on its first save, with its record and receipt, through the settings grants', async () => {
+    const view = await send(writing.app, BANNER, { cookie });
+    expect(view.status).toBe(200);
+    expect(await documents()).toBe(0);
     const saved = await send(writing.app, BANNER, {
       method: 'PATCH',
       cookie,
@@ -287,6 +347,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     });
     expect(saved.status).toBe(200);
     expect(saved.body.version).toBe((await banner())?.version_hash);
+    expect(await documents()).toBe(1);
     expect(await auditRows()).toEqual([1, 1, 1]);
     const list = await send(writing.app, '/api/admin/admin-audit-log', {
       cookie,
@@ -300,9 +361,16 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
 
   it('rolls the save back when the role may not write the audit record', async () => {
     const before = await banner();
+    // Readiness would refuse the request first; this case is about the batch, so the grant check
+    // is replaced for this runtime alone.
+    const unchecked = runtime(
+      { profile: 'm1_settings', mode: 'read_write' },
+      'postgresql://runtime@db/admin',
+      async () => undefined
+    );
     await owner.query(`REVOKE INSERT ON TABLE log_iceberg_records FROM "${role}"`);
     try {
-      const refused = await send(writing.app, BANNER, {
+      const refused = await send(unchecked.app, BANNER, {
         method: 'PATCH',
         cookie,
         body: { ifMatch: before?.version_hash, set: { 'environment_banner.text': 'Lost' } },
@@ -313,6 +381,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     }
     expect(await banner()).toEqual(before);
     expect(await auditRows()).toEqual([1, 1, 1]);
+    await unchecked.admin.close();
     await writing.admin.close();
   });
 });

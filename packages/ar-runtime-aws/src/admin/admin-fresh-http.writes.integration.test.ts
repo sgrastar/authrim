@@ -20,6 +20,7 @@ import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { AwsAdminApiConfig } from './admin-api-config';
 import { generateAwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsFreshAdminRuntime } from './admin-fresh-env';
+import { generateVersion } from '@authrim/ar-lib-core/utils/settings-manager';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const ADMIN = 'https://admin.example.test';
@@ -79,6 +80,9 @@ const audit = createPostgresAuditRuntimePorts(
 );
 // Generated once, as the bootstrap's first initialise does; every runtime below shares it.
 const store = generateAwsAdminAuditLogStore();
+// SQLite has no privilege catalogue: the grant check of a writing composition is this explicit
+// seam here (the real one runs in the PostgreSQL test and refuses any other engine).
+const grantsReady = vi.fn(async (_admin: unknown, _profile: string) => undefined);
 
 function runtime(config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>, withStore = true) {
   const admin = createAwsFreshAdminRuntime({
@@ -97,6 +101,7 @@ function runtime(config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>, withStore 
     ...(withStore ? { adminAuditLogStore: store } : {}),
     assertStateReady: async () => undefined,
     createDatabase,
+    assertAdminGrantsReady: grantsReady,
   });
   const { app } = createAwsSamlRuntime({
     tenants: [],
@@ -145,6 +150,7 @@ const auditRows = () => [
   count("SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='event_receipt'"),
   count("SELECT COUNT(*) AS n FROM admin_audit_log WHERE event_kind='receipt'"),
 ];
+const documentCount = () => count('SELECT COUNT(*) AS n FROM settings_documents');
 const bannerRow = () =>
   adminDb
     .prepare(
@@ -201,6 +207,20 @@ describe('fresh environment with settings writes: the environment banner and its
     expect(() => admin.env()).toThrow('aws_admin_api_audit_store_required');
   });
 
+  it('checks the Admin role holds the settings grants, and is not ready when it does not', async () => {
+    grantsReady.mockClear();
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+    expect(grantsReady).toHaveBeenCalledWith(adapters['postgresql://runtime@db/admin'], 'settings');
+    grantsReady.mockRejectedValueOnce(new Error('aws_fresh_admin_grants_not_ready'));
+    await expect(writing.admin.assertReady()).rejects.toThrow('aws_fresh_admin_grants_not_ready');
+    // A read-only composition keeps its readiness as before: no grant check.
+    grantsReady.mockClear();
+    const reading = runtime({ profile: 'm0', mode: 'read_only' }, false);
+    await expect(reading.admin.assertReady()).resolves.toBeUndefined();
+    expect(grantsReady).not.toHaveBeenCalled();
+    await reading.admin.close();
+  });
+
   it('composes the hot-only log store and the co-commit switch, and nothing else of the store', async () => {
     await expect(writing.admin.assertReady()).resolves.toBeUndefined();
     const env = writing.admin.env() as unknown as Record<string, unknown>;
@@ -230,9 +250,76 @@ describe('fresh environment with settings writes: the environment banner and its
     expect(cookie).toBeDefined();
   }, 60_000);
 
+  it('shows the banner of an empty database without storing anything', async () => {
+    const view = await send(writing.app, BANNER, { cookie });
+    expect(view.status).toBe(200);
+    // The version of the empty document, the one a first view used to store.
+    expect(view.body.version).toBe(generateVersion({}));
+    // Nor does any other view of the profile (each reads settings through SETTINGS or the manager).
+    for (const path of [
+      '/api/admin/me/session',
+      '/api/admin/tenants',
+      '/api/admin/notices',
+      '/api/admin/users',
+      '/api/admin/sessions',
+      '/api/admin/roles',
+      '/api/admin/admins',
+      '/api/admin/tenants/default/info',
+      '/api/admin/admin-audit-log',
+    ])
+      expect((await send(writing.app, path, { cookie, tenant: 'default' })).status).toBeLessThan(
+        500
+      );
+    expect(documentCount()).toBe(0);
+    expect(auditRows()).toEqual([0, 0, 0]);
+  });
+
+  it('leaves no document when the first save would leave its record unwritten', async () => {
+    const view = await send(writing.app, BANNER, { cookie });
+    adminDb.exec(
+      "CREATE TRIGGER skip_record BEFORE INSERT ON log_iceberg_records WHEN NEW.record_kind='record' BEGIN SELECT RAISE(IGNORE); END"
+    );
+    try {
+      const refused = await send(writing.app, BANNER, {
+        method: 'PATCH',
+        cookie,
+        body: { ifMatch: view.body.version, set: { 'environment_banner.text': 'Lost' } },
+      });
+      expect(refused.status).toBeGreaterThanOrEqual(500);
+    } finally {
+      adminDb.exec('DROP TRIGGER skip_record');
+    }
+    expect(documentCount()).toBe(0);
+    expect(auditRows()).toEqual([0, 0, 0]);
+  });
+
+  it('lets exactly one of two concurrent first saves create the document, with one record', async () => {
+    const view = await send(writing.app, BANNER, { cookie });
+    const save = (text: string) =>
+      send(writing.app, BANNER, {
+        method: 'PATCH',
+        cookie,
+        body: { ifMatch: view.body.version, set: { 'environment_banner.text': text } },
+      });
+    const results = await Promise.all([save('First'), save('Second')]);
+    expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+    expect(results.find((result) => result.status === 409)?.body).toMatchObject({
+      error: 'conflict',
+    });
+    expect(documentCount()).toBe(1);
+    const winner = results.find((result) => result.status === 200);
+    expect(bannerRow()?.version_hash).toBe(winner?.body.version);
+    expect(auditRows()).toEqual([1, 1, 1]);
+    // Back to an empty database for the save below.
+    adminDb.exec('DELETE FROM settings_documents');
+    adminDb.exec('DELETE FROM log_iceberg_records');
+    adminDb.exec('DELETE FROM admin_audit_log');
+  });
+
   it('saves the banner with exactly one encrypted record and its receipt, in one batch', async () => {
     const view = await send(writing.app, BANNER, { cookie });
     expect(view.status).toBe(200);
+    expect(documentCount()).toBe(0);
     const before = bannerRow();
     expect(auditRows()).toEqual([0, 0, 0]);
     const saved = await send(writing.app, BANNER, {
@@ -260,6 +347,7 @@ describe('fresh environment with settings writes: the environment banner and its
       'environment_banner.text': 'Writes on AWS',
     });
     expect(auditRows()).toEqual([1, 1, 1]);
+    expect(documentCount()).toBe(1);
   });
 
   it('shows the saved banner to another instance at once', async () => {
