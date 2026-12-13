@@ -1,7 +1,7 @@
 import { LOG_ICEBERG_PII_SUBJECT_ID } from './log-iceberg-erasure-filter';
 import { retireLogIcebergRetryObject } from './log-iceberg-retry-marker';
 import { createLogIcebergPhysicalErasurePort } from './log-iceberg-physical-erasure';
-import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease, logIcebergDbNow } from './log-iceberg-lease';
 import { ensureColdErasureSweep } from './log-archive-cold-sweeps';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
@@ -127,10 +127,12 @@ export async function eraseLogIcebergSubjectPage(
   const id = await logIcebergDigest(
     JSON.stringify([input.tenantId, input.sourceDataset, input.subjectId])
   );
+  // Hot-only may run on PostgreSQL; the remote archive and local staging keep the D1 clock text.
+  const dbNow = config.hotOnly ? logIcebergDbNow(ports.admin) : LOG_ICEBERG_DB_NOW;
   await ports.admin.execute(
     `INSERT INTO log_iceberg_governance
     (id,governance_kind,tenant_id,tenant_key,source_dataset,subject_id,state,created_at,updated_at)
-    VALUES(?,'subject_erasure',?,?,?,?,'pending',${LOG_ICEBERG_DB_NOW},${LOG_ICEBERG_DB_NOW})
+    VALUES(?,'subject_erasure',?,?,?,?,'pending',${dbNow},${dbNow})
     ON CONFLICT(tenant_id,source_dataset,subject_id) WHERE governance_kind='subject_erasure' DO NOTHING`,
     [id, input.tenantId, input.tenantKey, input.sourceDataset, input.subjectId]
   );
@@ -147,6 +149,8 @@ export async function eraseLogIcebergSubjectPage(
     saved.source_dataset !== input.sourceDataset
   )
     throw new Error('log_iceberg_erasure_identity_changed');
+  // Hot-only: the Admin database rows are the only copies, so deleting them is the whole erasure.
+  if (config.hotOnly) return eraseHotOnlySubjectPage(ports, saved, input, dbNow);
   // Local staging has no cold archive witness. The durable deny remains, and
   // no remote physical-erasure proof is invented for this environment.
   if (config.localStagingOnly) return { complete: false, removed: saved.removed_count };
@@ -553,7 +557,8 @@ function matchesHeaderSubject(headerJson: string | null, subjectId: string): boo
 function eventStatements(
   lease: LogIcebergTableLease,
   job: ErasureRow,
-  values: readonly ErasedEvent[]
+  values: readonly ErasedEvent[],
+  dbNow: string = LOG_ICEBERG_DB_NOW
 ): PreparedStatement[] {
   const unique = new Map<string, ErasedEvent>();
   for (const value of values) {
@@ -576,7 +581,7 @@ function eventStatements(
   if (!events.length) {
     return [
       {
-        sql: `UPDATE log_iceberg_governance SET updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+        sql: `UPDATE log_iceberg_governance SET updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
         params: [job.id, ...lease.params],
       },
     ];
@@ -585,14 +590,14 @@ function eventStatements(
   const placeholders = receiptIds.map(() => '?').join(',');
   const statements: PreparedStatement[] = [
     {
-      sql: `UPDATE log_iceberg_governance SET removed_count=removed_count+(?-(SELECT COUNT(*) FROM log_iceberg_records r WHERE r.record_kind='event_receipt' AND r.id IN(${placeholders}) AND r.state='erased')),updated_at=${LOG_ICEBERG_DB_NOW} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+      sql: `UPDATE log_iceberg_governance SET removed_count=removed_count+(CAST(? AS BIGINT)-(SELECT COUNT(*) FROM log_iceberg_records r WHERE r.record_kind='event_receipt' AND r.id IN(${placeholders}) AND r.state='erased')),updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
       params: [events.length, ...receiptIds, job.id, ...lease.params],
     },
   ];
   for (const event of events) {
     statements.push({
       sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
-       SELECT ?,'event_receipt',?,?,?,'erased',${LOG_ICEBERG_DB_NOW},?,?,${LOG_ICEBERG_DB_NOW} WHERE ${lease.predicate}
+       SELECT ?,'event_receipt',?,?,?,'erased',${dbNow},CAST(? AS BIGINT),?,${dbNow} WHERE ${lease.predicate}
        ON CONFLICT(id) DO UPDATE SET state=CASE WHEN log_iceberg_records.record_kind='event_receipt' AND log_iceberg_records.tenant_id=excluded.tenant_id AND log_iceberg_records.source_dataset=excluded.source_dataset AND log_iceberg_records.payload_hmac=excluded.payload_hmac AND (log_iceberg_records.expires_at=excluded.expires_at OR (log_iceberg_records.expires_at IS NULL AND excluded.expires_at IS NULL)) THEN 'erased' ELSE NULL END`,
       params: [
         logIcebergEventReceiptId(event.id),
@@ -687,8 +692,9 @@ async function cleanLocalCopies(
   ports: LogIcebergSubjectErasurePorts,
   lease: LogIcebergTableLease,
   job: ErasureRow,
-  input: LogIcebergSubjectErasureInput
-): Promise<void> {
+  input: LogIcebergSubjectErasureInput,
+  dbNow: string = LOG_ICEBERG_DB_NOW
+): Promise<number> {
   const subjectPattern = `%"subject_id":"${input.subjectId}"%`;
   const candidates = await ports.admin.query<{
     id: string;
@@ -717,13 +723,19 @@ async function cleanLocalCopies(
   const statements = eventStatements(
     lease,
     job,
-    [...rows, ...outbox].map((r) => ({ id: r.id, hmac: r.payload_hmac, expiry: r.expires_at }))
+    [...rows, ...outbox].map((r) => ({
+      id: r.id,
+      hmac: r.payload_hmac,
+      // node-pg returns BIGINT as a string; the receipt comparison needs the number.
+      expiry: r.expires_at === null ? null : Number(r.expires_at),
+    })),
+    dbNow
   );
   if (batches.length) {
     const batchPlaceholders = batches.map(() => '?').join(',');
     statements.push(
       {
-        sql: `UPDATE log_object_catalog SET status='done',last_error_code=?,updated_at=${LOG_ICEBERG_DB_NOW} WHERE object_kind='iceberg_batch' AND id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
+        sql: `UPDATE log_object_catalog SET status='done',last_error_code=?,updated_at=${dbNow} WHERE object_kind='iceberg_batch' AND id IN(${batchPlaceholders}) AND tenant_id=? AND source_dataset=? AND ${lease.predicate}`,
         params: [
           'log_iceberg_erasure_' + job.id,
           ...batches,
@@ -754,7 +766,7 @@ async function cleanLocalCopies(
   if (outbox.length) {
     const outboxPlaceholders = outbox.map(() => '?').join(',');
     statements.push({
-      sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${LOG_ICEBERG_DB_NOW} WHERE id IN(${outboxPlaceholders}) AND tenant_id=? AND source_dataset=? AND subject_id=? AND ${lease.predicate}`,
+      sql: `UPDATE log_iceberg_outbox SET state='erased',updated_at=${dbNow} WHERE id IN(${outboxPlaceholders}) AND tenant_id=? AND source_dataset=? AND subject_id=? AND ${lease.predicate}`,
       params: [
         ...outbox.map((r) => r.id),
         input.tenantId,
@@ -766,6 +778,43 @@ async function cleanLocalCopies(
   }
   await ports.admin.batch(statements);
   await lease.assert();
+  return rows.length + outbox.length;
+}
+/** Database-local pages one hot-only erasure call takes before it returns (32 rows each). */
+const HOT_ONLY_ERASURE_PAGES = 8;
+/** Lease task of the hot-only store (it has no table UUID): `log_iceberg:hot_only`. */
+export const LOG_ICEBERG_HOT_ONLY_LEASE = 'hot_only';
+/**
+ * Hot-only erasure. The encrypted rows in the Admin database are the only copies (no export, no
+ * Catalog, no retry objects), so the erasure physically deletes them in bounded pages, each page
+ * with its erased receipts in one batch, and completes once none is left. The deny row written
+ * first stays for good: it keeps late writes of the subject out, and the read path filters by it.
+ * A Pipeline outbox row (never written in this scheduled-only mode) would still need its retry
+ * object retired remotely, so the erasure stays incomplete rather than claim it.
+ */
+async function eraseHotOnlySubjectPage(
+  ports: LogIcebergSubjectErasurePorts,
+  job: ErasureRow,
+  input: LogIcebergSubjectErasureInput,
+  dbNow: string
+): Promise<{ complete: boolean; removed: number }> {
+  const lease = new LogIcebergTableLease(ports.admin, LOG_ICEBERG_HOT_ONLY_LEASE, dbNow);
+  if (!(await lease.acquire())) return { complete: false, removed: Number(job.removed_count) };
+  const removed = async () => Number((await loadJob(ports.admin, job.id)).removed_count);
+  try {
+    for (let page = 0; page < HOT_ONLY_ERASURE_PAGES; page++)
+      if ((await cleanLocalCopies(ports, lease, job, input, dbNow)) === 0) break;
+    if (await localCopiesRemain(ports.admin, input))
+      return { complete: false, removed: await removed() };
+    await ports.admin.execute(
+      `UPDATE log_iceberg_governance SET state='completed',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,
+      [job.id, ...lease.params]
+    );
+    await lease.assert();
+    return { complete: true, removed: await removed() };
+  } finally {
+    await lease.release();
+  }
 }
 async function localCopiesRemain(
   admin: DatabaseAdapter,

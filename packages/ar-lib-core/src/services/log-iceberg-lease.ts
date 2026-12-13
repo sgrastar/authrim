@@ -19,14 +19,20 @@ export function logIcebergDbNow(adapter: Pick<DatabaseAdapter, 'getType'>): stri
 export class LogIcebergTableLease {
   readonly token = crypto.randomUUID();
   readonly taskId: string;
+  /**
+   * @param dbNow The database clock as SQL. The remote archive's callers keep the D1/SQLite
+   * default; the hot-only store passes `logIcebergDbNow(admin)` so the lease also runs on
+   * PostgreSQL.
+   */
   constructor(
     readonly admin: DatabaseAdapter,
-    tableUuid: string
+    tableUuid: string,
+    readonly dbNow: string = LOG_ICEBERG_DB_NOW
   ) {
     this.taskId = `log_iceberg:${tableUuid}`;
   }
   get predicate(): string {
-    return `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${LOG_ICEBERG_DB_NOW})`;
+    return `EXISTS(SELECT 1 FROM admin_coordination_state WHERE scope_id='__platform__' AND namespace='scheduled_task_lease' AND state_key=? AND lease_owner=? AND lease_expires_at>${this.dbNow})`;
   }
   get params(): string[] {
     return [this.taskId, this.token];
@@ -35,9 +41,9 @@ export class LogIcebergTableLease {
     try {
       await this.admin.execute(
         `INSERT INTO admin_coordination_state(scope_id,namespace,state_key,lease_owner,lease_expires_at,updated_at)
-        VALUES('__platform__','scheduled_task_lease',?,?,${LOG_ICEBERG_DB_NOW}+60000,${LOG_ICEBERG_DB_NOW})
+        VALUES('__platform__','scheduled_task_lease',?,?,${this.dbNow}+60000,${this.dbNow})
         ON CONFLICT(scope_id,namespace,state_key) DO UPDATE SET lease_owner=excluded.lease_owner,lease_expires_at=excluded.lease_expires_at,updated_at=excluded.updated_at
-        WHERE admin_coordination_state.lease_expires_at<=${LOG_ICEBERG_DB_NOW}`,
+        WHERE admin_coordination_state.lease_expires_at<=${this.dbNow}`,
         this.params
       );
     } catch (error) {
