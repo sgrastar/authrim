@@ -81,10 +81,7 @@ const routes = Object.entries(resources).filter(
 test('existing-issuer ingress forwards preflight to the same strict runtime route filter', () => {
   // This stack already forwards all methods; tenant-specific CORS is owned by ar-auth.
   assert.match(issuerTemplateBody, /RouteKey: \$default/u);
-  assert.match(
-    issuerTemplateBody,
-    /Target: !Join \['', \['integrations\/', !Ref LambdaIntegration\]\]/u
-  );
+  assert.match(issuerTemplateBody, /Target: !Join \['', \['integrations\/', !Ref LambdaIntegration\]\]/u);
   assert.ok(!issuerTemplateBody.includes('CorsConfiguration:'));
   assert.equal(resources.BrowserApi.Properties.CorsConfiguration, undefined);
 });

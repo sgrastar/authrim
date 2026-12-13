@@ -66,12 +66,7 @@ before(async () => {
 test('API-only packaging uses its own bundle but preserves the Lambda handler filename', async () => {
   const apiSource = 'export const handler = () => "API_ONLY_SENTINEL";\n';
   await writeFile(join(directory, 'lambda-api.mjs'), apiSource);
-  const receipt = await packageServingArtifact({
-    entry: 'lambda',
-    outputDirectory: directory,
-    caBundlePath: caPath,
-    loginUi: 'none',
-  });
+  const receipt = await packageServingArtifact({ entry: 'lambda', outputDirectory: directory, caBundlePath: caPath, loginUi: 'none' });
   assert.equal(receipt.handler, 'lambda.handler');
   assert.deepEqual(receipt.files, ['certs/rds-ca.pem', 'lambda.mjs']);
   const content = await execute('unzip', ['-p', join(directory, 'lambda.zip'), 'lambda.mjs']);
