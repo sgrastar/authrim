@@ -574,7 +574,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       expect(items).toHaveLength(3);
       cursor = pagination.next_cursor as string;
       // The cursor is a position in the store (its slot names no snapshot), not a window cursor.
-      expect(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))).toMatchObject({
+      expect(JSON.parse(atob(cursor.replaceAll('-', '+').replaceAll('_', '/')))).toMatchObject({
         v: 2,
         snapshotId: 'hot.0',
       });
