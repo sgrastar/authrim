@@ -52,10 +52,7 @@ test('uses the plan’s new-environment mode value', () => {
 
 test('a new environment without the opt-in keeps its exact configuration bytes', () => {
   // Computed with the scripts before the Control database existed (origin/develop).
-  assert.equal(
-    digest(base()),
-    'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74'
-  );
+  assert.equal(digest(base()), 'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74');
   assert.equal(
     digest(
       base({
@@ -112,10 +109,9 @@ test('refuses the opt-in outside a new environment, in the input and in a hand-w
   assert.throws(() => configure({ ...rehearsal, controlDatabase: {} }), {
     code: 'aws_setup_configuration_input_invalid',
   });
-  assert.throws(
-    () => normalizeExecutionConfig({ ...configure(rehearsal), controlDatabase: {} }),
-    { code: 'aws_setup_control_database_requires_new_environment' }
-  );
+  assert.throws(() => normalizeExecutionConfig({ ...configure(rehearsal), controlDatabase: {} }), {
+    code: 'aws_setup_control_database_requires_new_environment',
+  });
   assert.throws(
     () => normalizeSetupControlDatabase({ mode: 'existing-issuer', controlDatabase: {} }),
     { code: 'aws_setup_control_database_requires_new_environment' }
@@ -127,7 +123,10 @@ test('the database bootstrap template maps the parameter to the job variable for
     new URL('../deploy/saml-idp-db-bootstrap.yaml', import.meta.url),
     'utf8'
   );
-  assert.match(template, /\n {2}ControlDatabase:\n {4}Type: String\n {4}Default: disabled\n {4}AllowedValues: \[disabled, enabled\]\n/u);
+  assert.match(
+    template,
+    /\n {2}ControlDatabase:\n {4}Type: String\n {4}Default: disabled\n {4}AllowedValues: \[disabled, enabled\]\n/u
+  );
   assert.match(
     template,
     /\n {2}ControlDatabaseRequiresFreshEnvironment:\n {4}RuleCondition: !Equals \[!Ref ControlDatabase, enabled\]\n {4}Assertions:\n {6}- Assert: !Equals \[!Ref DeploymentKind, fresh_environment\]\n/u
