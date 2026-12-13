@@ -497,4 +497,35 @@ describe('the run log', () => {
     expect(lines(info)[0]?.failures).toEqual([]);
     info.mockRestore();
   });
+  it('logs the work hot-only stages deferred, a skipped re-verification visit included, without failing', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      hotOnly: true,
+      exportIntervalMinutes: null,
+      tableUuid: null,
+      generation: 'generation',
+    });
+    mocks.hotExpiry.mockResolvedValue({ removed: 0, failed: 0, deferred: 2, complete: false });
+    mocks.hotPurge.mockResolvedValue({
+      removed: 0,
+      failed: 0,
+      deferred: 0,
+      completed: 0,
+      complete: true,
+    });
+    mocks.hotPurgeReverify.mockResolvedValue({
+      verified: 1,
+      stragglers: 0,
+      failed: 0,
+      deferred: 0,
+    });
+    mocks.erasureReverify.mockResolvedValue({ verified: 0, stragglers: 0, failed: 0, deferred: 1 });
+    await expect(tick(0)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+    const [line] = lines(info);
+    expect(line?.message).toBe('Log archive maintenance run completed');
+    expect(line?.failures).toEqual([]);
+    expect(line?.deferred).toEqual({ expiry: 2, erasure_reverify: 1 });
+    info.mockRestore();
+  });
 });

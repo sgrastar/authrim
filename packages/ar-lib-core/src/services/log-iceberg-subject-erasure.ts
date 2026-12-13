@@ -873,17 +873,18 @@ async function eraseHotOnlySubjectPage(
 /** Database-local pages one re-verification visit of a completed hot-only erasure takes. */
 const HOT_ONLY_REVERIFY_PAGES = 4;
 /**
- * Re-verifies completed hot-only subject erasures, for good: each run visits the
- * `LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES` completed erasures verified least recently (their
- * `updated_at`, the database clock) and deletes any copy of the subject found (a writer that was
- * mid-commit when the deny committed, see the module header) with the erasure's own batches, at
- * most `HOT_ONLY_REVERIFY_PAGES`, counted in the erasure's `removed_count`. Every batch, an empty
- * one included, touches `updated_at`, which moves the erasure to the back of the rotation; a failed
- * or deferred visit is moved back too, so no erasure holds up the others. The state stays
- * `completed`. Each visit takes the hot-only lease and the tenant's backup permit, as the erasure
- * does; a visit whose lease is held by a running erasure is skipped and comes first next run. Its
- * own call (and deadline) in log maintenance, after the pending erasures, so neither starves the
- * other.
+ * Re-verifies completed hot-only subject erasures, for good: each run visits, until its deadline,
+ * up to `LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES` completed erasures verified least recently (their
+ * `updated_at`, the database clock), each once, and deletes any copy of the subject found (a
+ * writer that was mid-commit when the deny committed, see the module header) with the erasure's
+ * own batches, at most `HOT_ONLY_REVERIFY_PAGES`, counted in the erasure's `removed_count`. Every
+ * batch, an empty one included, touches `updated_at`, so every visit, one that used all its batches
+ * included, moves the erasure to the back of the rotation; a failed or deferred visit is moved back
+ * too, so no erasure holds up the others. The state stays `completed`. Each visit takes the
+ * hot-only lease and the tenant's backup permit, as the erasure does; a visit whose lease is held
+ * by a running erasure is skipped, counted as `deferred`, and comes first next run; the run stops
+ * there, as the lease is the same for every erasure. Its own call (and deadline) in log
+ * maintenance, after the pending erasures, so neither starves the other.
  */
 export async function reverifyLogIcebergHotOnlySubjectErasures(
   config: LogIcebergConfig,
@@ -914,21 +915,26 @@ export async function reverifyLogIcebergHotOnlySubjectErasures(
         subjectId: job.subject_id,
       };
       validate(input);
-      const clean = await ports.cover(job.tenant_id, async () => {
+      const visit = await ports.cover(job.tenant_id, async () => {
         const lease = new LogIcebergTableLease(ports.admin, LOG_ICEBERG_HOT_ONLY_LEASE, dbNow);
-        if (!(await lease.acquire())) return false;
+        if (!(await lease.acquire())) return 'busy' as const;
         try {
           for (let page = 0; page < HOT_ONLY_REVERIFY_PAGES; page++) {
             const count = await cleanLocalCopies(ports, lease, job, input, dbNow);
             removed += count;
-            if (count === 0) return true;
+            if (count === 0) return 'clean' as const;
           }
-          return false;
+          return 'left' as const;
         } finally {
           await lease.release();
         }
       });
-      if (clean) result.verified++;
+      if (visit === 'clean') result.verified++;
+      if (visit === 'busy') {
+        // Skipped, not verified: reported, so a rotation that stays stalled does not read as clean.
+        result.deferred++;
+        break;
+      }
     } catch (error) {
       if (isTenantBackupMutationDeferred(error)) result.deferred++;
       else result.failed++;

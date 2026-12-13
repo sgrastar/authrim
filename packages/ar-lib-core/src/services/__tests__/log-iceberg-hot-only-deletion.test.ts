@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveLogIcebergConfig } from '../log-iceberg-config';
 import { emitLogIcebergRow, prepareLogIcebergRowWrite } from '../log-iceberg-emitter';
 import {
+  LOG_ICEBERG_HOT_ONLY_LEASE,
   eraseLogIcebergSubject,
   eraseLogIcebergSubjectPage,
   reverifyLogIcebergHotOnlySubjectErasures,
@@ -10,15 +11,18 @@ import {
 import {
   LOG_ICEBERG_HOT_ONLY_EXPIRY_CURSOR_JOB_TYPE,
   LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE,
+  LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES,
   LOG_ICEBERG_HOT_ONLY_STRAGGLER_EVENT,
   expireLogIcebergHotOnlyRecords,
   purgeLogIcebergHotOnlyTenants,
+  readLogIcebergHotOnlyReverificationOldestAt,
   requestLogIcebergHotOnlyTenantPurge,
   reverifyLogIcebergHotOnlyTenantPurges,
   runLogIcebergHotOnlyExpiry,
   runLogIcebergHotOnlyTenantPurge,
   runLogIcebergHotOnlyTenantPurgeReverification,
 } from '../log-iceberg-hot-only-deletion';
+import { LogIcebergTableLease, logIcebergDbNow } from '../log-iceberg-lease';
 import { createLogIcebergWritePort } from '../log-iceberg-runtime';
 import { TenantBackupMutationDeferredError } from '../tenant-portability/covered-mutation';
 import { logProducerFixture } from './log-iceberg-producer-fixture';
@@ -482,6 +486,9 @@ describe('hot-only subject erasure', () => {
 });
 
 describe('hot-only re-verification of completed write fences', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
   const coverAll = <T>(_: string, run: () => Promise<T>) => run();
   const stragglerEvents = (spy: { mock: { calls: unknown[][] } }) =>
     spy.mock.calls.filter((call) => String(call[0]).includes(LOG_ICEBERG_HOT_ONLY_STRAGGLER_EVENT))
@@ -595,11 +602,13 @@ describe('hot-only re-verification of completed write fences', () => {
         },
       });
     };
-    for (let i = 0; i < 3; i++) expect(await run()).toMatchObject({ verified: 2, failed: 0 });
-    expect(visits[0]).toEqual(['tenant-1', 'tenant-2']);
-    expect(visits[1]).toEqual(['tenant-3', 'tenant-4']);
-    expect(visits[2]?.[0]).toBe('tenant-5');
-    expect(new Set(visits.flat())).toEqual(new Set(tenants));
+    // One run visits every completed fence once, least recently verified first.
+    expect(await run()).toMatchObject({ verified: 5, failed: 0 });
+    expect(visits[0]).toEqual(tenants);
+    // Each was moved to the back: the next run visits each once again, none twice.
+    expect(await run()).toMatchObject({ verified: 5, failed: 0 });
+    expect(new Set(visits[1])).toEqual(new Set(tenants));
+    expect(visits[1]).toHaveLength(5);
 
     // The same rotation for completed erasures.
     for (const subject of [SUBJECT, OTHER_SUBJECT])
@@ -655,7 +664,7 @@ describe('hot-only re-verification of completed write fences', () => {
     };
     // Re-verification never visits, touches or completes a requested purge.
     expect(await reverifyLogIcebergHotOnlyTenantPurges(f.config, ports)).toMatchObject({
-      verified: 2,
+      verified: 9,
     });
     expect(visited).not.toContain('tenant-a');
     expect(f.records()).toEqual(['tenant-a/open-1']);
@@ -682,19 +691,190 @@ describe('hot-only re-verification of completed write fences', () => {
     expect(
       await reverifyLogIcebergHotOnlyTenantPurges(f.config, {
         admin,
-        cover: async (tenantId) => {
+        cover: async (tenantId, work) => {
           if (tenantId === 'tenant-1') throw new TenantBackupMutationDeferredError();
-          throw new Error('boom');
+          if (tenantId === 'tenant-2') throw new Error('boom');
+          return work();
         },
       })
-    ).toEqual({ verified: 0, stragglers: 0, failed: 1, deferred: 1 });
+    ).toEqual({ verified: 1, stragglers: 0, failed: 1, deferred: 1 });
+    // All three moved to the back (the database clock), still completed.
     expect(
       f.db
         .prepare(
-          "SELECT tenant_id FROM admin_jobs WHERE job_type=? AND purge_state='completed' ORDER BY updated_at,tenant_id LIMIT 1"
+          "SELECT COUNT(*) AS n FROM admin_jobs WHERE job_type=? AND status='completed' AND purge_state='completed' AND updated_at>3"
         )
-        .all(LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE)
-    ).toEqual([{ tenant_id: 'tenant-3' }]);
+        .get(LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE)
+    ).toEqual({ n: 3 });
+  });
+
+  /** Completes a purge request for each tenant directly, verified at past times 1, 2, ... */
+  const completedPurges = async (
+    f: Awaited<ReturnType<typeof fixture>>,
+    tenants: readonly string[]
+  ) => {
+    const admin = f.env.DB_ADMIN as never;
+    for (const [i, tenantId] of tenants.entries()) {
+      await requestLogIcebergHotOnlyTenantPurge(f.config, admin, tenantId);
+      f.db
+        .prepare(
+          "UPDATE admin_jobs SET status='completed',purge_state='completed',updated_at=? WHERE job_type=? AND tenant_id=?"
+        )
+        .run(i + 1, LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE, tenantId);
+    }
+  };
+  /** A deadline clock: each fence visit takes one tick. */
+  const tickingClock = () => {
+    let clock = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    return {
+      deadline: (visits: number) => clock + visits,
+      cover:
+        (visited: string[]) =>
+        <T>(tenantId: string, run: () => Promise<T>) => {
+          visited.push(tenantId);
+          clock++;
+          return run();
+        },
+    };
+  };
+
+  it('moves a fence to the back after every visit, so two with many stragglers never starve a third', async () => {
+    const f = await fixture();
+    await f.write('tenant-a', 'template', null);
+    const template = f.db
+      .prepare(
+        "SELECT * FROM log_iceberg_records WHERE record_kind='record' AND tenant_id='tenant-a'"
+      )
+      .get() as Record<string, unknown>;
+    await completedPurges(f, ['tenant-1', 'tenant-2', 'tenant-3']);
+    // More stragglers behind tenant-1 and tenant-2 than one bounded visit deletes (4 x 32).
+    const columns = Object.keys(template);
+    const insert = f.db.prepare(
+      `INSERT INTO log_iceberg_records(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`
+    );
+    for (const tenantId of ['tenant-1', 'tenant-2'])
+      for (let i = 0; i < 200; i++) {
+        const row: Record<string, unknown> = {
+          ...template,
+          id: `${tenantId}-${String(i).padStart(4, '0')}`,
+          tenant_id: tenantId,
+          event_id: `${tenantId}-${i}`,
+        };
+        insert.run(...columns.map((column) => row[column]));
+      }
+    const clock = tickingClock();
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const admin = f.env.DB_ADMIN as never;
+    const visits: string[][] = [];
+    // Time for two visits per run.
+    const run = async () => {
+      const visited: string[] = [];
+      visits.push(visited);
+      return reverifyLogIcebergHotOnlyTenantPurges(
+        f.config,
+        { admin, cover: clock.cover(visited) },
+        { deadline: clock.deadline(2) }
+      );
+    };
+    expect(await run()).toEqual({ verified: 0, stragglers: 256, failed: 0, deferred: 0 });
+    expect(visits[0]).toEqual(['tenant-1', 'tenant-2']);
+    // Both used all their batches and still have records, yet the third fence comes next.
+    expect(await run()).toEqual({ verified: 2, stragglers: 72, failed: 0, deferred: 0 });
+    expect(visits[1]).toEqual(['tenant-3', 'tenant-1']);
+  });
+
+  it('visits at most the per-run cap of fences, and stops at the deadline', async () => {
+    const f = await fixture();
+    const tenants = Array.from(
+      { length: LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES + 2 },
+      (_, i) => `tenant-${String(i).padStart(3, '0')}`
+    );
+    await completedPurges(f, tenants);
+    const clock = tickingClock();
+    const admin = f.env.DB_ADMIN as never;
+    const capped: string[] = [];
+    expect(
+      await reverifyLogIcebergHotOnlyTenantPurges(f.config, { admin, cover: clock.cover(capped) })
+    ).toMatchObject({ verified: LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES });
+    expect(capped).toEqual(tenants.slice(0, LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES));
+    // The two left over come first in the next run, which the deadline cuts after three visits.
+    const cut: string[] = [];
+    expect(
+      await reverifyLogIcebergHotOnlyTenantPurges(
+        f.config,
+        { admin, cover: clock.cover(cut) },
+        { deadline: clock.deadline(3) }
+      )
+    ).toMatchObject({ verified: 3 });
+    expect(cut.slice(0, 2)).toEqual(tenants.slice(LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES));
+    expect(cut).toHaveLength(3);
+  });
+
+  it('counts an erasure visit skipped for a busy lease as deferred, and stops there', async () => {
+    const f = await fixture();
+    for (const subject of [SUBJECT, OTHER_SUBJECT])
+      expect(
+        await eraseLogIcebergSubject(f.env, {
+          tenantId: 'tenant-a',
+          sourceDataset: 'pii.pii_log',
+          subjectId: subject,
+        })
+      ).toMatchObject({ complete: true });
+    const admin = f.env.DB_ADMIN as never;
+    const running = new LogIcebergTableLease(
+      admin,
+      LOG_ICEBERG_HOT_ONLY_LEASE,
+      logIcebergDbNow(admin)
+    );
+    expect(await running.acquire()).toBe(true);
+    const visited: string[] = [];
+    expect(
+      await reverifyLogIcebergHotOnlySubjectErasures(f.config, {
+        admin,
+        cover: (tenantId, work) => {
+          visited.push(tenantId);
+          return work();
+        },
+      })
+    ).toEqual({ verified: 0, stragglers: 0, failed: 0, deferred: 1 });
+    expect(visited).toHaveLength(1);
+    await running.release();
+    expect(
+      await reverifyLogIcebergHotOnlySubjectErasures(f.config, { admin, cover: coverAll })
+    ).toEqual({ verified: 2, stragglers: 0, failed: 0, deferred: 0 });
+  });
+
+  it('reads when the least recently re-verified completed fence was last visited', async () => {
+    const f = await fixture();
+    const admin = f.env.DB_ADMIN as never;
+    expect(await readLogIcebergHotOnlyReverificationOldestAt(admin)).toBeNull();
+    await completedPurges(f, ['tenant-1', 'tenant-2']);
+    f.db
+      .prepare('UPDATE admin_jobs SET updated_at=updated_at+5000 WHERE job_type=?')
+      .run(LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE);
+    // A requested purge is not a completed fence.
+    await requestLogIcebergHotOnlyTenantPurge(f.config, admin, 'tenant-open');
+    f.db
+      .prepare('UPDATE admin_jobs SET updated_at=0 WHERE job_type=? AND tenant_id=?')
+      .run(LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE, 'tenant-open');
+    expect(await readLogIcebergHotOnlyReverificationOldestAt(admin)).toBe(5001);
+    expect(
+      await eraseLogIcebergSubject(f.env, {
+        tenantId: 'tenant-a',
+        sourceDataset: 'pii.pii_log',
+        subjectId: SUBJECT,
+      })
+    ).toMatchObject({ complete: true });
+    f.db
+      .prepare(
+        "UPDATE log_iceberg_governance SET updated_at=4000 WHERE governance_kind='subject_erasure'"
+      )
+      .run();
+    expect(await readLogIcebergHotOnlyReverificationOldestAt(admin)).toBe(4000);
+    // A visit moves the oldest forward.
+    await reverifyLogIcebergHotOnlySubjectErasures(f.config, { admin, cover: coverAll });
+    expect(await readLogIcebergHotOnlyReverificationOldestAt(admin)).toBe(5001);
   });
 
   it('is refused outside hot-only', async () => {

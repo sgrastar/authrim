@@ -119,6 +119,9 @@ export async function runLogIcebergScheduledMaintenance(
   // otherwise only visible as `log_iceberg_maintenance_deferred`, with no cause.
   const stageMs: Record<string, number> = {};
   const failures: { stage: string; code: string }[] = [];
+  // Work a stage reported as deferred (a tenant backup asked it to wait, or a re-verification visit
+  // found the lease busy): not a failure, but logged, so a stage that never gets through is seen.
+  const deferred: Record<string, number> = {};
   const fail = (stage: string, code: string) => {
     failed = true;
     if (failures.length < MAX_LOGGED_FAILURES) failures.push({ stage, code });
@@ -135,6 +138,14 @@ export async function runLogIcebergScheduledMaintenance(
         result.failed > 0
       )
         fail(stage, 'reported_failed');
+      if (
+        result !== null &&
+        typeof result === 'object' &&
+        'deferred' in result &&
+        typeof result.deferred === 'number' &&
+        result.deferred > 0
+      )
+        deferred[stage] = (deferred[stage] ?? 0) + result.deferred;
     } catch (error) {
       // A tenant backup export asked background work to wait: this scope skips the run, which
       // is not a failure of the maintenance.
@@ -144,7 +155,7 @@ export async function runLogIcebergScheduledMaintenance(
     }
   };
   const finish = () => {
-    const details = { totalMs: Date.now() - started, stageMs, failures };
+    const details = { totalMs: Date.now() - started, stageMs, failures, deferred };
     const log = createLogger().module('LOG-ARCHIVE-MAINTENANCE');
     if (!failed) return log.info('Log archive maintenance run completed', details);
     log.warn('Log archive maintenance run had failed stages', details);

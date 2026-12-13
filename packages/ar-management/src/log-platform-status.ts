@@ -37,6 +37,7 @@ import {
   type LogIcebergCatalogEnv,
 } from '@authrim/ar-lib-core/services/log-iceberg-catalog';
 import { logIcebergPublicationVisibleSql } from '@authrim/ar-lib-core/services/log-iceberg-store';
+import { readLogIcebergHotOnlyReverificationOldestAt } from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
 import {
   HOT_MANIFEST_REWRITE_THRESHOLD,
   LOG_ARCHIVE_READ_LIMITS,
@@ -74,6 +75,14 @@ export interface LogPlatformArchiveStatus {
    * healthy archive.
    */
   hot_only: boolean;
+  /**
+   * Hot-only, platform callers only: when the least recently re-verified completed write fence
+   * (a tenant purge or a subject erasure, re-verified in rotation by log maintenance) was last
+   * visited, epoch ms. A value that keeps falling behind says the rotation is not keeping up. Null
+   * when not hot-only, for a tenant caller, when there is no completed fence, or when it cannot be
+   * read.
+   */
+  hot_only_reverify_oldest_at: number | null;
   /** Scheduled mode: how often an export is due, in minutes. */
   export_interval_minutes: number | null;
   /** `loadTable()` answered and the table is the configured one. */
@@ -494,6 +503,15 @@ async function describeColdTransfer(
   }
 }
 
+async function describeHotOnlyReverify(input: BuildLogPlatformStatusInput): Promise<number | null> {
+  try {
+    return await readLogIcebergHotOnlyReverificationOldestAt(input.adapter);
+  } catch {
+    // The view must not fail because the fence rows cannot be read.
+    return null;
+  }
+}
+
 async function describeArchive(
   input: BuildLogPlatformStatusInput
 ): Promise<{ archive: LogPlatformArchiveStatus; config: LogIcebergConfig | null }> {
@@ -505,6 +523,7 @@ async function describeArchive(
     activated_at: null,
     local_staging_only: false,
     hot_only: false,
+    hot_only_reverify_oldest_at: null,
     export_interval_minutes: null,
     reachable: false,
     reachability_error: null,
@@ -535,7 +554,11 @@ async function describeArchive(
   };
   if (config.hotOnly)
     return {
-      archive: { ...archive, reachability_error: 'log_iceberg_hot_only_archive_not_provided' },
+      archive: {
+        ...archive,
+        reachability_error: 'log_iceberg_hot_only_archive_not_provided',
+        hot_only_reverify_oldest_at: input.platform ? await describeHotOnlyReverify(input) : null,
+      },
       config,
     };
   if (config.localStagingOnly) return { archive, config };

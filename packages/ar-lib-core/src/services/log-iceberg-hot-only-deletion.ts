@@ -64,10 +64,12 @@ const TENANTS = 8;
 /** Batches one tenant gets in one run, so a large tenant cannot take the whole minute. */
 const PAGES_PER_TENANT = 4;
 /**
- * Completed write fences (tenant purges here, subject erasures in log-iceberg-subject-erasure.ts)
- * one re-verification run visits: the least recently verified first.
+ * The most completed write fences (tenant purges here, subject erasures in
+ * log-iceberg-subject-erasure.ts) one re-verification run visits: the least recently verified
+ * first, each at most once, until the run's deadline. The run reads them once at its start, so a
+ * fence it touches (moved to the back) is not visited again in the same run.
  */
-export const LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES = 2;
+export const LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES = 64;
 /** The named log event of a record found and deleted behind a completed write fence. */
 export const LOG_ICEBERG_HOT_ONLY_STRAGGLER_EVENT = 'log_iceberg_hot_only_straggler_removed';
 
@@ -399,15 +401,15 @@ export function logLogIcebergHotOnlyStragglers(
 }
 
 /**
- * Re-verifies completed tenant purges, for good: each run visits the
+ * Re-verifies completed tenant purges, for good: each run visits, until its deadline, up to
  * `LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES` completed requests verified least recently (their
- * `updated_at`, the database clock), deletes any record of the tenant found (a writer that was
- * mid-commit when the fence committed, see the module header) with the purge's own batches, at
- * most `PAGES_PER_TENANT` of `PAGE`, and touches `updated_at` once the tenant is empty, which moves
- * the request to the back. A failed or deferred visit moves it to the back too, so no fence holds
- * up the others; one that still has records after its batches keeps its place and comes first next
- * run. The request stays `completed` throughout. Its own call (and deadline) in log maintenance,
- * after the requested purges, so neither starves the other.
+ * `updated_at`, the database clock), each once, deletes any record of the tenant found (a writer
+ * that was mid-commit when the fence committed, see the module header) with the purge's own
+ * batches, at most `PAGES_PER_TENANT` of `PAGE`, and then touches `updated_at`, which moves the
+ * request to the back. Every visit does, one that used all its batches with records still left
+ * included (it simply comes round again), and so do a failed or deferred visit, so no fence holds
+ * up the others. The request stays `completed` throughout. Its own call (and deadline) in log
+ * maintenance, after the requested purges, so neither starves the other.
  */
 export async function reverifyLogIcebergHotOnlyTenantPurges(
   config: LogIcebergConfig,
@@ -435,7 +437,8 @@ export async function reverifyLogIcebergHotOnlyTenantPurges(
     let removed = 0;
     try {
       const clean = await ports.cover(fence.tenant_id, async () => {
-        for (let page = 0; page < PAGES_PER_TENANT; page++) {
+        let empty = false;
+        for (let page = 0; page < PAGES_PER_TENANT && !empty; page++) {
           const rows = await ports.admin.query<HotRecord>(
             `SELECT ${RECORD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? ORDER BY id LIMIT ?`,
             [fence.tenant_id, PAGE],
@@ -445,12 +448,12 @@ export async function reverifyLogIcebergHotOnlyTenantPurges(
             await ports.admin.batch(deletionStatements(dbNow, fence.tenant_id, rows));
             removed += rows.length;
           }
-          if (rows.length < PAGE) {
-            await ports.admin.execute(touch, params);
-            return true;
-          }
+          empty = rows.length < PAGE;
         }
-        return false;
+        // Every bounded visit moves the fence to the back, a full one included: two fences with
+        // many stragglers each must not keep the front of the rotation for good.
+        await ports.admin.execute(touch, params);
+        return empty;
       });
       if (clean) result.verified++;
     } catch (error) {
@@ -466,6 +469,31 @@ export async function reverifyLogIcebergHotOnlyTenantPurges(
     }
   }
   return result;
+}
+
+/**
+ * When the least recently re-verified completed hot-only write fence was last visited (epoch ms,
+ * the database clock): the oldest `updated_at` among completed tenant purge requests and completed
+ * hot-only subject erasures, null when there are none. A value that keeps falling behind says the
+ * re-verification rotation is not keeping up. Database-local, Admin database.
+ */
+export async function readLogIcebergHotOnlyReverificationOldestAt(
+  admin: Pick<DatabaseAdapter, 'queryOne'>
+): Promise<number | null> {
+  const purge = await admin.queryOne<{ oldest: unknown }>(
+    `SELECT MIN(updated_at) AS oldest FROM admin_jobs WHERE job_type=? AND purge_state='completed'`,
+    [LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE]
+  );
+  const erasure = await admin.queryOne<{ oldest: unknown }>(
+    `SELECT MIN(updated_at) AS oldest FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND source_dataset='pii.pii_log' AND state='completed'`,
+    []
+  );
+  // node-pg returns BIGINT as a string.
+  const values = [purge?.oldest, erasure?.oldest]
+    .filter((value) => value !== null && value !== undefined)
+    .map(Number)
+    .filter((value) => Number.isSafeInteger(value) && value >= 0);
+  return values.length ? Math.min(...values) : null;
 }
 
 /** The ports of a runtime environment: its Admin database and its Control admission permits. */
