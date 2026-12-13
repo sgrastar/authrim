@@ -1,5 +1,6 @@
 import { types as pgTypes } from 'pg';
 import { PostgresAdapter } from '@authrim/ar-lib-core';
+import { LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS } from '@authrim/ar-lib-core/services/log-iceberg-lease';
 import { boundedClient } from '../startup/load-activated-tenant';
 
 const INT8_OID = 20;
@@ -51,16 +52,35 @@ export function createAwsAdminTypeParsers(base: AdminTypeParsers = pgTypes): Adm
 }
 
 /**
+ * The session setting that bounds every transaction of an Admin connection (PostgreSQL 17+
+ * `transaction_timeout`; explicit transactions and the implicit one of a single statement alike).
+ * The hot-only log store's write fences rely on it: an erasure or tenant purge completes only an
+ * empty pass that starts a grace derived from this same bound after its fence row
+ * (log-iceberg-lease.ts `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`). Set with SET after connect, not as a
+ * startup option, so a connection string cannot replace it.
+ */
+export const AWS_ADMIN_TRANSACTION_TIMEOUT_SQL = `SET transaction_timeout = ${String(
+  LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS
+)}`;
+
+/**
  * The adapter the Admin API uses for a PostgreSQL connection: the same bounded connection as the
  * core/pii adapters (connection timeout, TLS from the connection string, replication query
- * tracking), with int8/COUNT(*) returned as numbers as the D1-written Admin code expects. Not
- * assumed read-only.
+ * tracking), with int8/COUNT(*) returned as numbers as the D1-written Admin code expects, and every
+ * transaction bounded by `AWS_ADMIN_TRANSACTION_TIMEOUT_SQL` (a server that cannot set it fails the
+ * connection). Not assumed read-only.
  */
 export function createAwsAdminDatabaseAdapter(connectionString: string): PostgresAdapter {
   const types = createAwsAdminTypeParsers();
   const clientFactory = async (url: string) => {
     const client = boundedClient(url, types);
     await client.connect();
+    try {
+      await client.query(AWS_ADMIN_TRANSACTION_TIMEOUT_SQL);
+    } catch (error) {
+      await client.end().catch(() => undefined);
+      throw error;
+    }
     return {
       async query<T = unknown>(sql: string, params?: unknown[]) {
         const result = await client.query(sql, params);

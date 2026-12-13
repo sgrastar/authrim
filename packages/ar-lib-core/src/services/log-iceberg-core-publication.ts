@@ -826,11 +826,9 @@ function createCoreLogPublicationImplementation(
         input.publicationId
       );
     else
-      await new SqlLogIcebergRecordStore(admin()).put(
-        input.tenantId,
-        input.record,
-        input.publicationId
-      );
+      await new SqlLogIcebergRecordStore(admin(), {
+        tenantPurgeFence: config.hotOnly === true,
+      }).put(input.tenantId, input.record, input.publicationId);
     if ((await loadAdmin(input.publicationId))?.state === 'aborted')
       throw new Error('log_core_publication_aborted');
     await core.execute(

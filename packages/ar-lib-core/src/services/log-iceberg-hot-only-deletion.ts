@@ -13,11 +13,21 @@
  * `localExpired`): the record row is deleted and its event receipt turns `erased` in the same
  * batch, so a late retry of the same event cannot write it again. Subject erasure lives with the
  * remote erasure (log-iceberg-subject-erasure.ts). Every statement is portable to PostgreSQL.
+ *
+ * What a database role running these duties writes (no runtime profile grants it yet; a future
+ * maintenance job's grants): `log_iceberg_records` INSERT, UPDATE (state) and DELETE (the erased
+ * receipts and the record deletes); `admin_jobs` INSERT and UPDATE (cursor_json, updated_at) for
+ * expiry's cursor row, and UPDATE (status, purge_state, updated_at) for the purge requests; SELECT
+ * on both.
  */
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import { ensureDatabaseAdapter } from '../db';
-import { logIcebergDbNow } from './log-iceberg-lease';
-import { logIcebergDigest, logIcebergEventReceiptId } from './log-iceberg-store';
+import { logIcebergDbNow, logIcebergWriteFenceGraceMs } from './log-iceberg-lease';
+import {
+  LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE,
+  logIcebergDigest,
+  logIcebergEventReceiptId,
+} from './log-iceberg-store';
 import {
   assertLogIcebergActivated,
   resolveLogIcebergConfig,
@@ -29,8 +39,13 @@ import {
   runTenantBackupCoveredEffect,
 } from './tenant-portability/covered-mutation';
 
-/** `admin_jobs.job_type` of a hot-only tenant purge request (one row per tenant). */
-export const LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE = 'log_iceberg_hot_only_purge';
+export { LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE };
+/**
+ * `admin_jobs.job_type` of the one row that holds hot-only expiry's rotating tenant cursor
+ * (`cursor_json` `{"after":"<tenant id>"}`, tenant `platform`). Never claimed as a job.
+ */
+export const LOG_ICEBERG_HOT_ONLY_EXPIRY_CURSOR_JOB_TYPE = 'log_iceberg_hot_only_expiry_cursor';
+const EXPIRY_CURSOR_ID = LOG_ICEBERG_HOT_ONLY_EXPIRY_CURSOR_JOB_TYPE;
 /** Records one deletion batch removes. */
 const PAGE = 32;
 /** Tenants one expiry run visits, and purge requests one purge run reads. */
@@ -45,6 +60,12 @@ export interface LogIcebergHotOnlyDeletionPorts {
    * deletion does: a tenant backup can capture these rows.
    */
   cover<T>(tenantId: string, run: () => Promise<T>): Promise<T>;
+  /**
+   * Test seam: the write fence grace (log-iceberg-lease.ts `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`) a
+   * tenant purge waits after its request row before an empty pass may complete it. Absent: the
+   * engine's own (`logIcebergWriteFenceGraceMs`, zero on D1/SQLite).
+   */
+  fenceGraceMs?: number;
 }
 export interface LogIcebergHotOnlyDeletionResult {
   removed: number;
@@ -109,9 +130,28 @@ function deletionStatements(
 
 const RECORD_COLUMNS = 'id,tenant_id,source_dataset,payload_hmac,expires_at';
 
+/** The tenant after which the last expiry run stopped ('' when none). */
+async function expiryCursor(admin: DatabaseAdapter): Promise<string> {
+  const row = await admin.queryOne<{ cursor_json: string | null }>(
+    `SELECT cursor_json FROM admin_jobs WHERE id=? AND job_type=?`,
+    [EXPIRY_CURSOR_ID, LOG_ICEBERG_HOT_ONLY_EXPIRY_CURSOR_JOB_TYPE],
+    { consistencyClass: 'primary_required' }
+  );
+  if (!row?.cursor_json) return '';
+  try {
+    const after = (JSON.parse(row.cursor_json) as { after?: unknown }).after;
+    return typeof after === 'string' && after.length <= 256 ? after : '';
+  } catch {
+    return '';
+  }
+}
+
 /**
  * Deletes expired records: up to `TENANTS` tenants that have one, `PAGES_PER_TENANT` batches of
  * `PAGE` each. A tenant whose permit is refused is counted in `failed` and does not stop the rest.
+ * Tenants are visited in tenant ID order starting after the last one the previous run visited
+ * (a durable cursor, wrapping round), so tenants that stay deferred, failing or over budget cannot
+ * keep a later tenant from ever being visited.
  */
 export async function expireLogIcebergHotOnlyRecords(
   config: LogIcebergConfig,
@@ -121,20 +161,32 @@ export async function expireLogIcebergHotOnlyRecords(
   assertHotOnly(config);
   const dbNow = logIcebergDbNow(ports.admin);
   const expired = `record_kind='record' AND expires_at IS NOT NULL AND expires_at<=${dbNow}`;
+  const after = await expiryCursor(ports.admin);
   const tenants = await ports.admin.query<{ tenant_id: string }>(
-    `SELECT DISTINCT tenant_id FROM log_iceberg_records WHERE ${expired} ORDER BY tenant_id LIMIT ?`,
-    [TENANTS + 1],
+    `SELECT DISTINCT tenant_id FROM log_iceberg_records WHERE ${expired} AND tenant_id>? ORDER BY tenant_id LIMIT ?`,
+    [after, TENANTS + 1],
     { consistencyClass: 'primary_required' }
   );
+  // Wrap round: the tenants up to the cursor come after those beyond it.
+  if (after !== '' && tenants.length <= TENANTS)
+    tenants.push(
+      ...(await ports.admin.query<{ tenant_id: string }>(
+        `SELECT DISTINCT tenant_id FROM log_iceberg_records WHERE ${expired} AND tenant_id<=? ORDER BY tenant_id LIMIT ?`,
+        [after, TENANTS + 1 - tenants.length],
+        { consistencyClass: 'primary_required' }
+      ))
+    );
   let removed = 0;
   let failed = 0;
   let deferred = 0;
   let complete = tenants.length <= TENANTS;
+  let visited: string | undefined;
   for (const { tenant_id: tenantId } of tenants.slice(0, TENANTS)) {
     if (options.deadline !== undefined && Date.now() >= options.deadline) {
       complete = false;
       break;
     }
+    visited = tenantId;
     try {
       const left = await ports.cover(tenantId, async () => {
         for (let page = 0; page < PAGES_PER_TENANT; page++) {
@@ -164,6 +216,18 @@ export async function expireLogIcebergHotOnlyRecords(
       complete = false;
     }
   }
+  // The next run starts after the last tenant this one visited.
+  if (visited !== undefined && visited !== after)
+    await ports.admin.execute(
+      `INSERT INTO admin_jobs(id,tenant_id,job_type,status,steps_json,cursor_json,created_at,updated_at)
+       VALUES(?,'platform',?,'completed','[]',?,${dbNow},${dbNow})
+       ON CONFLICT(id) DO UPDATE SET cursor_json=excluded.cursor_json,updated_at=excluded.updated_at`,
+      [
+        EXPIRY_CURSOR_ID,
+        LOG_ICEBERG_HOT_ONLY_EXPIRY_CURSOR_JOB_TYPE,
+        JSON.stringify({ after: visited }),
+      ]
+    );
   return { removed, failed, deferred, complete };
 }
 
@@ -197,7 +261,16 @@ export async function requestLogIcebergHotOnlyTenantPurge(
 /**
  * Works through requested tenant purges: each deletes every record of its tenant in batches of
  * `PAGE`, and turns `completed` once none is left. A request that is still open moves to the back
- * (its `updated_at`), so a tenant that keeps failing does not hold up the others.
+ * (its `updated_at`, touched on every visit: a deleted page, a refusal, or a pass that is not yet
+ * allowed to complete), so a tenant that keeps failing does not hold up the others; one the
+ * deadline cut off before its visit keeps its place and comes first next run.
+ *
+ * The request row is also the tenant's permanent write fence (log-iceberg-store.ts
+ * `tenantPurgeFence`). An empty pass completes the request only when it starts at least the write
+ * fence grace after the row's `created_at` (log-iceberg-lease.ts `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`):
+ * a writer whose guarded INSERT ran before the row committed has committed or aborted by then, so
+ * its record is seen and deleted. Until then the request stays `requested` and the next run
+ * revisits it.
  */
 export async function purgeLogIcebergHotOnlyTenants(
   config: LogIcebergConfig,
@@ -206,6 +279,8 @@ export async function purgeLogIcebergHotOnlyTenants(
 ): Promise<LogIcebergHotOnlyDeletionResult & { completed: number }> {
   assertHotOnly(config);
   const dbNow = logIcebergDbNow(ports.admin);
+  const grace = ports.fenceGraceMs ?? logIcebergWriteFenceGraceMs(ports.admin);
+  if (!Number.isSafeInteger(grace) || grace < 0) throw new Error('log_iceberg_fence_grace_invalid');
   const requests = await ports.admin.query<{ id: string; tenant_id: string }>(
     `SELECT id,tenant_id FROM admin_jobs WHERE job_type=? AND purge_state='requested'
      ORDER BY updated_at,id LIMIT ?`,
@@ -228,6 +303,16 @@ export async function purgeLogIcebergHotOnlyTenants(
     const params = [request.id, LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE];
     try {
       const done = await ports.cover(request.tenant_id, async () => {
+        // Judged before any scan, so the empty scan that completes comes after it.
+        const settled =
+          grace === 0 ||
+          Boolean(
+            await ports.admin.queryOne(
+              `SELECT 1 AS settled FROM admin_jobs WHERE id=? AND job_type=? AND created_at<=${dbNow}-CAST(? AS BIGINT)`,
+              [...params, grace],
+              { consistencyClass: 'primary_required' }
+            )
+          );
         for (let page = 0; page < PAGES_PER_TENANT; page++) {
           const rows = await ports.admin.query<HotRecord>(
             `SELECT ${RECORD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? ORDER BY id LIMIT ?`,
@@ -235,6 +320,10 @@ export async function purgeLogIcebergHotOnlyTenants(
             { consistencyClass: 'primary_required' }
           );
           if (rows.length === 0) {
+            if (!settled) {
+              await ports.admin.execute(touch.sql, params);
+              return false;
+            }
             await ports.admin.execute(
               `UPDATE admin_jobs SET status='completed',purge_state='completed',updated_at=${dbNow}
                WHERE id=? AND job_type=? AND purge_state='requested'`,

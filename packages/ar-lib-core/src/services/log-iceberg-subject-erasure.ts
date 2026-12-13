@@ -1,7 +1,12 @@
 import { LOG_ICEBERG_PII_SUBJECT_ID } from './log-iceberg-erasure-filter';
 import { retireLogIcebergRetryObject } from './log-iceberg-retry-marker';
 import { createLogIcebergPhysicalErasurePort } from './log-iceberg-physical-erasure';
-import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease, logIcebergDbNow } from './log-iceberg-lease';
+import {
+  LOG_ICEBERG_DB_NOW,
+  LogIcebergTableLease,
+  logIcebergDbNow,
+  logIcebergWriteFenceGraceMs,
+} from './log-iceberg-lease';
 import { ensureColdErasureSweep } from './log-archive-cold-sweeps';
 import { listCapturingTenantBackupTenantKeys } from './tenant-portability/r2-generation-retention';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
@@ -90,6 +95,12 @@ export interface LogIcebergSubjectErasurePorts {
     }): Promise<{ complete: boolean }>;
   };
   capturingTenantKeys?: () => Promise<Set<string>>;
+  /**
+   * Hot-only test seam: the write fence grace (log-iceberg-lease.ts
+   * `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`) an erasure waits after its deny row before an empty pass may
+   * complete it. Absent: the engine's own (`logIcebergWriteFenceGraceMs`, zero on D1/SQLite).
+   */
+  fenceGraceMs?: number;
 }
 interface ErasureRow {
   id: string;
@@ -791,6 +802,11 @@ export const LOG_ICEBERG_HOT_ONLY_LEASE = 'hot_only';
  * first stays for good: it keeps late writes of the subject out, and the read path filters by it.
  * A Pipeline outbox row (never written in this scheduled-only mode) would still need its retry
  * object retired remotely, so the erasure stays incomplete rather than claim it.
+ *
+ * An empty pass completes the erasure only when it starts at least the write fence grace after the
+ * deny row's `created_at` (log-iceberg-lease.ts `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`): a writer whose
+ * guarded INSERT ran before the deny committed has committed or aborted by then, so its record is
+ * seen and deleted. Until then the erasure stays pending and log maintenance revisits it.
  */
 async function eraseHotOnlySubjectPage(
   ports: LogIcebergSubjectErasurePorts,
@@ -798,13 +814,25 @@ async function eraseHotOnlySubjectPage(
   input: LogIcebergSubjectErasureInput,
   dbNow: string
 ): Promise<{ complete: boolean; removed: number }> {
+  const grace = ports.fenceGraceMs ?? logIcebergWriteFenceGraceMs(ports.admin);
+  if (!Number.isSafeInteger(grace) || grace < 0) throw new Error('log_iceberg_fence_grace_invalid');
   const lease = new LogIcebergTableLease(ports.admin, LOG_ICEBERG_HOT_ONLY_LEASE, dbNow);
   if (!(await lease.acquire())) return { complete: false, removed: Number(job.removed_count) };
   const removed = async () => Number((await loadJob(ports.admin, job.id)).removed_count);
   try {
+    // Judged before any scan, so the emptiness check that completes comes after it.
+    const settled =
+      grace === 0 ||
+      Boolean(
+        await ports.admin.queryOne(
+          `SELECT 1 AS settled FROM log_iceberg_governance WHERE id=? AND governance_kind='subject_erasure' AND created_at<=${dbNow}-CAST(? AS BIGINT)`,
+          [job.id, grace],
+          { consistencyClass: 'primary_required' }
+        )
+      );
     for (let page = 0; page < HOT_ONLY_ERASURE_PAGES; page++)
       if ((await cleanLocalCopies(ports, lease, job, input, dbNow)) === 0) break;
-    if (await localCopiesRemain(ports.admin, input))
+    if (!settled || (await localCopiesRemain(ports.admin, input)))
       return { complete: false, removed: await removed() };
     await ports.admin.execute(
       `UPDATE log_iceberg_governance SET state='completed',snapshot_id=NULL,scan_cursor_json=NULL,mutation_receipt_json=NULL,updated_at=${dbNow} WHERE id=? AND governance_kind='subject_erasure' AND ${lease.predicate}`,

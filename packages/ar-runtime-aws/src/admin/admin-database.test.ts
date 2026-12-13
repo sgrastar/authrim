@@ -2,6 +2,7 @@ import { types as pgTypes } from 'pg';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const created = vi.hoisted(() => [] as Array<Record<string, unknown>>);
+const queries = vi.hoisted(() => [] as string[]);
 
 vi.mock('pg', async (importOriginal) => {
   const actual = await importOriginal<typeof import('pg')>();
@@ -10,7 +11,8 @@ vi.mock('pg', async (importOriginal) => {
       created.push(config);
     }
     async connect() {}
-    async query() {
+    async query(sql: string) {
+      queries.push(sql);
       return { rows: [{ n: 1 }], rowCount: 1 };
     }
     async end() {}
@@ -19,7 +21,11 @@ vi.mock('pg', async (importOriginal) => {
 });
 
 import { boundedClient } from '../startup/load-activated-tenant';
-import { createAwsAdminDatabaseAdapter, createAwsAdminTypeParsers } from './admin-database';
+import {
+  AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
+  createAwsAdminDatabaseAdapter,
+  createAwsAdminTypeParsers,
+} from './admin-database';
 
 describe('createAwsAdminTypeParsers', () => {
   const parsers = createAwsAdminTypeParsers();
@@ -73,6 +79,15 @@ describe('createAwsAdminTypeParsers', () => {
 describe('connections', () => {
   beforeEach(() => {
     created.length = 0;
+    queries.length = 0;
+  });
+
+  it('bounds every transaction of an admin connection before its first statement', async () => {
+    expect(AWS_ADMIN_TRANSACTION_TIMEOUT_SQL).toBe('SET transaction_timeout = 60000');
+    const adapter = createAwsAdminDatabaseAdapter('postgres://u:p@h/db?sslmode=verify-full');
+    await adapter.queryOne('SELECT 1');
+    expect(queries).toEqual([AWS_ADMIN_TRANSACTION_TIMEOUT_SQL, 'SELECT 1']);
+    await adapter.close();
   });
 
   it('only the admin factory gets its own type parsers; the existing path keeps strings', async () => {

@@ -168,11 +168,9 @@ export async function prepareLogIcebergRowWrite(
     fixedGuard
   );
   if (config.mode === 'scheduled') {
-    const { statements } = await new SqlLogIcebergRecordStore(adminAdapter).preparePut(
-      tenantId,
-      record,
-      fixedGuard
-    );
+    const { statements } = await new SqlLogIcebergRecordStore(adminAdapter, {
+      tenantPurgeFence: config.hotOnly === true,
+    }).preparePut(tenantId, record, fixedGuard);
     return {
       statements: [
         ...retention,

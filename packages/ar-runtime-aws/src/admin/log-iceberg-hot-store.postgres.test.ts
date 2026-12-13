@@ -3,7 +3,9 @@
 // row write co-committed with a caller statement and the admin audit receipt, read back through
 // the hot read and decrypted; an idempotent duplicate; a failed batch that leaves nothing; the
 // restore-hold guard judged by the database clock; and the hot-only deletion duties (expiry by the
-// database clock, subject erasure to completion, tenant purge of one tenant only). Skipped without
+// database clock, subject erasure to completion, tenant purge of one tenant only), the permanent
+// write fence of a purged tenant, and the write fence grace against a writer transaction left open
+// on a second connection across the first deletion pass. Skipped without
 // AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
@@ -51,6 +53,9 @@ const KEYS = { rootKeyHex: 'ab'.repeat(32), contentHmacKeyHex: 'cd'.repeat(32), 
 const ACTIVATED_AT = '2026-01-01T00:00:00.000Z';
 const SUBJECT = '008fdf61-b30f-4b8a-97a5-16b9c5c8bdbd';
 const OTHER_SUBJECT = '7d0c1a52-6f3e-4b8a-9c2d-1e5f4a3b2c1d';
+const RACE_SUBJECT = '3b9e2f4a-1c5d-4e6f-8a7b-9c0d1e2f3a4b';
+const RACE_TENANT = 'tenant-c';
+const TENANT_KEYS: Record<string, string> = { [TENANT]: TENANT_KEY, [RACE_TENANT]: 'tk-tenant-c' };
 
 const env = {
   AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
@@ -68,8 +73,9 @@ const env = {
   // Only the tenant key lookup is used on the scheduled path; any other call is a test failure.
   LOG_ARCHIVE_WRITER: {
     resolveTenantKey: async (tenantId: string) => {
-      if (tenantId !== TENANT) throw new Error('unexpected_tenant');
-      return TENANT_KEY;
+      const key = TENANT_KEYS[tenantId];
+      if (!key) throw new Error('unexpected_tenant');
+      return key;
     },
   },
 } as unknown as LogIcebergRuntimeEnv;
@@ -80,12 +86,13 @@ const env = {
   let databaseCreated = false;
   let adapter: PostgresAdapter;
   let pool: Pool;
+  let targetUrl: string;
   const now = Date.now();
 
   beforeAll(async () => {
     const url = new URL(databaseUrl ?? '');
     url.pathname = `/${databaseName}`;
-    const targetUrl = url.toString();
+    targetUrl = url.toString();
     admin = new Pool({ connectionString: databaseUrl, max: 1 });
     await admin.query(`CREATE DATABASE "${databaseName}"`);
     databaseCreated = true;
@@ -346,9 +353,11 @@ const env = {
 
   const config = resolveLogIcebergConfig(env);
   // The tenant backup permit is Control's; on this database-only test it admits every tenant.
-  const ports = (): LogIcebergHotOnlyDeletionPorts => ({
+  // The write fence grace is zero here: the tests below that are about the grace pass their own.
+  const ports = (fenceGraceMs = 0): LogIcebergHotOnlyDeletionPorts => ({
     admin: adapter,
     cover: (_, run) => run(),
+    fenceGraceMs,
   });
   async function write(row: LogIcebergRowWrite): Promise<void> {
     await adapter.batch((await prepareLogIcebergRowWrite(env, adapter, row)).statements);
@@ -409,7 +418,12 @@ const env = {
     const erase = () =>
       eraseLogIcebergSubjectPage(
         config,
-        { admin: adapter, catalog: { loadTable: unused, commit: unused }, store: unused },
+        {
+          admin: adapter,
+          catalog: { loadTable: unused, commit: unused },
+          store: unused,
+          fenceGraceMs: 0,
+        },
         {
           tenantId: TENANT,
           sourceDataset: 'pii.pii_log',
@@ -435,6 +449,137 @@ const env = {
     await write(pii('pii-late', SUBJECT));
     expect(await piiRecords()).toBe(1);
     expect(await erase()).toEqual({ complete: true, removed: 3 });
+  });
+
+  /**
+   * A writer transaction on its own connection runs its guarded INSERTs, then waits until
+   * `release()`; `ran` resolves once the INSERTs are done.
+   */
+  function openWriter(statements: readonly PreparedStatement[]) {
+    const writer = createAwsAdminDatabaseAdapter(targetUrl);
+    let release!: () => void;
+    let ran!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const inserted = new Promise<void>((resolve) => (ran = resolve));
+    const committed = writer
+      .transaction(async (tx) => {
+        for (const statement of statements) await tx.execute(statement.sql, statement.params);
+        ran();
+        await gate;
+      })
+      .finally(() => writer.close());
+    return { inserted, release, committed };
+  }
+  const GRACE = 600_000;
+
+  it('completes an erasure only once a pass starts the grace after the deny: a writer open across the first pass is caught', async () => {
+    const pii: LogIcebergRowWrite = {
+      ...input('race-pii-1'),
+      sourceDataset: 'pii.pii_log',
+      logType: 'pii',
+      overview: { subject_id: RACE_SUBJECT },
+    };
+    const prepared = await prepareLogIcebergRowWrite(env, adapter, pii);
+    // The writer's guarded INSERTs run before the deny exists, and it has not committed.
+    const writer = openWriter(prepared.statements);
+    await writer.inserted;
+    const unused = () => {
+      throw new Error('hot_only_must_not_reach_the_archive');
+    };
+    const erase = () =>
+      eraseLogIcebergSubjectPage(
+        config,
+        {
+          admin: adapter,
+          catalog: { loadTable: unused, commit: unused },
+          store: unused,
+          fenceGraceMs: GRACE,
+        },
+        {
+          tenantId: TENANT,
+          sourceDataset: 'pii.pii_log',
+          subjectId: RACE_SUBJECT,
+          tenantKey: TENANT_KEY,
+        }
+      );
+    const raceRecords = () =>
+      count(
+        "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record' AND source_dataset='pii.pii_log' AND event_id=$1",
+        ['race-pii-1']
+      );
+    const erasureState = async () =>
+      (
+        await pool.query<{ state: string }>(
+          "SELECT state FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=$1",
+          [RACE_SUBJECT]
+        )
+      ).rows.map((row) => row.state);
+    // The first pass sees no row (uncommitted) but must not complete within the grace.
+    expect(await erase()).toEqual({ complete: false, removed: 0 });
+    expect(await erasureState()).toEqual(['pending']);
+    writer.release();
+    await writer.committed;
+    // The writer committed after the deny: its record is there.
+    expect(await raceRecords()).toBe(1);
+    // Still within the grace: the record goes, the erasure stays open.
+    expect(await erase()).toEqual({ complete: false, removed: 1 });
+    expect(await erasureState()).toEqual(['pending']);
+    expect(await raceRecords()).toBe(0);
+    // The grace has passed since the deny's own database time: the next pass completes.
+    await pool.query(
+      "UPDATE log_iceberg_governance SET created_at=created_at-$1 WHERE governance_kind='subject_erasure' AND subject_id=$2",
+      [GRACE + 1_000, RACE_SUBJECT]
+    );
+    expect(await erase()).toEqual({ complete: true, removed: 1 });
+    expect(await erasureState()).toEqual(['completed']);
+  });
+
+  it('completes a tenant purge only once a pass starts the grace after the request: a writer open across the first pass is caught', async () => {
+    const row = (eventId: string): LogIcebergRowWrite => ({
+      ...input(eventId),
+      tenantId: RACE_TENANT,
+      row: { ...input(eventId).row, tenant_id: RACE_TENANT },
+    });
+    const tenantRecords = () =>
+      count(
+        "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=$1",
+        [RACE_TENANT]
+      );
+    const prepared = await prepareLogIcebergRowWrite(env, adapter, row('race-c-1'));
+    const writer = openWriter(prepared.statements);
+    await writer.inserted;
+    expect(await requestLogIcebergHotOnlyTenantPurge(config, adapter, RACE_TENANT)).toBe(1);
+    const purgeState = async () =>
+      (
+        await pool.query<{ purge_state: string }>(
+          "SELECT purge_state FROM admin_jobs WHERE job_type='log_iceberg_hot_only_purge' AND tenant_id=$1",
+          [RACE_TENANT]
+        )
+      ).rows.map((value) => value.purge_state);
+    // The first pass sees no row (uncommitted) but must not complete within the grace.
+    expect(await purgeLogIcebergHotOnlyTenants(config, ports(GRACE))).toMatchObject({
+      removed: 0,
+      completed: 0,
+      complete: false,
+    });
+    expect(await purgeState()).toEqual(['requested']);
+    writer.release();
+    await writer.committed;
+    expect(await tenantRecords()).toBe(1);
+    // A write after the request commits is fenced at once.
+    await write(row('race-c-2'));
+    expect(await tenantRecords()).toBe(1);
+    await pool.query(
+      "UPDATE admin_jobs SET created_at=created_at-$1 WHERE job_type='log_iceberg_hot_only_purge' AND tenant_id=$2",
+      [GRACE + 1_000, RACE_TENANT]
+    );
+    expect(await purgeLogIcebergHotOnlyTenants(config, ports(GRACE))).toMatchObject({
+      removed: 1,
+      completed: 1,
+      complete: true,
+    });
+    expect(await tenantRecords()).toBe(0);
+    expect(await purgeState()).toEqual(['completed']);
   });
 
   it('purges every record of the requested tenant only, once, and completes the request', async () => {
@@ -464,5 +609,34 @@ const env = {
       [TENANT]
     );
     expect(rows).toEqual([{ status: 'completed', purge_state: 'completed' }]);
+  });
+  it('keeps a purged tenant out for good, and rolls back a co-committed write that requires its record', async () => {
+    // The purge of the test above completed for this tenant.
+    await write(input('fence-late'));
+    expect(await records('fence-late')).toBe(0);
+    const prepared = await prepareLogIcebergRowWrite(
+      env,
+      adapter,
+      input('fence-co-commit'),
+      undefined,
+      {
+        requireRecordWritten: true,
+      }
+    );
+    await expect(
+      adapter.batch([
+        callerStatement('fence-1'),
+        adminAuditReceiptStatement(prepared.record, TENANT),
+        ...prepared.statements,
+      ])
+    ).rejects.toThrow('database_batch_rows_affected_mismatch');
+    expect(await records('fence-co-commit')).toBe(0);
+    expect(await receipts('fence-co-commit')).toBe(0);
+    expect(
+      await count(
+        "SELECT COUNT(*) AS n FROM admin_coordination_state WHERE namespace='runtime_probe' AND state_key=$1",
+        ['fence-1']
+      )
+    ).toBe(0);
   });
 });

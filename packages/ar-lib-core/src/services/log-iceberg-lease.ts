@@ -16,6 +16,43 @@ export function logIcebergDbNow(adapter: Pick<DatabaseAdapter, 'getType'>): stri
     ? LOG_ICEBERG_POSTGRES_DB_NOW
     : LOG_ICEBERG_DB_NOW;
 }
+/**
+ * The longest one transaction may live on a PostgreSQL connection that writes guarded log records
+ * (the AWS Admin adapter sets it as the session's `transaction_timeout`, admin-database.ts). The
+ * server ends the session of a transaction (explicit, or the implicit one of a single statement)
+ * that lives longer, so the transaction cannot commit after it.
+ */
+export const LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS = 60_000;
+/**
+ * How long after a write fence row's own database-clock time (`created_at` of a subject erasure
+ * deny or a hot-only tenant purge request) a deletion pass must start before an empty pass may
+ * complete the erasure or purge, on PostgreSQL (READ COMMITTED).
+ *
+ * The argument, with T = LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS and every time read from the one
+ * database clock (`clock_timestamp()`):
+ * - the fence row was inserted at s (its `created_at`) inside a transaction bounded by T, so it
+ *   committed at some c with s <= c <= s + T;
+ * - a guarded INSERT ... SELECT ... WHERE NOT EXISTS(fence) takes a new snapshot per statement,
+ *   so one that starts after c sees the fence and writes nothing;
+ * - one that started before c belongs to a writer transaction that started before c, so that
+ *   transaction committed or aborted by c + T <= s + 2T;
+ * - the deletion pass checks the grace first and scans afterwards, so a pass whose check happens
+ *   at or after s + 2T + margin scans with a snapshot that already holds every such commit: it
+ *   sees (and deletes) those rows, and only a truly empty scan completes.
+ * The margin (60 s) covers the commit that finishes while the timeout fires and a failover
+ * between servers whose clocks agree to well under a minute.
+ */
+export const LOG_ICEBERG_WRITE_FENCE_GRACE_MS =
+  2 * LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS + 60_000;
+/**
+ * The grace for the engine of `adapter`: PostgreSQL needs it; D1/SQLite run each batch as one
+ * serial transaction (a write either commits before the fence, and the deletion pass sees it, or
+ * evaluates its guard after it), so there it is zero and their SQL stays as it was.
+ */
+export function logIcebergWriteFenceGraceMs(adapter: Pick<DatabaseAdapter, 'getType'>): number {
+  return /postgres|hyperdrive/u.test(adapter.getType()) ? LOG_ICEBERG_WRITE_FENCE_GRACE_MS : 0;
+}
+
 export class LogIcebergTableLease {
   readonly token = crypto.randomUUID();
   readonly taskId: string;

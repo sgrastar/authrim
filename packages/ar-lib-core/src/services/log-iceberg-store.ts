@@ -94,9 +94,37 @@ export function logIcebergPublicationVisibleSql(alias = 'log_iceberg_records'): 
 const STAGED_HEAD_COLUMNS =
   'id,publication_id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,expires_at,payload_hmac,envelope_digest,header_json,body_bytes,part_count,batch_id';
 
+/** `admin_jobs.job_type` of a hot-only tenant purge request (one row per tenant). */
+export const LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE = 'log_iceberg_hot_only_purge';
+
+export interface SqlLogIcebergRecordStoreOptions {
+  /**
+   * Hot-only (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY`): a tenant with a hot-only purge request row,
+   * requested or completed, is fenced for good. The guarded INSERTs write nothing for it, so no
+   * record can be left behind a completed purge (log-iceberg-hot-only-deletion.ts). Deleted tenant
+   * IDs are never reused (the tenant row stays as `deleted`, and creation refuses an existing ID).
+   * Off for every other mode, whose SQL text stays as it was.
+   */
+  tenantPurgeFence?: boolean;
+}
+
 /** The Admin staging store is never used as a pipeline retry source or log copy. */
 export class SqlLogIcebergRecordStore {
-  constructor(readonly adapter: DatabaseAdapter) {}
+  constructor(
+    readonly adapter: DatabaseAdapter,
+    readonly options: SqlLogIcebergRecordStoreOptions = {}
+  ) {}
+
+  /** Whether the tenant has a hot-only purge request (requested or completed). */
+  private async tenantPurgeRequested(tenantId: string): Promise<boolean> {
+    return Boolean(
+      await this.adapter.queryOne(
+        `SELECT 1 AS present FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}' LIMIT 1`,
+        [tenantId],
+        { consistencyClass: 'primary_required' }
+      )
+    );
+  }
 
   /** May be composed with an Admin business mutation in the same atomic batch. */
   async preparePut(
@@ -137,6 +165,10 @@ export class SqlLogIcebergRecordStore {
       record.payload_hmac,
       ...restoreGuard.params,
     ];
+    if (this.options.tenantPurgeFence) {
+      condition.sql += ` AND NOT EXISTS(SELECT 1 FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}')`;
+      condition.params.push(tenantId);
+    }
     const { detail_ciphertext: body, ...header } = record;
     // The envelope is ASCII JSON/base64; splitting cannot cut a UTF-8 code point.
     if (!/^[\x20-\x7e]+$/.test(body) || body.length > MAX_BODY_BYTES)
@@ -264,6 +296,8 @@ export class SqlLogIcebergRecordStore {
     );
     if (!saved) {
       if (!(await filterUnErasedLogIcebergRecords(this.adapter, tenantId, [record])).length) return;
+      // A purged tenant's record is dropped, as an erased subject's is.
+      if (this.options.tenantPurgeFence && (await this.tenantPurgeRequested(tenantId))) return;
       const receipt = await this.adapter.queryOne<{
         payload_hmac: string | null;
         tenant_id: string;

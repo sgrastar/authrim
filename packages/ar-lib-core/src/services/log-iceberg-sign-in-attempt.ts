@@ -184,11 +184,9 @@ export function createSignInAttemptLogPort(
       const statements =
         config.mode === 'scheduled'
           ? (
-              await new SqlLogIcebergRecordStore(admin()).preparePut(
-                input.tenantId,
-                record,
-                committedReceipt
-              )
+              await new SqlLogIcebergRecordStore(admin(), {
+                tenantPurgeFence: config.hotOnly === true,
+              }).preparePut(input.tenantId, record, committedReceipt)
             ).statements
           : refs.map((ref) =>
               logIcebergOutboxStatement(input.tenantId, ref, Date.now(), committedReceipt)
