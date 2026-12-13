@@ -4,8 +4,9 @@
 // the hot read and decrypted; an idempotent duplicate; a failed batch that leaves nothing; the
 // restore-hold guard judged by the database clock; and the hot-only deletion duties (expiry by the
 // database clock, subject erasure to completion, tenant purge of one tenant only), the permanent
-// write fence of a purged tenant, and the write fence grace against a writer transaction left open
-// on a second connection across the first deletion pass. Skipped without
+// write fence of a purged tenant, the write fence grace against a writer transaction left open
+// on a second connection across the first deletion pass, and the re-verification that deletes a
+// record which became visible only after its purge or erasure completed. Skipped without
 // AUTHRIM_AWS_TEST_DATABASE_URL.
 import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
@@ -35,9 +36,13 @@ import {
   expireLogIcebergHotOnlyRecords,
   purgeLogIcebergHotOnlyTenants,
   requestLogIcebergHotOnlyTenantPurge,
+  reverifyLogIcebergHotOnlyTenantPurges,
   type LogIcebergHotOnlyDeletionPorts,
 } from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
-import { eraseLogIcebergSubjectPage } from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
+import {
+  eraseLogIcebergSubjectPage,
+  reverifyLogIcebergHotOnlySubjectErasures,
+} from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
 
@@ -55,7 +60,13 @@ const SUBJECT = '008fdf61-b30f-4b8a-97a5-16b9c5c8bdbd';
 const OTHER_SUBJECT = '7d0c1a52-6f3e-4b8a-9c2d-1e5f4a3b2c1d';
 const RACE_SUBJECT = '3b9e2f4a-1c5d-4e6f-8a7b-9c0d1e2f3a4b';
 const RACE_TENANT = 'tenant-c';
-const TENANT_KEYS: Record<string, string> = { [TENANT]: TENANT_KEY, [RACE_TENANT]: 'tk-tenant-c' };
+const STRAGGLER_TENANT = 'tenant-d';
+const STRAGGLER_SUBJECT = '5c1d2e3f-4a5b-4c6d-8e7f-0a1b2c3d4e5f';
+const TENANT_KEYS: Record<string, string> = {
+  [TENANT]: TENANT_KEY,
+  [RACE_TENANT]: 'tk-tenant-c',
+  [STRAGGLER_TENANT]: 'tk-tenant-d',
+};
 
 const env = {
   AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
@@ -641,5 +652,121 @@ const env = {
         ['fence-1']
       )
     ).toBe(0);
+  });
+  it('re-verification deletes a record that became visible behind a completed erasure or purge', async () => {
+    const tenantId = STRAGGLER_TENANT;
+    const tenantKey = TENANT_KEYS[tenantId];
+    const row = (eventId: string, subjectId?: string): LogIcebergRowWrite => ({
+      ...input(eventId),
+      tenantId,
+      row: { ...input(eventId).row, tenant_id: tenantId },
+      ...(subjectId
+        ? { sourceDataset: 'pii.pii_log', logType: 'pii', overview: { subject_id: subjectId } }
+        : {}),
+    });
+    const tenantRecords = () =>
+      count(
+        "SELECT COUNT(*) AS n FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=$1",
+        [tenantId]
+      );
+    /**
+     * Takes an event's record and receipt rows out, as if its writer had not committed yet;
+     * `commit()` puts them back exactly, bypassing every guard: a writer that was mid-commit when
+     * the fence committed and became visible only after the fence completed.
+     */
+    const holdBack = async (eventId: string) => {
+      const { rows } = await pool.query<Record<string, unknown>>(
+        "SELECT * FROM log_iceberg_records WHERE tenant_id=$1 AND (id IN (SELECT id FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=$1 AND event_id=$2) OR id IN (SELECT 'event_receipt:' || id FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=$1 AND event_id=$2)) ORDER BY record_kind",
+        [tenantId, eventId]
+      );
+      expect(rows.map((value) => value.record_kind)).toEqual(['event_receipt', 'record']);
+      await pool.query('DELETE FROM log_iceberg_records WHERE id = ANY($1::text[])', [
+        rows.map((value) => value.id),
+      ]);
+      return {
+        async commit() {
+          for (const value of rows) {
+            const columns = Object.keys(value);
+            await pool.query(
+              `INSERT INTO log_iceberg_records(${columns.join(',')}) VALUES(${columns
+                .map((_, i) => `$${i + 1}`)
+                .join(',')})`,
+              columns.map((column) => value[column])
+            );
+          }
+        },
+      };
+    };
+
+    // Subject erasure.
+    await write(row('d-pii-1', STRAGGLER_SUBJECT));
+    await write(row('d-pii-late', STRAGGLER_SUBJECT));
+    const lateCopy = await holdBack('d-pii-late');
+    const unused = () => {
+      throw new Error('hot_only_must_not_reach_the_archive');
+    };
+    expect(
+      await eraseLogIcebergSubjectPage(
+        config,
+        {
+          admin: adapter,
+          catalog: { loadTable: unused, commit: unused },
+          store: unused,
+          fenceGraceMs: 0,
+        },
+        { tenantId, sourceDataset: 'pii.pii_log', subjectId: STRAGGLER_SUBJECT, tenantKey }
+      )
+    ).toEqual({ complete: true, removed: 1 });
+    await lateCopy.commit();
+    expect(await tenantRecords()).toBe(1);
+    // This erasure is the one verified least recently, so the next visit takes it.
+    await pool.query(
+      "UPDATE log_iceberg_governance SET updated_at=0 WHERE governance_kind='subject_erasure' AND subject_id=$1",
+      [STRAGGLER_SUBJECT]
+    );
+    expect(await reverifyLogIcebergHotOnlySubjectErasures(config, ports())).toMatchObject({
+      stragglers: 1,
+      failed: 0,
+      deferred: 0,
+    });
+    expect(await tenantRecords()).toBe(0);
+    const erasure = await pool.query<{ state: string; removed_count: string; updated_at: string }>(
+      "SELECT state,removed_count,updated_at FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND subject_id=$1",
+      [STRAGGLER_SUBJECT]
+    );
+    expect(erasure.rows.map((value) => [value.state, Number(value.removed_count)])).toEqual([
+      ['completed', 2],
+    ]);
+    // Moved to the back of the rotation by the database clock.
+    expect(Number(erasure.rows[0]?.updated_at)).toBeGreaterThan(0);
+
+    // Tenant purge.
+    await write(row('d-1'));
+    await write(row('d-late'));
+    const lateRecord = await holdBack('d-late');
+    expect(await requestLogIcebergHotOnlyTenantPurge(config, adapter, tenantId)).toBe(1);
+    let result;
+    for (let run = 0; run < 10; run++) {
+      result = await purgeLogIcebergHotOnlyTenants(config, ports());
+      if (result.completed) break;
+    }
+    expect(result).toMatchObject({ completed: 1 });
+    await lateRecord.commit();
+    expect(await tenantRecords()).toBe(1);
+    await pool.query(
+      "UPDATE admin_jobs SET updated_at=0 WHERE job_type='log_iceberg_hot_only_purge' AND tenant_id=$1",
+      [tenantId]
+    );
+    expect(await reverifyLogIcebergHotOnlyTenantPurges(config, ports())).toMatchObject({
+      stragglers: 1,
+      failed: 0,
+      deferred: 0,
+    });
+    expect(await tenantRecords()).toBe(0);
+    const purge = await pool.query<{ status: string; purge_state: string }>(
+      "SELECT status,purge_state FROM admin_jobs WHERE job_type='log_iceberg_hot_only_purge' AND tenant_id=$1",
+      [tenantId]
+    );
+    expect(purge.rows).toEqual([{ status: 'completed', purge_state: 'completed' }]);
   });
 });

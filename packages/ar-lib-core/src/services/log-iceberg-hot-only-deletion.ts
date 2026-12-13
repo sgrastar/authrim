@@ -8,6 +8,16 @@
  * - expiry: a record whose `expires_at` has passed (by the database clock) is deleted. A record
  *   with no expiry (`expires_at` NULL, the admin audit log) is kept; no retention is invented.
  * - tenant purge: a deleted tenant's records are deleted, driven by one request row per tenant.
+ * - re-verification: completed tenant purges are visited again in rotation, for good, and any
+ *   record found behind one is deleted (`reverifyLogIcebergHotOnlyTenantPurges`).
+ *
+ * What a `completed` tenant purge guarantees: when the pass that completed it ran, no committed
+ * record of the tenant was left (the pass scanned an empty store after the write fence grace); the
+ * request row is the tenant's permanent write fence, so every guarded INSERT that starts after it
+ * committed writes nothing; and a record of a writer that was mid-commit when the fence committed
+ * (PostgreSQL can make such a commit visible later than any grace, log-iceberg-lease.ts
+ * `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`) is deleted by a later re-verification visit. Completion is
+ * therefore not the last look: the state stays `completed`, and re-verification keeps looking.
  *
  * Both write what the remote archive's local step writes (log-iceberg-retention.ts
  * `localExpired`): the record row is deleted and its event receipt turns `erased` in the same
@@ -17,11 +27,12 @@
  * What a database role running these duties writes (no runtime profile grants it yet; a future
  * maintenance job's grants): `log_iceberg_records` INSERT, UPDATE (state) and DELETE (the erased
  * receipts and the record deletes); `admin_jobs` INSERT and UPDATE (cursor_json, updated_at) for
- * expiry's cursor row, and UPDATE (status, purge_state, updated_at) for the purge requests; SELECT
- * on both.
+ * expiry's cursor row, and UPDATE (status, purge_state, updated_at) for the purge requests (the
+ * re-verification touches updated_at only); SELECT on both.
  */
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import { ensureDatabaseAdapter } from '../db';
+import { createLogger } from '../utils/logger';
 import { logIcebergDbNow, logIcebergWriteFenceGraceMs } from './log-iceberg-lease';
 import {
   LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE,
@@ -52,6 +63,13 @@ const PAGE = 32;
 const TENANTS = 8;
 /** Batches one tenant gets in one run, so a large tenant cannot take the whole minute. */
 const PAGES_PER_TENANT = 4;
+/**
+ * Completed write fences (tenant purges here, subject erasures in log-iceberg-subject-erasure.ts)
+ * one re-verification run visits: the least recently verified first.
+ */
+export const LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES = 2;
+/** The named log event of a record found and deleted behind a completed write fence. */
+export const LOG_ICEBERG_HOT_ONLY_STRAGGLER_EVENT = 'log_iceberg_hot_only_straggler_removed';
 
 export interface LogIcebergHotOnlyDeletionPorts {
   admin: DatabaseAdapter;
@@ -269,8 +287,9 @@ export async function requestLogIcebergHotOnlyTenantPurge(
  * `tenantPurgeFence`). An empty pass completes the request only when it starts at least the write
  * fence grace after the row's `created_at` (log-iceberg-lease.ts `LOG_ICEBERG_WRITE_FENCE_GRACE_MS`):
  * a writer whose guarded INSERT ran before the row committed has committed or aborted by then, so
- * its record is seen and deleted. Until then the request stays `requested` and the next run
- * revisits it.
+ * its record is normally seen and deleted. Until then the request stays `requested` and the next
+ * run revisits it. A writer that was mid-commit when the fence committed can still become visible
+ * after completion; `reverifyLogIcebergHotOnlyTenantPurges` deletes its record on a later run.
  */
 export async function purgeLogIcebergHotOnlyTenants(
   config: LogIcebergConfig,
@@ -352,6 +371,103 @@ export async function purgeLogIcebergHotOnlyTenants(
   return { removed, failed, deferred, completed, complete };
 }
 
+export interface LogIcebergHotOnlyReverificationResult {
+  /** Completed fences whose re-verification pass found none left (moved to the back). */
+  verified: number;
+  /** Records found behind a completed fence and deleted. */
+  stragglers: number;
+  /** Fences whose visit failed this run; they move to the back and are tried again. */
+  failed: number;
+  /** Fences a tenant backup asked to wait (not a failure); they move to the back. */
+  deferred: number;
+}
+
+/** Logs the named event of records deleted behind a completed fence (no subject, no content). */
+export function logLogIcebergHotOnlyStragglers(
+  fence: 'tenant_purge' | 'subject_erasure',
+  tenantId: string,
+  removed: number
+): void {
+  createLogger()
+    .module('LOG-ARCHIVE-HOT-ONLY')
+    .warn('Hot-only log records found behind a completed write fence were deleted', {
+      event: LOG_ICEBERG_HOT_ONLY_STRAGGLER_EVENT,
+      fence,
+      tenantId,
+      removed,
+    });
+}
+
+/**
+ * Re-verifies completed tenant purges, for good: each run visits the
+ * `LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES` completed requests verified least recently (their
+ * `updated_at`, the database clock), deletes any record of the tenant found (a writer that was
+ * mid-commit when the fence committed, see the module header) with the purge's own batches, at
+ * most `PAGES_PER_TENANT` of `PAGE`, and touches `updated_at` once the tenant is empty, which moves
+ * the request to the back. A failed or deferred visit moves it to the back too, so no fence holds
+ * up the others; one that still has records after its batches keeps its place and comes first next
+ * run. The request stays `completed` throughout. Its own call (and deadline) in log maintenance,
+ * after the requested purges, so neither starves the other.
+ */
+export async function reverifyLogIcebergHotOnlyTenantPurges(
+  config: LogIcebergConfig,
+  ports: LogIcebergHotOnlyDeletionPorts,
+  options: { deadline?: number } = {}
+): Promise<LogIcebergHotOnlyReverificationResult> {
+  assertHotOnly(config);
+  const dbNow = logIcebergDbNow(ports.admin);
+  const fences = await ports.admin.query<{ id: string; tenant_id: string }>(
+    `SELECT id,tenant_id FROM admin_jobs WHERE job_type=? AND purge_state='completed'
+     ORDER BY updated_at,id LIMIT ?`,
+    [LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE, LOG_ICEBERG_HOT_ONLY_REVERIFY_FENCES],
+    { consistencyClass: 'primary_required' }
+  );
+  const result: LogIcebergHotOnlyReverificationResult = {
+    verified: 0,
+    stragglers: 0,
+    failed: 0,
+    deferred: 0,
+  };
+  const touch = `UPDATE admin_jobs SET updated_at=${dbNow} WHERE id=? AND job_type=? AND purge_state='completed'`;
+  for (const fence of fences) {
+    if (options.deadline !== undefined && Date.now() >= options.deadline) break;
+    const params = [fence.id, LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE];
+    let removed = 0;
+    try {
+      const clean = await ports.cover(fence.tenant_id, async () => {
+        for (let page = 0; page < PAGES_PER_TENANT; page++) {
+          const rows = await ports.admin.query<HotRecord>(
+            `SELECT ${RECORD_COLUMNS} FROM log_iceberg_records WHERE record_kind='record' AND tenant_id=? ORDER BY id LIMIT ?`,
+            [fence.tenant_id, PAGE],
+            { consistencyClass: 'primary_required' }
+          );
+          if (rows.length) {
+            await ports.admin.batch(deletionStatements(dbNow, fence.tenant_id, rows));
+            removed += rows.length;
+          }
+          if (rows.length < PAGE) {
+            await ports.admin.execute(touch, params);
+            return true;
+          }
+        }
+        return false;
+      });
+      if (clean) result.verified++;
+    } catch (error) {
+      if (isTenantBackupMutationDeferred(error)) result.deferred++;
+      else result.failed++;
+      // Best effort: move the failing fence back so the next run verifies another one.
+      await ports.admin.execute(touch, params).catch(() => undefined);
+    } finally {
+      if (removed) {
+        result.stragglers += removed;
+        logLogIcebergHotOnlyStragglers('tenant_purge', fence.tenant_id, removed);
+      }
+    }
+  }
+  return result;
+}
+
 /** The ports of a runtime environment: its Admin database and its Control admission permits. */
 export function createLogIcebergHotOnlyDeletionPorts(
   env: LogIcebergRuntimeEnv
@@ -386,4 +502,21 @@ export function runLogIcebergHotOnlyTenantPurge(
   const config = resolveLogIcebergConfig(env);
   assertLogIcebergActivated(config);
   return purgeLogIcebergHotOnlyTenants(config, createLogIcebergHotOnlyDeletionPorts(env), options);
+}
+
+/**
+ * One maintenance step of the re-verification of completed hot-only tenant purges for a runtime
+ * environment (`reverifyLogIcebergHotOnlyTenantPurges`). Run it on every maintenance tick.
+ */
+export function runLogIcebergHotOnlyTenantPurgeReverification(
+  env: LogIcebergRuntimeEnv,
+  options: { deadline?: number } = {}
+): Promise<LogIcebergHotOnlyReverificationResult> {
+  const config = resolveLogIcebergConfig(env);
+  assertLogIcebergActivated(config);
+  return reverifyLogIcebergHotOnlyTenantPurges(
+    config,
+    createLogIcebergHotOnlyDeletionPorts(env),
+    options
+  );
 }

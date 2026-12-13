@@ -21,15 +21,21 @@ import {
   logIcebergRetentionScopeKeyRange,
   parseLogIcebergRetentionJobConfig,
 } from '@authrim/ar-lib-core/services/log-iceberg-retention-scope';
-import { eraseLogIcebergSubject } from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
+import {
+  eraseLogIcebergSubject,
+  runLogIcebergHotOnlySubjectErasureReverification,
+} from '@authrim/ar-lib-core/services/log-iceberg-subject-erasure';
 import {
   runLogIcebergHotOnlyExpiry,
   runLogIcebergHotOnlyTenantPurge,
+  runLogIcebergHotOnlyTenantPurgeReverification,
 } from '@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion';
 import { resolveTenantAssignedDatabaseSourcesFromRegistry } from '@authrim/ar-lib-core';
 import { createAuditService } from '@authrim/ar-lib-core/services/audit/index';
 
 const PAGE_SIZE = 8;
+/** Time one hot-only re-verification stage may start fence visits in (a few fences per run). */
+const REVERIFY_BUDGET_MS = 5_000;
 const STEPS = 4;
 /** Upper bound on snapshot clean-up steps in one run, whatever the time budget allows. */
 const SNAPSHOT_STEPS = 128;
@@ -158,7 +164,20 @@ export async function runLogIcebergScheduledMaintenance(
     await attempt('tenant_purge', () =>
       runLogIcebergHotOnlyTenantPurge(env, { deadline: Date.now() + 10_000 })
     );
+    // Completed purges and erasures are re-verified in rotation for good, each with its own
+    // deadline after the requested work, so neither starves the other: a writer that was
+    // mid-commit when a fence committed can leave a record that only appears after completion.
+    await attempt('tenant_purge_reverify', () =>
+      runLogIcebergHotOnlyTenantPurgeReverification(env, {
+        deadline: Date.now() + REVERIFY_BUDGET_MS,
+      })
+    );
     await resumeSubjectErasures(env, admin, config.generation, attempt);
+    await attempt('erasure_reverify', () =>
+      runLogIcebergHotOnlySubjectErasureReverification(env, {
+        deadline: Date.now() + REVERIFY_BUDGET_MS,
+      })
+    );
     finish();
     return { ran: true, mode: config.mode };
   }

@@ -28,19 +28,23 @@ export const LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS = 60_000;
  * deny or a hot-only tenant purge request) a deletion pass must start before an empty pass may
  * complete the erasure or purge, on PostgreSQL (READ COMMITTED).
  *
- * The argument, with T = LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS and every time read from the one
- * database clock (`clock_timestamp()`):
- * - the fence row was inserted at s (its `created_at`) inside a transaction bounded by T, so it
- *   committed at some c with s <= c <= s + T;
- * - a guarded INSERT ... SELECT ... WHERE NOT EXISTS(fence) takes a new snapshot per statement,
- *   so one that starts after c sees the fence and writes nothing;
- * - one that started before c belongs to a writer transaction that started before c, so that
- *   transaction committed or aborted by c + T <= s + 2T;
- * - the deletion pass checks the grace first and scans afterwards, so a pass whose check happens
- *   at or after s + 2T + margin scans with a snapshot that already holds every such commit: it
- *   sees (and deletes) those rows, and only a truly empty scan completes.
- * The margin (60 s) covers the commit that finishes while the timeout fires and a failover
- * between servers whose clocks agree to well under a minute.
+ * This is the fast path, not a proof. With T = LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS and every
+ * time read from the one database clock (`clock_timestamp()`): the fence row commits by s + T; a
+ * guarded INSERT ... SELECT ... WHERE NOT EXISTS(fence) that starts after that sees the fence and
+ * writes nothing; one that started before belongs to a writer whose transaction normally ends by
+ * s + 2T, so a pass that starts at s + 2T + margin normally scans with every such commit visible.
+ * "Normally" because PostgreSQL stops enforcing `transaction_timeout` once COMMIT begins, before
+ * the commit record is written and made visible: a writer that entered COMMIT before the fence (for
+ * example one waiting on synchronous replication) can become visible later than any grace.
+ *
+ * Correctness therefore does not rest on the grace: the fence row is permanent (every guarded
+ * statement that starts after it commits writes nothing), and log maintenance re-verifies every
+ * completed hot-only tenant purge and subject erasure in rotation, for good, deleting any record
+ * that such a late commit left behind (log-iceberg-hot-only-deletion.ts
+ * `reverifyLogIcebergHotOnlyTenantPurges`, log-iceberg-subject-erasure.ts
+ * `reverifyLogIcebergHotOnlySubjectErasures`). The grace only makes that rare: the margin (60 s)
+ * covers a commit that finishes while the timeout fires and a failover between servers whose
+ * clocks agree to well under a minute.
  */
 export const LOG_ICEBERG_WRITE_FENCE_GRACE_MS =
   2 * LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS + 60_000;

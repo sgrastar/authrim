@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
   erasure: vi.fn(),
   hotExpiry: vi.fn(),
   hotPurge: vi.fn(),
+  hotPurgeReverify: vi.fn(),
+  erasureReverify: vi.fn(),
   parse: vi.fn(),
   activate: vi.fn(),
   reconcile: vi.fn(),
@@ -53,10 +55,12 @@ vi.mock('@authrim/ar-lib-core/services/log-iceberg-retention', () => ({
 }));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-subject-erasure', () => ({
   eraseLogIcebergSubject: mocks.erasure,
+  runLogIcebergHotOnlySubjectErasureReverification: mocks.erasureReverify,
 }));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion', () => ({
   runLogIcebergHotOnlyExpiry: mocks.hotExpiry,
   runLogIcebergHotOnlyTenantPurge: mocks.hotPurge,
+  runLogIcebergHotOnlyTenantPurgeReverification: mocks.hotPurgeReverify,
 }));
 const env = {} as Env;
 Object.assign(env, {
@@ -184,6 +188,59 @@ describe('new-mode maintenance on the existing minute tick', () => {
     expect(String(mocks.query.mock.calls[0][0])).toContain('FROM log_iceberg_governance');
     expect(mocks.put).toHaveBeenCalledWith('jobs:log-iceberg:erasure-cursor:generation', '');
     for (const step of [mocks.export, mocks.retention, mocks.snapshots, mocks.delivery])
+      expect(step).not.toHaveBeenCalled();
+  });
+  it('re-verifies completed purges and erasures in hot-only, each with its own share after the requested work', async () => {
+    mocks.parse.mockReturnValue(hotOnly);
+    const order: string[] = [];
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      // The requested purge uses up far more than its own budget.
+      mocks.hotPurge.mockImplementation(async () => {
+        order.push('purge');
+        clock += 60_000;
+        return { removed: 0, failed: 0, deferred: 0, completed: 0, complete: true };
+      });
+      const reverify = (name: string) => async (_env: Env, options: { deadline: number }) => {
+        order.push(name);
+        // Still has its own time left when it starts.
+        expect(options.deadline).toBeGreaterThan(clock);
+        return { verified: 1, stragglers: 0, failed: 0, deferred: 0 };
+      };
+      mocks.hotPurgeReverify.mockImplementation(reverify('purge_reverify'));
+      mocks.erasureReverify.mockImplementation(reverify('erasure_reverify'));
+      await expect(tick(0)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+      expect(order).toEqual(['purge', 'purge_reverify', 'erasure_reverify']);
+      for (const step of [mocks.hotPurgeReverify, mocks.erasureReverify]) {
+        expect(step).toHaveBeenCalledOnce();
+        const [stepEnv, options] = step.mock.calls[0] as [Env, { deadline: number }];
+        expect(stepEnv).toBe(env);
+        expect(Number.isSafeInteger(options.deadline)).toBe(true);
+      }
+      // A failed re-verification is a failed run.
+      mocks.erasureReverify.mockResolvedValueOnce({
+        verified: 0,
+        stragglers: 0,
+        failed: 1,
+        deferred: 0,
+      });
+      await expect(tick(0)).rejects.toThrow('log_iceberg_maintenance_deferred');
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it('re-verifies nothing outside hot-only', async () => {
+    mocks.parse.mockReturnValue({ mode: 'scheduled', localStagingOnly: true });
+    await tick();
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      exportIntervalMinutes: 10,
+      generation: 'generation',
+      tableUuid: 'uuid',
+    });
+    await tick(1);
+    for (const step of [mocks.hotPurgeReverify, mocks.erasureReverify])
       expect(step).not.toHaveBeenCalled();
   });
   it('reports a failed hot-only deletion, but not one a tenant backup deferred', async () => {
