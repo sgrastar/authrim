@@ -44,6 +44,18 @@ function catalogue(held: Set<string>, type = 'postgres') {
         row[`c${index}`] = held.has('role|attribute');
         continue;
       }
+      if (part.includes('nspowner')) {
+        row[`c${index}`] = held.has('owner|schema');
+        continue;
+      }
+      if (part.includes('datdba')) {
+        row[`c${index}`] = held.has('owner|database');
+        continue;
+      }
+      if (part.startsWith('has_schema_privilege')) {
+        row[`c${index}`] = held.has(`schema|${String(values[0])}|CREATE`);
+        continue;
+      }
       if (part.includes('relowner')) {
         row[`c${index}`] = values.some((table) => held.has(`owner|${table}`));
         continue;
@@ -144,6 +156,9 @@ describe('the Admin role grant check of a writing fresh composition', () => {
     ['owns log_iceberg_records', 'owner|log_iceberg_records'],
     ['owns admin_audit_log', 'owner|admin_audit_log'],
     ['owns settings_documents', 'owner|settings_documents'],
+    ['owns the schema public that holds the audit tables', 'owner|schema'],
+    ['owns the current database', 'owner|database'],
+    ['may CREATE in the schema public', 'schema|public|CREATE'],
   ])('refuses a role that %s, in the same one query', async (_name, fact) => {
     const held = SETTINGS_GRANTS();
     held.add(fact);
@@ -155,6 +170,9 @@ describe('the Admin role grant check of a writing fresh composition', () => {
     const [sql, params] = queryOne.mock.calls[0] ?? [];
     expect(sql).toContain('pg_auth_members');
     expect(sql).toContain('rolbypassrls');
+    expect(sql).toContain('nspowner');
+    expect(sql).toContain('datdba');
+    expect(sql).toContain('has_schema_privilege');
     expect(params).toEqual(
       expect.arrayContaining(['log_iceberg_records', 'admin_audit_log', 'settings_documents'])
     );

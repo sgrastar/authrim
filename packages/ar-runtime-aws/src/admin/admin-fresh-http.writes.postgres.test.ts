@@ -400,6 +400,52 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     }
   );
 
+  it('is not ready when the role owns the schema holding the audit tables', async () => {
+    const { rows } = await owner.query<{ owner: string }>(
+      "SELECT pg_get_userbyid(nspowner) AS owner FROM pg_namespace WHERE nspname = 'public'"
+    );
+    const previous = rows[0]?.owner;
+    expect(previous).toBeDefined();
+    // An owner of the schema may DROP the audit tables in it, whatever their grants say.
+    await owner.query(`ALTER SCHEMA public OWNER TO "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await owner.query(`ALTER SCHEMA public OWNER TO "${previous}"`);
+      // An ownership change can move or drop ACL entries: put the profile back.
+      for (const sql of adminRuntimeGrantStatements(role, 'settings')) await owner.query(sql);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it('is not ready when the role owns the database', async () => {
+    const { rows } = await master.query<{ owner: string }>(
+      'SELECT pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname = $1',
+      [databaseName]
+    );
+    const previous = rows[0]?.owner;
+    expect(previous).toBeDefined();
+    await master.query(`ALTER DATABASE "${databaseName}" OWNER TO "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await master.query(`ALTER DATABASE "${databaseName}" OWNER TO "${previous}"`);
+      await master.query(`GRANT CONNECT ON DATABASE "${databaseName}" TO "${role}"`);
+      for (const sql of adminRuntimeGrantStatements(role, 'settings')) await owner.query(sql);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
+  it('is not ready when the role may CREATE in the schema holding the audit tables', async () => {
+    await owner.query(`GRANT CREATE ON SCHEMA public TO "${role}"`);
+    try {
+      await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
+    } finally {
+      await owner.query(`REVOKE CREATE ON SCHEMA public FROM "${role}"`);
+    }
+    await expect(writing.admin.assertReady()).resolves.toBeUndefined();
+  });
+
   it('tells a first save refused by the document key from one refused by its audit row', async () => {
     const runtimeAdapter = adapters['postgresql://runtime@db/admin'];
     const scope = { type: 'tenant', id: 'default' } as const;

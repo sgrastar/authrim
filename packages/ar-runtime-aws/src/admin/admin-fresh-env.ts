@@ -197,10 +197,12 @@ export const AWS_ADMIN_AUDIT_TABLES = ['log_iceberg_records', 'admin_audit_log']
  * The role must also have no other way to reach more: it is a member of no role at all (`SET ROLE`
  * reaches a granted role's privileges even with `INHERIT FALSE`, so `has_*_privilege` on the role
  * itself would not show them; the bootstrap refuses any membership too), it owns neither audit
- * table nor `settings_documents` (an owner can grant itself anything there), and it has none of
- * the attributes the bootstrap refuses (superuser, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS).
- * One query of PostgreSQL's catalogue functions and of `pg_roles`, `pg_auth_members` and
- * `pg_class` on `current_user`, all of which an unprivileged role may read.
+ * table nor `settings_documents` (an owner can grant itself anything there), it owns neither the
+ * schema `public` that holds them nor the current database and may not CREATE in that schema (an
+ * owner can DROP the audit tables), and it has none of the attributes the bootstrap refuses
+ * (superuser, CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS). One query of PostgreSQL's catalogue
+ * functions and of `pg_roles`, `pg_auth_members`, `pg_class`, `pg_namespace` and `pg_database` on
+ * `current_user`, all of which an unprivileged role may read.
  * PostgreSQL only: any other engine is refused, never skipped (tests over another engine replace
  * this function through the runtime's `assertAdminGrantsReady` seam).
  */
@@ -272,6 +274,20 @@ export async function assertAwsFreshAdminGrantsReady(
     owned,
     false
   );
+  // Nor may it own the schema holding those tables or the database (an owner can DROP the audit
+  // tables, whatever their own grants say), or CREATE in that schema (initialise revokes it from
+  // PUBLIC and grants the role USAGE only).
+  add(
+    "EXISTS(SELECT 1 FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = 'public' AND r.rolname = current_user)",
+    [],
+    false
+  );
+  add(
+    'EXISTS(SELECT 1 FROM pg_database d JOIN pg_roles r ON r.oid = d.datdba WHERE d.datname = current_database() AND r.rolname = current_user)',
+    [],
+    false
+  );
+  add("has_schema_privilege(current_user, CAST(? AS TEXT), 'CREATE')", ['public'], false);
   const row = await admin.queryOne<Record<string, unknown>>(`SELECT ${columns.join(', ')}`, params);
   if (!row || held.some((expected, index) => (row[`c${index}`] === true) !== expected))
     throw new Error(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
