@@ -10,6 +10,15 @@ import {
   controlDatabaseStackParameters,
 } from './setup-control-database.mjs';
 import { adminAuditEnvironment, adminAuditStackParameters } from './setup-admin-audit.mjs';
+import {
+  normalizeSetupSigningKeyStore,
+  SIGNING_KEY_ROLES_RECORD,
+  SIGNING_KEY_ROLES_STACK,
+  signingKeyStoreBootstrapParameters,
+  signingKeyStoreEnvironment,
+  signingKeyStoreFoundationParameters,
+  signingKeyStoreStackParameters,
+} from './setup-signing-key-store.mjs';
 import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
   EXECUTION_STAGES,
@@ -286,11 +295,17 @@ export async function executeAwsSetup(
     // Aurora: the bootstrap stage also attaches the foundation role's Aurora rights (its own
     // stack, recorded as AURORA_ROLES_RECORD), so the foundation never starts without them.
     const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+    // Signing-key store: the access stage also attaches the database service role's KMS rights
+    // (its own stack, recorded as SIGNING_KEY_ROLES_RECORD), so the database never starts without.
+    const signingKeys = normalizeSetupSigningKeyStore(config) !== undefined;
     const stageComplete = (stage) =>
       state.stages[stage]?.status === 'complete' &&
       (stage !== 'bootstrap' ||
         !aurora ||
-        state.stages[AURORA_ROLES_RECORD]?.status === 'complete');
+        state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
+      (stage !== 'access' ||
+        !signingKeys ||
+        state.stages[SIGNING_KEY_ROLES_RECORD]?.status === 'complete');
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
     const publicHost = () => (fresh ? new URL(consoleOrigin()).hostname : config.issuer.host);
     const directory = `${resolve(statePath)}.assets`;
@@ -418,13 +433,14 @@ export async function executeAwsSetup(
           {
             ...(config.stacks.foundation.parameters ?? {}),
             ...(config.authState === undefined ? {} : { AuthStateBackend: authentication.backend }),
+            ...signingKeyStoreFoundationParameters(config),
           },
           'operator',
           boot('FoundationCfnServiceRoleArn')
         );
       if (stage === 'access') {
         if (browser) return stack(stage, 'access', accessParams(false), 'bootstrap');
-        return stack(
+        const roles = await stack(
           stage,
           'bootstrap',
           {
@@ -437,11 +453,25 @@ export async function executeAwsSetup(
             DbBootstrapSubnetIds: foundation('PrivateSubnetIds'),
             DbBootstrapSecurityGroupId: foundation('BootstrapSecurityGroupId'),
             ...authStateParams(),
+            ...signingKeyStoreBootstrapParameters(config),
           },
           'bootstrap',
           undefined,
           'bootstrap'
         );
+        if (!signingKeys || roles.status !== 'complete') return roles;
+        const signingKeyRoles = await stack(
+          SIGNING_KEY_ROLES_RECORD,
+          SIGNING_KEY_ROLES_STACK,
+          {
+            DbBootstrapStackName: config.stacks.database.name,
+            DbBootstrapCfnServiceRoleName: output('access', 'DbBootstrapCfnServiceRoleArn')
+              .split('/')
+              .at(-1),
+          },
+          'bootstrap'
+        );
+        return signingKeyRoles.status === 'complete' ? roles : signingKeyRoles;
       }
       if (stage === 'endpoint')
         return browser
@@ -508,6 +538,7 @@ export async function executeAwsSetup(
             ...adminDatabaseStackParameters(config),
             ...controlDatabaseStackParameters(config),
             ...adminAuditStackParameters(config),
+            ...signingKeyStoreStackParameters(config),
             BrowserSpSecretArn: browser ? output('access', 'BrowserSpSecretArn') : '',
             JobPermissionsBoundaryArn: browser
               ? access('DbBootstrapPermissionsBoundaryArn')
@@ -545,6 +576,7 @@ export async function executeAwsSetup(
             ...adminDatabaseEnvironment(config),
             ...controlDatabaseEnvironment(config),
             ...adminAuditEnvironment(config),
+            ...signingKeyStoreEnvironment(config, () => output('database', 'SigningKeyKmsKeyArn')),
           };
           return {
             receipt: await executeSetupMaintenance({

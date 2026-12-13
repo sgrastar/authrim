@@ -13,6 +13,7 @@ import { createSetupConfiguration } from './setup-config.mjs';
 import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
 import {
   EXECUTION_STAGES,
+  EXECUTION_TEMPLATES,
   executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
@@ -28,6 +29,7 @@ const uuid = '11111111-1111-4111-8111-111111111111';
 const CONSOLE = 'https://console.example.test';
 const INPUT_SECRET = `arn:aws:secretsmanager:${region}:${account}:secret:fresh-input-abcdef`;
 const TOKEN = 'SETUP-TOKEN-NEVER-PERSISTED-0000000000000000';
+const SIGNING_KEY_ARN = `arn:aws:kms:${region}:${account}:key/0123abcd-0123-4abc-8def-0123456789ab`;
 
 const base = () => ({
   database: 'postgresql',
@@ -312,6 +314,9 @@ async function runPipeline(t, input) {
     'bootstrap-aurora': {
       FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/fresh-aurora`,
     },
+    'bootstrap-kms': {
+      DbBootstrapSigningKeyPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/fresh-kms`,
+    },
     foundation: {
       AssetsBucketName: 'fresh-assets',
       VpcId: 'vpc-123',
@@ -328,6 +333,8 @@ async function runPipeline(t, input) {
       JobFunctionArn: `arn:aws:lambda:${region}:${account}:function:job`,
       RuntimeSecretArn: secret('runtime'),
       InitializationId: uuid,
+      // A conditional output: present only with SigningKeyStore enabled (filtered below).
+      SigningKeyKmsKeyArn: SIGNING_KEY_ARN,
     },
     workload: {
       LambdaFunctionArn: `arn:aws:lambda:${region}:${account}:function:idp`,
@@ -405,10 +412,18 @@ async function runPipeline(t, input) {
         Parameters: change.Parameters,
         RoleARN: change.RoleARN,
         TemplateBody: change.TemplateBody,
-        Outputs: Object.entries(outputs[change.kind]).map(([OutputKey, OutputValue]) => ({
-          OutputKey,
-          OutputValue,
-        })),
+        Outputs: Object.entries(outputs[change.kind])
+          .filter(
+            ([OutputKey]) =>
+              OutputKey !== 'SigningKeyKmsKeyArn' ||
+              change.Parameters.some(
+                (x) => x.ParameterKey === 'SigningKeyStore' && x.ParameterValue === 'enabled'
+              )
+          )
+          .map(([OutputKey, OutputValue]) => ({
+            OutputKey,
+            OutputValue,
+          })),
       });
       return okay({});
     }
@@ -447,6 +462,9 @@ async function runPipeline(t, input) {
           : {}),
         ...(p.ControlDatabase === 'enabled' ? { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' } : {}),
         ...(p.AdminAuditStore === 'enabled' ? { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' } : {}),
+        ...(p.SigningKeyStore === 'enabled'
+          ? { AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN: SIGNING_KEY_ARN }
+          : {}),
       };
       return okay({
         FunctionArn: input.FunctionName,
@@ -621,6 +639,90 @@ test('the Control database opt-in reaches the database stack and the initialize 
     paths: { plan: 'p', state: 's' },
   });
   assert.equal(Object.hasOwn(plainRunbook.steps[0], 'controlDatabase'), false);
+});
+
+test('the signing-key store opt-in reaches the database stack, the job and the runbook only', async (t) => {
+  const { result, parameters, calls, plan, planSha256, statePath } = await runPipeline(t, {
+    ...base(),
+    signingKeyStore: {},
+  });
+  assert.equal(result.status, 'complete');
+  assert.deepEqual(plan.config.signingKeyStore, {});
+  assert.equal(parameters('fresh-test-db').SigningKeyStore, 'enabled');
+  assert.equal(parameters('fresh-test').KmsInterfaceEndpoint, 'enabled');
+  // The access stage turns on the job boundary's KMS statement, then attaches the database
+  // service role's KMS rights (their own stack) before the database stage.
+  assert.equal(parameters('fresh-test-bootstrap').DbBootstrapSigningKeyStore, 'enabled');
+  assert.deepEqual(parameters('fresh-test-bootstrap-kms'), {
+    DbBootstrapStackName: 'fresh-test-db',
+    DbBootstrapCfnServiceRoleName: 'job',
+  });
+  const created = calls
+    .filter((call) => call.action === 'create-change-set')
+    .map((call) => call.input.StackName.split('/').at(-2) ?? call.input.StackName);
+  assert.deepEqual(
+    created.slice(created.indexOf('fresh-test') + 1, created.indexOf('fresh-test-db') + 1),
+    ['fresh-test-bootstrap', 'fresh-test-bootstrap-kms', 'fresh-test-db']
+  );
+  const state = await readSetupJson(statePath);
+  assert.equal(state.stages['access-signing-keys'].status, 'complete');
+  assert.deepEqual(
+    Object.keys(plan.templates).sort(),
+    [...Object.keys(EXECUTION_TEMPLATES), 'signingKeyRoles'].sort()
+  );
+  assert.equal(plan.config.stacks.signingKeyRoles.name, 'fresh-test-bootstrap-kms');
+  for (const name of ['fresh-test', 'fresh-test-workload'])
+    assert.ok(!Object.keys(parameters(name)).some((key) => /SigningKey/u.test(key)), name);
+  for (const name of ['fresh-test-bootstrap', 'fresh-test-db', 'fresh-test-workload'])
+    assert.ok(!Object.keys(parameters(name)).some((key) => /Kms/u.test(key)), name);
+  // The job ran with the template's environment, the key ARN included (compared before invoking).
+  assert.equal(calls.filter((call) => call.action === 'invoke').length, 1);
+  const runbook = freshEnvironmentRunbook({
+    plan,
+    planSha256,
+    state: await readSetupJson(statePath),
+    paths: { plan: '/tmp/plan.json', state: statePath },
+  });
+  const steps = runbook.steps.filter((step) => /signing-keys$/u.test(step.id));
+  assert.deepEqual(
+    steps.map((step) => [step.id, JSON.parse(step.command[step.command.indexOf('--payload') + 1])]),
+    [
+      ['initialize-signing-keys', { action: 'initialize-signing-keys', tenantId: 'default' }],
+      [
+        'rotate-signing-keys',
+        { action: 'rotate-signing-keys', tenantId: 'default', mode: 'routine' },
+      ],
+    ]
+  );
+  assert.deepEqual(
+    runbook.steps.map((step) => step.step),
+    runbook.steps.map((_step, index) => index + 1)
+  );
+  for (const step of steps)
+    assert.equal(
+      step.command[step.command.indexOf('--function-name') + 1],
+      `arn:aws:lambda:${region}:${account}:function:job`
+    );
+  // Without the opt-in neither the stack nor the runbook changes.
+  const plain = await runPipeline(t, base());
+  assert.equal(Object.hasOwn(plain.parameters('fresh-test-db'), 'SigningKeyStore'), false);
+  assert.equal(
+    Object.hasOwn(plain.parameters('fresh-test-bootstrap'), 'DbBootstrapSigningKeyStore'),
+    false
+  );
+  assert.equal(Object.hasOwn(plain.plan.config.stacks, 'signingKeyRoles'), false);
+  assert.deepEqual(
+    Object.keys(plain.plan.templates).sort(),
+    Object.keys(EXECUTION_TEMPLATES).sort()
+  );
+  assert.ok(!plain.calls.some((call) => call.input?.StackName === 'fresh-test-bootstrap-kms'));
+  assert.equal(Object.hasOwn(plain.parameters('fresh-test'), 'KmsInterfaceEndpoint'), false);
+  const plainRunbook = freshEnvironmentRunbook({
+    plan: plain.plan,
+    planSha256: plain.planSha256,
+    paths: { plan: 'p', state: 's' },
+  });
+  assert.ok(!plainRunbook.steps.some((step) => /signing-keys$/u.test(step.id)));
 });
 
 test('the write combination reaches the stack and job and deploys m1_settings read_write', async (t) => {

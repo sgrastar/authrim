@@ -74,11 +74,24 @@ export function createKeyRuntimePortsFromState(
       const state = await load(tenantId);
       if (!state) return null;
       const section = state.snapshot[SIGNING_PURPOSE[algorithm]];
-      const keys = section.keys as { kid: string; status: string; privatePEM: string }[];
+      const keys = section.keys as {
+        kid: string;
+        status: string;
+        privatePEM: string;
+        expiresAt?: number;
+      }[];
+      const at = now();
       const key =
         kid === undefined
           ? keys.find((item) => item.kid === section.activeKeyId && item.status === 'active')
-          : keys.find((item) => item.kid === kid && notRevoked(item) && !!item.privatePEM);
+          : keys.find(
+              (item) =>
+                item.kid === kid &&
+                notRevoked(item) &&
+                !!item.privatePEM &&
+                // An overlap key past its expiry no longer signs, even before it is cleaned up.
+                (item.status === 'active' || item.expiresAt === undefined || item.expiresAt > at)
+            );
       if (!key) return null;
       return {
         kid: key.kid,

@@ -91,6 +91,11 @@ Parameters:
     MinValue: 1
     MaxValue: 128
     Description: Aurora Serverless v2 maximum ACUs in half steps; at least AuroraMinCapacity.
+  KmsInterfaceEndpoint:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in private KMS endpoint for the bootstrap job only (the sealed signing-key store); a retained interface endpoint in both subnets.
 
 Rules:
   RequireDynamoDbGatewayPrefix:
@@ -108,6 +113,7 @@ Conditions:
   HasDynamoAuthState: !Equals [!Ref AuthStateBackend, dynamodb]
   IsAurora: !Equals [!Ref DatabaseEngine, aurora-postgresql]
   IsRdsInstance: !Not [!Condition IsAurora]
+  HasKmsInterfaceEndpoint: !Equals [!Ref KmsInterfaceEndpoint, enabled]
 
 Resources:
   AuthStateTable:
@@ -443,6 +449,54 @@ Resources:
       ToPort: 443
       SourceSecurityGroupId: !Ref BootstrapSecurityGroup
 
+  KmsEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasKmsInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Restricts the KMS private endpoint to the bootstrap job's security group.
+        must:
+          - No VPC-wide or public ingress; no serving group until a later stage adds one.
+          - Replace EC2's default allow-all egress with a non-routable localhost-only rule.
+    Properties:
+      GroupDescription: Authrim private KMS endpoint ingress
+      VpcId: !Ref PrivateVpc
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+      SecurityGroupEgress:
+        - Description: Remove default allow-all egress; stateful replies remain allowed
+          IpProtocol: '-1'
+          CidrIp: 127.0.0.1/32
+
+  BootstrapKmsIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: HasKmsInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      GroupId: !Ref KmsEndpointSecurityGroup
+      Description: HTTPS from private bootstrap job only
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      SourceSecurityGroupId: !Ref BootstrapSecurityGroup
+
+  BootstrapKmsEgress:
+    Type: AWS::EC2::SecurityGroupEgress
+    Condition: HasKmsInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      GroupId: !Ref BootstrapSecurityGroup
+      Description: KMS private endpoint
+      IpProtocol: tcp
+      FromPort: 443
+      ToPort: 443
+      DestinationSecurityGroupId: !Ref KmsEndpointSecurityGroup
+
   S3GatewayEndpoint:
     Type: AWS::EC2::VPCEndpoint
     DeletionPolicy: Retain
@@ -484,6 +538,31 @@ Resources:
         - !Ref PrivateSubnetB
       SecurityGroupIds:
         - !Ref SecretsEndpointSecurityGroup
+      Tags:
+        - Key: 'authrim:stack'
+          Value: !Ref 'AWS::StackName'
+
+  KmsInterfaceEndpointResource:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: HasKmsInterfaceEndpoint
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the private bootstrap job wrap and unwrap signing-key state data keys without NAT.
+        must:
+          - Keep private DNS and VPC DNS enabled.
+          - Keep ingress scoped to the bootstrap security group.
+    Properties:
+      VpcId: !Ref PrivateVpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.kms'
+      PrivateDnsEnabled: true
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      SecurityGroupIds:
+        - !Ref KmsEndpointSecurityGroup
       Tags:
         - Key: 'authrim:stack'
           Value: !Ref 'AWS::StackName'
@@ -657,6 +736,10 @@ Outputs:
   SecretsEndpointSecurityGroupId:
     Description: Workload stack adds only its serving Lambda security group as an ingress source.
     Value: !Ref SecretsEndpointSecurityGroup
+  KmsEndpointSecurityGroupId:
+    Condition: HasKmsInterfaceEndpoint
+    Description: KMS private endpoint group; only the bootstrap job may reach it so far.
+    Value: !Ref KmsEndpointSecurityGroup
   S3GatewayPrefixListId:
     Description: Region-verified AWS-managed S3 prefix list passed to the workload stack.
     Value: !Ref S3GatewayPrefixListId

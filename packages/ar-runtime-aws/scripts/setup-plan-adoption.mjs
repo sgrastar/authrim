@@ -8,6 +8,7 @@ import { executionAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
 import { controlDatabaseEnvironment } from './setup-control-database.mjs';
 import { adminAuditEnvironment } from './setup-admin-audit.mjs';
+import { signingKeyStoreEnvironment } from './setup-signing-key-store.mjs';
 import { executionAdminApi } from './setup-admin-api.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
@@ -355,6 +356,8 @@ async function reconcileJob({ aws, plan, state, fixture }) {
     ...controlDatabaseEnvironment(config),
     // Likewise always empty here (the admin audit store is new-environment only).
     ...adminAuditEnvironment(config),
+    // Likewise always empty here (the signing-key store is new-environment only).
+    ...signingKeyStoreEnvironment(config, () => database.outputs.SigningKeyKmsKeyArn),
   };
   const functionArn = database.outputs.JobFunctionArn;
   const fn = await aws('lambda', 'get-function-configuration', { FunctionName: functionArn });

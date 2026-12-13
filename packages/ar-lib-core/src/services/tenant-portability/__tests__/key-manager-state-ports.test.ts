@@ -60,10 +60,10 @@ beforeAll(async () => {
   loaded = { snapshot, revision: '12', digest: 'd'.repeat(64) };
 }, 60_000);
 
-function ports() {
+function ports(now = NOW) {
   return createKeyRuntimePortsFromState(
     async (tenantId) => (tenantId === 'tenant-a' ? loaded : null),
-    { now: () => NOW }
+    { now: () => now }
   );
 }
 
@@ -92,13 +92,16 @@ describe('createKeyRuntimePortsFromState: getSigningKey', () => {
     }
   });
 
-  it('selects by kid only a key that is not revoked, within the algorithm', async () => {
-    const get = (algorithm: OIDCSigningAlgorithm, kid: string) =>
-      ports().getSigningKey({ tenantId: 'tenant-a', algorithm, kid });
-    await expect(get('RS256', 'rsa-overlap')).resolves.toMatchObject({
+  it('selects by kid only a key that is not revoked or expired, within the algorithm', async () => {
+    const get = (algorithm: OIDCSigningAlgorithm, kid: string, now = NOW) =>
+      ports(now).getSigningKey({ tenantId: 'tenant-a', algorithm, kid });
+    // The overlap key expires at NOW - 1: it signs until then and not after.
+    await expect(get('RS256', 'rsa-overlap', NOW - 2)).resolves.toMatchObject({
       kid: 'rsa-overlap',
       privateKeyPem: pemOf('rsa-overlap'),
     });
+    await expect(get('RS256', 'rsa-overlap', NOW - 1)).resolves.toBeNull();
+    await expect(get('RS256', 'rsa-overlap')).resolves.toBeNull();
     await expect(get('RS256', 'rsa-active')).resolves.toMatchObject({ kid: 'rsa-active' });
     await expect(get('RS256', 'rsa-revoked')).resolves.toBeNull();
     await expect(get('ES256', 'es-revoked')).resolves.toBeNull();
