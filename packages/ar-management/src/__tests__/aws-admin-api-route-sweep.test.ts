@@ -122,24 +122,26 @@ describe('the AWS Admin API profiles against every registered route', () => {
     const before = new Set(reachable(reads, 'm1_settings'));
     expect(reachable(reads, 'm2_admin').filter((entry) => !before.has(entry)))
       .toMatchInlineSnapshot(`
-      [
-        "GET /api/admin/admin-groups",
-        "GET /api/admin/admin-groups/id-1/members",
-        "GET /api/admin/admin-groups/id-1/role-grants",
-        "GET /api/admin/admin-roles/id-1",
-        "GET /api/admin/admin-roles/id-1/assignments",
-        "GET /api/admin/admin-roles/id-1/effective-permissions",
-        "GET /api/admin/admin-roles/permissions/list",
-        "GET /api/admin/admins/id-1",
-        "GET /api/admin/ip-allowlist",
-        "GET /api/admin/ip-allowlist/id-1",
-        "GET /api/admin/me/onboarding",
-        "GET /api/admin/me/passkeys",
-        "GET /api/admin/me/second-factors",
-        "GET /api/admin/me/step-up/requirements",
-        "GET /api/admin/notices/id-1",
-      ]
-    `);
+        [
+          "GET /api/admin/admin-groups",
+          "GET /api/admin/admin-groups/id-1",
+          "GET /api/admin/admin-groups/id-1/members",
+          "GET /api/admin/admin-groups/id-1/role-grants",
+          "GET /api/admin/admin-roles",
+          "GET /api/admin/admin-roles/id-1",
+          "GET /api/admin/admin-roles/id-1/assignments",
+          "GET /api/admin/admin-roles/id-1/effective-permissions",
+          "GET /api/admin/admin-roles/permissions/list",
+          "GET /api/admin/admins/id-1",
+          "GET /api/admin/ip-allowlist",
+          "GET /api/admin/ip-allowlist/id-1",
+          "GET /api/admin/me/onboarding",
+          "GET /api/admin/me/passkeys",
+          "GET /api/admin/me/second-factors",
+          "GET /api/admin/me/step-up/requirements",
+          "GET /api/admin/notices/id-1",
+        ]
+      `);
     expect(reachable(reads, 'm2_admin')).toEqual(expect.arrayContaining([...before]));
   });
 });

@@ -1077,9 +1077,10 @@ adminRolesRouter.delete('/:id', async (c) => {
     }
 
     await runAuditedAdminMutation(c, adapter, async (db) => {
-      await new AdminRoleRepository(db).deleteRole(id);
+      const changed = await new AdminRoleRepository(db).deleteRole(id);
       return {
         value: undefined,
+        changed,
         audit: roleAudit('admin_role.delete', id, {
           name: existing.name,
         }),

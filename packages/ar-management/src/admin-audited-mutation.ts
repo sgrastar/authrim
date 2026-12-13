@@ -12,6 +12,7 @@
  * - Co-commit off (Cloudflare): `change` runs on the ordinary adapter, then the record is written
  *   exactly as before, by `writeAfter` (default `writeAdminAuditLog`). Nothing changes there.
  * - Co-commit on: `change` runs inside one PostgreSQL transaction, on an adapter bound to it. The
+ *   transaction first takes the administration lock (below), so two such changes never overlap. The
  *   record's statements are executed in the same transaction after `change` returns, each
  *   required to write exactly one row. Anything short of that rolls the whole transaction back:
  *   `change` returning no record, any statement of `change` failing (even one `change` caught),
@@ -48,6 +49,13 @@ export interface AuditedAdminChange<T> {
    * `null` rolls back whatever `change` wrote.
    */
   audit: AdminAuditRowInput | null;
+  /**
+   * `false`: the write matched no row (the row went away after the handler's checks). With
+   * co-commit on, no record is committed for a change that did not happen: the transaction is
+   * rolled back and the value answered. With co-commit off it is ignored, and the record is
+   * written as these handlers always did.
+   */
+  changed?: boolean;
 }
 
 export interface AuditedAdminMutationOptions {
@@ -75,6 +83,29 @@ export function adminAuditCoCommitEnabled(
   if (value === undefined) return false;
   if (value === 'enabled') return true;
   throw new Error('settings_audit_co_commit_invalid');
+}
+
+/**
+ * The row every co-committed change updates first, to itself: the platform super-admin role, which
+ * every Admin database has from its baseline. The row lock it takes is held to the end of the
+ * transaction, so administrator changes run one at a time and each one's statements see what the
+ * one before committed.
+ *
+ * The last-administrator guards and the group revision checks are conditions inside single
+ * statements. That decides a race on D1, which runs one write at a time; on PostgreSQL two
+ * transactions would each judge by a state that does not yet include the other's change (two
+ * administrators suspending each other would both pass "another one remains"). A plain UPDATE
+ * serialises them without `SELECT ... FOR UPDATE`, a stricter isolation level or an advisory lock;
+ * an engine with optimistic concurrency would instead refuse one of the two at commit.
+ */
+export const ADMIN_AUDITED_MUTATION_LOCK_ROLE_ID = 'role_ar_super_admin';
+export const ADMIN_AUDITED_MUTATION_LOCK_UNAVAILABLE = 'admin_audited_mutation_lock_unavailable';
+
+async function takeAdministrationLock(tx: TransactionContext): Promise<void> {
+  const locked = await tx.execute('UPDATE admin_roles SET updated_at = updated_at WHERE id = ?', [
+    ADMIN_AUDITED_MUTATION_LOCK_ROLE_ID,
+  ]);
+  if (locked.rowsAffected !== 1) throw new Error(ADMIN_AUDITED_MUTATION_LOCK_UNAVAILABLE);
 }
 
 /** Thrown inside the transaction to roll it back while still answering `change`'s value. */
@@ -168,10 +199,11 @@ export async function runAuditedAdminMutation<T>(
     throw new Error(ADMIN_AUDITED_MUTATION_ENGINE_UNSUPPORTED);
   try {
     return await adapter.transaction(async (tx) => {
+      await takeAdministrationLock(tx);
       const state = { failed: false };
       const db = transactionAdapter(adapter, tx, state);
       const outcome = await change(db);
-      if (!outcome.audit) throw new RolledBack(outcome.value);
+      if (!outcome.audit || outcome.changed === false) throw new RolledBack(outcome.value);
       // A statement `change` caught the failure of leaves the transaction unusable or partial.
       if (state.failed) throw new Error(ADMIN_AUDITED_MUTATION_ROWS_MISMATCH);
       const record = await prepareRecord(c, db, outcome.audit);

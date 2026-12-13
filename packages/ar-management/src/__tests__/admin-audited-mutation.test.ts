@@ -25,6 +25,7 @@ vi.mock('../admin-shared', () => ({
 
 import {
   ADMIN_AUDITED_MUTATION_ENGINE_UNSUPPORTED,
+  ADMIN_AUDITED_MUTATION_LOCK_UNAVAILABLE,
   ADMIN_AUDITED_MUTATION_ROWS_MISMATCH,
   runAuditedAdminMutation,
 } from '../admin-audited-mutation';
@@ -44,6 +45,9 @@ function fakePostgres(rows: Record<string, number> = {}) {
     query: async (sql) => (log.push(sql), []),
     queryOne: async (sql) => (log.push(sql), null),
     execute: async (sql) => {
+      // The administration lock opens every transaction; `locked: false` makes it match no row.
+      if (sql.startsWith('UPDATE admin_roles SET updated_at = updated_at'))
+        return { rowsAffected: rows.LOCK ?? 1, success: true };
       log.push(sql);
       if (sql === 'FAIL') throw new Error('sql_failed');
       return { rowsAffected: rows[sql] ?? 1, success: true };
@@ -198,6 +202,37 @@ describe('runAuditedAdminMutation with co-commit', () => {
       return { value: 1, audit: AUDIT };
     });
     expect(pg.log).toEqual(['A', 'B', 'RECEIPT', 'RECORD']);
+  });
+
+  it('answers the value and commits nothing when the write matched no row', async () => {
+    const pg = fakePostgres();
+    const value = await runAuditedAdminMutation(context(true), pg.adapter, async (db) => {
+      await db.execute('CHANGE', []);
+      return { value: 'gone', changed: false, audit: AUDIT };
+    });
+    expect(value).toBe('gone');
+    expect(pg.outcome()).toBe('rolled_back');
+    expect(pg.log).toEqual(['CHANGE']);
+  });
+
+  it('writes the record after a change that matched no row when co-commit is off', async () => {
+    const adapter = { getType: () => 'd1' } as unknown as DatabaseAdapter;
+    await runAuditedAdminMutation(context(false), adapter, async () => ({
+      value: 1,
+      changed: false,
+      audit: AUDIT,
+    }));
+    expect(writeAdminAuditLog).toHaveBeenCalledOnce();
+  });
+
+  it('refuses before the change when the administration lock row is missing', async () => {
+    const pg = fakePostgres({ LOCK: 0 });
+    const change = vi.fn();
+    await expect(runAuditedAdminMutation(context(true), pg.adapter, change)).rejects.toThrow(
+      ADMIN_AUDITED_MUTATION_LOCK_UNAVAILABLE
+    );
+    expect(change).not.toHaveBeenCalled();
+    expect(pg.outcome()).toBe('rolled_back');
   });
 
   it('refuses without an authenticated administrator', async () => {

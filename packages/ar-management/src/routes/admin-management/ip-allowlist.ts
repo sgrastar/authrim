@@ -494,9 +494,10 @@ ipAllowlistRouter.delete('/:id', async (c) => {
     if (guard.refusal) return c.json(guard.refusal, 409);
 
     await runAuditedAdminMutation(c, adapter, async (db) => {
-      await new AdminIpAllowlistRepository(db).deleteEntry(id);
+      const changed = await new AdminIpAllowlistRepository(db).deleteEntry(id);
       return {
         value: undefined,
+        changed,
         audit: ipAllowlistAudit('ip_allowlist.delete', id, {
           ip_range: existing.ip_range,
           ...(guard.overridden ? { lockout_override: true } : {}),

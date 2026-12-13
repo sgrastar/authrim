@@ -35,7 +35,7 @@ import {
 } from '@authrim/ar-lib-core';
 import { resolveAaguidAuthenticator } from '@authrim/ar-lib-core/webauthn/aaguid-metadata';
 import { generateRegistrationOptions, verifyRegistrationResponse } from '@simplewebauthn/server';
-import type { AdminAuditRowInput } from '../../admin-shared';
+import { writeAdminAuditLog, type AdminAuditRowInput } from '../../admin-shared';
 import { runAuditedAdminMutation } from '../../admin-audited-mutation';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
 import type { RegistrationResponseJSON, AuthenticatorTransport } from '@simplewebauthn/server';
@@ -410,16 +410,37 @@ myPasskeysRouter.post('/complete', async (c) => {
           credential_sha256: credentialDigest,
         },
       });
-    const savePasskey = (options?: { onlyIfFirst?: boolean }) =>
-      runAuditedAdminMutation(c, adapter, async (db) => {
-        const created = await new AdminPasskeyRepository(db).createPasskey(passkeyInput, options);
-        return {
-          value: created,
-          audit: passkeyAudit('passkey.created', created.id, {
-            device_name: deviceName,
-          }),
-        };
-      });
+    // The challenge is used up once the passkey is stored. Where the record is written after the
+    // change, that stays between the two, as it always was; where they commit together, it
+    // follows the commit.
+    const cleanUpChallenge = async () => {
+      await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
+    };
+    const savePasskey = async (options?: { onlyIfFirst?: boolean }) => {
+      let cleaned = false;
+      const created = await runAuditedAdminMutation(
+        c,
+        adapter,
+        async (db) => {
+          const row = await new AdminPasskeyRepository(db).createPasskey(passkeyInput, options);
+          return {
+            value: row,
+            audit: passkeyAudit('passkey.created', row.id, {
+              device_name: deviceName,
+            }),
+          };
+        },
+        {
+          writeAfter: async (input) => {
+            await cleanUpChallenge();
+            cleaned = true;
+            await writeAdminAuditLog(c, input);
+          },
+        }
+      );
+      if (!cleaned) await cleanUpChallenge();
+      return created;
+    };
     let passkey;
     if ((await passkeyRepo.getPasskeysByUser(authContext.userId)).length > 0) {
       const refused = await requireAddStepUp();
@@ -436,9 +457,6 @@ myPasskeysRouter.post('/complete', async (c) => {
         passkey = await savePasskey();
       }
     }
-
-    // Clean up challenge
-    await resolveAdminWebAuthnChallengeStore(c.env)?.delete('admin_passkey', body.challenge_id);
 
     return c.json(
       {
@@ -493,9 +511,13 @@ myPasskeysRouter.patch('/:id', async (c) => {
 
     // Update device name
     await runAuditedAdminMutation(c, adapter, async (db) => {
-      await new AdminPasskeyRepository(db).updateDeviceName(passkeyId, body.device_name);
+      const changed = await new AdminPasskeyRepository(db).updateDeviceName(
+        passkeyId,
+        body.device_name
+      );
       return {
         value: undefined,
+        changed,
         audit: passkeyAudit('passkey.updated', passkeyId, {
           old_device_name: passkey.device_name,
           new_device_name: body.device_name,

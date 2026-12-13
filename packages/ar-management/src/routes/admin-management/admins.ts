@@ -967,8 +967,8 @@ adminUsersRouter.post('/:id/activate', async (c) => {
     }
 
     await runAuditedAdminMutation(c, adapter, async (db) => {
-      await new AdminUserRepository(db).activateAccount(id);
-      return { value: undefined, audit: adminUserAudit('admin_user.activate', id) };
+      const changed = await new AdminUserRepository(db).activateAccount(id);
+      return { value: undefined, changed, audit: adminUserAudit('admin_user.activate', id) };
     });
 
     return c.json({ success: true, message: 'Admin user activated' });
@@ -1014,8 +1014,8 @@ adminUsersRouter.post('/:id/unlock', async (c) => {
     }
 
     await runAuditedAdminMutation(c, adapter, async (db) => {
-      await new AdminUserRepository(db).unlockAccount(id);
-      return { value: undefined, audit: adminUserAudit('admin_user.unlock', id) };
+      const changed = await new AdminUserRepository(db).unlockAccount(id);
+      return { value: undefined, changed, audit: adminUserAudit('admin_user.unlock', id) };
     });
 
     return c.json({ success: true, message: 'Admin user unlocked' });

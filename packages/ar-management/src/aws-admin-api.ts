@@ -143,6 +143,7 @@ const M2_ADMIN: AwsAdminApiProfile = {
   exact: new Set([
     ...M1_SETTINGS.exact,
     // Roles and groups
+    `GET ${ROLES}`,
     `GET ${ROLES}/permissions/list`,
     `POST ${ROLES}`,
     `GET ${GROUPS}`,
@@ -187,7 +188,8 @@ const M2_ADMIN: AwsAdminApiProfile = {
     shape('POST', `${ROLES}/:id/assignments`),
     shape('PATCH', `${ROLES}/:id/assignments/:assignment`),
     shape('DELETE', `${ROLES}/:id/assignments/:assignment`),
-    // Groups (M0 already reads one group)
+    // Groups
+    shape('GET', `${GROUPS}/:id`),
     shape('PATCH', `${GROUPS}/:id`),
     shape('DELETE', `${GROUPS}/:id`),
     shape('GET', `${GROUPS}/:id/members`),

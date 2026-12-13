@@ -22,7 +22,7 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
   },
   'packages/ar-lib-core/src/db/runtime-role-permissions.ts': {
     why: "names the table in the manifest the database bootstrap grants the admin runtime role's rights on",
-    lines: ["'admin_role_assignments',"],
+    lines: ["'admin_role_assignments',", "table: 'admin_role_assignments',"],
   },
   'packages/ar-lib-core/src/types/admin.ts': {
     why: 'a comment',
