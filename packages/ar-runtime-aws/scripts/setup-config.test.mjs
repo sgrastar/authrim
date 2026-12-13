@@ -6,6 +6,11 @@ import { join } from 'node:path';
 import { createSetupConfiguration } from './setup-config.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { executionAuthState, normalizeSetupAuthState } from './setup-auth-state.mjs';
+import {
+  adminDatabaseEnvironment,
+  adminDatabaseStackParameters,
+  normalizeSetupAdminDatabase,
+} from './setup-admin-database.mjs';
 import { runExecutionCommand } from './setup-execute.mjs';
 import { normalizeExecutionConfig } from './setup-execution-plan.mjs';
 
@@ -165,4 +170,71 @@ test('configure command creates a private public-config file once and cannot ove
   const before = await readFile(out, 'utf8');
   await assert.rejects(runExecutionCommand(['configure', '--input', source, '--out', out]));
   assert.equal(await readFile(out, 'utf8'), before);
+});
+
+test('Admin database selection is optional, defaults to read_only and leaves absent plans unchanged', () => {
+  const absent = createSetupConfiguration(input(), '/tmp/config.json');
+  assert.equal(Object.hasOwn(absent, 'adminDatabase'), false);
+  assert.deepEqual(
+    absent,
+    createSetupConfiguration({ ...input(), adminDatabase: undefined }, '/tmp/config.json')
+  );
+  assert.deepEqual(normalizeExecutionConfig(absent), absent);
+  assert.deepEqual(absent.stacks.database, { name: 'new-test-db', disposition: 'create' });
+  for (const [adminDatabase, profile] of [
+    [{}, 'read_only'],
+    [{ profile: 'read_only' }, 'read_only'],
+    [{ profile: 'read_write' }, 'read_write'],
+  ]) {
+    const config = createSetupConfiguration({ ...input(), adminDatabase }, '/tmp/config.json');
+    assert.deepEqual(config.adminDatabase, { profile });
+    assert.deepEqual(normalizeExecutionConfig(config), config);
+    // Nothing else changes: the stacks and their parameters are those of the absent plan.
+    assert.deepEqual(
+      { ...config, adminDatabase: undefined },
+      { ...absent, adminDatabase: undefined }
+    );
+    assert.deepEqual(adminDatabaseStackParameters(config), {
+      AdminDatabase: 'enabled',
+      AdminDatabaseProfile: profile,
+    });
+    assert.deepEqual(
+      adminDatabaseEnvironment(config),
+      profile === 'read_write'
+        ? {
+            AUTHRIM_AWS_ADMIN_DATABASE: 'enabled',
+            AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write',
+          }
+        : { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' }
+    );
+  }
+  assert.deepEqual(adminDatabaseStackParameters(absent), {});
+  assert.deepEqual(adminDatabaseEnvironment(absent), {});
+});
+
+test('Admin database selection refuses unknown keys and values by name', () => {
+  for (const adminDatabase of [
+    null,
+    true,
+    'read_only',
+    [],
+    { profile: 'admin' },
+    { profile: undefined },
+    { profile: null },
+    { profile: 'READ_ONLY' },
+    { profile: 'read_only', extra: 1 },
+    { enabled: true },
+  ]) {
+    assert.throws(
+      () => createSetupConfiguration({ ...input(), adminDatabase }, '/tmp/config.json'),
+      { code: 'aws_setup_admin_database_invalid' }
+    );
+    assert.throws(() => normalizeSetupAdminDatabase(adminDatabase), {
+      code: 'aws_setup_admin_database_invalid',
+    });
+  }
+  const config = createSetupConfiguration(input(), '/tmp/config.json');
+  assert.throws(() => normalizeExecutionConfig({ ...config, adminDatabase: { profile: 'x' } }), {
+    code: 'aws_setup_admin_database_invalid',
+  });
 });

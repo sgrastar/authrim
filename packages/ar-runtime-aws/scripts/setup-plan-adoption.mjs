@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { readExecutionFixture } from './setup-artifacts.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
+import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
@@ -330,6 +331,7 @@ async function reconcileJob({ aws, plan, state, fixture }) {
     AUTHRIM_AWS_FIXTURE_SHA256: pin.sha256,
     NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
     AUTHRIM_AWS_BROWSER_SP_SECRET_ARN: stages.access.outputs.BrowserSpSecretArn,
+    ...adminDatabaseEnvironment(config),
   };
   const functionArn = database.outputs.JobFunctionArn;
   const fn = await aws('lambda', 'get-function-configuration', { FunctionName: functionArn });

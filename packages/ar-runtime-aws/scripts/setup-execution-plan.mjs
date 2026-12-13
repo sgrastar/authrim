@@ -11,6 +11,7 @@ import { captureExecutionBuild, readExecutionBuildPins } from './setup-build.mjs
 import { validateServingCaBundle } from './package-serving.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
+import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -88,6 +89,7 @@ export function normalizeExecutionConfig(input) {
     'components',
     'ui',
     'authState',
+    'adminDatabase',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -98,6 +100,7 @@ export function normalizeExecutionConfig(input) {
     fail();
   normalizeSetupUi(input.components, input.ui, input.mode);
   const authentication = normalizeSetupAuthState(input.authState);
+  const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
   const dynamoPrefix = input.stacks?.foundation?.parameters?.DynamoDbGatewayPrefixListId;
   if (authentication.backend === 'dynamodb') text(dynamoPrefix, /^pl-[a-f0-9]{8,17}$/u);
   else if (dynamoPrefix !== undefined) fail();
@@ -190,7 +193,10 @@ export function normalizeExecutionConfig(input) {
     );
     text(input.issuer.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
   }
-  return JSON.parse(canonicalSetupJson(input));
+  // Normalised so that the default profile and an explicit one give the same plan.
+  return JSON.parse(
+    canonicalSetupJson(adminDatabase === undefined ? input : { ...input, adminDatabase })
+  );
 }
 
 /** Build inputs are pinned before any AWS write, including shared handlers and migration SQL. */

@@ -746,11 +746,18 @@ test('lost restore response resumes with inspection, never a second restore', as
   assert.equal(state.stages.restore.recoveredByInspection, true);
 });
 
-for (const authBackend of ['legacy-postgresql', 'postgresql', 'dynamodb'])
-  test(`actual fixed stage pipeline with ${authBackend} auth state resumes without duplicate writes`, async (t) => {
+for (const [authBackend, adminProfile] of [
+  ['legacy-postgresql'],
+  ['postgresql'],
+  ['dynamodb'],
+  ['postgresql', 'read_only'],
+  ['postgresql', 'read_write'],
+])
+  test(`actual fixed stage pipeline with ${authBackend} auth state${adminProfile ? ` and ${adminProfile} Admin database` : ''} resumes without duplicate writes`, async (t) => {
     const directory = await temporary(t);
     const cfg = config(directory);
     if (authBackend !== 'legacy-postgresql') cfg.authState = { backend: authBackend };
+    if (adminProfile) cfg.adminDatabase = { profile: adminProfile };
     if (authBackend === 'dynamodb')
       cfg.stacks.foundation.parameters.DynamoDbGatewayPrefixListId = 'pl-87654321';
     const templates = {};
@@ -932,6 +939,10 @@ for (const authBackend of ['legacy-postgresql', 'postgresql', 'dynamodb'])
             BROWSER_SP_SECRET_ARN: 'BrowserSpSecretArn',
           }).map(([key, value]) => [`AUTHRIM_AWS_${key}`, p[value]])
         );
+        // The template sets these from the stack parameters; the profile only for read_write.
+        if (p.AdminDatabase === 'enabled') env.AUTHRIM_AWS_ADMIN_DATABASE = 'enabled';
+        if (p.AdminDatabase === 'enabled' && p.AdminDatabaseProfile === 'read_write')
+          env.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE = 'read_write';
         env.AUTHRIM_AWS_RUNTIME_SECRET_ARN = secret('runtime');
         env.NODE_EXTRA_CA_CERTS = '/var/task/certs/rds-ca.pem';
         return okay({
@@ -1119,6 +1130,21 @@ for (const authBackend of ['legacy-postgresql', 'postgresql', 'dynamodb'])
         authBackend === 'dynamodb' ? outputValues.foundation.AuthStateTableArn : undefined
       );
     }
+    const databaseParameters = Object.fromEntries(
+      lookup('example-database').Parameters.map((item) => [item.ParameterKey, item.ParameterValue])
+    );
+    // Absent: the stack gets neither parameter, exactly as before. Present: only these two.
+    assert.equal(Object.hasOwn(databaseParameters, 'AdminDatabase'), Boolean(adminProfile));
+    assert.equal(Object.hasOwn(databaseParameters, 'AdminDatabaseProfile'), Boolean(adminProfile));
+    if (adminProfile) {
+      assert.equal(databaseParameters.AdminDatabase, 'enabled');
+      assert.equal(databaseParameters.AdminDatabaseProfile, adminProfile);
+    }
+    for (const stackName of ['example-bootstrap', 'example-foundation', 'example-workload'])
+      assert.equal(
+        lookup(stackName).Parameters.some((item) => /^AdminDatabase/u.test(item.ParameterKey)),
+        false
+      );
     assert.ok(
       calls.every(
         (call) => !/delete|rollback|route53|cloudflare/u.test(`${call.service}/${call.action}`)
