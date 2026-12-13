@@ -19,6 +19,11 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 /** Staged heads a counting page holds (headers are at most 16 KiB each). */
 export const LOG_ICEBERG_STAGING_COUNT_PAGE = 512;
+/**
+ * Bytes (stored body and header) one newest-first page of staged rows may hold. Below the 4 MiB the
+ * read path allows a set of records, so a page that was cut here always passes it.
+ */
+export const LOG_ICEBERG_STAGING_PAGE_BYTES = 3 * 1024 * 1024;
 
 export interface LogIcebergTenantScope {
   tenantId: string;
@@ -515,6 +520,75 @@ export class SqlLogIcebergRecordStore {
       cursor = { event_at: last.event_at, id: last.id };
     }
     throw new Error('log_iceberg_staging_budget_exceeded');
+  }
+
+  /**
+   * One newest-first page of the tenant's staged rows, bodies included, cut by an exact position:
+   * `(event_at, event_id)` descending, which is a total order because one identity is stored once
+   * (`ux_log_iceberg_records_event`). Unlike `readTenant` this never fails on the size of the scope:
+   * the page ends at `limit` rows or at `LOG_ICEBERG_STAGING_PAGE_BYTES`, whichever comes first, and
+   * always holds at least one row. `last` is the last row read, also when the restore-hold filter
+   * dropped it, so the next page starts strictly after it.
+   *
+   * `ordered` is false when an event id holds a character outside ASCII: SQL orders ids by byte, a
+   * caller's own engine may not, so the caller must not cut by this position.
+   */
+  async readTenantNewestFirst(
+    input: Omit<LogIcebergTenantScope, 'eventId'> & {
+      limit: number;
+      after?: { at: number; id: string };
+    }
+  ): Promise<{
+    records: LogArchiveRecord[];
+    hasMore: boolean;
+    last?: { at: number; id: string };
+    ordered: boolean;
+  }> {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1000)
+      throw new Error('log_iceberg_staging_scope_invalid');
+    const { conditions, params } = this.tenantScope(input);
+    if (input.after) {
+      if (
+        !Number.isSafeInteger(input.after.at) ||
+        input.after.at < 0 ||
+        typeof input.after.id !== 'string' ||
+        input.after.id.length > 256
+      )
+        throw new Error('log_iceberg_staging_scope_invalid');
+      conditions.push('(event_at<? OR (event_at=? AND event_id<?))');
+      params.push(input.after.at, input.after.at, input.after.id);
+    }
+    const found = await this.adapter.query<LogIcebergStagedHead>(
+      `SELECT ${STAGED_HEAD_COLUMNS} FROM log_iceberg_records WHERE ${conditions.join(' AND ')}
+       ORDER BY event_at DESC,event_id DESC LIMIT ${input.limit + 1}`,
+      params,
+      { consistencyClass: 'primary_required' }
+    );
+    const heads: LogIcebergStagedHead[] = [];
+    let bytes = 0;
+    for (const head of found.slice(0, input.limit)) {
+      if (
+        !Number.isSafeInteger(head.body_bytes) ||
+        head.body_bytes < 1 ||
+        head.body_bytes > MAX_BODY_BYTES ||
+        typeof head.header_json !== 'string' ||
+        head.header_json.length < 1 ||
+        head.header_json.length > 16 * 1024 ||
+        typeof head.event_id !== 'string'
+      )
+        throw new Error('log_iceberg_staging_invalid');
+      bytes += head.body_bytes + head.header_json.length;
+      if (heads.length > 0 && bytes > LOG_ICEBERG_STAGING_PAGE_BYTES) break;
+      heads.push(head);
+    }
+    const lastHead = heads[heads.length - 1];
+    return {
+      records: await this.read(heads),
+      hasMore: found.length > heads.length,
+      ...(lastHead ? { last: { at: lastHead.event_at, id: lastHead.event_id } } : {}),
+      // eslint-disable-next-line no-control-regex
+      ordered: heads.every((head) => /^[\x00-\x7f]*$/.test(head.event_id)),
+    };
   }
 
   async readTenant(input: LogIcebergTenantScope): Promise<LogArchiveRecord[]> {

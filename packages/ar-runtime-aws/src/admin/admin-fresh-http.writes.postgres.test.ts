@@ -544,6 +544,47 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     ]);
   });
 
+  it('lists the audit records a page at a time by position, never by reading the whole store', async () => {
+    for (let i = 0; i < 6; i++) {
+      const current = await banner();
+      const saved = await send(writing.app, BANNER, {
+        method: 'PATCH',
+        cookie,
+        body: {
+          ifMatch: current?.version_hash,
+          set: { 'environment_banner.text': `Writes on AWS ${i}` },
+        },
+      });
+      expect(saved.status).toBe(200);
+    }
+    expect(await auditRows()).toEqual([7, 7, 7]);
+    const seen: { id: string; created_at: number }[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const list = await send(
+        writing.app,
+        `/api/admin/admin-audit-log?limit=3${cursor ? `&cursor=${cursor}` : ''}`,
+        { cookie, tenant: 'default' }
+      );
+      expect(list.status).toBe(200);
+      const items = list.body.items as { id: string; created_at: number }[];
+      const pagination = list.body.pagination as { has_more: boolean; next_cursor: string | null };
+      seen.push(...items);
+      if (!pagination.has_more) break;
+      expect(items).toHaveLength(3);
+      cursor = pagination.next_cursor as string;
+      // The cursor is a position in the store (its slot names no snapshot), not a window cursor.
+      expect(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))).toMatchObject({
+        v: 2,
+        snapshotId: 'hot.0',
+      });
+    }
+    expect(seen).toHaveLength(7);
+    expect(new Set(seen.map((item) => item.id)).size).toBe(7);
+    const order = [...seen].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
+    expect(seen).toEqual(order);
+  });
+
   it('rolls the save back when the role may not write the audit record', async () => {
     const before = await banner();
     // Readiness would refuse the request first; this case is about the batch, so the grant check
@@ -565,7 +606,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       await owner.query(`GRANT INSERT ON TABLE log_iceberg_records TO "${role}"`);
     }
     expect(await banner()).toEqual(before);
-    expect(await auditRows()).toEqual([1, 1, 1]);
+    expect(await auditRows()).toEqual([7, 7, 7]);
     await unchecked.admin.close();
     await writing.admin.close();
   });

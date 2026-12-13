@@ -737,6 +737,9 @@ describe('newest-first listing pages', () => {
     expect(() => pin('c1.-.-.zz')).not.toThrow();
     // The R2 SQL composite pin carries the completed-day digest alone.
     expect(() => pin('r2sql.1a2b')).not.toThrow();
+    // The marker of a store with no remote archive (a position, no snapshot), and only that form.
+    expect(() => pin('hot.0')).not.toThrow();
+    for (const bad of ['hot.', 'hot.1', 'hot.00', 'hot0']) expect(() => pin(bad)).toThrow();
     for (const bad of ['r2sql.', 'r2sql.ZZ', 'r2sql.123456789', 'r2sql.1a.2b'])
       expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
     for (const bad of [
