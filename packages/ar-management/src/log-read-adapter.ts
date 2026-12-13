@@ -799,7 +799,11 @@ export function createLogReadAdapter(input: {
               break;
             }
             after = chunk.last;
-            size = Math.min(1000, size * 2);
+            // A chunk cut by bytes holds large rows: asking for twice as many would only gather
+            // more bytes than this adapter may hold, so ask for the rows still missing.
+            size = chunk.byteCut
+              ? Math.max(1, page.limit + 1 - found.length)
+              : Math.min(1000, size * 2);
           }
         } catch (error) {
           if (error instanceof LogIcebergSnapshotExpiredError)

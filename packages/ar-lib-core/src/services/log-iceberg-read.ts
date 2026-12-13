@@ -180,6 +180,11 @@ export interface LogIcebergNewestFirstResult {
   pendingDeliveries: number;
   filesRead: number;
   filesTotal: number;
+  /**
+   * The chunk ended at a byte ceiling, short of `limit`. The caller should then ask only for the
+   * rows it still misses: a larger request would return the same size of chunk again.
+   */
+  byteCut?: boolean;
   /** Numbers describing how the archive was read (see NewestFirstReadMeter). */
   filesSkipped: number;
   filesDictionarySkipped: number;
@@ -679,6 +684,7 @@ export function createLogIcebergReadPort(
       rows,
       hasMore: page.hasMore,
       ...(page.last ? { last: page.last } : {}),
+      ...(page.byteCut ? { byteCut: true } : {}),
       snapshotId: LOG_ICEBERG_HOT_STORE_POSITION_MARKER,
       consistency: consistency(),
       pendingDeliveries: await deliveryStatus(input),

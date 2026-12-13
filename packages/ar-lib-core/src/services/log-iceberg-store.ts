@@ -543,6 +543,8 @@ export class SqlLogIcebergRecordStore {
     hasMore: boolean;
     last?: { at: number; id: string };
     ordered: boolean;
+    /** The byte ceiling ended the page before `limit` rows: asking for more rows will not help. */
+    byteCut: boolean;
   }> {
     if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1000)
       throw new Error('log_iceberg_staging_scope_invalid');
@@ -566,6 +568,7 @@ export class SqlLogIcebergRecordStore {
     );
     const heads: LogIcebergStagedHead[] = [];
     let bytes = 0;
+    let byteCut = false;
     for (const head of found.slice(0, input.limit)) {
       if (
         !Number.isSafeInteger(head.body_bytes) ||
@@ -579,13 +582,17 @@ export class SqlLogIcebergRecordStore {
         throw new Error('log_iceberg_staging_invalid');
       // UTF-8 bytes, as the read path measures a set of records (a header may hold any script).
       bytes += head.body_bytes + encoder.encode(head.header_json).byteLength;
-      if (heads.length > 0 && bytes > LOG_ICEBERG_STAGING_PAGE_BYTES) break;
+      if (heads.length > 0 && bytes > LOG_ICEBERG_STAGING_PAGE_BYTES) {
+        byteCut = true;
+        break;
+      }
       heads.push(head);
     }
     const lastHead = heads[heads.length - 1];
     return {
       records: await this.read(heads),
       hasMore: found.length > heads.length,
+      byteCut,
       ...(lastHead ? { last: { at: lastHead.event_at, id: lastHead.event_id } } : {}),
       // eslint-disable-next-line no-control-regex
       ordered: heads.every((head) => /^[\x00-\x7f]*$/.test(head.event_id)),
