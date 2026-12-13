@@ -188,23 +188,29 @@ describe('createAwsKeyRuntimePorts', () => {
     for (let index = 0; index < 200; index += 1)
       rows.set(`x${index}`, await row(dataKeys, `x${index}`, initial));
     const store = storeOf(rows);
-    const ports = createAwsKeyRuntimePorts({
-      store,
-      dataKeys,
-      cacheTtlMs: 0,
-      maxCachedTenants: 2,
-      now: () => NOW,
-    });
-    const read = () => ports.getSigningKey({ tenantId: 't1', algorithm: 'RS256' });
-    await read();
-    // 2 * 64 floors fit; more tenants than that are accepted in between.
-    for (let index = 0; index < 200; index += 1) {
-      const key = await ports.getSigningKey({ tenantId: `x${index}`, algorithm: 'RS256' });
-      expect(key?.revision).toBe('1');
+    // Once re-reading the row on every call, once served from memory within the TTL.
+    for (const cacheTtlMs of [0, 30_000]) {
+      rows.set('t1', await row(dataKeys, 't1', rotated));
+      const time = clock();
+      const ports = createAwsKeyRuntimePorts({
+        store,
+        dataKeys,
+        cacheTtlMs,
+        maxCachedTenants: 2,
+        now: time.now,
+      });
+      const read = () => ports.getSigningKey({ tenantId: 't1', algorithm: 'RS256' });
       await read();
+      // 2 * 64 floors fit; more tenants than that are accepted in between.
+      for (let index = 0; index < 200; index += 1) {
+        const key = await ports.getSigningKey({ tenantId: `x${index}`, algorithm: 'RS256' });
+        expect(key?.revision).toBe('1');
+        await read();
+      }
+      rows.set('t1', old);
+      time.advance(30_000);
+      await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
     }
-    rows.set('t1', old);
-    await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
   });
 
   it('opens again an envelope whose bytes changed under the same revision and digest', async () => {

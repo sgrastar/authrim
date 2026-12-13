@@ -154,6 +154,7 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
   async function load(tenantId: string): Promise<LoadedKeyManagerState | null> {
     const cached = cache.get(tenantId);
     if (cached && now() - cached.validatedAt < ttl) {
+      acceptFloor(tenantId, cached.revision, cached.digest);
       remember(tenantId, cached);
       return cached.state;
     }

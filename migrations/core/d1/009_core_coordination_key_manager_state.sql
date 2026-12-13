@@ -5,10 +5,18 @@
 -- that do not use the KeyManager Durable Object. epoch_or_version carries the
 -- snapshot revision and is the compare-and-swap column.
 -- SQLite cannot alter a CHECK in place: rebuild the table, preserving every
--- column, constraint, index and row.
+-- column, constraint, index and row. The table is re-created under its own name
+-- (rows parked in a holding table) instead of renamed into place: a rename makes
+-- SQLite re-check every trigger that names the table, and the temporary tenant
+-- placement capture triggers on other tables do name it.
 -- =============================================================================
 
-CREATE TABLE "__authrim_rebuild_core_coordination_state" (
+CREATE TABLE "__authrim_hold_core_coordination_state" AS
+SELECT scope_id, namespace, state_key, status, epoch_or_version, fencing_token, correlation_id,
+   value_json, lease_owner, lease_expires_at, expires_at, created_at, updated_at
+  FROM core_coordination_state;
+DROP TABLE core_coordination_state;
+CREATE TABLE core_coordination_state (
   scope_id TEXT NOT NULL,
   namespace TEXT NOT NULL CHECK (namespace IN ('shard_metadata', 'schema_metadata', 'runtime_probe', 'guest_mutation_epoch', 'dynamic_group_epoch', 'policy_rules_version', 'refresh_token_shard_config', 'profile_registry', 'did_document_cache', 'consent_retention_permit', 'directory_release_advisory', 'tenant_placement_capture', 'migration_state', 'key_manager_state')),
   state_key TEXT NOT NULL,
@@ -24,14 +32,13 @@ CREATE TABLE "__authrim_rebuild_core_coordination_state" (
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (scope_id, namespace, state_key)
 );
-INSERT INTO "__authrim_rebuild_core_coordination_state"
+INSERT INTO core_coordination_state
   (scope_id, namespace, state_key, status, epoch_or_version, fencing_token, correlation_id,
    value_json, lease_owner, lease_expires_at, expires_at, created_at, updated_at)
 SELECT scope_id, namespace, state_key, status, epoch_or_version, fencing_token, correlation_id,
-       value_json, lease_owner, lease_expires_at, expires_at, created_at, updated_at
-  FROM core_coordination_state;
-DROP TABLE core_coordination_state;
-ALTER TABLE "__authrim_rebuild_core_coordination_state" RENAME TO core_coordination_state;
+   value_json, lease_owner, lease_expires_at, expires_at, created_at, updated_at
+  FROM "__authrim_hold_core_coordination_state";
+DROP TABLE "__authrim_hold_core_coordination_state";
 CREATE INDEX idx_core_coordination_state_ns_status
   ON core_coordination_state(namespace, status, updated_at);
 CREATE INDEX idx_core_coordination_state_scope_ns
