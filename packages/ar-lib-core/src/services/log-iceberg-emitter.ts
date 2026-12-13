@@ -134,7 +134,16 @@ export async function prepareLogIcebergRowWrite(
   env: LogIcebergRuntimeEnv,
   adminAdapter: DatabaseAdapter,
   input: LogIcebergRowWrite,
-  guard?: LogIcebergSqlGuard | ((record: LogArchiveRecord) => LogIcebergSqlGuard)
+  guard?: LogIcebergSqlGuard | ((record: LogArchiveRecord) => LogIcebergSqlGuard),
+  options: {
+    /**
+     * The record must be written by the batch, or the batch fails: its two record statements
+     * carry `expectedRowsAffected: 1`, so a guard, erasure or restore hold that would skip them
+     * rolls the whole batch back on an engine that checks inside the transaction. Scheduled mode
+     * only (it makes no Control call); any other mode is refused.
+     */
+    requireRecordWritten?: true;
+  } = {}
 ): Promise<{
   statements: PreparedStatement[];
   dispatch: () => Promise<void>;
@@ -146,6 +155,8 @@ export async function prepareLogIcebergRowWrite(
       ? guard
       : { where: guard.where, params: [...guard.params] };
   const config = resolveLogIcebergConfig(env);
+  if (options.requireRecordWritten && config.mode !== 'scheduled')
+    throw new Error('log_iceberg_record_written_requires_scheduled');
   const record = await buildLogIcebergRowRecord(env, input);
   const resolvedGuard = typeof suppliedGuard === 'function' ? suppliedGuard(record) : suppliedGuard;
   const fixedGuard = resolvedGuard
@@ -162,7 +173,16 @@ export async function prepareLogIcebergRowWrite(
       record,
       fixedGuard
     );
-    return { statements: [...retention, ...statements], record, dispatch: async () => {} };
+    return {
+      statements: [
+        ...retention,
+        ...(options.requireRecordWritten
+          ? statements.map((statement) => ({ ...statement, expectedRowsAffected: 1 }))
+          : statements),
+      ],
+      record,
+      dispatch: async () => {},
+    };
   }
   const writer = logIcebergWriterForTenant(env, config, tenantId);
   const prepare = () =>
