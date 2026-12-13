@@ -7,6 +7,7 @@ import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-executio
 import { executeAwsSetup } from './setup-executor.mjs';
 import { adoptExecutionPlan } from './setup-plan-adoption.mjs';
 import { createSetupConfiguration } from './setup-config.mjs';
+import { freshEnvironmentRunbook } from './setup-fresh-runbook.mjs';
 
 export async function runExecutionCommand(args, root = process.cwd()) {
   const [mode, ...rest] = args;
@@ -17,6 +18,7 @@ export async function runExecutionCommand(args, root = process.cwd()) {
     apply: ['plan', 'plan-sha256', 'state', 'through'],
     resume: ['plan', 'plan-sha256', 'state', 'through'],
     status: ['state'],
+    runbook: ['plan', 'plan-sha256', 'state'],
     'adopt-plan': [
       'previous-plan',
       'previous-plan-sha256',
@@ -93,6 +95,23 @@ export async function runExecutionCommand(args, root = process.cwd()) {
       backend: config.backend,
       role: config.role,
     };
+  }
+  if (mode === 'runbook') {
+    // Local only: prints the operator steps of a new environment; never invokes AWS.
+    if (!options.plan || !options['plan-sha256'] || !options.state)
+      throw new AwsSetupError('aws_setup_arguments_invalid');
+    let state;
+    try {
+      state = await readSetupJson(resolve(options.state), { privateFile: true });
+    } catch (error) {
+      if (error.code !== 'aws_setup_file_missing') throw error;
+    }
+    return freshEnvironmentRunbook({
+      plan: await readSetupJson(resolve(options.plan)),
+      planSha256: options['plan-sha256'],
+      state,
+      paths: { plan: resolve(options.plan), state: resolve(options.state) },
+    });
   }
   if (!options.state) throw new AwsSetupError('aws_setup_arguments_invalid');
   if (mode === 'status') {

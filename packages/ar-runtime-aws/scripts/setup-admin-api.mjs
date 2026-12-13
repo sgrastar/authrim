@@ -5,6 +5,7 @@ import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 const refuse = (code) => {
   throw new AwsSetupError(`aws_setup_admin_api_${code}`);
 };
+const ENROLMENT_STATES = ['open', 'closed'];
 
 /**
  * The runtime's same-host rule (`sharesAwsAdminHost` in src/admin/admin-api-config.ts), kept equal
@@ -19,9 +20,15 @@ export function sharesSetupAdminHost(adminOrigin, issuerUrl) {
 }
 
 /**
- * Absent keeps the Admin API off. The only other accepted value is `{ enabled: true }`, which needs
- * the external admin console (its baseUrl is the origin) and the Admin database family. Returns the
- * manifest's `adminApi`, before the issuer host is known.
+ * Absent keeps the Admin API off. Otherwise `{ enabled: true }`, optionally with
+ * `setupEnrolment: 'open' | 'closed'` (absent is closed). It needs the external admin console (its
+ * baseUrl is the origin) and the Admin database family. Returns the manifest's `adminApi`, before
+ * the issuer host is known.
+ *
+ * Enrolment open serves the first administrator's setup routes (route profile `m0_setup`) and
+ * needs the Admin database's `setup` grant; closed serves `m0`. The two always go together: an
+ * open enrolment without the `setup` grant could not enrol anyone, and the `setup` grant without
+ * the open routes would leave the runtime role able to insert credentials for nothing.
  */
 export function normalizeSetupAdminApi(config) {
   const value = config.adminApi;
@@ -29,15 +36,23 @@ export function normalizeSetupAdminApi(config) {
   if (
     !value ||
     Object.getPrototypeOf(value) !== Object.prototype ||
-    Object.keys(value).join(',') !== 'enabled' ||
-    value.enabled !== true
+    Object.keys(value).some((key) => !['enabled', 'setupEnrolment'].includes(key)) ||
+    value.enabled !== true ||
+    (Object.hasOwn(value, 'setupEnrolment') && !ENROLMENT_STATES.includes(value.setupEnrolment))
   )
     refuse('invalid');
   const selected = normalizeSetupUi(config.components, config.ui, config.mode);
   if (selected?.ui.admin.mode !== 'external') refuse('requires_external_admin_ui');
-  if (normalizeSetupAdminDatabase(config.adminDatabase) === undefined)
-    refuse('requires_admin_database');
-  return { profile: 'm0', mode: 'read_only', origin: selected.ui.admin.baseUrl };
+  const database = normalizeSetupAdminDatabase(config.adminDatabase);
+  if (database === undefined) refuse('requires_admin_database');
+  const open = value.setupEnrolment === 'open';
+  if (open !== (database.profile === 'setup'))
+    refuse(open ? 'enrolment_requires_setup_profile' : 'setup_profile_requires_enrolment');
+  return {
+    profile: open ? 'm0_setup' : 'm0',
+    mode: 'read_only',
+    origin: selected.ui.admin.baseUrl,
+  };
 }
 
 /** The manifest's `adminApi` once the issuer is known; refuses a console on the issuer's host. */

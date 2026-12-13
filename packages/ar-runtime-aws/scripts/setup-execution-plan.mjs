@@ -22,6 +22,8 @@ export const EXECUTION_TEMPLATES = Object.freeze({
   browser: 'saml-browser-workload.yaml',
   workload: 'saml-idp-workload.yaml',
 });
+/** The mode with no restored backup: the first administrator enrols on the console host. */
+export const NEW_ENVIRONMENT_MODE = 'new-environment';
 export const EXECUTION_STAGES = Object.freeze([
   'bootstrap',
   'foundation',
@@ -92,18 +94,33 @@ export function normalizeExecutionConfig(input) {
     'authState',
     'adminDatabase',
     'adminApi',
+    'freshEnvironment',
   ]);
   if (
     input.formatVersion !== 1 ||
     input.backend !== 'aws' ||
     !['primary', 'secondary'].includes(input.role) ||
-    !['browser-rehearsal', 'existing-issuer'].includes(input.mode)
+    !['browser-rehearsal', 'existing-issuer', NEW_ENVIRONMENT_MODE].includes(input.mode)
   )
     fail();
+  const fresh = input.mode === NEW_ENVIRONMENT_MODE;
   normalizeSetupUi(input.components, input.ui, input.mode);
   const authentication = normalizeSetupAuthState(input.authState);
   const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
-  normalizeSetupAdminApi(input);
+  const adminApi = normalizeSetupAdminApi(input);
+  if (fresh) {
+    // A new environment exists for its console: the Admin API (hence the external console and
+    // the Admin database) is required. It restores nothing and serves no login, so it has no
+    // fixture, issuer, login UI or DynamoDB state.
+    if (
+      adminApi === undefined ||
+      input.fixture !== undefined ||
+      input.issuer !== undefined ||
+      input.ui?.login?.mode !== 'disabled' ||
+      authentication.backend !== 'postgresql'
+    )
+      fail();
+  } else if (input.freshEnvironment !== undefined) fail();
   const dynamoPrefix = input.stacks?.foundation?.parameters?.DynamoDbGatewayPrefixListId;
   if (authentication.backend === 'dynamodb') text(dynamoPrefix, /^pl-[a-f0-9]{8,17}$/u);
   else if (dynamoPrefix !== undefined) fail();
@@ -123,6 +140,8 @@ export function normalizeExecutionConfig(input) {
     if (name === 'operator' && !identity.principalArn.includes(':role/')) fail();
   }
   keys(input.stacks, ['bootstrap', 'foundation', 'access', 'database', 'workload']);
+  // A new environment has no browser access stack (nothing to sign in to).
+  if (fresh && input.stacks.access !== undefined) fail();
   const names = [];
   for (const name of [
     'bootstrap',
@@ -171,14 +190,42 @@ export function normalizeExecutionConfig(input) {
   keys(input.assets, ['prefix', 'caBundlePath']);
   text(input.assets.prefix, /^[A-Za-z0-9!_.()-]+(?:\/[A-Za-z0-9!_.()-]+)*\/$/u);
   text(input.assets.caBundlePath, /^\/.+/u);
-  keys(input.fixture, ['directory', 'generate', 'descriptorSha256']);
-  text(input.fixture.directory, /^\/.+/u);
-  if (typeof input.fixture.generate !== 'boolean') fail();
-  if (input.fixture.generate) {
-    if (input.mode !== 'browser-rehearsal' || input.fixture.descriptorSha256 !== undefined) fail();
-  } else text(input.fixture.descriptorSha256, HASH);
+  if (!fresh) {
+    keys(input.fixture, ['directory', 'generate', 'descriptorSha256']);
+    text(input.fixture.directory, /^\/.+/u);
+    if (typeof input.fixture.generate !== 'boolean') fail();
+    if (input.fixture.generate) {
+      if (input.mode !== 'browser-rehearsal' || input.fixture.descriptorSha256 !== undefined)
+        fail();
+    } else text(input.fixture.descriptorSha256, HASH);
+  }
   text(input.databasePrefix, /^authrim_dr_[a-z0-9_]{1,30}$/u);
-  if (input.mode === 'browser-rehearsal') {
+  if (fresh) {
+    const environment = input.freshEnvironment;
+    keys(environment, [
+      'environmentName',
+      'certificateArn',
+      'inputSecretArn',
+      'inputSecretVersionId',
+    ]);
+    // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
+    text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
+    // Regional (API Gateway) certificate for the console host, in this account and Region.
+    text(
+      environment.certificateArn,
+      new RegExp(`^arn:aws:acm:${input.target.region}:${account}:certificate/[a-f0-9-]+$`, 'u')
+    );
+    text(
+      environment.inputSecretArn,
+      new RegExp(
+        `^arn:aws:secretsmanager:${input.target.region}:${account}:secret:[A-Za-z0-9/_+=.@!-]+$`,
+        'u'
+      )
+    );
+    text(environment.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
+    // The console host is the environment's only public host; it is a valid issuer-style host.
+    text(new URL(adminApi.origin).hostname, /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/u);
+  } else if (input.mode === 'browser-rehearsal') {
     if (input.databasePrefix !== 'authrim_dr_browser' || input.issuer !== undefined) fail();
   } else {
     keys(input.issuer, ['host', 'certificateArn', 'inputSecretArn', 'inputSecretVersionId']);

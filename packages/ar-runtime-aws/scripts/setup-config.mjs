@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
-import { normalizeExecutionConfig } from './setup-execution-plan.mjs';
+import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
 
 const fail = () => {
   throw new AwsSetupError('aws_setup_configuration_input_invalid');
@@ -44,19 +44,29 @@ export function createSetupConfiguration(input, outputPath) {
     'components',
     'ui',
   ];
-  keys(
-    input,
-    [
-      ...required,
-      'issuer',
-      'fixture',
-      'authState',
-      'dynamoDbGatewayPrefixListId',
-      'adminDatabase',
-      'adminApi',
-    ],
-    required
-  );
+  const fresh = input?.mode === NEW_ENVIRONMENT_MODE;
+  // A new environment restores nothing: no fixture, issuer or DynamoDB state, and its console
+  // (the Admin API on the Admin database) is the reason it exists.
+  if (fresh)
+    keys(
+      input,
+      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi'],
+      [...required, 'freshEnvironment', 'adminDatabase', 'adminApi']
+    );
+  else
+    keys(
+      input,
+      [
+        ...required,
+        'issuer',
+        'fixture',
+        'authState',
+        'dynamoDbGatewayPrefixListId',
+        'adminDatabase',
+        'adminApi',
+      ],
+      required
+    );
   if (input.database !== 'postgresql') fail();
   const account = text(input.accountId, /^\d{12}$/u);
   const prefix = text(input.name, /^[a-z][a-z0-9-]{0,27}$/u);
@@ -68,7 +78,8 @@ export function createSetupConfiguration(input, outputPath) {
   text(input.s3GatewayPrefixListId, /^pl-[a-f0-9]{8,17}$/u);
   const bootstrap = `${prefix}-bootstrap`;
   let fixture;
-  if (input.mode === 'browser-rehearsal') {
+  if (fresh) fixture = undefined;
+  else if (input.mode === 'browser-rehearsal') {
     if (input.fixture !== undefined || input.issuer !== undefined) fail();
     fixture = { directory: join(dirname(outputPath), 'fixture'), generate: true };
   } else {
@@ -116,7 +127,7 @@ export function createSetupConfiguration(input, outputPath) {
       workload: { name: `${prefix}-workload`, disposition: 'create' },
     },
     assets: { prefix: `${prefix}/`, caBundlePath: input.caBundlePath },
-    fixture,
+    ...(fixture === undefined ? {} : { fixture }),
     databasePrefix:
       input.mode === 'browser-rehearsal' ? 'authrim_dr_browser' : 'authrim_dr_runtime',
     ...(input.issuer ? { issuer: input.issuer } : {}),
@@ -125,5 +136,6 @@ export function createSetupConfiguration(input, outputPath) {
     ...(input.authState === undefined ? {} : { authState: input.authState }),
     ...(input.adminDatabase === undefined ? {} : { adminDatabase: input.adminDatabase }),
     ...(input.adminApi === undefined ? {} : { adminApi: input.adminApi }),
+    ...(fresh ? { freshEnvironment: input.freshEnvironment } : {}),
   });
 }
