@@ -1926,6 +1926,21 @@ describe('optional admin database family', () => {
       },
       adminRuntime: runtimeRole(),
       adminReaders: readerRoles(),
+      onAdminRuntimeProfile: expect.any(Function),
+    });
+  });
+  it('reports the profile initialize actually granted as an extra result field', async () => {
+    await setup({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'setup' });
+    storeAdmin();
+    h.initDatabases.mockImplementationOnce(
+      async (input: { onAdminRuntimeProfile: (profile: string) => void }) => {
+        input.onAdminRuntimeProfile('read_only');
+        return [];
+      }
+    );
+    await expect(run({ action: 'initialize' })).resolves.toMatchObject({
+      status: 'initialized',
+      adminRuntimeProfile: 'read_only',
     });
   });
   it('passes the read_write profile through to the runtime role', async () => {

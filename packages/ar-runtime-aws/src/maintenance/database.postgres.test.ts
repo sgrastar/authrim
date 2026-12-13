@@ -437,6 +437,36 @@ postgresIt(
           `UPDATE admin_credentials SET counter = counter, last_used_at = last_used_at`
         );
       });
+      // A later initialize with the stack still at the setup profile does not re-grant the setup
+      // writes: setup is closed on the Admin database, so it applies read_only instead.
+      const applied: AdminDatabaseProfile[] = [];
+      expect(
+        await withMaintenanceLock(adminUrl.toString(), initializationId, (master) =>
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: targets,
+            migrations,
+            adminRuntime: runtimeRole('setup'),
+            adminReaders: readers,
+            onAdminRuntimeProfile: (profile) => applied.push(profile),
+          })
+        )
+      ).toEqual(first);
+      expect(applied).toEqual(['read_only']);
+      await asRuntime(async (runtime) => {
+        for (const sql of [
+          "UPDATE admin_setup_tokens SET status = 'used', used_at = 1, used_ip = 'x'",
+          `INSERT INTO admin_credentials (
+             id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+           ) VALUES ('p10', 'u1', 'primary_passkey', 'active', 'cred-10', 'key', 1, 1)`,
+          'UPDATE admin_users SET passkey_setup_completed = 1, updated_at = 1',
+        ])
+          await expect(runtime.query(sql), sql).rejects.toThrow(refused);
+        await runtime.query(
+          `UPDATE admin_credentials SET counter = counter, last_used_at = last_used_at`
+        );
+      });
       // The admin console's Core and PII readers: SELECT on their family's manifest only.
       const readerProbe = {
         core: { table: 'identity_accounts', other: 'pii' },

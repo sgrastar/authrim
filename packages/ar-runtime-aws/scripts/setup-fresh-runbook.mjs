@@ -143,10 +143,11 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       note:
         'Redeploying with setupEnrolment "closed" (adminDatabase.profile read_only, route profile ' +
         'm0) needs an update of the database and workload stacks of this completed state, which ' +
-        'the setup executor does not do yet. Until then the job still carries the setup profile, ' +
-        'so a later initialize can re-apply the setup grant: do not invoke initialize by hand. ' +
-        'close-admin-setup has withdrawn the grant and revoked pending tokens, and the serving ' +
-        'routes stay m0_setup until the closed redeploy.',
+        'the setup executor does not do yet. Without it, this stays true: the setup routes answer ' +
+        '404 (the serving function checks on every setup request whether setup is closed); the ' +
+        'setup grants stay withdrawn even if initialize runs again (initialize applies read_only ' +
+        'instead of setup once setup is closed); only the route profile label in the manifest ' +
+        'stays m0_setup.',
     }
   );
   return {

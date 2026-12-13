@@ -728,19 +728,31 @@ export async function handler(event: unknown) {
             ])
           )
         ) as MaintenanceMigrations;
+        let adminRuntimeProfile: AdminDatabaseProfile | undefined;
         const schema = await initializeMaintenanceDatabases({
           master: admin,
           initializationId: config.initializationId,
           databases: targets,
           migrations,
-          ...(adminRuntime ? { adminRuntime } : {}),
+          ...(adminRuntime
+            ? {
+                adminRuntime,
+                onAdminRuntimeProfile: (profile: AdminDatabaseProfile) => {
+                  adminRuntimeProfile = profile;
+                },
+              }
+            : {}),
           ...(adminReaders ? { adminReaders } : {}),
         });
+        // The profile actually granted (`read_only` instead of the configured `setup` once setup
+        // is closed), as an extra result field: the setup executor's initialize receipt copies
+        // only the fields it checks and ignores others, so its receipt is unchanged.
         return {
           status: 'initialized',
           initializationId: config.initializationId,
           runtimeSecretVersionId: config.initializationId,
           schema,
+          ...(adminRuntimeProfile !== undefined ? { adminRuntimeProfile } : {}),
         };
       }
       // Everything below reads the fixture (FRESH_ENVIRONMENT_ACTIONS has returned above).
