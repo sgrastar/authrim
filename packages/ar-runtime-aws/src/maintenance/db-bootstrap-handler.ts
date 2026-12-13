@@ -323,7 +323,8 @@ function databases(
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminDatabaseOwnerUrl') ||
     Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminCoreDatabaseUrl') ||
-    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl')
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'adminPiiDatabaseUrl') ||
+    Boolean(config.adminDatabase) !== Object.hasOwn(secret, 'loggingCursorHmacSecret')
   )
     invalid();
   const urls: Partial<Record<MaintenanceDatabaseFamily, string>> = {
@@ -577,6 +578,8 @@ export async function handler(event: unknown) {
                     username: `${config.databasePrefix}_pii_reader`,
                     password: password(),
                   }),
+                  // The Admin API's cursor HMAC key: 256 random bits, base64url (43 characters).
+                  loggingCursorHmacSecret: password(),
                 }
               : {}),
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,

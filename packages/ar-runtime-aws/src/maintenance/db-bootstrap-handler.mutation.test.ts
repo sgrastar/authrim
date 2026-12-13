@@ -1825,6 +1825,7 @@ describe('optional admin database family', () => {
     ctx.runtime.adminDatabaseOwnerUrl = adminUrl();
     ctx.runtime.adminCoreDatabaseUrl = readerUrl('core');
     ctx.runtime.adminPiiDatabaseUrl = readerUrl('pii');
+    ctx.runtime.loggingCursorHmacSecret = 'C'.repeat(43);
   };
 
   it('parses the opt-in and leaves the configuration unchanged without it', async () => {
@@ -1904,12 +1905,14 @@ describe('optional admin database family', () => {
     ['the owner credential', { adminDatabaseOwnerUrl: true }],
     ['the Core reader credential', { adminCoreDatabaseUrl: true }],
     ['the PII reader credential', { adminPiiDatabaseUrl: true }],
+    ['the logging cursor secret', { loggingCursorHmacSecret: true }],
   ])('refuses %s stored without the opt-in', async (_label, keys) => {
     await setup();
     if ('adminDatabaseUrl' in keys) ctx.runtime.adminDatabaseUrl = runtimeUrl();
     if ('adminDatabaseOwnerUrl' in keys) ctx.runtime.adminDatabaseOwnerUrl = adminUrl();
     if ('adminCoreDatabaseUrl' in keys) ctx.runtime.adminCoreDatabaseUrl = readerUrl('core');
     if ('adminPiiDatabaseUrl' in keys) ctx.runtime.adminPiiDatabaseUrl = readerUrl('pii');
+    if ('loggingCursorHmacSecret' in keys) ctx.runtime.loggingCursorHmacSecret = 'C'.repeat(43);
     await fails({ action: 'initialize' }, 'read_runtime_secret');
     expect(h.initDatabases).not.toHaveBeenCalled();
   });
@@ -1918,6 +1921,7 @@ describe('optional admin database family', () => {
     'adminDatabaseOwnerUrl',
     'adminCoreDatabaseUrl',
     'adminPiiDatabaseUrl',
+    'loggingCursorHmacSecret',
   ])('refuses an opt-in whose stored secret lacks %s', async (key) => {
     await setup(optIn);
     storeAdmin();
@@ -2015,7 +2019,7 @@ describe('optional admin database family', () => {
       'authrim_dr_rehearsal_core_reader',
       'authrim_dr_rehearsal_pii_reader',
     ]);
-    expect(h.randomBytes).toHaveBeenCalledTimes(7);
+    expect(h.randomBytes).toHaveBeenCalledTimes(8);
     const password = `${'-'.repeat(40)}__8`;
     const url = (family: string, username = `authrim_dr_rehearsal_${family}`) =>
       maintenanceDatabaseUrl({
@@ -2036,6 +2040,7 @@ describe('optional admin database family', () => {
       adminDatabaseOwnerUrl: url('admin'),
       adminCoreDatabaseUrl: url('core', 'authrim_dr_rehearsal_core_reader'),
       adminPiiDatabaseUrl: url('pii', 'authrim_dr_rehearsal_pii_reader'),
+      loggingCursorHmacSecret: password,
       flowHmacSecret: 'seed-flow-hmac',
       lookupReadKeys: { current: 'seed-lookup' },
     };
@@ -2073,6 +2078,39 @@ describe('optional admin database family', () => {
         },
       })
     );
+  });
+  it('stores a validator-shaped logging cursor secret and never logs or returns it', async () => {
+    await setup(optIn);
+    ctx.runtimeExists = false;
+    h.getSecret.mockImplementation(async (input: any) => {
+      const arn = input.SecretId as string;
+      if (arn === secretArn('master'))
+        return { ARN: arn, SecretString: JSON.stringify(ctx.master) };
+      if (arn === secretArn('config'))
+        return { ARN: arn, VersionId: input.VersionId, SecretString: JSON.stringify(ctx.seed) };
+      if (arn === secretArn('runtime')) {
+        if (input.VersionId) throw new h.ResourceNotFoundException();
+        return {
+          ARN: arn,
+          VersionId: 'current',
+          SecretString: JSON.stringify({ formatVersion: 1, uninitialized: true }),
+        };
+      }
+      throw new Error('unexpected');
+    });
+    const logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((name) =>
+      vi.spyOn(console, name).mockImplementation(() => undefined)
+    );
+    try {
+      const result = await run({ action: 'initialize' });
+      const stored = JSON.parse(h.putSecret.mock.calls[0][0].SecretString);
+      // deployment-config accepts 32-4096 characters of [A-Za-z0-9_-]; 43 is 256 random bits.
+      expect(stored.loggingCursorHmacSecret).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+      expect(JSON.stringify(result)).not.toContain(stored.loggingCursorHmacSecret);
+      for (const log of logs) expect(log).not.toHaveBeenCalled();
+    } finally {
+      for (const log of logs) log.mockRestore();
+    }
   });
   it.each([
     'authrim_dr_rehearsal_admin',
