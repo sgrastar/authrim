@@ -125,7 +125,12 @@ const env = {
     eventAt: now,
     ingestedAt: now,
     expiresAt,
-    row: { id: eventId, tenant_id: TENANT, action, metadata_json: `private ${eventId}` },
+    row: {
+      id: eventId,
+      tenant_id: TENANT,
+      action,
+      metadata_json: JSON.stringify({ note: `private ${eventId}` }),
+    },
   });
 
   const callerStatement = (key: string): PreparedStatement => ({
@@ -193,7 +198,8 @@ const env = {
     expect(await records('audit-1')).toBe(1);
     const rows = await readHot();
     expect(rows.map((row) => [row.id, row.action, row.metadata_json])).toEqual([
-      ['audit-1', 'user.update', 'private audit-1'],
+      // The list row never carries the protected detail: metadata is moved into the nested envelope.
+      ['audit-1', 'user.update', null],
     ]);
     // Only ciphertext is stored.
     const { rows: stored } = await pool.query<{ parts_json: string }>(
