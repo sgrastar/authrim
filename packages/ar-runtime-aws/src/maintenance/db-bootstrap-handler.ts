@@ -21,6 +21,7 @@ import {
   type AwsSamlDeploymentSecrets,
   type AwsS3ObjectPin,
 } from '../startup/deployment-config';
+import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import { loadActivatedAwsSamlTenant } from '../startup/load-activated-tenant';
 import { runSyntheticAwsAuthenticationRehearsal } from './authentication-rehearsal';
 import { prepareBrowserSp } from './prepare-browser-sp';
@@ -59,6 +60,8 @@ import {
 } from './database';
 
 const HASH = /^[a-f0-9]{64}$/u;
+/** The serving side's AWS_FRESH_ENVIRONMENT_KIND (deployment-config.ts); a test keeps them equal. */
+export const MAINTENANCE_FRESH_ENVIRONMENT_KIND = 'fresh_environment';
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const MAX_ASSET_BYTES = 256 * 1024 * 1024;
 export interface MaintenanceConfiguration {
@@ -79,9 +82,16 @@ export interface MaintenanceConfiguration {
   bucket: string;
   bucketOwner: string;
   assetPrefix: string;
-  fixtureKey: string;
-  fixtureVersionId: string;
-  fixtureSha256: string;
+  /**
+   * Set (from `AUTHRIM_AWS_DEPLOYMENT_KIND=fresh_environment`) for a brand-new environment with no
+   * restored backup: there is no fixture, the platform tenant `default` owns the runtime secret,
+   * the Admin database family is required, and only FRESH_ENVIRONMENT_ACTIONS run.
+   */
+  freshEnvironment?: true;
+  /** The pinned fixture; present exactly when `freshEnvironment` is not. */
+  fixtureKey?: string;
+  fixtureVersionId?: string;
+  fixtureSha256?: string;
 }
 interface MaintenanceFixture {
   formatVersion: 1;
@@ -115,6 +125,31 @@ export function parseMaintenanceConfiguration(
   environment: Readonly<Record<string, string | undefined>>
 ): MaintenanceConfiguration {
   const read = (key: string) => environment[`AUTHRIM_AWS_${key}`] || invalid();
+  // An explicit switch, never inferred from a missing fixture: absent is the restored kind (the
+  // original shape, unchanged); any other value is refused.
+  const kind = environment.AUTHRIM_AWS_DEPLOYMENT_KIND;
+  if (kind !== undefined && kind !== MAINTENANCE_FRESH_ENVIRONMENT_KIND) invalid();
+  const fresh = kind === MAINTENANCE_FRESH_ENVIRONMENT_KIND;
+  if (fresh) {
+    // A fresh environment has no fixture and no browser rehearsal, and exists for the console:
+    // the Admin database family (with its readers) is required. Every inconsistent combination
+    // is refused rather than ignored.
+    if (
+      environment.AUTHRIM_AWS_FIXTURE_KEY !== undefined ||
+      environment.AUTHRIM_AWS_FIXTURE_VERSION_ID !== undefined ||
+      environment.AUTHRIM_AWS_FIXTURE_SHA256 !== undefined ||
+      environment.AUTHRIM_AWS_BROWSER_SP_SECRET_ARN !== undefined ||
+      environment.AUTHRIM_AWS_ADMIN_DATABASE !== 'enabled'
+    )
+      invalid();
+  }
+  const fixture = fresh
+    ? { freshEnvironment: true as const }
+    : {
+        fixtureKey: read('FIXTURE_KEY'),
+        fixtureVersionId: read('FIXTURE_VERSION_ID'),
+        fixtureSha256: read('FIXTURE_SHA256'),
+      };
   const value: MaintenanceConfiguration = {
     region: environment.AWS_REGION || invalid(),
     host: read('DB_HOST'),
@@ -138,9 +173,7 @@ export function parseMaintenanceConfiguration(
     bucket: read('ASSETS_BUCKET'),
     bucketOwner: read('BUCKET_OWNER'),
     assetPrefix: read('ASSET_PREFIX'),
-    fixtureKey: read('FIXTURE_KEY'),
-    fixtureVersionId: read('FIXTURE_VERSION_ID'),
-    fixtureSha256: read('FIXTURE_SHA256'),
+    ...fixture,
   };
   if (
     !/^[a-z]{2}-[a-z]+-\d$/u.test(value.region) ||
@@ -152,11 +185,12 @@ export function parseMaintenanceConfiguration(
     !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(value.bucket) ||
     !/^[a-zA-Z0-9][a-zA-Z0-9_./-]*\/$/u.test(value.assetPrefix) ||
     value.assetPrefix.includes('..') ||
-    !value.fixtureKey.startsWith(value.assetPrefix) ||
-    value.fixtureKey.includes('..') ||
-    !HASH.test(value.fixtureSha256) ||
-    !value.fixtureVersionId ||
-    value.fixtureVersionId === 'null' ||
+    (!fresh &&
+      (!value.fixtureKey?.startsWith(value.assetPrefix) ||
+        value.fixtureKey.includes('..') ||
+        !HASH.test(value.fixtureSha256 ?? '') ||
+        !value.fixtureVersionId ||
+        value.fixtureVersionId === 'null')) ||
     !/^[A-Za-z0-9-]{32,64}$/u.test(value.configSecretVersionId) ||
     environment.NODE_EXTRA_CA_CERTS !== '/var/task/certs/rds-ca.pem' ||
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_DATABASE) ||
@@ -200,6 +234,34 @@ const ADMIN_SETUP_ACTIONS: ReadonlySet<string> = new Set([
   'issue-admin-setup',
   'close-admin-setup',
 ]);
+/**
+ * What a fresh environment (no fixture) may run: initialization, the first administrator's setup
+ * and the state-only audit repair. Restore, inspection, verification, authentication and browser
+ * SP preparation all read the fixture and are refused with a named error.
+ */
+const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
+  'initialize',
+  'issue-admin-setup',
+  'close-admin-setup',
+  'inspect-audit-session-ids',
+  'repair-audit-session-ids',
+]);
+/**
+ * A fresh environment's job input secret: the Flow HMAC and Lookup read keys only (nothing to
+ * decrypt, so no backup passphrase). Exact keys; anything else, a restored environment's input
+ * secret included, is refused.
+ */
+function freshEnvironmentSeed(raw: string): {
+  awsFlowRuntimeHmacSecret: string;
+  awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+} {
+  const value = JSON.parse(raw) as {
+    awsFlowRuntimeHmacSecret: string;
+    awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+  };
+  exactKeys(value, ['awsFlowRuntimeHmacSecret', 'awsLookupReadKeys']);
+  return value;
+}
 export function parseMaintenanceAction(event: unknown): {
   action: MaintenanceAction;
   evidence?: AwsRestoreActivationEvidence;
@@ -432,6 +494,10 @@ export async function handler(event: unknown) {
   try {
     const action = parseMaintenanceAction(event);
     const config = parseMaintenanceConfiguration(process.env);
+    if (config.freshEnvironment && !FRESH_ENVIRONMENT_ACTIONS.has(action.action)) {
+      stage = 'fresh_environment_action_refused';
+      invalid();
+    }
     if (action.action === 'prepare-browser-sp' && !config.browserSpSecretArn) invalid();
     if (ADMIN_SETUP_ACTIONS.has(action.action) && !config.adminDatabase) invalid();
     // A token is only redeemable while the runtime role holds the `setup` grant; refuse to issue
@@ -458,19 +524,24 @@ export async function handler(event: unknown) {
         invalid();
       return response.SecretString;
     };
-    stage = 'read_fixture';
-    const fixture = parseFixture(
-      await assetBytes(
-        reader,
-        config,
-        {
-          key: config.fixtureKey,
-          versionId: config.fixtureVersionId,
-          sha256: config.fixtureSha256,
-        },
-        2 * 1024 * 1024
-      )
-    );
+    // A fresh environment has no fixture: its runtime secret belongs to the platform tenant.
+    let fixture: MaintenanceFixture | undefined;
+    if (!config.freshEnvironment) {
+      stage = 'read_fixture';
+      fixture = parseFixture(
+        await assetBytes(
+          reader,
+          config,
+          {
+            key: config.fixtureKey ?? invalid(),
+            versionId: config.fixtureVersionId ?? invalid(),
+            sha256: config.fixtureSha256 ?? invalid(),
+          },
+          2 * 1024 * 1024
+        )
+      );
+    }
+    const tenantId = fixture ? fixture.manifest.source.tenantId : PLATFORM_TENANT_ID;
     stage = 'read_master';
     const master = JSON.parse(await getSecret(config.masterSecretArn)) as {
       username: string;
@@ -501,7 +572,7 @@ export async function handler(event: unknown) {
       try {
         runtime = parseAwsSamlDeploymentSecrets(
           await getSecret(config.runtimeSecretArn, config.initializationId),
-          fixture.manifest.source.tenantId
+          tenantId
         );
       } catch (error) {
         if (!(error instanceof ResourceNotFoundException) || action.action !== 'initialize')
@@ -526,18 +597,24 @@ export async function handler(event: unknown) {
             : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
-        const seed = JSON.parse(
-          await getSecret(config.configSecretArn, config.configSecretVersionId)
-        ) as {
-          backupPassphrase: string;
-          awsFlowRuntimeHmacSecret: string;
-          awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
-        };
+        const seedText = await getSecret(config.configSecretArn, config.configSecretVersionId);
         const password = () =>
           btoa(String.fromCharCode(...randomBytes(32)))
             .replaceAll('+', '-')
             .replaceAll('/', '_')
             .replaceAll('=', '');
+        const seed = config.freshEnvironment
+          ? {
+              ...freshEnvironmentSeed(seedText),
+              // The secret's shape requires a passphrase; a fresh environment never decrypts a
+              // backup with it. 256 random bits, never derived from another secret.
+              backupPassphrase: password(),
+            }
+          : (JSON.parse(seedText) as {
+              backupPassphrase: string;
+              awsFlowRuntimeHmacSecret: string;
+              awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
+            });
         const urls = Object.fromEntries(
           maintenanceFamilies(config).map((family) => [
             family,
@@ -553,7 +630,7 @@ export async function handler(event: unknown) {
         runtime = parseAwsSamlDeploymentSecrets(
           JSON.stringify({
             formatVersion: 1,
-            tenantId: fixture.manifest.source.tenantId,
+            tenantId,
             backupPassphrase: seed.backupPassphrase,
             coreDatabaseUrl: urls.core,
             piiDatabaseUrl: urls.pii,
@@ -589,7 +666,7 @@ export async function handler(event: unknown) {
             flowHmacSecret: seed.awsFlowRuntimeHmacSecret,
             lookupReadKeys: seed.awsLookupReadKeys,
           }),
-          fixture.manifest.source.tenantId
+          tenantId
         );
         stage = 'persist_credentials';
         const saved = await secrets.send(
@@ -666,6 +743,8 @@ export async function handler(event: unknown) {
           schema,
         };
       }
+      // Everything below reads the fixture (FRESH_ENVIRONMENT_ACTIONS has returned above).
+      if (!fixture) invalid();
       stage = 'download_backup';
       directory = await mkdtemp(join(tmpdir(), 'authrim-maintenance-'));
       const partPaths: string[] = [];
