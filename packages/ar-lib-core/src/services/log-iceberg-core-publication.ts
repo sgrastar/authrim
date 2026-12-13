@@ -29,7 +29,7 @@ import {
   type ResolvedTenantStore,
   type TenantDatabaseResolverEnv,
 } from './tenant-database-resolver';
-import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease, logIcebergDbNow } from './log-iceberg-lease';
 import {
   runTenantBackupCoveredEffect,
   withTenantBackupMutationCoverage,
@@ -288,9 +288,7 @@ async function resolveSource(
   return ensureDatabaseAdapter(route.source, 'log-core-publication');
 }
 function dbNow(core: DatabaseAdapter): string {
-  return /postgres|hyperdrive/u.test(core.getType())
-    ? 'CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)'
-    : LOG_ICEBERG_DB_NOW;
+  return logIcebergDbNow(core);
 }
 function assertIdentity(row: CoreRow | AdminRow, input: CoreLogPublicationIdentity): void {
   if (

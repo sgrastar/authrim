@@ -8,6 +8,7 @@ import {
   type LogArchiveRecord,
 } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
+import { logIcebergDbNow } from './log-iceberg-lease';
 import {
   filterUnErasedLogIcebergRecords,
   assertLogIcebergPiiSubject,
@@ -106,7 +107,7 @@ export class SqlLogIcebergRecordStore {
   ): Promise<{ id: string; statements: PreparedStatement[] }> {
     const outer = logIcebergGuard(guard);
     const condition = {
-      sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
+      sql: `${outer.sql} AND ((CAST(? AS TEXT) IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
       params: [] as unknown[],
     };
     assertLogArchiveRecord(record);
@@ -114,13 +115,17 @@ export class SqlLogIcebergRecordStore {
     assertLogIcebergPiiSubject(record.source_dataset, record.subject_id);
     const id = await logIcebergRecordId(record);
     const receiptId = logIcebergEventReceiptId(id);
-    const restoreGuard = logIcebergRestoreWriteGuard({
-      id,
-      tenantId,
-      hmac: record.payload_hmac,
-      generation: record.storage_generation,
-      expiresAt: record.expires_at,
-    });
+    const restoreGuard = logIcebergRestoreWriteGuard(
+      {
+        id,
+        tenantId,
+        hmac: record.payload_hmac,
+        generation: record.storage_generation,
+        expiresAt: record.expires_at,
+      },
+      // The hold is judged by the Admin database's own clock, on whichever engine it runs.
+      logIcebergDbNow(this.adapter)
+    );
     condition.sql += ` AND (${restoreGuard.where})`;
     condition.params = [
       ...outer.params,
@@ -148,7 +153,7 @@ export class SqlLogIcebergRecordStore {
     const statements: PreparedStatement[] = [
       {
         sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
-        SELECT ?,'event_receipt',?,?,?,'staged',?,?,?,?
+        SELECT ?,'event_receipt',?,?,?,'staged',CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE
           WHEN log_iceberg_records.record_kind='event_receipt'
@@ -176,7 +181,7 @@ export class SqlLogIcebergRecordStore {
         sql: `INSERT INTO log_iceberg_records
         (id,record_kind,tenant_id,tenant_key,source_dataset,event_id,storage_generation,state,event_at,ingested_at,
          expires_at,payload_hmac,envelope_digest,header_json,parts_json,body_bytes,part_count,publication_id,created_at)
-        SELECT ?,'record',?,?,?,?,?,'published',?,?,?,?,?,?,?,?,?,?,?
+        SELECT ?,'record',?,?,?,?,?,'published',CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),?,?,?,?,CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=? AND record_kind='event_receipt' AND state='staged')
           AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE

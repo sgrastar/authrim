@@ -2,6 +2,20 @@ import type { DatabaseAdapter } from '../db/adapter';
 
 // The authoritative clock is the same Admin database used by every guarded write.
 export const LOG_ICEBERG_DB_NOW = "(CAST(strftime('%s','now') AS INTEGER)*1000)";
+/** The same database clock on PostgreSQL (epoch milliseconds read on the database server). */
+export const LOG_ICEBERG_POSTGRES_DB_NOW =
+  'CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)';
+/**
+ * The database clock as SQL for the engine of `adapter`. A restore hold or a lease is compared
+ * against this one clock so that an isolate with a skewed clock cannot write past it; it is never
+ * replaced by application time. D1/SQLite keep `LOG_ICEBERG_DB_NOW` byte for byte; an engine that
+ * is neither fails on its first statement (strftime is unknown there), never on a silent fallback.
+ */
+export function logIcebergDbNow(adapter: Pick<DatabaseAdapter, 'getType'>): string {
+  return /postgres|hyperdrive/u.test(adapter.getType())
+    ? LOG_ICEBERG_POSTGRES_DB_NOW
+    : LOG_ICEBERG_DB_NOW;
+}
 export class LogIcebergTableLease {
   readonly token = crypto.randomUUID();
   readonly taskId: string;
