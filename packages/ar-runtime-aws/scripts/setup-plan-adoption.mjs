@@ -6,6 +6,7 @@ import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { readExecutionFixture } from './setup-artifacts.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
+import { executionAdminApi } from './setup-admin-api.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
@@ -258,6 +259,7 @@ async function reconcileArtifacts({ aws, plan, state, previousStatePath }) {
     fail('object_invalid');
   const cloud = JSON.parse(cloudBytes.toString('utf8'));
   const destinationUi = normalizeSetupUi(config.components, config.ui, config.mode);
+  const adminApi = executionAdminApi(config, state.stages.endpoint.outputs.IssuerOrigin);
   const expectedCloud = {
     ...fixture.descriptor,
     backup: {
@@ -269,11 +271,12 @@ async function reconcileArtifacts({ aws, plan, state, previousStatePath }) {
       }),
     },
     supplement: objectPin(state.uploads.supplement, config.assets.prefix),
-    // The upload adds these two from the plan, in the same way, so the file is checked with them.
+    // The upload adds these from the plan, in the same way, so the file is checked with them.
     ...(destinationUi ? { destinationUi } : {}),
     ...(config.authState === undefined
       ? {}
       : { authState: executionAuthState(config, state, fixture.descriptor.restoreId) }),
+    ...(adminApi ? { adminApi } : {}),
   };
   if (
     expectedCloud.supplement.sha256 !== fixture.descriptor.supplement.sha256 ||

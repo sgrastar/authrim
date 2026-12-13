@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { assertAwsAdminApiDeployment, normalizeAwsAdminApiConfig } from './admin-api-config';
+import {
+  assertAwsAdminApiDeployment,
+  normalizeAwsAdminApiConfig,
+  sharesAwsAdminHost,
+} from './admin-api-config';
 
 const valid = { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' };
 const ISSUER = 'https://tenant-a.example.test';
@@ -108,5 +112,37 @@ describe('assertAwsAdminApiDeployment', () => {
     expect(() =>
       assertAwsAdminApiDeployment(config as never, secrets, 'https://other.example.test')
     ).not.toThrow();
+  });
+});
+
+describe('sharesAwsAdminHost parity with the setup tooling', () => {
+  // The setup scripts are plain JavaScript and refuse the same console at plan time; one table of
+  // cases runs against both implementations so that they cannot drift.
+  const cases: ReadonlyArray<[string, string, boolean]> = [
+    ['https://admin.example.test', 'https://tenant-a.example.test', false],
+    ['https://admin.example.test', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'https://admin.example.test/issuer', true],
+    ['https://admin.example.test', 'https://admin.example.test:8443', true],
+    ['https://admin.example.test:8443', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'http://admin.example.test', true],
+    ['https://ADMIN.example.test', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'https://example.test', false],
+    ['https://a.admin.example.test', 'https://admin.example.test', false],
+    [
+      'https://admin.example.test',
+      'https://abcdefghij.execute-api.ap-northeast-1.amazonaws.com',
+      false,
+    ],
+    ['https://admin.example.test', 'admin.example.test', true],
+    ['https://admin.example.test', '', true],
+    ['not a url', 'https://admin.example.test', true],
+  ];
+
+  it.each(cases)('%s vs %s', async (adminOrigin, issuer, shared) => {
+    const setup = (await import(
+      new URL('../../scripts/setup-admin-api.mjs', import.meta.url).href
+    )) as { sharesSetupAdminHost: (adminOrigin: string, issuer: string) => boolean };
+    expect(sharesAwsAdminHost(adminOrigin, issuer)).toBe(shared);
+    expect(setup.sharesSetupAdminHost(adminOrigin, issuer)).toBe(shared);
   });
 });

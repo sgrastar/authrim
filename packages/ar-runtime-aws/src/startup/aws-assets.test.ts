@@ -594,6 +594,36 @@ it('passes adminApi with its secrets to the tenant load, and nothing else of the
   await loaded.close();
 });
 
+it('accepts the adminApi the setup tooling derives from its Admin API switch', async () => {
+  const setup = (await import(
+    new URL('../../scripts/setup-admin-api.mjs', import.meta.url).href
+  )) as { executionAdminApi: (config: object, issuerOrigin: string) => unknown };
+  const fromSetup = setup.executionAdminApi(
+    {
+      mode: 'existing-issuer',
+      components: { loginUi: false, adminUi: false },
+      ui: { login: { mode: 'disabled' }, admin: { mode: 'external', baseUrl: adminApi.origin } },
+      adminDatabase: { profile: 'read_only' },
+      adminApi: { enabled: true },
+    },
+    'https://tenant-a.example.test'
+  ) as AwsSamlDeploymentManifest['adminApi'];
+  expect(fromSetup).toEqual(adminApi);
+  expect(
+    parseAwsSamlDeploymentManifest(JSON.stringify({ ...manifest(), adminApi: fromSetup })).adminApi
+  ).toEqual(adminApi);
+  const value = fixture(undefined, undefined, undefined, fromSetup);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = adminLoader();
+  const loaded = await loadAwsSamlDeployment({ ...value, loadTenant });
+  expect(loadTenant.mock.calls[0][0].adminApi?.config).toEqual(adminApi);
+  await loaded.close();
+});
+
 it('loads with the full tenant readiness unless the serving entry asks otherwise', async () => {
   for (const startupReadiness of [undefined, 'full'] as const) {
     const value = fixture(undefined, undefined, undefined, adminApi);

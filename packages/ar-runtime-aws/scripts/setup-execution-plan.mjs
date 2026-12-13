@@ -12,6 +12,7 @@ import { validateServingCaBundle } from './package-serving.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
+import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -90,6 +91,7 @@ export function normalizeExecutionConfig(input) {
     'ui',
     'authState',
     'adminDatabase',
+    'adminApi',
   ]);
   if (
     input.formatVersion !== 1 ||
@@ -101,6 +103,7 @@ export function normalizeExecutionConfig(input) {
   normalizeSetupUi(input.components, input.ui, input.mode);
   const authentication = normalizeSetupAuthState(input.authState);
   const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
+  normalizeSetupAdminApi(input);
   const dynamoPrefix = input.stacks?.foundation?.parameters?.DynamoDbGatewayPrefixListId;
   if (authentication.backend === 'dynamodb') text(dynamoPrefix, /^pl-[a-f0-9]{8,17}$/u);
   else if (dynamoPrefix !== undefined) fail();
@@ -192,6 +195,8 @@ export function normalizeExecutionConfig(input) {
       )
     );
     text(input.issuer.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
+    // The issuer host is known now; a browser rehearsal's endpoint is checked once it exists.
+    executionAdminApi(input, `https://${input.issuer.host}`);
   }
   // Normalised so that the default profile and an explicit one give the same plan.
   return JSON.parse(

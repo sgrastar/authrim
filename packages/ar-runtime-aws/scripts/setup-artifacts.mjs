@@ -13,6 +13,7 @@ import {
 import { readExecutionBuildPins } from './setup-build.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
+import { executionAdminApi } from './setup-admin-api.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -289,6 +290,7 @@ export async function uploadExecutionArtifacts({
     descriptor.supplement.sha256
   );
   const destinationUi = normalizeSetupUi(config.components, config.ui, config.mode);
+  const adminApi = executionAdminApi(config, origin);
   const cloudFixture = {
     ...descriptor,
     backup: { ...descriptor.backup, parts },
@@ -299,6 +301,7 @@ export async function uploadExecutionArtifacts({
       : {
           authState: executionAuthState(config, state, descriptor.restoreId),
         }),
+    ...(adminApi ? { adminApi } : {}),
   };
   const fixturePath = join(directory, 'cloud-fixture.json');
   await writeSetupState(fixturePath, cloudFixture);
