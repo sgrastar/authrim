@@ -577,7 +577,8 @@ export class SqlLogIcebergRecordStore {
         typeof head.event_id !== 'string'
       )
         throw new Error('log_iceberg_staging_invalid');
-      bytes += head.body_bytes + head.header_json.length;
+      // UTF-8 bytes, as the read path measures a set of records (a header may hold any script).
+      bytes += head.body_bytes + encoder.encode(head.header_json).byteLength;
       if (heads.length > 0 && bytes > LOG_ICEBERG_STAGING_PAGE_BYTES) break;
       heads.push(head);
     }
