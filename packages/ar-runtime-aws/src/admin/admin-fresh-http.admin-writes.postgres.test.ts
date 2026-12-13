@@ -48,6 +48,11 @@ const OTHER_RANGE = '203.0.113.0/24';
 const RUNTIME = 'postgresql://runtime@db/admin';
 const SETTINGS_ONLY = 'postgresql://settings@db/admin';
 const OWNER = 'postgresql://owner@db/admin';
+/** Two more runtime-role adapters, each with a pool of its own: the two sides of a race. */
+const RACE_A = 'postgresql://race-a@db/admin';
+const RACE_B = 'postgresql://race-b@db/admin';
+const RACES = new Set([RACE_A, RACE_B]);
+const ROUNDS = 10;
 
 function migratedSqlite(family: 'core' | 'pii' | 'control') {
   const db = openSqlite();
@@ -100,6 +105,37 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
      * concurrent request's would.
      */
     let beforeNextTransaction: (() => Promise<void>) | undefined;
+    /**
+     * While set, a transaction on a race adapter first waits here: both requests of a race have
+     * passed every pre-check before either opens its transaction, so the database decides.
+     */
+    let raceGate: (() => Promise<void>) | undefined;
+    /** Holds the transactions until `parties` have arrived (or a time-out, which the test fails). */
+    function gate(parties: number) {
+      let arrived = 0;
+      let open!: () => void;
+      const opened = new Promise<void>((done) => (open = done));
+      const state = { timedOut: false };
+      const timer = setTimeout(() => {
+        state.timedOut = true;
+        open();
+      }, 10_000);
+      raceGate = async () => {
+        arrived += 1;
+        if (arrived === parties) {
+          clearTimeout(timer);
+          open();
+        }
+        await opened;
+      };
+      return {
+        state,
+        close: () => {
+          clearTimeout(timer);
+          raceGate = undefined;
+        },
+      };
+    }
 
     beforeAll(async () => {
       const url = new URL(databaseUrl ?? '');
@@ -150,6 +186,8 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       adapters[OWNER] = createAwsAdminDatabaseAdapter(ownerUrl);
       adapters[RUNTIME] = createAwsAdminDatabaseAdapter(as(role));
       adapters[SETTINGS_ONLY] = createAwsAdminDatabaseAdapter(as(settingsRole));
+      adapters[RACE_A] = createAwsAdminDatabaseAdapter(as(role));
+      adapters[RACE_B] = createAwsAdminDatabaseAdapter(as(role));
       adapters['postgresql://reader@db/core'] = migratedSqlite('core');
       adapters['postgresql://reader@db/pii'] = migratedSqlite('pii');
       adapters['postgresql://runtime@db/control'] = migratedSqlite('control');
@@ -218,6 +256,11 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
                   if (hook) await hook();
                   return target.transaction(fn);
                 };
+              if (key === 'transaction' && RACES.has(url))
+                return async (fn: never) => {
+                  if (raceGate) await raceGate();
+                  return target.transaction(fn);
+                };
               const value: unknown = Reflect.get(target, key, target);
               return typeof value === 'function'
                 ? (value as (...args: unknown[]) => unknown).bind(target)
@@ -241,6 +284,8 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       receipt?: string;
       /** Sends without the signed-in session. */
       anonymous?: boolean;
+      /** Another administrator's session in place of the first's. */
+      cookie?: string;
     };
 
     let cookie: string | undefined;
@@ -255,7 +300,8 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       };
       if (method !== 'GET') headers.origin = ADMIN;
       if (init.body !== undefined) headers['content-type'] = 'application/json';
-      if (cookie && !init.anonymous) headers.cookie = cookie;
+      const session = init.cookie ?? cookie;
+      if (session && !init.anonymous) headers.cookie = session;
       // The Admin API acts on a named tenant: the console always sends one.
       if (!init.anonymous) headers['x-tenant-id'] = init.tenant ?? 'default';
       if (init.receipt) headers['authrim-step-up-receipt'] = init.receipt;
@@ -552,6 +598,14 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       expect(child.status).toBe(201);
       childRoleId = child.body.id as string;
       expect(await roleRow(childRoleId)).toMatchObject({ inherits_from: parentRoleId });
+      // The role list is read through the ingress on m2_admin, the new roles with the system ones.
+      const listed = await unaudited(() => send('/api/admin/admin-roles'));
+      expect(listed.status).toBe(200);
+      const listedIds = (listed.body.items as { id: string }[]).map((item) => item.id);
+      expect(listedIds).toEqual(
+        expect.arrayContaining([parentRoleId, childRoleId, 'role_ar_super_admin'])
+      );
+      expect(listed.body.total).toBe(listedIds.length);
 
       // Text only: no condition on what the role grants.
       const renamed = await audited(['admin_role.update'], () =>
@@ -627,6 +681,11 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
         failed_login_count: '0',
         locked_until: null,
       });
+      // Unlocking an account that is not locked answers the same, but matches no row: no record.
+      const unchanged = await userRow(SECOND);
+      const again = await unaudited(() => send(`/api/admin/admins/${SECOND}/unlock`, { body: {} }));
+      expect(again).toEqual({ ...unlocked, cookie: again.cookie });
+      expect(await userRow(SECOND)).toEqual(unchanged);
 
       const deleted = await audited(['admin_user.delete'], () =>
         send(`/api/admin/admins/${THIRD}`, { method: 'DELETE' })
@@ -723,6 +782,12 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
       );
       expect(created).toMatchObject({ status: 201, body: { group_key: 'ops' } });
       groupId = created.body.id as string;
+      // The group is read through the ingress on m2_admin.
+      const read = await unaudited(() => send(`/api/admin/admin-groups/${groupId}`));
+      expect(read).toMatchObject({
+        status: 200,
+        body: { id: groupId, group_key: 'ops', members: [], grants: [] },
+      });
       const duplicate = await unaudited(() =>
         send('/api/admin/admin-groups', { body: { group_key: 'ops', display_name: 'Ops again' } })
       );
@@ -1079,6 +1144,182 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
         await unaudited(() => send('/api/admin/notices/notice-caution/resolve', { body: {} }))
       ).toMatchObject({ status: 409, body: { error: 'notice_resolved' } });
     });
+
+    // Races: each side runs on a runtime of its own over a runtime-role adapter with its own pool
+    // (independent PostgreSQL connections). The gate lets both requests pass their pre-checks
+    // before either opens its transaction, so what the database does decides the outcome.
+    let sideA: ReturnType<typeof runtime>;
+    let sideB: ReturnType<typeof runtime>;
+    let secondCookie: string;
+
+    /** The latest audit record, read back through the first administrator's session. */
+    async function latestAudit() {
+      const list = await send('/api/admin/admin-audit-log?limit=1');
+      expect(list.status).toBe(200);
+      return (list.body.items as { action: string; admin_user_id: string }[])[0];
+    }
+
+    async function race(first: () => Promise<Reply>, second: () => Promise<Reply>) {
+      const held = gate(2);
+      try {
+        const replies = await Promise.all([first(), second()]);
+        expect(held.state.timedOut).toBe(false);
+        return replies;
+      } finally {
+        held.close();
+      }
+    }
+
+    it('gives a second super admin a session of its own', async () => {
+      sideA = runtime({ profile: 'm2_admin', mode: 'read_write' }, RACE_A);
+      sideB = runtime({ profile: 'm2_admin', mode: 'read_write' }, RACE_B);
+      // The setup token enrols only the first administrator, so the second's session is seeded
+      // through the owner: a copy of the first's session row (as the sign-in writes it) for the
+      // second administrator, without its re-authentication marks. Suspend and passkey deletion
+      // need no step-up.
+      const sessionId = `race-session-${randomUUID()}`;
+      await owner.query(
+        `INSERT INTO admin_sessions (id, tenant_id, admin_user_id, ip_address, user_agent, created_at, expires_at, last_activity_at, mfa_verified)
+         SELECT $1, tenant_id, $2, ip_address, user_agent, $3, expires_at, $3, mfa_verified
+           FROM admin_sessions WHERE admin_user_id = $4 ORDER BY created_at LIMIT 1`,
+        [sessionId, SECOND, Date.now(), FIRST]
+      );
+      secondCookie = `authrim_admin_session=${sessionId}`;
+      await owner.query(
+        `INSERT INTO admin_role_assignments (id, tenant_id, admin_user_id, admin_role_id, scope_type, scope_id, created_at)
+       VALUES ('assignment-second-super', 'default', $1, 'role_ar_super_admin', 'global', NULL, $2)`,
+        [SECOND, Date.now()]
+      );
+    }, 60_000);
+
+    it('two super admins suspending each other at once: one wins, one super admin stays', async () => {
+      const activeSuperAdmins = () =>
+        count(
+          `SELECT COUNT(*) AS n FROM admin_users u
+             JOIN admin_role_assignments a ON a.admin_user_id = u.id
+            WHERE a.admin_role_id = 'role_ar_super_admin' AND u.status = 'active' AND u.is_active = 1`
+        );
+      for (let round = 0; round < ROUNDS; round += 1) {
+        await owner.query("UPDATE admin_users SET status = 'active' WHERE id = ANY($1::text[])", [
+          [FIRST, SECOND],
+        ]);
+        expect(await activeSuperAdmins()).toBe(2);
+        const before = await auditCounts();
+        const [byFirst, bySecond] = await race(
+          () => send(`/api/admin/admins/${SECOND}/suspend`, { body: {} }, sideA.app),
+          () =>
+            send(
+              `/api/admin/admins/${FIRST}/suspend`,
+              { body: {}, cookie: secondCookie },
+              sideB.app
+            )
+        );
+        const statuses = [byFirst.status, bySecond.status];
+        expect(statuses.slice().sort()).toEqual([200, 409]);
+        const loser = byFirst.status === 409 ? byFirst : bySecond;
+        expect(loser.body.error).toBe('last_platform_admin');
+        const winner = byFirst.status === 200 ? FIRST : SECOND;
+        expect(await auditCounts()).toEqual(before.map((n) => n + 1));
+        expect(await activeSuperAdmins()).toBe(1);
+        expect((await userRow(winner === FIRST ? SECOND : FIRST))?.status).toBe('suspended');
+        expect((await userRow(winner))?.status).toBe('active');
+        // Back in service to read the record through the first's session.
+        await owner.query("UPDATE admin_users SET status = 'active' WHERE id = $1", [FIRST]);
+        expect(await latestAudit()).toMatchObject({
+          action: 'admin_user.suspend',
+          admin_user_id: winner,
+        });
+      }
+      await owner.query("UPDATE admin_users SET status = 'active' WHERE id = ANY($1::text[])", [
+        [FIRST, SECOND],
+      ]);
+    }, 120_000);
+
+    it('two role grants to one group from the same revision at once', async () => {
+      for (let round = 0; round < ROUNDS; round += 1) {
+        const created = await audited(['admin.group.created'], () =>
+          send('/api/admin/admin-groups', {
+            body: { group_key: `race-${round}`, display_name: `Race ${round}` },
+          })
+        );
+        expect(created.status).toBe(201);
+        const id = created.body.id as string;
+        const path = `/api/admin/admin-groups/${id}/role-grants`;
+        const viewer = { body: { role_id: 'role_ar_viewer' } };
+        const support = { body: { role_id: 'role_ar_support' } };
+        const viewerReceipt = await receiptFor(path, viewer);
+        const supportReceipt = await receiptFor(path, support);
+        const revision = async () =>
+          count('SELECT revision AS n FROM admin_groups WHERE id = $1', [id]);
+        const grants = () =>
+          count('SELECT COUNT(*) AS n FROM admin_group_role_grants WHERE admin_group_id = $1', [
+            id,
+          ]);
+        const revisionBefore = await revision();
+        const before = await auditCounts();
+        const replies = await race(
+          () => send(path, { ...viewer, receipt: viewerReceipt }, sideA.app),
+          () => send(path, { ...support, receipt: supportReceipt }, sideB.app)
+        );
+        const committed = replies.filter((reply) => reply.status === 201).length;
+        for (const reply of replies)
+          if (reply.status !== 201)
+            expect(reply).toMatchObject({ status: 409, body: { error: 'admin_group_changed' } });
+        expect(await grants()).toBe(committed);
+        expect((await revision()) - revisionBefore).toBe(committed);
+        expect(await auditCounts()).toEqual(before.map((n) => n + committed));
+        // Serialised by the lock: the second reads the first's revision and is refused.
+        expect(committed).toBe(1);
+      }
+    }, 180_000);
+
+    it("two deletes of the same administrator's two passkeys at once: one passkey stays", async () => {
+      const passkeys = () =>
+        rows<{ id: string }>(
+          "SELECT id FROM admin_credentials WHERE admin_user_id = $1 AND factor_role = 'primary_passkey' AND status = 'active' ORDER BY id",
+          [SECOND]
+        );
+      for (let round = 0; round < ROUNDS; round += 1) {
+        // Exactly two passkeys for the second administrator (seeded through the owner).
+        await owner.query(
+          "DELETE FROM admin_credentials WHERE admin_user_id = $1 AND factor_role = 'primary_passkey'",
+          [SECOND]
+        );
+        const ids = [`race-passkey-${round}-a`, `race-passkey-${round}-b`];
+        const now = Date.now();
+        for (const id of ids)
+          await owner.query(
+            `INSERT INTO admin_credentials (id, tenant_id, admin_user_id, factor_role, status, credential_id, public_key, counter, device_name, created_at, updated_at)
+           VALUES ($1, 'default', $2, 'primary_passkey', 'active', $3, 'pk', 0, $1, $4, $4)`,
+            [id, SECOND, `cred-${id}`, now]
+          );
+        const before = await auditCounts();
+        const replies = await race(
+          () =>
+            send(
+              `/api/admin/me/passkeys/${ids[0]}`,
+              { method: 'DELETE', cookie: secondCookie },
+              sideA.app
+            ),
+          () =>
+            send(
+              `/api/admin/me/passkeys/${ids[1]}`,
+              { method: 'DELETE', cookie: secondCookie },
+              sideB.app
+            )
+        );
+        expect(replies.map((reply) => reply.status).sort()).toEqual([200, 400]);
+        const refused = replies.find((reply) => reply.status === 400);
+        expect(refused?.body.error).toBe('last_passkey');
+        const left = await passkeys();
+        expect(left).toHaveLength(1);
+        expect(left[0]?.id).toBe(ids[replies[0]?.status === 200 ? 1 : 0]);
+        expect(await auditCounts()).toEqual(before.map((n) => n + 1));
+      }
+      await owner.query("DELETE FROM admin_role_assignments WHERE id = 'assignment-second-super'");
+      await sideA.admin.close();
+      await sideB.admin.close();
+    }, 120_000);
 
     it('rolls a change back when the role may not write its audit record', async () => {
       // The receipt is issued (and audited) before the grant goes, so the refused write below is the
