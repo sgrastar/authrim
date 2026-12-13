@@ -322,6 +322,12 @@ myReauthRouter.post('/passkey/verify', async (c) => {
     // The library already refused a counter that went backwards; a zero counter (platform
     // passkeys) leaves the row unchanged, as at sign-in.
     const outcome = await runAuditedAdminMutation<ReauthRecorded>(c, adapter, async (db) => {
+      // Still this administrator's active passkey when the session is marked: one removed since
+      // the signature was checked proves nothing any more.
+      const current = await new AdminPasskeyRepository(db).getPasskey(passkey.id);
+      if (!current || current.admin_user_id !== auth.userId) {
+        return { value: { recorded: false as const }, audit: null };
+      }
       await new AdminPasskeyRepository(db).updateCounter(
         passkey.id,
         verification.authenticationInfo.newCounter

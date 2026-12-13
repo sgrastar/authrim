@@ -918,11 +918,13 @@ adminRolesRouter.patch('/:id', async (c) => {
     // is given has to be within the caller's global permissions.
     // Its hierarchy is measured the same way: a global role reaching a high level would give that
     // level in every tenant, so it is held to the caller's global hierarchy, not the sum.
-    if (
+    const reachedGlobalAssignment =
       (body.permissions !== undefined ||
         inheritanceChanges ||
         body.hierarchy_level !== undefined) &&
-      (await roleReachesGlobalAssignment(adapter, tenantId, id)) &&
+      (await roleReachesGlobalAssignment(adapter, tenantId, id));
+    if (
+      reachedGlobalAssignment &&
       (!mayGiveGlobally(authContext, grantedPermissions) ||
         !callerOutranksGlobally(authContext, existing.hierarchy_level) ||
         (body.hierarchy_level !== undefined &&
@@ -971,6 +973,16 @@ adminRolesRouter.patch('/:id', async (c) => {
     let role;
     try {
       role = await runAuditedAdminMutation(c, adapter, async (db) => {
+        // The global-authority check above was made for the role as it was assigned then. A
+        // global assignment added since would let this change take effect for every tenant
+        // without that check, so it is a conflict: the caller asks again and is judged anew.
+        if (
+          changesGrant &&
+          !reachedGlobalAssignment &&
+          (await roleReachesGlobalAssignment(db, tenantId, id))
+        ) {
+          throw new AdminRoleChangedError();
+        }
         const updatedRole = await new AdminRoleRepository(db).updateRole(
           id,
           {

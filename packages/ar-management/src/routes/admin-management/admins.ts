@@ -199,15 +199,29 @@ async function ensureNotRemovingLastPlatformAdmin(
  * The answer for a guarded write of an account that did not apply: the account is gone (404), or
  * it was the last administrator by the time the write ran, which another request got to first.
  */
+/**
+ * A refusal decided inside an audited change that the row is gone. Its response is built after the
+ * change has ended (`refusalResponse`): the error response reads settings, which on PostgreSQL
+ * come from the same database on another connection and would wait for the open transaction.
+ */
+const NOT_FOUND_REFUSAL = Symbol('not_found');
+type Refusal = Response | typeof NOT_FOUND_REFUSAL;
+
+function refusalResponse(c: AdminContext, refusal: Refusal): Response | Promise<Response> {
+  return refusal === NOT_FOUND_REFUSAL
+    ? createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND)
+    : refusal;
+}
+
 async function refusedAccountWrite(
   c: AdminContext,
   adapter: ReturnType<typeof getAdminAdapter>,
   userRepo: AdminUserRepository,
   tenantId: string,
   adminUserId: string
-): Promise<Response> {
+): Promise<Refusal> {
   if (!(await userRepo.findByTenantAndId(tenantId, adminUserId))) {
-    return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+    return NOT_FOUND_REFUSAL;
   }
   return (
     (await ensureNotRemovingLastPlatformAdmin(c, adapter, tenantId, adminUserId)) ??
@@ -590,7 +604,7 @@ adminUsersRouter.patch('/:id', async (c) => {
       async (
         db
       ): Promise<{
-        value: { user: AdminUser | null; refusal: Response | null };
+        value: { user: AdminUser | null; refusal: Refusal | null };
         audit: AdminAuditRowInput | null;
       }> => {
         const txUserRepo = new AdminUserRepository(db);
@@ -608,7 +622,7 @@ adminUsersRouter.patch('/:id', async (c) => {
           const refusal =
             body.status === 'suspended'
               ? await refusedAccountWrite(c, db, txUserRepo, tenantId, id)
-              : await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
+              : NOT_FOUND_REFUSAL;
           return { value: { user: null, refusal }, audit: null };
         }
         return {
@@ -619,7 +633,7 @@ adminUsersRouter.patch('/:id', async (c) => {
     );
     const user = updated.user;
     if (!user) {
-      return updated.refusal as Response;
+      return refusalResponse(c, updated.refusal as Refusal);
     }
 
     // The old address hears about the change (and the new one), after it took effect.
@@ -705,7 +719,7 @@ adminUsersRouter.delete('/:id', async (c) => {
     const deleteRefusal = await runAuditedAdminMutation(
       c,
       adapter,
-      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+      async (db): Promise<{ value: Refusal | null; audit: AdminAuditRowInput | null }> => {
         const txUserRepo = new AdminUserRepository(db);
         if (!(await txUserRepo.deactivateAccount(id, accountKeptGuard(db, tenantId, id)))) {
           return {
@@ -720,7 +734,7 @@ adminUsersRouter.delete('/:id', async (c) => {
       }
     );
     if (deleteRefusal) {
-      return deleteRefusal;
+      return refusalResponse(c, deleteRefusal);
     }
 
     return c.json({ success: true, message: 'Admin user deleted' });
@@ -790,7 +804,7 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
     const suspendRefusal = await runAuditedAdminMutation(
       c,
       adapter,
-      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+      async (db): Promise<{ value: Refusal | null; audit: AdminAuditRowInput | null }> => {
         const txUserRepo = new AdminUserRepository(db);
         if (!(await txUserRepo.suspendAccount(id, accountKeptGuard(db, tenantId, id)))) {
           return {
@@ -802,7 +816,7 @@ adminUsersRouter.post('/:id/suspend', async (c) => {
       }
     );
     if (suspendRefusal) {
-      return suspendRefusal;
+      return refusalResponse(c, suspendRefusal);
     }
 
     return c.json({ success: true, message: 'Admin user suspended' });
@@ -1238,7 +1252,7 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
     const assignmentRefusal = await runAuditedAdminMutation(
       c,
       adapter,
-      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+      async (db): Promise<{ value: Refusal | null; audit: AdminAuditRowInput | null }> => {
         const txAssignmentRepo = new AdminRoleAssignmentRepository(db, tenantId);
         const removed = await txAssignmentRepo.removeAssignmentById(
           assignmentId,
@@ -1255,7 +1269,7 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
           // Gone, or the last administrator by the time the write ran: another request got there first.
           if (!(await txAssignmentRepo.getAssignment(assignmentId))) {
             return {
-              value: await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND),
+              value: NOT_FOUND_REFUSAL,
               audit: null,
             };
           }
@@ -1281,7 +1295,7 @@ adminUsersRouter.delete('/:id/role-assignments/:assignmentId', async (c) => {
       }
     );
     if (assignmentRefusal) {
-      return assignmentRefusal;
+      return refusalResponse(c, assignmentRefusal);
     }
 
     return c.json({ success: true, message: 'Role assignment removed' });
@@ -1376,7 +1390,7 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
     const roleRefusal = await runAuditedAdminMutation(
       c,
       adapter,
-      async (db): Promise<{ value: Response | null; audit: AdminAuditRowInput | null }> => {
+      async (db): Promise<{ value: Refusal | null; audit: AdminAuditRowInput | null }> => {
         const txAssignmentRepo = new AdminRoleAssignmentRepository(db, tenantId);
         const removed = await txAssignmentRepo.removeAssignment(
           id,
@@ -1400,7 +1414,7 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
           );
           if (!stillHeld) {
             return {
-              value: await createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND),
+              value: NOT_FOUND_REFUSAL,
               audit: null,
             };
           }
@@ -1420,7 +1434,7 @@ adminUsersRouter.delete('/:id/roles/:roleId', async (c) => {
       }
     );
     if (roleRefusal) {
-      return roleRefusal;
+      return refusalResponse(c, roleRefusal);
     }
 
     return c.json({ success: true, message: 'Role removed' });
