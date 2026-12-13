@@ -202,7 +202,10 @@ const env = {
     expect(resolveLogIcebergConfig(env)).toMatchObject({ hotOnly: true, tableUuid: null });
     const prepared = await prepareLogIcebergRowWrite(env, adapter, input('audit-config'));
     expect(prepared.statements).toHaveLength(2);
-    expect(prepared.statements.some(({ sql }) => sql.includes('admin_jobs'))).toBe(false);
+    // The purged-tenant fence reads admin_jobs; no retention job row is written.
+    expect(prepared.statements.some(({ sql }) => sql.includes('INSERT INTO admin_jobs'))).toBe(
+      false
+    );
   });
 
   it('co-commits the record with a caller statement and the receipt, reads it back and confirms the receipt', async () => {

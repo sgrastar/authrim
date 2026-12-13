@@ -349,6 +349,8 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
       await expect(writing.admin.assertReady()).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
     } finally {
       await owner.query(`REVOKE ${grant} FROM "${role}"`);
+      // Revoking a table-level UPDATE also takes the column-level grants with it: put the profile back.
+      for (const sql of adminRuntimeGrantStatements(role, 'settings')) await owner.query(sql);
     }
     await expect(writing.admin.assertReady()).resolves.toBeUndefined();
   });

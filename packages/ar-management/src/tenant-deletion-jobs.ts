@@ -593,10 +593,12 @@ export async function deleteTenantAdminJobs(
   for (const key of objectKeys) {
     await bucket?.delete(key);
   }
-  await adminAdapter.execute(`DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (${keep})`, [
-    targetTenantId,
-    ...preserveJobIds,
-  ]);
+  // The hot-only log purge request is also the tenant's permanent write fence: a retry of this job
+  // must never remove it.
+  await adminAdapter.execute(
+    `DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (${keep}) AND job_type <> 'log_iceberg_hot_only_purge'`,
+    [targetTenantId, ...preserveJobIds]
+  );
 }
 
 async function suspendTenantAfterDeletionFailure(
