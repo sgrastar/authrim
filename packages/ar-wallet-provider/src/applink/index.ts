@@ -1,6 +1,7 @@
 /**
  * App-link host for Keyring (`keyring.authrim.com`, `keyring-staging.authrim.com`): serves the
- * `apple-app-site-association` file for `/oauth/callback` and a plain fallback page for browsers
+ * `apple-app-site-association` file (applinks for `/oauth/callback`, plus webcredentials for the https
+ * ASWebAuthenticationSession callback) and a plain fallback page for browsers
  * that do not hand the link to the app. No bindings, no state, no secrets.
  */
 
@@ -24,6 +25,9 @@ export function appSiteAssociation(appIds: string): string {
     .filter((id) => /^[A-Z0-9]{10}\.[A-Za-z0-9.-]+$/.test(id));
   return JSON.stringify({
     applinks: { details: [{ appIDs: ids, components: [{ '/': CALLBACK_PATH }] }] },
+    // ASWebAuthenticationSession's https callback (iOS 17.4+) is checked against the
+    // `webcredentials` service, not `applinks`.
+    webcredentials: { apps: ids },
   });
 }
 
