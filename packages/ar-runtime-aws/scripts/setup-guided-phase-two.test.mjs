@@ -45,7 +45,19 @@ const config = guidedConfiguration(
     regional: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
     global: `arn:aws:acm:us-east-1:${account}:certificate/def-456`,
   },
-  '/tmp/x/config.json'
+  '/tmp/x/config.json',
+  {
+    originVerifySecret: {
+      arn: `arn:aws:secretsmanager:${region}:${account}:secret:fresh-test-console-origin-verify-GhIjKl`,
+      versionId: '44444444-4444-4444-8444-444444444444',
+    },
+    package: {
+      sha256: 'a'.repeat(64),
+      size: 10,
+      staticFilesSha256: 'b'.repeat(64),
+      staticFileCount: 3,
+    },
+  }
 );
 
 test('phase two changes only the admin database profile and the Admin API', () => {

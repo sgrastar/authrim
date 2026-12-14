@@ -42,13 +42,13 @@ Parameters:
   ConsoleCertificateArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):acm:us-east-1:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
-  OriginVerifySecretArn:
-    Type: String
-    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
-    Description: The input secret holding awsAdminIngressVerifySecret.
   OriginVerifySecretVersionId:
     Type: String
     AllowedPattern: '^[A-Za-z0-9-]{32,64}$'
+    Description: >-
+      The version of the console's own origin-verify secret (<ConsoleStackName>-origin-verify,
+      one key, awsAdminIngressVerifySecret). Never the job input secret: that one also holds the
+      flow HMAC and lookup keys, and the operator controls the console stack's change sets.
 
 Resources:
   ConsolePermissionsBoundary:
@@ -224,7 +224,9 @@ Resources:
               - Sid: ResolveOnlyThePinnedOriginVerifySecret
                 Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: !Ref OriginVerifySecretArn
+                # Named from the console stack, so no parameter can point it at another secret
+                # (the job input secret is <environment>-db-input-*).
+                Resource: !Sub 'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ConsoleStackName}-origin-verify-??????'
                 Condition:
                   StringEquals:
                     secretsmanager:VersionId: !Ref OriginVerifySecretVersionId

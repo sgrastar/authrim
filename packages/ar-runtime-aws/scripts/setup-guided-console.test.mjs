@@ -3,7 +3,7 @@
 // list, `domain-status`, and `run` waiting for the owner), explicit certificate ARNs, resume at
 // every new stage boundary, a conflicting record refused, and the origin-verify secret nowhere.
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -66,7 +66,22 @@ async function environment(t, options = {}, extra = {}) {
     fake.world.calls.filter((call) => `${call.service}/${call.action}` === operation);
   const changeSet = (kind) =>
     [...fake.world.changes.values()].filter((change) => change.kind === kind);
-  return { home, fake, progress, directory, command, refused, answersPath, read, calls, changeSet };
+  const advance = (ms) => {
+    clock += ms;
+  };
+  return {
+    home,
+    fake,
+    progress,
+    directory,
+    command,
+    refused,
+    answersPath,
+    read,
+    calls,
+    changeSet,
+    advance,
+  };
 }
 
 async function filesUnder(directory) {
@@ -101,14 +116,24 @@ test('zone in the account: certificates, records, the console stack and readines
         DomainName: HOST,
         ValidationMethod: 'DNS',
         IdempotencyToken: undefined,
-        Tags: [{ Key: 'authrim:environment', Value: NAME }],
+        Tags: [
+          { Key: 'authrim:environment', Value: NAME },
+          { Key: 'authrim:certificate-request', Value: call.input.IdempotencyToken },
+        ],
       }
     );
   assert.match(config.freshEnvironment.certificateArn, new RegExp(`^arn:aws:acm:${REGION}:`, 'u'));
-  assert.deepEqual(config.freshEnvironment.console, {
-    certificateArn: config.freshEnvironment.console.certificateArn,
+  const consoleConfig = config.freshEnvironment.console;
+  assert.deepEqual(consoleConfig, {
+    certificateArn: consoleConfig.certificateArn,
     webAdapterLayerArn: LAYER,
+    originVerifySecretArn: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-console-origin-verify-AbCdEf`,
+    originVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
+    package: consoleConfig.package,
   });
+  // The console was packaged once, before the first AWS write, and its digests are pinned.
+  assert.equal(fake.world.packaged, 1);
+  assert.equal(consoleConfig.package.size, 7);
   assert.match(config.freshEnvironment.console.certificateArn, /^arn:aws:acm:us-east-1:/u);
   assert.equal(config.stacks.console.name, `${NAME}-console`);
   assert.equal(config.stacks.consoleRoles.name, `${NAME}-console-roles`);
@@ -180,8 +205,7 @@ test('zone in the account: certificates, records, the console stack and readines
     ConsoleCertificateArn: config.freshEnvironment.console.certificateArn,
     ConsoleStackName: `${NAME}-console`,
     OperatorRoleName: `${NAME}-bootstrap-operator`,
-    OriginVerifySecretArn: config.freshEnvironment.inputSecretArn,
-    OriginVerifySecretVersionId: config.freshEnvironment.inputSecretVersionId,
+    OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
     WebAdapterLayerArn: LAYER,
   });
   const [stack] = changeSet('console');
@@ -196,8 +220,8 @@ test('zone in the account: certificates, records, the console stack and readines
   const upload = consoleState.stages['console-upload'].receipt;
   assert.deepEqual(parameters, {
     AdminApiDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
-    AdminApiOriginVerifySecretArn: config.freshEnvironment.inputSecretArn,
-    AdminApiOriginVerifySecretVersionId: config.freshEnvironment.inputSecretVersionId,
+    AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
+    AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
     ApiBackendUrl: CONSOLE,
     AssetsBucketName: 'fresh-assets',
     AuthrimIssuer: CONSOLE,
@@ -209,7 +233,10 @@ test('zone in the account: certificates, records, the console stack and readines
     PublicApiBaseUrl: CONSOLE,
     WebAdapterLayerArn: LAYER,
   });
-  assert.match(upload.key, new RegExp(`^${NAME}/[a-f0-9]{64}/[a-z-]+\\.zip$`, 'u'));
+  assert.equal(
+    upload.key,
+    `${NAME}/${consoleConfig.package.sha256}/admin-console-${consoleConfig.package.sha256}.zip`
+  );
   // Change sets only, never a replacement: the stack's safety checks are the executor's.
   const consoleOperator = calls('cloudformation/create-change-set').find(
     (call) => call.input.StackName === `${NAME}-console`
@@ -577,4 +604,297 @@ test('the transport: Route 53 and ACM only inside the scope, CREATE only', async
     MaxItems: '20',
   });
   assert.ok(seen.at(-1).includes('--no-paginate'));
+});
+
+test('the origin-verify secret is its own secret; an interrupted configure reads the value back', async (t) => {
+  const { fake, command, refused, answersPath, read, home } = await environment(t);
+  // The input secret is created but its response is lost: configure stops before the second one.
+  fake.world.loseCreate = (input) => input.Name === `${NAME}-db-input`;
+  await refused(['configure', '--answers', answersPath], 'aws_setup_request_failed');
+  fake.world.loseCreate = undefined;
+  const configured = await command(['configure', '--answers', answersPath]);
+  // The second secret got the value of the first, read back from its pinned version in memory.
+  assert.deepEqual(fake.world.secretReads, [configured.inputSecret.arn]);
+  const [seed, verify] = fake.world.secretValues;
+  assert.deepEqual(verify, { awsAdminIngressVerifySecret: seed.awsAdminIngressVerifySecret });
+  // The input secret keeps the job's three-key shape.
+  assert.deepEqual(Object.keys(seed).sort(), [
+    'awsAdminIngressVerifySecret',
+    'awsFlowRuntimeHmacSecret',
+    'awsLookupReadKeys',
+  ]);
+  const config = await read('config.json');
+  assert.equal(
+    config.freshEnvironment.console.originVerifySecretArn,
+    `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-console-origin-verify-AbCdEf`
+  );
+  assert.equal(
+    configured.originVerifySecret.arn,
+    config.freshEnvironment.console.originVerifySecretArn
+  );
+  // Neither value is on disk or in any argv.
+  for (const path of await filesUnder(home)) {
+    const text = await readFile(path, 'utf8');
+    assert.ok(!text.includes(seed.awsAdminIngressVerifySecret), path);
+    assert.ok(!text.includes(seed.awsFlowRuntimeHmacSecret), path);
+  }
+  for (const call of fake.world.calls)
+    assert.ok(!call.args.join(' ').includes(seed.awsAdminIngressVerifySecret));
+  // The console stacks only ever name the origin-verify secret.
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  const consoleStack = [...fake.world.changes.values()].find((change) => change.kind === 'console');
+  const parameters = Object.fromEntries(
+    consoleStack.Parameters.map((p) => [p.ParameterKey, p.ParameterValue])
+  );
+  assert.equal(
+    parameters.AdminApiOriginVerifySecretArn,
+    config.freshEnvironment.console.originVerifySecretArn
+  );
+  const roles = [...fake.world.changes.values()].find((change) => change.kind === 'console-roles');
+  assert.ok(!JSON.stringify(roles.Parameters).includes(config.freshEnvironment.inputSecretArn));
+  assert.ok(
+    !JSON.stringify(consoleStack.Parameters).includes(config.freshEnvironment.inputSecretArn)
+  );
+});
+
+test('a foreign secret at the origin-verify name is refused', async (t) => {
+  const { fake, refused, answersPath } = await environment(t);
+  fake.world.secrets.set(`${NAME}-console-origin-verify`, {
+    ARN: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-console-origin-verify-ZzZzZz`,
+    Name: `${NAME}-console-origin-verify`,
+    version: '99999999-9999-4999-8999-999999999999',
+  });
+  await refused(
+    ['configure', '--answers', answersPath],
+    'aws_setup_guided_origin_verify_secret_conflict'
+  );
+});
+
+test('the console package is pinned at configure; a rebuild or a changed copy cannot deploy', async (t) => {
+  const { fake, command, refused, answersPath, read, directory } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  const pin = (await read('config.json')).freshEnvironment.console.package;
+  // A rebuild of the console after configure: configure again keeps the pinned copy.
+  fake.world.consoleBuild = 'console rebuilt';
+  await command(['configure', '--answers', answersPath]);
+  assert.equal(fake.world.packaged, 1);
+  assert.deepEqual((await read('config.json')).freshEnvironment.console.package, pin);
+  await command(['run', '--name', NAME, '--through', 'console-package']);
+  // The private copy changes after planning: every console stage that reads it refuses.
+  const zip = join(directory, 'console-state.json.assets', `admin-console-${pin.sha256}.zip`);
+  await chmod(zip, 0o600);
+  await writeFile(zip, 'tampered');
+  await refused(['run', '--name', NAME], 'aws_setup_guided_console_package_changed');
+  assert.equal((await read('console-state.json')).currentStage, 'console-upload');
+  await refused(
+    ['configure', '--answers', answersPath],
+    'aws_setup_guided_console_package_changed'
+  );
+  // Put back exactly: the run goes on with the pinned bytes.
+  await writeFile(zip, 'console');
+  await command(['run', '--name', NAME, '--through', 'console']);
+  // A static file changed after the stack exists is refused when the run resumes.
+  const staticFile = join(
+    directory,
+    'console-state.json.assets',
+    `admin-console-static-${pin.staticFilesSha256}`,
+    '_authrim_admin/immutable/app.css'
+  );
+  await writeFile(staticFile, 'changed');
+  await refused(['run', '--name', NAME], 'aws_setup_guided_console_package_changed');
+  assert.equal((await read('console-state.json')).currentStage, 'console-static');
+  assert.equal(
+    fake.world.calls.filter(
+      (call) => call.action === 'put-object' && call.input.Bucket.includes('staticbucket')
+    ).length,
+    0
+  );
+  await writeFile(staticFile, 'css');
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  // The plan's pins are in the plan (through the config), so finalize's plan-2 keeps them.
+  assert.deepEqual((await read('plan.json')).config.freshEnvironment.console.package, pin);
+});
+
+test('certificates: one issued and one validating keeps waiting; a failed one stops', async (t) => {
+  for (const [regional, global] of [
+    ['ISSUED', 'PENDING_VALIDATION'],
+    ['PENDING_VALIDATION', 'ISSUED'],
+  ]) {
+    const { fake, command, refused, answersPath, read } = await environment(t, { zone: false });
+    await command(['configure', '--answers', answersPath]);
+    fake.world.certificateStatus = (found) => (found.region === 'us-east-1' ? global : regional);
+    await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+    const waiting = await read('console-state.json');
+    assert.equal(waiting.currentStage, 'certificates', `${regional}/${global}`);
+    assert.notEqual(waiting.status, 'blocked');
+    fake.world.certificateStatus = () => 'ISSUED';
+    await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+    assert.equal((await read('console-state.json')).currentStage, 'console-dns');
+  }
+  const { fake, command, refused, answersPath } = await environment(t, { zone: false });
+  await command(['configure', '--answers', answersPath]);
+  fake.world.certificateStatus = (found) => (found.region === 'us-east-1' ? 'FAILED' : 'ISSUED');
+  await refused(['run', '--name', NAME], 'aws_setup_guided_domain_certificate_not_issuable');
+});
+
+test('an unanswered certificate request: re-sent within the window, looked up after it', async (t) => {
+  // Within the window: the same token, the same certificate.
+  {
+    const { fake, command, refused, answersPath, calls } = await environment(t);
+    let lose = true;
+    fake.world.loseCertificate = (region) => region === 'us-east-1' && lose && !(lose = false);
+    await refused(['configure', '--answers', answersPath], 'aws_setup_request_failed');
+    await command(['configure', '--answers', answersPath]);
+    const global = calls('acm/request-certificate').filter((call) =>
+      call.args.includes('us-east-1')
+    );
+    assert.equal(global.length, 2);
+    assert.equal(global[0].input.IdempotencyToken, global[1].input.IdempotencyToken);
+    assert.equal(
+      [...fake.world.certificates.values()].filter((c) => c.region === 'us-east-1').length,
+      1
+    );
+    assert.equal(calls('acm/list-certificates').length, 0);
+  }
+  // After the window: no re-send; the certificate is found by its tags and adopted.
+  {
+    const { fake, command, refused, answersPath, calls, read, advance } = await environment(t);
+    let lose = true;
+    fake.world.loseCertificate = (region) => region === 'us-east-1' && lose && !(lose = false);
+    await refused(['configure', '--answers', answersPath], 'aws_setup_request_failed');
+    // Someone else's certificate for the same host, and one of another environment.
+    fake.world.certificates.set(`arn:aws:acm:us-east-1:${ACCOUNT}:certificate/ffff-1`, {
+      arn: `arn:aws:acm:us-east-1:${ACCOUNT}:certificate/ffff-1`,
+      region: 'us-east-1',
+      host: HOST,
+      tags: [{ Key: 'authrim:environment', Value: 'other-env' }],
+    });
+    advance(46 * 60 * 1000);
+    await command(['configure', '--answers', answersPath]);
+    const requests = calls('acm/request-certificate').filter((call) =>
+      call.args.includes('us-east-1')
+    );
+    assert.equal(requests.length, 1);
+    const ours = [...fake.world.certificates.values()].find(
+      (c) => c.region === 'us-east-1' && c.token === requests[0].input.IdempotencyToken
+    );
+    assert.equal((await read('config.json')).freshEnvironment.console.certificateArn, ours.arn);
+    assert.ok(calls('acm/list-tags-for-certificate').length >= 2);
+  }
+  // After the window with nothing to adopt: stop for a person to check, never a blind re-send.
+  {
+    const { fake, refused, answersPath, calls, advance } = await environment(t);
+    fake.world.loseCertificate = (region) => {
+      if (region !== 'us-east-1') return false;
+      // The request never reached ACM.
+      for (const [arn, c] of fake.world.certificates)
+        if (c.region === region) fake.world.certificates.delete(arn);
+      return true;
+    };
+    await refused(['configure', '--answers', answersPath], 'aws_setup_request_failed');
+    fake.world.loseCertificate = undefined;
+    advance(46 * 60 * 1000);
+    await refused(
+      ['configure', '--answers', answersPath],
+      'aws_setup_guided_domain_certificate_request_unresolved'
+    );
+    assert.equal(
+      calls('acm/request-certificate').filter((call) => call.args.includes('us-east-1')).length,
+      1
+    );
+  }
+});
+
+test('derive --console-host: automatic with the zone, manual without, read-only', async (t) => {
+  const zoned = await environment(t);
+  const base = ['derive', '--bootstrap-profile', 'bootstrap', '--region', REGION];
+  const plain = await zoned.command(base);
+  assert.equal(plain.dns, undefined);
+  const automatic = await zoned.command([...base, '--console-host', HOST]);
+  assert.equal(automatic.dns, 'automatic');
+  assert.deepEqual(automatic.hostedZone, { id: ZONE_ID, name: 'example.test' });
+  assert.equal(automatic.accountId, ACCOUNT);
+  const bare = await environment(t, { zone: false });
+  const manual = await bare.command([...base, '--console-host', HOST]);
+  assert.equal(manual.dns, 'manual');
+  assert.equal(manual.hostedZone, undefined);
+  for (const host of ['Console.Example.Test', 'console.example.test:443', 'localhost', 'x.test.'])
+    await zoned.refused([...base, '--console-host', host], 'aws_setup_guided_arguments_invalid');
+  // Nothing written, nothing changed in AWS.
+  for (const env of [zoned, bare]) {
+    assert.deepEqual(
+      await readdir(env.home).then((names) => names.filter((n) => n !== 'answers.json')),
+      []
+    );
+    assert.ok(
+      env.fake.world.calls.every((call) =>
+        [
+          'get-caller-identity',
+          'get-role',
+          'get-user',
+          'describe-managed-prefix-lists',
+          'list-hosted-zones-by-name',
+        ].includes(call.action)
+      ),
+      JSON.stringify(env.fake.world.calls.map((call) => call.action))
+    );
+  }
+});
+
+test('create-secret: the value on the child stdin only, through the real process runner', async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), 'authrim-aws-stub-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  // A stand-in `aws` that reports what it received: argv and stdin.
+  await writeFile(
+    join(bin, 'aws'),
+    `#!${process.execPath}\nlet input='';process.stdin.on('data',(d)=>{input+=d});process.stdin.on('end',()=>{process.stdout.write(JSON.stringify({argv:process.argv.slice(2),input}))});\n`,
+    { mode: 0o700 }
+  );
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}:${previous}`;
+  t.after(() => {
+    process.env.PATH = previous;
+  });
+  const aws = createAwsSetupCli({ region: REGION, profile: 'bootstrap' });
+  const value = JSON.stringify({ awsAdminIngressVerifySecret: 'V'.repeat(43) });
+  const echoed = await aws(
+    'secretsmanager',
+    'create-secret',
+    { Name: 'x', ClientRequestToken: '22222222-2222-4222-8222-222222222222', Description: 'd' },
+    { secretValue: value }
+  );
+  assert.equal(echoed.input, value);
+  assert.ok(!echoed.argv.join(' ').includes('V'.repeat(43)));
+  assert.equal(echoed.argv[echoed.argv.indexOf('--secret-string') + 1], 'file:///dev/stdin');
+  // Every other operation gets an empty, closed stdin.
+  const other = await aws('sts', 'get-caller-identity');
+  assert.equal(other.input, '');
+  // No other operation may carry a value, and create-secret takes no file.
+  await assert.rejects(aws('sts', 'get-caller-identity', {}, { secretValue: value }), {
+    code: 'aws_setup_operation_invalid',
+  });
+  await assert.rejects(
+    aws(
+      'secretsmanager',
+      'create-secret',
+      { Name: 'x', ClientRequestToken: '22222222-2222-4222-8222-222222222222', Description: 'd' },
+      { secret: '/tmp/s.json' }
+    ),
+    { code: 'aws_setup_operation_invalid' }
+  );
+  // get-secret-value: the guided input secret's pinned version only.
+  for (const input of [
+    { SecretId: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-db-input-AbCdEf` },
+    {
+      SecretId: `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${NAME}-console-origin-verify-AbCdEf`,
+      VersionId: '22222222-2222-4222-8222-222222222222',
+    },
+    {
+      SecretId: `arn:aws:secretsmanager:us-east-1:${ACCOUNT}:secret:${NAME}-db-input-AbCdEf`,
+      VersionId: '22222222-2222-4222-8222-222222222222',
+    },
+  ])
+    await assert.rejects(aws('secretsmanager', 'get-secret-value', input), {
+      code: 'aws_setup_operation_invalid',
+    });
 });

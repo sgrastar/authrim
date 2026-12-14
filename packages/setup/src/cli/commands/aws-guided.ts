@@ -141,6 +141,8 @@ interface Facts {
   caDigest: string;
   email?: string;
   dns: 'route53' | 'manual' | 'unknown';
+  /** The Route 53 zone the records go into, when DNS is automatic and the engine says which. */
+  zone?: string;
   stacks: string[];
 }
 
@@ -149,7 +151,7 @@ class Flow {
   readonly io: GuidedIo;
   readonly signal: AbortSignal;
   readonly root: string;
-  name = '';
+  name: string;
   mfaSerial?: string;
   mfaDefaultSerial?: string;
   profile?: string;
@@ -164,6 +166,7 @@ class Flow {
     readonly deps: AwsInitDependencies,
     signal: AbortSignal
   ) {
+    this.name = options.name ?? '';
     this.root = resolve(options.source ?? process.cwd());
     this.engine = deps.engine ?? createGuidedEngine(this.root);
     this.io = deps.io ?? createGuidedIo();
@@ -215,12 +218,14 @@ class Flow {
     args: string[],
     options: { spinner?: GuidedSpinner; onProgress?: (event: GuidedProgressEvent) => void } = {}
   ): Promise<Record<string, unknown>> {
+    this.assertActive();
     const previous = this.activeSpinner;
     this.activeSpinner = options.spinner;
     try {
       let mfa: { serial: string; code: string } | undefined;
       for (;;) {
         // The code is used by exactly this invocation and dropped.
+        this.assertActive();
         const argv = mfa ? [...args, '--mfa-serial', mfa.serial, '--mfa-code', mfa.code] : args;
         mfa = undefined;
         const result = await this.engine.run(subcommand, argv, {
@@ -260,6 +265,7 @@ class Flow {
     work: (spinner: GuidedSpinner) => Promise<T>,
     done?: string
   ): Promise<T> {
+    this.assertActive();
     const spinner = this.io.spinner(text);
     spinner.start();
     try {
@@ -273,6 +279,11 @@ class Flow {
     }
   }
 
+  /** After an abort (Ctrl+C) no further engine subcommand or download may start. */
+  private assertActive() {
+    if (this.signal.aborted) throw new GuidedStop('cancelled');
+  }
+
   async wait(ms: number) {
     await this.io.sleep(ms, this.signal);
     if (this.signal.aborted) throw new GuidedStop('cancelled');
@@ -281,6 +292,7 @@ class Flow {
   // ---- the sequence --------------------------------------------------------------------------
 
   async run(): Promise<void> {
+    this.assertActive();
     if (!this.options.initialized) await this.selectLanguage();
     this.printBanner();
     this.name =
@@ -302,6 +314,9 @@ class Flow {
       const { answers, facts } = await this.askAnswers(layer);
       // Nothing is created in AWS before this confirmation.
       await this.confirmSummary(facts);
+      // `configure` packages the console and pins its digests into the plan, so the builds come
+      // first; they are local and create nothing in AWS.
+      await this.buildStep();
       await this.configure(answers);
       progress = await this.probe();
       if (!progress) throw new GuidedStop('blocked', NOT_CONFIGURED);
@@ -318,7 +333,6 @@ class Flow {
     if (!infrastructureDone()) {
       if (progress.run === 'absent' && !confirmed) await this.summaryAndConfirm(progress);
       await this.domainStep();
-      if (progress.run === 'absent') await this.buildStep();
       await this.runStep();
       progress = {
         ...progress,
@@ -452,7 +466,7 @@ class Flow {
     });
   }
 
-  private async derive(profile: string, initialRegion?: string) {
+  private async derive(profile: string, initialRegion?: string, consoleHost?: string) {
     let region = initialRegion;
     for (;;) {
       const spinner = this.io.spinner(t('awsGuided.derive.checking'));
@@ -460,7 +474,12 @@ class Flow {
       try {
         const value = await this.call(
           'derive',
-          ['--bootstrap-profile', profile, ...(region ? ['--region', region] : [])],
+          [
+            '--bootstrap-profile',
+            profile,
+            ...(region ? ['--region', region] : []),
+            ...(consoleHost ? ['--console-host', consoleHost] : []),
+          ],
           { spinner }
         );
         spinner.stop();
@@ -541,6 +560,9 @@ class Flow {
     )
       .trim()
       .toLowerCase();
+    // Read-only: does the engine find a Route 53 zone for this host? (older engines omit `dns`)
+    const dnsInfo = await this.derive(this.profile, region, host);
+    const zone = (dnsInfo.hostedZone ?? {}) as Record<string, unknown>;
     const database = await this.io.prompts.select<Database>({
       message: t('awsGuided.q.database'),
       choices: [
@@ -577,7 +599,11 @@ class Flow {
         caPath: ca.path,
         caDigest: ca.sha256,
         email: this.email,
-        dns: 'unknown',
+        dns:
+          dnsInfo.dns === 'automatic' ? 'route53' : dnsInfo.dns === 'manual' ? 'manual' : 'unknown',
+        ...(dnsInfo.dns === 'automatic' && typeof zone.name === 'string'
+          ? { zone: zone.name }
+          : {}),
         stacks: [],
       },
     };
@@ -599,11 +625,14 @@ class Flow {
         name: this.name,
         region,
         fetcher: this.deps.fetchCaBundle,
+        signal: this.signal,
       });
       spinner.stop();
+      this.assertActive();
       return bundle;
     } catch (error) {
       spinner.stop();
+      this.assertActive();
       if (error instanceof CaBundleError)
         throw new GuidedStop('failed', undefined, t(error.messageKey, error.params));
       throw error;
@@ -732,13 +761,15 @@ class Flow {
           ),
         }),
         t('awsGuided.summary.console', { url: `https://${facts.host}` }),
-        t(
-          facts.dns === 'manual'
-            ? 'awsGuided.summary.dnsManual'
-            : facts.dns === 'route53'
-              ? 'awsGuided.summary.dnsAuto'
-              : 'awsGuided.summary.dnsUnknown'
-        ),
+        facts.dns === 'route53' && facts.zone
+          ? t('awsGuided.summary.dnsAutomatic', { zone: facts.zone })
+          : t(
+              facts.dns === 'manual'
+                ? 'awsGuided.summary.dnsManual'
+                : facts.dns === 'route53'
+                  ? 'awsGuided.summary.dnsAuto'
+                  : 'awsGuided.summary.dnsUnknown'
+            ),
         t('awsGuided.summary.layer', { layer: facts.layer }),
         t('awsGuided.summary.ca', { path: facts.caPath, digest: facts.caDigest }),
         ...(facts.email ? [t('awsGuided.summary.email', { email: facts.email })] : []),
@@ -891,10 +922,6 @@ class Flow {
         chalk.yellow(`  - ${t('awsGuided.admin.noteUse')}`),
       ])
     );
-    if (
-      await this.io.prompts.confirm({ message: t('awsGuided.admin.openBrowser'), default: false })
-    )
-      await this.io.openUrl(issued.setupUrl);
     return expiresAt;
   }
 

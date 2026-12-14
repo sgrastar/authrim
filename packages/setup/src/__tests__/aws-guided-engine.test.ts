@@ -73,6 +73,16 @@ describe('guided engine runner', () => {
     });
   });
 
+  it('does not start a subcommand when the signal is already aborted', async () => {
+    const engine = createGuidedEngine(root);
+    const controller = new AbortController();
+    controller.abort();
+    expect(await engine.run('run', [], { signal: controller.signal })).toEqual({
+      ok: false,
+      code: 'interrupted',
+    });
+  });
+
   it('reports a missing engine script by code', async () => {
     const engine = createGuidedEngine(join(root, 'nowhere'));
     expect(await engine.run('status', [])).toEqual({ ok: false, code: 'aws_setup_source_missing' });

@@ -170,7 +170,9 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
         'update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
         'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the origin ' +
         'secret: preferably AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId ' +
-        '(your input secret; CloudFormation resolves its awsAdminIngressVerifySecret key), or the ' +
+        '(a secret holding only the awsAdminIngressVerifySecret key, with the same value as your ' +
+        'input secret; not the input secret itself, whose other keys the stack role must not ' +
+        'read), or the ' +
         'NoEcho AdminApiOriginVerifySecret value (this tooling never reads it). Then point the ' +
         'console host DNS at the distribution. ' +
         '/api/admin/* then reaches the serving function on the console host itself; requests ' +

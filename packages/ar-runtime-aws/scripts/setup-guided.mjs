@@ -2,9 +2,14 @@
  * The guided AWS setup: non-interactive, JSON-in/JSON-out steps that a front end sequences, from
  * nothing to a new environment whose first administrator has enrolled a passkey.
  *
- *   derive        --bootstrap-profile <p> [--region <r>]       read-only account facts
- *   configure     --answers <file>                             config.json, the input secret, the
- *                                                              console host's zone and certificates
+ *   derive        --bootstrap-profile <p> [--region <r>] [--console-host <h>]
+ *                                                              read-only account facts; with a
+ *                                                              host also `dns` (automatic|manual)
+ *                                                              and `hostedZone` {id, name}
+ *   configure     --answers <file>                             the console package (pinned), the
+ *                                                              input and origin-verify secrets,
+ *                                                              the console host's zone and
+ *                                                              certificates, config.json
  *   domain        --name <n>                                   the console host's DNS records
  *   domain-status --name <n>                                   certificates issued? host resolves?
  *   run           --name <n> [--through <stage>]               plan, apply and resume to the end,
@@ -53,7 +58,7 @@ import {
 } from './setup-guided-layout.mjs';
 import {
   deriveGuidedTarget,
-  ensureGuidedInputSecret,
+  ensureGuidedSecrets,
   guidedConfiguration,
   normalizeGuidedAnswers,
 } from './setup-guided-environment.mjs';
@@ -62,6 +67,7 @@ import {
   aliasRecords,
   CERTIFICATES,
   domainTransports,
+  findHostedZone,
   hostResolvesTo,
   manualRecords,
   prepareGuidedDomain,
@@ -70,7 +76,10 @@ import {
 } from './setup-guided-domain.mjs';
 import {
   CONSOLE_STAGES,
+  consolePackagePins,
   GUIDED_STAGES,
+  packageGuidedConsole,
+  verifyConsolePackage,
   consoleStateSaver,
   readConsoleState,
   runGuidedStages,
@@ -99,8 +108,9 @@ const digest = (value) => setupDigest(canonicalSetupJson(value));
 export const GUIDED_RUN_TIMEOUT_MS = 2 * 60 * 60_000;
 const GUIDED_POLL_MS = 15_000;
 const MFA = ['mfa-serial', 'mfa-code'];
+const CONSOLE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const COMMANDS = {
-  derive: ['bootstrap-profile', 'region'],
+  derive: ['bootstrap-profile', 'region', 'console-host'],
   configure: ['answers'],
   domain: ['name'],
   'domain-status': ['name'],
@@ -328,13 +338,30 @@ async function jobContext(paths, session) {
 const commands = {
   async derive({ options, dependencies }) {
     if (!options['bootstrap-profile']) fail('arguments_invalid');
-    return deriveGuidedTarget(
+    const host = options['console-host'];
+    // The console host as `configure` will read it from the origin (lowercase, no port or dot).
+    if (host !== undefined && !CONSOLE_HOST.test(host)) fail('arguments_invalid');
+    const derived = await deriveGuidedTarget(
       { bootstrapProfile: options['bootstrap-profile'], region: options.region },
       dependencies
     );
+    if (host === undefined) return derived;
+    // Read-only, nothing recorded: whether configure will find a zone for the host (automatic
+    // certificates and DNS) or list the records for the owner (manual).
+    const zone = await findHostedZone(
+      (dependencies.createAws ?? createAwsSetupCli)({
+        region: derived.region,
+        profile: options['bootstrap-profile'],
+        scope: { host },
+      }),
+      host
+    );
+    return zone
+      ? { ...derived, dns: 'automatic', hostedZone: { id: zone.hostedZoneId, name: zone.zoneName } }
+      : { ...derived, dns: 'manual' };
   },
 
-  async configure({ options, home, dependencies }) {
+  async configure({ options, root, home, dependencies }) {
     if (!options.answers) fail('arguments_invalid');
     const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
     const paths = guidedPaths(home, answers.name);
@@ -347,27 +374,40 @@ const commands = {
         dependencies
       );
       const record = await readGuidedRecord(paths);
+      const existing = await readGuidedFile(paths.config);
+      // The console package first, before any AWS write: its digests go into the config and so
+      // into the plan. A configure re-run keeps the pinned copy while it still matches.
+      const assets = `${paths.console}.assets`;
+      let consolePackage = existing?.freshEnvironment?.console?.package;
+      if (consolePackage) await verifyConsolePackage(assets, consolePackage);
+      else
+        consolePackage = consolePackagePins(
+          await (dependencies.packageConsole ?? packageGuidedConsole)({ root, directory: assets })
+        );
       const bootstrap = (dependencies.createAws ?? createAwsSetupCli)({
         region: answers.region,
         profile: answers.bootstrapProfile,
       });
-      const secret = await ensureGuidedInputSecret({
+      const secrets = await ensureGuidedSecrets({
         aws: bootstrap,
         record,
         save: () => writeGuidedFile(paths.guided, record),
-        directory: paths.directory,
         target: { accountId: derived.accountId, region: derived.region },
         name: answers.name,
       });
+      const secret = secrets.input;
       const certificates = await prepareGuidedDomain({
         record,
         save: () => writeGuidedFile(paths.guided, record),
         answers,
         accountId: derived.accountId,
         createAws: dependencies.createAws ?? createAwsSetupCli,
+        now: dependencies.now,
       });
-      const config = guidedConfiguration(answers, derived, secret, certificates, paths.config);
-      const existing = await readGuidedFile(paths.config);
+      const config = guidedConfiguration(answers, derived, secret, certificates, paths.config, {
+        originVerifySecret: secrets.originVerify,
+        package: consolePackage,
+      });
       if (existing && !same(existing, config)) fail('config_changed');
       if (!existing) await writeGuidedFile(paths.config, config);
       return {
@@ -377,6 +417,11 @@ const commands = {
         region: derived.region,
         configSha256: digest(config),
         inputSecret: { arn: secret.arn, versionId: secret.versionId },
+        originVerifySecret: {
+          arn: secrets.originVerify.arn,
+          versionId: secrets.originVerify.versionId,
+        },
+        console: { packageSha256: consolePackage.sha256 },
         domain: {
           host: record.domain.host,
           mode: record.domain.mode,

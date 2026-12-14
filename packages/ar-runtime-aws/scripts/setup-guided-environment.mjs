@@ -9,12 +9,22 @@
  * request token chosen here), before the plan: the config pins its ARN and version, and the
  * access stage binds that ARN into the job and operator policies. The operator role cannot create
  * secrets and the bootstrap roles template has no room left to give it that right; no stack that
- * exists before planning could generate this three-key shape. The values exist only in memory and
- * in the request temp file (0600, deleted in `finally`), as the browser rehearsal's input does.
+ * exists before planning could generate this three-key shape.
+ *
+ * The console origin-verify secret: the console stack's CloudFront distribution sends the
+ * `awsAdminIngressVerifySecret` value to the Admin API origin, and CloudFormation resolves it with
+ * a dynamic reference. That reference must not name the input secret: the console service role
+ * would then be able to read the flow HMAC and lookup keys too, and the operator (who creates the
+ * console stack's change sets) could route them into a header of its own. So the same value also
+ * goes into a second, one-key secret (`<console stack>-origin-verify`), created right after the
+ * input secret, and only that one is readable by the console service role.
+ *
+ * No value ever touches disk: they are generated in memory and passed to `create-secret` on the
+ * CLI's stdin. Should configure stop between the two creations (or lose the input secret's
+ * response), the next run reads the value back from the input secret's pinned version (in memory,
+ * bootstrap identity) instead of generating a different one.
  */
 import { randomBytes, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import { unlink } from 'node:fs/promises';
 import { AwsSetupError, createAwsSetupCli, readAwsProfileRegion } from './setup-aws-cli.mjs';
 import { createSetupConfiguration } from './setup-config.mjs';
 import {
@@ -22,9 +32,14 @@ import {
   normalizeExecutionConfig,
   OPERATOR_ASSUME_ROLE,
 } from './setup-execution-plan.mjs';
-import { writeSetupState } from './setup-execution-state.mjs';
 import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
-import { CONSOLE_ROLES_STACK, CONSOLE_STACK, webAdapterLayerArn } from './setup-console-config.mjs';
+import {
+  CONSOLE_ROLES_STACK,
+  CONSOLE_STACK,
+  normalizeConsolePackage,
+  originVerifySecretName,
+  webAdapterLayerArn,
+} from './setup-console-config.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -158,9 +173,18 @@ export function normalizeGuidedAnswers(answers) {
  * The strict configuration of a fresh environment whose first phase is open enrolment, with the
  * operator by assume-role (OPERATOR_ASSUME_ROLE, no profile) and the console as part of the plan.
  * `derived` is deriveGuidedTarget's result; `inputSecret` the created secret's
- * `{ arn, versionId }`; `certificates` the `{ regional, global }` ARNs (prepareGuidedDomain).
+ * `{ arn, versionId }`; `certificates` the `{ regional, global }` ARNs (prepareGuidedDomain);
+ * `consoleInputs` `{ originVerifySecret: { arn, versionId }, package }` (ensureGuidedSecrets and
+ * the console package pins).
  */
-export function guidedConfiguration(answers, derived, inputSecret, certificates, outputPath) {
+export function guidedConfiguration(
+  answers,
+  derived,
+  inputSecret,
+  certificates,
+  outputPath,
+  consoleInputs
+) {
   if (derived.region !== answers.region) fail('region_mismatch');
   const config = createSetupConfiguration(
     {
@@ -215,6 +239,9 @@ export function guidedConfiguration(answers, derived, inputSecret, certificates,
       console: {
         certificateArn: certificates.global,
         webAdapterLayerArn: webAdapterLayerArn(answers.region, answers.webAdapterLayerVersion),
+        originVerifySecretArn: consoleInputs?.originVerifySecret?.arn,
+        originVerifySecretVersionId: consoleInputs?.originVerifySecret?.versionId,
+        package: normalizeConsolePackage(consoleInputs?.package),
       },
     },
   });
@@ -230,33 +257,42 @@ export function generateInputSecretValues() {
 }
 
 export const inputSecretName = (name) => `${name}-db-input`;
+const ORIGIN_VERIFY = /^[A-Za-z0-9_-]{43}$/u;
 
 /**
- * Creates the input secret once with the bootstrap identity, resumably: the name and version id
- * are recorded (`creating`) before the request, and a later run adopts a secret of that name only
- * when it holds that version. Returns `{ name, arn, versionId }`; never any value.
+ * One secret, created once with the bootstrap identity, resumably: the name and version id are
+ * recorded (`creating`) before the request, and a later run adopts a secret of that name only when
+ * it holds that version. `value()` gives the SecretString (in memory) only when a request is sent.
  */
-export async function ensureGuidedInputSecret({ aws, record, save, directory, target, name }) {
-  const secretName = inputSecretName(name);
-  if (!record.inputSecret) {
-    record.inputSecret = { name: secretName, versionId: randomUUID(), status: 'creating' };
+async function ensureGuidedSecret({
+  aws,
+  record,
+  key,
+  save,
+  target,
+  secretName,
+  description,
+  value,
+}) {
+  if (!record[key]) {
+    record[key] = { name: secretName, versionId: randomUUID(), status: 'creating' };
     await save();
   }
-  const entry = record.inputSecret;
-  if (entry.name !== secretName) fail('input_secret_conflict');
+  const entry = record[key];
+  if (entry.name !== secretName) fail(`${SECRET_CODES[key]}_conflict`);
   const arnPattern = new RegExp(
     `^arn:aws:secretsmanager:${target.region}:${target.accountId}:secret:${secretName}-[A-Za-z0-9]{6}$`,
     'u'
   );
+  const result = () => ({ name: entry.name, arn: entry.arn, versionId: entry.versionId });
   const created = async (arn) => {
-    if (!arnPattern.test(arn ?? '')) fail('input_secret_response_invalid');
+    if (!arnPattern.test(arn ?? '')) fail(`${SECRET_CODES[key]}_response_invalid`);
     entry.arn = arn;
     entry.status = 'created';
     await save();
-    return { name: entry.name, arn: entry.arn, versionId: entry.versionId };
+    return result();
   };
-  if (entry.status === 'created')
-    return { name: entry.name, arn: entry.arn, versionId: entry.versionId };
+  if (entry.status === 'created') return result();
   let existing;
   try {
     existing = await aws('secretsmanager', 'describe-secret', { SecretId: secretName });
@@ -270,28 +306,64 @@ export async function ensureGuidedInputSecret({ aws, record, save, directory, ta
       existing.DeletedDate ||
       !Object.hasOwn(existing.VersionIdsToStages ?? {}, entry.versionId)
     )
-      fail('input_secret_conflict');
+      fail(`${SECRET_CODES[key]}_conflict`);
     return created(existing.ARN);
   }
-  const path = join(directory, 'input-secret.pending.json');
-  try {
-    await writeSetupState(path, generateInputSecretValues());
-    const response = await aws(
-      'secretsmanager',
-      'create-secret',
-      {
-        Name: secretName,
-        ClientRequestToken: entry.versionId,
-        Description: 'Authrim new environment: maintenance job input (three generated values)',
-      },
-      { secret: path }
-    );
-    if (response.Name !== secretName || response.VersionId !== entry.versionId)
-      fail('input_secret_response_invalid');
-    return await created(response.ARN);
-  } finally {
-    await unlink(path).catch((error) => {
-      if (error.code !== 'ENOENT') throw error;
-    });
-  }
+  const response = await aws(
+    'secretsmanager',
+    'create-secret',
+    { Name: secretName, ClientRequestToken: entry.versionId, Description: description },
+    { secretValue: await value() }
+  );
+  if (response.Name !== secretName || response.VersionId !== entry.versionId)
+    fail(`${SECRET_CODES[key]}_response_invalid`);
+  return created(response.ARN);
+}
+const SECRET_CODES = { inputSecret: 'input_secret', originVerifySecret: 'origin_verify_secret' };
+
+/**
+ * The job input secret, then the console origin-verify secret holding the same
+ * `awsAdminIngressVerifySecret`. Returns `{ input, originVerify }`, each `{ name, arn, versionId }`;
+ * never a value. Values are generated in memory once per run and only sent on stdin.
+ */
+export async function ensureGuidedSecrets({ aws, record, save, target, name }) {
+  let values;
+  const input = await ensureGuidedSecret({
+    aws,
+    record,
+    key: 'inputSecret',
+    save,
+    target,
+    secretName: inputSecretName(name),
+    description: 'Authrim new environment: maintenance job input (three generated values)',
+    value: async () => JSON.stringify((values = generateInputSecretValues())),
+  });
+  const originVerify = await ensureGuidedSecret({
+    aws,
+    record,
+    key: 'originVerifySecret',
+    save,
+    target,
+    secretName: originVerifySecretName(`${name}-console`),
+    description: 'Authrim new environment: console origin verify value (CloudFront to Admin API)',
+    value: async () => {
+      let verify = values?.awsAdminIngressVerifySecret;
+      if (verify === undefined) {
+        // Created by an earlier run: read the value back from the pinned version, in memory.
+        const response = await aws('secretsmanager', 'get-secret-value', {
+          SecretId: input.arn,
+          VersionId: input.versionId,
+        });
+        try {
+          verify = JSON.parse(response.SecretString).awsAdminIngressVerifySecret;
+        } catch {
+          verify = undefined;
+        }
+        if (response.VersionId !== input.versionId) verify = undefined;
+      }
+      if (!ORIGIN_VERIFY.test(verify ?? '')) fail('origin_verify_secret_source_invalid');
+      return JSON.stringify({ awsAdminIngressVerifySecret: verify });
+    },
+  });
+  return { input, originVerify };
 }

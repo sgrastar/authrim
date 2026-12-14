@@ -101,7 +101,10 @@ export const awsGuidedEn = {
   'awsGuided.summary.database': 'Database engine: {{database}}',
   'awsGuided.summary.console': 'Console: {{url}}',
   'awsGuided.summary.dnsAuto': 'DNS: records are created automatically in Route 53',
-  'awsGuided.summary.dnsManual': 'DNS: you create the records shown above',
+  'awsGuided.summary.dnsManual':
+    'DNS: you create the DNS records yourself; they are shown in the next step',
+  'awsGuided.summary.dnsAutomatic':
+    'Certificates and DNS records are created automatically in the Route 53 zone {{zone}}',
   'awsGuided.summary.identities':
     'Two identities are used: your bootstrap administrator creates the roles, then a separate operator role that it assumes does the rest.',
   'awsGuided.summary.confirm': 'Create these resources now?',
@@ -126,7 +129,6 @@ export const awsGuidedEn = {
   'awsGuided.admin.noteOnce':
     'It is shown only once and is not saved. Only one administrator can be set up this way.',
   'awsGuided.admin.noteUse': 'Use a fingerprint, face or security key when the page asks.',
-  'awsGuided.admin.openBrowser': 'Open the link in your browser now?',
   'awsGuided.admin.waiting':
     'Waiting for the passkey to be registered (link expires at {{time}})...',
   'awsGuided.admin.checking': 'Checking the passkey registration...',
@@ -315,7 +317,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.summary.database': 'データベース: {{database}}',
   'awsGuided.summary.console': 'コンソール: {{url}}',
   'awsGuided.summary.dnsAuto': 'DNS: Route 53にレコードを自動で作ります',
-  'awsGuided.summary.dnsManual': 'DNS: 上に示したレコードをあなたが作ります',
+  'awsGuided.summary.dnsManual': 'DNS: DNSレコードはあなたが作ります。次の手順で内容を示します',
+  'awsGuided.summary.dnsAutomatic':
+    '証明書とDNSレコードは、Route 53のゾーン {{zone}} に自動で作ります',
   'awsGuided.summary.identities':
     '2つの権限を使います。最初の管理者がロールを作り、そのあとは、その管理者が引き受ける別の運用ロールが残りを行います。',
   'awsGuided.summary.confirm': 'これらを今から作りますか？',
@@ -342,7 +346,6 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'リンクが表示されるのは今回だけで、保存もしません。この方法で作れる管理者は1人だけです。',
   'awsGuided.admin.noteUse':
     '画面の案内に従い、指紋・顔・セキュリティキーのいずれかを使ってください。',
-  'awsGuided.admin.openBrowser': 'リンクを今すぐブラウザーで開きますか？',
   'awsGuided.admin.waiting': 'パスキーの登録を待っています（リンクの期限: {{time}}）...',
   'awsGuided.admin.checking': 'パスキーの登録を確認しています...',
   'awsGuided.admin.enrolled': 'パスキーが登録されました。',

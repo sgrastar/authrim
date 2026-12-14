@@ -142,22 +142,21 @@ test('the transport: stdout mode only with LogType None; the new operations are 
         code: 'aws_setup_operation_invalid',
       }
     );
-  // create-secret takes its value from a file only.
-  await assert.rejects(
-    aws('secretsmanager', 'create-secret', {
-      Name: 'x',
-      ClientRequestToken: '22222222-2222-4222-8222-222222222222',
-      Description: 'd',
-    }),
-    { code: 'aws_setup_operation_invalid' }
-  );
-  await aws(
-    'secretsmanager',
-    'create-secret',
-    { Name: 'x', ClientRequestToken: '22222222-2222-4222-8222-222222222222', Description: 'd' },
-    { secret: '/tmp/s.json' }
-  );
-  assert.ok(calls.at(-1).args.includes('file:///tmp/s.json'));
+  // create-secret takes its value on stdin only: never without one, never from a file.
+  const request = {
+    Name: 'x',
+    ClientRequestToken: '22222222-2222-4222-8222-222222222222',
+    Description: 'd',
+  };
+  await assert.rejects(aws('secretsmanager', 'create-secret', request), {
+    code: 'aws_setup_operation_invalid',
+  });
+  await assert.rejects(aws('secretsmanager', 'create-secret', request, { secret: '/tmp/s.json' }), {
+    code: 'aws_setup_operation_invalid',
+  });
+  await aws('secretsmanager', 'create-secret', request, { secretValue: '{"k":"v"}' });
+  assert.ok(calls.at(-1).args.includes('file:///dev/stdin'));
+  assert.ok(!calls.at(-1).args.join(' ').includes('"k"'));
 });
 
 test('session credentials go to the environment only, replacing every other credential source', async () => {

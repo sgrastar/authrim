@@ -92,7 +92,6 @@ test('every resource names the console stack or an exact parameter; wildcards ar
   const exact = new Set([
     'WebAdapterLayerArn',
     'ConsoleCertificateArn',
-    'OriginVerifySecretArn',
     'ConsolePermissionsBoundary',
   ]);
   for (const statement of all)
@@ -145,7 +144,29 @@ test('the function: the pinned layer only, the boundary caps it at its own logs'
 test('the origin-verify secret: CloudFormation may read the one pinned version only', () => {
   const statement = bySid('ResolveOnlyThePinnedOriginVerifySecret');
   assert.deepEqual(actions(statement), ['secretsmanager:GetSecretValue']);
-  assert.deepEqual(statement.Resource, { Ref: 'OriginVerifySecretArn' });
+  // Named from the console stack, never a parameter: the console's own origin-verify secret.
+  const resource =
+    'arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ConsoleStackName}-origin-verify-??????';
+  assert.deepEqual(statement.Resource, { 'Fn::Sub': resource });
+  assert.equal(template.Parameters.OriginVerifySecretArn, undefined);
+  // The job input secret (<environment>-db-input-XXXXXX, which also holds the flow HMAC and
+  // lookup keys) can never match, whatever the console stack is called (<environment>-console).
+  const pattern = new RegExp(
+    `^${resource
+      .replace('${AWS::Partition}', 'aws')
+      .replace('${AWS::Region}', 'ap-northeast-1')
+      .replace('${AWS::AccountId}', '123456789012')
+      .replace('${ConsoleStackName}', 'fresh-test-console')
+      .replace('??????', '.{6}')}$`,
+    'u'
+  );
+  assert.ok(
+    pattern.test(
+      'arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:fresh-test-console-origin-verify-AbCdEf'
+    )
+  );
+  for (const name of ['fresh-test-db-input-AbCdEf', 'fresh-test-console-db-input-AbCdEf'])
+    assert.ok(!pattern.test(`arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:${name}`));
   assert.deepEqual(statement.Condition, {
     StringEquals: { 'secretsmanager:VersionId': { Ref: 'OriginVerifySecretVersionId' } },
   });

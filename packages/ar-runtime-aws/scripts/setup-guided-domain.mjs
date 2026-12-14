@@ -24,7 +24,11 @@
 import { randomBytes } from 'node:crypto';
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
-import { AwsSetupError, CLOUDFRONT_HOSTED_ZONE_ID } from './setup-aws-cli.mjs';
+import {
+  AwsSetupError,
+  CERTIFICATE_REQUEST_TAG,
+  CLOUDFRONT_HOSTED_ZONE_ID,
+} from './setup-aws-cli.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -32,6 +36,12 @@ const fail = (code) => {
 /** CloudFront only accepts ACM certificates from this Region. */
 export const GLOBAL_CERTIFICATE_REGION = 'us-east-1';
 export const CERTIFICATES = ['regional', 'global'];
+/**
+ * ACM returns the same certificate for the same idempotency token for one hour. Re-sent only well
+ * inside that; after it, the certificate an earlier request may have created is looked up by its
+ * tags instead (a blind re-send would create a second one and lose track of the first).
+ */
+export const CERTIFICATE_RESEND_WINDOW_MS = 45 * 60 * 1000;
 const plain = (value) => (typeof value === 'string' ? value.toLowerCase().replace(/\.$/u, '') : '');
 const CERTIFICATE_STATUSES = [
   'PENDING_VALIDATION',
@@ -85,11 +95,45 @@ export function domainTransports({ createAws, profile, region, domain }) {
 }
 
 /**
- * `configure`'s domain step, resumable: the zone is looked up once, each certificate is either
- * the given ARN or requested once (the idempotency token is recorded before the request; ACM
- * returns the same certificate for the same token within an hour). Returns both ARNs.
+ * The certificate an unanswered request created, found by its tags (this environment and this
+ * request's token), in the transport's Region; undefined when there is none.
  */
-export async function prepareGuidedDomain({ record, save, answers, accountId, createAws }) {
+async function findRequestedCertificate(aws, host, environment, token) {
+  const listed = await aws('acm', 'list-certificates', {
+    CertificateStatuses: ['PENDING_VALIDATION', 'ISSUED'],
+  });
+  if (!Array.isArray(listed.CertificateSummaryList)) fail('domain_response_invalid');
+  const found = [];
+  for (const summary of listed.CertificateSummaryList) {
+    if (plain(summary?.DomainName) !== host) continue;
+    const { Tags: tags } = await aws('acm', 'list-tags-for-certificate', {
+      CertificateArn: summary.CertificateArn,
+    });
+    if (!Array.isArray(tags)) fail('domain_response_invalid');
+    const value = (key) => tags.find((tag) => tag?.Key === key)?.Value;
+    if (value('authrim:environment') === environment && value(CERTIFICATE_REQUEST_TAG) === token)
+      found.push(summary.CertificateArn);
+  }
+  if (found.length > 1) fail('domain_certificate_request_unresolved');
+  return found[0];
+}
+
+/**
+ * `configure`'s domain step, resumable: the zone is looked up once, each certificate is either
+ * the given ARN or requested once. The idempotency token and the time are recorded before the
+ * first request, and the token is also a tag of the certificate. An unanswered request is re-sent
+ * with the same token within CERTIFICATE_RESEND_WINDOW_MS; after that the certificate is looked
+ * up by its tags and adopted, or the run stops with `domain_certificate_request_unresolved` (a
+ * person must check ACM: no request may be re-sent blindly). Returns both ARNs.
+ */
+export async function prepareGuidedDomain({
+  record,
+  save,
+  answers,
+  accountId,
+  createAws,
+  now = Date.now,
+}) {
   const host = consoleHost(answers.consoleOrigin);
   if (record.domain && record.domain.host !== host) fail('domain_changed');
   if (!record.domain) {
@@ -133,19 +177,36 @@ export async function prepareGuidedDomain({ record, save, answers, accountId, cr
       entry = domain.certificates[which] = {
         managed: true,
         requestToken: randomBytes(16).toString('hex'),
+        requestedAt: now(),
         status: 'requesting',
       };
       await save();
     }
     if (entry.status !== 'requested') {
-      const response = await transports[which]('acm', 'request-certificate', {
-        DomainName: host,
-        ValidationMethod: 'DNS',
-        IdempotencyToken: entry.requestToken,
-        Tags: [{ Key: 'authrim:environment', Value: answers.name }],
-      });
-      if (!pattern.test(response.CertificateArn ?? '')) fail('domain_response_invalid');
-      entry.arn = response.CertificateArn;
+      const elapsed = now() - entry.requestedAt;
+      let arn;
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < CERTIFICATE_RESEND_WINDOW_MS) {
+        const response = await transports[which]('acm', 'request-certificate', {
+          DomainName: host,
+          ValidationMethod: 'DNS',
+          IdempotencyToken: entry.requestToken,
+          Tags: [
+            { Key: 'authrim:environment', Value: answers.name },
+            { Key: CERTIFICATE_REQUEST_TAG, Value: entry.requestToken },
+          ],
+        });
+        arn = response.CertificateArn;
+      } else {
+        arn = await findRequestedCertificate(
+          transports[which],
+          host,
+          answers.name,
+          entry.requestToken
+        );
+        if (arn === undefined) fail('domain_certificate_request_unresolved');
+      }
+      if (!pattern.test(arn ?? '')) fail('domain_response_invalid');
+      entry.arn = arn;
       entry.status = 'requested';
       await save();
     }

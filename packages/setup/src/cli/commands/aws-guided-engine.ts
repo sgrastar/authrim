@@ -81,6 +81,8 @@ export function createGuidedEngine(
       } catch {
         return { ok: false, code: ENGINE_SOURCE_MISSING };
       }
+      // Ctrl+C while the script was looked up: a listener on an aborted signal never fires.
+      if (call.signal?.aborted) return { ok: false, code: ENGINE_INTERRUPTED };
       return new Promise<GuidedEngineResult>((resolveResult) => {
         let child: ChildProcess;
         try {

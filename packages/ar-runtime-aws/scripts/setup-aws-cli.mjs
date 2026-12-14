@@ -20,8 +20,12 @@ const OPERATIONS = new Set([
   's3api/put-object',
   's3api/head-object',
   'secretsmanager/describe-secret',
-  // The guided path's job input secret, created once by the bootstrap identity.
+  // The guided path's job input and console origin-verify secrets, created once by the bootstrap
+  // identity, their values passed on the CLI's stdin (never a file or an argument).
   'secretsmanager/create-secret',
+  // Only to recover the origin-verify value from the guided input secret after an interrupted
+  // configure (one pinned version of one secret; the value stays in memory).
+  'secretsmanager/get-secret-value',
   'secretsmanager/put-secret-value',
   'lambda/get-function-configuration',
   'lambda/invoke',
@@ -32,6 +36,10 @@ const OPERATIONS = new Set([
   'route53/change-resource-record-sets',
   'acm/request-certificate',
   'acm/describe-certificate',
+  // Only to find a certificate an interrupted request created after ACM's one-hour idempotency
+  // window: this Region's certificates, then the tags of one of them.
+  'acm/list-certificates',
+  'acm/list-tags-for-certificate',
 ]);
 const MUTATIONS = new Set([
   'cloudformation/create-change-set',
@@ -49,6 +57,13 @@ const MUTATIONS = new Set([
  * a response that must never touch disk (the first administrator's setup token).
  */
 export const STDOUT_RESPONSE = '/dev/stdout';
+/**
+ * `create-secret`'s value: the CLI reads `--secret-string file:///dev/stdin`, and the value is
+ * written to the child's stdin (a pipe), so it never touches disk and never appears in argv.
+ */
+export const STDIN_SECRET = 'file:///dev/stdin';
+/** The tag key that ties a requested certificate to its idempotency token. */
+export const CERTIFICATE_REQUEST_TAG = 'authrim:certificate-request';
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const HOSTED_ZONE_ID = /^Z[A-Z0-9]{1,32}$/u;
@@ -85,25 +100,35 @@ function validDomainInput(operation, input, region, scope) {
     );
   }
   if (operation === 'acm/request-certificate') {
-    const tag = input.Tags?.[0];
+    const [environment, request] = Array.isArray(input.Tags) ? input.Tags : [];
     return (
       exactKeys(input, ['DomainName', 'ValidationMethod', 'IdempotencyToken', 'Tags']) &&
       input.DomainName === host &&
       input.ValidationMethod === 'DNS' &&
       /^[A-Za-z0-9]{1,32}$/u.test(input.IdempotencyToken ?? '') &&
-      Array.isArray(input.Tags) &&
-      input.Tags.length === 1 &&
-      exactKeys(tag ?? {}, ['Key', 'Value']) &&
-      tag.Key === 'authrim:environment' &&
-      /^[a-z][a-z0-9-]{0,27}$/u.test(tag.Value ?? '')
+      input.Tags.length === 2 &&
+      exactKeys(environment ?? {}, ['Key', 'Value']) &&
+      environment.Key === 'authrim:environment' &&
+      /^[a-z][a-z0-9-]{0,27}$/u.test(environment.Value ?? '') &&
+      exactKeys(request ?? {}, ['Key', 'Value']) &&
+      request.Key === CERTIFICATE_REQUEST_TAG &&
+      request.Value === input.IdempotencyToken
     );
   }
-  if (operation === 'acm/describe-certificate')
+  if (operation === 'acm/describe-certificate' || operation === 'acm/list-tags-for-certificate')
     return (
       exactKeys(input, ['CertificateArn']) &&
       new RegExp(`^arn:aws:acm:${region}:\\d{12}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
         input.CertificateArn ?? ''
       )
+    );
+  if (operation === 'acm/list-certificates')
+    return (
+      exactKeys(input, ['CertificateStatuses']) &&
+      Array.isArray(input.CertificateStatuses) &&
+      input.CertificateStatuses.length === 2 &&
+      input.CertificateStatuses[0] === 'PENDING_VALIDATION' &&
+      input.CertificateStatuses[1] === 'ISSUED'
     );
   // Record reads and writes: the scope's hosted zone only.
   if (!HOSTED_ZONE_ID.test(scope.hostedZoneId ?? '') || input.HostedZoneId !== scope.hostedZoneId)
@@ -191,6 +216,15 @@ function validOperationInput(operation, input, region, scope) {
   }
   if (operation.startsWith('route53/') || operation.startsWith('acm/'))
     return validDomainInput(operation, input, region, scope);
+  if (operation === 'secretsmanager/get-secret-value')
+    return (
+      exactKeys(input, ['SecretId', 'VersionId']) &&
+      new RegExp(
+        `^arn:aws:secretsmanager:${region}:\\d{12}:secret:[a-z][a-z0-9-]{0,27}-db-input-[A-Za-z0-9]{6}$`,
+        'u'
+      ).test(input.SecretId ?? '') &&
+      /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.VersionId ?? '')
+    );
   if (operation === 'secretsmanager/create-secret')
     return (
       exactKeys(input, ['Name', 'ClientRequestToken', 'Description']) &&
@@ -298,9 +332,13 @@ function failure(result, operation) {
   return new AwsSetupError('aws_setup_request_failed', { ambiguous: MUTATIONS.has(operation) });
 }
 
-async function runProcess(file, args, options) {
+async function runProcess(file, args, { input, ...options }) {
   try {
-    return { exitCode: 0, ...(await execute(file, args, options)) };
+    const pending = execute(file, args, options);
+    // `input` (a secret value) goes to the child's stdin pipe only; without it stdin is closed.
+    pending.child.stdin.on('error', () => {});
+    pending.child.stdin.end(input ?? '');
+    return { exitCode: 0, ...(await pending) };
   } catch (error) {
     return {
       exitCode: typeof error.code === 'number' ? error.code : 1,
@@ -372,11 +410,17 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       !input ||
       Array.isArray(input) ||
       !validOperationInput(operation, input, region, scope) ||
-      Object.keys(files).some((key) => !['body', 'secret', 'payload', 'response'].includes(key)) ||
+      Object.keys(files).some(
+        (key) => !['body', 'secret', 'secretValue', 'payload', 'response'].includes(key)
+      ) ||
       (files.body && operation !== 's3api/put-object') ||
-      (files.secret &&
-        !['secretsmanager/put-secret-value', 'secretsmanager/create-secret'].includes(operation)) ||
-      (operation === 'secretsmanager/create-secret' && !files.secret) ||
+      (files.secret && operation !== 'secretsmanager/put-secret-value') ||
+      // create-secret takes its value on stdin only, and nothing else does.
+      (operation === 'secretsmanager/create-secret') !== (files.secretValue !== undefined) ||
+      (files.secretValue !== undefined &&
+        (typeof files.secretValue !== 'string' ||
+          files.secretValue.length === 0 ||
+          files.secretValue.length > 8192)) ||
       (inMemory && input.LogType !== 'None') ||
       ((files.payload || files.response) && operation !== 'lambda/invoke') ||
       (operation === 'lambda/invoke' && (!files.payload || !files.response)) ||
@@ -425,6 +469,7 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
     ];
     if (files.body) args.push('--body', files.body);
     if (files.secret) args.push('--secret-string', `file://${files.secret}`);
+    if (files.secretValue !== undefined) args.push('--secret-string', STDIN_SECRET);
     if (files.payload) args.push('--payload', `fileb://${files.payload}`);
     if (files.response) args.push(files.response);
     const env = {
@@ -449,6 +494,7 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       timeout: operation === 'lambda/invoke' ? 930_000 : 45_000,
       maxBuffer: 4 * 1024 * 1024,
       env,
+      ...(files.secretValue !== undefined ? { input: files.secretValue } : {}),
     });
     if (result.exitCode !== 0) throw failure(result, operation);
     if (inMemory) return parseInvokeStdout(result.stdout);

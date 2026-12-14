@@ -5,7 +5,7 @@
 // sets, the job function's environment from the database stack, and the maintenance actions;
 // and the console host: Route 53 (one public zone, or none), ACM in two Regions, the console
 // roles and console stacks, the static bucket, DNS resolution and the readiness probe.
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { canonicalSetupJson, readSetupFile, setupDigest } from './setup-execution-state.mjs';
@@ -14,7 +14,7 @@ import {
   executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
-import { staticDigest } from './setup-guided-console.mjs';
+import { consolePackagePaths, staticDigest } from './setup-guided-console.mjs';
 
 export const ACCOUNT = '123456789012';
 export const REGION = 'ap-northeast-1';
@@ -44,6 +44,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     secrets: new Map(),
     calls: [],
     secretValues: [],
+    secretReads: [],
     admin: { enrolled: false, pending: null, grant: undefined, keysRevision: 0 },
     failOnce: undefined,
     sourceChanged: false,
@@ -291,8 +292,10 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         PrefixLists: [{ PrefixListId: 'pl-12345678', PrefixListName: input.Filters[0].Values[0] }],
       });
     if (operation === 'secretsmanager/create-secret') {
-      const path = args[args.indexOf('--secret-string') + 1].slice('file://'.length);
-      const value = JSON.parse(await readFile(path, 'utf8'));
+      // The value arrives on stdin only (`--secret-string file:///dev/stdin`).
+      if (args[args.indexOf('--secret-string') + 1] !== 'file:///dev/stdin')
+        throw new Error('create-secret without stdin');
+      const value = JSON.parse(options.input);
       world.secretValues.push(value);
       if (world.secrets.has(input.Name))
         return { exitCode: 254, stderr: 'ResourceExistsException: exists' };
@@ -301,8 +304,16 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         ARN: arn,
         Name: input.Name,
         version: input.ClientRequestToken,
+        value: options.input,
       });
+      if (world.loseCreate?.(input)) return { exitCode: 255, stderr: 'Read timeout on endpoint' };
       return okay({ ARN: arn, Name: input.Name, VersionId: input.ClientRequestToken });
+    }
+    if (operation === 'secretsmanager/get-secret-value') {
+      const found = [...world.secrets.values()].find((item) => item.ARN === input.SecretId);
+      if (!found || found.version !== input.VersionId) return missing();
+      world.secretReads.push(input.SecretId);
+      return okay({ ARN: found.ARN, VersionId: found.version, SecretString: found.value });
     }
     if (operation === 'secretsmanager/describe-secret') {
       const found = [...world.secrets.values()].find((item) =>
@@ -354,9 +365,19 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
           region,
           token: input.IdempotencyToken,
           host: input.DomainName,
+          tags: input.Tags,
         });
+        if (world.loseCertificate?.(region)) return { exitCode: 255, stderr: 'Read timeout' };
         return okay({ CertificateArn: arn });
       }
+      if (operation === 'acm/list-certificates')
+        return okay({
+          CertificateSummaryList: [...world.certificates.values()]
+            .filter((c) => c.region === region)
+            .map((c) => ({ CertificateArn: c.arn, DomainName: c.host })),
+        });
+      if (operation === 'acm/list-tags-for-certificate')
+        return okay({ Tags: world.certificates.get(input.CertificateArn)?.tags ?? [] });
       if (operation === 'acm/describe-certificate') {
         const found = world.certificates.get(input.CertificateArn) ?? {
           arn: input.CertificateArn,
@@ -367,7 +388,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
           Certificate: {
             CertificateArn: found.arn,
             DomainName: found.host,
-            Status: found.given || world.validated() ? 'ISSUED' : 'PENDING_VALIDATION',
+            Status:
+              world.certificateStatus?.(found) ??
+              (found.given || world.validated() ? 'ISSUED' : 'PENDING_VALIDATION'),
             DomainValidationOptions: [
               {
                 DomainName: found.host,
@@ -518,22 +541,26 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       }
       return { artifacts };
     },
+    // Writes the private copies where packageGuidedConsole does (consolePackagePaths).
     packageConsole: async ({ directory }) => {
       world.packaged += 1;
-      const files = join(directory, 'static/_authrim_admin/immutable');
+      const build = world.consoleBuild ?? 'console';
+      const staging = join(directory, 'staging');
+      const files = join(staging, '_authrim_admin/immutable');
       await mkdir(join(files, 'entry'), { recursive: true, mode: 0o700 });
-      await writeFile(join(files, 'entry/app.js'), 'app', { mode: 0o600 });
+      await writeFile(join(files, 'entry/app.js'), `app ${build}`, { mode: 0o600 });
       await writeFile(join(files, 'app.css'), 'css', { mode: 0o600 });
-      const zip = join(directory, 'console.zip');
-      await writeFile(zip, 'console', { mode: 0o600 });
-      const pin = await staticDigest(join(directory, 'static'));
+      const pin = await staticDigest(staging);
+      const paths = consolePackagePaths(directory, {
+        sha256: setupDigest(build),
+        staticFilesSha256: pin.filesSha256,
+      });
+      await rm(paths.static, { recursive: true, force: true });
+      await rename(staging, paths.static);
+      await writeFile(paths.zip, build, { mode: 0o600 });
       return {
-        zip: { path: zip, sha256: setupDigest('console'), size: 7 },
-        static: {
-          path: join(directory, 'static'),
-          filesSha256: pin.filesSha256,
-          fileCount: pin.files.length,
-        },
+        zip: { path: paths.zip, sha256: setupDigest(build), size: build.length },
+        static: { path: paths.static, filesSha256: pin.filesSha256, fileCount: pin.files.length },
       };
     },
     resolver: {

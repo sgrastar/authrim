@@ -8,8 +8,13 @@
  *   and the operator's console policy, deployed by the bootstrap identity. The bootstrap roles
  *   template has no room left, so these live in their own stack, as the Aurora and KMS add-ons do.
  *
- * `freshEnvironment.console` is `{ certificateArn, webAdapterLayerArn }`: the us-east-1 ACM
- * certificate for the console host (CloudFront) and the exact Lambda Web Adapter layer version.
+ * `freshEnvironment.console` is `{ certificateArn, webAdapterLayerArn, originVerifySecretArn,
+ * originVerifySecretVersionId, package }`: the us-east-1 ACM certificate for the console host
+ * (CloudFront), the exact Lambda Web Adapter layer version, the console's own origin-verify
+ * secret (one key, `awsAdminIngressVerifySecret`; never the job input secret, which also holds the
+ * flow HMAC and lookup keys), and the console package's digests (`{ sha256, size,
+ * staticFilesSha256, staticFileCount }`), taken before any AWS write, so a later rebuild of the
+ * console cannot deploy different code under the same plan.
  * Absent, nothing changes: the low-level path keeps its manual console step.
  */
 import { AwsSetupError } from './setup-aws-cli.mjs';
@@ -24,6 +29,32 @@ export const WEB_ADAPTER_ACCOUNT = '753240598075';
 const fail = () => {
   throw new AwsSetupError('aws_setup_config_invalid');
 };
+const HASH = /^[a-f0-9]{64}$/u;
+const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
+/** The console origin-verify secret's name: the console stack's name and a fixed suffix. */
+export const originVerifySecretName = (consoleStackName) => `${consoleStackName}-origin-verify`;
+
+/** The console package pins (packageGuidedConsole's result without its local paths). */
+export function normalizeConsolePackage(value) {
+  if (
+    !value ||
+    Object.getPrototypeOf(value) !== Object.prototype ||
+    Object.keys(value).sort().join() !== 'sha256,size,staticFileCount,staticFilesSha256' ||
+    !HASH.test(value.sha256 ?? '') ||
+    !HASH.test(value.staticFilesSha256 ?? '') ||
+    !Number.isSafeInteger(value.size) ||
+    value.size < 1 ||
+    !Number.isSafeInteger(value.staticFileCount) ||
+    value.staticFileCount < 1
+  )
+    fail();
+  return {
+    sha256: value.sha256,
+    size: value.size,
+    staticFilesSha256: value.staticFilesSha256,
+    staticFileCount: value.staticFileCount,
+  };
+}
 
 /** The pinned arm64 Web Adapter layer version ARN in the target Region. */
 export function webAdapterLayerArn(region, version) {
@@ -39,7 +70,16 @@ export function normalizeSetupConsole(input) {
   if (
     !value ||
     Object.getPrototypeOf(value) !== Object.prototype ||
-    Object.keys(value).sort().join() !== 'certificateArn,webAdapterLayerArn' ||
+    Object.keys(value).sort().join() !==
+      'certificateArn,originVerifySecretArn,originVerifySecretVersionId,package,webAdapterLayerArn' ||
+    typeof value.originVerifySecretArn !== 'string' ||
+    !new RegExp(
+      `^arn:aws:secretsmanager:${region}:${accountId}:secret:${originVerifySecretName(
+        input.stacks?.[CONSOLE_STACK]?.name ?? ''
+      )}-[A-Za-z0-9]{6}$`,
+      'u'
+    ).test(value.originVerifySecretArn) ||
+    !UUID.test(value.originVerifySecretVersionId ?? '') ||
     typeof value.certificateArn !== 'string' ||
     !new RegExp(`^arn:aws:acm:us-east-1:${accountId}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
       value.certificateArn
@@ -51,5 +91,11 @@ export function normalizeSetupConsole(input) {
     ).test(value.webAdapterLayerArn)
   )
     fail();
-  return { certificateArn: value.certificateArn, webAdapterLayerArn: value.webAdapterLayerArn };
+  return {
+    certificateArn: value.certificateArn,
+    webAdapterLayerArn: value.webAdapterLayerArn,
+    originVerifySecretArn: value.originVerifySecretArn,
+    originVerifySecretVersionId: value.originVerifySecretVersionId,
+    package: normalizeConsolePackage(value.package),
+  };
 }

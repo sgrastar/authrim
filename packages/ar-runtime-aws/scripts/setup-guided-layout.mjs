@@ -12,7 +12,10 @@
  * - `guided.json`   the guided steps' own record (input secret location, console host domain and
  *                   certificates, signing keys, issue, close, finalize), public values only.
  *
- * No file here ever holds a secret value, a setup token or operator credentials.
+ * No file here ever holds a secret value, a setup token or operator credentials, not even for a
+ * moment: the generated secret values go to `create-secret` on the AWS CLI's stdin (an interrupt
+ * or a crash cannot leave them behind).
+ * - `guided.json` also records the console origin-verify secret's location (never its value).
  */
 import { lstat, mkdir, chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';

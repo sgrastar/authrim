@@ -1,14 +1,11 @@
 // derive and configure's pieces: principal resolution, the Region fallback, the answers rules,
 // the configuration a fresh guided environment gets, and the input secret's resumable creation.
 import assert from 'node:assert/strict';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import { createAwsSetupCli } from './setup-aws-cli.mjs';
 import {
   deriveGuidedTarget,
-  ensureGuidedInputSecret,
+  ensureGuidedSecrets,
   generateInputSecretValues,
   guidedConfiguration,
   normalizeGuidedAnswers,
@@ -20,10 +17,16 @@ const region = 'ap-northeast-1';
 
 function cli(handler) {
   const calls = [];
-  const runProcess = async (_binary, args) => {
+  const runProcess = async (_binary, args, options) => {
     const [service, action] = args;
     const json = args.indexOf('--cli-input-json');
-    calls.push({ service, action, args, input: json < 0 ? {} : JSON.parse(args[json + 1]) });
+    calls.push({
+      service,
+      action,
+      args,
+      input: json < 0 ? {} : JSON.parse(args[json + 1]),
+      stdin: options?.input,
+    });
     const value = await handler(calls.at(-1));
     return value?.exitCode !== undefined ? value : { exitCode: 0, stdout: JSON.stringify(value) };
   };
@@ -108,6 +111,18 @@ const answers = {
   webAdapterLayerVersion: 25,
   caBundlePath: '/tmp/ca.pem',
 };
+const consoleInputs = {
+  originVerifySecret: {
+    arn: `arn:aws:secretsmanager:${region}:${account}:secret:fresh-test-console-origin-verify-GhIjKl`,
+    versionId: '44444444-4444-4444-8444-444444444444',
+  },
+  package: {
+    sha256: 'a'.repeat(64),
+    size: 10,
+    staticFilesSha256: 'b'.repeat(64),
+    staticFileCount: 3,
+  },
+};
 const certificates = {
   regional: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
   global: `arn:aws:acm:us-east-1:${account}:certificate/def-456`,
@@ -158,7 +173,8 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     derived,
     secret,
     certificates,
-    '/tmp/x/config.json'
+    '/tmp/x/config.json',
+    consoleInputs
   );
   assert.deepEqual(normalizeExecutionConfig(config), config);
   assert.equal(config.mode, 'new-environment');
@@ -180,8 +196,30 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     console: {
       certificateArn: certificates.global,
       webAdapterLayerArn: `arn:aws:lambda:${region}:753240598075:layer:LambdaAdapterLayerArm64:25`,
+      originVerifySecretArn: consoleInputs.originVerifySecret.arn,
+      originVerifySecretVersionId: consoleInputs.originVerifySecret.versionId,
+      package: consoleInputs.package,
     },
   });
+  // The origin-verify secret must be the console's own (never the job input secret), and the
+  // package pins are required.
+  for (const bad of [
+    { ...consoleInputs, originVerifySecret: secret },
+    { ...consoleInputs, package: undefined },
+    { ...consoleInputs, package: { ...consoleInputs.package, sha256: 'x' } },
+  ])
+    assert.throws(
+      () =>
+        guidedConfiguration(
+          normalizeGuidedAnswers(answers),
+          derived,
+          secret,
+          certificates,
+          '/tmp/x/config.json',
+          bad
+        ),
+      { code: 'aws_setup_config_invalid' }
+    );
   assert.equal(config.stacks.console.name, 'fresh-test-console');
   assert.equal(config.stacks.consoleRoles.name, 'fresh-test-console-roles');
   assert.deepEqual(config.identities.operator, {
@@ -198,7 +236,8 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     derived,
     secret,
     certificates,
-    '/tmp/x/config.json'
+    '/tmp/x/config.json',
+    consoleInputs
   );
   assert.equal(aurora.stacks.foundation.parameters.DatabaseEngine, 'aurora-postgresql');
   // The marker is for a new environment only, and never with a profile.
@@ -240,12 +279,12 @@ test('input secret values: three 256-bit base64url values in the job’s shapes'
   );
 });
 
-test('input secret: created once, adopted after a lost response, refused when foreign', async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), 'authrim-guided-secret-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+test('secrets: created once over stdin, adopted after a lost response, refused when foreign', async () => {
   const target = { accountId: account, region };
   const existing = new Map();
-  let lose = true;
+  let lose = 'fresh-test-db-input';
+  const arnOf = (name) =>
+    name === 'fresh-test-db-input' ? secret.arn : consoleInputs.originVerifySecret.arn;
   const fake = cli(async (call) => {
     if (call.action === 'describe-secret') {
       const found = existing.get(call.input.SecretId);
@@ -257,14 +296,26 @@ test('input secret: created once, adopted after a lost response, refused when fo
           }
         : { exitCode: 254, stderr: 'ResourceNotFoundException' };
     }
+    if (call.action === 'get-secret-value') {
+      const found = [...existing.values()].find((item) => item.arn === call.input.SecretId);
+      return { ARN: found.arn, VersionId: found.version, SecretString: found.value };
+    }
     if (call.action === 'create-secret') {
-      existing.set(call.input.Name, { arn: secret.arn, version: call.input.ClientRequestToken });
+      existing.set(call.input.Name, {
+        arn: arnOf(call.input.Name),
+        version: call.input.ClientRequestToken,
+        value: call.stdin,
+      });
       // The first response is lost after AWS created the secret.
-      if (lose) {
-        lose = false;
+      if (lose === call.input.Name) {
+        lose = undefined;
         return { exitCode: 255, stderr: 'Read timeout on endpoint URL' };
       }
-      return { ARN: secret.arn, Name: call.input.Name, VersionId: call.input.ClientRequestToken };
+      return {
+        ARN: arnOf(call.input.Name),
+        Name: call.input.Name,
+        VersionId: call.input.ClientRequestToken,
+      };
     }
     throw new Error(call.action);
   });
@@ -275,33 +326,54 @@ test('input secret: created once, adopted after a lost response, refused when fo
     saves += 1;
   };
   await assert.rejects(
-    ensureGuidedInputSecret({ aws, record, save, directory, target, name: 'fresh-test' }),
+    ensureGuidedSecrets({ aws, record, save, target, name: 'fresh-test' }),
     (error) => error.code === 'aws_setup_request_failed' && error.ambiguous
   );
   assert.equal(record.inputSecret.status, 'creating');
-  // The temporary request file is gone either way.
-  assert.deepEqual(await readdir(directory), []);
-  const adopted = await ensureGuidedInputSecret({
-    aws,
-    record,
-    save,
-    directory,
-    target,
-    name: 'fresh-test',
-  });
+  assert.equal(record.originVerifySecret, undefined);
+  const adopted = await ensureGuidedSecrets({ aws, record, save, target, name: 'fresh-test' });
   assert.deepEqual(adopted, {
-    name: 'fresh-test-db-input',
-    arn: secret.arn,
-    versionId: record.inputSecret.versionId,
+    input: {
+      name: 'fresh-test-db-input',
+      arn: secret.arn,
+      versionId: record.inputSecret.versionId,
+    },
+    originVerify: {
+      name: 'fresh-test-console-origin-verify',
+      arn: consoleInputs.originVerifySecret.arn,
+      versionId: record.originVerifySecret.versionId,
+    },
   });
-  assert.equal(fake.calls.filter((call) => call.action === 'create-secret').length, 1);
-  const create = fake.calls.find((call) => call.action === 'create-secret');
-  assert.deepEqual(Object.keys(create.input).sort(), ['ClientRequestToken', 'Description', 'Name']);
-  assert.ok(create.args.join(' ').includes('--secret-string file://'));
-  assert.ok(saves >= 2);
+  const creates = fake.calls.filter((call) => call.action === 'create-secret');
+  assert.equal(creates.length, 2);
+  for (const create of creates) {
+    assert.deepEqual(Object.keys(create.input).sort(), [
+      'ClientRequestToken',
+      'Description',
+      'Name',
+    ]);
+    // The value only on stdin: never in argv.
+    assert.equal(create.args[create.args.indexOf('--secret-string') + 1], 'file:///dev/stdin');
+    assert.ok(!create.args.join(' ').includes(create.stdin));
+  }
+  const input = JSON.parse(creates[0].stdin);
+  assert.deepEqual(Object.keys(input).sort(), [
+    'awsAdminIngressVerifySecret',
+    'awsFlowRuntimeHmacSecret',
+    'awsLookupReadKeys',
+  ]);
+  // The second run read the value back (pinned version) rather than generating another.
+  assert.deepEqual(
+    fake.calls.filter((call) => call.action === 'get-secret-value').map((call) => call.input),
+    [{ SecretId: secret.arn, VersionId: record.inputSecret.versionId }]
+  );
+  assert.deepEqual(JSON.parse(creates[1].stdin), {
+    awsAdminIngressVerifySecret: input.awsAdminIngressVerifySecret,
+  });
+  assert.ok(saves >= 4);
   // Created: no further AWS call.
   const count = fake.calls.length;
-  await ensureGuidedInputSecret({ aws, record, save, directory, target, name: 'fresh-test' });
+  await ensureGuidedSecrets({ aws, record, save, target, name: 'fresh-test' });
   assert.equal(fake.calls.length, count);
   // A secret of that name without our version belongs to someone else.
   const other = {
@@ -312,7 +384,31 @@ test('input secret: created once, adopted after a lost response, refused when fo
     },
   };
   await assert.rejects(
-    ensureGuidedInputSecret({ aws, record: other, save, directory, target, name: 'fresh-test' }),
+    ensureGuidedSecrets({ aws, record: other, save, target, name: 'fresh-test' }),
     { code: 'aws_setup_guided_input_secret_conflict' }
+  );
+  // In one uninterrupted run nothing is read back: the value comes from memory.
+  const fresh = cli(async (call) => {
+    if (call.action === 'describe-secret')
+      return { exitCode: 254, stderr: 'ResourceNotFoundException' };
+    if (call.action === 'create-secret')
+      return {
+        ARN: arnOf(call.input.Name),
+        Name: call.input.Name,
+        VersionId: call.input.ClientRequestToken,
+      };
+    throw new Error(call.action);
+  });
+  await ensureGuidedSecrets({
+    aws: fresh.createAws({ region, profile: 'bootstrap' }),
+    record: {},
+    save,
+    target,
+    name: 'fresh-test',
+  });
+  const [first, second] = fresh.calls.filter((call) => call.action === 'create-secret');
+  assert.equal(
+    JSON.parse(second.stdin).awsAdminIngressVerifySecret,
+    JSON.parse(first.stdin).awsAdminIngressVerifySecret
   );
 });

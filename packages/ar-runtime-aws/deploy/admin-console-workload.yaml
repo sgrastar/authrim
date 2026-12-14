@@ -123,9 +123,11 @@ Parameters:
     Default: ''
     AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
     Description: >-
-      In place of AdminApiOriginVerifySecret: the input secret whose awsAdminIngressVerifySecret
-      field CloudFormation reads itself (a dynamic reference pinned to
-      AdminApiOriginVerifySecretVersionId), so no deployment tool ever handles the value.
+      In place of AdminApiOriginVerifySecret: a secret whose awsAdminIngressVerifySecret field
+      CloudFormation reads itself (a dynamic reference pinned to
+      AdminApiOriginVerifySecretVersionId), so no deployment tool ever handles the value. Use a
+      secret holding only that field (the guided path's <console stack>-origin-verify), not the
+      job input secret, so the stack's role cannot read the job's other keys.
   AdminApiOriginVerifySecretVersionId:
     Type: String
     Default: ''

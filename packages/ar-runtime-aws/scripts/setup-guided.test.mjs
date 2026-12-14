@@ -95,9 +95,23 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.equal(config.freshEnvironment.inputSecretArn, configured.inputSecret.arn);
   assert.deepEqual(config.adminApi, { enabled: true, setupEnrolment: 'open' });
   assert.deepEqual(config.signingKeyStore, {});
-  // The three generated values, in the shapes the job accepts.
-  assert.equal(fake.world.secretValues.length, 1);
+  // The three generated values, in the shapes the job accepts; then the console's own
+  // origin-verify secret with only the same awsAdminIngressVerifySecret value.
+  assert.equal(fake.world.secretValues.length, 2);
   const seed = fake.world.secretValues[0];
+  assert.deepEqual(fake.world.secretValues[1], {
+    awsAdminIngressVerifySecret: seed.awsAdminIngressVerifySecret,
+  });
+  assert.notEqual(
+    config.freshEnvironment.console.originVerifySecretArn,
+    configured.inputSecret.arn
+  );
+  assert.equal(
+    config.freshEnvironment.console.originVerifySecretArn,
+    configured.originVerifySecret.arn
+  );
+  // Both values went on stdin: no request file, no argument (nothing read back either).
+  assert.deepEqual(fake.world.secretReads, []);
   assert.deepEqual(Object.keys(seed).sort(), [
     'awsAdminIngressVerifySecret',
     'awsFlowRuntimeHmacSecret',
@@ -106,7 +120,7 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.match(seed.awsAdminIngressVerifySecret, /^[A-Za-z0-9_-]{43}$/u);
   // configure again with the same answers changes nothing and creates no second secret.
   assert.deepEqual(await command(['configure', '--answers', answersPath]), configured);
-  assert.equal(fake.world.secretValues.length, 1);
+  assert.equal(fake.world.secretValues.length, 2);
 
   // Stage by stage: every boundary is a resumable stopping point.
   for (const stage of EXECUTION_STAGES.slice(0, -1)) {

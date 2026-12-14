@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initI18n } from '../i18n/index.js';
 import {
   runAwsInit,
@@ -15,6 +15,12 @@ import type {
   GuidedEngineResult,
 } from '../cli/commands/aws-guided-engine.js';
 import { createGuidedIo, type GuidedIo } from '../cli/commands/aws-guided-io.js';
+
+const spawnSpy = vi.hoisted(() => vi.fn());
+vi.mock('node:child_process', async (original) => ({
+  ...(await original<typeof import('node:child_process')>()),
+  spawn: (...args: unknown[]) => spawnSpy(...args),
+}));
 
 const TOKEN = 'SECRETSETUPTOKEN0123456789abcdefghijklmnopqrstu';
 const MFA_CODE = '482915';
@@ -73,6 +79,10 @@ interface Setup {
   /** Answers by English prompt text; an array is consumed in order. */
   answers?: Record<string, unknown>;
   enrolmentChecksBefore?: number;
+  /** What derive adds when it is given --console-host (absent: an older engine). */
+  dnsInfo?: Record<string, unknown>;
+  /** Runs inside the CA download (tests abort here). */
+  onFetch?: () => void;
   progressOnRun?: { stage: string; status: string }[];
   /** Certificates stay pending for this many domain-status checks. */
   pendingChecks?: number;
@@ -97,7 +107,6 @@ function harness(root: string, setup: Setup = {}) {
   const spinnerTexts: string[] = [];
   const asked: string[] = [];
   const confirmDefaults: Record<string, boolean | undefined> = {};
-  const opened: string[] = [];
   const files: string[] = [];
   let answersContent = '';
   let enrolmentChecks = 0;
@@ -113,7 +122,6 @@ function harness(root: string, setup: Setup = {}) {
     'Database engine': 'postgresql',
     'E-mail address of the first administrator': 'admin@example.com',
     'Create these resources now': true,
-    'Open the link in your browser': false,
     'MFA code': [...MFA_CODES],
     'Continue from here': 'continue',
     'What now?': 'new',
@@ -165,6 +173,7 @@ function harness(root: string, setup: Setup = {}) {
           accountId: '123456789012',
           region: args.includes('--region') ? args[args.indexOf('--region') + 1] : 'ap-northeast-1',
           bootstrapPrincipalArn: principal,
+          ...(args.includes('--console-host') ? setup.dnsInfo : {}),
         });
       case 'configure':
         answersContent = await readFile(args[1] as string, 'utf8');
@@ -303,10 +312,6 @@ function harness(root: string, setup: Setup = {}) {
       calls.push({ sub: `build:${step.command}`, args: step.args });
       return { ok: true, output: '' };
     },
-    openUrl: async (url) => {
-      opened.push(url);
-      return true;
-    },
     async writeAnswers(value) {
       const path = join(root, `answers-${files.length}.json`);
       files.push(path);
@@ -348,6 +353,7 @@ function harness(root: string, setup: Setup = {}) {
         signal: (controller ?? new AbortController()).signal,
         fetchCaBundle: async (url) => {
           fetches.push(url);
+          setup.onFetch?.();
           return { status: 200, body: Buffer.from(PEM) };
         },
       }
@@ -361,13 +367,12 @@ function harness(root: string, setup: Setup = {}) {
     spinnerTexts,
     asked,
     confirmDefaults,
-    opened,
     execute,
     answersContent: () => answersContent,
     subs: () => calls.map((call) => call.sub),
     text: () => output.join('\n'),
     everything: () =>
-      JSON.stringify({ calls, output, spinnerTexts, asked, answers: answersContent, opened }),
+      JSON.stringify({ calls, output, spinnerTexts, asked, answers: answersContent }),
   };
 }
 
@@ -393,11 +398,12 @@ describe('aws init', () => {
     expect(h.subs()).toEqual([
       'status',
       'derive',
+      'derive',
+      'build:pnpm',
+      'build:pnpm',
       'configure',
       'status',
       'domain',
-      'build:pnpm',
-      'build:pnpm',
       'run',
       'signing-keys',
       'issue-admin',
@@ -454,18 +460,10 @@ describe('aws init', () => {
     expect(count(h.text(), TOKEN)).toBe(1);
     expect(count(h.everything(), TOKEN)).toBe(1);
     expect(h.confirmDefaults['Create these resources now?']).toBe(false);
-    expect(h.confirmDefaults['Open the link in your browser now?']).toBe(false);
-    expect(h.opened).toEqual([]);
     const leftovers = await readdir(root);
     for (const name of leftovers.filter((entry) => entry.endsWith('.json')))
       expect(await readFile(join(root, name), 'utf8')).not.toContain(TOKEN);
     expect(await readFile(join(root, '.authrim/aws/prod/rds-ca.pem'), 'utf8')).not.toContain(TOKEN);
-  });
-
-  it('opens the browser only when asked', async () => {
-    const h = harness(root, { answers: { 'Open the link in your browser': true } });
-    await h.execute();
-    expect(h.opened).toEqual([SETUP_URL]);
   });
 
   it('prints the records to create in manual DNS mode and polls until the certificates are issued', async () => {
@@ -488,7 +486,7 @@ describe('aws init', () => {
   it('creates nothing at all when the final confirmation is declined', async () => {
     const h = harness(root, { answers: { 'Create these resources now': false } });
     expect(await h.execute()).toBe(0);
-    expect(h.subs()).toEqual(['status', 'derive']);
+    expect(h.subs()).toEqual(['status', 'derive', 'derive']);
     expect(h.subs().filter((sub) => MUTATING.includes(sub))).toEqual([]);
     expect(h.text()).toContain('Nothing was created');
     expect(h.text()).toContain('What will be created');
@@ -743,15 +741,101 @@ describe('aws init', () => {
       expect(h.subs()).toEqual(['status', 'derive']);
     });
 
-    it('an interrupted engine call ends the command with the resume hint', async () => {
+    it('a pre-aborted signal starts no engine subcommand at all', async () => {
       const controller = new AbortController();
+      const h = harness(root);
+      controller.abort();
+      expect(await h.execute({}, controller)).toBe(130);
+      expect(h.calls).toEqual([]);
+      expect(h.fetches).toEqual([]);
+      expect(h.text()).toContain('pnpm setup aws init --name prod');
+    });
+
+    it('an abort during the CA download stops before configure', async () => {
+      const controller = new AbortController();
+      const h = harness(root, { onFetch: () => controller.abort() });
+      expect(await h.execute({}, controller)).toBe(130);
+      expect(h.subs()).toEqual(['status', 'derive']);
+      expect(h.subs()).not.toContain('configure');
+    });
+
+    it('an interrupted engine call ends the command with the resume hint', async () => {
       const h = harness(root, {
         scripted: { run: [{ ok: false, code: 'interrupted' }] },
       });
-      controller.abort();
-      expect(await h.execute({}, controller)).toBe(130);
+      expect(await h.execute()).toBe(0);
       expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.subs()).not.toContain('signing-keys');
     });
+  });
+});
+
+describe('certificates and DNS in the summary', () => {
+  let root: string;
+  beforeAll(async () => {
+    await initI18n('en');
+  });
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'authrim-aws-dns-'));
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('names the Route 53 zone when the engine finds one, before anything is created', async () => {
+    const h = harness(root, {
+      dnsInfo: { dns: 'automatic', hostedZone: { id: 'Z123', name: 'example.com' } },
+      answers: { 'Create these resources now': false },
+    });
+    await h.execute();
+    expect(h.text()).toContain(
+      'Certificates and DNS records are created automatically in the Route 53 zone example.com'
+    );
+    const derives = h.calls.filter((call) => call.sub === 'derive');
+    expect(derives[0]?.args).not.toContain('--console-host');
+    expect(derives[1]?.args).toEqual(
+      expect.arrayContaining(['--console-host', 'console.example.com'])
+    );
+    expect(h.subs().filter((sub) => MUTATING.includes(sub))).toEqual([]);
+  });
+
+  it('says the user creates the records when the engine finds no zone', async () => {
+    const h = harness(root, {
+      dnsInfo: { dns: 'manual' },
+      answers: { 'Create these resources now': false },
+    });
+    await h.execute();
+    expect(h.text()).toContain(
+      'you create the DNS records yourself; they are shown in the next step'
+    );
+  });
+
+  it('keeps the "decided in the next step" text for an older engine', async () => {
+    const h = harness(root, { answers: { 'Create these resources now': false } });
+    await h.execute();
+    expect(h.text()).toContain('decided in the next step');
+  });
+});
+
+describe('the setup token and child processes', () => {
+  it('never reaches the arguments of any child process', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'authrim-aws-token-'));
+    await initI18n('en');
+    const spawned: string[][] = [];
+    spawnSpy.mockImplementation(((...args: unknown[]) => {
+      spawned.push([String(args[0]), ...((args[1] as string[]) ?? [])]);
+      throw new Error('no child process expected');
+    }) as never);
+    try {
+      const h = harness(root);
+      expect(await h.execute()).toBe(0);
+      expect(JSON.stringify(spawned)).not.toContain(TOKEN);
+      expect(spawned).toEqual([]);
+      expect(h.asked.some((message) => /browser/iu.test(message))).toBe(false);
+    } finally {
+      spawnSpy.mockReset();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });
 

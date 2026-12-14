@@ -21,7 +21,7 @@ export interface CaFetchResult {
   tooLarge?: boolean;
 }
 /** One GET of the exact URL; a redirect must come back as its 3xx status, never followed. */
-export type CaFetcher = (url: string) => Promise<CaFetchResult>;
+export type CaFetcher = (url: string, signal?: AbortSignal) => Promise<CaFetchResult>;
 
 /** Raised with the key of the translated message to show. */
 export class CaBundleError extends Error {
@@ -36,26 +36,34 @@ export class CaBundleError extends Error {
 export const caBundleUrl = (region: string) =>
   `https://${RDS_TRUST_STORE_HOST}/${region}/${region}-bundle.pem`;
 
-export const defaultCaFetcher: CaFetcher = (url) =>
+export const defaultCaFetcher: CaFetcher = (url, signal) =>
   new Promise<CaFetchResult>((resolveFetch, reject) => {
     const parsed = new URL(url);
     if (parsed.protocol !== 'https:' || parsed.hostname !== RDS_TRUST_STORE_HOST)
       return reject(new Error('ca_url_invalid'));
-    const req = request(parsed, { method: 'GET', timeout: CA_TIMEOUT_MS }, (response) => {
-      const chunks: Buffer[] = [];
-      let size = 0;
-      response.on('data', (chunk: Buffer) => {
-        size += chunk.length;
-        if (size > CA_MAX_BYTES) {
-          req.destroy();
-          resolveFetch({ status: response.statusCode ?? 0, body: Buffer.alloc(0), tooLarge: true });
-        } else chunks.push(chunk);
-      });
-      response.on('end', () =>
-        resolveFetch({ status: response.statusCode ?? 0, body: Buffer.concat(chunks) })
-      );
-      response.on('error', reject);
-    });
+    const req = request(
+      parsed,
+      { method: 'GET', timeout: CA_TIMEOUT_MS, ...(signal ? { signal } : {}) },
+      (response) => {
+        const chunks: Buffer[] = [];
+        let size = 0;
+        response.on('data', (chunk: Buffer) => {
+          size += chunk.length;
+          if (size > CA_MAX_BYTES) {
+            req.destroy();
+            resolveFetch({
+              status: response.statusCode ?? 0,
+              body: Buffer.alloc(0),
+              tooLarge: true,
+            });
+          } else chunks.push(chunk);
+        });
+        response.on('end', () =>
+          resolveFetch({ status: response.statusCode ?? 0, body: Buffer.concat(chunks) })
+        );
+        response.on('error', reject);
+      }
+    );
     req.on('timeout', () => req.destroy(new Error('ca_timeout')));
     req.on('error', reject);
     req.end();
@@ -81,6 +89,7 @@ export async function ensureCaBundle(options: {
   name: string;
   region: string;
   fetcher?: CaFetcher;
+  signal?: AbortSignal;
 }): Promise<CaBundle> {
   if (!REGION.test(options.region)) throw new CaBundleError('awsGuided.invalid.region');
   const directory = join(options.root, '.authrim', 'aws', options.name);
@@ -93,10 +102,15 @@ export async function ensureCaBundle(options: {
   }
   let result: CaFetchResult;
   try {
-    result = await (options.fetcher ?? defaultCaFetcher)(caBundleUrl(options.region));
+    result = await (options.fetcher ?? defaultCaFetcher)(
+      caBundleUrl(options.region),
+      options.signal
+    );
   } catch {
     throw new CaBundleError('awsGuided.ca.failed.network', { region: options.region });
   }
+  if (options.signal?.aborted)
+    throw new CaBundleError('awsGuided.ca.failed.network', { region: options.region });
   if (result.status >= 300 && result.status < 400)
     throw new CaBundleError('awsGuided.ca.failed.redirect');
   if (result.status !== 200)

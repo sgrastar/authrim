@@ -6,7 +6,7 @@
  *   certificates  (bootstrap) both certificates ISSUED; manual mode waits here for the owner
  *   ... executor runtime-bind → complete ...
  *   console-bind     (bootstrap) deploy/admin-console-roles.yaml: the console service role
- *   console-package  (local)     the console package (package-admin-console.mjs), pinned
+ *   console-package  (local)     the private copy packaged by `configure` matches the plan's pins
  *   console-upload   (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
  *   console          (operator)  deploy/admin-console-workload.yaml through the console service role
  *   console-static   (operator)  the hashed static files into the stack's static bucket
@@ -23,9 +23,16 @@
  * (change sets, no replacement or removal, the expected stack id, the plan's template digest),
  * uploads content-addressed, records CREATE-only.
  *
- * The origin-verify secret never passes through this tool: the console stack gets the input
- * secret's ARN and version, and CloudFormation resolves the value itself (a dynamic reference in
- * the template, readable by the console service role only, pinned to that version).
+ * The console package: `configure` packages it before any AWS write and pins its digests in the
+ * config (so in the plan); the ZIP and the static files deployed are private copies in the
+ * `.assets` directory, checked against those pins by every stage that reads them, on every run.
+ * A rebuild of the console after planning therefore cannot change what is deployed; a copy that
+ * differs is refused as `aws_setup_guided_console_package_changed`.
+ *
+ * The origin-verify value never passes through this tool here: the console stack gets the
+ * console's own origin-verify secret's ARN and version (never the job input secret), and
+ * CloudFormation resolves the value itself (a dynamic reference in the template, readable by the
+ * console service role only, that secret and version only).
  */
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -161,6 +168,17 @@ export async function packageGuidedConsole({ root, directory }) {
   };
   if (!(await exists(join(root, 'packages/ar-admin-console/build-node/index.js'))))
     fail('console_build_missing');
+  try {
+    // The console's start entry (dist/admin-console-start.mjs) comes from this package's build.
+    await execute(process.execPath, [join(root, 'packages/ar-runtime-aws/scripts/build.mjs')], {
+      cwd: root,
+      shell: false,
+      timeout: 180_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+  } catch {
+    fail('console_start_build_failed');
+  }
   if (!(await exists(join(root, 'packages/ar-runtime-aws/dist/admin-console-start.mjs'))))
     fail('console_start_missing');
   try {
@@ -188,14 +206,14 @@ export async function packageGuidedConsole({ root, directory }) {
   if (sha256 !== receipt.sha256) fail('console_package_invalid');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   // Private copies (0600), as every file of the environment directory.
-  const zipPath = join(directory, `admin-console-${sha256}.zip`);
+  const zipPath = consolePackagePaths(directory, { sha256 }).zip;
   await copyFile(join(dist, receipt.file), zipPath);
   await chmod(zipPath, 0o600);
   const source = join(dist, receipt.static.directory);
   const { filesSha256, files } = await staticDigest(source);
   if (filesSha256 !== receipt.static.filesSha256 || files.length !== receipt.static.fileCount)
     fail('console_package_invalid');
-  const staticPath = join(directory, `admin-console-static-${filesSha256}`);
+  const staticPath = consolePackagePaths(directory, { staticFilesSha256: filesSha256 }).static;
   for (const file of files) {
     await mkdir(dirname(join(staticPath, file.name)), { recursive: true, mode: 0o700 });
     await copyFile(join(source, file.name), join(staticPath, file.name));
@@ -204,6 +222,58 @@ export async function packageGuidedConsole({ root, directory }) {
   return {
     zip: { path: zipPath, sha256, size: zip.length },
     static: { path: staticPath, filesSha256, fileCount: files.length },
+  };
+}
+
+/** Where `configure` keeps the private copies, named by their digests. */
+export function consolePackagePaths(directory, pin) {
+  return {
+    zip: join(directory, `admin-console-${pin.sha256}.zip`),
+    static: join(directory, `admin-console-static-${pin.staticFilesSha256}`),
+  };
+}
+
+/** The plan's pins of a packageGuidedConsole result (no local paths). */
+export function consolePackagePins(receipt) {
+  return {
+    sha256: receipt.zip.sha256,
+    size: receipt.zip.size,
+    staticFilesSha256: receipt.static.filesSha256,
+    staticFileCount: receipt.static.fileCount,
+  };
+}
+
+/**
+ * The private copies checked against the plan's pins: the ZIP's bytes and every static file.
+ * Returns `{ zip, static }` as the later stages use them; refuses a copy that differs.
+ */
+export async function verifyConsolePackage(directory, pin) {
+  const paths = consolePackagePaths(directory, pin);
+  let zip;
+  let files;
+  try {
+    zip = await readSetupFile(paths.zip, { maxBytes: 64 * 1024 * 1024 });
+    files = await staticDigest(paths.static);
+  } catch (error) {
+    if (error instanceof AwsSetupError && error.code === 'aws_setup_guided_console_static_invalid')
+      throw error;
+    fail('console_package_changed');
+  }
+  if (
+    setupDigest(zip) !== pin.sha256 ||
+    zip.length !== pin.size ||
+    files.filesSha256 !== pin.staticFilesSha256 ||
+    files.files.length !== pin.staticFileCount
+  )
+    fail('console_package_changed');
+  return {
+    zip: { path: paths.zip, sha256: pin.sha256, size: pin.size },
+    static: {
+      path: paths.static,
+      filesSha256: pin.staticFilesSha256,
+      fileCount: pin.staticFileCount,
+    },
+    files: files.files,
   };
 }
 
@@ -332,7 +402,11 @@ async function runStage(stage, context) {
       CERTIFICATES.map((which) => [which, certificates[which].status])
     );
     if (Object.values(statuses).every((status) => status === 'ISSUED')) return { statuses };
-    if (Object.values(statuses).some((status) => status !== 'PENDING_VALIDATION'))
+    // One issued and the other still validating is a normal wait (ACM validates each Region on
+    // its own); only a state that will never become ISSUED stops the run.
+    if (
+      Object.values(statuses).some((status) => !['ISSUED', 'PENDING_VALIDATION'].includes(status))
+    )
       fail('domain_certificate_not_issuable');
     return { status: 'inProgress' };
   }
@@ -346,18 +420,19 @@ async function runStage(stage, context) {
         AssetPrefix: config.assets.prefix,
         WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
         ConsoleCertificateArn: consoleConfig.certificateArn,
-        OriginVerifySecretArn: config.freshEnvironment.inputSecretArn,
-        OriginVerifySecretVersionId: config.freshEnvironment.inputSecretVersionId,
+        OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
       },
       await session.bootstrap()
     );
-  if (stage === 'console-package')
-    return {
-      receipt: await (dependencies.packageConsole ?? packageGuidedConsole)({ root, directory }),
-    };
+  // Every stage that reads the package checks the private copy against the plan first.
+  const pinned = () => verifyConsolePackage(directory, consoleConfig.package);
+  if (stage === 'console-package') {
+    const { zip, static: files } = await pinned();
+    return { receipt: { zip, static: files } };
+  }
   if (stage === 'console-upload') {
+    const { zip } = await pinned();
     const aws = await session.operator();
-    const zip = state.stages['console-package'].receipt.zip;
     const versioning = await aws('s3api', 'get-bucket-versioning', {
       Bucket: foundation('AssetsBucketName'),
       ExpectedBucketOwner: config.target.accountId,
@@ -376,7 +451,10 @@ async function runStage(stage, context) {
     };
   }
   if (stage === 'console') {
+    await pinned();
     const artifact = state.stages['console-upload'].receipt;
+    if (artifact.sha256 !== undefined && artifact.sha256 !== consoleConfig.package.sha256)
+      fail('console_package_changed');
     const bind = state.stages['console-bind'];
     return stack(
       CONSOLE_STACK,
@@ -394,16 +472,16 @@ async function runStage(stage, context) {
         PermissionsBoundaryArn: output(bind, 'ConsolePermissionsBoundaryArn'),
         ConsoleCertificateArn: consoleConfig.certificateArn,
         AdminApiDomainName: output(phaseOne.stages.workload, 'RegionalDomainName'),
-        AdminApiOriginVerifySecretArn: config.freshEnvironment.inputSecretArn,
-        AdminApiOriginVerifySecretVersionId: config.freshEnvironment.inputSecretVersionId,
+        AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
+        AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
       },
       await session.operator(),
       output(bind, 'ConsoleCfnServiceRoleArn')
     );
   }
   if (stage === 'console-static') {
+    const { static: pin, files } = await pinned();
     const aws = await session.operator();
-    const pin = state.stages['console-package'].receipt.static;
     const bucket = output(state.stages.console, 'StaticBucketName');
     if (
       !bucket.startsWith(`${config.stacks[CONSOLE_STACK].name}-staticbucket-`) ||
@@ -413,9 +491,7 @@ async function runStage(stage, context) {
     // Uploaded at the bucket root: the stack is deployed with the default (empty) prefix.
     if ((state.stages.console.outputs?.StaticAssetsPrefix ?? '') !== '')
       fail('console_output_invalid');
-    const { filesSha256, files } = await staticDigest(pin.path);
-    if (filesSha256 !== pin.filesSha256 || files.length !== pin.fileCount)
-      fail('console_static_mismatch');
+    const filesSha256 = pin.filesSha256;
     for (const file of files)
       await putStaticFile({
         aws,

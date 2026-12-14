@@ -5,7 +5,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { confirm, input, password, select } from '@inquirer/prompts';
 import ora from '../timed-ora.js';
-import { openExternalHttpsUrl } from '../../core/open-external-url.js';
 
 export interface GuidedSpinner {
   text: string;
@@ -54,7 +53,6 @@ export interface GuidedIo {
   prompts: GuidedPrompts;
   /** Runs one build step in the source root with its output hidden. */
   build(step: GuidedBuildStep, root: string, signal?: AbortSignal): Promise<GuidedBuildResult>;
-  openUrl(url: string): Promise<boolean>;
   /** Writes the (public) answers object to a private temporary file for `configure`. */
   writeAnswers(answers: unknown): Promise<GuidedAnswersFile>;
   /** A public file the engine saved for this environment (answers or config), if it exists. */
@@ -114,7 +112,6 @@ export function createGuidedIo(): GuidedIo {
           resolveBuild({ ok: code === 0, output });
         });
       }),
-    openUrl: (url) => openExternalHttpsUrl(url),
     async writeAnswers(answers) {
       const directory = await mkdtemp(join(tmpdir(), 'authrim-aws-answers-'));
       const path = join(directory, 'answers.json');
