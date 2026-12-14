@@ -370,7 +370,8 @@ import {
 import { saveUiEnv, buildInitialUiEnvConfig, mergeAndSaveUiEnv } from '../core/ui-env.js';
 import { validateSetupDomainInputs } from './domain-form-state.js';
 import { runReleaseUpdateCli } from './release-update-runner.js';
-import { createAwsSetupApi } from './aws-api.js';
+import { createAwsGuidedApi } from './aws-guided-api.js';
+import { AwsGuidedWebRunner } from './aws-guided-runner.js';
 import { getMissingRequiredDeploySecrets } from '../core/secrets.js';
 import {
   buildCloudflareBootstrapTokenEndDate,
@@ -470,6 +471,14 @@ export function generateSessionToken(): string {
  */
 export function getSessionToken(): string {
   return sessionToken;
+}
+
+let awsGuidedRunner: AwsGuidedWebRunner | undefined;
+
+/** The one AWS setup job slot of this server process (the shutdown path interrupts it). */
+export function getAwsGuidedRunner(): AwsGuidedWebRunner {
+  awsGuidedRunner ??= new AwsGuidedWebRunner({ root: process.cwd() });
+  return awsGuidedRunner;
 }
 
 /**
@@ -1826,8 +1835,11 @@ export function createApiRoutes(): Hono {
   api.use('/r2/*', validateSession);
   api.use('/log-archive/*', validateSession);
 
-  // AWS operations have their own token and same-loopback-origin checks, including status reads.
-  api.route('/aws', createAwsSetupApi({ getToken: getSessionToken, rootDir: process.cwd() }));
+  // AWS setup has its own token and same-loopback-origin checks, including status reads.
+  api.route(
+    '/aws',
+    createAwsGuidedApi({ getToken: getSessionToken, runner: getAwsGuidedRunner() })
+  );
 
   // ==========================================================================
   // Cloudflare Zone Check

@@ -1,5 +1,6 @@
 /**
- * Texts of the guided AWS setup (`aws init`). English is the source; Japanese is written out.
+ * Texts of the guided AWS setup (`aws init` and the web wizard's AWS path, `awsWeb.*`). English is
+ * the source; Japanese is written out.
  * The other locales spread the English texts (see the note in each locale file) until translated.
  */
 
@@ -183,6 +184,12 @@ export const awsGuidedEn = {
   'awsGuided.blocked.cli': 'The AWS CLI was not found. Install it, then run the same command.',
   'awsGuided.blocked.answers':
     'This environment name was set up with other answers. Use the same answers, or choose a new name.',
+  'awsGuided.blocked.principalUnsupported':
+    'This AWS profile is signed in as the account root user or as a federated user, which the setup cannot use. Use a profile of an IAM user or an IAM role.',
+  'awsGuided.blocked.principalChanged':
+    'The AWS profile now signs in as a different IAM user or role from the one in the summary. Nothing was created. Check the profile, then start again and confirm the new summary.',
+  'awsGuided.blocked.accountChanged':
+    'The AWS profile now signs in to a different account from the one in the summary. Nothing was created. Check the profile, then start again and confirm the new summary.',
   'awsGuided.blocked.locked':
     'Another setup run is using this environment. Wait for it to end, then run the same command.',
   'awsGuided.blocked.staleLock':
@@ -223,6 +230,128 @@ export const awsGuidedEn = {
   'awsGuided.phase.console-static': 'Publishing the console files',
   'awsGuided.phase.console-dns': 'Setting up the console DNS',
   'awsGuided.phase.console-ready': 'Waiting for the console to answer',
+
+  'awsWeb.platformDescription': 'Build a new Authrim environment in your AWS account.',
+  'awsWeb.stepKicker': 'AWS setup — Step',
+  'awsWeb.step.1.label': 'Prepare',
+  'awsWeb.step.1.title': 'Prepare AWS',
+  'awsWeb.step.1.aside':
+    'Check the AWS CLI profile that builds the environment. Nothing is created in this step.',
+  'awsWeb.step.2.label': 'Start',
+  'awsWeb.step.2.title': 'New or saved environment',
+  'awsWeb.step.2.aside':
+    'Build a new environment, or continue one whose setup stopped partway on this computer.',
+  'awsWeb.step.3.label': 'Basic',
+  'awsWeb.step.3.title': 'Environment name and Region',
+  'awsWeb.step.3.aside':
+    'The environment name starts the name of every AWS resource of this environment. It cannot be changed later.',
+  'awsWeb.step.4.label': 'Domain',
+  'awsWeb.step.4.title': 'Console host name',
+  'awsWeb.step.4.aside':
+    'The administrator console is served at this host name. With its Route 53 zone in this account, certificates and DNS records are created automatically.',
+  'awsWeb.step.5.label': 'Database',
+  'awsWeb.step.5.title': 'Database engine',
+  'awsWeb.step.5.aside': 'Choose the PostgreSQL engine the environment runs on.',
+  'awsWeb.step.6.label': 'Administrator',
+  'awsWeb.step.6.title': 'First administrator',
+  'awsWeb.step.6.aside':
+    'After the build, a one-time link is shown here. This person opens it and registers a passkey.',
+  'awsWeb.step.7.label': 'Review',
+  'awsWeb.step.7.title': 'Review and build',
+  'awsWeb.step.7.aside': 'Nothing is created in AWS before you confirm on this page.',
+  'awsWeb.step.8.label': 'Build',
+  'awsWeb.step.8.title': 'Creating the AWS resources',
+  'awsWeb.step.8.aside':
+    'This takes a while. Closing this tab does not stop it; open the setup page again to follow it.',
+  'awsWeb.step.9.label': 'Complete',
+  'awsWeb.step.9.title': 'First administrator and finish',
+  'awsWeb.step.9.aside':
+    'Issue the one-time link, register the passkey, and the setup enables administrator access.',
+
+  'awsWeb.prereq.profileHelp':
+    'A profile that is already signed in on this computer. Passwords, access keys and MFA codes are never entered on this page.',
+  'awsWeb.prereq.check': 'Check the profile',
+  'awsWeb.signIn.title': 'Sign in to AWS in your terminal',
+  'awsWeb.signIn.body':
+    'AWS needs a new sign-in for this profile. Run this command in your terminal, then choose Try again. Nothing is typed into this page.',
+  'awsWeb.start.newTitle': 'New environment',
+  'awsWeb.start.newDesc': 'Build a new Authrim environment in this AWS account.',
+  'awsWeb.start.resumeTitle': 'Saved environment',
+  'awsWeb.start.resumeDesc':
+    'Continue an environment whose setup stopped partway, from the progress saved on this computer.',
+  'awsWeb.start.read': 'Read its progress',
+  'awsWeb.start.notFound': 'No saved progress was found for "{{name}}" on this computer.',
+  'awsWeb.basic.exists':
+    'Environment "{{name}}" already has saved progress. Continue it from the start screen, or choose another name.',
+  'awsWeb.start.differs':
+    'Environment "{{name}}" was already set up with settings other than the ones in this summary. Nothing was changed. Open it from "Saved environment" on the start screen to see its saved settings and continue it, or choose another name.',
+  'awsWeb.review.inputsLost':
+    'This page no longer knows the answers for the new environment. Enter them again, then review and confirm.',
+  'awsWeb.prereq.profile': 'AWS CLI profile used for the build',
+  'awsWeb.blocked.generic': 'The setup stopped.',
+  'awsWeb.domain.check': 'Look for the Route 53 zone',
+  'awsWeb.domain.checkFirst': 'Look for the Route 53 zone of this host name first.',
+  'awsWeb.email.help':
+    'The address of the administrator account. The setup does not send any e-mail: the link is shown on this page.',
+  'awsWeb.review.loading': 'Preparing the summary (the RDS CA bundle is downloaded once)...',
+  'awsWeb.review.confirm': 'Create these resources',
+  'awsWeb.review.confirmRequired':
+    'Review what will be created and confirm it before the build continues.',
+  'awsWeb.phase.ca': 'Checking the RDS CA bundle...',
+  'awsWeb.phase.awaitingAdmin': 'The AWS resources and the console are ready.',
+  'awsWeb.stop': 'Stop',
+  'awsWeb.stopping':
+    'Stopping. The request to AWS that is in progress is allowed to finish. Choose Stop again only if it must end now: AWS may then be left in the middle of a change.',
+  'awsWeb.stopped': 'Stopped. Choose Try again to continue where it stopped.',
+  'awsWeb.code': 'Code: {{code}}',
+  'awsWeb.next': 'Continue',
+  'awsWeb.admin.issue': 'Issue the setup link',
+  'awsWeb.admin.linkLabel': 'Setup link',
+  'awsWeb.error.request':
+    'The request did not complete. Check that the setup server is still running, then try again.',
+  'awsWeb.error.running':
+    'Another AWS setup step is running in this setup server. Wait for it to end.',
+  'awsWeb.error.input': 'Check the highlighted value.',
+  'awsWeb.review.required':
+    'The details changed after the review. Check the summary again, then confirm.',
+  'awsWeb.error.shuttingDown': 'The setup server is stopping. Start it again to continue.',
+  'awsWeb.failed.buildRuntime':
+    'The build of the packages the setup needs failed. Run "pnpm -w exec turbo run build --filter=@authrim/ar-runtime-aws^..." in a terminal to see why, then choose Try again.',
+  'awsWeb.failed.buildConsole':
+    'The console build failed. Run "pnpm --filter @authrim/ar-admin-console run build:node" in a terminal to see why, then choose Try again.',
+  'awsWeb.failed.generic': 'The setup stopped unexpectedly. Choose Try again to continue.',
+  'awsWeb.ca.failed.network':
+    'The RDS CA bundle for {{region}} could not be downloaded. Check the network and the Region, then try again.',
+  'awsWeb.ca.failed.redirect':
+    'The download of the RDS CA bundle was redirected, which is refused.',
+  'awsWeb.ca.failed.status': 'AWS answered {{status}} for the RDS CA bundle. Check the Region.',
+  'awsWeb.ca.failed.size': 'The downloaded CA bundle is larger than 1 MiB and was refused.',
+  'awsWeb.ca.failed.format':
+    'The downloaded file is not a set of PEM certificates and was refused.',
+  'awsWeb.ca.failed.existing':
+    'The saved file {{path}} is not a set of PEM certificates. Remove it to download the bundle again.',
+  'awsWeb.blocked.login':
+    'The AWS CLI is not signed in or the session expired. Sign in again in your terminal, then choose Try again.',
+  'awsWeb.blocked.timeout':
+    'The setup waited too long for AWS (two hours). Check the AWS console, then choose Try again.',
+  'awsWeb.blocked.consoleBuild':
+    'The console is not built. Run "pnpm --filter @authrim/ar-admin-console run build:node" in a terminal, then choose Try again.',
+  'awsWeb.blocked.dnsConflict':
+    'A DNS record with a different value already exists for the console host. Remove or fix it, then choose Try again.',
+  'awsWeb.blocked.cli': 'The AWS CLI was not found. Install it, then choose Try again.',
+  'awsWeb.blocked.locked':
+    'Another setup run is using this environment. Wait for it to end, then choose Try again.',
+  'awsWeb.blocked.staleLock':
+    'An earlier setup run ended without releasing its lock, and a request to AWS may still have been in progress. Check the stacks in the AWS console before trying again.',
+  'awsWeb.blocked.cliHistory':
+    'The AWS CLI profile records command history (cli_history = enabled), which would save secrets on this computer. Turn it off for this profile ("aws configure set cli_history disabled --profile <name>"), then choose Try again.',
+  'awsWeb.blocked.interrupted': 'Stopped. Choose Try again to continue.',
+  'awsWeb.blocked.zoneAmbiguous':
+    'More than one public Route 53 zone matches the console host, so the right one cannot be chosen safely. Remove the duplicate zone, then choose Try again.',
+  'awsWeb.blocked.processFailed':
+    'The setup engine could not run. Check Node.js and the source folder.',
+  'awsWeb.blocked.sourceMissing':
+    'The setup engine was not found. Start the setup from the Authrim repository root.',
 
   'menu.aws': 'AWS setup',
   'menu.awsDesc': 'Guided setup of Authrim on AWS',
@@ -411,6 +540,12 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.blocked.cli': 'AWS CLIが見つかりません。入れてから、同じコマンドを実行してください。',
   'awsGuided.blocked.answers':
     'この環境名は、別の答えで設定済みです。前と同じ答えにするか、新しい名前にしてください。',
+  'awsGuided.blocked.principalUnsupported':
+    'このAWSプロファイルは、アカウントのルートユーザーかフェデレーションユーザーとしてサインインしています。これはセットアップに使えません。IAMユーザーかIAMロールのプロファイルを使ってください。',
+  'awsGuided.blocked.principalChanged':
+    'AWSプロファイルのサインイン先が、確認したIAMユーザーやロールとは別のものに変わっています。何も作成していません。プロファイルを確かめてから、もう一度始めて新しい内容を確認してください。',
+  'awsGuided.blocked.accountChanged':
+    'AWSプロファイルのサインイン先が、確認したアカウントと別のアカウントに変わっています。何も作成していません。プロファイルを確かめてから、もう一度始めて新しい内容を確認してください。',
   'awsGuided.blocked.locked':
     '別のセットアップがこの環境を使っています。終わるのを待ってから、同じコマンドを実行してください。',
   'awsGuided.blocked.staleLock':
@@ -451,6 +586,130 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.phase.console-static': 'コンソールのファイルを公開中',
   'awsGuided.phase.console-dns': 'コンソールのDNSを設定中',
   'awsGuided.phase.console-ready': 'コンソールの応答を待機中',
+
+  'awsWeb.platformDescription': 'AWSアカウントに、新しいAuthrim環境を作ります。',
+  'awsWeb.stepKicker': 'AWSセットアップ — ステップ',
+  'awsWeb.step.1.label': '準備',
+  'awsWeb.step.1.title': 'AWSの準備',
+  'awsWeb.step.1.aside':
+    '環境を作るのに使うAWS CLIのプロファイルを確認します。この手順では何も作りません。',
+  'awsWeb.step.2.label': '開始',
+  'awsWeb.step.2.title': '新しい環境か、途中の環境か',
+  'awsWeb.step.2.aside':
+    '新しい環境を作るか、このコンピューターで途中まで進んだ環境の続きをするかを選びます。',
+  'awsWeb.step.3.label': '基本設定',
+  'awsWeb.step.3.title': '環境名とリージョン',
+  'awsWeb.step.3.aside':
+    '環境名は、この環境で作るAWSのリソース名の先頭に付きます。あとから変えられません。',
+  'awsWeb.step.4.label': 'ドメイン',
+  'awsWeb.step.4.title': 'コンソールのホスト名',
+  'awsWeb.step.4.aside':
+    '管理コンソールはこのホスト名で公開します。このアカウントにRoute 53のゾーンがあれば、証明書とDNSレコードは自動で作ります。',
+  'awsWeb.step.5.label': 'DB',
+  'awsWeb.step.5.title': 'データベースの種類',
+  'awsWeb.step.5.aside': '環境で使うPostgreSQLの種類を選びます。',
+  'awsWeb.step.6.label': '管理者',
+  'awsWeb.step.6.title': '最初の管理者',
+  'awsWeb.step.6.aside':
+    '構築が終わると、一度だけ使えるリンクをこの画面に表示します。この人がリンクを開き、パスキーを登録します。',
+  'awsWeb.step.7.label': '確認',
+  'awsWeb.step.7.title': '内容の確認と構築',
+  'awsWeb.step.7.aside': 'この画面で確定するまで、AWSには何も作りません。',
+  'awsWeb.step.8.label': '構築',
+  'awsWeb.step.8.title': 'AWSのリソースを作成中',
+  'awsWeb.step.8.aside':
+    '時間がかかります。このタブを閉じても止まりません。セットアップの画面を開き直すと、続きを確認できます。',
+  'awsWeb.step.9.label': '完了',
+  'awsWeb.step.9.title': '最初の管理者と仕上げ',
+  'awsWeb.step.9.aside':
+    '一度だけ使えるリンクを発行してパスキーを登録すると、セットアップが管理者の操作を有効にします。',
+
+  'awsWeb.prereq.profileHelp':
+    'このコンピューターでログイン済みのプロファイルを使います。パスワード・アクセスキー・MFAコードをこの画面に入力することはありません。',
+  'awsWeb.prereq.check': 'プロファイルを確認する',
+  'awsWeb.signIn.title': 'ターミナルでAWSにログインしてください',
+  'awsWeb.signIn.body':
+    'このプロファイルで、AWSへのログインをやり直す必要があります。ターミナルで次のコマンドを実行してから「もう一度試す」を選んでください。この画面には何も入力しません。',
+  'awsWeb.start.newTitle': '新しい環境',
+  'awsWeb.start.newDesc': 'このAWSアカウントに、新しいAuthrim環境を作ります。',
+  'awsWeb.start.resumeTitle': '途中の環境',
+  'awsWeb.start.resumeDesc':
+    'セットアップが途中で止まった環境の続きを、このコンピューターに保存された記録から進めます。',
+  'awsWeb.start.read': '記録を読み込む',
+  'awsWeb.start.notFound': '「{{name}}」の記録は、このコンピューターに見つかりません。',
+  'awsWeb.basic.exists':
+    '環境「{{name}}」には、途中までの記録があります。開始の画面から続きを進めるか、別の名前にしてください。',
+  'awsWeb.start.differs':
+    '環境「{{name}}」は、この確認内容とは別の設定ですでに作られています。何も変更していません。開始の画面の「途中の環境」から開くと、保存されている設定を確かめて続きを進められます。別の名前にすることもできます。',
+  'awsWeb.review.inputsLost':
+    'このページでは新しい環境の入力内容が分からなくなりました。もう一度入力してから、内容を確認して確定してください。',
+  'awsWeb.prereq.profile': '構築に使うAWS CLIのプロファイル',
+  'awsWeb.blocked.generic': 'セットアップが止まりました。',
+  'awsWeb.domain.check': 'Route 53のゾーンを探す',
+  'awsWeb.domain.checkFirst': '先に、このホスト名のRoute 53のゾーンを探してください。',
+  'awsWeb.email.help':
+    '管理者アカウントのメールアドレスです。セットアップがメールを送ることはなく、リンクはこの画面に表示します。',
+  'awsWeb.review.loading': '内容をまとめています（RDS CA証明書を一度だけダウンロードします）...',
+  'awsWeb.review.confirm': 'これらを作る',
+  'awsWeb.review.confirmRequired': '作るものを確認して確定してから、構築を続けてください。',
+  'awsWeb.phase.ca': 'RDS CA証明書を確認しています...',
+  'awsWeb.phase.awaitingAdmin': 'AWSのリソースとコンソールができました。',
+  'awsWeb.stop': '止める',
+  'awsWeb.stopping':
+    '止めています。AWSへの要求で処理中のものは、終わるまで待ちます。すぐに終わらせる必要があるときだけ、もう一度「止める」を選んでください。その場合、AWSの変更が途中のまま残ることがあります。',
+  'awsWeb.stopped': '止まりました。「もう一度試す」を選ぶと、止まったところから続けます。',
+  'awsWeb.code': 'コード: {{code}}',
+  'awsWeb.next': '次へ',
+  'awsWeb.admin.issue': 'セットアップ用リンクを発行する',
+  'awsWeb.admin.linkLabel': 'セットアップ用リンク',
+  'awsWeb.error.request':
+    '要求が完了しませんでした。セットアップのサーバーが動いているかを確かめてから、もう一度試してください。',
+  'awsWeb.error.running':
+    'このセットアップのサーバーで、別のAWSセットアップの処理が動いています。終わるまで待ってください。',
+  'awsWeb.error.input': '印の付いた値を確かめてください。',
+  'awsWeb.review.required':
+    '確認のあとで内容が変わりました。もう一度内容を確かめてから確定してください。',
+  'awsWeb.error.shuttingDown':
+    'セットアップのサーバーが停止中です。起動し直してから続けてください。',
+  'awsWeb.failed.buildRuntime':
+    'セットアップに必要なパッケージのビルドに失敗しました。ターミナルで「pnpm -w exec turbo run build --filter=@authrim/ar-runtime-aws^...」を実行して原因を確かめてから、「もう一度試す」を選んでください。',
+  'awsWeb.failed.buildConsole':
+    'コンソールのビルドに失敗しました。ターミナルで「pnpm --filter @authrim/ar-admin-console run build:node」を実行して原因を確かめてから、「もう一度試す」を選んでください。',
+  'awsWeb.failed.generic':
+    'セットアップが思わぬところで止まりました。「もう一度試す」を選ぶと続けます。',
+  'awsWeb.ca.failed.network':
+    '{{region}} のRDS CA証明書をダウンロードできませんでした。ネットワークとリージョンを確かめてから、もう一度試してください。',
+  'awsWeb.ca.failed.redirect':
+    'RDS CA証明書のダウンロードが別の場所へ転送されたため、受け付けませんでした。',
+  'awsWeb.ca.failed.status':
+    'RDS CA証明書の取得で、AWSが {{status}} を返しました。リージョンを確かめてください。',
+  'awsWeb.ca.failed.size': 'ダウンロードしたCA証明書が1 MiBを超えるため、受け付けませんでした。',
+  'awsWeb.ca.failed.format':
+    'ダウンロードしたファイルがPEM形式の証明書ではないため、受け付けませんでした。',
+  'awsWeb.ca.failed.existing':
+    '保存済みのファイル {{path}} がPEM形式の証明書ではありません。消すと、もう一度ダウンロードします。',
+  'awsWeb.blocked.login':
+    'AWS CLIにログインしていないか、期限が切れました。ターミナルでログインし直してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.timeout':
+    'AWSの処理を待つ時間（2時間）を超えました。AWSの画面で状況を確かめてから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.consoleBuild':
+    'コンソールがビルドされていません。ターミナルで「pnpm --filter @authrim/ar-admin-console run build:node」を実行してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.dnsConflict':
+    'コンソールのホスト名に、値の違うDNSレコードがすでにあります。消すか直してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.cli': 'AWS CLIが見つかりません。入れてから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.locked':
+    '別のセットアップがこの環境を使っています。終わるのを待ってから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.staleLock':
+    '前回のセットアップがロックを残したまま終わりました。AWSへの要求が途中だった可能性があります。AWSのコンソールでスタックの状態を確かめてから、もう一度試してください。',
+  'awsWeb.blocked.cliHistory':
+    'AWS CLIのプロファイルでコマンド履歴の記録が有効です(cli_history = enabled)。このままでは秘密の値がこのコンピューターに保存されます。このプロファイルで無効にしてから(「aws configure set cli_history disabled --profile <名前>」)、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.interrupted': '中断しました。「もう一度試す」を選ぶと続けます。',
+  'awsWeb.blocked.zoneAmbiguous':
+    'コンソールのホスト名に合うRoute 53の公開ゾーンが複数あり、安全に選べません。重複したゾーンを消してから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.processFailed':
+    'セットアップの処理を実行できませんでした。Node.jsとソースの場所を確かめてください。',
+  'awsWeb.blocked.sourceMissing':
+    'セットアップの処理が見つかりません。Authrimのリポジトリ直下からセットアップを始めてください。',
 
   'menu.aws': 'AWSのセットアップ',
   'menu.awsDesc': 'AWSにAuthrimを作る案内つきのセットアップ',
