@@ -536,7 +536,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       throw new AwsSetupError('aws_setup_plan_inputs_changed');
   }
   const dependencies = (home, progress = []) => ({
-    createAws: (target) => createAwsSetupCli(target, { runProcess }),
+    createAws: (target, options = {}) => createAwsSetupCli(target, { ...options, runProcess }),
     runProcess,
     createPlan,
     verifyPlan,

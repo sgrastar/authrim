@@ -437,6 +437,14 @@ function sessionCredentials(value) {
  * The identity is either a named AWS CLI `profile` or, for the guided path's operator, in-memory
  * temporary `credentials` (an async function returning `sts assume-role` credentials), handed to
  * the CLI process as environment variables only, never as arguments or files.
+ *
+ * Two options are for the guided engine's interruptible transport only
+ * (setup-guided-interrupt.mjs); every other caller keeps the defaults:
+ * - `beforeSend()` runs at the last point before the CLI process is spawned, after every await
+ *   (history check, operator credentials); if it throws, nothing was sent (`notSent`).
+ * - `processGroup: true` starts the CLI in its own process group, so a terminal Ctrl+C does not
+ *   kill a request in flight. Only a caller that waits for that request on a signal may set it:
+ *   without it the child shares the terminal's process group and is stopped with its parent.
  */
 export function createAwsSetupCli({ region, profile, credentials, scope }, dependencies = {}) {
   if (
@@ -452,6 +460,8 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
   )
     throw new AwsSetupError('aws_setup_cli_target_invalid');
   const run = dependencies.runProcess ?? runProcess;
+  const beforeSend = dependencies.beforeSend ?? (() => undefined);
+  const processGroup = dependencies.processGroup === true;
   // Profile mode: the CLI's history setting is read once, locally, before the first secret-bearing
   // operation. The CLI offers no per-invocation switch or environment variable to turn history
   // off, and replacing the config file would break SSO and role profiles; so it is refused.
@@ -554,6 +564,8 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       env.AWS_SECRET_ACCESS_KEY = session.SecretAccessKey;
       env.AWS_SESSION_TOKEN = session.SessionToken;
     }
+    // Last point before the spawn: a signal that arrived during the awaits above stops it here.
+    beforeSend();
     sending();
     const result = await run('aws', args, {
       shell: false,
@@ -561,9 +573,10 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       timeout: operation === 'lambda/invoke' ? 930_000 : 45_000,
       maxBuffer: 4 * 1024 * 1024,
       env,
-      // Its own process group: a Ctrl+C in the terminal reaches the engine, which lets this
-      // request finish instead of having it killed midway (setup-guided-interrupt.mjs).
-      detached: true,
+      // Only for the guided engine, which waits for this request on Ctrl+C instead of having it
+      // killed midway (setup-guided-interrupt.mjs). Every other caller keeps the child in the
+      // terminal's process group, so a Ctrl+C there stops the aws process with its parent.
+      ...(processGroup ? { detached: true } : {}),
       ...(files.secretValue !== undefined ? { input: files.secretValue } : {}),
     });
     if (result.exitCode !== 0) throw failure(result, operation);

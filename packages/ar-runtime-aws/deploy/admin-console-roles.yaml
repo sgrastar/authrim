@@ -71,6 +71,21 @@ Resources:
   ConsoleCfnServiceRole:
     Type: AWS::IAM::Role
     Metadata:
+      cfn-lint:
+        config:
+          ignore_checks:
+            # CreateStage enforces this exact permission despite its omission from the IAM catalog.
+            - W3037
+      authrim:StageTaggingPermissionException:
+        evidence:
+          - Live AWS::ApiGatewayV2::Stage handlers.create.permissions includes apigateway:TagResource.
+          - >-
+            CreateStage denies TagResource on the stage collection even with all scoped POST/PUT
+            tag variants (recorded by saml-browser-access.yaml on real AWS).
+        constraint: >-
+          Literal action on API stage collections only. The API id exists only once this stack
+          creates it, so it cannot be bound here; creating a stage also needs POST on the API,
+          which is bound by the stack tag.
       com.aws.cloudformation.Context:
         why: Builds the console stack (HTTP API, function, static bucket, distribution).
         must:
@@ -145,7 +160,7 @@ Resources:
                 Action:
                   [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy,
                    logs:DescribeLogStreams, logs:TagResource, logs:UntagResource,
-                   logs:ListTagsForResource]
+                   logs:ListTagsForResource, logs:GetDataProtectionPolicy]
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}'
                   - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*'
@@ -178,6 +193,18 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+                    apigateway:Request/ApiName: !Ref ConsoleStackName
+              - Sid: TagConsoleHttpApiOnCreation
+                Effect: Allow
+                Action: apigateway:POST
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/arn%3A${AWS::Partition}%3Aapigateway%3A${AWS::Region}%3A%3A%2Fv2%2Fapis%2F*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+              - Sid: TagConsoleStageOnCreation
+                Effect: Allow
+                Action: apigateway:TagResource
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages'
               - Sid: ManageOnlyConsoleTaggedHttpApi
                 Effect: Allow
                 # prettier-ignore
@@ -191,7 +218,11 @@ Resources:
                     aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
               - Sid: CreateConsoleDistribution
                 Effect: Allow
-                Action: [cloudfront:CreateDistribution, cloudfront:CreateDistributionWithTags]
+                # A new distribution has no tags yet: TagResource must match the request's tags.
+                # prettier-ignore
+                Action:
+                  [cloudfront:CreateDistribution, cloudfront:CreateDistributionWithTags,
+                   cloudfront:TagResource]
                 Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
                 Condition:
                   StringEquals:
@@ -201,8 +232,9 @@ Resources:
                 # prettier-ignore
                 Action:
                   [cloudfront:GetDistribution, cloudfront:GetDistributionConfig,
-                   cloudfront:UpdateDistribution, cloudfront:TagResource,
-                   cloudfront:UntagResource, cloudfront:ListTagsForResource]
+                   cloudfront:UpdateDistribution, cloudfront:DeleteDistribution,
+                   cloudfront:TagResource, cloudfront:UntagResource,
+                   cloudfront:ListTagsForResource]
                 Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
                 Condition:
                   StringEquals:
@@ -212,8 +244,9 @@ Resources:
                 # prettier-ignore
                 Action:
                   [cloudfront:CreateOriginAccessControl, cloudfront:GetOriginAccessControl,
-                   cloudfront:UpdateOriginAccessControl, cloudfront:CreateResponseHeadersPolicy,
-                   cloudfront:GetResponseHeadersPolicy, cloudfront:UpdateResponseHeadersPolicy]
+                   cloudfront:UpdateOriginAccessControl, cloudfront:DeleteOriginAccessControl,
+                   cloudfront:CreateResponseHeadersPolicy, cloudfront:GetResponseHeadersPolicy,
+                   cloudfront:UpdateResponseHeadersPolicy, cloudfront:DeleteResponseHeadersPolicy]
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*'
                   - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:response-headers-policy/*'

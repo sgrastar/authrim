@@ -110,7 +110,12 @@ test('every resource names the console stack or an exact parameter; wildcards ar
         // Named after the console stack (its function, role, logs, static bucket, change sets).
       } else if (value.includes('${AssetsBucketName}/${AssetPrefix}*'))
         assert.deepEqual(actions(statement), ['s3:GetObject', 's3:GetObjectVersion']);
-      else if (/::\/apis(?:\/\*)?"\}$|distribution\/\*"\}$/u.test(value)) {
+      else if (value.endsWith('::/apis/*/stages"}')) {
+        // CreateStage's tagging check: the API id is unknown here; POST on the API is tag-bound.
+        assert.equal(statement.Sid, 'TagConsoleStageOnCreation');
+        assert.deepEqual(actions(statement), ['apigateway:TagResource']);
+        assert.equal(statement.Condition, undefined);
+      } else if (/::\/apis(?:\/\*)?"\}$|%2Fv2%2Fapis%2F\*"\}$|distribution\/\*"\}$/u.test(value)) {
         // An id that only exists once created (an API, a distribution): bound by the stack tag.
         const condition = text(statement.Condition);
         assert.ok(
@@ -217,4 +222,69 @@ test('parameters pin the stack name to the static bucket rule and the exact laye
   );
   assert.match(p.ConsoleCertificateArn.AllowedPattern, /:acm:us-east-1:/u);
   assert.match(p.OperatorRoleName.AllowedPattern, /-operator\$$/u);
+});
+
+test('tagged creation: every tag write a new resource needs is allowed by the request tag', () => {
+  const stackTag = { 'aws:RequestTag/authrim:stack': { Ref: 'ConsoleStackName' } };
+  // HTTP API: CreateApi with Tags is POST /apis plus POST on the new API's /tags/ resource.
+  const create = bySid('CreateConsoleHttpApi');
+  assert.deepEqual(actions(create), ['apigateway:POST']);
+  assert.deepEqual(create.Condition, {
+    StringEquals: { ...stackTag, 'apigateway:Request/ApiName': { Ref: 'ConsoleStackName' } },
+  });
+  const tags = bySid('TagConsoleHttpApiOnCreation');
+  assert.deepEqual(actions(tags), ['apigateway:POST']);
+  assert.equal(
+    tags.Resource['Fn::Sub'],
+    'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/arn%3A${AWS::Partition}%3Aapigateway%3A${AWS::Region}%3A%3A%2Fv2%2Fapis%2F*'
+  );
+  assert.deepEqual(tags.Condition, { StringEquals: stackTag });
+  // Stage: CreateStage also authorizes apigateway:TagResource on the stage collection.
+  const stage = bySid('TagConsoleStageOnCreation');
+  assert.equal(
+    stage.Resource['Fn::Sub'],
+    'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*/stages'
+  );
+  assert.ok(
+    template.Resources.ConsoleCfnServiceRole.Metadata['authrim:StageTaggingPermissionException']
+  );
+  // Distribution: TagResource is allowed under the request tag, not only on tagged distributions.
+  const distribution = bySid('CreateConsoleDistribution');
+  assert.deepEqual(actions(distribution), [
+    'cloudfront:CreateDistribution',
+    'cloudfront:CreateDistributionWithTags',
+    'cloudfront:TagResource',
+  ]);
+  assert.deepEqual(distribution.Condition, { StringEquals: stackTag });
+  // Function, role and log group: tagging on the exact console names, no tag condition.
+  for (const [sid, action] of [
+    ['ManageConsoleFunction', 'lambda:TagResource'],
+    ['ManageOnlyConsoleRoleInlinePolicy', 'iam:TagRole'],
+    ['ManageOnlyConsoleLogs', 'logs:TagResource'],
+    ['ManageOnlyConsoleStaticBucket', 's3:PutBucketTagging'],
+  ]) {
+    assert.ok(actions(bySid(sid)).includes(action), `${sid} ${action}`);
+    assert.equal(bySid(sid).Condition, undefined, sid);
+  }
+});
+
+test('a failed first deploy can roll back: every deletable console resource can be deleted', () => {
+  const allowed = new Set(service.flatMap(actions));
+  for (const action of [
+    'cloudfront:DeleteDistribution',
+    'cloudfront:DeleteOriginAccessControl',
+    'cloudfront:DeleteResponseHeadersPolicy',
+    'apigateway:DELETE',
+    'lambda:DeleteFunction',
+    'lambda:RemovePermission',
+    'iam:DeleteRole',
+    'iam:DeleteRolePolicy',
+    's3:DeleteBucketPolicy',
+    'logs:GetDataProtectionPolicy',
+  ])
+    assert.ok(allowed.has(action), action);
+  // Deleting a distribution is limited to the console's tagged one.
+  assert.deepEqual(bySid('ManageOnlyConsoleTaggedDistribution').Condition, {
+    StringEquals: { 'aws:ResourceTag/authrim:stack': { Ref: 'ConsoleStackName' } },
+  });
 });

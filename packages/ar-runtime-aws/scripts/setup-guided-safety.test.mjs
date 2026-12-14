@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import {
+  AwsSetupError,
   createAwsSetupCli,
   NO_CONFIG_FILE,
   readAwsProfileHistory,
@@ -22,6 +23,7 @@ import {
   createInterruption,
   INTERRUPTED,
   INTERRUPTED_FORCED,
+  interruptibleDependencies,
   runWithSignals,
 } from './setup-guided-interrupt.mjs';
 import { runGuidedCommand } from './setup-guided.mjs';
@@ -249,7 +251,7 @@ test('a signal during an in-flight request: it finishes, nothing new starts, the
   await rejectsWith(
     command(['run', '--name', NAME], {
       interruption,
-      createAws: (target) => createAwsSetupCli(target, { runProcess }),
+      createAws: (target, options = {}) => createAwsSetupCli(target, { ...options, runProcess }),
     }),
     INTERRUPTED
   );
@@ -552,7 +554,10 @@ function interruptAt(fake, interruption, when) {
     if (!interruption.requested && when(call)) interruption.request();
     return result;
   };
-  return { seen, createAws: (target) => createAwsSetupCli(target, { runProcess }) };
+  return {
+    seen,
+    createAws: (target, options = {}) => createAwsSetupCli(target, { ...options, runProcess }),
+  };
 }
 
 test("an interrupt during the change set's get-template: rolled back, executed once on resume", async (t) => {
@@ -636,4 +641,88 @@ test('an interrupt before a maintenance invoke: the stage record is rolled back,
   const invokes = fake.world.calls.filter((call) => call.action === 'invoke').length;
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
   assert.ok(fake.world.calls.filter((call) => call.action === 'invoke').length > invokes);
+});
+
+test('an interrupt during the history check: create-secret is not sent, configure resumes', async (t) => {
+  const { fake, command, answersPath, locks } = await environment(t);
+  const interruption = createInterruption();
+  // Ctrl+C arrives while the transport awaits the local history check, after its entrance check.
+  const { seen, createAws } = interruptAt(
+    fake,
+    interruption,
+    (call) => call.service === 'configure' && call.action === 'get'
+  );
+  await rejectsWith(
+    command(['configure', '--answers', answersPath], { interruption, createAws }),
+    INTERRUPTED
+  );
+  assert.ok(interruption.requested);
+  assert.ok(seen.some((call) => call.service === 'configure'));
+  assert.equal(seen.filter((call) => call.action === 'create-secret').length, 0);
+  assert.equal(fake.world.calls.filter((call) => call.action === 'create-secret').length, 0);
+  assert.deepEqual(await locks(), []);
+  assert.equal((await command(['configure', '--answers', answersPath])).status, 'configured');
+  // Each secret created once, with nothing left over from the interrupted run.
+  const created = fake.world.calls.filter((call) => call.action === 'create-secret');
+  assert.equal(created.length, new Set(created.map((call) => call.input.Name)).size);
+  assert.ok(created.length > 0);
+});
+
+test('the transport refuses unsent at the spawn when beforeSend throws, after its awaits', async () => {
+  const { calls, runProcess } = recorder();
+  let allowed = true;
+  const aws = createAwsSetupCli(
+    { region: REGION, profile: 'bootstrap' },
+    {
+      runProcess,
+      beforeSend: () => {
+        if (!allowed) throw new AwsSetupError(INTERRUPTED, { notSent: true });
+      },
+    }
+  );
+  allowed = false;
+  await assert.rejects(aws(...SECRET_CALLS[1]), (error) => {
+    assert.equal(error.code, INTERRUPTED);
+    assert.equal(error.notSent, true);
+    return true;
+  });
+  // The history check ran (it is local); the secret operation was never spawned.
+  assert.deepEqual(
+    calls.map((call) => call.args[0]),
+    ['configure']
+  );
+});
+
+test('own process group only for the guided engine; every other caller keeps the default', async () => {
+  const options = [];
+  const runProcess = async (_binary, args, spawnOptions) => {
+    options.push({ service: args[0], detached: spawnOptions.detached });
+    return { exitCode: 0, stdout: '{"Account":"123456789012"}' };
+  };
+  // A plain transport (setup-execute.mjs apply/resume, the DSQL tools): no detached child, so a
+  // terminal Ctrl+C stops the aws process with its parent.
+  await createAwsSetupCli({ region: REGION, profile: 'bootstrap' }, { runProcess })(
+    'sts',
+    'get-caller-identity',
+    {}
+  );
+  assert.deepEqual(options, [{ service: 'sts', detached: undefined }]);
+  // The guided engine's interruptible transport: its own process group.
+  options.length = 0;
+  const interruption = createInterruption();
+  const wrapped = interruptibleDependencies(
+    { createAws: (target, extra = {}) => createAwsSetupCli(target, { ...extra, runProcess }) },
+    interruption,
+    createAwsSetupCli
+  );
+  const aws = wrapped.createAws({ region: REGION, profile: 'bootstrap' });
+  await aws('sts', 'get-caller-identity', {});
+  assert.deepEqual(options, [{ service: 'sts', detached: true }]);
+  // And its spawn-time check: a signal after the entrance stops the call before the spawn.
+  options.length = 0;
+  const late = wrapped.createAws({ region: REGION, profile: 'bootstrap' });
+  const pending = late(...SECRET_CALLS[1]);
+  interruption.request();
+  await rejectsWith(pending, INTERRUPTED);
+  assert.ok(!options.some((call) => call.service === 'secretsmanager'));
 });
