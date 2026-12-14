@@ -1317,6 +1317,10 @@ const ja: Translations = {
     '{{hostname}} は別の Worker（{{other}}）に接続されているため、{{worker}} への接続は失敗する可能性が高いです。先に Cloudflare ダッシュボードで {{other}} から外すか、別のホスト名を使ってください。',
   'customDomainCheck.configConflict':
     '設定では、{{hostname}} が {{worker}} と {{other}} の両方に割り当てられています。1 つのホスト名をカスタムドメインにできる Worker は 1 つだけなので、どちらかのデプロイは失敗する可能性が高いです。別々のホスト名にしてください。',
+  'customDomainCheck.routeConflict':
+    '別のデプロイのルート（{{other}}: {{pattern}}）が {{hostname}} に一致するため、このホストへのリクエストは {{worker}} ではなく {{other}} に届きます。デプロイは開始しません。そのルートに一致しない環境名またはホスト名を使ってください。',
+  'customDomainCheck.routeShadowsDomain':
+    '{{hostname}} 配下に作られる {{worker}} のワイルドカードルートは、別のデプロイ（{{other}}）のカスタムドメイン {{otherHostname}} にも一致し、そのリクエストに応答してしまいます。末尾が重ならない環境名またはホスト名を使ってください。',
   'customDomainCheck.dnsConflict':
     '{{hostname}} には、Worker のカスタムドメインではない DNS レコード（{{types}}）がすでにあるため、{{worker}} への接続は失敗する可能性が高いです。セットアップはこれらを置き換えません。先に Cloudflare ダッシュボードで削除するか、別のホスト名を使ってください。',
   'customDomainCheck.zoneNotFound':

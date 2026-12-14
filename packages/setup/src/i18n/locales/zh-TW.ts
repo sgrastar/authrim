@@ -1264,6 +1264,10 @@ const zhTW: Translations = {
     '{{hostname}} 已連接到另一個 Worker（{{other}}），因此連接到 {{worker}} 很可能會失敗。請先在 Cloudflare 儀表板中將其從 {{other}} 中斷連接，或使用其他主機名稱。',
   'customDomainCheck.configConflict':
     '設定將 {{hostname}} 同時指派給了 {{worker}} 和 {{other}}。一個主機名稱只能作為一個 Worker 的自訂網域，因此其中一個部署很可能會失敗。請為它們使用不同的主機名稱。',
+  'customDomainCheck.routeConflict':
+    '另一個部署的路由（{{other}}: {{pattern}}）與 {{hostname}} 相符，因此送往該主機名稱的請求會到達 {{other}} 而不是 {{worker}}。部署不會開始。請使用該路由不相符的環境名稱或主機名稱。',
+  'customDomainCheck.routeShadowsDomain':
+    '{{worker}} 在 {{hostname}} 下的萬用字元路由也會符合另一個部署（{{other}}）的自訂網域 {{otherHostname}}，並回應它的請求。請使用結尾不重複的環境名稱或主機名稱。',
   'customDomainCheck.dnsConflict':
     '{{hostname}} 已有不屬於 Worker 自訂網域的 DNS 記錄（{{types}}），因此連接到 {{worker}} 很可能會失敗。安裝程式不會取代這些記錄：請先在 Cloudflare 儀表板中刪除，或使用其他主機名稱。',
   'customDomainCheck.zoneNotFound':

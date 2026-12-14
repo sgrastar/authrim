@@ -240,6 +240,7 @@ import {
 } from '../../core/email-sending-domain.js';
 import {
   customDomainMessage,
+  assertNoBlockingCustomDomainChecks,
   precheckWorkerCustomDomainsForDeploy,
 } from '../../core/custom-domain-precheck.js';
 import {
@@ -1412,16 +1413,25 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
       }
     }
 
-    // Read-only: where this UI Worker's custom domain stands. It never stops the deploy.
-    for (const check of await precheckWorkerCustomDomainsForDeploy({
+    // Read-only: where this UI Worker's custom domain stands. Only a route of another
+    // deployment that would answer this hostname stops the deploy.
+    const uiCustomDomainChecks = await precheckWorkerCustomDomainsForDeploy({
       config,
       components: [uiComponent],
       resume: false,
-    })) {
+    });
+    for (const check of uiCustomDomainChecks) {
       const message = customDomainMessage(check);
       const line = t(message.key, message.params);
-      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+      console.log(
+        message.level === 'ok'
+          ? chalk.green(line)
+          : message.level === 'blocking'
+            ? chalk.red(line)
+            : chalk.yellow(line)
+      );
     }
+    if (!options.dryRun) assertNoBlockingCustomDomainChecks(uiCustomDomainChecks);
 
     const operationLock = options.dryRun
       ? undefined
@@ -3019,8 +3029,8 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
       console.log('');
     }
 
-    // Read-only: say where each Worker custom domain stands before anything is attached. It never
-    // stops the deploy.
+    // Read-only: say where each Worker custom domain stands before anything is attached. Only a
+    // route of another deployment that would answer this hostname stops the deploy.
     const customDomainChecks = await timePhase('Checking custom domains', () =>
       precheckWorkerCustomDomainsForDeploy({
         config,
@@ -3035,9 +3045,16 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
     for (const check of customDomainChecks) {
       const message = customDomainMessage(check);
       const line = t(message.key, message.params);
-      console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+      console.log(
+        message.level === 'ok'
+          ? chalk.green(line)
+          : message.level === 'blocking'
+            ? chalk.red(line)
+            : chalk.yellow(line)
+      );
     }
     if (customDomainChecks.length > 0) console.log('');
+    if (!options.dryRun) assertNoBlockingCustomDomainChecks(customDomainChecks);
 
     const shouldEnsureWildcardDns =
       !resumeInitialHandoff && !options.dryRun && componentsToDeply.includes('ar-router');

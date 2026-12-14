@@ -1265,6 +1265,10 @@ const zhCN: Translations = {
     '{{hostname}} 已连接到另一个 Worker（{{other}}），因此连接到 {{worker}} 很可能会失败。请先在 Cloudflare 仪表板中将其从 {{other}} 断开，或使用其他主机名。',
   'customDomainCheck.configConflict':
     '配置将 {{hostname}} 同时分配给了 {{worker}} 和 {{other}}。一个主机名只能作为一个 Worker 的自定义域名，因此其中一个部署很可能会失败。请为它们使用不同的主机名。',
+  'customDomainCheck.routeConflict':
+    '另一个部署的路由（{{other}}: {{pattern}}）与 {{hostname}} 匹配，因此发往该主机名的请求会到达 {{other}} 而不是 {{worker}}。部署不会开始。请使用该路由不匹配的环境名称或主机名。',
+  'customDomainCheck.routeShadowsDomain':
+    '{{worker}} 在 {{hostname}} 下的通配符路由也会匹配另一个部署（{{other}}）的自定义域名 {{otherHostname}}，并响应它的请求。请使用结尾不重复的环境名称或主机名。',
   'customDomainCheck.dnsConflict':
     '{{hostname}} 已有不属于 Worker 自定义域名的 DNS 记录（{{types}}），因此连接到 {{worker}} 很可能会失败。安装程序不会替换这些记录：请先在 Cloudflare 仪表板中删除，或使用其他主机名。',
   'customDomainCheck.zoneNotFound':

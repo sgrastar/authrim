@@ -116,7 +116,10 @@ import {
   readEmailSendingLimits,
   type EnsureEmailSendingDomainResult,
 } from '../core/email-sending-domain.js';
-import { precheckWorkerCustomDomainsForDeploy } from '../core/custom-domain-precheck.js';
+import {
+  assertNoBlockingCustomDomainChecks,
+  precheckWorkerCustomDomainsForDeploy,
+} from '../core/custom-domain-precheck.js';
 import {
   getCloudflareDnsRecordsDashboardUrl,
   isWildcardDnsPermissionError,
@@ -1709,16 +1712,20 @@ async function ensureSendingDomainForDeploy(
 }
 
 /**
- * Logs where each Worker custom domain stands before a deployment. Read-only; never throws and
- * never blocks the deployment.
+ * Logs where each Worker custom domain stands before a deployment. Read-only. With
+ * `stopOnRouteConflict` it throws when a route of another deployment would answer a hostname.
  */
 async function logCustomDomainPrecheck(
   input: Parameters<typeof precheckWorkerCustomDomainsForDeploy>[0],
-  log: (message: string) => void
+  log: (message: string) => void,
+  options: { stopOnRouteConflict?: boolean } = {}
 ): Promise<void> {
-  for (const check of await precheckWorkerCustomDomainsForDeploy(input)) {
+  const checks = await precheckWorkerCustomDomainsForDeploy(input);
+  for (const check of checks) {
     const extras = [
       check.otherWorker ? `other Worker: ${check.otherWorker}` : '',
+      check.routePattern ? `matching route: ${check.routePattern}` : '',
+      check.otherHostname ? `other hostname: ${check.otherHostname}` : '',
       check.recordTypes?.length ? `existing DNS records: ${check.recordTypes.join(', ')}` : '',
       check.certificate ? `certificate ${check.certificate}` : '',
       check.detail ?? '',
@@ -1734,7 +1741,16 @@ async function logCustomDomainPrecheck(
     ) {
       log('  Attaching this hostname is likely to fail; setup does not replace what is there.');
     }
+    if (check.status === 'route_conflict') {
+      log(
+        '  A route of another deployment answers this hostname; its requests would not reach this Worker.'
+      );
+    }
+    if (check.status === 'route_shadows_domain') {
+      log('  The wildcard routes of this deployment would answer the other hostname.');
+    }
   }
+  if (options.stopOnRouteConflict) assertNoBlockingCustomDomainChecks(checks);
 }
 
 export function createApiRoutes(): Hono {
@@ -6064,6 +6080,20 @@ export function createApiRoutes(): Hono {
           initialWorkerOwnership = ownership.guard;
         }
 
+        // Before any Worker is published, the UI binding targets below included: a route of
+        // another deployment that would answer one of these hostnames stops the deployment.
+        if (cfg) {
+          await logCustomDomainPrecheck(
+            {
+              config: cfg,
+              components: [...enabledComponents, ...UI_WORKER_COMPONENTS],
+              resume: Boolean(initialHandoffResumeSummary),
+            },
+            addProgress,
+            { stopOnRouteConflict: !dryRun }
+          );
+        }
+
         if (
           (missingUiBindingTargets.loginUi || missingUiBindingTargets.adminUi) &&
           routerSelected
@@ -6123,16 +6153,6 @@ export function createApiRoutes(): Hono {
           { email: cfg?.features?.email, dryRun: Boolean(dryRun), resume: Boolean(resumeSummary) },
           addProgress
         );
-        if (cfg) {
-          await logCustomDomainPrecheck(
-            {
-              config: cfg,
-              components: [...enabledComponents, ...UI_WORKER_COMPONENTS],
-              resume: Boolean(resumeSummary),
-            },
-            addProgress
-          );
-        }
         const summary = resumeSummary ?? (await deployAll(workerDeployOptions, enabledComponents));
         if (resumeSummary) {
           addProgress(
@@ -10428,7 +10448,8 @@ export function createApiRoutes(): Hono {
         if (cfg) {
           await logCustomDomainPrecheck(
             { config: cfg, components: [componentName], resume: false },
-            addProgress
+            addProgress,
+            { stopOnRouteConflict: !dryRun }
           );
         }
 

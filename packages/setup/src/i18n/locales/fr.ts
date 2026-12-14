@@ -1361,6 +1361,10 @@ const fr: Translations = {
     "{{hostname}} est rattaché à un autre Worker ({{other}}) ; le rattachement à {{worker}} risque donc d'échouer. Détachez-le d'abord de {{other}} dans le tableau de bord Cloudflare, ou utilisez un autre nom d'hôte.",
   'customDomainCheck.configConflict':
     "La configuration attribue {{hostname}} à la fois à {{worker}} et à {{other}}. Un nom d'hôte ne peut être le domaine personnalisé que d'un seul Worker ; l'un des deux déploiements risque donc d'échouer. Utilisez des noms d'hôte différents.",
+  'customDomainCheck.routeConflict':
+    "Une route d'un autre déploiement ({{other}} : {{pattern}}) correspond à {{hostname}} ; ses requêtes atteindraient donc {{other}} au lieu de {{worker}}. Le déploiement ne démarre pas. Utilisez un nom d'environnement ou d'hôte auquel cette route ne correspond pas.",
+  'customDomainCheck.routeShadowsDomain':
+    "Les routes génériques de {{worker}} sous {{hostname}} correspondraient aussi à {{otherHostname}}, le domaine personnalisé d'un autre déploiement ({{other}}), et répondraient à ses requêtes. Utilisez un nom d'environnement ou d'hôte qui ne se termine pas de la même façon.",
   'customDomainCheck.dnsConflict':
     "{{hostname}} possède déjà des enregistrements DNS ({{types}}) qui ne sont pas un domaine personnalisé de Worker ; le rattachement à {{worker}} risque donc d'échouer. La configuration ne les remplace pas : supprimez-les d'abord dans le tableau de bord Cloudflare, ou utilisez un autre nom d'hôte.",
   'customDomainCheck.zoneNotFound':

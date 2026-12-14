@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import type { CloudflareApiCallResult } from '../core/cloudflare.js';
 import type { AuthrimConfig } from '../core/config.js';
 import {
+  assertNoBlockingCustomDomainChecks,
   customDomainMessage,
   inspectWorkerCustomDomain,
   plannedWorkerCustomDomains,
   precheckWorkerCustomDomainsForDeploy,
+  routePatternMatchesHostname,
   type CustomDomainCheck,
   type CustomDomainPrecheckDependencies,
   type PlannedCustomDomain,
@@ -24,6 +26,8 @@ const PLANNED: PlannedCustomDomain = {
 const zonePath = (name: string) => `zones?name=${name}&account.id=${ACCOUNT_ID}`;
 const DOMAINS = `accounts/${ACCOUNT_ID}/workers/domains?hostname=${HOST}`;
 const RECORDS = `zones/${ZONE_ID}/dns_records?name=${HOST}&per_page=100`;
+const ROUTES = `zones/${ZONE_ID}/workers/routes`;
+const ZONE_DOMAINS = `accounts/${ACCOUNT_ID}/workers/domains?zone_id=${ZONE_ID}`;
 const PACKS = `zones/${ZONE_ID}/ssl/certificate_packs?status=all&per_page=50`;
 
 type Reply = CloudflareApiCallResult<unknown> | Error;
@@ -65,6 +69,7 @@ function harness(replies: Record<string, Reply>, accountId: string | null = ACCO
 const ZONE_OK = {
   [zonePath(HOST)]: response([]),
   [zonePath('example.com')]: response([zone('example.com')]),
+  [ROUTES]: response([]),
 };
 
 describe('inspectWorkerCustomDomain', () => {
@@ -92,7 +97,7 @@ describe('inspectWorkerCustomDomain', () => {
     });
     const check = await inspectWorkerCustomDomain(PLANNED, h.deps);
     expect(check).toMatchObject({ status: 'attached_elsewhere', otherWorker: 'other-worker' });
-    expect(h.calls).toEqual([zonePath(HOST), zonePath('example.com'), DOMAINS]);
+    expect(h.calls).toEqual([zonePath(HOST), zonePath('example.com'), ROUTES, DOMAINS]);
   });
 
   it('reports existing DNS records at a hostname that is not a Worker custom domain', async () => {
@@ -248,6 +253,159 @@ function config(overrides: Record<string, unknown>): AuthrimConfig {
   } as unknown as AuthrimConfig;
 }
 
+describe('routes of other deployments', () => {
+  it('matches hostnames the way a deployed wildcard route was seen to', () => {
+    // `vctest.example.com` reached the Worker of `test.example.com`.
+    expect(routePatternMatchesHostname('*.test.example.com/*', 'vctest.example.com')).toBe(true);
+    expect(routePatternMatchesHostname('*.test.example.com', 'a.test.example.com')).toBe(true);
+    expect(routePatternMatchesHostname('*test.example.com/*', 'test.example.com')).toBe(true);
+    expect(routePatternMatchesHostname('https://Test.Example.com/api/*', 'test.example.com')).toBe(
+      true
+    );
+    expect(routePatternMatchesHostname('test.example.com/*', 'vctest.example.com')).toBe(false);
+    expect(routePatternMatchesHostname('*.test.example.com/*', 'haip.example.com')).toBe(false);
+    // The route for all traffic of the zone.
+    expect(routePatternMatchesHostname('*/*', 'haip.example.com')).toBe(true);
+    expect(routePatternMatchesHostname('', 'haip.example.com')).toBe(false);
+  });
+
+  it('reports a route of another environment that would answer the hostname', async () => {
+    const planned: PlannedCustomDomain = {
+      hostname: 'vctest.example.com',
+      component: 'ar-router',
+      workerName: 'vctest-ar-router',
+      wildcardRoutes: true,
+    };
+    const h = harness({
+      [zonePath('vctest.example.com')]: response([]),
+      [zonePath('example.com')]: response([zone('example.com')]),
+      [ROUTES]: response([
+        { pattern: '*.vctest.example.com/*', script: 'vctest-ar-router' },
+        { pattern: '*.other.example.com/*', script: 'other-ar-router' },
+        { pattern: 'unbound.example.com/*' },
+        { pattern: '*.test.example.com/*', script: 'test-ar-router' },
+      ]),
+    });
+    const check = await inspectWorkerCustomDomain(planned, h.deps);
+    expect(check).toMatchObject({
+      status: 'route_conflict',
+      otherWorker: 'test-ar-router',
+      routePattern: '*.test.example.com/*',
+      zoneId: ZONE_ID,
+    });
+    // Nothing else is asked once the hostname is known to be taken.
+    expect(h.calls.at(-1)).toBe(ROUTES);
+    expect(() => assertNoBlockingCustomDomainChecks([check], {})).toThrow(
+      /custom_domain_route_conflict: vctest\.example\.com .*test-ar-router/u
+    );
+    expect(() =>
+      assertNoBlockingCustomDomainChecks([check], { AUTHRIM_SETUP_ALLOW_ROUTE_CONFLICT: '1' })
+    ).not.toThrow();
+  });
+
+  it('tells environments apart when a name itself contains `-ar-`', async () => {
+    const planned: PlannedCustomDomain = {
+      hostname: 'preview.test.example.com',
+      component: 'ar-router',
+      workerName: 'test-ar-preview-ar-router',
+    };
+    const h = harness({
+      [zonePath('preview.test.example.com')]: response([]),
+      [zonePath('test.example.com')]: response([]),
+      [zonePath('example.com')]: response([zone('example.com')]),
+      [ROUTES]: response([{ pattern: '*.test.example.com/*', script: 'test-ar-router' }]),
+    });
+    await expect(inspectWorkerCustomDomain(planned, h.deps)).resolves.toMatchObject({
+      status: 'route_conflict',
+      otherWorker: 'test-ar-router',
+    });
+  });
+
+  it('lets an exact route of its own, or one without a Worker, settle a broader route', async () => {
+    for (const exact of [
+      { pattern: `${HOST}/*`, script: 'prod-ar-router' },
+      { pattern: `${HOST}/*` },
+    ]) {
+      const h = harness({
+        ...ZONE_OK,
+        [ROUTES]: response([{ pattern: '*.example.com/*', script: 'edge-logger' }, exact]),
+        [DOMAINS]: response([{ hostname: HOST, service: 'prod-ar-router' }]),
+        [PACKS]: response([{ status: 'active', hosts: [HOST] }]),
+      });
+      await expect(inspectWorkerCustomDomain(PLANNED, h.deps)).resolves.toMatchObject({
+        status: 'attached',
+      });
+    }
+    const h = harness({
+      ...ZONE_OK,
+      [ROUTES]: response([{ pattern: '*/*', script: 'edge-logger' }]),
+    });
+    await expect(inspectWorkerCustomDomain(PLANNED, h.deps)).resolves.toMatchObject({
+      status: 'route_conflict',
+      routePattern: '*/*',
+    });
+  });
+
+  it('leaves the routes of the same environment alone', async () => {
+    const planned: PlannedCustomDomain = {
+      hostname: 'admin.prod.example.com',
+      component: 'ar-admin-ui',
+      workerName: 'prod-ar-admin-ui',
+    };
+    const domains = `accounts/${ACCOUNT_ID}/workers/domains?hostname=${planned.hostname}`;
+    const h = harness({
+      [zonePath('admin.prod.example.com')]: response([]),
+      [zonePath('prod.example.com')]: response([]),
+      [zonePath('example.com')]: response([zone('example.com')]),
+      [ROUTES]: response([{ pattern: '*.prod.example.com/*', script: 'prod-ar-router' }]),
+      [domains]: response([{ hostname: planned.hostname, service: 'prod-ar-admin-ui' }]),
+      [PACKS]: response([{ status: 'active', hosts: ['*.prod.example.com'] }]),
+    });
+    await expect(inspectWorkerCustomDomain(planned, h.deps)).resolves.toMatchObject({
+      status: 'attached',
+    });
+  });
+
+  it('reports a custom domain of another environment its wildcard routes would take', async () => {
+    const planned: PlannedCustomDomain = {
+      hostname: 'test.example.com',
+      component: 'ar-router',
+      workerName: 'test-ar-router',
+      wildcardRoutes: true,
+    };
+    const h = harness({
+      [zonePath('test.example.com')]: response([]),
+      [zonePath('example.com')]: response([zone('example.com')]),
+      [ROUTES]: response([]),
+      [ZONE_DOMAINS]: response([
+        { hostname: 'test.example.com', service: 'test-ar-router' },
+        { hostname: 'admin.test.example.com', service: 'test-ar-admin-ui' },
+        { hostname: 'vctest.example.com', service: 'vctest-ar-router' },
+      ]),
+    });
+    const check = await inspectWorkerCustomDomain(planned, h.deps);
+    expect(check).toMatchObject({
+      status: 'route_shadows_domain',
+      otherWorker: 'vctest-ar-router',
+      otherHostname: 'vctest.example.com',
+    });
+    // A warning: the environment that is already there keeps deploying.
+    expect(() => assertNoBlockingCustomDomainChecks([check], {})).not.toThrow();
+  });
+
+  it('goes on to the other checks when the routes cannot be read', async () => {
+    const h = harness({
+      ...ZONE_OK,
+      [ROUTES]: response(null, 403),
+      [DOMAINS]: response([{ hostname: HOST, service: 'prod-ar-router' }]),
+      [PACKS]: response([{ status: 'active', hosts: [HOST] }]),
+    });
+    await expect(inspectWorkerCustomDomain(PLANNED, h.deps)).resolves.toMatchObject({
+      status: 'attached',
+    });
+  });
+});
+
 describe('plannedWorkerCustomDomains', () => {
   it('lists the Router and UI hostnames that are attached as custom domains', () => {
     const planned = plannedWorkerCustomDomains(
@@ -374,7 +532,7 @@ describe('precheckWorkerCustomDomainsForDeploy', () => {
 
 describe('customDomainMessage', () => {
   const base: CustomDomainCheck = { ...PLANNED, status: 'available' };
-  const cases: Array<[Partial<CustomDomainCheck>, 'ok' | 'warning', string]> = [
+  const cases: Array<[Partial<CustomDomainCheck>, 'ok' | 'warning' | 'blocking', string]> = [
     [{ status: 'attached', certificate: 'active' }, 'ok', 'attached'],
     [{ status: 'attached', certificate: 'pending' }, 'warning', 'attachedCertificatePending'],
     [{ status: 'attached', certificate: 'none' }, 'warning', 'attachedCertificateMissing'],
@@ -386,6 +544,16 @@ describe('customDomainMessage', () => {
     [{ status: 'attached_elsewhere', otherWorker: 'x' }, 'warning', 'attachedElsewhere'],
     [{ status: 'config_conflict', otherWorker: 'x' }, 'warning', 'configConflict'],
     [{ status: 'dns_conflict', recordTypes: ['A'] }, 'warning', 'dnsConflict'],
+    [
+      { status: 'route_conflict', otherWorker: 'x', routePattern: '*.x/*' },
+      'blocking',
+      'routeConflict',
+    ],
+    [
+      { status: 'route_shadows_domain', otherWorker: 'x', otherHostname: 'y.x' },
+      'warning',
+      'routeShadowsDomain',
+    ],
     [{ status: 'zone_not_found' }, 'warning', 'zoneNotFound'],
     [{ status: 'zone_not_active', zoneName: 'example.com' }, 'warning', 'zoneNotActive'],
     [{ status: 'forbidden' }, 'warning', 'forbidden'],
