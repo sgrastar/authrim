@@ -140,9 +140,9 @@ function validDomainInput(operation, input, region, scope) {
   if (operation === 'acm/describe-certificate' || operation === 'acm/list-tags-for-certificate')
     return (
       exactKeys(input, ['CertificateArn']) &&
-      new RegExp(`^arn:aws:acm:${region}:\\d{12}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
+      /^arn:aws:acm:([a-z0-9-]+):\d{12}:certificate\/[A-Za-z0-9-]{1,64}$/u.exec(
         input.CertificateArn ?? ''
-      )
+      )?.[1] === region
     );
   if (operation === 'acm/list-certificates')
     return (
@@ -241,10 +241,9 @@ function validOperationInput(operation, input, region, scope) {
   if (operation === 'secretsmanager/get-secret-value')
     return (
       exactKeys(input, ['SecretId', 'VersionId']) &&
-      new RegExp(
-        `^arn:aws:secretsmanager:${region}:\\d{12}:secret:[a-z][a-z0-9-]{0,27}-db-input-[A-Za-z0-9]{6}$`,
-        'u'
-      ).test(input.SecretId ?? '') &&
+      /^arn:aws:secretsmanager:([a-z0-9-]+):\d{12}:secret:[a-z][a-z0-9-]{0,27}-db-input-[A-Za-z0-9]{6}$/u.exec(
+        input.SecretId ?? ''
+      )?.[1] === region &&
       /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(input.VersionId ?? '')
     );
   if (operation === 'secretsmanager/create-secret')

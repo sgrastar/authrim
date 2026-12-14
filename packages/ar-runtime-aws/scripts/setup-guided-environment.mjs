@@ -73,10 +73,12 @@ export async function deriveGuidedTarget({ bootstrapProfile, region }, dependenc
     const role = (await aws('iam', 'get-role', { RoleName: assumed[1] })).Role;
     if (
       typeof role?.Arn !== 'string' ||
-      !new RegExp(
-        `^arn:aws:iam::${accountId}:role/(?:[A-Za-z0-9+=,.@_-]+/)*${assumed[1].replace(/[.+]/gu, '\\$&')}$`,
-        'u'
-      ).test(role.Arn) ||
+      // The role's ARN is this account's, ends in the assumed name, and has a plain path.
+      !role.Arn.startsWith(`arn:aws:iam::${accountId}:role/`) ||
+      !role.Arn.endsWith(`/${assumed[1]}`) ||
+      !/^(?:[A-Za-z0-9+=,.@_-]+\/)*$/u.test(
+        role.Arn.slice(`arn:aws:iam::${accountId}:role/`.length, -assumed[1].length)
+      ) ||
       !role.RoleId ||
       !identity.UserId?.startsWith(`${role.RoleId}:`)
     )
