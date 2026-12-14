@@ -44,7 +44,13 @@ import { executeSetupStack } from './setup-cloudformation.mjs';
 import { readSetupFile, readSetupJson, setupDigest } from './setup-execution-state.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { uploadExecutionObject } from './setup-artifacts.mjs';
-import { CONSOLE_ROLES_STACK, CONSOLE_STACK } from './setup-console-config.mjs';
+import {
+  CONSOLE_RESOURCE_TYPES,
+  CONSOLE_ROLES_STACK,
+  CONSOLE_STACK,
+  consoleRoleName,
+  consoleStaticBucketName,
+} from './setup-console-config.mjs';
 import {
   aliasRecords,
   CERTIFICATES,
@@ -354,6 +360,13 @@ async function runStage(stage, context) {
   const consoleConfig = config.freshEnvironment.console;
   const output = (record, key) => record?.outputs?.[key] ?? fail(`console_output_missing_${key}`);
   const foundation = (key) => output(phaseOne.stages.foundation, key);
+  const consoleStackName = config.stacks[CONSOLE_STACK].name;
+  // Exact names, granted exactly by the console roles stack (no prefix another environment shares).
+  const staticBucketName = consoleStaticBucketName({
+    accountId: config.target.accountId,
+    region: config.target.region,
+    consoleStackName,
+  });
   const transports = async () => {
     // The bootstrap identity is checked once by the session; the scoped transports share its profile.
     await session.bootstrap();
@@ -364,7 +377,7 @@ async function runStage(stage, context) {
       domain,
     });
   };
-  const stack = async (kind, parameters, aws, roleArn) =>
+  const stack = async (kind, parameters, aws, roleArn, resourceTypes) =>
     executeSetupStack({
       aws,
       state,
@@ -374,6 +387,7 @@ async function runStage(stage, context) {
       body: await pinnedTemplate(root, plan, kind),
       parameters,
       roleArn,
+      resourceTypes,
     });
 
   if (stage === 'domain') {
@@ -415,7 +429,8 @@ async function runStage(stage, context) {
       CONSOLE_ROLES_STACK,
       {
         OperatorRoleName: config.identities.operator.principalArn.split('/').at(-1),
-        ConsoleStackName: config.stacks[CONSOLE_STACK].name,
+        ConsoleStackName: consoleStackName,
+        StaticBucketName: staticBucketName,
         AssetsBucketName: foundation('AssetsBucketName'),
         AssetPrefix: config.assets.prefix,
         WebAdapterLayerArn: consoleConfig.webAdapterLayerArn,
@@ -474,20 +489,20 @@ async function runStage(stage, context) {
         AdminApiDomainName: output(phaseOne.stages.workload, 'RegionalDomainName'),
         AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
         AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
+        StaticBucketName: staticBucketName,
+        ConsoleRoleName: consoleRoleName(consoleStackName),
       },
       await session.operator(),
-      output(bind, 'ConsoleCfnServiceRoleArn')
+      output(bind, 'ConsoleCfnServiceRoleArn'),
+      // The operator's console policy requires exactly this list (admin-console-roles.yaml).
+      [...CONSOLE_RESOURCE_TYPES]
     );
   }
   if (stage === 'console-static') {
     const { static: pin, files } = await pinned();
     const aws = await session.operator();
     const bucket = output(state.stages.console, 'StaticBucketName');
-    if (
-      !bucket.startsWith(`${config.stacks[CONSOLE_STACK].name}-staticbucket-`) ||
-      !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/u.test(bucket)
-    )
-      fail('console_output_invalid');
+    if (bucket !== staticBucketName) fail('console_output_invalid');
     // Uploaded at the bucket root: the stack is deployed with the default (empty) prefix.
     if ((state.stages.console.outputs?.StaticAssetsPrefix ?? '') !== '')
       fail('console_output_invalid');

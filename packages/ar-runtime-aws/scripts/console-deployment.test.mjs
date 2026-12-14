@@ -66,7 +66,11 @@ test('the static bucket is private, encrypted and retained', () => {
   const bucket = resources.StaticBucket;
   assert.equal(bucket.DeletionPolicy, 'Retain');
   assert.equal(bucket.UpdateReplacePolicy, 'Retain');
-  assert.equal(bucket.Properties.BucketName, undefined);
+  // Generated unless the guided path passes its exact name (granted exactly by the roles stack).
+  assert.deepEqual(bucket.Properties.BucketName, {
+    'Fn::If': ['HasStaticBucketName', { Ref: 'StaticBucketName' }, { Ref: 'AWS::NoValue' }],
+  });
+  assert.equal(template.Parameters.StaticBucketName.Default, '');
   assert.deepEqual(bucket.Properties.PublicAccessBlockConfiguration, {
     BlockPublicAcls: true,
     BlockPublicPolicy: true,

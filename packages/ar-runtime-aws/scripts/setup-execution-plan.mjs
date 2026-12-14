@@ -34,6 +34,29 @@ import {
   normalizeSetupConsole,
 } from './setup-console-config.mjs';
 
+/**
+ * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
+ * that itself ends with one of these suffixes would give its foundation stack the name of another
+ * environment's stack in the same account and Region (`x-console` is environment `x`'s console
+ * stack), and every right scoped to that stack name would then reach it. So those names are
+ * refused: no two environment names can produce the same stack name.
+ */
+export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
+  '-bootstrap',
+  '-bootstrap-aurora',
+  '-bootstrap-kms',
+  '-access',
+  '-db',
+  '-workload',
+  '-console',
+  '-console-roles',
+]);
+/** The environment name: the foundation stack's name rule, without the reserved suffixes. */
+export const ENVIRONMENT_NAME = new RegExp(
+  `^(?!.*(?:${ENVIRONMENT_STACK_SUFFIXES.join('|')})$)[a-z][a-z0-9-]{0,27}$`,
+  'u'
+);
+
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
   foundation: 'saml-idp-foundation.yaml',
@@ -252,8 +275,9 @@ export function normalizeExecutionConfig(input) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
     text(stack.name, /^[A-Za-z][A-Za-z0-9-]{0,44}$/u);
-    // The foundation name is also used verbatim in its S3 bucket's physical name.
-    if (name === 'foundation' && !/^[a-z][a-z0-9-]{0,27}$/u.test(stack.name)) fail();
+    // The foundation name is the environment name, used verbatim in its S3 bucket's physical name
+    // and as the prefix of every other stack's name (ENVIRONMENT_NAME).
+    if (name === 'foundation' && !ENVIRONMENT_NAME.test(stack.name)) fail();
     names.push(stack.name);
     if (!['create', 'reuse'].includes(stack.disposition)) fail();
     // The console stack's name is also the prefix of its static bucket's generated name.

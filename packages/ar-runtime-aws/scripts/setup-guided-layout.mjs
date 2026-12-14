@@ -21,9 +21,10 @@ import { lstat, mkdir, chmod } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { readSetupJson, writeSetupState } from './setup-execution-state.mjs';
+import { ENVIRONMENT_NAME } from './setup-execution-plan.mjs';
 
-/** The environment name: the foundation stack's name rule (it is also its S3 bucket's prefix). */
-export const ENVIRONMENT_NAME = /^[a-z][a-z0-9-]{0,27}$/u;
+/** The environment name: the foundation stack's name rule (setup-execution-plan.mjs). */
+export { ENVIRONMENT_NAME };
 
 export function guidedPaths(root, name) {
   if (!ENVIRONMENT_NAME.test(name ?? '')) throw new AwsSetupError('aws_setup_guided_name_invalid');

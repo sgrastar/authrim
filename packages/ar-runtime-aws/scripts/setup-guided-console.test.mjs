@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { createAwsSetupCli } from './setup-aws-cli.mjs';
 import { readSetupJson } from './setup-execution-state.mjs';
+import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
 import { guidedRunStages, runGuidedCommand } from './setup-guided.mjs';
 import {
   ACCOUNT,
@@ -25,6 +26,11 @@ import {
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 const LAYER = `arn:aws:lambda:${REGION}:753240598075:layer:LambdaAdapterLayerArm64:25`;
+const BUCKET = consoleStaticBucketName({
+  accountId: ACCOUNT,
+  region: REGION,
+  consoleStackName: `${NAME}-console`,
+});
 
 async function environment(t, options = {}, extra = {}) {
   const home = await mkdtemp(join(tmpdir(), 'authrim-guided-console-'));
@@ -206,9 +212,13 @@ test('zone in the account: certificates, records, the console stack and readines
     ConsoleStackName: `${NAME}-console`,
     OperatorRoleName: `${NAME}-bootstrap-operator`,
     OriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
+    StaticBucketName: BUCKET,
     WebAdapterLayerArn: LAYER,
   });
   const [stack] = changeSet('console');
+  // The operator's policy requires the console template's exact resource types.
+  assert.deepEqual(stack.ResourceTypes, [...CONSOLE_RESOURCE_TYPES]);
+  assert.equal(roles.ResourceTypes, undefined);
   assert.equal(
     stack.RoleARN,
     `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`
@@ -229,6 +239,8 @@ test('zone in the account: certificates, records, the console stack and readines
     ConsoleArtifactObjectVersion: upload.versionId,
     ConsoleCertificateArn: config.freshEnvironment.console.certificateArn,
     ConsoleOrigin: CONSOLE,
+    ConsoleRoleName: `${NAME}-console-function`,
+    StaticBucketName: BUCKET,
     PermissionsBoundaryArn: `arn:aws:iam::${ACCOUNT}:policy/authrim-dr/boundary/${NAME}-console-roles-boundary`,
     PublicApiBaseUrl: CONSOLE,
     WebAdapterLayerArn: LAYER,
@@ -243,9 +255,7 @@ test('zone in the account: certificates, records, the console stack and readines
   );
   assert.equal(consoleOperator.profile, undefined);
   // Static files: the hashed names, their types and the immutable Cache-Control.
-  const statics = calls('s3api/put-object').filter((call) =>
-    call.input.Bucket.startsWith(`${NAME}-console-staticbucket-`)
-  );
+  const statics = calls('s3api/put-object').filter((call) => call.input.Bucket === BUCKET);
   assert.deepEqual(
     statics.map((call) => [call.input.Key, call.input.ContentType, call.input.CacheControl]),
     [
@@ -704,9 +714,8 @@ test('the console package is pinned at configure; a rebuild or a changed copy ca
   await refused(['run', '--name', NAME], 'aws_setup_guided_console_package_changed');
   assert.equal((await read('console-state.json')).currentStage, 'console-static');
   assert.equal(
-    fake.world.calls.filter(
-      (call) => call.action === 'put-object' && call.input.Bucket.includes('staticbucket')
-    ).length,
+    fake.world.calls.filter((call) => call.action === 'put-object' && call.input.Bucket === BUCKET)
+      .length,
     0
   );
   await writeFile(staticFile, 'css');

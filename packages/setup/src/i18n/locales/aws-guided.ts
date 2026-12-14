@@ -41,7 +41,7 @@ export const awsGuidedEn = {
   'awsGuided.database.rds': 'RDS PostgreSQL (default)',
   'awsGuided.database.aurora': 'Aurora PostgreSQL Serverless v2',
   'awsGuided.invalid.name':
-    'Use 1 to 28 characters: lowercase letters, digits and hyphens, starting with a letter.',
+    'Use 1 to 28 characters: lowercase letters, digits and hyphens, starting with a letter. The name must not end in -bootstrap, -access, -db, -workload, -console or a similar stack suffix.',
   'awsGuided.invalid.region': 'Enter a Region such as ap-northeast-1.',
   'awsGuided.invalid.host': 'Enter a host name such as console.example.com.',
   'awsGuided.invalid.email': 'Enter an e-mail address.',
@@ -268,7 +268,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.database.rds': 'RDS PostgreSQL（標準）',
   'awsGuided.database.aurora': 'Aurora PostgreSQL Serverless v2',
   'awsGuided.invalid.name':
-    '1〜28文字で、小文字の英字・数字・ハイフンのみ。先頭は英字にしてください。',
+    '1〜28文字で、小文字の英字・数字・ハイフンのみ。先頭は英字にしてください。末尾を -bootstrap、-access、-db、-workload、-console などのスタック用の語にすることはできません。',
   'awsGuided.invalid.region': 'ap-northeast-1 のようなリージョン名を入力してください。',
   'awsGuided.invalid.host': 'console.example.com のようなホスト名を入力してください。',
   'awsGuided.invalid.email': 'メールアドレスを入力してください。',

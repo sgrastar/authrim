@@ -414,6 +414,38 @@ test('lost create response adopts the same change set; failed stacks never auto 
   assert.equal(executeCount, 1);
 });
 
+test('resource types: sent with the change set only when given, and checked', async () => {
+  const sent = [];
+  const aws = async (_service, action, input) => {
+    if (action === 'describe-stacks' || action === 'describe-change-set')
+      throw new AwsSetupError('aws_setup_not_found');
+    if (action === 'validate-template') return {};
+    if (action === 'create-change-set') {
+      sent.push(input);
+      return { StackId: 'stack-id', Id: 'change-id' };
+    }
+    throw new Error(`unexpected ${action}`);
+  };
+  const run = (stage, resourceTypes) =>
+    executeSetupStack({
+      aws,
+      state: { operationId: uuid, stages: {} },
+      stage,
+      save: async () => {},
+      spec: { name: `example-${stage}`, disposition: 'create' },
+      body,
+      parameters: {},
+      resourceTypes,
+    });
+  await run('workload');
+  await run('console', ['AWS::S3::Bucket']);
+  assert.equal(Object.hasOwn(sent[0], 'ResourceTypes'), false);
+  assert.deepEqual(sent[1].ResourceTypes, ['AWS::S3::Bucket']);
+  for (const invalid of [[], ['Custom::X'], 'AWS::S3::Bucket', [1]])
+    await assert.rejects(run('console', invalid), /stage_inputs_invalid/u);
+  assert.equal(sent.length, 2);
+});
+
 test('a refusal AWS gave before running the execution can be resent, an unknown outcome cannot', async () => {
   const state = { operationId: uuid, stages: {} };
   let change;

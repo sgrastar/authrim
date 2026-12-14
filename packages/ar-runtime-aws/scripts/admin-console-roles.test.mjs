@@ -6,6 +6,12 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 import { parse } from 'yaml';
+import {
+  CONSOLE_RESOURCE_TYPES,
+  consoleRoleName,
+  consoleStaticBucketName,
+} from './setup-console-config.mjs';
+import { ENVIRONMENT_NAME, ENVIRONMENT_STACK_SUFFIXES } from './setup-execution-plan.mjs';
 
 const customTags = [
   { tag: '!Ref', resolve: (value) => ({ Ref: value }) },
@@ -44,9 +50,14 @@ test('a separate, small bootstrap-side stack: three resources, two outputs, unde
       Action: 'sts:AssumeRole',
     },
   ]);
-  // Only Allow statements; nothing grants every action of a service or every action at all.
+  // Allow statements, and one Deny (no resource import); nothing grants every action of a service
+  // or every action at all.
   for (const statement of all) {
-    assert.equal(statement.Effect, 'Allow');
+    assert.equal(
+      statement.Effect,
+      statement.Sid === 'NoResourceImportIntoConsoleStack' ? 'Deny' : 'Allow',
+      statement.Sid
+    );
     for (const action of actions(statement)) {
       assert.match(action, /^[a-z0-9]+:[A-Za-z]+$/u, action);
     }
@@ -69,7 +80,7 @@ test('no Route 53, no certificate requests, no other stack, no other hosted zone
   for (const statement of iam)
     assert.equal(
       statement.Resource['Fn::Sub'],
-      'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+      'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
     );
   assert.deepEqual(bySid('CreateOnlyBoundaryCappedConsoleRole').Condition, {
     ArnEquals: { 'iam:PermissionsBoundary': { Ref: 'ConsolePermissionsBoundary' } },
@@ -106,8 +117,9 @@ test('every resource names the console stack or an exact parameter; wildcards ar
         assert.deepEqual(statement.Condition, {
           StringEquals: { 'aws:RequestedRegion': { Ref: 'AWS::Region' } },
         });
-      } else if (value.includes('${ConsoleStackName}')) {
-        // Named after the console stack (its function, role, logs, static bucket, change sets).
+      } else if (value.includes('${ConsoleStackName}') || value.includes('${StaticBucketName}')) {
+        // Exact names of the console stack's resources (function, role, logs, secret, static
+        // bucket, change sets); no prefix wildcard (the collision walk below).
       } else if (value.includes('${AssetsBucketName}/${AssetPrefix}*'))
         assert.deepEqual(actions(statement), ['s3:GetObject', 's3:GetObjectVersion']);
       else if (value.endsWith('::/apis/*/stages"}')) {
@@ -191,8 +203,8 @@ test("the operator: the console stack's change sets through this role, its stati
     actions(s).some((action) => action.startsWith('cloudformation:'))
   ))
     assert.equal(statement.Resource['Fn::Sub'], stack);
-  assert.deepEqual(statements[0].Condition, {
-    ArnEquals: { 'cloudformation:RoleArn': { 'Fn::GetAtt': ['ConsoleCfnServiceRole', 'Arn'] } },
+  assert.deepEqual(statements[0].Condition.ArnEquals, {
+    'cloudformation:RoleArn': { 'Fn::GetAtt': ['ConsoleCfnServiceRole', 'Arn'] },
   });
   const pass = statements.find((s) => actions(s).includes('iam:PassRole'));
   assert.deepEqual(pass.Resource, { 'Fn::GetAtt': ['ConsoleCfnServiceRole', 'Arn'] });
@@ -202,7 +214,7 @@ test("the operator: the console stack's change sets through this role, its stati
   const s3 = statements.find((s) => actions(s).includes('s3:PutObject'));
   assert.equal(
     s3.Resource['Fn::Sub'],
-    'arn:${AWS::Partition}:s3:::${ConsoleStackName}-staticbucket-*/_authrim_admin/immutable/*'
+    'arn:${AWS::Partition}:s3:::${StaticBucketName}/_authrim_admin/immutable/*'
   );
   // No IAM editing, no deletes, no Route 53 or ACM for the operator.
   const operatorActions = statements.flatMap(actions);
@@ -211,6 +223,7 @@ test("the operator: the console stack's change sets through this role, its stati
     ['iam:PassRole']
   );
   assert.ok(!operatorActions.some((action) => /Delete|route53|acm:/u.test(action)));
+  assert.ok(!operatorActions.includes('cloudformation:UpdateStack'));
 });
 
 test('parameters pin the stack name to the static bucket rule and the exact layer account', () => {
@@ -229,8 +242,9 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
   // HTTP API: CreateApi with Tags is POST /apis plus POST on the new API's /tags/ resource.
   const create = bySid('CreateConsoleHttpApi');
   assert.deepEqual(actions(create), ['apigateway:POST']);
-  assert.deepEqual(create.Condition, {
-    StringEquals: { ...stackTag, 'apigateway:Request/ApiName': { Ref: 'ConsoleStackName' } },
+  assert.deepEqual(create.Condition.StringEquals, {
+    ...stackTag,
+    'apigateway:Request/ApiName': { Ref: 'ConsoleStackName' },
   });
   const tags = bySid('TagConsoleHttpApiOnCreation');
   assert.deepEqual(actions(tags), ['apigateway:POST']);
@@ -238,7 +252,7 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
     tags.Resource['Fn::Sub'],
     'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/arn%3A${AWS::Partition}%3Aapigateway%3A${AWS::Region}%3A%3A%2Fv2%2Fapis%2F*'
   );
-  assert.deepEqual(tags.Condition, { StringEquals: stackTag });
+  assert.deepEqual(tags.Condition.StringEquals, stackTag);
   // Stage: CreateStage also authorizes apigateway:TagResource on the stage collection.
   const stage = bySid('TagConsoleStageOnCreation');
   assert.equal(
@@ -255,7 +269,7 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
     'cloudfront:CreateDistributionWithTags',
     'cloudfront:TagResource',
   ]);
-  assert.deepEqual(distribution.Condition, { StringEquals: stackTag });
+  assert.deepEqual(distribution.Condition.StringEquals, stackTag);
   // Function, role and log group: tagging on the exact console names, no tag condition.
   for (const [sid, action] of [
     ['ManageConsoleFunction', 'lambda:TagResource'],
@@ -287,4 +301,215 @@ test('a failed first deploy can roll back: every deletable console resource can 
   assert.deepEqual(bySid('ManageOnlyConsoleTaggedDistribution').Condition, {
     StringEquals: { 'aws:ResourceTag/authrim:stack': { Ref: 'ConsoleStackName' } },
   });
+});
+
+const workloadBody = await readFile(
+  new URL('../deploy/admin-console-workload.yaml', import.meta.url),
+  'utf8'
+);
+const workload = parse(workloadBody);
+
+test("no import, and only the console template's resource types, in any change set", () => {
+  const statements = operator.PolicyDocument.Statement;
+  const stack = {
+    'Fn::Sub':
+      'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ConsoleStackName}/*',
+  };
+  const deny = statements.find((s) => s.Sid === 'NoResourceImportIntoConsoleStack');
+  assert.deepEqual(deny, {
+    Sid: 'NoResourceImportIntoConsoleStack',
+    Effect: 'Deny',
+    Action: 'cloudformation:CreateChangeSet',
+    Resource: stack,
+    Condition: { Null: { 'cloudformation:ImportResourceTypes': 'false' } },
+  });
+  const allow = statements.find((s) => s.Sid === 'ConsoleChangesUseConsoleServiceRole');
+  assert.deepEqual(allow.Condition, {
+    ArnEquals: { 'cloudformation:RoleArn': { 'Fn::GetAtt': ['ConsoleCfnServiceRole', 'Arn'] } },
+    Null: { 'cloudformation:ResourceTypes': 'false' },
+    'ForAllValues:StringEquals': { 'cloudformation:ResourceTypes': [...CONSOLE_RESOURCE_TYPES] },
+  });
+  // The list is exactly the workload template's types: no custom resource, nested stack or
+  // macro-produced type can be deployed with the console service role.
+  const used = [...new Set(Object.values(workload.Resources).map((r) => r.Type))].sort();
+  assert.deepEqual([...CONSOLE_RESOURCE_TYPES].sort(), used);
+  assert.ok(!used.some((type) => /^Custom::|CloudFormation::(Stack|CustomResource)$/u.test(type)));
+  // The only CreateChangeSet Allow is that one.
+  assert.equal(
+    statements.filter(
+      (s) => s.Effect === 'Allow' && actions(s).includes('cloudformation:CreateChangeSet')
+    ).length,
+    1
+  );
+});
+
+test('tag writes on creation carry the stack tag and no other tag key', () => {
+  const keys = { 'aws:TagKeys': ['authrim:stack', 'aws:cloudformation:*'] };
+  for (const sid of [
+    'CreateConsoleHttpApi',
+    'TagConsoleHttpApiOnCreation',
+    'CreateConsoleDistribution',
+  ])
+    assert.deepEqual(bySid(sid).Condition['ForAllValues:StringLike'], keys, sid);
+  // The stage statement stays as recorded on real AWS (no tags in that request to condition on).
+  assert.equal(bySid('TagConsoleStageOnCreation').Condition, undefined);
+});
+
+test('exact names: the static bucket and the function role, the same in both templates', () => {
+  assert.equal(
+    bySid('ManageOnlyConsoleStaticBucket').Resource['Fn::Sub'],
+    'arn:${AWS::Partition}:s3:::${StaticBucketName}'
+  );
+  assert.equal(
+    template.Parameters.StaticBucketName.AllowedPattern,
+    workload.Parameters.StaticBucketName.AllowedPattern.replace(/^\^\$\|/u, '')
+  );
+  const bucket = consoleStaticBucketName({
+    accountId: '123456789012',
+    region: 'ap-northeast-1',
+    consoleStackName: 'fresh-test-console',
+  });
+  assert.match(bucket, new RegExp(template.Parameters.StaticBucketName.AllowedPattern, 'u'));
+  assert.ok(bucket.length <= 63);
+  // At the longest console stack name, still within S3's limit.
+  assert.ok(
+    consoleStaticBucketName({
+      accountId: '123456789012',
+      region: 'ap-southeast-1',
+      consoleStackName: 'a'.repeat(36),
+    }).length <= 63
+  );
+  // Distinct per account and Region, stable per input.
+  for (const [accountId, region] of [
+    ['210987654321', 'ap-northeast-1'],
+    ['123456789012', 'us-east-1'],
+  ])
+    assert.notEqual(
+      consoleStaticBucketName({ accountId, region, consoleStackName: 'fresh-test-console' }),
+      bucket
+    );
+  assert.equal(
+    consoleStaticBucketName({
+      accountId: '123456789012',
+      region: 'ap-northeast-1',
+      consoleStackName: 'fresh-test-console',
+    }),
+    bucket
+  );
+  assert.equal(consoleRoleName('fresh-test-console'), 'fresh-test-console-function');
+  assert.match(
+    consoleRoleName('fresh-test-console'),
+    new RegExp(workload.Parameters.ConsoleRoleName.AllowedPattern, 'u')
+  );
+  assert.deepEqual(workload.Resources.ConsoleRole.Properties.RoleName, {
+    'Fn::If': ['HasConsoleRoleName', { Ref: 'ConsoleRoleName' }, { Ref: 'AWS::NoValue' }],
+  });
+  assert.deepEqual(workload.Resources.StaticBucket.Properties.BucketName, {
+    'Fn::If': ['HasStaticBucketName', { Ref: 'StaticBucketName' }, { Ref: 'AWS::NoValue' }],
+  });
+});
+
+// --- Two environments in one account and Region ------------------------------------------------
+
+const ACCOUNT = '123456789012';
+const REGION = 'ap-northeast-1';
+/** IAM's resource matching: `*` any run of characters, `?` exactly one. */
+const glob = (pattern) =>
+  new RegExp(
+    `^${pattern
+      .replace(/[.+^${}()|[\]\\]/gu, '\\$&')
+      .replace(/\*/gu, '.*')
+      .replace(/\?/gu, '.')}$`,
+    'u'
+  );
+function resolved(environment, value) {
+  const consoleStackName = `${environment}-console`;
+  const names = {
+    'AWS::Partition': 'aws',
+    'AWS::Region': REGION,
+    'AWS::AccountId': ACCOUNT,
+    'AWS::StackName': `${environment}-console-roles`,
+    ConsoleStackName: consoleStackName,
+    StaticBucketName: consoleStaticBucketName({
+      accountId: ACCOUNT,
+      region: REGION,
+      consoleStackName,
+    }),
+    AssetsBucketName: `${environment}-${ACCOUNT}-${REGION}-assets`,
+    AssetPrefix: `${environment}/`,
+  };
+  return value.replace(/\$\{([^}]+)\}/gu, (_, key) => {
+    assert.ok(key in names, key);
+    return names[key];
+  });
+}
+/** Every resource pattern that is scoped by this environment's names (not tag- or id-bound). */
+const scoped = all.flatMap((statement) =>
+  list(statement.Resource)
+    .map((resource) => resource?.['Fn::Sub'])
+    .filter((value) =>
+      /\$\{(?:ConsoleStackName|StaticBucketName|AssetsBucketName)\}/u.test(value ?? '')
+    )
+    .map((value) => ({ sid: statement.Sid, value }))
+);
+/** What an environment owns, as concrete ARNs: its console resources and every stack it creates. */
+function owned(environment) {
+  const concrete = scoped.map(({ value }) =>
+    resolved(environment, value).replace(/\?/gu, 'Q').replace(/\*/gu, 'Zz9-x')
+  );
+  const stacks = ['', ...ENVIRONMENT_STACK_SUFFIXES].map(
+    (suffix) =>
+      `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${environment}${suffix}/11111111-2222-4333-8444-555555555555`
+  );
+  return [...concrete, ...stacks];
+}
+
+test('a second environment whose name extends the first matches none of its resource patterns', () => {
+  assert.ok(scoped.length >= 10);
+  const first = 'x';
+  // Every name that extends the first by a piece of one of its resource names.
+  const extensions = [
+    'staticbucket',
+    'console-staticbucket',
+    'console-static',
+    'console-function',
+    'console-origin-verify',
+    'console-roles-boundary',
+    'consolex',
+    'console-x',
+    'c',
+  ].map((piece) => `${first}-${piece}`);
+  // All valid environment names (none ends in a stack suffix), so none is skipped.
+  for (const name of extensions) assert.ok(ENVIRONMENT_NAME.test(name), name);
+  for (const second of extensions)
+    for (const arn of owned(second))
+      for (const { sid, value } of scoped)
+        assert.ok(!glob(resolved(first, value)).test(arn), `${second}: ${sid} ${arn}`);
+  // And the other way round: the first environment's resources are not the second's.
+  for (const second of extensions)
+    for (const arn of owned(first))
+      for (const { sid, value } of scoped)
+        assert.ok(!glob(resolved(second, value)).test(arn), `${second} -> ${first}: ${sid}`);
+  // The walk does find a match where there is one: the environment's own resources.
+  for (const { value } of scoped)
+    assert.ok(
+      owned(first).some((arn) => glob(resolved(first, value)).test(arn)),
+      value
+    );
+});
+
+test('names that end in a stack suffix are refused, so no two environments share a stack name', () => {
+  for (const suffix of ENVIRONMENT_STACK_SUFFIXES)
+    assert.ok(!ENVIRONMENT_NAME.test(`fresh-test${suffix}`), suffix);
+  for (const name of ['fresh-test', 'fresh-test-consolex', 'console', 'db', 'fresh-dbx'])
+    assert.ok(ENVIRONMENT_NAME.test(name), name);
+  // With the suffixes refused, two different names never produce the same stack name.
+  const names = ['a', 'a-b', 'a-con', 'a-consolex', 'a-console-x', 'a-bootstrapx', 'a-kms'];
+  const stacks = new Map();
+  for (const name of names.filter((n) => ENVIRONMENT_NAME.test(n)))
+    for (const suffix of ['', ...ENVIRONMENT_STACK_SUFFIXES]) {
+      const stack = `${name}${suffix}`;
+      assert.equal(stacks.get(stack) ?? name, name, stack);
+      stacks.set(stack, name);
+    }
 });

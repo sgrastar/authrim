@@ -459,7 +459,17 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
         Parameters: change.Parameters,
         RoleARN: change.RoleARN,
         TemplateBody: change.TemplateBody,
-        Outputs: Object.entries(outputs[change.kind]).map(([OutputKey, OutputValue]) => ({
+        Outputs: Object.entries({
+          ...outputs[change.kind],
+          // The console's bucket is the exact name the plan passed (StaticBucketName).
+          ...(change.kind === 'console'
+            ? {
+                StaticBucketName: change.Parameters.find(
+                  (p) => p.ParameterKey === 'StaticBucketName'
+                ).ParameterValue,
+              }
+            : {}),
+        }).map(([OutputKey, OutputValue]) => ({
           OutputKey,
           OutputValue,
         })),

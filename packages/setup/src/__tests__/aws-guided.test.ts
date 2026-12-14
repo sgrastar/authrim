@@ -1,4 +1,5 @@
 import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -961,5 +962,16 @@ describe('Japanese texts', () => {
     const { t } = await import('../i18n/index.js');
     expect(t('awsGuided.nothing')).toBe('何もしない');
     await initI18n('en');
+  });
+});
+
+describe('aws init environment name', () => {
+  it('uses the same rule as the engine, including the reserved stack suffixes', async () => {
+    const engine = (await import(
+      // @ts-expect-error plain script of another package, no types
+      '../../../ar-runtime-aws/scripts/setup-execution-plan.mjs'
+    )) as { ENVIRONMENT_NAME: RegExp };
+    const source = readFileSync(new URL('../cli/commands/aws-guided.ts', import.meta.url), 'utf8');
+    expect(source).toContain(engine.ENVIRONMENT_NAME.source);
   });
 });

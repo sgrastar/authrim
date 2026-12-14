@@ -88,13 +88,23 @@ export async function executeSetupStack({
   roleArn,
   allowUpdate = false,
   expectedStackId,
+  resourceTypes,
 }) {
+  if (
+    resourceTypes !== undefined &&
+    (!Array.isArray(resourceTypes) ||
+      resourceTypes.length === 0 ||
+      resourceTypes.some((type) => typeof type !== 'string' || !/^AWS::\w+::\w+$/u.test(type)))
+  )
+    fail('stage_inputs_invalid');
   const inputHash = setupDigest(
     canonicalSetupJson({
       template: setupDigest(body),
       parameters,
       roleArn: roleArn ?? null,
       stack: spec.name,
+      // Only when given, so every other stage keeps its recorded input hash.
+      ...(resourceTypes === undefined ? {} : { resourceTypes }),
     })
   );
   let record = state.stages[stage];
@@ -163,6 +173,8 @@ export async function executeSetupStack({
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
       Capabilities: ['CAPABILITY_NAMED_IAM'],
+      // CloudFormation refuses a template with any other type; IAM can require this list.
+      ...(resourceTypes === undefined ? {} : { ResourceTypes: resourceTypes }),
       ...(roleArn ? { RoleARN: roleArn } : {}),
       Description: `Authrim ${stage}; pinned input ${inputHash}`,
     });

@@ -80,7 +80,11 @@ export interface AwsInitDependencies {
 }
 
 /** The engine's environment name rule (setup-guided-layout.mjs); the engine re-checks it. */
-const ENVIRONMENT_NAME = /^[a-z][a-z0-9-]{0,27}$/u;
+// Same rule as the engine's ENVIRONMENT_NAME (setup-execution-plan.mjs): the endings below are the
+// suffixes of this environment's own stack names, so a name ending in one would collide with
+// another environment's stacks.
+const ENVIRONMENT_NAME =
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const MFA_SERIAL = /^arn:aws:iam::\d{12}:mfa\/[A-Za-z0-9+=,.@_/-]{1,512}$/u;

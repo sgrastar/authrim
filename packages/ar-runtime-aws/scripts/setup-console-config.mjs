@@ -17,6 +17,7 @@
  * console cannot deploy different code under the same plan.
  * Absent, nothing changes: the low-level path keeps its manual console step.
  */
+import { createHash } from 'node:crypto';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 
 export const CONSOLE_STACK = 'console';
@@ -33,6 +34,51 @@ const HASH = /^[a-f0-9]{64}$/u;
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 /** The console origin-verify secret's name: the console stack's name and a fixed suffix. */
 export const originVerifySecretName = (consoleStackName) => `${consoleStackName}-origin-verify`;
+
+/**
+ * The console static bucket's exact name. Generated names (`<stack>-staticbucket-<random>`) can
+ * only be granted by prefix, and another environment named `<name>-console-staticbucket` has a
+ * bucket under that prefix; an exact name is granted exactly. Derived from the account, the Region
+ * and the console stack, so it is stable across runs and distinct per environment; 16 hex digits
+ * keep it within S3's 63 characters (stack name at most 36 + 8 + 16).
+ */
+export function consoleStaticBucketName({ accountId, region, consoleStackName }) {
+  if (
+    !/^\d{12}$/u.test(accountId ?? '') ||
+    !/^[a-z]{2}(?:-[a-z]+)+-\d$/u.test(region ?? '') ||
+    !/^[a-z][a-z0-9-]{0,35}$/u.test(consoleStackName ?? '')
+  )
+    fail();
+  const digest = createHash('sha256')
+    .update(`authrim-console-static\n${accountId}\n${region}\n${consoleStackName}`)
+    .digest('hex');
+  return `${consoleStackName}-static-${digest.slice(0, 16)}`;
+}
+
+/** The console function's role: an exact name, so its rights name exactly one role. */
+export const consoleRoleName = (consoleStackName) => `${consoleStackName}-function`;
+
+/**
+ * Every resource type of deploy/admin-console-workload.yaml. Sent as the console change set's
+ * ResourceTypes, which CloudFormation enforces against the template, and required by the
+ * operator's policy (cloudformation:ResourceTypes): no custom resource, nested stack or other
+ * type can be added to the console stack.
+ */
+export const CONSOLE_RESOURCE_TYPES = Object.freeze([
+  'AWS::ApiGatewayV2::Api',
+  'AWS::ApiGatewayV2::Integration',
+  'AWS::ApiGatewayV2::Route',
+  'AWS::ApiGatewayV2::Stage',
+  'AWS::CloudFront::Distribution',
+  'AWS::CloudFront::OriginAccessControl',
+  'AWS::CloudFront::ResponseHeadersPolicy',
+  'AWS::IAM::Role',
+  'AWS::Lambda::Function',
+  'AWS::Lambda::Permission',
+  'AWS::Logs::LogGroup',
+  'AWS::S3::Bucket',
+  'AWS::S3::BucketPolicy',
+]);
 
 /** The console package pins (packageGuidedConsole's result without its local paths). */
 export function normalizeConsolePackage(value) {

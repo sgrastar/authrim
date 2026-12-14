@@ -13,7 +13,12 @@ Metadata:
       creates the console stack's change sets through the service role here, as it does for the
       foundation, database and workload stacks.
     must:
-      - Every right names the console stack, its generated resources or an exact parameter value.
+      - Every right names the console stack, its resources' exact names or an exact parameter value.
+      - Ids that exist only once created (API, distribution) are bound by the stack tag; tags are
+        written only on creation requests that carry the stack tag.
+      - The operator cannot import resources into the console stack, and its change sets carry
+        exactly the console template's resource types; so the service role only ever acts on
+        resources this stack created.
       - No Route 53, no certificate requests and no IAM rights for the operator.
       - The console function's role is boundary-capped; only that boundary may be attached.
       - The origin-verify secret is read by CloudFormation only (a version-pinned dynamic reference).
@@ -29,6 +34,13 @@ Parameters:
     AllowedPattern: '^[a-z][a-z0-9-]{0,35}$'
     Description: >-
       The console stack. Lowercase: it is also the prefix of its static bucket's generated name.
+  StaticBucketName:
+    Type: String
+    AllowedPattern: '^[a-z][a-z0-9-]{0,35}-static-[a-f0-9]{16}$'
+    Description: >-
+      The console static bucket's exact name (setup-console-config.mjs consoleStaticBucketName:
+      the console stack name and a digest of account, Region and stack). Exact, never a prefix:
+      another environment's name may extend this one.
   AssetsBucketName:
     Type: String
     AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
@@ -108,7 +120,7 @@ Resources:
               - Sid: CreateOnlyBoundaryCappedConsoleRole
                 Effect: Allow
                 Action: iam:CreateRole
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
                 Condition:
                   ArnEquals:
                     iam:PermissionsBoundary: !Ref ConsolePermissionsBoundary
@@ -119,11 +131,11 @@ Resources:
                   [iam:GetRole, iam:DeleteRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
                    iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
                    iam:TagRole, iam:UntagRole]
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
               - Sid: PassOnlyConsoleRoleToLambda
                 Effect: Allow
                 Action: iam:PassRole
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
                 Condition:
                   StringEquals:
                     iam:PassedToService: lambda.amazonaws.com
@@ -185,7 +197,7 @@ Resources:
                    s3:GetAccelerateConfiguration, s3:GetBucketObjectLockConfiguration,
                    s3:GetAnalyticsConfiguration, s3:GetInventoryConfiguration,
                    s3:GetMetricsConfiguration, s3:GetIntelligentTieringConfiguration]
-                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConsoleStackName}-staticbucket-*'
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${StaticBucketName}'
               - Sid: CreateConsoleHttpApi
                 Effect: Allow
                 Action: apigateway:POST
@@ -194,6 +206,10 @@ Resources:
                   StringEquals:
                     aws:RequestTag/authrim:stack: !Ref ConsoleStackName
                     apigateway:Request/ApiName: !Ref ConsoleStackName
+                  ForAllValues:StringLike:
+                    # The stack tag only (and CloudFormation's own aws:cloudformation:* tags, should
+                    # they appear in the request): no other tag key another policy may trust.
+                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
               - Sid: TagConsoleHttpApiOnCreation
                 Effect: Allow
                 Action: apigateway:POST
@@ -201,6 +217,10 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+                  ForAllValues:StringLike:
+                    # The stack tag only (and CloudFormation's own aws:cloudformation:* tags, should
+                    # they appear in the request): no other tag key another policy may trust.
+                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
               - Sid: TagConsoleStageOnCreation
                 Effect: Allow
                 Action: apigateway:TagResource
@@ -227,6 +247,10 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+                  ForAllValues:StringLike:
+                    # The stack tag only (and CloudFormation's own aws:cloudformation:* tags, should
+                    # they appear in the request): no other tag key another policy may trust.
+                    aws:TagKeys: ['authrim:stack', 'aws:cloudformation:*']
               - Sid: ManageOnlyConsoleTaggedDistribution
                 Effect: Allow
                 # prettier-ignore
@@ -239,6 +263,12 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
+              # Not narrower than the account: neither type takes tags on creation (the API model has
+              # no Tags member for CreateOriginAccessControl or CreateResponseHeadersPolicy), and
+              # their ARNs carry the generated id, not the name the template sets. What keeps this
+              # to the console's own two: the service role acts only through this stack, the
+              # operator may not import into it (NoResourceImportIntoConsoleStack), and a template
+              # can only update or delete what the stack itself created.
               - Sid: ManageConsoleOriginAccessAndHeaders
                 Effect: Allow
                 # prettier-ignore
@@ -285,6 +315,30 @@ Resources:
             Condition:
               ArnEquals:
                 cloudformation:RoleArn: !GetAtt ConsoleCfnServiceRole.Arn
+              # The request must list its resource types (CloudFormation then refuses a template
+              # with any other type), and only the console template's: no custom resource, nested
+              # stack or other type can reach the service role.
+              'Null':
+                cloudformation:ResourceTypes: 'false'
+              ForAllValues:StringEquals:
+                # prettier-ignore
+                cloudformation:ResourceTypes:
+                  [AWS::ApiGatewayV2::Api, AWS::ApiGatewayV2::Integration, AWS::ApiGatewayV2::Route,
+                 AWS::ApiGatewayV2::Stage, AWS::CloudFront::Distribution,
+                 AWS::CloudFront::OriginAccessControl, AWS::CloudFront::ResponseHeadersPolicy,
+                 AWS::IAM::Role, AWS::Lambda::Function, AWS::Lambda::Permission,
+                 AWS::Logs::LogGroup, AWS::S3::Bucket, AWS::S3::BucketPolicy]
+          - Sid: NoResourceImportIntoConsoleStack
+            # An IMPORT change set would adopt an existing resource (an origin access control, a
+            # headers policy, anything not owned by a stack) and let the service role change or
+            # delete it. ImportResourceTypes is set from ResourcesToImport, which every IMPORT change
+            # set must carry; denied whenever it is present.
+            Effect: Deny
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ConsoleStackName}/*'
+            Condition:
+              'Null':
+                cloudformation:ImportResourceTypes: 'false'
           - Sid: ExecuteAndInspectOnlyConsoleStack
             Effect: Allow
             # prettier-ignore
@@ -302,7 +356,7 @@ Resources:
           - Sid: PublishOnlyConsoleStaticFiles
             Effect: Allow
             Action: [s3:PutObject, s3:GetObject]
-            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConsoleStackName}-staticbucket-*/_authrim_admin/immutable/*'
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${StaticBucketName}/_authrim_admin/immutable/*'
 
 Outputs:
   ConsoleCfnServiceRoleArn:

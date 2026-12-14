@@ -89,6 +89,20 @@ Parameters:
     Default: ''
     AllowedPattern: ^$|^/[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$
     Description: Optional S3 key prefix (leading slash, no trailing slash) the static files are uploaded under.
+  StaticBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[a-z][a-z0-9-]{0,35}-static-[a-f0-9]{16}$
+    Description: >-
+      Optional exact name of the static bucket (the guided path's, granted exactly by
+      admin-console-roles.yaml). Empty keeps a generated name.
+  ConsoleRoleName:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[a-z][a-z0-9-]{0,35}-function$
+    Description: >-
+      Optional exact name of the console function's role (the guided path's, granted exactly by
+      admin-console-roles.yaml). Empty keeps a generated name.
   PermissionsBoundaryArn:
     Type: String
     Default: ''
@@ -253,6 +267,16 @@ Conditions:
       - Fn::Equals:
           - Ref: ConsoleSecretArn
           - ''
+  HasStaticBucketName:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: StaticBucketName
+          - ''
+  HasConsoleRoleName:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: ConsoleRoleName
+          - ''
   HasPermissionsBoundary:
     Fn::Not:
       - Fn::Equals:
@@ -317,6 +341,11 @@ Resources:
         must:
           - No VPC, no wildcard resources and no other actions.
     Properties:
+      RoleName:
+        Fn::If:
+          - HasConsoleRoleName
+          - Ref: ConsoleRoleName
+          - Ref: AWS::NoValue
       PermissionsBoundary:
         Fn::If:
           - HasPermissionsBoundary
@@ -365,7 +394,14 @@ Resources:
         must:
           - Private; only the CloudFront distribution reads it, through origin access control.
           - Retained, so a stack delete never removes files an older console ZIP still references.
+          - With an exact StaticBucketName a retained bucket keeps its name, so re-creating a deleted
+            stack needs that bucket removed first (resource import is refused to the operator).
     Properties:
+      BucketName:
+        Fn::If:
+          - HasStaticBucketName
+          - Ref: StaticBucketName
+          - Ref: AWS::NoValue
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
