@@ -130,6 +130,7 @@ const API_PROFILES = {
   m0_setup: 'm0',
   m1_settings: 'm1_settings',
   m2_admin: 'm2_admin',
+  m3_directory: 'm3_directory',
 } as const;
 
 type FailureStage =

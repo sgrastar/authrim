@@ -10,7 +10,11 @@ const refuse = (code) => {
 const ENROLMENT_STATES = ['open', 'closed'];
 /** The only write set the Admin API can be given: the Settings API (environment banner save). */
 /** Each write set's route profile; the Admin database's grant profile has the set's own name. */
-const WRITE_SETS = { settings: 'm1_settings', administration: 'm2_admin' };
+const WRITE_SETS = {
+  settings: 'm1_settings',
+  administration: 'm2_admin',
+  directory: 'm3_directory',
+};
 
 /**
  * The runtime's same-host rule (`sharesAwsAdminHost` in src/admin/admin-api-config.ts), kept equal
@@ -37,7 +41,8 @@ export function sharesSetupAdminHost(adminOrigin, issuerUrl) {
  *
  * `writes` (absent keeps the API read-only) deploys Admin API writes in mode `read_write`:
  * `settings` the Settings API's save (route profile `m1_settings`), `administration` that plus
- * managing the administrators themselves (`m2_admin`). It goes with the Admin database's grant
+ * managing the administrators themselves (`m2_admin`), `directory` that plus the tenant update,
+ * client update and client secret rotation in the Core database (`m3_directory`). It goes with the Admin database's grant
  * profile of the same name (both directions), needs the Control database and the admin audit store (the
  * save's audit is co-committed in the Admin database), and excludes an open enrolment: the setup
  * grant is withdrawn before any write is possible. An admin audit store without `writes` is

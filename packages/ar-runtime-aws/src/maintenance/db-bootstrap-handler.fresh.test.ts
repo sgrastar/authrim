@@ -636,6 +636,75 @@ describe('fresh environment with the admin audit log store and settings writes',
     expect(h.initDatabases).not.toHaveBeenCalled();
   });
 
+  it('parses the directory profile under the same rules as settings', () => {
+    const DIRECTORY = { ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' };
+    expect(mod.parseMaintenanceConfiguration(freshEnv(DIRECTORY))).toMatchObject({
+      adminAuditStore: true,
+      controlDatabase: true,
+      adminDatabaseProfile: 'directory',
+    });
+    for (const overrides of [
+      { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled', AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' },
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' },
+    ])
+      expect(() => mod.parseMaintenanceConfiguration(freshEnv(overrides))).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+  });
+
+  it('generates the Core writer role with the store, and hands it to every initialise', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const stored = JSON.parse(state.runtime ?? '{}') as {
+      adminCoreWriterDatabaseUrl: string;
+      adminCoreDatabaseUrl: string;
+    };
+    const url = new URL(stored.adminCoreWriterDatabaseUrl);
+    expect(decodeURIComponent(url.username)).toMatch(/_core_admin_writer$/u);
+    expect(url.pathname).toBe(new URL(stored.adminCoreDatabaseUrl).pathname);
+    expect(url.password).not.toBe(new URL(stored.adminCoreDatabaseUrl).password);
+    const settings = h.initDatabases.mock.calls[0][0] as {
+      adminCoreWriter?: { user: string; connectionString: string };
+      adminRuntime?: { profile: string };
+    };
+    expect(settings.adminCoreWriter?.connectionString).toBe(stored.adminCoreWriterDatabaseUrl);
+    expect(settings.adminRuntime?.profile).toBe('settings');
+    // The directory profile on the same stored secret.
+    await run(
+      { action: 'initialize' },
+      freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' })
+    );
+    const directory = h.initDatabases.mock.calls[1][0] as {
+      adminCoreWriter?: { user: string };
+      adminRuntime?: { profile: string };
+    };
+    expect(directory.adminRuntime?.profile).toBe('directory');
+    expect(directory.adminCoreWriter?.user).toBe(settings.adminCoreWriter?.user);
+  });
+
+  it('refuses the directory profile on a secret stored before the writer existed', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const { adminCoreWriterDatabaseUrl: _dropped, ...earlier } = JSON.parse(
+      state.runtime ?? '{}'
+    ) as Record<string, unknown>;
+    state.runtime = canonicalRestoreJson(earlier);
+    h.initDatabases.mockClear();
+    // Still fine at the profiles that do not need it.
+    await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).resolves.toMatchObject({
+      status: 'initialized',
+    });
+    expect(
+      (h.initDatabases.mock.calls[0][0] as Record<string, unknown>).adminCoreWriter
+    ).toBeUndefined();
+    h.initDatabases.mockClear();
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' })
+      )
+    ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
   it('refuses a stored store the log store would not accept', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
     const stored = JSON.parse(state.runtime ?? '{}') as {

@@ -7,6 +7,7 @@ import {
   CONTROL_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
   PII_RUNTIME_PERMISSION_MANIFEST,
+  buildPostgresAdminDirectoryWriterGrantStatements,
   buildPostgresRuntimeGrantStatements,
   buildPostgresSelectOnlyGrantStatements,
 } from '../../../ar-lib-core/src/db/runtime-role-permissions';
@@ -46,7 +47,9 @@ export interface MaintenanceDatabase {
  * platform administrator's passkey through a setup token (closed again by `close-admin-setup`);
  * `settings` adds the writes of a Settings API save committed with its admin audit record (the
  * `m1_settings` Admin API); `administration` adds to those the writes of managing the administrators
- * themselves, each committed with its audit record (the `m2_admin` Admin API); `read_write` is for an AWS side that later becomes the writable
+ * themselves, each committed with its audit record (the `m2_admin` Admin API); `directory` adds to
+ * those the Admin side of the tenant and client writes (the `m3_directory` Admin API; their Core
+ * side is the Core writer role's, see adminCoreWriterGrantStatements); `read_write` is for an AWS side that later becomes the writable
  * primary. No profile allows DDL,
  * TRUNCATE or ownership.
  */
@@ -56,6 +59,7 @@ export const ADMIN_DATABASE_PROFILES = [
   'setup',
   'settings',
   'administration',
+  'directory',
 ] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
@@ -103,6 +107,24 @@ export function adminReaderGrantStatements(family: AdminReaderFamily, role: stri
   identifier(role);
   const manifest = ADMIN_READER_MANIFESTS[family] ?? invalid();
   return buildPostgresSelectOnlyGrantStatements(manifest, role);
+}
+/**
+ * The statements that set the Admin API's Core writer role's rights (`<core database>_admin_writer`):
+ * revoke everything, then, only while the Admin database is at the `directory` profile, SELECT as
+ * the Core reader has plus the Core manifest's adminDirectoryWriterExceptions. At any other profile
+ * the role keeps CONNECT and no table right at all.
+ */
+export function adminCoreWriterGrantStatements(
+  role: string,
+  profile: AdminDatabaseProfile
+): string[] {
+  identifier(role);
+  if (!(ADMIN_DATABASE_PROFILES as readonly string[]).includes(profile)) invalid();
+  return buildPostgresAdminDirectoryWriterGrantStatements(
+    CORE_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    profile === 'directory'
+  );
 }
 /** The fence's Control tables (control/control-rollout-tables.ts), re-exported for maintenance callers. */
 export { CONTROL_ROLLOUT_READER_TABLES };
@@ -322,6 +344,11 @@ export async function initializeMaintenanceDatabases(input: {
   adminRuntime?: MaintenanceRuntimeRole;
   /** The SELECT-only Core and PII roles of the admin console; required exactly with adminRuntime. */
   adminReaders?: MaintenanceAdminReaders;
+  /**
+   * The Admin API's Core writer role (`<core database>_admin_writer`); only with adminRuntime, and
+   * required when its profile is `directory`. Granted writes only at that profile.
+   */
+  adminCoreWriter?: MaintenanceReaderRole;
   /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
   controlRuntime?: MaintenanceReaderRole;
   clientFactory?: MaintenanceSqlFactory;
@@ -367,6 +394,19 @@ export async function initializeMaintenanceDatabases(input: {
       invalid();
     identifier(role.user);
   }
+  const writer = input.adminCoreWriter;
+  if (writer !== undefined && runtime === undefined) invalid();
+  if (runtime?.profile === 'directory' && writer === undefined) invalid();
+  if (
+    writer &&
+    (writer.user !== `${target('core').name}_admin_writer` ||
+      names.includes(writer.user) ||
+      writer.user === runtime?.user ||
+      readerRoles.some(({ role }) => role.user === writer.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(writer.password))
+  )
+    invalid();
+  if (writer) identifier(writer.user);
   const control = input.controlRuntime;
   if ((control === undefined) !== (input.databases.control === undefined)) invalid();
   if (
@@ -374,6 +414,7 @@ export async function initializeMaintenanceDatabases(input: {
     (control.user !== `${target('control').name}_runtime` ||
       names.includes(control.user) ||
       control.user === runtime?.user ||
+      control.user === writer?.user ||
       readerRoles.some(({ role }) => role.user === control.user) ||
       !/^[A-Za-z0-9_-]{43}$/u.test(control.password))
   )
@@ -384,6 +425,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...names,
     ...(runtime ? [runtime.user] : []),
     ...readerRoles.map(({ role }) => role.user),
+    ...(writer ? [writer.user] : []),
     ...(control ? [control.user] : []),
   ]);
   // Preflight all destinations before changing any one of them.
@@ -411,7 +453,11 @@ export async function initializeMaintenanceDatabases(input: {
     )
       invalid();
   }
-  for (const reader of [...readerRoles.map(({ role }) => role), ...(control ? [control] : [])]) {
+  for (const reader of [
+    ...readerRoles.map(({ role }) => role),
+    ...(writer ? [writer] : []),
+    ...(control ? [control] : []),
+  ]) {
     const role = before.roles.find((row) => row.name === reader.user);
     if (
       (role && (role.marker !== marker || !role.safe)) ||
@@ -504,6 +550,7 @@ export async function initializeMaintenanceDatabases(input: {
       await client.end();
     }
   }
+  let appliedProfile: AdminDatabaseProfile | undefined;
   if (runtime) {
     const now = input.now ?? Date.now;
     await applyRuntimeRole({
@@ -514,6 +561,7 @@ export async function initializeMaintenanceDatabases(input: {
       // and close-admin-setup also hold: setup cannot close between the check and the grant.
       statements: async (client) => {
         const profile = await effectiveAdminRuntimeProfile(client, runtime.profile, now());
+        appliedProfile = profile;
         input.onAdminRuntimeProfile?.(profile);
         return adminRuntimeGrantStatements(runtime.user, profile);
       },
@@ -530,6 +578,17 @@ export async function initializeMaintenanceDatabases(input: {
       statements: adminReaderGrantStatements(family, role.user),
       marker,
       exists: before.roles.some((row) => row.name === role.user),
+      factory,
+    });
+  // After the Admin role's: its writes follow the profile the Admin role was actually given.
+  if (writer)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target('core'),
+      runtime: writer,
+      statements: adminCoreWriterGrantStatements(writer.user, appliedProfile ?? invalid()),
+      marker,
+      exists: before.roles.some((row) => row.name === writer.user),
       factory,
     });
   if (control)

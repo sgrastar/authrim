@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
   AWS_ADMIN_API_PROFILE_WRITES,
+  AWS_ADMIN_API_PROFILE_WRITES_CORE,
+  assertAwsAdminApiSecrets,
+  awsAdminCoreDatabaseUrl,
   assertAwsAdminApiDeployment,
   assertAwsAdminAuditComposition,
   assertAwsAdminControlComposition,
@@ -192,16 +196,17 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
 });
 
 describe('the Control rule (writes need the Control database)', () => {
-  it('finds two writing compositions: m1_settings and m2_admin, each with read_write', () => {
+  it('finds three writing compositions: m1_settings, m2_admin and m3_directory, each with read_write', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({
       m0: false,
       m0_setup: false,
       m1_settings: true,
       m2_admin: true,
+      m3_directory: true,
     });
     for (const profile of ['m0', 'm0_setup'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
-    for (const profile of ['m1_settings', 'm2_admin'] as const)
+    for (const profile of ['m1_settings', 'm2_admin', 'm3_directory'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_write' })).toBe(true);
     // Any mode other than read_only counts as writing, whatever the profile.
     expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
@@ -236,5 +241,51 @@ describe('the audit rule (writes need the admin audit log store)', () => {
       expect(() =>
         assertAwsAdminAuditComposition({ composesWrites, auditStorePresent })
       ).not.toThrow();
+  });
+});
+
+describe('the Admin API Core writer URL', () => {
+  const WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
+
+  it('is used by m3_directory alone, which refuses to compose without it', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES_CORE).toEqual({
+      m0: false,
+      m0_setup: false,
+      m1_settings: false,
+      m2_admin: false,
+      m3_directory: true,
+    });
+    const urls = {
+      adminCoreDatabaseUrl: secrets.adminCoreDatabaseUrl,
+      adminCoreWriterDatabaseUrl: WRITER,
+    };
+    expect(awsAdminCoreDatabaseUrl({ profile: 'm3_directory' }, urls)).toBe(WRITER);
+    for (const profile of ['m0', 'm0_setup', 'm1_settings', 'm2_admin'] as const)
+      expect(awsAdminCoreDatabaseUrl({ profile }, urls)).toBe(secrets.adminCoreDatabaseUrl);
+    expect(() =>
+      awsAdminCoreDatabaseUrl(
+        { profile: 'm3_directory' },
+        { adminCoreDatabaseUrl: secrets.adminCoreDatabaseUrl }
+      )
+    ).toThrow(AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED);
+  });
+
+  it('accepts its own role', () => {
+    expect(() =>
+      assertAwsAdminApiSecrets({ ...secrets, adminCoreWriterDatabaseUrl: WRITER })
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['the Core owner', secrets.coreDatabaseUrl],
+    ['the PII owner', secrets.piiDatabaseUrl],
+    ['the Core reader', secrets.adminCoreDatabaseUrl],
+    ['the PII reader', secrets.adminPiiDatabaseUrl],
+    ['a URL without a user', 'postgres://db.example.test/p_core'],
+    ['a value that is not a URL', 'not a url'],
+  ])('refuses %s as the writer', (_label, url) => {
+    expect(() => assertAwsAdminApiSecrets({ ...secrets, adminCoreWriterDatabaseUrl: url })).toThrow(
+      'aws_admin_api_writer_database_url_invalid'
+    );
   });
 });

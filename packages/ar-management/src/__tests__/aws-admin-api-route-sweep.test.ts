@@ -144,4 +144,25 @@ describe('the AWS Admin API profiles against every registered route', () => {
       `);
     expect(reachable(reads, 'm2_admin')).toEqual(expect.arrayContaining([...before]));
   });
+
+  // `m3_directory` is `m2_admin` plus the three directory writes, and nothing else.
+  it('reaches under m3_directory the writes of m2_admin plus exactly the three directory writes', () => {
+    expect(
+      reachable(writes, 'm3_directory').filter(
+        (entry) => !reachable(writes, 'm2_admin').includes(entry)
+      )
+    ).toEqual([
+      'PATCH /api/admin/tenants/id-1',
+      'POST /api/admin/clients/id-1/regenerate-secret',
+      'PUT /api/admin/clients/id-1',
+    ]);
+    expect(reachable(writes, 'm3_directory')).toEqual(
+      expect.arrayContaining(reachable(writes, 'm2_admin'))
+    );
+  });
+
+  it('reaches the same reads under m3_directory as under m2_admin', () => {
+    const reads = registered(READS);
+    expect(reachable(reads, 'm3_directory')).toEqual(reachable(reads, 'm2_admin'));
+  });
 });

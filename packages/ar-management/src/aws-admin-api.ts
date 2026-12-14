@@ -218,10 +218,35 @@ const M2_ADMIN: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M3 (directory): M2 plus three writes of the tenant and client directory in the Core database,
+ * each recorded as an intent in the Admin database before the Core change, a marker committed with
+ * the Core change and an outcome after it (admin-directory-audited-mutation.ts):
+ *
+ * - `PATCH /api/admin/tenants/:id`: a tenant's name, code and description.
+ * - `PUT /api/admin/clients/:id`: a client's settings.
+ * - `POST /api/admin/clients/:id/regenerate-secret`: a client secret rotation.
+ *
+ * Not here: creating or deleting a tenant or a client, every user write, admin invitations, and
+ * every other tenant or client route (each reads or writes more than these three have been checked
+ * for on AWS). `bulk` is registered beside `/api/admin/clients/:id` (only for DELETE, but kept out
+ * of the PUT shape so that no static segment can ever be taken for a client id).
+ */
+const M3_DIRECTORY: AwsAdminApiProfile = {
+  exact: M2_ADMIN.exact,
+  patterns: [
+    ...M2_ADMIN.patterns,
+    shape('PATCH', '/api/admin/tenants/:id'),
+    shapeExcept('PUT', '/api/admin/clients', ['bulk']),
+    shape('POST', '/api/admin/clients/:id/regenerate-secret'),
+  ],
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
   m1_settings: M1_SETTINGS,
   m2_admin: M2_ADMIN,
+  m3_directory: M3_DIRECTORY,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;

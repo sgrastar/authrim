@@ -45,6 +45,8 @@ export interface AwsTenantAdminApiInput {
   /** SELECT-only reader roles on the tenant's Core and PII databases (never the owner URLs). */
   adminCoreDatabaseUrl: string;
   adminPiiDatabaseUrl: string;
+  /** A fresh environment only: the Core writer role, used by `m3_directory` alone. */
+  adminCoreWriterDatabaseUrl?: string;
   loggingCursorHmacSecret: string;
 }
 

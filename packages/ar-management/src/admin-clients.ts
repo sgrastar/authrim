@@ -99,6 +99,11 @@ import { runTenantBackupCoveredMutation } from './tenant-backup-writer';
 import { requireAdminStepUp } from './admin-step-up-gate';
 import { isSystemManagedClient } from './system-managed-clients';
 import { recordAdminOperationAudit } from './admin-operation-audit';
+import {
+  adminDirectoryAuditCoCommitEnabled,
+  runAdminDirectoryAuditedWrite,
+  type AdminDirectoryMarker,
+} from './admin-directory-audited-mutation';
 
 type AdminClientApplicationType = 'web' | 'native' | 'spa' | 'service';
 type AdminBrowserPublicClientMode = 'strict' | 'cookie_fallback';
@@ -3231,8 +3236,9 @@ async function executeAdminClientUpdate(
       );
     };
     let updatedClient: typeof existingClient | null;
-    try {
-      updatedClient = hasUpdates
+    const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
+    const updateClient = async (directoryMarker?: AdminDirectoryMarker) =>
+      hasUpdates
         ? await authCtx.repositories.client.update(
             clientId,
             updateInput,
@@ -3257,9 +3263,50 @@ async function executeAdminClientUpdate(
                         },
                       }
                     : {}),
+                  ...(directoryMarker ? { directoryMarker } : {}),
                 }
           )
         : existingClient;
+    try {
+      updatedClient = directoryAudit
+        ? // The update and its audit marker in one Core batch, between the intent and the outcome
+          // recorded in the Admin database (admin-directory-audited-mutation.ts).
+          await runAdminDirectoryAuditedWrite(c, {
+            action: 'client.updated',
+            resourceId: clientId,
+            core: authCtx.coreAdapter,
+            intentMetadata: {
+              ...(Object.keys(advanced).length ? { advanced_fields: Object.keys(advanced) } : {}),
+            },
+            change: async (marker) => {
+              const client = await updateClient(marker);
+              return {
+                value: client,
+                applied: client !== null,
+                metadata: {
+                  client_name: client?.client_name,
+                  ...(minimumIalValidation.value !== undefined
+                    ? { minimum_ial: client?.minimum_ial ?? null }
+                    : {}),
+                  ...(Object.keys(advanced).length
+                    ? { advanced_fields: Object.keys(advanced) }
+                    : {}),
+                  ...(internal.restoreAudit
+                    ? {
+                        restored_from: internal.restoreAudit.restoredFrom,
+                        ...(internal.restoreAudit.reason
+                          ? { restore_reason: internal.restoreAudit.reason }
+                          : {}),
+                      }
+                    : {}),
+                  ...(client && existingClient.enabled !== client.enabled
+                    ? { enabled_changed: client.enabled ? 'client.enabled' : 'client.disabled' }
+                    : {}),
+                },
+              };
+            },
+          })
+        : await updateClient();
       if (history && historyAdmin) {
         if (updatedClient) await finalizeHistory();
         else {
@@ -3302,7 +3349,7 @@ async function executeAdminClientUpdate(
       { bypassCache: true }
     );
     if (hasRegistryUpdate) await invalidateWebOriginRegistryCache(c.env, tenantId, clientId);
-    if (updatedClient && existingClient.enabled !== updatedClient.enabled) {
+    if (!directoryAudit && updatedClient && existingClient.enabled !== updatedClient.enabled) {
       const action = updatedClient.enabled ? 'client.enabled' : 'client.disabled';
       await recordAdminOperationAudit(c, {
         action: action,
@@ -3338,24 +3385,26 @@ async function executeAdminClientUpdate(
       minimumIalValidation.value !== undefined
         ? { minimum_ial: updatedClient?.minimum_ial ?? null }
         : {};
-    await recordAdminOperationAudit(c, {
-      action: 'client.updated',
-      resourceType: 'client',
-      resourceId: clientId,
-      metadata: {
-        client_name: updatedClient?.client_name,
-        ...minimumIalChange,
-        ...(Object.keys(advanced).length ? { advanced_fields: Object.keys(advanced) } : {}),
-        ...(internal.restoreAudit
-          ? {
-              restored_from: internal.restoreAudit.restoredFrom,
-              ...(internal.restoreAudit.reason
-                ? { restore_reason: internal.restoreAudit.reason }
-                : {}),
-            }
-          : {}),
-      },
-    });
+    // With the directory audit the outcome above is this record.
+    if (!directoryAudit)
+      await recordAdminOperationAudit(c, {
+        action: 'client.updated',
+        resourceType: 'client',
+        resourceId: clientId,
+        metadata: {
+          client_name: updatedClient?.client_name,
+          ...minimumIalChange,
+          ...(Object.keys(advanced).length ? { advanced_fields: Object.keys(advanced) } : {}),
+          ...(internal.restoreAudit
+            ? {
+                restored_from: internal.restoreAudit.restoredFrom,
+                ...(internal.restoreAudit.reason
+                  ? { restore_reason: internal.restoreAudit.reason }
+                  : {}),
+              }
+            : {}),
+        },
+      });
 
     // Only an update that touches token exchange is told what the tenant's ceilings mean for it.
     const tokenExchangeWarnings =
@@ -3637,6 +3686,12 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
         variables: { field: 'revoke_existing_tokens', reason: 'Must be boolean' },
       });
+    // The restricted Core writer of the audited path has no right on, and the Core schema has no,
+    // refresh token table to revoke from: refuse before any write.
+    if (body.revoke_existing_tokens === true && adminDirectoryAuditCoCommitEnabled(c.env))
+      return createErrorResponse(c, AR_ERROR_CODES.VALIDATION_INVALID_VALUE, {
+        variables: { field: 'revoke_existing_tokens', reason: 'Not supported in this deployment' },
+      });
     const gracePeriodHours = body.grace_period_hours;
     if (
       gracePeriodHours !== undefined &&
@@ -3731,7 +3786,37 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
     };
     let revokedTokens = 0;
     let rotated: { rowsAffected: number };
-    if (body.revoke_existing_tokens) {
+    const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
+    if (directoryAudit) {
+      // The rotation with its audit marker in one Core batch (a token revocation is refused above),
+      // between the intent and the outcome recorded in the Admin database
+      // (admin-directory-audited-mutation.ts). The marker is selected by the new hash: a random
+      // secret's, so it exists exactly when this rotation committed.
+      ({ rotated } = await runAdminDirectoryAuditedWrite(c, {
+        action: 'client.secret_regenerated',
+        resourceId: clientId,
+        core: adapter,
+        intentMetadata: {
+          grace_period_hours: gracePeriodHours,
+          revoke_existing_tokens: body.revoke_existing_tokens === true,
+        },
+        change: async (marker) => {
+          const { statement } = marker({
+            table: 'oauth_clients',
+            where: 'tenant_id = ? AND client_id = ? AND client_secret_hash = ?',
+            params: [tenantId, clientId, newSecretHash],
+          });
+          const results = await adapter.batch([rotation, statement]);
+          const done = results[0] ?? { rowsAffected: 0 };
+          const applied = done.rowsAffected === 1 && results[1]?.rowsAffected === 1;
+          return {
+            value: { rotated: done },
+            applied,
+            metadata: { grace_period_hours: gracePeriodHours, revoked_tokens: 0 },
+          };
+        },
+      }));
+    } else if (body.revoke_existing_tokens) {
       const guard = [tenantId, clientId, client.updated_at];
       const statements = [
         ...(adapter.getType() === 'postgres'
@@ -3765,15 +3850,17 @@ export async function adminClientRegenerateSecretHandler(c: Context<{ Bindings: 
       });
     }
 
-    await recordAdminOperationAudit(c, {
-      action: 'client.secret_regenerated',
-      resourceType: 'client',
-      resourceId: clientId,
-      metadata: {
-        grace_period_hours: gracePeriodHours,
-        revoked_tokens: revokedTokens,
-      },
-    });
+    // With the directory audit the outcome recorded above is this record.
+    if (!directoryAudit)
+      await recordAdminOperationAudit(c, {
+        action: 'client.secret_regenerated',
+        resourceType: 'client',
+        resourceId: clientId,
+        metadata: {
+          grace_period_hours: gracePeriodHours,
+          revoked_tokens: revokedTokens,
+        },
+      });
 
     log.info('Client secret regenerated', {
       action: 'client_secret_regenerate',
