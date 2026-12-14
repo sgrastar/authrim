@@ -59,6 +59,14 @@ export interface LoginUiClientConfig {
   retryDelayMs?: number;
   /** Retry count override for tests/debugging */
   maxRetries?: number;
+  /**
+   * How long to keep retrying while the runtime lookup registry is still propagating, counted
+   * from the first such answer. A new environment can need a few minutes; the wait is on top of
+   * `maxRetries`, which bounds every other temporary error. Override for tests/debugging.
+   */
+  propagationWaitMs?: number;
+  /** Clock override for tests. */
+  now?: () => number;
 }
 
 export interface LoginUiClientResult {
@@ -81,6 +89,7 @@ export function shouldReportLoginUiClientWarning(error?: string | null): boolean
 
 const LOGIN_UI_CLIENT_MAX_RETRIES = 8;
 const LOGIN_UI_CLIENT_RETRY_BASE_DELAY_MS = 2000;
+const LOGIN_UI_CLIENT_PROPAGATION_WAIT_MS = 5 * 60 * 1000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -122,9 +131,13 @@ function isRetryableLoginUiClientError(error?: string | null): boolean {
   );
 }
 
+/** The registry of a new environment is still being published: waiting is the whole remedy. */
+function isLookupRegistryPropagationError(error: string): boolean {
+  return error.toLowerCase().includes('lookup_registry_');
+}
+
 function describeLoginUiClientRetry(error: string): string {
-  const normalized = error.toLowerCase();
-  if (normalized.includes('lookup_registry_')) {
+  if (isLookupRegistryPropagationError(error)) {
     return 'Login UI client request is waiting for the runtime lookup registry to propagate';
   }
   return 'Login UI client request hit a temporary router readiness error';
@@ -400,14 +413,26 @@ export async function ensureLoginUiClient(
     idempotencyKeySalt,
     retryDelayMs = LOGIN_UI_CLIENT_RETRY_BASE_DELAY_MS,
     maxRetries = LOGIN_UI_CLIENT_MAX_RETRIES,
+    propagationWaitMs = LOGIN_UI_CLIENT_PROPAGATION_WAIT_MS,
+    now = Date.now,
   } = config;
   const apiCandidates = buildApiBaseUrlCandidates(apiBaseUrl, apiBaseUrls);
 
   try {
     const adminBearerTokens = new Map<string, string>();
 
-    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    // Set at the first "registry is propagating" answer; attempts made while it runs do not
+    // use up `maxRetries`.
+    let propagationDeadlineAt: number | null = null;
+    let propagationAnnounced = false;
+    let attempt = 0;
+    // Rounds that ended in another temporary error; only these count against `maxRetries`.
+    let ordinaryFailures = 0;
+    for (;;) {
+      attempt += 1;
       let retryableError: string | null = null;
+      // Kept apart from `retryableError`: a later API candidate's error must not hide it.
+      let propagationError: string | null = null;
       let lastError: string | null = null;
 
       for (const candidateApiBaseUrl of apiCandidates) {
@@ -479,12 +504,17 @@ export async function ensureLoginUiClient(
 
           if (isRetryableLoginUiClientError(message)) {
             retryableError = lastError;
+            if (isLookupRegistryPropagationError(message) && propagationWaitMs > 0) {
+              propagationError ??= lastError;
+              // The wait runs from the first such answer, not from the end of the round.
+              propagationDeadlineAt ??= now() + propagationWaitMs;
+            }
           }
         }
       }
 
       const retryReason = retryableError;
-      if (attempt >= maxRetries || retryReason === null) {
+      if (retryReason === null) {
         return {
           success: false,
           error: lastError || 'Login UI client creation failed',
@@ -492,16 +522,40 @@ export async function ensureLoginUiClient(
       }
 
       const delayMs = Math.min(retryDelayMs * attempt, 10000);
+      if (propagationError !== null && propagationDeadlineAt !== null) {
+        const remainingMs = propagationDeadlineAt - now();
+        if (remainingMs > 0) {
+          if (!propagationAnnounced) {
+            propagationAnnounced = true;
+            onProgress?.(
+              `Paused: the runtime lookup registry of this environment is still propagating, which is normal right after it is created. Setup keeps retrying on its own for up to ${Math.ceil(propagationWaitMs / 60000)} minute(s); nothing needs to be rerun.`
+            );
+          }
+          const waitMs = Math.min(delayMs, remainingMs);
+          onProgress?.(
+            `${describeLoginUiClientRetry(propagationError)} (${Math.ceil(remainingMs / 1000)}s left). Retrying in ${Math.ceil(waitMs / 1000)}s...`
+          );
+          await sleep(waitMs);
+          continue;
+        }
+        return {
+          success: false,
+          error: `${propagationError} (the runtime lookup registry did not finish propagating within ${Math.ceil(propagationWaitMs / 60000)} minute(s))`,
+        };
+      }
+
+      ordinaryFailures += 1;
+      if (ordinaryFailures >= maxRetries) {
+        return {
+          success: false,
+          error: lastError || 'Login UI client creation failed',
+        };
+      }
       onProgress?.(
         `${describeLoginUiClientRetry(retryReason)}. Retrying in ${Math.ceil(delayMs / 1000)}s...`
       );
       await sleep(delayMs);
     }
-
-    return {
-      success: false,
-      error: 'Login UI client creation timed out while waiting for the router to become reachable',
-    };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return {

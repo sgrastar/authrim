@@ -513,10 +513,10 @@ Resources:
                 Effect: Allow
                 # prettier-ignore
                 Action:
-                  [iam:DeleteRole, iam:GetRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
-                   iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
-                   iam:TagRole, iam:UntagRole]
+                  [iam:DeleteRole, iam:GetRole, iam:PutRolePolicy, iam:DeleteRolePolicy, iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies, iam:TagRole, iam:UntagRole]
                 Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/authrim-dr/workload/${WorkloadStackName}-runtime'
+              # prettier-ignore
+              - { Sid: FindServingRoleByName, Effect: Allow, Action: iam:GetRole, Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${WorkloadStackName}-runtime' }
               - Sid: PassOnlyServingRoleToLambda
                 Effect: Allow
                 Action: iam:PassRole
@@ -644,8 +644,7 @@ Resources:
                   Effect: Allow
                   # prettier-ignore
                   Action:
-                    [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT,
-                     apigateway:DELETE]
+                    [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT, apigateway:DELETE, apigateway:TagResource]
                   Resource:
                     - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/${HttpApiId}/*'
                 - !Ref 'AWS::NoValue'
@@ -665,12 +664,11 @@ Resources:
                   Effect: Allow
                   # prettier-ignore
                   Action:
-                    [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT,
-                     apigateway:DELETE, apigateway:AddCertificateToDomain,
-                     apigateway:RemoveCertificateFromDomain]
+                    [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT, apigateway:DELETE, apigateway:AddCertificateToDomain, apigateway:RemoveCertificateFromDomain]
                   Resource:
                     - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}'
                     - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${IssuerHost}/*'
+                    - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*%2Fdomainnames%2F${IssuerHost}'
                 - !Ref 'AWS::NoValue'
               - Sid: ManageStackAlarms
                 Effect: Allow

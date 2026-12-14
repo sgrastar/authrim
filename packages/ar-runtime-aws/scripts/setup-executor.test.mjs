@@ -128,6 +128,8 @@ test('CLI uses fixed argv, one attempt and redacts untrusted AWS stderr', async 
     { region, profile: 'operator' },
     {
       runProcess: async (...args) => {
+        // The CLI history setting (read before secret-bearing operations): unset.
+        if (args[1][0] === 'configure') return { exitCode: 1, stdout: '' };
         calls.push(args);
         return { exitCode: 0, stdout: '{}' };
       },
@@ -196,6 +198,8 @@ test('Lambda invoke uses supported CLI options and preserves file payload and po
     { region, profile: 'operator' },
     {
       runProcess: async (...args) => {
+        // The CLI history setting (read before secret-bearing operations): unset.
+        if (args[1][0] === 'configure') return { exitCode: 1, stdout: '' };
         calls.push(args);
         return { exitCode: 0, stdout: '{"StatusCode":204}' };
       },
@@ -408,6 +412,42 @@ test('lost create response adopts the same change set; failed stacks never auto 
   await assert.rejects(run(), /stack_failed_requires_review/u);
   assert.equal(createCount, 1);
   assert.equal(executeCount, 1);
+});
+
+test('resource types: sent with the change set only when given, and checked', async () => {
+  const sent = [];
+  const aws = async (_service, action, input) => {
+    if (action === 'describe-stacks' || action === 'describe-change-set')
+      throw new AwsSetupError('aws_setup_not_found');
+    if (action === 'validate-template') return {};
+    if (action === 'create-change-set') {
+      sent.push(input);
+      return { StackId: 'stack-id', Id: 'change-id' };
+    }
+    throw new Error(`unexpected ${action}`);
+  };
+  const run = (stage, resourceTypes) =>
+    executeSetupStack({
+      aws,
+      state: { operationId: uuid, stages: {} },
+      stage,
+      save: async () => {},
+      spec: { name: `example-${stage}`, disposition: 'create' },
+      body,
+      parameters: {},
+      resourceTypes,
+    });
+  await run('workload');
+  await run('console', ['AWS::S3::Bucket']);
+  // CloudFormation accepts only one of Capabilities and ResourceTypes.
+  assert.equal(Object.hasOwn(sent[0], 'ResourceTypes'), false);
+  assert.deepEqual(sent[0].Capabilities, ['CAPABILITY_NAMED_IAM']);
+  assert.deepEqual(sent[1].ResourceTypes, ['AWS::S3::Bucket']);
+  assert.equal(Object.hasOwn(sent[1], 'Capabilities'), false);
+  // Sent without a capability, an IAM type could never be created: refused up front.
+  for (const invalid of [[], ['Custom::X'], 'AWS::S3::Bucket', [1], ['AWS::IAM::Role']])
+    await assert.rejects(run('console', invalid), /stage_inputs_invalid/u);
+  assert.equal(sent.length, 2);
 });
 
 test('a refusal AWS gave before running the execution can be resent, an unknown outcome cannot', async () => {
@@ -853,6 +893,7 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     const lookup = (name) =>
       [...stacks.values()].find((stack) => [stack.StackName, stack.StackId].includes(name));
     const runProcess = async (_binary, args, options) => {
+      if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
       const [service, action] = args;
       const input =
         service === 'lambda' && action === 'invoke'

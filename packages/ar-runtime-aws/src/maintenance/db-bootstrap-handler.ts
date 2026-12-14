@@ -30,6 +30,7 @@ import { prepareBrowserSp } from './prepare-browser-sp';
 import { readBrowserRehearsalSnapshot } from './browser-rehearsal-snapshot';
 import { readCommittedMaintenanceActivation } from './inspect-restore';
 import {
+  adminSetupStatus,
   closeAdminSetup,
   issueAdminSetup,
   parseIssueAdminSetupInput,
@@ -283,6 +284,7 @@ const MAINTENANCE_ACTIONS = [
   'repair-audit-session-ids',
   'issue-admin-setup',
   'close-admin-setup',
+  'admin-setup-status',
   ...SIGNING_KEY_ACTIONS,
 ] as const;
 export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
@@ -290,6 +292,7 @@ export type MaintenanceAction = (typeof MAINTENANCE_ACTIONS)[number];
 const ADMIN_SETUP_ACTIONS: ReadonlySet<string> = new Set([
   'issue-admin-setup',
   'close-admin-setup',
+  'admin-setup-status',
 ]);
 /**
  * What a fresh environment (no fixture) may run: initialization, the first administrator's setup,
@@ -301,6 +304,7 @@ const FRESH_ENVIRONMENT_ACTIONS: ReadonlySet<string> = new Set([
   'initialize',
   'issue-admin-setup',
   'close-admin-setup',
+  'admin-setup-status',
   ...SIGNING_KEY_ACTIONS,
   'inspect-audit-session-ids',
   'repair-audit-session-ids',
@@ -895,7 +899,7 @@ export async function handler(event: unknown) {
           await stateDb.end();
         }
       }
-      if (action.action === 'issue-admin-setup' || action.action === 'close-admin-setup') {
+      if (ADMIN_SETUP_ACTIONS.has(action.action)) {
         stage = action.action;
         // As the Admin database's owner: the runtime role cannot create users or assignments.
         const owner = targets.admin;
@@ -905,7 +909,9 @@ export async function handler(event: unknown) {
         try {
           await assertMaintenanceTls(adminDb);
           if (action.action === 'close-admin-setup')
-            return await closeAdminSetup(adminDb, adminRuntime.user);
+            return await closeAdminSetup(adminDb, adminRuntime.user, adminRuntime.profile);
+          // Read-only: no secret, email or user id in the response.
+          if (action.action === 'admin-setup-status') return await adminSetupStatus(adminDb);
           return await issueAdminSetup(adminDb, action.adminSetup ?? invalid());
         } finally {
           await adminDb.end();
