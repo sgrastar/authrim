@@ -5,21 +5,25 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CORE_RUNTIME_PERMISSION_MANIFEST,
+  adminDirectoryWriterPrivileges,
   runtimeRolePrivileges,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
 import {
+  AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED,
   AWS_FRESH_ADMIN_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES,
   assertAwsFreshAdminGrantsReady,
+  assertAwsFreshCoreWriterGrantsReady,
   awsFreshAdminWritingGrantProfile,
 } from './admin-fresh-env';
 
 const key = (table: string, privilege: string, column?: string) =>
   `${table}|${privilege}|${column ?? ''}`;
 /** Exactly the maintenance grants of a profile. */
-const GRANTS = (profile: 'settings' | 'administration') =>
+const GRANTS = (profile: 'settings' | 'administration' | 'directory') =>
   new Set(
     runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile).map((item) =>
       key(item.table, item.privilege, item.column)
@@ -65,6 +69,17 @@ function catalogue(held: Set<string>, type = 'postgres') {
         row[`c${index}`] = values.some((table) => held.has(`owner|${table}`));
         continue;
       }
+      if (part.includes('c.relname NOT IN')) {
+        // Any write right on a table or view of `public` that is not one of the listed names.
+        const listed = new Set(values);
+        row[`c${index}`] = [...held].some((item) => {
+          const [t, privilege] = item.split('|');
+          return (
+            !listed.has(t) && ['INSERT', 'UPDATE', 'DELETE', 'TRUNCATE'].includes(privilege ?? '')
+          );
+        });
+        continue;
+      }
       if (part.startsWith('EXISTS(')) {
         // Any UPDATE on the table (table-level, or a column outside the listed ones) held.
         const [table, ...rest] = values;
@@ -72,6 +87,16 @@ function catalogue(held: Set<string>, type = 'postgres') {
         row[`c${index}`] = [...held].some((item) => {
           const [t, privilege, column] = item.split('|');
           return t === table && privilege === 'UPDATE' && (column === '' || !allowed.has(column));
+        });
+        continue;
+      }
+      if (part.startsWith('has_any_column_privilege')) {
+        // Any INSERT or UPDATE (as the call asks) on the table, table-level or on any column.
+        const table = String(values[0]).replace(/^public\./u, '');
+        const asked = part.includes("'INSERT'") ? 'INSERT' : 'UPDATE';
+        row[`c${index}`] = [...held].some((item) => {
+          const [t, privilege] = item.split('|');
+          return t === table && privilege === asked;
         });
         continue;
       }
@@ -197,10 +222,11 @@ describe('the Admin role grant check of a writing fresh composition', () => {
 });
 
 describe('the grant profile each writing route profile needs', () => {
-  it('pairs m1_settings with settings and m2_admin with administration, and nothing else', () => {
+  it('pairs m1_settings with settings, m2_admin with administration and m3_directory with directory, and nothing else', () => {
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES).toEqual({
       m1_settings: 'settings',
       m2_admin: 'administration',
+      m3_directory: 'directory',
     });
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE).toBe('settings');
     const origin = 'https://admin.example.test';
@@ -264,4 +290,87 @@ describe('the grant profile each writing route profile needs', () => {
       ).rejects.toThrow(AWS_FRESH_ADMIN_GRANTS_NOT_READY);
     }
   );
+});
+
+describe('the Core writer grant check of the m3_directory composition', () => {
+  const WRITER_GRANTS = () =>
+    new Set(
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST).map((item) =>
+        key(item.table, item.privilege, item.column)
+      )
+    );
+
+  it('accepts a role with exactly the Core writer grants, in one catalogue query', async () => {
+    const { adapter, queryOne } = catalogue(WRITER_GRANTS());
+    await expect(assertAwsFreshCoreWriterGrantsReady(adapter)).resolves.toBeUndefined();
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    expect(queryOne.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(['public.oauth_clients', 'public.idempotency_records', 'INSERT'])
+    );
+  });
+
+  it.each([
+    ['tenants', 'UPDATE', 'name'],
+    ['oauth_clients', 'UPDATE', 'client_name'],
+    ['web_origin_registry', 'INSERT', undefined],
+    ['idempotency_records', 'INSERT', undefined],
+    ['idempotency_records', 'UPDATE', 'expires_at'],
+    ['passkeys', 'SELECT', undefined],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = WRITER_GRANTS();
+    held.delete(key(table, privilege, column));
+    await expect(assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it.each([
+    ['tenants', 'INSERT', undefined],
+    ['tenants', 'DELETE', undefined],
+    ['tenants', 'UPDATE', 'settings_json'],
+    ['tenants', 'UPDATE', undefined],
+    ['oauth_clients', 'INSERT', undefined],
+    ['oauth_clients', 'INSERT', 'client_id'],
+    ['tenants', 'INSERT', 'name'],
+    ['oauth_clients', 'UPDATE', undefined],
+    ['oauth_clients', 'UPDATE', 'tenant_id'],
+    ['oauth_clients', 'UPDATE', 'created_at'],
+    ['oauth_clients', 'DELETE', undefined],
+    ['oauth_clients', 'TRUNCATE', undefined],
+    ['unlisted_table', 'INSERT', undefined],
+    ['unlisted_table', 'INSERT', 'id'],
+    ['unlisted_table', 'UPDATE', undefined],
+    ['unlisted_table', 'UPDATE', 'id'],
+    ['unlisted_table', 'DELETE', undefined],
+    ['unlisted_table', 'TRUNCATE', undefined],
+    ['passkeys', 'UPDATE', 'counter'],
+    ['passkeys', 'INSERT', undefined],
+    ['idempotency_records', 'UPDATE', 'tenant_id'],
+    ['web_origin_registry', 'UPDATE', 'origin'],
+    ['role', 'member', undefined],
+    ['role', 'attribute', undefined],
+    ['owner', 'schema', undefined],
+    ['owner', 'database', undefined],
+    ['schema', 'public', 'CREATE'],
+  ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
+    const held = WRITER_GRANTS();
+    held.add(
+      table === 'schema'
+        ? `schema|${privilege}|${column}`
+        : table === 'role' || table === 'owner'
+          ? `${table}|${privilege}`
+          : key(table, privilege, column)
+    );
+    await expect(assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it('refuses any engine but PostgreSQL without asking it', async () => {
+    const { adapter, queryOne } = catalogue(WRITER_GRANTS(), 'sqlite');
+    await expect(assertAwsFreshCoreWriterGrantsReady(adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED
+    );
+    expect(queryOne).not.toHaveBeenCalled();
+  });
 });

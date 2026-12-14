@@ -276,3 +276,34 @@ describe('AWS Admin API M1 (settings) surface', () => {
     expect(worker.fetch).not.toHaveBeenCalled();
   });
 });
+
+describe('AWS Admin API M3 (directory) surface', () => {
+  const DIRECTORY: ReadonlyArray<[string, string]> = [
+    ['PATCH', '/api/admin/tenants/tenant-1'],
+    ['PUT', '/api/admin/clients/client-1'],
+    ['POST', '/api/admin/clients/client-1/regenerate-secret'],
+  ];
+
+  it.each(DIRECTORY)('reaches %s %s under m3_directory only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm3_directory')).toBe(true);
+    for (const profile of ['m0', 'm1_settings', 'm2_admin'] as const)
+      expect(isAwsAdminApiRoute(method, path, profile)).toBe(false);
+  });
+
+  it.each([
+    ['PUT', '/api/admin/clients/bulk'],
+    ['DELETE', '/api/admin/clients/client-1'],
+    ['POST', '/api/admin/clients'],
+    ['PATCH', '/api/admin/clients/client-1'],
+    ['PUT', '/api/admin/clients/client-1/service-flow'],
+    ['PUT', '/api/admin/clients/client-1/'],
+    ['POST', '/api/admin/clients/client-1/regenerate-secret/'],
+    ['POST', '/api/admin/tenants'],
+    ['DELETE', '/api/admin/tenants/tenant-1'],
+    ['PUT', '/api/admin/tenants/tenant-1'],
+    ['PATCH', '/api/admin/tenants/tenant-1/email-settings'],
+    ['POST', '/api/admin/users'],
+  ])('refuses %s %s under m3_directory', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm3_directory')).toBe(false);
+  });
+});

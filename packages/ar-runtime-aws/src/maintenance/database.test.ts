@@ -9,6 +9,7 @@ import {
   ADMIN_RUNTIME_TABLES,
   ADMIN_RUNTIME_VIEWS,
   adminReaderGrantStatements,
+  adminCoreWriterGrantStatements,
   adminRuntimeGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
@@ -803,6 +804,114 @@ describe('optional admin database family', () => {
       const back = await run({ existing: true }, { profile: 'read_only' });
       expect(grantsOf(back.admin)).toEqual(READ_ONLY);
     });
+    describe('the Admin API Core writer role', () => {
+      const writer = {
+        user: 'test_core_admin_writer',
+        password: 'e'.repeat(43),
+        connectionString:
+          'postgresql://test_core_admin_writer:password@db.example/core?sslmode=verify-full',
+      };
+      const runWriter = async (profile: string, change: Partial<typeof writer> = {}) => {
+        const master = masterOf();
+        const clients = FOUR.map((family) => targetFor(family));
+        await initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: withAdmin,
+          migrations: migrationsWithAdmin,
+          adminRuntime: { ...adminRuntime, profile } as typeof adminRuntime,
+          adminReaders,
+          adminCoreWriter: { ...writer, ...change },
+          clientFactory: pick(clients),
+          now: () => 1_700_000_000_000,
+        });
+        return {
+          master: vi.mocked(master.query).mock.calls.map(([sql]) => sql),
+          core: vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql),
+        };
+      };
+      const lastGrants = (queries: string[]) =>
+        queries.slice(queries.lastIndexOf('BEGIN') + 1, queries.lastIndexOf('COMMIT'));
+
+      it('is created on the Core database and granted its writes at the directory profile', async () => {
+        const { master, core } = await runWriter('directory');
+        expect(master).toContain(
+          `CREATE ROLE "test_core_admin_writer" LOGIN PASSWORD '${'e'.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+        );
+        expect(master).toContain(
+          'GRANT CONNECT ON DATABASE "test_core" TO "test_core_admin_writer"'
+        );
+        expect(lastGrants(core)).toEqual(
+          adminCoreWriterGrantStatements('test_core_admin_writer', 'directory')
+        );
+        expect(lastGrants(core)).toContainEqual(
+          expect.stringMatching(
+            /^GRANT UPDATE \("allow_claims_without_scope", .*"client_secret_hash".*"updated_at"\) ON TABLE "oauth_clients" TO "test_core_admin_writer"$/u
+          )
+        );
+        expect(lastGrants(core)).not.toContain(
+          'GRANT UPDATE ON TABLE "oauth_clients" TO "test_core_admin_writer"'
+        );
+      });
+
+      it('holds no table right at any other profile', async () => {
+        for (const profile of ['read_only', 'settings', 'administration']) {
+          const grants = lastGrants((await runWriter(profile)).core);
+          expect(grants).toEqual(
+            adminCoreWriterGrantStatements('test_core_admin_writer', profile as never)
+          );
+          expect(grants).toContain(
+            'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_core_admin_writer"'
+          );
+          expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(false);
+        }
+      });
+
+      it.each([
+        ['a writer that is not <core>_admin_writer', { user: 'test_core_writer' }],
+        ['the Core reader as writer', { user: 'test_core_reader' }],
+        ['a short writer password', { password: 'e'.repeat(42) }],
+      ])('refuses %s before any query', async (_label, change) => {
+        const master = masterOf();
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: withAdmin,
+            migrations: migrationsWithAdmin,
+            adminRuntime: { ...adminRuntime, profile: 'directory' },
+            adminReaders,
+            adminCoreWriter: { ...writer, ...change },
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+
+      it('refuses the directory profile without the writer, and a writer without the Admin family', async () => {
+        const master = masterOf();
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: withAdmin,
+            migrations: migrationsWithAdmin,
+            adminRuntime: { ...adminRuntime, profile: 'directory' },
+            adminReaders,
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: dbs,
+            migrations,
+            adminCoreWriter: writer,
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+    });
+
     it('checks closure only for the setup profile', async () => {
       for (const profile of ['read_only', 'read_write', 'settings', 'administration']) {
         const result = await run({ existing: true }, { profile }, true);

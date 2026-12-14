@@ -9,7 +9,7 @@
  */
 import type { Env } from '@authrim/ar-lib-core';
 
-export type AwsAdminApiProfileName = 'm0' | 'm1_settings' | 'm2_admin';
+export type AwsAdminApiProfileName = 'm0' | 'm1_settings' | 'm2_admin' | 'm3_directory';
 
 export declare const DEFAULT_AWS_ADMIN_API_PROFILE: AwsAdminApiProfileName;
 

@@ -859,6 +859,15 @@ export interface Env extends LogIcebergSettingsEnv {
    * Set by the AWS runtime's admin Env.
    */
   ADMIN_SETTINGS_AUDIT_CO_COMMIT?: string;
+  /**
+   * Deployment composition only (never KV): exactly `enabled` records a tenant or client write of
+   * the Admin API (tenant update, client update, client secret rotation) as an intent committed in
+   * the Admin database before the Core change, a marker committed with the Core change and an
+   * outcome after it (ar-management admin-directory-audited-mutation.ts). Unset (Cloudflare): the
+   * audit is written after the change, as before. Any other value refuses those writes. Set by the
+   * AWS runtime's admin Env for its `m3_directory` route profile only.
+   */
+  ADMIN_DIRECTORY_AUDIT_CO_COMMIT?: string;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

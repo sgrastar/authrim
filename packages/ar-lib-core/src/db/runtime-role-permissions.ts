@@ -7,17 +7,23 @@ import type { MigrationSchemaFamily } from '../services/control-plane/migration-
  * audit record (see `settingsWriteExceptions`).
  * `administration` likewise: `settings` plus the writes of managing the administrators themselves,
  * each committed with its admin audit record (see `administrationWriteExceptions`).
+ * `directory` likewise: `administration` plus the Admin-side writes of the tenant and client writes
+ * of the Admin API (see `directoryWriteExceptions`). Their Core-side writes are not a profile of the
+ * Core runtime role: a separate login role holds them (see `adminDirectoryWriterExceptions`).
  */
 export type RuntimeDatabaseProfile =
   | 'read_write'
   | 'read_only'
   | 'setup'
   | 'settings'
-  | 'administration';
+  | 'administration'
+  | 'directory';
 
 export interface StandbyWriteException {
   table: string;
-  /** Whole-table privileges granted even in `read_only` standby mode (e.g. session create/logout). */
+  /**
+   * Whole-table privileges granted even in `read_only` standby mode (e.g. session create/logout).
+   */
   tablePrivileges?: readonly ('INSERT' | 'DELETE')[];
   /** Specific columns permitted for `UPDATE` in `read_only` standby mode (e.g. passkey counter). */
   updatableColumns?: readonly string[];
@@ -48,6 +54,17 @@ export interface RuntimeRolePermissionManifest {
    * family without both lists refuses the `administration` profile.
    */
   administrationWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The writes the `directory` profile adds to `administration` (whose lists it also needs). A
+   * family without all three lists refuses the `directory` profile.
+   */
+  directoryWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The writes of the Admin API's own Core login role (`<core database>_admin_writer`): SELECT on
+   * every manifest table, as the SELECT-only reader, plus these and nothing else. Never the Core
+   * runtime role's profile: none of `readOnlyWriteExceptions` applies to it.
+   */
+  adminDirectoryWriterExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -94,12 +111,14 @@ export function buildPostgresRuntimeGrantStatements(
       profile !== 'read_only' &&
       profile !== 'setup' &&
       profile !== 'settings' &&
-      profile !== 'administration') ||
+      profile !== 'administration' &&
+      profile !== 'directory') ||
     (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
     (profile === 'settings' && !manifest.settingsWriteExceptions?.length) ||
-    (profile === 'administration' &&
+    ((profile === 'administration' || profile === 'directory') &&
       (!manifest.settingsWriteExceptions?.length ||
-        !manifest.administrationWriteExceptions?.length))
+        !manifest.administrationWriteExceptions?.length)) ||
+    (profile === 'directory' && !manifest.directoryWriteExceptions?.length)
   ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
@@ -127,8 +146,9 @@ export function buildPostgresRuntimeGrantStatements(
   if (readTargets.length > 0) {
     statements.push(`GRANT SELECT ON TABLE ${readTargets.join(', ')} TO ${grantee}`);
   }
-  for (const exceptions of profileWriteExceptions(manifest, profile))
+  for (const exceptions of profileWriteExceptions(manifest, profile)) {
     statements.push(...exceptionGrantStatements(exceptions, grantee));
+  }
   return statements;
 }
 
@@ -140,10 +160,13 @@ function profileWriteExceptions(
   return [
     manifest.readOnlyWriteExceptions,
     ...(profile === 'setup' ? [manifest.setupWriteExceptions ?? []] : []),
-    ...(profile === 'settings' || profile === 'administration'
+    ...(profile === 'settings' || profile === 'administration' || profile === 'directory'
       ? [manifest.settingsWriteExceptions ?? []]
       : []),
-    ...(profile === 'administration' ? [manifest.administrationWriteExceptions ?? []] : []),
+    ...(profile === 'administration' || profile === 'directory'
+      ? [manifest.administrationWriteExceptions ?? []]
+      : []),
+    ...(profile === 'directory' ? [manifest.directoryWriteExceptions ?? []] : []),
   ];
 }
 
@@ -219,6 +242,46 @@ export function buildPostgresSelectOnlyGrantStatements(
     );
   }
   return statements;
+}
+
+/**
+ * The statements that set the Admin API's Core writer role's rights (`<core database>_admin_writer`,
+ * used only by the `m3_directory` Admin API): revoke everything, then SELECT on every manifest table
+ * and view as the SELECT-only reader has, plus `adminDirectoryWriterExceptions` and nothing else.
+ * `enabled: false` (the Admin database is at any other profile) leaves the role with no table
+ * right at all. A manifest without the list refuses.
+ */
+export function buildPostgresAdminDirectoryWriterGrantStatements(
+  manifest: RuntimeRolePermissionManifest,
+  granteeRole: string,
+  enabled: boolean
+): string[] {
+  const exceptions = manifest.adminDirectoryWriterExceptions;
+  if (!exceptions?.length) throw new Error('runtime_role_permission_invalid_profile:directory');
+  const reader = buildPostgresSelectOnlyGrantStatements(manifest, granteeRole);
+  if (!enabled) return reader.filter((sql) => !sql.startsWith('GRANT SELECT '));
+  return [...reader, ...exceptionGrantStatements(exceptions, pgIdentifier(granteeRole))];
+}
+
+/**
+ * Every privilege the Core writer role holds when enabled (one per table, or per column), read from
+ * the same lists as its grants: for the readiness check of the connected role.
+ */
+export function adminDirectoryWriterPrivileges(
+  manifest: RuntimeRolePermissionManifest
+): RuntimeRolePrivilege[] {
+  const exceptions = manifest.adminDirectoryWriterExceptions;
+  if (!exceptions?.length) throw new Error('runtime_role_permission_invalid_profile:directory');
+  const privileges: RuntimeRolePrivilege[] = [...manifest.tables, ...manifest.views].map(
+    (table) => ({ table, privilege: 'SELECT' })
+  );
+  for (const exception of exceptions) {
+    for (const privilege of exception.tablePrivileges ?? [])
+      privileges.push({ table: exception.table, privilege });
+    for (const column of exception.updatableColumns ?? [])
+      privileges.push({ table: exception.table, privilege: 'UPDATE', column });
+  }
+  return privileges;
 }
 
 export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
@@ -480,6 +543,25 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       tablePrivileges: ['INSERT', 'DELETE'],
     },
   ],
+  // The Admin side of the tenant and client writes (ar-management's `m3_directory` routes). Their
+  // audit intents, outcomes and reconciliation records use `settings`' audit grants. Only the
+  // client update's identity-mapping change history needs more: prepareIdentityMappingLevelHistory
+  // (INSERT), commitIdentityMappingLevelHistory (status, source_version, updated_at, committed_at),
+  // abortIdentityMappingLevelHistory (status, updated_at) and the receipt acknowledgement
+  // (receipt_acknowledged_at). No DELETE.
+  directoryWriteExceptions: [
+    {
+      table: 'admin_config_history',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'source_version',
+        'updated_at',
+        'committed_at',
+        'receipt_acknowledged_at',
+      ],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const CONTROL_RUNTIME_PERMISSION_MANIFEST = {
@@ -664,6 +746,113 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
         'submit_claim_id',
         'submit_claim_expires_at',
       ],
+    },
+  ],
+  // The Admin API's Core writer (`<core database>_admin_writer`, the `m3_directory` routes only):
+  // exactly the Core writes of PATCH /api/admin/tenants/:id, PUT /api/admin/clients/:id and POST
+  // /api/admin/clients/:id/regenerate-secret, with their directory audit markers. Reads (WHERE,
+  // EXISTS, INSERT ... SELECT sources, ON CONFLICT arbiters) are SELECT.
+  adminDirectoryWriterExceptions: [
+    {
+      // adminTenantUpdateHandler: name, tenant_code, description and updated_at only.
+      table: 'tenants',
+      updatableColumns: ['name', 'tenant_code', 'description', 'updated_at'],
+    },
+    {
+      // The columns PUT /api/admin/clients/:id (executeAdminClientUpdate's `updateInput`, through
+      // ClientRepository.update; its PostgreSQL row lock needs a column UPDATE right too) can set,
+      // and the secret rotation (client_secret_hash, updated_at). Repository columns that handler
+      // never passes (authorization_*_response_*, software_id, software_version) are not granted;
+      // a test keeps the two lists in step. Never tenant_id, client_id or created_at.
+      table: 'oauth_clients',
+      updatableColumns: [
+        'allow_claims_without_scope',
+        'allowed_channels',
+        'allowed_redirect_origins',
+        'allowed_scopes',
+        'allowed_subject_token_clients',
+        'allowed_token_exchange_resources',
+        'application_type',
+        'asc_allowed_transformed_claims',
+        'asc_enabled',
+        'asc_protected_request_required',
+        'asc_sao_enabled',
+        'asc_transformed_claims_enabled',
+        'backchannel_authentication_request_signing_alg',
+        'backchannel_client_notification_endpoint',
+        'backchannel_logout_session_required',
+        'backchannel_logout_uri',
+        'backchannel_token_delivery_mode',
+        'backchannel_user_code_parameter',
+        'browser_public_client_mode',
+        'browser_refresh_token_policy',
+        'claims_parameter_policy',
+        'client_credentials_allowed',
+        'client_name',
+        'client_secret_hash',
+        'client_uri',
+        'contacts',
+        'default_audience',
+        'default_resource',
+        'default_scope',
+        'delegation_mode',
+        'description',
+        'device_secret_introspection_enabled',
+        'device_secret_introspection_trust_groups',
+        'device_secret_revoke_enabled',
+        'device_secret_revoke_trust_groups',
+        'enabled',
+        'frontchannel_logout_session_required',
+        'frontchannel_logout_uri',
+        'grant_types',
+        'id_token_signed_response_alg',
+        'identity_mapping',
+        'information_release_consent',
+        'initiate_login_uri',
+        'is_trusted',
+        'jwks',
+        'jwks_uri',
+        'login_ui_url',
+        'logo_uri',
+        'minimum_ial',
+        'native_channel_allowed',
+        'native_sso_enabled',
+        'policy_uri',
+        'post_logout_redirect_uris',
+        'redirect_uris',
+        'requestable_scopes',
+        'require_pkce',
+        'response_types',
+        'scope',
+        'sector_identifier_uri',
+        'skip_consent',
+        'subject_type',
+        'tls_client_certificate_bound_access_tokens',
+        'token_endpoint_auth_method',
+        'token_endpoint_auth_signing_alg',
+        'token_exchange_allowed',
+        'tos_uri',
+        'trust_group',
+        'trust_group_id',
+        'userinfo_signed_response_alg',
+        'webauthn_related_origins',
+        'updated_at',
+      ],
+    },
+    {
+      // clientOriginReplacementStatements: a client update replaces its registered origins.
+      table: 'web_origin_registry',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
+    {
+      // The directory audit marker and its reconciliation fence, inserted (admin-directory-audited-
+      // mutation.ts); its acknowledgement (expires_at, updated_at). The client update's identity-
+      // mapping receipt (INSERT, acknowledgement). The secret rotation route's idempotency
+      // middleware: reserve (INSERT), store the outcome (status, response_status, response_body,
+      // updated_at, expires_at) and drop an expired, unswept key (DELETE).
+      table: 'idempotency_records',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['status', 'response_status', 'response_body', 'updated_at', 'expires_at'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;

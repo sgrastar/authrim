@@ -243,10 +243,11 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
-    // The settings and administration grants serve writes that commit only with their audit
-    // record and pass the release rollout fence: both families must be there.
+    // The settings, administration and directory grants serve writes that commit only with their
+    // audit record and pass the release rollout fence: both families must be there.
     ((value.adminDatabaseProfile === 'settings' ||
-      value.adminDatabaseProfile === 'administration') &&
+      value.adminDatabaseProfile === 'administration' ||
+      value.adminDatabaseProfile === 'directory') &&
       (!value.adminAuditStore || !value.controlDatabase)) ||
     // The signing-key store serves the fresh environment's own tenant only, with a key of this
     // account and Region.
@@ -469,6 +470,9 @@ function databases(
     Boolean(config.controlDatabase) !== Object.hasOwn(secret, 'controlDatabaseOwnerUrl') ||
     // The audit store's keys exist exactly when it was opted into (never generated later).
     Boolean(config.adminAuditStore) !== Object.hasOwn(secret, 'adminAuditLogStore') ||
+    // The Core writer role is generated only beside the audit store (an environment initialized
+    // before it existed has none, and cannot take the `directory` profile).
+    (Object.hasOwn(secret, 'adminCoreWriterDatabaseUrl') && !config.adminAuditStore) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
@@ -567,6 +571,36 @@ function adminReaderRoles(
       ];
     })
   ) as MaintenanceAdminReaders;
+}
+/**
+ * The Admin API's Core writer role stored as adminCoreWriterDatabaseUrl: the tenant's Core
+ * database, `<database>_admin_writer` user. Required by the `directory` profile.
+ */
+function adminCoreWriterRole(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceReaderRole | undefined {
+  const connectionString = secret.adminCoreWriterDatabaseUrl;
+  if (connectionString === undefined) {
+    if (config.adminDatabaseProfile === 'directory') invalid();
+    return undefined;
+  }
+  if (!config.adminDatabase || !config.adminAuditStore) invalid();
+  const name = `${config.databasePrefix}_core`;
+  const url = new URL(connectionString);
+  if (
+    url.hostname !== config.host ||
+    Number(url.port) !== config.port ||
+    url.pathname !== `/${name}` ||
+    decodeURIComponent(url.username) !== `${name}_admin_writer` ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+  )
+    invalid();
+  return {
+    user: `${name}_admin_writer`,
+    password: decodeURIComponent(url.password),
+    connectionString,
+  };
 }
 /**
  * The Control database's runtime role stored as controlDatabaseUrl: same database,
@@ -723,6 +757,7 @@ export async function handler(event: unknown) {
                 ),
               ]
             : []),
+          ...(config.adminAuditStore ? [`${config.databasePrefix}_core_admin_writer`] : []),
           ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
@@ -807,7 +842,18 @@ export async function handler(event: unknown) {
             // Generated once, here, with the rest of the runtime secret; a later initialise reads it
             // back from the pinned version and never regenerates it.
             ...(config.adminAuditStore
-              ? { adminAuditLogStore: generateAwsAdminAuditLogStore() }
+              ? {
+                  adminAuditLogStore: generateAwsAdminAuditLogStore(),
+                  // The Admin API's Core writer role: created with the rest, granted writes only
+                  // while the Admin database is at the `directory` profile.
+                  adminCoreWriterDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_core`,
+                    username: `${config.databasePrefix}_core_admin_writer`,
+                    password: password(),
+                  }),
+                }
               : {}),
             ...('awsAdminIngressVerifySecret' in seed
               ? { adminIngressVerifySecret: seed.awsAdminIngressVerifySecret }
@@ -831,6 +877,7 @@ export async function handler(event: unknown) {
       const targets = databases(config, runtime);
       const adminRuntime = adminRuntimeRole(config, runtime);
       const adminReaders = adminReaderRoles(config, runtime);
+      const adminCoreWriter = adminCoreWriterRole(config, runtime);
       const controlRuntime = controlRuntimeRole(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
@@ -942,6 +989,7 @@ export async function handler(event: unknown) {
               }
             : {}),
           ...(adminReaders ? { adminReaders } : {}),
+          ...(adminCoreWriter ? { adminCoreWriter } : {}),
           ...(controlRuntime ? { controlRuntime } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup

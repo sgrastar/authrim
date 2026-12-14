@@ -52,13 +52,16 @@ const withControl = {
   controlDatabaseOwnerUrl: url('authrim_control', 'authrim_control'),
 };
 
-function assets(secretValue: unknown) {
+function assets(
+  secretValue: unknown,
+  api: { profile: string; mode: string; origin: string } = adminApi
+) {
   const manifestBytes = new TextEncoder().encode(
     canonicalRestoreJson({
       kind: 'fresh_environment',
       formatVersion: 1,
       environmentName: 'aws-fresh',
-      adminApi,
+      adminApi: api,
     })
   );
   const location: AwsFreshEnvironmentLocation = {
@@ -165,6 +168,64 @@ describe('loadAwsFreshEnvironmentDeployment with the Control database', () => {
     expect(both.loadEnvironment).toHaveBeenCalledWith(
       expect.objectContaining({ adminAuditLogStore })
     );
+  });
+});
+
+describe('loadAwsFreshEnvironmentDeployment with the Core writer role', () => {
+  const directory = { profile: 'm3_directory', mode: 'read_write', origin: ADMIN } as const;
+  const administration = { profile: 'm2_admin', mode: 'read_write', origin: ADMIN } as const;
+  const writer = url('authrim_core_admin_writer', 'authrim_core');
+  const writing = () => ({ ...withControl, adminAuditLogStore: generateAwsAdminAuditLogStore() });
+
+  it('hands the writer on under m3_directory, and refuses m3_directory without it by name', async () => {
+    const value = assets({ ...writing(), adminCoreWriterDatabaseUrl: writer }, directory);
+    await value.load();
+    const input = value.loadEnvironment.mock.calls[0][0];
+    expect(input.adminApi.adminCoreWriterDatabaseUrl).toBe(writer);
+    expect(input.adminApi.adminCoreDatabaseUrl).toBe(base.adminCoreDatabaseUrl);
+    const missing = assets(writing(), directory);
+    await expect(missing.load()).rejects.toThrow(
+      /^aws_admin_api_core_writer_database_url_required$/u
+    );
+    expect(missing.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('never hands the writer on under any other profile', async () => {
+    const value = assets({ ...writing(), adminCoreWriterDatabaseUrl: writer }, administration);
+    await value.load();
+    expect(value.loadEnvironment.mock.calls[0][0].adminApi).not.toHaveProperty(
+      'adminCoreWriterDatabaseUrl'
+    );
+  });
+
+  it.each([
+    ['a writer without the audit store', { ...withControl, adminCoreWriterDatabaseUrl: writer }],
+    ['the Core owner as writer', { adminCoreWriterDatabaseUrl: base.coreDatabaseUrl }],
+    ['the Core reader as writer', { adminCoreWriterDatabaseUrl: base.adminCoreDatabaseUrl }],
+    [
+      'the Admin runtime role as writer',
+      { adminCoreWriterDatabaseUrl: url('authrim_admin_runtime', 'authrim_core') },
+    ],
+    [
+      'a writer on another database',
+      { adminCoreWriterDatabaseUrl: url('authrim_core_admin_writer', 'authrim_pii') },
+    ],
+    [
+      'a plaintext writer URL',
+      {
+        adminCoreWriterDatabaseUrl:
+          'postgres://authrim_core_admin_writer:s@db.example.test/authrim_core',
+      },
+    ],
+  ])('refuses %s', async (_name, change) => {
+    const secretValue = 'controlDatabaseUrl' in change ? change : { ...writing(), ...change };
+    // A writer without the store is refused even where nothing would use it (read-only m0).
+    const value = assets(
+      JSON.parse(JSON.stringify(secretValue)),
+      'controlDatabaseUrl' in change ? adminApi : directory
+    );
+    await expect(value.load()).rejects.toThrow('aws_deployment_load_failed');
+    expect(value.loadEnvironment).not.toHaveBeenCalled();
   });
 });
 
