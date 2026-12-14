@@ -393,6 +393,80 @@ describe('bounded retry body cleanup', () => {
           'log_iceberg_retry_cleanup_prove_alone',
         ]);
       });
+      // Rows of the same tenant and dataset, five hours apart: none can share a read.
+      const apart = async (count: number, turn: number) => {
+        const staged = [];
+        for (let i = 0; i < count; i++) {
+          const at = f.now - 30 * DAY + i * 5 * HOUR;
+          const record = await f.record(`apart-${turn}-${i}`, { ingestedAt: at });
+          const row = await stage(record);
+          accept(row.id, at);
+          await append(record);
+          f.db
+            .prepare('UPDATE log_iceberg_outbox SET next_attempt_at=? WHERE id=?')
+            .run(turn, row.id);
+          staged.push(row);
+        }
+        return staged;
+      };
+      const turnOf = (id: string, turn: number) =>
+        f.db.prepare('UPDATE log_iceberg_outbox SET next_attempt_at=? WHERE id=?').run(turn, id);
+      const waiting = (key: string) => (objects.get(key)?.bytes.length ?? 0) > 0;
+      it('brings the rows near the first row into the page, ahead of rows whose turn is earlier', async () => {
+        // The first row's neighbours lie behind more than a page of rows, some of them older rows
+        // of the same tenant and dataset.
+        const [head, ...near] = await several(['h', 'n1', 'n2', 'n3']);
+        for (const row of [head, ...near]) await append(row.record);
+        const others = await apart(40, 5);
+        turnOf(head.id, 1);
+        for (const row of near) turnOf(row.id, 9);
+        const lists = proofReads();
+        // The four are proven by one read; 28 rows whose turn is earliest fill the page.
+        expect(await run()).toEqual({ leased: true, retired: 32, retained: 0, failed: 0 });
+        for (const row of [head, ...near]) expect(waiting(row.key)).toBe(false);
+        expect(others.filter((row) => !waiting(row.key))).toHaveLength(28);
+        expect(lists).toHaveLength(1 + 28);
+      });
+      it('leaves out neighbours that are not due, are kept out of batches, or lie too far away', async () => {
+        const [head, due, later, alone] = await several(['h', 'due', 'later', 'alone']);
+        const [far] = await several(['far'], f.now - 8 * DAY + HOUR);
+        for (const row of [head, due, later, alone, far]) await append(row.record);
+        // A full page comes before every candidate: only the neighbour query can bring one in.
+        await apart(31, 5);
+        turnOf(head.id, 1);
+        for (const row of [due, alone, far]) turnOf(row.id, 9);
+        turnOf(later.id, f.now + DAY);
+        f.db
+          .prepare('UPDATE log_iceberg_outbox SET last_error_code=? WHERE id=?')
+          .run('log_iceberg_retry_cleanup_prove_alone', alone.id);
+        const lists = proofReads();
+        expect(await run()).toEqual({ leased: true, retired: 32, retained: 0, failed: 0 });
+        // head and due in one read, then 30 rows of the page one at a time.
+        expect(lists).toHaveLength(1 + 30);
+        expect([head, due].map((row) => waiting(row.key))).toEqual([false, false]);
+        expect([later, alone, far].map((row) => waiting(row.key))).toEqual([true, true, true]);
+        expect(code(alone.id)).toBe('log_iceberg_retry_cleanup_prove_alone');
+      });
+      it('proves the rows around the first row together although an older row shares their group', async () => {
+        const rows = await several(['a', 'b', 'c']);
+        const [old] = await several(['old'], f.now - 20 * DAY);
+        for (const row of [...rows, old]) await append(row.record);
+        const lists = proofReads();
+        expect((await run()).retired).toBe(4);
+        expect(lists).toHaveLength(2);
+      });
+      it('keeps a row the stream acknowledged late out of batches', async () => {
+        const [late, ...rows] = await several(['late', 'a', 'b']);
+        for (const row of [late, ...rows]) await append(row.record);
+        // Its own bounds span more than a batch may: three hours until the acknowledgement.
+        f.db
+          .prepare('UPDATE log_iceberg_outbox SET stream_acknowledged_at=created_at+? WHERE id=?')
+          .run(3 * HOUR, late.id);
+        const opened = proofReads();
+        expect((await run()).retired).toBe(3);
+        // One read for a and b, one for the late row.
+        expect(opened).toHaveLength(2);
+      });
       it('gives up a batch whose payloads take the page, and does not prepare it again', async () => {
         vi.useFakeTimers({ toFake: ['Date'] });
         try {
