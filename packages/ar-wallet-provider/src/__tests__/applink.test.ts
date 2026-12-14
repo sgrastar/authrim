@@ -19,6 +19,7 @@ describe('app-link worker', () => {
           },
         ],
       },
+      webcredentials: { apps: ['BQ23XXWDX8.com.authrim.keyring.staging'] },
     });
   });
 
@@ -39,7 +40,9 @@ describe('app-link worker', () => {
   it('drops malformed app ids from the file', () => {
     const parsed = JSON.parse(appSiteAssociation('bad, BQ23XXWDX8.com.authrim.keyring ,"><x')) as {
       applinks: { details: { appIDs: string[] }[] };
+      webcredentials: { apps: string[] };
     };
     expect(parsed.applinks.details[0].appIDs).toEqual(['BQ23XXWDX8.com.authrim.keyring']);
+    expect(parsed.webcredentials.apps).toEqual(['BQ23XXWDX8.com.authrim.keyring']);
   });
 });
