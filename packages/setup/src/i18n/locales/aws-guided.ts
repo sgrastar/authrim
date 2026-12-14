@@ -160,10 +160,10 @@ export const awsGuidedEn = {
   'awsGuided.existing.writes': 'Admin API changes',
   'awsGuided.final.state': 'Local state: {{path}}',
   'awsGuided.final.status':
-    'Run the same command again at any time to see the status: pnpm setup aws init --name {{name}}',
+    'Run the same command again at any time to see the status: pnpm run setup aws init --name {{name}}',
 
   'awsGuided.resume.hint':
-    'Stopped. Run "pnpm setup aws init --name {{name}}" to continue where you left off.',
+    'Stopped. Run "pnpm run setup aws init --name {{name}}" to continue where you left off.',
   'awsGuided.retry.login':
     'Sign in again with the AWS CLI (for example: aws login --profile {{profile}}), then choose:',
   'awsGuided.retry.again': 'Try again',
@@ -388,10 +388,10 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.existing.writes': '管理APIでの変更',
   'awsGuided.final.state': '手元の記録: {{path}}',
   'awsGuided.final.status':
-    '状態は、同じコマンドをいつでも実行すると確認できます: pnpm setup aws init --name {{name}}',
+    '状態は、同じコマンドをいつでも実行すると確認できます: pnpm run setup aws init --name {{name}}',
 
   'awsGuided.resume.hint':
-    '止まりました。続きは「pnpm setup aws init --name {{name}}」で再開できます。',
+    '止まりました。続きは「pnpm run setup aws init --name {{name}}」で再開できます。',
   'awsGuided.retry.login':
     'AWS CLIでもう一度ログインしてください（例: aws login --profile {{profile}}）。そのあとで選んでください。',
   'awsGuided.retry.again': 'もう一度試す',

@@ -32,13 +32,23 @@ Rules:
   SecretPairMustBeComplete:
     Assertions:
       - Assert:
-          Fn::Equals:
-            - Fn::Equals:
-                - Ref: ConsoleSecretArn
-                - ''
-            - Fn::Equals:
-                - Ref: ConsoleSecretVersionId
-                - ''
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals:
+                    - Ref: ConsoleSecretArn
+                    - ''
+                - Fn::Equals:
+                    - Ref: ConsoleSecretVersionId
+                    - ''
+            - Fn::And:
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretArn
+                        - ''
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretVersionId
+                        - ''
         AssertDescription: ConsoleSecretArn and ConsoleSecretVersionId are set together.
 Conditions:
   HasSecret:

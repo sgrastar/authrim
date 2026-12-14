@@ -463,7 +463,7 @@ describe('aws init', () => {
     expect(h.text()).toContain('Certificates and DNS records are created automatically');
     expect(h.text()).toContain('Setup complete');
     expect(h.text()).toContain('https://console.example.com');
-    expect(h.text()).toContain('pnpm setup aws init --name prod');
+    expect(h.text()).toContain('pnpm run setup aws init --name prod');
 
     // The token is on the terminal once, in the box, and nowhere else the command touches.
     expect(count(h.text(), TOKEN)).toBe(1);
@@ -622,7 +622,7 @@ describe('aws init', () => {
       });
       expect(await h.execute()).toBe(0);
       expect(h.subs()).toEqual(['status']);
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
     });
   });
 
@@ -695,7 +695,7 @@ describe('aws init', () => {
       expect(await h.execute()).toBe(2);
       expect(h.text()).toContain(fragment);
       expect(h.text()).toContain(`code: ${code}`);
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
       expect(h.subs()).not.toContain('signing-keys');
     });
 
@@ -746,7 +746,7 @@ describe('aws init', () => {
     it('Ctrl+C at a prompt exits cleanly with the resume hint and runs nothing more', async () => {
       const h = harness(root, { answers: { 'Use this account': 'throw' } });
       expect(await h.execute()).toBe(0);
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
       expect(h.subs()).toEqual(['status', 'derive']);
     });
 
@@ -757,7 +757,7 @@ describe('aws init', () => {
       expect(await h.execute({}, controller)).toBe(130);
       expect(h.calls).toEqual([]);
       expect(h.fetches).toEqual([]);
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
     });
 
     it('an abort during the CA download stops before configure', async () => {
@@ -774,7 +774,7 @@ describe('aws init', () => {
       });
       expect(await h.execute()).toBe(2);
       expect(h.text()).toContain('without releasing its lock');
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
     });
 
     it('an interrupted engine call ends the command with the resume hint', async () => {
@@ -782,7 +782,7 @@ describe('aws init', () => {
         scripted: { run: [{ ok: false, code: 'interrupted' }] },
       });
       expect(await h.execute()).toBe(0);
-      expect(h.text()).toContain('pnpm setup aws init --name prod');
+      expect(h.text()).toContain('pnpm run setup aws init --name prod');
       expect(h.subs()).not.toContain('signing-keys');
     });
   });

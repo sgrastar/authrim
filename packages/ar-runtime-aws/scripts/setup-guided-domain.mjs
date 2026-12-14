@@ -22,6 +22,7 @@
  * tool (its records are the owner's).
  */
 import { randomBytes } from 'node:crypto';
+import { lookup as systemLookup } from 'node:dns';
 import { Resolver } from 'node:dns/promises';
 import { request } from 'node:https';
 import {
@@ -430,11 +431,45 @@ export function readinessUrl(origin) {
   return `${origin}/health/ready`;
 }
 
+/**
+ * Address lookup for the readiness request. The name was created minutes ago, and the operating
+ * system's cache can keep answering "no such host" from before the record existed, long after
+ * the DNS servers answer. Ask the configured DNS servers directly (as `hostResolvesTo` does) and
+ * fall back to the system lookup. The TLS check still verifies the host name.
+ */
+export function freshLookup(hostname, options, callback) {
+  const resolver = defaultResolver();
+  const family = typeof options === 'number' ? options : (options?.family ?? 0);
+  const wants = (value) => family === 0 || family === value || family === `IPv${value}`;
+  const list = (value, query) =>
+    wants(value)
+      ? query().then(
+          (addresses) => addresses.map((address) => ({ address, family: value })),
+          () => []
+        )
+      : [];
+  // Only the wanted family is asked: a query that nobody awaits must not be started.
+  Promise.all([
+    list(4, () => resolver.resolve4(hostname)),
+    list(6, () => resolver.resolve6(hostname)),
+  ]).then(([v4, v6]) => {
+    const found = [...v4, ...v6];
+    if (found.length === 0) return systemLookup(hostname, options, callback);
+    if (options?.all) return callback(null, found);
+    return callback(null, found[0].address, found[0].family);
+  });
+}
+
 export function httpsGet(url) {
   return new Promise((resolve) => {
     const req = request(
       url,
-      { method: 'GET', timeout: 10_000, headers: { accept: 'application/json' } },
+      {
+        method: 'GET',
+        timeout: 10_000,
+        headers: { accept: 'application/json' },
+        lookup: freshLookup,
+      },
       (response) => {
         let body = '';
         response.setEncoding('utf8');

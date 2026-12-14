@@ -65,16 +65,28 @@ export function createOperatorSession({
   }
 
   async function assume() {
-    if (userPrincipal && (mfa === undefined || codeUsed)) fail('operator_mfa_required');
+    // A one-time code is sent when the front end gave one that is still unused. Without one, an
+    // IAM user is tried as signed in: a session from `aws login` that used MFA already satisfies
+    // the role's trust, and a refusal is reported as "a code is needed" (nothing was changed).
+    const withCode = userPrincipal && mfa !== undefined && !codeUsed;
     const aws = await bootstrapClient();
     const roleName = operator.principalArn.split('/').at(-1);
-    codeUsed = userPrincipal;
-    const response = await aws('sts', 'assume-role', {
-      RoleArn: operator.principalArn,
-      RoleSessionName: `authrim-guided-${randomBytes(8).toString('hex')}`,
-      DurationSeconds: OPERATOR_SESSION_SECONDS,
-      ...(userPrincipal ? { SerialNumber: mfa.serialNumber, TokenCode: mfa.tokenCode } : {}),
-    });
+    if (withCode) codeUsed = true;
+    let response;
+    try {
+      response = await aws('sts', 'assume-role', {
+        RoleArn: operator.principalArn,
+        RoleSessionName: `authrim-guided-${randomBytes(8).toString('hex')}`,
+        DurationSeconds: OPERATOR_SESSION_SECONDS,
+        ...(withCode ? { SerialNumber: mfa.serialNumber, TokenCode: mfa.tokenCode } : {}),
+      });
+    } catch (error) {
+      // Only a refusal means "a code is needed"; an expired sign-in or a failed request keeps
+      // its own code, so the front end can give the right guidance.
+      if (userPrincipal && !withCode && error?.code === 'aws_setup_access_denied')
+        fail('operator_mfa_required');
+      throw error;
+    }
     const value = response.Credentials;
     const expiresAt = Date.parse(value?.Expiration ?? '');
     if (

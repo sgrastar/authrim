@@ -12,7 +12,7 @@ const operatorArn = `arn:aws:iam::${account}:role/authrim-dr/operator/fresh-test
 const secret = 'S'.repeat(40);
 const sessionToken = (n) => `Token${n}`.padEnd(32, 'x');
 
-function world({ user = false } = {}) {
+function world({ user = false, sessionMfa = false } = {}) {
   let clock = 1_800_000_000_000;
   let issued = 0;
   const calls = [];
@@ -28,7 +28,8 @@ function world({ user = false } = {}) {
     const okay = (value) => ({ exitCode: 0, stdout: JSON.stringify(value) });
     if (action === 'assume-role') {
       issued += 1;
-      if (user && input.TokenCode !== '908172') return { exitCode: 254, stderr: 'AccessDenied' };
+      if (user && !sessionMfa && input.TokenCode !== '908172')
+        return { exitCode: 254, stderr: 'AccessDenied' };
       return okay({
         Credentials: {
           AccessKeyId: `ASIA${'A'.repeat(16)}`,
@@ -125,13 +126,18 @@ test('an IAM-user principal needs an MFA code, used once; a role principal takes
     now: w.now,
   });
   const aws = await session.operator();
-  const assume = w.calls.find((call) => call.action === 'assume-role');
+  // The attempt without a code went out as signed in, with no MFA fields, and was refused.
+  const [first, assume] = w.calls.filter((call) => call.action === 'assume-role');
+  assert.equal(first.input.SerialNumber, undefined);
+  assert.equal(first.input.TokenCode, undefined);
   assert.equal(assume.input.SerialNumber, mfa.serialNumber);
   assert.equal(assume.input.TokenCode, '908172');
   w.advance(56 * 60_000);
   await assert.rejects(aws('cloudformation', 'describe-stacks', { StackName: 'x' }), {
     code: 'aws_setup_operator_mfa_required',
   });
+  // The used code is never sent again: the refresh was tried as signed in.
+  assert.equal(w.calls.filter((call) => call.input?.TokenCode === '908172').length, 1);
   for (const bad of [
     { serialNumber: `arn:aws:iam::999999999999:mfa/admin`, tokenCode: '908172' },
     { serialNumber: mfa.serialNumber, tokenCode: '12345' },
@@ -140,6 +146,13 @@ test('an IAM-user principal needs an MFA code, used once; a role principal takes
       () => createOperatorSession({ config: w.config, mfa: bad, createAws: w.createAws }),
       { code: 'aws_setup_operator_mfa_invalid' }
     );
+  // A sign-in that already carries MFA (`aws login`) needs no code at all.
+  const signedIn = world({ user: true, sessionMfa: true });
+  await createOperatorSession({
+    config: signedIn.config,
+    createAws: signedIn.createAws,
+    now: signedIn.now,
+  }).operator();
   const role = world();
   assert.throws(
     () => createOperatorSession({ config: role.config, mfa, createAws: role.createAws }),

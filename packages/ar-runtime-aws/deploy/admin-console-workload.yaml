@@ -177,13 +177,23 @@ Rules:
                 - ''
         AssertDescription: Give AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn, not both.
       - Assert:
-          Fn::Equals:
-            - Fn::Equals:
-                - Ref: AdminApiOriginVerifySecretArn
-                - ''
-            - Fn::Equals:
-                - Ref: AdminApiOriginVerifySecretVersionId
-                - ''
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretArn
+                    - ''
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretVersionId
+                    - ''
+            - Fn::And:
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: AdminApiOriginVerifySecretArn
+                        - ''
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: AdminApiOriginVerifySecretVersionId
+                        - ''
         AssertDescription: >-
           AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId must be both empty
           or both set.
