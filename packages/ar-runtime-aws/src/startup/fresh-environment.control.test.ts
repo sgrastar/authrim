@@ -229,6 +229,70 @@ describe('loadAwsFreshEnvironmentDeployment with the Core writer role', () => {
   });
 });
 
+describe('loadAwsFreshEnvironmentDeployment with the Lookup writer role', () => {
+  const clients = { profile: 'm4_clients', mode: 'read_write', origin: ADMIN } as const;
+  const directory = { profile: 'm3_directory', mode: 'read_write', origin: ADMIN } as const;
+  const coreWriter = url('authrim_core_admin_writer', 'authrim_core');
+  const owner = url('authrim_lookup', 'authrim_lookup');
+  const writer = url('authrim_lookup_admin_writer', 'authrim_lookup');
+  const writing = () => ({
+    ...withControl,
+    adminAuditLogStore: generateAwsAdminAuditLogStore(),
+    adminCoreWriterDatabaseUrl: coreWriter,
+  });
+
+  it('hands the writer on under m4_clients, and refuses m4_clients without it by name', async () => {
+    const value = assets(
+      { ...writing(), lookupDatabaseOwnerUrl: owner, adminLookupWriterDatabaseUrl: writer },
+      clients
+    );
+    await value.load();
+    const input = value.loadEnvironment.mock.calls[0][0];
+    expect(input.adminApi.adminLookupWriterDatabaseUrl).toBe(writer);
+    expect(input.adminApi.adminCoreWriterDatabaseUrl).toBe(coreWriter);
+    const missing = assets(writing(), clients);
+    await expect(missing.load()).rejects.toThrow(
+      /^aws_admin_api_lookup_writer_database_url_required$/u
+    );
+    expect(missing.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('never hands the writer on under any other profile', async () => {
+    const value = assets(
+      { ...writing(), lookupDatabaseOwnerUrl: owner, adminLookupWriterDatabaseUrl: writer },
+      directory
+    );
+    await value.load();
+    expect(value.loadEnvironment.mock.calls[0][0].adminApi).not.toHaveProperty(
+      'adminLookupWriterDatabaseUrl'
+    );
+  });
+
+  it.each([
+    ['a writer without its owner', { adminLookupWriterDatabaseUrl: writer }],
+    ['an owner without its writer', { lookupDatabaseOwnerUrl: owner }],
+    [
+      'the Lookup owner as writer',
+      { lookupDatabaseOwnerUrl: owner, adminLookupWriterDatabaseUrl: owner },
+    ],
+    [
+      'the Core writer as Lookup writer',
+      { lookupDatabaseOwnerUrl: owner, adminLookupWriterDatabaseUrl: coreWriter },
+    ],
+    [
+      'a writer on another database',
+      {
+        lookupDatabaseOwnerUrl: owner,
+        adminLookupWriterDatabaseUrl: url('authrim_lookup_admin_writer', 'authrim_core'),
+      },
+    ],
+  ])('refuses %s', async (_name, change) => {
+    const value = assets(JSON.parse(JSON.stringify({ ...writing(), ...change })), clients);
+    await expect(value.load()).rejects.toThrow('aws_deployment_load_failed');
+    expect(value.loadEnvironment).not.toHaveBeenCalled();
+  });
+});
+
 function loaderHarness(controlFails = false) {
   const opened: Array<
     DatabaseAdapter & {

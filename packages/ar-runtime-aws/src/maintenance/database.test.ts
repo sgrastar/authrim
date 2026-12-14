@@ -10,6 +10,7 @@ import {
   ADMIN_RUNTIME_VIEWS,
   adminReaderGrantStatements,
   adminCoreWriterGrantStatements,
+  adminLookupWriterGrantStatements,
   adminRuntimeGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
@@ -417,6 +418,18 @@ describe('optional admin database family', () => {
   }
   const pick = (clients: MaintenanceSqlClient[]) => (url: string) =>
     clients[FOUR.findIndex((family) => url.includes(`/${family}?`))];
+
+  it('loads the lookup schema from the lookup-postgresql stream, its time placeholder rendered', async () => {
+    const schema = await loadMaintenanceMigrations(
+      'lookup',
+      new URL('../../../../', import.meta.url)
+    );
+    expect(schema.files).toEqual(['001_lookup_directory.sql', '002_consolidate_lookup_schema.sql']);
+    expect(schema.sql).toContain('lookup_tenant_aliases');
+    expect(schema.sql).toContain('lookup_bucket_counters');
+    expect(schema.sql).not.toContain('__AUTHRIM_NOW_EPOCH_SECONDS__');
+    expect(schema.sql).not.toMatch(/CREATE (?:OR REPLACE )?(?:TRIGGER|FUNCTION)/iu);
+  });
 
   it('loads the admin schema from the admin-postgresql stream through the shared path', async () => {
     const schema = await loadMaintenanceMigrations(
@@ -908,6 +921,150 @@ describe('optional admin database family', () => {
             adminCoreWriter: writer,
           })
         ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('the Admin API Lookup writer role', () => {
+      const coreWriter = {
+        user: 'test_core_admin_writer',
+        password: 'e'.repeat(43),
+        connectionString:
+          'postgresql://test_core_admin_writer:password@db.example/core?sslmode=verify-full',
+      };
+      const lookupDb = {
+        name: 'test_lookup',
+        user: 'test_lookup',
+        password: 'a'.repeat(43),
+        connectionString: 'postgresql://test_lookup:password@db.example/lookup?sslmode=verify-full',
+      };
+      const lookupMigration = {
+        files: ['001_lookup_directory.sql'],
+        digest: 'lookup-digest',
+        sql: 'CREATE TABLE lookup_tenant_aliases(id text)',
+      };
+      const writer = {
+        user: 'test_lookup_admin_writer',
+        password: 'f'.repeat(43),
+        connectionString:
+          'postgresql://test_lookup_admin_writer:password@db.example/lookup?sslmode=verify-full',
+      };
+      const FIVE = [...FOUR, 'lookup'] as const;
+      const runWriter = async (profile: string, change: Partial<typeof writer> = {}) => {
+        const master = masterOf();
+        const clients = FIVE.map((family) => targetFor(family));
+        await initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          databases: { ...withAdmin, lookup: lookupDb },
+          migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+          adminRuntime: { ...adminRuntime, profile } as typeof adminRuntime,
+          adminReaders,
+          adminCoreWriter: coreWriter,
+          adminLookupWriter: { ...writer, ...change },
+          clientFactory: (url: string) =>
+            clients[FIVE.findIndex((family) => url.includes(`/${family}?`))],
+          now: () => 1_700_000_000_000,
+        });
+        return {
+          master: vi.mocked(master.query).mock.calls.map(([sql]) => sql),
+          core: vi.mocked(clients[0].query).mock.calls.map(([sql]) => sql),
+          lookup: vi.mocked(clients[4].query).mock.calls.map(([sql]) => sql),
+        };
+      };
+      const lastGrants = (queries: string[]) =>
+        queries.slice(queries.lastIndexOf('BEGIN') + 1, queries.lastIndexOf('COMMIT'));
+
+      it('creates the Lookup database with its migrations, and grants the writer its alias writes at the clients profile', async () => {
+        const { master, core, lookup } = await runWriter('clients');
+        expect(master).toContain(
+          `CREATE DATABASE "test_lookup" OWNER "test_lookup" TEMPLATE template0 ENCODING 'UTF8'`
+        );
+        expect(lookup).toContain('CREATE TABLE lookup_tenant_aliases(id text)');
+        expect(master).toContain(
+          `CREATE ROLE "test_lookup_admin_writer" LOGIN PASSWORD '${'f'.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+        );
+        expect(master).toContain(
+          'GRANT CONNECT ON DATABASE "test_lookup" TO "test_lookup_admin_writer"'
+        );
+        expect(lastGrants(lookup)).toEqual(
+          adminLookupWriterGrantStatements('test_lookup_admin_writer', 'clients')
+        );
+        expect(lastGrants(lookup)).toContain(
+          'GRANT INSERT ON TABLE "lookup_tenant_aliases" TO "test_lookup_admin_writer"'
+        );
+        expect(lastGrants(lookup).some((sql) => sql.includes('DELETE'))).toBe(false);
+        // The Core writer gets the client create and delete at this profile.
+        expect(lastGrants(core)).toEqual(
+          adminCoreWriterGrantStatements('test_core_admin_writer', 'clients')
+        );
+        expect(lastGrants(core)).toContain(
+          'GRANT INSERT, DELETE ON TABLE "oauth_clients" TO "test_core_admin_writer"'
+        );
+        expect(adminCoreWriterGrantStatements('test_core_admin_writer', 'directory')).not.toContain(
+          'GRANT INSERT, DELETE ON TABLE "oauth_clients" TO "test_core_admin_writer"'
+        );
+      });
+
+      it('holds no table right at any other profile', async () => {
+        for (const profile of ['read_only', 'settings', 'administration', 'directory']) {
+          const grants = lastGrants((await runWriter(profile)).lookup);
+          expect(grants).toEqual(
+            adminLookupWriterGrantStatements('test_lookup_admin_writer', profile as never)
+          );
+          expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(false);
+        }
+      });
+
+      it.each([
+        ['a writer that is not <lookup>_admin_writer', { user: 'test_lookup_writer' }],
+        ['the Core writer as Lookup writer', { user: 'test_core_admin_writer' }],
+        ['a short writer password', { password: 'f'.repeat(42) }],
+      ])('refuses %s before any query', async (_label, change) => {
+        const master = masterOf();
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: { ...withAdmin, lookup: lookupDb },
+            migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+            adminRuntime: { ...adminRuntime, profile: 'clients' },
+            adminReaders,
+            adminCoreWriter: coreWriter,
+            adminLookupWriter: { ...writer, ...change },
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+
+      it('refuses the clients profile without the Lookup family, and the family without its writer or the Core writer', async () => {
+        const master = masterOf();
+        for (const input of [
+          {
+            databases: withAdmin,
+            migrations: migrationsWithAdmin,
+            adminCoreWriter: coreWriter,
+          },
+          {
+            databases: { ...withAdmin, lookup: lookupDb },
+            migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+            adminCoreWriter: coreWriter,
+          },
+          {
+            databases: { ...withAdmin, lookup: lookupDb },
+            migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+            adminLookupWriter: writer,
+          },
+        ])
+          await expect(
+            initializeMaintenanceDatabases({
+              master,
+              initializationId,
+              adminRuntime: { ...adminRuntime, profile: 'clients' },
+              adminReaders,
+              ...input,
+            })
+          ).rejects.toThrow('aws_database_initialization_invalid');
         expect(master.query).not.toHaveBeenCalled();
       });
     });

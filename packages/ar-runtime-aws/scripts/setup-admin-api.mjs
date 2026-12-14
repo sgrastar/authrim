@@ -14,6 +14,7 @@ const WRITE_SETS = {
   settings: 'm1_settings',
   administration: 'm2_admin',
   directory: 'm3_directory',
+  clients: 'm4_clients',
 };
 
 /**
@@ -42,7 +43,10 @@ export function sharesSetupAdminHost(adminOrigin, issuerUrl) {
  * `writes` (absent keeps the API read-only) deploys Admin API writes in mode `read_write`:
  * `settings` the Settings API's save (route profile `m1_settings`), `administration` that plus
  * managing the administrators themselves (`m2_admin`), `directory` that plus the tenant update,
- * client update and client secret rotation in the Core database (`m3_directory`). It goes with the Admin database's grant
+ * client update and client secret rotation in the Core database (`m3_directory`), `clients` that
+ * plus the client create and delete with their discovery aliases in the Lookup database
+ * (`m4_clients`; an environment whose bootstrap secret predates the Lookup database cannot take
+ * it). It goes with the Admin database's grant
  * profile of the same name (both directions), needs the Control database and the admin audit store (the
  * save's audit is co-committed in the Admin database), and excludes an open enrolment: the setup
  * grant is withdrawn before any write is possible. An admin audit store without `writes` is

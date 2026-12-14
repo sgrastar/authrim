@@ -28,6 +28,7 @@ import type {
 } from './vc-service';
 import type { ControlServiceBinding } from '../services/control-plane/control-plane-contracts';
 import type { AccountDirectoryServiceBinding } from '../services/lookup-directory/publication';
+import type { LookupAliasDirectoryPort } from '../services/lookup-directory/tenant-alias-directory';
 import type {
   AuthAccountProvisioningServiceBinding,
   ExternalIdpAccountProvisioningServiceBinding,
@@ -438,6 +439,11 @@ export interface PluginRunnerServiceBinding {
  * - API_: API settings
  * - PII_: PII encryption settings
  */
+/** Deletes the configuration a client owns (its client-scoped settings), before the client. */
+export interface ClientOwnedConfigurationPort {
+  deleteClientConfiguration(tenantId: string, clientId: string): Promise<void>;
+}
+
 export interface Env extends LogIcebergSettingsEnv {
   LOG_ARCHIVE?: R2Bucket;
   LOG_ARCHIVE_STREAM?: import('cloudflare:pipelines').Pipeline;
@@ -868,6 +874,18 @@ export interface Env extends LogIcebergSettingsEnv {
    * AWS runtime's admin Env for its `m3_directory` route profile only.
    */
   ADMIN_DIRECTORY_AUDIT_CO_COMMIT?: string;
+  /**
+   * Deployment composition only: the tenant alias directory the Admin API writes discovery aliases
+   * through (ar-lib-core lookup-directory/tenant-alias-directory.ts). Absent (Cloudflare): the
+   * binding-routed directory (the signed shard registry and its Lookup bindings), as before.
+   */
+  LOOKUP_ALIAS_DIRECTORY?: LookupAliasDirectoryPort;
+  /**
+   * Deployment composition only: where a client's own configuration is deleted with the client
+   * (Admin API client delete). Absent (Cloudflare): the `SETTINGS` and `AUTHRIM_CONFIG` KV keys of
+   * the client, as before.
+   */
+  CLIENT_OWNED_CONFIGURATION?: ClientOwnedConfigurationPort;
   ADMIN_UI_URL?: string; // URL of the Admin UI deployment (e.g., https://admin.example.com)
   ADMIN_WEBAUTHN_ALLOWED_ORIGINS?: string; // Optional extra Admin WebAuthn origins
   LOGIN_UI_ENABLED?: string; // "true" when Login UI is deployed/enabled for this environment

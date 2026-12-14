@@ -242,11 +242,35 @@ const M3_DIRECTORY: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M4 (clients): M3 plus creating and deleting a client, each recorded the same way (intent,
+ * marker committed with the Core change, outcome), with the client's discovery alias written
+ * through the deployment's tenant alias directory before (pending, or disabled on delete) and after
+ * (active) the Core change:
+ *
+ * - `POST /api/admin/clients`: a client create.
+ * - `DELETE /api/admin/clients/:id`: a client delete (never `bulk`, registered beside it).
+ * - `GET /api/admin/clients` and `GET /api/admin/clients/:id`: the client list and detail, so a
+ *   created client can be seen. Both read the Core database only (the client rows, and the
+ *   detail's web origin rows; no client cache is composed on AWS).
+ *
+ * Not here: bulk delete, the client's usage, service flow and every other route M3 leaves out.
+ */
+const M4_CLIENTS: AwsAdminApiProfile = {
+  exact: new Set([...M3_DIRECTORY.exact, 'POST /api/admin/clients', 'GET /api/admin/clients']),
+  patterns: [
+    ...M3_DIRECTORY.patterns,
+    shapeExcept('DELETE', '/api/admin/clients', ['bulk']),
+    shapeExcept('GET', '/api/admin/clients', ['bulk']),
+  ],
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
   m1_settings: M1_SETTINGS,
   m2_admin: M2_ADMIN,
   m3_directory: M3_DIRECTORY,
+  m4_clients: M4_CLIENTS,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;
