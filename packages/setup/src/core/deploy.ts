@@ -2135,7 +2135,15 @@ function runWorkerUploadCommand(
       ...getVarArgs(context.component, options),
       ...(secretFile ? ['--secrets-file', secretFile.path] : []),
     ],
-    { cwd: context.packageDir, reject: true, cancelSignal: options.signal, env }
+    {
+      cwd: context.packageDir,
+      reject: true,
+      cancelSignal: options.signal,
+      // Wrangler uploads to the Worker this variable names instead of the one in the
+      // configuration. Ownership, the lease and the ticket were checked for the configured Worker
+      // only, so a value inherited from the caller's shell is dropped (cf: `cfChildEnv`).
+      env: { ...env, WRANGLER_CI_OVERRIDE_NAME: undefined },
+    }
   );
 }
 
@@ -2172,10 +2180,12 @@ async function runManagedWranglerBuild<T>(
   context: WorkerDeploymentContext,
   options: DeployOptions,
   wranglerCommand: 'deploy' | 'versions upload',
-  operation: (managedEnv: Readonly<Record<string, string>>, tool: WorkerDeployTool) => Promise<T>
+  operation: (managedEnv: Readonly<Record<string, string>>, tool: WorkerDeployTool) => Promise<T>,
+  /** Use this CLI instead of the one the environment deploys with (`isCfApiUpdatedWorkerRefusal`). */
+  forcedTool?: WorkerDeployTool
 ): Promise<T> {
   await assertDeployConfigLockProof(options);
-  const tool = await resolveWorkerDeployTool(options);
+  const tool = forcedTool ?? (await resolveWorkerDeployTool(options));
   // cf has no `--config`: it always reads the package's own configuration. The only other file
   // a deployment selects is the bootstrap configuration, whose cf form Setup staged beside the
   // master files; anything else is refused here.
@@ -2613,6 +2623,23 @@ async function readVersionIdFromStructuredOutput(
   return undefined;
 }
 
+/**
+ * Whether cf refused to upload a version because the Worker was last updated through the API.
+ *
+ * `cf workers versions create` always runs Wrangler's strict mode, and strict mode without a
+ * terminal stops at "last updated via the script API" instead of asking. Setup itself updates
+ * Workers through the API (the provisioning credentials of ar-control, retired secrets, secrets
+ * uploaded on their own), so the next deployment of such a Worker would always stop there. cf has
+ * no option to continue. Wrangler's own `versions upload` is strict only when asked to be.
+ */
+export function isCfApiUpdatedWorkerRefusal(error: unknown): boolean {
+  if (error === null || typeof error !== 'object') return false;
+  const { message, stdout, stderr, all } = error as Record<string, unknown>;
+  return [message, stdout, stderr, all].some(
+    (text) => typeof text === 'string' && text.includes('last updated via the script API')
+  );
+}
+
 const uploadWorkerVersion = workerStep(uploadWorkerVersionUntimed);
 
 async function uploadWorkerVersionUntimed(
@@ -2628,20 +2655,34 @@ async function uploadWorkerVersionUntimed(
       getSecretsForWorker(context.component, options.secrets, options)
     );
     outputDirectory = await mkdtemp(join(tmpdir(), 'authrim-wrangler-output-'));
-    const commandResult = await runWithAdaptiveRetry(
-      `Uploading version for ${context.workerName}`,
-      options,
-      throttle,
-      () =>
+    const upload = (forcedTool?: WorkerDeployTool) =>
+      runWithAdaptiveRetry(`Uploading version for ${context.workerName}`, options, throttle, () =>
         runAuthorizedWorkerMutation(context, options, throttle, () =>
-          runManagedWranglerBuild(context, options, 'versions upload', (managedEnv, tool) =>
-            runWorkerUploadCommand('versions upload', tool, context, options, secretFile, {
-              ...managedEnv,
-              WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory!,
-            })
+          runManagedWranglerBuild(
+            context,
+            options,
+            'versions upload',
+            (managedEnv, tool) =>
+              runWorkerUploadCommand('versions upload', tool, context, options, secretFile, {
+                ...managedEnv,
+                WRANGLER_OUTPUT_FILE_DIRECTORY: outputDirectory!,
+              }),
+            forcedTool
           )
         )
-    );
+      );
+    let commandResult: Awaited<ReturnType<typeof upload>>;
+    try {
+      commandResult = await upload();
+    } catch (error) {
+      if (!isCfApiUpdatedWorkerRefusal(error) || (await resolveWorkerDeployTool(options)) !== 'cf')
+        throw error;
+      // cf stopped before uploading anything, so nothing of this attempt is on Cloudflare.
+      options.onProgress?.(
+        `  ↷ ${context.workerName} was last updated through the API, which cf refuses to upload over; uploading this version with Wrangler instead`
+      );
+      commandResult = await upload('wrangler');
+    }
     const versionId = await readVersionIdFromStructuredOutput(
       outputDirectory,
       commandResult.stdout
