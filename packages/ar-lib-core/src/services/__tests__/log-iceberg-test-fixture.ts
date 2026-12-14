@@ -43,6 +43,13 @@ export function consolidatedAdminLogSchemaSql(): string {
 export async function icebergFixture() {
   const fixture = sqliteAdapter();
   fixture.db.exec(consolidatedAdminLogSchemaSql());
+  // The retry clean-up's neighbour index.
+  fixture.db.exec(
+    readRenderedMigrationSql(
+      new URL('../../../../../migrations/admin/d1/', import.meta.url),
+      '009_log_iceberg_outbox_neighbours_index.sql'
+    )
+  );
   const catalog = new MemoryCatalog();
   const store = new MemoryStore();
   const now = Date.now();

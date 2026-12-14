@@ -84,12 +84,21 @@ const READ_BUDGET_CODE = 'log_iceberg_retry_cleanup_read_budget';
 /** Rows of one tenant and dataset proven by one read, and how far apart their bounds may lie. */
 const PROOF_BATCH_ROWS = 16;
 const PROOF_BATCH_SPAN_MS = 2 * 60 * 60 * 1000;
+/**
+ * The page's first row brings rows of its tenant and dataset created this close to it, so that a
+ * batch can form: rows a page picks by retry time alone lie days and tenants apart. Twice this
+ * span, with the proof bounds around it, stays inside `PROOF_BATCH_SPAN_MS`.
+ */
+const PROOF_NEIGHBOUR_MS = 22 * 60 * 1000;
+const PAGE_ROWS = 32;
 /** Batch proofs start only while this much of the page is left for retiring what they prove. */
 const PROOF_BATCH_MIN_MS = 4000;
 /** Left of the page after a batch read, for retiring what it proved and recording what failed. */
 const PROOF_BATCH_RESERVE_MS = 3000;
 /** A batch with this row failed: the row is proven on its own from then on. */
 const PROVE_ALONE = 'log_iceberg_retry_cleanup_prove_alone';
+/** Rows carrying one of these never join a batch. */
+const ALONE_CODES = [WIDE_LOOK_WAITING, RECORD_MISSING_CODE, READ_BUDGET_CODE, PROVE_ALONE];
 
 /**
  * Where in a Pipeline table the record can be, from what its outbox row says: the provider
@@ -199,36 +208,56 @@ export async function cleanupLogIcebergRetryPage(
    * page and in later ones. A failed batch says nothing about one row: the union of the bounds
    * can cost more than any single proof.
    */
+  /** Whether a row may join a batch, with its proof bounds. */
+  const batchBounds = (row: RetryHead): { from: number; to: number } | null => {
+    const window = proofWindow(row);
+    return row.state !== 'ingested' ||
+      !Number.isSafeInteger(row.cutoff) ||
+      row.cutoff < 0 ||
+      // Rows whose own proof failed, or whose batch did, would fail the next batch too.
+      ALONE_CODES.includes(row.last_error_code ?? '') ||
+      window?.providerIngestedAtTo === undefined ||
+      // A row the stream acknowledged late has wide bounds of its own: a batch would inherit them.
+      window.providerIngestedAtTo - window.providerIngestedAtFrom > PROOF_BATCH_SPAN_MS ||
+      row.cutoff - (row.stream_acknowledged_at ?? row.created_at) < PROOF_COMMIT_WAIT_MS ||
+      (row.expires_at !== null && row.expires_at <= row.cutoff)
+      ? null
+      : { from: window.providerIngestedAtFrom, to: window.providerIngestedAtTo };
+  };
   const proveBatches = async (rows: RetryHead[]) => {
     const groups = new Map<string, { row: RetryHead; from: number; to: number }[]>();
     for (const row of rows) {
-      const window = proofWindow(row);
-      if (
-        row.state !== 'ingested' ||
-        !Number.isSafeInteger(row.cutoff) ||
-        row.cutoff < 0 ||
-        // Rows whose own proof failed, or whose batch did, would fail the next batch too.
-        row.last_error_code === WIDE_LOOK_WAITING ||
-        row.last_error_code === RECORD_MISSING_CODE ||
-        row.last_error_code === READ_BUDGET_CODE ||
-        row.last_error_code === PROVE_ALONE ||
-        window?.providerIngestedAtTo === undefined ||
-        row.cutoff - (row.stream_acknowledged_at ?? row.created_at) < PROOF_COMMIT_WAIT_MS ||
-        (row.expires_at !== null && row.expires_at <= row.cutoff)
-      )
-        continue;
+      const bounds = batchBounds(row);
+      if (!bounds) continue;
       const key = JSON.stringify([row.tenant_id, row.source_dataset]);
       const group = groups.get(key) ?? [];
-      group.push({ row, from: window.providerIngestedAtFrom, to: window.providerIngestedAtTo });
+      group.push({ row, ...bounds });
       groups.set(key, group);
     }
+    // A group is cut into runs of rows that lie close together: a row of the same tenant created
+    // a day earlier must not keep the rows around the page's first row from being proven together.
+    const turn = new Map(rows.map((row, index) => [row.id, index]));
+    const batches: { row: RetryHead; from: number; to: number }[][] = [];
     for (const group of groups.values()) {
-      if (deadline - Date.now() < PROOF_BATCH_MIN_MS) return;
       group.sort((a, b) => a.from - b.from);
-      const batch = group
-        .filter((item) => item.to - group[0].from <= PROOF_BATCH_SPAN_MS)
-        .slice(0, PROOF_BATCH_ROWS);
-      if (batch.length < 2) continue;
+      for (let start = 0; start < group.length; ) {
+        const batch = [group[start]];
+        while (
+          start + batch.length < group.length &&
+          batch.length < PROOF_BATCH_ROWS &&
+          group[start + batch.length].to - group[start].from <= PROOF_BATCH_SPAN_MS
+        )
+          batch.push(group[start + batch.length]);
+        start += batch.length;
+        if (batch.length > 1) batches.push(batch);
+      }
+    }
+    // The batch with the row whose turn is earliest goes first.
+    const first = (batch: { row: RetryHead }[]) =>
+      Math.min(...batch.map((item) => turn.get(item.row.id) ?? 0));
+    batches.sort((a, b) => first(a) - first(b));
+    for (const batch of batches) {
+      if (deadline - Date.now() < PROOF_BATCH_MIN_MS) return;
       const ids = batch.map((item) => item.row.id);
       await lease.assert();
       try {
@@ -328,10 +357,45 @@ export async function cleanupLogIcebergRetryPage(
       `SELECT o.*,${LOG_ICEBERG_DB_NOW} AS cutoff FROM log_iceberg_outbox o
       WHERE o.storage_generation=? AND o.payload_erased_at IS NULL AND o.next_attempt_at<=${LOG_ICEBERG_DB_NOW}
       AND ((NOT (${logIcebergRestorePendingSql('o')}) AND (o.state IN('ingested','erased') OR (o.state='preparing' AND EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=o.publication_id AND p.status='aborted')))) OR EXISTS(SELECT 1 FROM log_iceberg_governance h WHERE h.governance_kind='restore_hold' AND h.id=o.id AND h.state='holding' AND h.expires_at IS NOT NULL AND h.expires_at<=${LOG_ICEBERG_DB_NOW}))
-      ORDER BY o.next_attempt_at,o.updated_at,o.id LIMIT 32`,
+      ORDER BY o.next_attempt_at,o.updated_at,o.id LIMIT ${PAGE_ROWS}`,
       [config.generation],
       { consistencyClass: 'primary_required' }
     );
+    // The first row is the one whose turn it is. When it can join a batch, rows that can be
+    // proven by the same read come right after it, ahead of the rest of the page.
+    const head = rows[0];
+    if (head && batchBounds(head)) {
+      const near = await ports.admin.query<Omit<RetryHead, 'cutoff'>>(
+        `SELECT o.* FROM log_iceberg_outbox o
+        WHERE o.storage_generation=? AND o.tenant_id=? AND o.source_dataset=? AND o.state='ingested'
+        AND o.payload_erased_at IS NULL AND o.next_attempt_at<=CAST(? AS BIGINT) AND o.id<>?
+        AND o.created_at BETWEEN CAST(? AS BIGINT) AND CAST(? AS BIGINT)
+        AND COALESCE(o.last_error_code,'') NOT IN(${ALONE_CODES.map(() => '?').join(',')})
+        AND NOT (${logIcebergRestorePendingSql('o')})
+        ORDER BY ABS(o.created_at-CAST(? AS BIGINT)),o.id LIMIT ${PROOF_BATCH_ROWS - 1}`,
+        [
+          config.generation,
+          head.tenant_id,
+          head.source_dataset,
+          head.cutoff,
+          head.id,
+          head.created_at - PROOF_NEIGHBOUR_MS,
+          head.created_at + PROOF_NEIGHBOUR_MS,
+          ...ALONE_CODES,
+          head.created_at,
+        ],
+        { consistencyClass: 'primary_required' }
+      );
+      // Judged at the first row's time, like the rest of the page.
+      const neighbours = near
+        .map((row) => ({ ...row, cutoff: head.cutoff }))
+        .filter((row) => batchBounds(row));
+      if (neighbours.length > 0) {
+        const taken = new Set([head.id, ...neighbours.map((row) => row.id)]);
+        const rest = rows.filter((row) => !taken.has(row.id));
+        rows.splice(0, rows.length, ...[head, ...neighbours, ...rest].slice(0, PAGE_ROWS));
+      }
+    }
     await proveBatches(rows);
     for (const row of rows) {
       if (Date.now() >= deadline) break;

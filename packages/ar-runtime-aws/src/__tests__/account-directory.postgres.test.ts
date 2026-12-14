@@ -16,6 +16,7 @@ import {
 import type { RuntimeAccountDirectoryReadPort } from '@authrim/ar-lib-core/types/runtime-data-ports';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsRuntimeDataPorts } from '../data-runtime';
+import { dropTestDatabase } from './postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const READ_KEY = { generation: 1, secret: 'lookup-secret-with-at-least-thirty-two-bytes' };
@@ -225,7 +226,7 @@ async function lookupRow(
     await piiPool?.end();
     if (admin) {
       for (const name of names.slice(0, created)) {
-        await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+        await dropTestDatabase(admin, name, { ifExists: true });
       }
       await admin.end();
     }

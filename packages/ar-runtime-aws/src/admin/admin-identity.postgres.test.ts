@@ -14,6 +14,7 @@ import { ADMIN_RUNTIME_PERMISSION_MANIFEST } from '../../../ar-lib-core/src/db/r
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const adminMigrations = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
 
@@ -97,19 +98,7 @@ const NOW = 1_700_000_000_000;
     await pool?.end();
     if (admin) {
       if (databaseCreated) {
-        // `end()` returns once the client has said goodbye; the server may still be closing that
-        // session. Dropping with FORCE then terminates it, and the FATAL it sends reaches a socket
-        // nobody listens on any more (an unhandled error that fails the run). So wait until the
-        // database has no session left; FORCE stays only as the last resort.
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          const { rows } = await admin.query<{ n: string }>(
-            'SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = $1',
-            [databaseName]
-          );
-          if (Number(rows[0]?.n ?? 0) === 0) break;
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+        await dropTestDatabase(admin, databaseName, { ifExists: true });
       }
       await admin.end();
     }

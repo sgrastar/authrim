@@ -13,6 +13,7 @@ import { AdminPasskeyRepository, PostgresAdapter } from '@authrim/ar-lib-core';
 import { ADMIN_RUNTIME_PERMISSION_MANIFEST } from '../../../ar-lib-core/src/db/runtime-role-permissions';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const adminMigrations = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
@@ -58,15 +59,7 @@ const TOKEN = 'setup-token-race';
     await observer?.end();
     if (admin) {
       if (databaseCreated) {
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          const { rows } = await admin.query<{ n: string }>(
-            'SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = $1',
-            [databaseName]
-          );
-          if (Number(rows[0]?.n ?? 0) === 0) break;
-          await new Promise((resolve) => setTimeout(resolve, 100));
-        }
-        await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+        await dropTestDatabase(admin, databaseName, { ifExists: true });
       }
       await admin.end();
     }
