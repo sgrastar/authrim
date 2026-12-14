@@ -23,6 +23,7 @@ import { bootstrapFreshAwsRuntimeSchema } from '../import/aws-schema-bootstrap';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import { PostgresAccountAuthStateStore } from '../storage/postgres-account-auth-state';
 import { importedMailRelease, MAIL_ATTRIBUTE, SP } from './imported-mail-release-fixture';
+import { dropTestDatabase } from './postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const useBundledRuntime = process.env.AUTHRIM_AWS_TEST_BUNDLE === 'true';
@@ -749,8 +750,7 @@ postgresIt(
       await coreRuntimePool.end();
       if (piiConnected) await pii.end();
       if (coreConnected) await core.end();
-      for (const name of names.slice(0, created).reverse())
-        await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+      for (const name of names.slice(0, created).reverse()) await dropTestDatabase(admin, name);
       if (adminConnected) await admin.end();
     }
   }
