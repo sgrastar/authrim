@@ -124,7 +124,7 @@ describe('central Admin Agent login handoff approval', () => {
       const response = await app().request(
         `/api/admin/agent-login-handoffs/${handoffId}/approve`,
         { method: 'POST' },
-        {} as Env
+        {}
       );
 
       expect(response.status).toBe(200);
@@ -152,7 +152,7 @@ describe('central Admin Agent login handoff approval', () => {
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(403);
@@ -171,7 +171,7 @@ describe('central Admin Agent login handoff approval', () => {
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(403);
@@ -183,13 +183,37 @@ describe('central Admin Agent login handoff approval', () => {
     );
   });
 
+  it('needs the Agent permission for an Agent handoff, but not for an administrator credential one', async () => {
+    mocks.auth = auth({ permissions: [] });
+    mocks.targetAuth = auth({ permissions: [] });
+
+    const agent = await app().request(
+      `/api/admin/agent-login-handoffs/${handoffId}/approve`,
+      { method: 'POST' },
+      {}
+    );
+    expect(agent.status).toBe(403);
+    expect(mocks.issueLoginHandoff).not.toHaveBeenCalled();
+
+    mocks.getLoginHandoffById.mockResolvedValue(
+      handoff({ authorizationPath: '/authorize?client_id=w&request_uri=urn%3Atest' })
+    );
+    const credential = await app().request(
+      `/api/admin/agent-login-handoffs/${handoffId}/approve`,
+      { method: 'POST' },
+      {}
+    );
+    expect(credential.status).toBe(200);
+    expect(mocks.issueLoginHandoff).toHaveBeenCalledTimes(1);
+  });
+
   it('enforces the target tenant IP allowlist using the forwarded browser address', async () => {
     mocks.targetIpAllowed = false;
 
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(403);
@@ -210,7 +234,7 @@ describe('central Admin Agent login handoff approval', () => {
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(410);
@@ -222,7 +246,7 @@ describe('central Admin Agent login handoff approval', () => {
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(410);
@@ -241,7 +265,7 @@ describe('central Admin Agent login handoff approval', () => {
     const response = await app().request(
       `/api/admin/agent-login-handoffs/${handoffId}/approve`,
       { method: 'POST' },
-      {} as Env
+      {}
     );
 
     expect(response.status).toBe(410);

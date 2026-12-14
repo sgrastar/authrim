@@ -174,6 +174,7 @@ import { checkAuthorizeIdentityAssurance } from './identity-assurance-gate';
 // NIST SP 800-63-4 Assurance Levels
 import { type FAL } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
+import { handleAdminCredentialAuthorize } from './admin-credential-authorize';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 import { timeAuthRequestDiagnosticOperation } from './request-diagnostics';
 import { computeReleaseCandidates } from './release-candidates';
@@ -3159,6 +3160,27 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     if (stateRequired === true) {
       return sendError('invalid_request', 'state parameter is required (CSRF protection)');
     }
+  }
+
+  // An administrator credential request (a wallet's pushed request for the wallet-only scope) is
+  // not an end-user login: an administrator of this tenant signs in on the Admin console and the
+  // code names that administrator. Nothing below (end-user session, login, consent) applies.
+  if (walletClient && splitScopes(scope ?? '').includes(WALLET_ONLY_SCOPE)) {
+    return handleAdminCredentialAuthorize(c, {
+      tenantId,
+      clientId: validClientId,
+      requestUri: par_request_uri as string,
+      redirectUri: validRedirectUri,
+      state,
+      responseType: response_type,
+      responseMode: response_mode,
+      codeChallenge: code_challenge,
+      codeChallengeMethod: code_challenge_method,
+      dpopJkt: dpop_jkt,
+      scope: scope as string,
+      resource: authorizationGrantResource,
+      pushedSignedRequest: authorizationRequestSource === 'par' && requestObjectSigned,
+    });
   }
 
   // Start optional SSO settings only after request validation, while still overlapping session I/O.
