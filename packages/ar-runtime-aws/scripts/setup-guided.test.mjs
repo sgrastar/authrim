@@ -369,6 +369,88 @@ test('an IAM-user bootstrap principal needs a one-time MFA code for the operator
     assert.ok(!(await readFile(path, 'utf8')).includes('908172'), path);
 });
 
+test('configure with --expected-account refuses another account before any write', async (t) => {
+  const { fake, directory, command, refused, answersPath } = await environment(t);
+  await refused(
+    ['configure', '--answers', answersPath, '--expected-account', '12345'],
+    'aws_setup_guided_arguments_invalid'
+  );
+  await refused(
+    ['configure', '--answers', answersPath, '--expected-account', '999999999999'],
+    'aws_setup_guided_expected_account_mismatch'
+  );
+  // Only the identity was read: nothing created in AWS, nothing written locally.
+  const reads = new Set([
+    'sts/get-caller-identity',
+    'iam/get-role',
+    'configure/get',
+    'ec2/describe-managed-prefix-lists',
+  ]);
+  assert.deepEqual(
+    fake.world.calls
+      .map((call) => `${call.service}/${call.action}`)
+      .filter((operation) => !reads.has(operation)),
+    []
+  );
+  assert.deepEqual(await filesUnder(directory).catch(() => []), []);
+  // The confirmed account goes through, exactly as without the flag.
+  const configured = await command([
+    'configure',
+    '--answers',
+    answersPath,
+    '--expected-account',
+    ACCOUNT,
+  ]);
+  assert.equal(configured.status, 'configured');
+  assert.equal(configured.accountId, ACCOUNT);
+});
+
+test('configure with --expected-principal refuses another principal of the same account before any write', async (t) => {
+  const { fake, directory, command, refused, answersPath } = await environment(t);
+  const derived = await command(['derive', '--bootstrap-profile', 'bootstrap']);
+  const principal = derived.bootstrapPrincipalArn;
+  fake.world.calls.length = 0;
+  await refused(
+    ['configure', '--answers', answersPath, '--expected-principal', 'not-an-arn'],
+    'aws_setup_guided_arguments_invalid'
+  );
+  await refused(
+    [
+      'configure',
+      '--answers',
+      answersPath,
+      '--expected-account',
+      ACCOUNT,
+      '--expected-principal',
+      `arn:aws:iam::${ACCOUNT}:role/SomeoneElse`,
+    ],
+    'aws_setup_guided_expected_principal_mismatch'
+  );
+  const reads = new Set([
+    'sts/get-caller-identity',
+    'iam/get-role',
+    'configure/get',
+    'ec2/describe-managed-prefix-lists',
+  ]);
+  assert.deepEqual(
+    fake.world.calls
+      .map((call) => `${call.service}/${call.action}`)
+      .filter((operation) => !reads.has(operation)),
+    []
+  );
+  assert.deepEqual(await filesUnder(directory).catch(() => []), []);
+  const configured = await command([
+    'configure',
+    '--answers',
+    answersPath,
+    '--expected-account',
+    ACCOUNT,
+    '--expected-principal',
+    principal,
+  ]);
+  assert.equal(configured.status, 'configured');
+});
+
 test('commands refuse unknown arguments and an unconfigured environment', async (t) => {
   const { refused } = await environment(t);
   await refused(['run'], 'aws_setup_guided_arguments_invalid');

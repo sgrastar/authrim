@@ -809,6 +809,49 @@ export function commandUsesCloudflare(
   return true;
 }
 
+/**
+ * Whether the command decides later if it reaches Cloudflare: plain `init` may start the Web UI,
+ * where an AWS-only operator never needs a Cloudflare sign-in. Its session is then taken by the
+ * Web server per request (Cloudflare routes only), or by `init` itself when the CLI setup is chosen.
+ * `--cli`, `--config` and every other command keep the session taken before the action.
+ */
+export function cfSessionDeferredByCommand(
+  path: readonly string[],
+  options: Record<string, unknown>
+): boolean {
+  return (
+    path.length === 1 &&
+    path[0] === 'init' &&
+    options.cli !== true &&
+    options.config === undefined &&
+    options.dryRun !== true
+  );
+}
+
+/**
+ * Takes the session for a CLI run that reaches Cloudflare; on failure prints the sign-in
+ * guidance and exits, as the CLI has always done before such a command.
+ */
+export async function ensureCfSessionOrExit(): Promise<void> {
+  registerCfSessionExitRelease();
+  try {
+    await ensureCfSession();
+  } catch (error) {
+    const [{ cfUnavailableGuidance }, { getLocale }] = await Promise.all([
+      import('./cf-unavailable-guidance.js'),
+      import('../i18n/index.js'),
+    ]);
+    const guidance = cfUnavailableGuidance({ error, locale: getLocale() });
+    if (guidance) {
+      console.error(`\n${guidance}\n`);
+    } else {
+      const message = error instanceof CfSessionError ? error.message : String(error);
+      console.error(`Cloudflare sign-in (cf) failed: ${message}`);
+    }
+    process.exit(1);
+  }
+}
+
 /** The running session, if any (for tests and diagnostics; never log `value`). */
 export function activeCfSession(): Omit<CfSessionToken, 'value'> | null {
   if (!active) return null;

@@ -42,6 +42,16 @@ export interface GuidedBuildResult {
   output: string;
 }
 
+/**
+ * How a stopped build ends (optional; without it a stop is the one SIGINT it always was).
+ * With it the build runs in its own process group; after a stop, `force` or `stopGraceMs`
+ * without an exit kills the whole group, and the call resolves only once the group is gone.
+ */
+export interface GuidedBuildControl {
+  force?: AbortSignal;
+  stopGraceMs?: number;
+}
+
 export interface GuidedAnswersFile {
   path: string;
   cleanup(): Promise<void>;
@@ -52,7 +62,12 @@ export interface GuidedIo {
   spinner(text: string): GuidedSpinner;
   prompts: GuidedPrompts;
   /** Runs one build step in the source root with its output hidden. */
-  build(step: GuidedBuildStep, root: string, signal?: AbortSignal): Promise<GuidedBuildResult>;
+  build(
+    step: GuidedBuildStep,
+    root: string,
+    signal?: AbortSignal,
+    control?: GuidedBuildControl
+  ): Promise<GuidedBuildResult>;
   /** Writes the (public) answers object to a private temporary file for `configure`. */
   writeAnswers(answers: unknown): Promise<GuidedAnswersFile>;
   /** A public file the engine saved for this environment (answers or config), if it exists. */
@@ -66,6 +81,105 @@ export interface GuidedIo {
 }
 
 const OUTPUT_TAIL = 2000;
+
+/** The build as `aws init` runs it: one SIGINT on a stop. */
+function plainBuild(
+  step: GuidedBuildStep,
+  root: string,
+  signal?: AbortSignal
+): Promise<GuidedBuildResult> {
+  return new Promise<GuidedBuildResult>((resolveBuild) => {
+    let output = '';
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString('utf8')).slice(-OUTPUT_TAIL);
+    };
+    const child = spawn(step.command, step.args, {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+    });
+    child.stdout.on('data', keep);
+    child.stderr.on('data', keep);
+    const abort = () => child.kill('SIGINT');
+    signal?.addEventListener('abort', abort, { once: true });
+    child.once('error', () => resolveBuild({ ok: false, output }));
+    child.once('close', (code) => {
+      signal?.removeEventListener('abort', abort);
+      resolveBuild({ ok: code === 0, output });
+    });
+  });
+}
+
+const GROUP_GONE_WAIT_MS = 5_000;
+
+/** Signals the build's process group; false once the group no longer exists. */
+function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The build in its own process group, with a forced stop and a stop deadline. */
+function controlledBuild(
+  step: GuidedBuildStep,
+  root: string,
+  signal: AbortSignal | undefined,
+  control: GuidedBuildControl
+): Promise<GuidedBuildResult> {
+  return new Promise<GuidedBuildResult>((resolveBuild) => {
+    let output = '';
+    const keep = (chunk: Buffer) => {
+      output = (output + chunk.toString('utf8')).slice(-OUTPUT_TAIL);
+    };
+    const child = spawn(step.command, step.args, {
+      cwd: root,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      shell: false,
+      detached: true,
+    });
+    const pid = child.pid;
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    let stopped = false;
+    let killTimer: NodeJS.Timeout | undefined;
+    const kill = () => {
+      stopped = true;
+      if (pid !== undefined) signalGroup(pid, 'SIGKILL');
+      else child.kill('SIGKILL');
+    };
+    const stop = () => {
+      stopped = true;
+      if (pid !== undefined) signalGroup(pid, 'SIGINT');
+      else child.kill('SIGINT');
+      killTimer ??= setTimeout(kill, control.stopGraceMs ?? 10_000);
+    };
+    if (signal?.aborted) stop();
+    signal?.addEventListener('abort', stop, { once: true });
+    if (control.force?.aborted) kill();
+    control.force?.addEventListener('abort', kill, { once: true });
+    let settled = false;
+    const finish = async (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener('abort', stop);
+      control.force?.removeEventListener('abort', kill);
+      // A stopped build's helpers (its process group) go with it before the call returns.
+      if (stopped && pid !== undefined) {
+        signalGroup(pid, 'SIGKILL');
+        const deadline = Date.now() + GROUP_GONE_WAIT_MS;
+        while (signalGroup(pid, 0) && Date.now() < deadline)
+          await new Promise((done) => setTimeout(done, 50));
+      }
+      resolveBuild({ ok: ok && !stopped, output });
+    };
+    child.once('error', () => void finish(false));
+    child.once('close', (code) => void finish(code === 0));
+  });
+}
 
 export function createGuidedIo(): GuidedIo {
   return {
@@ -91,27 +205,8 @@ export function createGuidedIo(): GuidedIo {
       select: (options) => select(options),
       confirm: (options) => confirm(options),
     },
-    build: (step, root, signal) =>
-      new Promise<GuidedBuildResult>((resolveBuild) => {
-        let output = '';
-        const keep = (chunk: Buffer) => {
-          output = (output + chunk.toString('utf8')).slice(-OUTPUT_TAIL);
-        };
-        const child = spawn(step.command, step.args, {
-          cwd: root,
-          stdio: ['ignore', 'pipe', 'pipe'],
-          shell: false,
-        });
-        child.stdout.on('data', keep);
-        child.stderr.on('data', keep);
-        const abort = () => child.kill('SIGINT');
-        signal?.addEventListener('abort', abort, { once: true });
-        child.once('error', () => resolveBuild({ ok: false, output }));
-        child.once('close', (code) => {
-          signal?.removeEventListener('abort', abort);
-          resolveBuild({ ok: code === 0, output });
-        });
-      }),
+    build: (step, root, signal, control) =>
+      control ? controlledBuild(step, root, signal, control) : plainBuild(step, root, signal),
     async writeAnswers(answers) {
       const directory = await mkdtemp(join(tmpdir(), 'authrim-aws-answers-'));
       const path = join(directory, 'answers.json');
