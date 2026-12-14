@@ -151,4 +151,37 @@ describe('wallet client at the token endpoint', () => {
     expect(result.response.status).toBe(400);
     expect(result.body.error).toBe('invalid_grant');
   });
+  it('redeems only a code an administrator signed in for, and names that administrator', async () => {
+    const store = useCodeStore(env, code({ userId: 'admin-7' }));
+    const { response } = await postToken(env, request(), attestation);
+    expect(response.status).toBe(200);
+    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedSubjectType: 'admin_user' })
+    );
+    expect(accessTokenClaims().sub).toBe('admin-7');
+    expect(accessTokenClaims().scope).toBe('authrim_admin_credential');
+  });
+
+  it('keeps an administrator code from every client that is not a wallet', async () => {
+    mocks.getClientCached.mockResolvedValue(
+      createPublicClient({ client_id: 'ordinary', redirect_uris: [REDIRECT], require_pkce: false })
+    );
+    const store = useCodeStore(env, code());
+    await postToken(env, request({ client_id: 'ordinary' }), { DPoP: 'dpop-proof' });
+    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
+      expect.objectContaining({ expectedSubjectType: 'end_user' })
+    );
+  });
+
+  it('refuses a wallet grant whose code carries another scope than the credential scope', async () => {
+    useCodeStore(env, code({ scope: 'authrim_admin_credential openid' }));
+    const result = await postToken(env, request(), attestation);
+    expect(result.response.status).toBe(400);
+  });
+
+  it('revokes the token and refuses when a replay raced the issuance', async () => {
+    useCodeStore(env, code(), false);
+    const result = await postToken(env, request(), attestation);
+    expectOAuthError(result, 400, 'invalid_grant');
+  });
 });

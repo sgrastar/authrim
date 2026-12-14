@@ -18,6 +18,7 @@ import {
   hashAdminAgentLoginHandoffBrowserBinding,
   hashAdminAgentLoginHandoffCode,
   hashAdminAgentLoginHandoffSession,
+  isAdminLoginHandoffContinuation,
   type AdminAgentLoginHandoffRecord,
 } from '@authrim/ar-agent-access/core';
 import { getRequestIssuer } from './issuer';
@@ -100,8 +101,7 @@ function authorizationContinuation(handoff: AdminAgentLoginHandoffRecord): URL |
     const continuation = new URL(handoff.authorizationPath, handoff.targetOrigin);
     if (
       continuation.origin !== handoff.targetOrigin ||
-      continuation.pathname !== '/oauth/admin-agent/authorize' ||
-      continuation.hash
+      !isAdminLoginHandoffContinuation(continuation)
     ) {
       return null;
     }
@@ -140,10 +140,32 @@ export function buildAdminAgentHandoffLoginUrl(
 
 /** Creates the tenant-side, browser-bound handoff before redirecting to the central Admin UI. */
 export async function createAdminAgentLoginHandoff(c: HandoffContext): Promise<string> {
-  const authorizationUrl = new URL(c.req.url);
+  return createAdminLoginHandoffFor(c, new URL(c.req.url));
+}
+
+/**
+ * The same handoff for a pushed /authorize request of an administrator credential: the
+ * continuation is rebuilt from the two identifying parameters only, so nothing else the browser
+ * sent (a stray `prompt`, a fragment) is carried through the console.
+ */
+export async function createAdminCredentialLoginHandoff(
+  c: HandoffContext,
+  requestUri: string,
+  clientId: string
+): Promise<string> {
+  const continuation = new URL('/authorize', new URL(getRequestIssuer(c)).origin);
+  continuation.searchParams.set('client_id', clientId);
+  continuation.searchParams.set('request_uri', requestUri);
+  return createAdminLoginHandoffFor(c, continuation);
+}
+
+async function createAdminLoginHandoffFor(
+  c: HandoffContext,
+  authorizationUrl: URL
+): Promise<string> {
   if (
     c.req.method !== 'GET' ||
-    authorizationUrl.pathname !== '/oauth/admin-agent/authorize' ||
+    !isAdminLoginHandoffContinuation(authorizationUrl) ||
     authorizationUrl.hash ||
     authorizationUrl.pathname.length + authorizationUrl.search.length >
       MAX_AUTHORIZATION_PATH_LENGTH

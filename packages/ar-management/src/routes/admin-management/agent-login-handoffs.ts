@@ -7,6 +7,7 @@ import {
   buildAdminAgentLoginHandoffConsumeUrl,
   hashAdminAgentLoginHandoffCode,
   hashAdminAgentLoginHandoffSession,
+  isAdminCredentialHandoffPath,
   type AdminAgentLoginHandoffRecord,
 } from '@authrim/ar-agent-access/core';
 import {
@@ -117,8 +118,7 @@ agentLoginHandoffsRouter.post('/:handoff_id/approve', async (c) => {
     auth.authMethod !== 'session' ||
     !auth.sessionId ||
     !auth.sessionExpiresAt ||
-    !auth.mfaVerified ||
-    !hasAdminPermission(auth.permissions ?? [], ADMIN_PERMISSIONS.AGENT_USE)
+    !auth.mfaVerified
   ) {
     return c.json(
       { error: 'access_denied', error_description: 'A permitted Admin session is required.' },
@@ -140,6 +140,22 @@ agentLoginHandoffsRouter.post('/:handoff_id/approve', async (c) => {
     return c.json(
       { error: 'invalid_request', error_description: 'Login handoff is unavailable or expired.' },
       410
+    );
+  }
+
+  // A handoff that resumes an Admin Agent authorization needs the Agent permission. One that
+  // resumes an administrator credential request does not: eligibility for the credential is the
+  // credential's own check (an active administrator with a role in the tenant), made at /authorize
+  // and again when the credential is signed.
+  const requiresAgentPermission = !isAdminCredentialHandoffPath(handoff.authorizationPath);
+  if (
+    requiresAgentPermission &&
+    !hasAdminPermission(auth.permissions ?? [], ADMIN_PERMISSIONS.AGENT_USE)
+  ) {
+    await auditDenied(c, repository, handoff, 'agent_permission_required', auth.userId);
+    return c.json(
+      { error: 'access_denied', error_description: 'A permitted Admin session is required.' },
+      403
     );
   }
 
@@ -170,7 +186,8 @@ agentLoginHandoffsRouter.post('/:handoff_id/approve', async (c) => {
     targetAuth.userId !== auth.userId ||
     !targetAuth.mfaVerified ||
     !targetAuth.sessionExpiresAt ||
-    !hasAdminPermission(targetAuth.permissions ?? [], ADMIN_PERMISSIONS.AGENT_USE)
+    (requiresAgentPermission &&
+      !hasAdminPermission(targetAuth.permissions ?? [], ADMIN_PERMISSIONS.AGENT_USE))
   ) {
     await auditDenied(c, repository, handoff, 'target_tenant_authorization_denied', auth.userId);
     return c.json(
