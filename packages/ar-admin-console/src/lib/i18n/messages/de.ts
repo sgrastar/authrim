@@ -960,12 +960,11 @@ export const de = {
 	'me.keyringDesc':
 		'Ihre Administrator-Berechtigungen. Sie können damit unter anderem die Anmeldung durchführen.',
 	'keyring.page.title': 'Administrator-Berechtigung ausstellen',
-	'keyring.page.desc':
-		'Stellen Sie Ihre Administrator-Berechtigung für Authrim Keyring aus. Der QR-Code ist nur kurz gültig und kann nur einmal verwendet werden.',
+	'keyring.page.desc': 'Stellen Sie Ihre Administrator-Berechtigung für eine Wallet-App aus.',
 	'keyring.back': 'Zurück zum Konto',
 	'keyring.start.title': 'Berechtigung ausstellen',
 	'keyring.start.body':
-		'Mit der Schaltfläche zeigen Sie einen QR-Code an, den Sie mit Authrim Keyring auf Ihrem iPhone scannen. Der Bestätigungscode erscheint, nachdem Keyring den QR-Code gescannt hat.',
+		'Mit der Schaltfläche zeigen Sie einen QR-Code an, den Sie mit Authrim Keyring auf Ihrem iPhone scannen. Der Bestätigungscode erscheint, nachdem Keyring den QR-Code gescannt hat. Der QR-Code ist nur kurz gültig und kann nur einmal verwendet werden.',
 	'keyring.start.button': 'Zu Keyring hinzufügen',
 	'keyring.creating': 'QR-Code wird erstellt…',
 	'keyring.step1.title': 'Schritt 1: QR-Code scannen',
@@ -1005,6 +1004,22 @@ export const de = {
 		'Die Aktion konnte nicht abgeschlossen werden. Versuchen Sie es gleich noch einmal.',
 	'keyring.error.polling':
 		'Der Status konnte nicht geprüft werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
+	'keyring.haip.title': 'Zu einer HAIP-Wallet hinzufügen',
+	'keyring.haip.body':
+		'Verwenden Sie statt Authrim Keyring eine HAIP-konforme Wallet auf diesem Gerät. Zum Öffnen der Wallet sind weder ein QR-Code noch ein Transaktionscode nötig.',
+	'keyring.haip.button': 'Zu einer HAIP-Wallet auf diesem Gerät hinzufügen',
+	'keyring.haip.creating': 'Wallet-Link wird vorbereitet…',
+	'keyring.haip.ready.title': 'Wallet öffnen',
+	'keyring.haip.open': 'Wallet auf diesem Gerät öffnen',
+	'keyring.haip.qrLabel': 'Anderes Smartphone? Scannen Sie diesen QR-Code mit dessen Kamera.',
+	'keyring.haip.qr.alt':
+		'QR-Code, der Ihre HAIP-Wallet öffnet, um Ihre Administrator-Berechtigung hinzuzufügen',
+	'keyring.haip.signInNote':
+		'Die Wallet bittet diesen Browser um eine Anmeldung. Sie müssen sich auf dem Gerät, auf dem Sie die Wallet öffnen, innerhalb der letzten 5 Minuten an der Konsole angemeldet haben. Fragt die Wallet erneut, melden Sie sich zuerst neu an.',
+	'keyring.haip.notConfigured':
+		'In dieser Umgebung ist keine HAIP-Wallet eingerichtet, daher ist diese Option nicht verfügbar. Zuerst muss eine Wallet mit Schlüsselattestierung in die Wallet-Zulassungsliste aufgenommen werden.',
+	'keyring.haip.retry': 'Erneut versuchen',
+	'keyring.haip.refresh': 'Neuen Link vorbereiten',
 	'keyring.credentials.title': 'Ihre Berechtigungen',
 	'keyring.credentials.desc':
 		'Für Authrim Keyring an Sie ausgestellte Berechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',

@@ -7,6 +7,7 @@
 		type WalletCredentialsClient
 	} from '#lib/api/wallet-credentials.js';
 	import { groupTransactionCode } from '#lib/keyring/confirmation-code.js';
+	import { HaipOfferFlow } from '#lib/keyring/haip-offer-flow.svelte.js';
 	import { KeyringFlow } from '#lib/keyring/keyring-flow.svelte.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import BackLink from '#lib/ui/primitives/BackLink.svelte';
@@ -23,7 +24,9 @@
 	 * app. Step 1 shows only the QR code; the transaction code appears once the app has fetched
 	 * the offer (so one photo of the screen is not enough); after issuance the admin compares a
 	 * key confirmation code with the one Keyring shows. Below, the admin's credentials are listed
-	 * and can be revoked.
+	 * and can be revoked. Where the tenant has a HAIP wallet, the admin can instead open the wallet
+	 * on the phone they are using (or scan a QR code with another phone): that offer holds no secret
+	 * and needs no transaction code.
 	 */
 	interface Props {
 		client: WalletCredentialsClient & WalletCredentialManager;
@@ -38,6 +41,24 @@
 	// Props are read once: the flow is built for one client and one clock.
 	// svelte-ignore state_referenced_locally
 	const flow = new KeyringFlow({ client, now });
+	// svelte-ignore state_referenced_locally
+	const haip = new HaipOfferFlow({ client });
+
+	function startKeyring() {
+		haip.reset();
+		void flow.start();
+	}
+
+	// The HAIP card is only offered while no Keyring offer is under way.
+	const showHaip = $derived(
+		haip.supported &&
+			(flow.phase === 'idle' || flow.phase === 'issued' || flow.phase === 'ended') &&
+			haip.phase !== 'notConfigured'
+	);
+	const showHaipNotConfigured = $derived(haip.supported && haip.phase === 'notConfigured');
+	let haipQrDataUrl = $state('');
+	const HAIP_LIST_REFRESH_INTERVAL_MS = 10_000;
+	const HAIP_LIST_REFRESH_WINDOW_MS = 10 * 60_000;
 
 	let qrDataUrl = $state('');
 	// Bumped when a credential has just been issued, so the list below is read again.
@@ -65,15 +86,55 @@
 			});
 	});
 
+	$effect(() => {
+		const offer = haip.credentialOffer;
+		if (!offer) {
+			haipQrDataUrl = '';
+			return;
+		}
+		import('qrcode')
+			.then(({ toDataURL }) =>
+				toDataURL(offer, { margin: 2, width: 240, errorCorrectionLevel: 'M' })
+			)
+			.then((value) => {
+				if (haip.credentialOffer === offer) haipQrDataUrl = value;
+			})
+			.catch(() => {
+				if (haip.credentialOffer === offer) haipQrDataUrl = '';
+			});
+	});
+
 	// No status checks while the tab is hidden.
 	$effect(() => {
-		const sync = () => flow.setVisible(document.visibilityState !== 'hidden');
+		const sync = () => {
+			const visible = document.visibilityState !== 'hidden';
+			flow.setVisible(visible);
+			if (visible && haip.phase === 'ready') untrack(() => (credentialsRefresh += 1));
+		};
 		sync();
 		document.addEventListener('visibilitychange', sync);
 		return () => document.removeEventListener('visibilitychange', sync);
 	});
 
-	onDestroy(() => flow.destroy());
+	// The page cannot see a HAIP wallet finish (the QR code may be scanned by another phone while
+	// this tab stays in front), so the list is read again now and then while the offer is shown.
+	$effect(() => {
+		if (haip.phase !== 'ready') return;
+		const startedAt = Date.now();
+		const timer = setInterval(() => {
+			if (Date.now() - startedAt > HAIP_LIST_REFRESH_WINDOW_MS) {
+				clearInterval(timer);
+				return;
+			}
+			if (document.visibilityState !== 'hidden') credentialsRefresh += 1;
+		}, HAIP_LIST_REFRESH_INTERVAL_MS);
+		return () => clearInterval(timer);
+	});
+
+	onDestroy(() => {
+		flow.destroy();
+		haip.reset();
+	});
 
 	const countdown = $derived.by(() => {
 		const total = Math.ceil(flow.remainingMs / 1000);
@@ -105,6 +166,10 @@
 
 	/** Spoken when the step changes (never the codes themselves). */
 	const announcement = $derived.by(() => {
+		// The HAIP card can be used after a Keyring offer has finished: what was started last speaks.
+		// Its refusals are in live callouts of their own.
+		if (haip.phase === 'creating') return t('keyring.haip.creating');
+		if (haip.phase === 'ready') return t('keyring.haip.ready.title');
 		switch (flow.phase) {
 			case 'creating':
 				return t('keyring.creating');
@@ -143,7 +208,7 @@
 
 	{#if flow.phase === 'idle'}
 		<Card title={t('keyring.start.title')} description={t('keyring.start.body')}>
-			<Button variant="primary" icon="plus" onclick={() => flow.start()}>
+			<Button variant="primary" icon="plus" onclick={startKeyring}>
 				{t('keyring.start.button')}
 			</Button>
 		</Card>
@@ -215,6 +280,51 @@
 			{#snippet footer()}
 				<Button variant="primary" onclick={() => flow.start()}>{t('keyring.again')}</Button>
 			{/snippet}
+		</Card>
+	{/if}
+
+	{#if showHaip}
+		<Card title={t('keyring.haip.title')} description={t('keyring.haip.body')}>
+			{#if haip.phase === 'creating'}
+				<LoadingState label={t('keyring.haip.creating')} />
+			{:else if haip.phase === 'ready'}
+				<div class="keyring">
+					<Button variant="primary" href={haip.credentialOffer}>
+						{t('keyring.haip.open')}
+					</Button>
+					<p class="keyring__note">{t('keyring.haip.signInNote')}</p>
+					<p class="keyring__label">{t('keyring.haip.qrLabel')}</p>
+					<div class="keyring__qr">
+						{#if haipQrDataUrl}
+							<img src={haipQrDataUrl} width="240" height="240" alt={t('keyring.haip.qr.alt')} />
+						{:else}
+							<LoadingState label={t('keyring.creating')} />
+						{/if}
+					</div>
+				</div>
+			{:else}
+				{#if haip.phase === 'error'}
+					<Callout tone="danger" live>{t(walletCredentialErrorKey(haip.error))}</Callout>
+				{/if}
+				<p class="keyring__note">{t('keyring.haip.signInNote')}</p>
+			{/if}
+			{#snippet footer()}
+				{#if haip.phase === 'idle'}
+					<Button onclick={() => haip.start()}>{t('keyring.haip.button')}</Button>
+				{:else if haip.phase === 'error'}
+					{#if haip.needsFreshAuth}
+						<Button variant="primary" onclick={signInAgain}>{t('keyring.reauth.button')}</Button>
+					{:else}
+						<Button onclick={() => haip.start()}>{t('keyring.haip.retry')}</Button>
+					{/if}
+				{:else if haip.phase === 'ready'}
+					<Button size="sm" onclick={() => haip.start()}>{t('keyring.haip.refresh')}</Button>
+				{/if}
+			{/snippet}
+		</Card>
+	{:else if showHaipNotConfigured}
+		<Card title={t('keyring.haip.title')} description={t('keyring.haip.body')}>
+			<Callout tone="info" live>{t('keyring.haip.notConfigured')}</Callout>
 		</Card>
 	{/if}
 

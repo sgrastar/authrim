@@ -941,12 +941,11 @@ export const ja = {
 	'me.keyring.issue': '管理者資格情報を発行',
 	'me.keyringDesc': '管理者資格情報です。ログインなどに使用できます。',
 	'keyring.page.title': '管理者資格情報を発行する',
-	'keyring.page.desc':
-		'管理者資格情報をAuthrim Keyringに発行します。QRコードは短時間だけ有効で、1回しか使えません。',
+	'keyring.page.desc': '管理者資格情報をウォレットアプリに発行します。',
 	'keyring.back': '個人設定に戻る',
 	'keyring.start.title': '資格情報を発行する',
 	'keyring.start.body':
-		'ボタンを押すとQRコードが表示されます。iPhoneのAuthrim Keyringで読み取ると、確認コードが表示されます。',
+		'ボタンを押すとQRコードが表示されます。iPhoneのAuthrim Keyringで読み取ると、確認コードが表示されます。QRコードは短時間だけ有効で、1回しか使えません。',
 	'keyring.start.button': 'Authrim Keyringに追加',
 	'keyring.creating': 'QRコードを作成しています…',
 	'keyring.step1.title': '手順1: QRコードを読み取る',
@@ -982,6 +981,22 @@ export const ja = {
 	'keyring.error.generic': '操作を完了できませんでした。しばらくしてからもう一度お試しください。',
 	'keyring.error.polling':
 		'状態を確認できませんでした。新しいコードを作成してもう一度お試しください。',
+	'keyring.haip.title': 'HAIPウォレットに追加',
+	'keyring.haip.body':
+		'Authrim Keyringの代わりに、この端末のHAIP準拠ウォレットに管理者資格情報を追加します。QRコードや確認コードは不要で、ウォレットを開くだけで進められます。',
+	'keyring.haip.button': 'この端末のHAIPウォレットに追加',
+	'keyring.haip.creating': 'ウォレットを開くリンクを準備しています…',
+	'keyring.haip.ready.title': 'ウォレットを開く',
+	'keyring.haip.open': 'この端末でウォレットを開く',
+	'keyring.haip.qrLabel':
+		'別のスマートフォンを使う場合は、そのカメラでこのQRコードを読み取ってください。',
+	'keyring.haip.qr.alt': 'HAIPウォレットを開いて管理者資格情報を追加するためのQRコード',
+	'keyring.haip.signInNote':
+		'ウォレットがこのブラウザーでのログインを求めます。ウォレットを開く端末で、5分以内にこの管理コンソールへログインしている必要があります。再度求められた場合は、先にログインし直してください。',
+	'keyring.haip.notConfigured':
+		'この環境ではHAIPウォレットが設定されていないため、この方法は使えません。先に、鍵構成証明（key attestation）に対応したウォレットをウォレット許可リストに追加する必要があります。',
+	'keyring.haip.retry': 'もう一度試す',
+	'keyring.haip.refresh': '新しいリンクを準備',
 	'keyring.credentials.title': '発行済みの資格情報',
 	'keyring.credentials.desc':
 		'Authrim Keyring用に発行された資格情報です。使わなくなったものや心当たりのないものは取り消してください。',

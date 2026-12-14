@@ -16,6 +16,7 @@ vi.mock('#lib/api/admin-step-up.js', async (importOriginal) => {
 import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 import {
 	FRESH_AUTH_REQUIRED,
+	HAIP_NOT_CONFIGURED,
 	NOT_ELIGIBLE,
 	WalletCredentialError,
 	httpWalletCredentials,
@@ -86,6 +87,52 @@ describe('createOffer', () => {
 	});
 });
 
+const HAIP_URI =
+	'haip-vci://?credential_offer=%7B%22credential_issuer%22%3A%22https%3A%2F%2Fx%22%7D';
+
+describe('createHaipOffer', () => {
+	it('POSTs without a body and returns the haip-vci URI', async () => {
+		const fetchMock = stubFetch(
+			json(201, { credentialOffer: HAIP_URI, credentialOfferObject: { credential_issuer: 'x' } })
+		);
+		await expect(httpWalletCredentials.createHaipOffer!()).resolves.toEqual({
+			credentialOffer: HAIP_URI
+		});
+		const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+		expect(url).toBe('/api/admin/me/wallet-credentials/haip-offer');
+		expect(init.method).toBe('POST');
+		expect(init.body).toBeUndefined();
+	});
+
+	it.each([
+		[403, FRESH_AUTH_REQUIRED],
+		[403, NOT_ELIGIBLE],
+		[409, HAIP_NOT_CONFIGURED],
+		[503, 'wallet_credential_unavailable']
+	])('keeps the API error code (%i %s)', async (status, code) => {
+		stubFetch(json(status, { error: code }));
+		await expect(httpWalletCredentials.createHaipOffer!()).rejects.toMatchObject({
+			name: 'WalletCredentialError',
+			code,
+			status
+		});
+	});
+
+	it('rejects a success body whose offer is not a haip-vci URI', async () => {
+		for (const body of [
+			{},
+			{ credentialOffer: 7 },
+			{ credentialOffer: 'openid-credential-offer://?x=1' },
+			{ credentialOffer: 'javascript:alert(1)' }
+		]) {
+			stubFetch(json(201, body));
+			await expect(httpWalletCredentials.createHaipOffer!()).rejects.toMatchObject({
+				code: 'invalid_response'
+			});
+		}
+	});
+});
+
 describe('getOfferStatus', () => {
 	it('returns the state and the thumbprint when issued', async () => {
 		const fetchMock = stubFetch(
@@ -128,6 +175,12 @@ describe('walletCredentialErrorKey', () => {
 		);
 		expect(walletCredentialErrorKey(new WalletCredentialError('vc_unavailable', 503))).toBe(
 			'keyring.error.unavailable'
+		);
+		expect(
+			walletCredentialErrorKey(new WalletCredentialError('wallet_credential_unavailable', 503))
+		).toBe('keyring.error.unavailable');
+		expect(walletCredentialErrorKey(new WalletCredentialError(HAIP_NOT_CONFIGURED, 409))).toBe(
+			'keyring.haip.notConfigured'
 		);
 		expect(walletCredentialErrorKey(new WalletCredentialError('http_409', 409))).toBe(
 			'keyring.error.generic'
