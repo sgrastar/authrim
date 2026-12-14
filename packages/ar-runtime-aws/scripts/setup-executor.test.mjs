@@ -439,9 +439,13 @@ test('resource types: sent with the change set only when given, and checked', as
     });
   await run('workload');
   await run('console', ['AWS::S3::Bucket']);
+  // CloudFormation accepts only one of Capabilities and ResourceTypes.
   assert.equal(Object.hasOwn(sent[0], 'ResourceTypes'), false);
+  assert.deepEqual(sent[0].Capabilities, ['CAPABILITY_NAMED_IAM']);
   assert.deepEqual(sent[1].ResourceTypes, ['AWS::S3::Bucket']);
-  for (const invalid of [[], ['Custom::X'], 'AWS::S3::Bucket', [1]])
+  assert.equal(Object.hasOwn(sent[1], 'Capabilities'), false);
+  // Sent without a capability, an IAM type could never be created: refused up front.
+  for (const invalid of [[], ['Custom::X'], 'AWS::S3::Bucket', [1], ['AWS::IAM::Role']])
     await assert.rejects(run('console', invalid), /stage_inputs_invalid/u);
   assert.equal(sent.length, 2);
 });

@@ -167,7 +167,9 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       id: 'console-ingress',
       note:
         'The guided path (setup-guided.mjs run) does this step itself. Otherwise deploy (or ' +
-        'update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
+        'update) the admin console stack (deploy/admin-console-workload.yaml; it holds no IAM ' +
+        'resource, so first deploy deploy/admin-console-function-role.yaml and pass its ' +
+        'ConsoleRoleArn) with ' +
         'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the origin ' +
         'secret: preferably AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId ' +
         '(a secret holding only the awsAdminIngressVerifySecret key, with the same value as your ' +

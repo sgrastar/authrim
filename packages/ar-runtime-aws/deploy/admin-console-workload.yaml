@@ -13,7 +13,9 @@ Metadata:
       - Pin the Lambda Web Adapter layer version and the code object version; never use latest.
       - The BFF private key is read from a version-pinned secret at start-up; it is never a template
         parameter, environment variable or dynamic reference.
-      - No VPC attachment, no wildcard resources and no actions beyond logging and the pinned secret.
+      - No IAM resource (the role is passed in as ConsoleRoleArn), so the guided path's change sets
+        need no capability and can carry ResourceTypes.
+      - No VPC attachment; the role passed in allows nothing beyond logging and the pinned secret.
       - Upload the static directory (admin-console-static) to the static bucket under
         StaticAssetsPrefix BEFORE pointing users at a new console ZIP, with the Cache-Control value the
         package receipt gives (static.cacheControl) as object metadata. Hashed file names let old and
@@ -96,17 +98,14 @@ Parameters:
     Description: >-
       Optional exact name of the static bucket (the guided path's, granted exactly by
       admin-console-roles.yaml). Empty keeps a generated name.
-  ConsoleRoleName:
+  ConsoleRoleArn:
     Type: String
-    Default: ''
-    AllowedPattern: ^$|^[a-z][a-z0-9-]{0,35}-function$
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$
     Description: >-
-      Optional exact name of the console function's role (the guided path's, granted exactly by
-      admin-console-roles.yaml). Empty keeps a generated name.
-  PermissionsBoundaryArn:
-    Type: String
-    Default: ''
-    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/[A-Za-z0-9/+=,.@_-]+$
+      The console function's role, created outside this stack (this stack holds no IAM resource):
+      admin-console-roles.yaml on the guided path, admin-console-function-role.yaml otherwise. It
+      must allow logging to /authrim/aws-console/<this stack>:* and, when ConsoleSecretArn is set,
+      reading that secret version.
   ConsoleCertificateArn:
     Type: String
     Default: ''
@@ -262,25 +261,10 @@ Conditions:
       - Fn::Equals:
           - Ref: ConsoleOrigin
           - ''
-  HasSecret:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: ConsoleSecretArn
-          - ''
   HasStaticBucketName:
     Fn::Not:
       - Fn::Equals:
           - Ref: StaticBucketName
-          - ''
-  HasConsoleRoleName:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: ConsoleRoleName
-          - ''
-  HasPermissionsBoundary:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: PermissionsBoundaryArn
           - ''
   HasConsoleAlias:
     Fn::Not:
@@ -333,57 +317,6 @@ Resources:
       LogGroupName:
         Fn::Sub: /authrim/aws-console/${AWS::StackName}
       RetentionInDays: 14
-  ConsoleRole:
-    Type: AWS::IAM::Role
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Runs the console with logging and, when configured, one version-pinned secret.
-        must:
-          - No VPC, no wildcard resources and no other actions.
-    Properties:
-      RoleName:
-        Fn::If:
-          - HasConsoleRoleName
-          - Ref: ConsoleRoleName
-          - Ref: AWS::NoValue
-      PermissionsBoundary:
-        Fn::If:
-          - HasPermissionsBoundary
-          - Ref: PermissionsBoundaryArn
-          - Ref: AWS::NoValue
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: console-serving
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource:
-                  Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${AWS::StackName}:*
-              - Fn::If:
-                  - HasSecret
-                  - Effect: Allow
-                    Action: secretsmanager:GetSecretValue
-                    Resource:
-                      Ref: ConsoleSecretArn
-                    Condition:
-                      StringEquals:
-                        secretsmanager:VersionId:
-                          Ref: ConsoleSecretVersionId
-                  - Ref: AWS::NoValue
-      Tags:
-        - Key: authrim:stack
-          Value:
-            Ref: AWS::StackName
   StaticBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -677,9 +610,7 @@ Resources:
       Layers:
         - Ref: WebAdapterLayerArn
       Role:
-        Fn::GetAtt:
-          - ConsoleRole
-          - Arn
+        Ref: ConsoleRoleArn
       Code:
         S3Bucket:
           Ref: AssetsBucketName

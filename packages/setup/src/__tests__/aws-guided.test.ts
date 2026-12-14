@@ -815,8 +815,8 @@ describe('which Admin API writes are enabled', () => {
     expect(await h.execute({ writes: undefined })).toBe(0);
     expect(h.subs()).toEqual(['status']);
     const text = h.text();
-    expect(text).toContain('Admin API changes: administration and settings');
-    expect(text).toContain('Changes: administration and settings');
+    expect(text).toContain('Admin API changes: settings only');
+    expect(text).toContain('Changes: settings only');
     expect(text).not.toContain('has no effect');
   });
 
@@ -825,9 +825,9 @@ describe('which Admin API writes are enabled', () => {
     expect(await h.execute({ writes: 'none' })).toBe(0);
     expect(h.subs()).toEqual(['status']);
     expect(h.text()).toContain(
-      '--writes (none (read only)) has no effect: this environment is already finalized with administration only.'
+      '--writes (none (read only)) has no effect: this environment is already finalized with settings and administrator management.'
     );
-    expect(h.text()).toContain('Changes: administration only');
+    expect(h.text()).toContain('Changes: settings and administrator management');
     expect(h.text()).not.toContain('Changes: none');
   });
 
@@ -842,7 +842,7 @@ describe('which Admin API writes are enabled', () => {
   it('reports what finalize actually used after a fresh finalize', async () => {
     const h = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
     expect(await h.execute({ writes: 'settings' })).toBe(0);
-    expect(h.text()).toContain('Changes: administration and settings');
+    expect(h.text()).toContain('Changes: settings only');
   });
 
   it('a finalize that already started keeps its writes', async () => {

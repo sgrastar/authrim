@@ -102,7 +102,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     },
     'console-roles': {
       ConsoleCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`,
-      ConsolePermissionsBoundaryArn: `arn:aws:iam::${ACCOUNT}:policy/authrim-dr/boundary/${NAME}-console-roles-boundary`,
+      ConsoleFunctionRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
     },
     console: {
       ApiId: 'consoleapi',

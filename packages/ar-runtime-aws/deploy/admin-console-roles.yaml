@@ -1,8 +1,8 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
   Authrim admin console deployment rights for a new environment; deployed by the bootstrap
-  administrator. One CloudFormation service role for the console stack only, the permissions
-  boundary of the console function's role, and the operator's console policy.
+  administrator. The console function's role, one CloudFormation service role for the console
+  stack only, and the operator's console policy.
 
 Metadata:
   AWSToolsMetrics:
@@ -20,7 +20,10 @@ Metadata:
         exactly the console template's resource types; so the service role only ever acts on
         resources this stack created.
       - No Route 53, no certificate requests and no IAM rights for the operator.
-      - The console function's role is boundary-capped; only that boundary may be attached.
+      - The console function's role is created here, by the bootstrap identity, never by the
+        console stack. That stack holds no IAM resource, so its change sets need no capability and
+        carry ResourceTypes (CloudFormation accepts only one of the two); the service role may only
+        pass this one role to Lambda.
       - The origin-verify secret is read by CloudFormation only (a version-pinned dynamic reference).
 
 Parameters:
@@ -63,22 +66,34 @@ Parameters:
       flow HMAC and lookup keys, and the operator controls the console stack's change sets.
 
 Resources:
-  ConsolePermissionsBoundary:
-    Type: AWS::IAM::ManagedPolicy
+  ConsoleFunctionRole:
+    Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: Caps the console function's role at its own logging.
+        why: Runs the console function; it only writes its own logs.
         must:
           - No secret, network or data access; the console only calls the Admin API over HTTPS.
+          - No permissions boundary. It capped roles the console service role could create; that
+            role can no longer create or change any role, and nothing else edits this one.
     Properties:
-      Path: /authrim-dr/boundary/
-      ManagedPolicyName: !Sub '${AWS::StackName}-boundary'
-      PolicyDocument:
+      RoleName: !Sub '${ConsoleStackName}-function'
+      AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
           - Effect: Allow
-            Action: [logs:CreateLogStream, logs:PutLogEvents]
-            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*'
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: console-serving
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*'
+      Tags:
+        - Key: authrim:stack
+          Value: !Ref ConsoleStackName
 
   ConsoleCfnServiceRole:
     Type: AWS::IAM::Role
@@ -101,7 +116,7 @@ Resources:
       com.aws.cloudformation.Context:
         why: Builds the console stack (HTTP API, function, static bucket, distribution).
         must:
-          - IAM writes only to the console stack's generated function role, boundary required.
+          - No IAM writes; only passing the console function's role (created here) to Lambda.
           - Operator change sets restricted to ConsoleStackName.
     Properties:
       Path: /authrim-dr/cfn/
@@ -117,25 +132,12 @@ Resources:
           PolicyDocument:
             Version: '2012-10-17'
             Statement:
-              - Sid: CreateOnlyBoundaryCappedConsoleRole
-                Effect: Allow
-                Action: iam:CreateRole
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
-                Condition:
-                  ArnEquals:
-                    iam:PermissionsBoundary: !Ref ConsolePermissionsBoundary
-              - Sid: ManageOnlyConsoleRoleInlinePolicy
-                Effect: Allow
-                # prettier-ignore
-                Action:
-                  [iam:GetRole, iam:DeleteRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
-                   iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
-                   iam:TagRole, iam:UntagRole]
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
               - Sid: PassOnlyConsoleRoleToLambda
                 Effect: Allow
+                # PassRole only: CreateFunction and UpdateFunctionConfiguration need nothing else
+                # from IAM for an existing execution role.
                 Action: iam:PassRole
-                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
+                Resource: !GetAtt ConsoleFunctionRole.Arn
                 Condition:
                   StringEquals:
                     iam:PassedToService: lambda.amazonaws.com
@@ -326,8 +328,8 @@ Resources:
                   [AWS::ApiGatewayV2::Api, AWS::ApiGatewayV2::Integration, AWS::ApiGatewayV2::Route,
                  AWS::ApiGatewayV2::Stage, AWS::CloudFront::Distribution,
                  AWS::CloudFront::OriginAccessControl, AWS::CloudFront::ResponseHeadersPolicy,
-                 AWS::IAM::Role, AWS::Lambda::Function, AWS::Lambda::Permission,
-                 AWS::Logs::LogGroup, AWS::S3::Bucket, AWS::S3::BucketPolicy]
+                 AWS::Lambda::Function, AWS::Lambda::Permission, AWS::Logs::LogGroup,
+                 AWS::S3::Bucket, AWS::S3::BucketPolicy]
           - Sid: NoResourceImportIntoConsoleStack
             # An IMPORT change set would adopt an existing resource (an origin access control, a
             # headers policy, anything not owned by a stack) and let the service role change or
@@ -362,6 +364,6 @@ Outputs:
   ConsoleCfnServiceRoleArn:
     Description: For ConsoleStackName only.
     Value: !GetAtt ConsoleCfnServiceRole.Arn
-  ConsolePermissionsBoundaryArn:
-    Description: The console template's PermissionsBoundaryArn.
-    Value: !Ref ConsolePermissionsBoundary
+  ConsoleFunctionRoleArn:
+    Description: The console template's ConsoleRoleArn.
+    Value: !GetAtt ConsoleFunctionRole.Arn

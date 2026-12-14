@@ -8,6 +8,7 @@ import { test } from 'node:test';
 import { parse } from 'yaml';
 import {
   CONSOLE_RESOURCE_TYPES,
+  consoleRoleArn,
   consoleRoleName,
   consoleStaticBucketName,
 } from './setup-console-config.mjs';
@@ -24,8 +25,9 @@ const resources = template.Resources;
 const role = resources.ConsoleCfnServiceRole.Properties;
 const service = role.Policies[0].PolicyDocument.Statement;
 const operator = resources.ConsoleOperatorPolicy.Properties;
-const boundary = resources.ConsolePermissionsBoundary.Properties.PolicyDocument.Statement;
-const all = [...service, ...operator.PolicyDocument.Statement, ...boundary];
+const functionRole = resources.ConsoleFunctionRole.Properties;
+const serving = functionRole.Policies[0].PolicyDocument.Statement;
+const all = [...service, ...operator.PolicyDocument.Statement, ...serving];
 const list = (value) => (Array.isArray(value) ? value : [value]);
 const actions = (statement) => list(statement.Action);
 const text = (value) => (typeof value === 'string' ? value : JSON.stringify(value));
@@ -35,12 +37,12 @@ test('a separate, small bootstrap-side stack: three resources, two outputs, unde
   assert.ok(Buffer.byteLength(body) < 51_200);
   assert.deepEqual(Object.keys(resources).sort(), [
     'ConsoleCfnServiceRole',
+    'ConsoleFunctionRole',
     'ConsoleOperatorPolicy',
-    'ConsolePermissionsBoundary',
   ]);
   assert.deepEqual(Object.keys(template.Outputs).sort(), [
     'ConsoleCfnServiceRoleArn',
-    'ConsolePermissionsBoundaryArn',
+    'ConsoleFunctionRoleArn',
   ]);
   assert.equal(role.Path, '/authrim-dr/cfn/');
   assert.deepEqual(role.AssumeRolePolicyDocument.Statement, [
@@ -75,42 +77,61 @@ test('no Route 53, no certificate requests, no other stack, no other hosted zone
     Ref: 'ConsoleCertificateArn',
   });
   assert.ok(!/hostedzone|FoundationStackName|WorkloadStackName|DbBootstrapStackName/u.test(body));
-  // IAM: only the console function's generated role, created with the boundary.
+  // IAM: the service role only passes the function role (created here) to Lambda; it cannot
+  // create, change or delete any role.
   const iam = service.filter((statement) => actions(statement).some((a) => a.startsWith('iam:')));
-  for (const statement of iam)
-    assert.equal(
-      statement.Resource['Fn::Sub'],
-      'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-function'
-    );
-  assert.deepEqual(bySid('CreateOnlyBoundaryCappedConsoleRole').Condition, {
-    ArnEquals: { 'iam:PermissionsBoundary': { Ref: 'ConsolePermissionsBoundary' } },
-  });
-  assert.ok(
-    !iam
-      .flatMap(actions)
-      .some((action) =>
-        [
-          'iam:AttachRolePolicy',
-          'iam:CreatePolicy',
-          'iam:CreateUser',
-          'iam:PutUserPolicy',
-        ].includes(action)
-      )
+  assert.deepEqual(iam, [
+    {
+      Sid: 'PassOnlyConsoleRoleToLambda',
+      Effect: 'Allow',
+      Action: 'iam:PassRole',
+      Resource: { 'Fn::GetAtt': ['ConsoleFunctionRole', 'Arn'] },
+      Condition: { StringEquals: { 'iam:PassedToService': 'lambda.amazonaws.com' } },
+    },
+  ]);
+});
+
+test('the function role: exact name, created by the bootstrap identity, its own logs only', () => {
+  assert.deepEqual(functionRole.RoleName, { 'Fn::Sub': '${ConsoleStackName}-function' });
+  assert.equal(functionRole.Path, undefined);
+  assert.equal(functionRole.PermissionsBoundary, undefined);
+  assert.equal(functionRole.ManagedPolicyArns, undefined);
+  assert.deepEqual(functionRole.AssumeRolePolicyDocument.Statement, [
+    { Effect: 'Allow', Principal: { Service: 'lambda.amazonaws.com' }, Action: 'sts:AssumeRole' },
+  ]);
+  assert.deepEqual(serving, [
+    {
+      Effect: 'Allow',
+      Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
+      Resource: {
+        'Fn::Sub':
+          'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*',
+      },
+    },
+  ]);
+  // The ARN the plan derives is the one this template creates.
+  assert.equal(
+    consoleRoleArn({ accountId: '123456789012', consoleStackName: 'fresh-test-console' }),
+    `arn:aws:iam::123456789012:role/${consoleRoleName('fresh-test-console')}`
+  );
+  assert.equal(
+    functionRole.RoleName['Fn::Sub'].replace('${ConsoleStackName}', 'fresh-test-console'),
+    consoleRoleName('fresh-test-console')
   );
 });
 
 test('every resource names the console stack or an exact parameter; wildcards are tag-bound', () => {
-  const exact = new Set([
-    'WebAdapterLayerArn',
-    'ConsoleCertificateArn',
-    'ConsolePermissionsBoundary',
-  ]);
+  const exact = new Set(['WebAdapterLayerArn', 'ConsoleCertificateArn']);
   for (const statement of all)
     for (const resource of list(statement.Resource)) {
       const value = text(resource);
       if (resource?.Ref) assert.ok(exact.has(resource.Ref), value);
       else if (resource?.['Fn::GetAtt'])
-        assert.deepEqual(resource['Fn::GetAtt'], ['ConsoleCfnServiceRole', 'Arn']);
+        assert.ok(
+          ['ConsoleCfnServiceRole', 'ConsoleFunctionRole'].includes(resource['Fn::GetAtt'][0]) &&
+            resource['Fn::GetAtt'][1] === 'Arn',
+          value
+        );
       else if (value === '*') {
         // Only listing log groups, in this Region.
         assert.deepEqual(actions(statement), ['logs:DescribeLogGroups']);
@@ -141,21 +162,11 @@ test('every resource names the console stack or an exact parameter; wildcards ar
     }
 });
 
-test('the function: the pinned layer only, the boundary caps it at its own logs', () => {
+test('the function: the pinned layer only', () => {
   assert.deepEqual(bySid('CreateConsoleFunctionWithPinnedLayerOnly').Condition, {
     'ForAllValues:StringEquals': { 'lambda:Layer': [{ Ref: 'WebAdapterLayerArn' }] },
   });
   assert.deepEqual(bySid('UsePinnedWebAdapterLayer').Resource, { Ref: 'WebAdapterLayerArn' });
-  assert.deepEqual(boundary, [
-    {
-      Effect: 'Allow',
-      Action: ['logs:CreateLogStream', 'logs:PutLogEvents'],
-      Resource: {
-        'Fn::Sub':
-          'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*',
-      },
-    },
-  ]);
 });
 
 test('the origin-verify secret: CloudFormation may read the one pinned version only', () => {
@@ -270,10 +281,9 @@ test('tagged creation: every tag write a new resource needs is allowed by the re
     'cloudfront:TagResource',
   ]);
   assert.deepEqual(distribution.Condition.StringEquals, stackTag);
-  // Function, role and log group: tagging on the exact console names, no tag condition.
+  // Function, log group and bucket: tagging on the exact console names, no tag condition.
   for (const [sid, action] of [
     ['ManageConsoleFunction', 'lambda:TagResource'],
-    ['ManageOnlyConsoleRoleInlinePolicy', 'iam:TagRole'],
     ['ManageOnlyConsoleLogs', 'logs:TagResource'],
     ['ManageOnlyConsoleStaticBucket', 's3:PutBucketTagging'],
   ]) {
@@ -291,8 +301,6 @@ test('a failed first deploy can roll back: every deletable console resource can 
     'apigateway:DELETE',
     'lambda:DeleteFunction',
     'lambda:RemovePermission',
-    'iam:DeleteRole',
-    'iam:DeleteRolePolicy',
     's3:DeleteBucketPolicy',
     'logs:GetDataProtectionPolicy',
   ])
@@ -334,6 +342,10 @@ test("no import, and only the console template's resource types, in any change s
   const used = [...new Set(Object.values(workload.Resources).map((r) => r.Type))].sort();
   assert.deepEqual([...CONSOLE_RESOURCE_TYPES].sort(), used);
   assert.ok(!used.some((type) => /^Custom::|CloudFormation::(Stack|CustomResource)$/u.test(type)));
+  // And no IAM type: a change set carries ResourceTypes or Capabilities, never both
+  // (CreateChangeSet: "Only one of the Capabilities and ResourceType parameters can be specified").
+  assert.ok(!used.some((type) => type.startsWith('AWS::IAM::')));
+  assert.ok(!/AWS::IAM::/u.test(workloadBody));
   // The only CreateChangeSet Allow is that one.
   assert.equal(
     statements.filter(
@@ -397,13 +409,12 @@ test('exact names: the static bucket and the function role, the same in both tem
     bucket
   );
   assert.equal(consoleRoleName('fresh-test-console'), 'fresh-test-console-function');
+  // The workload takes the role as a parameter (it holds no IAM resource).
   assert.match(
-    consoleRoleName('fresh-test-console'),
-    new RegExp(workload.Parameters.ConsoleRoleName.AllowedPattern, 'u')
+    consoleRoleArn({ accountId: '123456789012', consoleStackName: 'fresh-test-console' }),
+    new RegExp(workload.Parameters.ConsoleRoleArn.AllowedPattern, 'u')
   );
-  assert.deepEqual(workload.Resources.ConsoleRole.Properties.RoleName, {
-    'Fn::If': ['HasConsoleRoleName', { Ref: 'ConsoleRoleName' }, { Ref: 'AWS::NoValue' }],
-  });
+  assert.deepEqual(workload.Resources.ConsoleFunction.Properties.Role, { Ref: 'ConsoleRoleArn' });
   assert.deepEqual(workload.Resources.StaticBucket.Properties.BucketName, {
     'Fn::If': ['HasStaticBucketName', { Ref: 'StaticBucketName' }, { Ref: 'AWS::NoValue' }],
   });
@@ -461,7 +472,12 @@ function owned(environment) {
     (suffix) =>
       `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${environment}${suffix}/11111111-2222-4333-8444-555555555555`
   );
-  return [...concrete, ...stacks];
+  // The function role this environment's roles stack creates (passed by GetAtt, not a pattern).
+  const functionRole = consoleRoleArn({
+    accountId: ACCOUNT,
+    consoleStackName: `${environment}-console`,
+  });
+  return [...concrete, ...stacks, functionRole];
 }
 
 test('a second environment whose name extends the first matches none of its resource patterns', () => {
@@ -490,6 +506,9 @@ test('a second environment whose name extends the first matches none of its reso
     for (const arn of owned(first))
       for (const { sid, value } of scoped)
         assert.ok(!glob(resolved(second, value)).test(arn), `${second} -> ${first}: ${sid}`);
+  // The one role the service role may pass is the first environment's own.
+  const passed = consoleRoleArn({ accountId: ACCOUNT, consoleStackName: `${first}-console` });
+  for (const second of extensions) assert.ok(!owned(second).includes(passed), second);
   // The walk does find a match where there is one: the environment's own resources.
   for (const { value } of scoped)
     assert.ok(

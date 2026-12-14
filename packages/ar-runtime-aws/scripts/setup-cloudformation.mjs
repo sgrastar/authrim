@@ -94,7 +94,13 @@ export async function executeSetupStack({
     resourceTypes !== undefined &&
     (!Array.isArray(resourceTypes) ||
       resourceTypes.length === 0 ||
-      resourceTypes.some((type) => typeof type !== 'string' || !/^AWS::\w+::\w+$/u.test(type)))
+      resourceTypes.some(
+        (type) =>
+          typeof type !== 'string' ||
+          !/^AWS::\w+::\w+$/u.test(type) ||
+          // Sent without a capability, so an IAM resource could never be created.
+          type.startsWith('AWS::IAM::')
+      ))
   )
     fail('stage_inputs_invalid');
   const inputHash = setupDigest(
@@ -172,9 +178,12 @@ export async function executeSetupStack({
       Parameters: Object.entries(parameters)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
-      Capabilities: ['CAPABILITY_NAMED_IAM'],
-      // CloudFormation refuses a template with any other type; IAM can require this list.
-      ...(resourceTypes === undefined ? {} : { ResourceTypes: resourceTypes }),
+      // One or the other: CloudFormation accepts only one of Capabilities and ResourceTypes. With
+      // ResourceTypes it refuses a template with any other type (IAM can require the list), and a
+      // template sent that way holds no IAM resource, so it needs no capability.
+      ...(resourceTypes === undefined
+        ? { Capabilities: ['CAPABILITY_NAMED_IAM'] }
+        : { ResourceTypes: resourceTypes }),
       ...(roleArn ? { RoleARN: roleArn } : {}),
       Description: `Authrim ${stage}; pinned input ${inputHash}`,
     });

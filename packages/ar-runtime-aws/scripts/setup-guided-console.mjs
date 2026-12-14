@@ -5,7 +5,8 @@
  *   ... executor bootstrap → manifest ...
  *   certificates  (bootstrap) both certificates ISSUED; manual mode waits here for the owner
  *   ... executor runtime-bind → complete ...
- *   console-bind     (bootstrap) deploy/admin-console-roles.yaml: the console service role
+ *   console-bind     (bootstrap) deploy/admin-console-roles.yaml: the console service role and
+ *                                the console function's role (the console stack has no IAM)
  *   console-package  (local)     the private copy packaged by `configure` matches the plan's pins
  *   console-upload   (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
  *   console          (operator)  deploy/admin-console-workload.yaml through the console service role
@@ -48,7 +49,7 @@ import {
   CONSOLE_RESOURCE_TYPES,
   CONSOLE_ROLES_STACK,
   CONSOLE_STACK,
-  consoleRoleName,
+  consoleRoleArn,
   consoleStaticBucketName,
 } from './setup-console-config.mjs';
 import {
@@ -471,6 +472,12 @@ async function runStage(stage, context) {
     if (artifact.sha256 !== undefined && artifact.sha256 !== consoleConfig.package.sha256)
       fail('console_package_changed');
     const bind = state.stages['console-bind'];
+    // The roles stack's function role, checked against the name the plan derives.
+    const functionRoleArn = output(bind, 'ConsoleFunctionRoleArn');
+    if (
+      functionRoleArn !== consoleRoleArn({ accountId: config.target.accountId, consoleStackName })
+    )
+      fail('console_output_invalid');
     return stack(
       CONSOLE_STACK,
       {
@@ -484,13 +491,12 @@ async function runStage(stage, context) {
         ApiBackendUrl: origin,
         PublicApiBaseUrl: origin,
         AuthrimIssuer: origin,
-        PermissionsBoundaryArn: output(bind, 'ConsolePermissionsBoundaryArn'),
         ConsoleCertificateArn: consoleConfig.certificateArn,
         AdminApiDomainName: output(phaseOne.stages.workload, 'RegionalDomainName'),
         AdminApiOriginVerifySecretArn: consoleConfig.originVerifySecretArn,
         AdminApiOriginVerifySecretVersionId: consoleConfig.originVerifySecretVersionId,
         StaticBucketName: staticBucketName,
-        ConsoleRoleName: consoleRoleName(consoleStackName),
+        ConsoleRoleArn: functionRoleArn,
       },
       await session.operator(),
       output(bind, 'ConsoleCfnServiceRoleArn'),

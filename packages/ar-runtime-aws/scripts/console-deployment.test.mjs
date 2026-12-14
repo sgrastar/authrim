@@ -163,15 +163,36 @@ test('reserved concurrency defaults to 20', () => {
   assert.equal(fn.ReservedConcurrentExecutions.Ref, 'ReservedConcurrency');
 });
 
-test('the role only logs and reads the version-pinned secret', () => {
-  const [policy] = resources.ConsoleRole.Properties.Policies;
+const roleBody = await readFile(
+  new URL('../deploy/admin-console-function-role.yaml', import.meta.url),
+  'utf8'
+);
+const roleTemplate = parse(roleBody);
+
+test('the stack holds no IAM resource: the function role is a parameter', () => {
+  assert.ok(!Object.values(resources).some((resource) => resource.Type.startsWith('AWS::IAM::')));
+  assert.deepEqual(fn.Role, { Ref: 'ConsoleRoleArn' });
+  assert.equal(template.Parameters.ConsoleRoleArn.Default, undefined);
+  assert.equal(template.Parameters.PermissionsBoundaryArn, undefined);
+});
+
+test('the manual path role (admin-console-function-role.yaml) only logs and reads the pinned secret', () => {
+  assert.deepEqual(Object.keys(roleTemplate.Resources), ['ConsoleRole']);
+  assert.deepEqual(Object.keys(roleTemplate.Outputs), ['ConsoleRoleArn']);
+  const role = roleTemplate.Resources.ConsoleRole.Properties;
+  assert.deepEqual(role.PermissionsBoundary['Fn::If'][0], 'HasPermissionsBoundary');
+  const [policy] = role.Policies;
   const statements = policy.PolicyDocument.Statement;
   assert.equal(statements.length, 2);
   assert.deepEqual(statements[0].Action, ['logs:CreateLogStream', 'logs:PutLogEvents']);
+  // The console stack's log group (the function writes there).
   assert.match(
     statements[0].Resource['Fn::Sub'],
-    /log-group:\/authrim\/aws-console\/\$\{AWS::StackName\}:\*$/u
+    /log-group:\/authrim\/aws-console\/\$\{ConsoleStackName\}:\*$/u
   );
+  assert.deepEqual(resources.ConsoleLogGroup.Properties.LogGroupName, {
+    'Fn::Sub': '/authrim/aws-console/${AWS::StackName}',
+  });
   const [condition, secret, none] = statements[1]['Fn::If'];
   assert.equal(condition, 'HasSecret');
   assert.deepEqual(none, { Ref: 'AWS::NoValue' });
@@ -180,7 +201,7 @@ test('the role only logs and reads the version-pinned secret', () => {
   assert.deepEqual(secret.Condition, {
     StringEquals: { 'secretsmanager:VersionId': { Ref: 'ConsoleSecretVersionId' } },
   });
-  assert.ok(!/"Resource":\s*"\*"/u.test(JSON.stringify(template)));
+  assert.ok(!/"Resource":\s*"\*"/u.test(JSON.stringify(roleTemplate)));
   assert.equal(statements[0].Effect, 'Allow');
 });
 

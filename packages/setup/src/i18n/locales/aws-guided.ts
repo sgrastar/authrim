@@ -151,8 +151,8 @@ export const awsGuidedEn = {
   'awsGuided.final.console': 'Console: {{url}}',
   'awsGuided.final.enabled':
     'Enabled now: sign in to the console with your passkey. Changes: {{writes}}',
-  'awsGuided.final.writes.administration': 'administration only',
-  'awsGuided.final.writes.settings': 'administration and settings',
+  'awsGuided.final.writes.administration': 'settings and administrator management',
+  'awsGuided.final.writes.settings': 'settings only',
   'awsGuided.final.writes.none': 'none (read only)',
   'awsGuided.final.enabledUnknown': 'Enabled now: sign in to the console with your passkey.',
   'awsGuided.final.writesIgnored':
@@ -378,8 +378,8 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.final.console': 'コンソール: {{url}}',
   'awsGuided.final.enabled':
     '使えるようになったこと: パスキーでコンソールにログインできます。変更できる範囲: {{writes}}',
-  'awsGuided.final.writes.administration': '管理の操作のみ',
-  'awsGuided.final.writes.settings': '管理の操作と設定',
+  'awsGuided.final.writes.administration': '設定の変更と管理者の管理',
+  'awsGuided.final.writes.settings': '設定の変更のみ',
   'awsGuided.final.writes.none': 'なし（閲覧のみ）',
   'awsGuided.final.enabledUnknown':
     '使えるようになったこと: パスキーでコンソールにログインできます。',

@@ -4,8 +4,8 @@
  *
  * - `console` (deploy/admin-console-workload.yaml): the console itself, deployed by the operator
  *   through change sets with the console CloudFormation service role.
- * - `consoleRoles` (deploy/admin-console-roles.yaml): that service role, its permissions boundary
- *   and the operator's console policy, deployed by the bootstrap identity. The bootstrap roles
+ * - `consoleRoles` (deploy/admin-console-roles.yaml): that service role, the console function's
+ *   role and the operator's console policy, deployed by the bootstrap identity. The bootstrap roles
  *   template has no room left, so these live in their own stack, as the Aurora and KMS add-ons do.
  *
  * `freshEnvironment.console` is `{ certificateArn, webAdapterLayerArn, originVerifySecretArn,
@@ -55,14 +55,25 @@ export function consoleStaticBucketName({ accountId, region, consoleStackName })
   return `${consoleStackName}-static-${digest.slice(0, 16)}`;
 }
 
-/** The console function's role: an exact name, so its rights name exactly one role. */
+/**
+ * The console function's role: an exact name, so its rights name exactly one role. Created by the
+ * bootstrap identity in the console roles stack (admin-console-roles.yaml), never by the console
+ * stack, which therefore holds no IAM resource.
+ */
 export const consoleRoleName = (consoleStackName) => `${consoleStackName}-function`;
+/** That role's ARN, derived from the account and the console stack (path `/`). */
+export function consoleRoleArn({ accountId, consoleStackName }) {
+  if (!/^\d{12}$/u.test(accountId ?? '') || !/^[a-z][a-z0-9-]{0,35}$/u.test(consoleStackName ?? ''))
+    fail();
+  return `arn:aws:iam::${accountId}:role/${consoleRoleName(consoleStackName)}`;
+}
 
 /**
  * Every resource type of deploy/admin-console-workload.yaml. Sent as the console change set's
  * ResourceTypes, which CloudFormation enforces against the template, and required by the
  * operator's policy (cloudformation:ResourceTypes): no custom resource, nested stack or other
- * type can be added to the console stack.
+ * type can be added to the console stack. No IAM type: CloudFormation accepts ResourceTypes or
+ * Capabilities, never both, and an IAM resource would need a capability.
  */
 export const CONSOLE_RESOURCE_TYPES = Object.freeze([
   'AWS::ApiGatewayV2::Api',
@@ -72,7 +83,6 @@ export const CONSOLE_RESOURCE_TYPES = Object.freeze([
   'AWS::CloudFront::Distribution',
   'AWS::CloudFront::OriginAccessControl',
   'AWS::CloudFront::ResponseHeadersPolicy',
-  'AWS::IAM::Role',
   'AWS::Lambda::Function',
   'AWS::Lambda::Permission',
   'AWS::Logs::LogGroup',

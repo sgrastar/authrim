@@ -217,8 +217,22 @@ test('zone in the account: certificates, records, the console stack and readines
   });
   const [stack] = changeSet('console');
   // The operator's policy requires the console template's exact resource types.
+  // CloudFormation takes only one of ResourceTypes and Capabilities: the console stack holds no
+  // IAM resource and gets no capability; the roles stack (bootstrap) is the other way round.
   assert.deepEqual(stack.ResourceTypes, [...CONSOLE_RESOURCE_TYPES]);
+  assert.equal(stack.Capabilities, undefined);
   assert.equal(roles.ResourceTypes, undefined);
+  assert.deepEqual(roles.Capabilities, ['CAPABILITY_NAMED_IAM']);
+  // Every change set the guided path sends carries one of the two, never both; and no template
+  // sent with ResourceTypes holds an IAM resource.
+  for (const change of fake.world.changes.values()) {
+    assert.ok(
+      (change.ResourceTypes === undefined) !== (change.Capabilities === undefined),
+      change.StackName
+    );
+    if (change.ResourceTypes !== undefined)
+      assert.ok(!/Type:\s*['"]?AWS::IAM::/u.test(change.TemplateBody), change.StackName);
+  }
   assert.equal(
     stack.RoleARN,
     `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`
@@ -239,9 +253,8 @@ test('zone in the account: certificates, records, the console stack and readines
     ConsoleArtifactObjectVersion: upload.versionId,
     ConsoleCertificateArn: config.freshEnvironment.console.certificateArn,
     ConsoleOrigin: CONSOLE,
-    ConsoleRoleName: `${NAME}-console-function`,
+    ConsoleRoleArn: `arn:aws:iam::${ACCOUNT}:role/${NAME}-console-function`,
     StaticBucketName: BUCKET,
-    PermissionsBoundaryArn: `arn:aws:iam::${ACCOUNT}:policy/authrim-dr/boundary/${NAME}-console-roles-boundary`,
     PublicApiBaseUrl: CONSOLE,
     WebAdapterLayerArn: LAYER,
   });
