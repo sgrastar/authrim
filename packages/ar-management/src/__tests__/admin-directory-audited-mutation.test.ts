@@ -1,0 +1,157 @@
+// The directory audit's switch, identifiers and settling, over an in-memory stand-in for the Core
+// marker table. The whole write (intent, marker with the change, outcome, reconciliation) runs end
+// to end in ar-runtime-aws admin-fresh-http.directory.integration.test.ts.
+import { describe, expect, it } from 'vitest';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core';
+import {
+  ADMIN_DIRECTORY_CO_COMMIT_INVALID,
+  ADMIN_DIRECTORY_MARKER_INVALID,
+  ADMIN_DIRECTORY_MARKER_METHOD,
+  adminDirectoryAuditCoCommitEnabled,
+  adminDirectoryIntentRecordId,
+  adminDirectoryMarkerId,
+  adminDirectoryOutcomeRecordId,
+  settleAdminDirectoryIntent,
+} from '../admin-directory-audited-mutation';
+
+const UUID = '0f8a2c6e-1b2d-4e5f-8a9b-0c1d2e3f4a5b';
+
+describe('the directory audit switch', () => {
+  it('is off when unset, on for `enabled` only, and refuses anything else', () => {
+    expect(adminDirectoryAuditCoCommitEnabled({})).toBe(false);
+    expect(adminDirectoryAuditCoCommitEnabled({ ADMIN_DIRECTORY_AUDIT_CO_COMMIT: 'enabled' })).toBe(
+      true
+    );
+    for (const value of ['', 'true', 'Enabled', 'disabled'])
+      expect(() =>
+        adminDirectoryAuditCoCommitEnabled({ ADMIN_DIRECTORY_AUDIT_CO_COMMIT: value })
+      ).toThrow(ADMIN_DIRECTORY_CO_COMMIT_INVALID);
+  });
+});
+
+describe('the directory audit identifiers', () => {
+  it('derives one outcome ID from each intent ID', () => {
+    const intent = adminDirectoryIntentRecordId('client.secret_regenerated', UUID);
+    expect(intent).toBe(`admin-directory-intent-client-secret-regenerated-${UUID}`);
+    expect(adminDirectoryOutcomeRecordId(intent)).toBe(
+      `admin-directory-outcome-client-secret-regenerated-${UUID}`
+    );
+  });
+
+  it('refuses an intent ID or a marker UUID of any other shape', () => {
+    for (const id of [
+      `admin-directory-intent-tenant-deleted-${UUID}`,
+      `admin-directory-intent-tenant-updated-${UUID.toUpperCase()}`,
+      `admin-directory-outcome-tenant-updated-${UUID}`,
+      'admin-directory-intent-tenant-updated-',
+    ])
+      expect(() => adminDirectoryOutcomeRecordId(id)).toThrow(ADMIN_DIRECTORY_MARKER_INVALID);
+    expect(() => adminDirectoryMarkerId('not-a-uuid')).toThrow(ADMIN_DIRECTORY_MARKER_INVALID);
+  });
+});
+
+/** The marker table, keyed by ID, with INSERT ... ON CONFLICT DO NOTHING semantics. */
+function markerTable() {
+  const rows = new Map<string, Record<string, unknown>>();
+  const columns = [
+    'id',
+    'tenant_id',
+    'actor_id',
+    'method',
+    'path',
+    'idempotency_key',
+    'body_hash',
+    'response_body',
+    'created_at',
+    'updated_at',
+    'expires_at',
+  ];
+  const adapter = {
+    getType: () => 'postgres',
+    async execute(sql: string, params: unknown[]) {
+      expect(sql).toContain('ON CONFLICT DO NOTHING');
+      expect(sql).toContain("'rejected'");
+      const row = Object.fromEntries(columns.map((column, index) => [column, params[index]]));
+      if (rows.has(String(row.id))) return { rowsAffected: 0 };
+      rows.set(String(row.id), { ...row, status: 'rejected' });
+      return { rowsAffected: 1 };
+    },
+    async queryOne(_sql: string, params: unknown[]) {
+      return rows.get(String(params[0])) ?? null;
+    },
+  } as unknown as DatabaseAdapter;
+  return { rows, adapter };
+}
+
+async function sha256(text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+describe('settling an intent from the Core marker', () => {
+  it('fences an intent whose change never committed, and answers not applied every time', async () => {
+    const { rows, adapter } = markerTable();
+    expect(await settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID })).toEqual({
+      applied: false,
+    });
+    expect(rows.get(adminDirectoryMarkerId(UUID))?.status).toBe('rejected');
+    expect(await settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID })).toEqual({
+      applied: false,
+    });
+    expect(rows.size).toBe(1);
+  });
+
+  it('answers applied from the change’s own marker, leaving it as it was', async () => {
+    const { rows, adapter } = markerTable();
+    const body = JSON.stringify({
+      version: 1,
+      intentId: adminDirectoryIntentRecordId('tenant.updated', UUID),
+      tenantId: 'default',
+      action: 'tenant.updated',
+      resourceType: 'tenant',
+      resourceId: 'default',
+    });
+    rows.set(adminDirectoryMarkerId(UUID), {
+      id: adminDirectoryMarkerId(UUID),
+      tenant_id: 'default',
+      method: ADMIN_DIRECTORY_MARKER_METHOD,
+      status: 'completed',
+      idempotency_key: `admin-directory-write:${UUID}`,
+      body_hash: await sha256(body),
+      response_body: body,
+    });
+    const settled = await settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID });
+    expect(settled).toMatchObject({ applied: true, marker: { action: 'tenant.updated' } });
+    expect(rows.get(adminDirectoryMarkerId(UUID))?.status).toBe('completed');
+  });
+
+  it.each([
+    ['another tenant', { tenant_id: 'other' }],
+    ['another key', { idempotency_key: 'admin-directory-write:other' }],
+    ['a changed body', { response_body: '{"version":1}' }],
+    ['another status', { status: 'executing' }],
+  ])('refuses a marker row with %s', async (_label, change) => {
+    const { rows, adapter } = markerTable();
+    const body = JSON.stringify({
+      version: 1,
+      intentId: adminDirectoryIntentRecordId('tenant.updated', UUID),
+      tenantId: 'default',
+      action: 'tenant.updated',
+      resourceType: 'tenant',
+      resourceId: 'default',
+    });
+    rows.set(adminDirectoryMarkerId(UUID), {
+      id: adminDirectoryMarkerId(UUID),
+      tenant_id: 'default',
+      method: ADMIN_DIRECTORY_MARKER_METHOD,
+      status: 'completed',
+      idempotency_key: `admin-directory-write:${UUID}`,
+      body_hash: await sha256(body),
+      response_body: body,
+      ...change,
+    });
+    await expect(
+      settleAdminDirectoryIntent(adapter, { tenantId: 'default', uuid: UUID })
+    ).rejects.toThrow(ADMIN_DIRECTORY_MARKER_INVALID);
+  });
+});

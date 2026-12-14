@@ -130,6 +130,10 @@ import {
 } from './admin-tenant-access';
 import { recordAdminOperationAudit } from './admin-operation-audit';
 import { recordAdminOperationAuditFromEnv } from './admin-operation-audit';
+import {
+  adminDirectoryAuditCoCommitEnabled,
+  runAdminDirectoryAuditedWrite,
+} from './admin-directory-audited-mutation';
 
 // =============================================================================
 // Constants
@@ -1849,21 +1853,50 @@ export async function adminTenantUpdateHandler(c: Context<{ Bindings: Env }>) {
     values.push(nowTs);
     values.push(id);
 
-    await adapter.execute(`UPDATE tenants SET ${fields.join(', ')} WHERE id = ?`, values);
+    const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
+    if (directoryAudit) {
+      // The update and its audit marker in one Core batch, between the intent and the outcome
+      // recorded in the Admin database (admin-directory-audited-mutation.ts).
+      await runAdminDirectoryAuditedWrite(c, {
+        action: 'tenant.updated',
+        resourceId: id,
+        core: adapter,
+        intentMetadata: { changes: updates },
+        change: async (marker) => {
+          const { statement } = marker({
+            table: 'tenants',
+            where: 'id = ? AND updated_at = ?',
+            params: [id, nowTs],
+          });
+          const results = await adapter.batch([
+            { sql: `UPDATE tenants SET ${fields.join(', ')} WHERE id = ?`, params: values },
+            statement,
+          ]);
+          return {
+            value: undefined,
+            applied: results[0]?.rowsAffected === 1 && results[1]?.rowsAffected === 1,
+            metadata: { changes: updates },
+          };
+        },
+      });
+    } else {
+      await adapter.execute(`UPDATE tenants SET ${fields.join(', ')} WHERE id = ?`, values);
+    }
 
     const updated = await adapter.queryOne<TenantRow>(
       'SELECT id, tenant_code, name, description, isolation_policy, lifecycle_state, is_default, created_at, updated_at FROM tenants WHERE id = ?',
       [id]
     );
 
-    await recordAdminOperationAudit(c, {
-      action: 'tenant.updated',
-      resourceType: 'tenant',
-      resourceId: id,
-      metadata: {
-        changes: updates,
-      },
-    });
+    if (!directoryAudit)
+      await recordAdminOperationAudit(c, {
+        action: 'tenant.updated',
+        resourceType: 'tenant',
+        resourceId: id,
+        metadata: {
+          changes: updates,
+        },
+      });
 
     if (!updated) throw new Error('tenant_update_reflection_failed');
     return c.json(formatTenant(updated));

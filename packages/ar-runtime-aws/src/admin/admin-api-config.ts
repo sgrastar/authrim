@@ -10,11 +10,19 @@
  * `m1_settings`, `m0` plus saving the environment banner and reading the admin audit list, with
  * the Admin database's `settings` grant; and `m2_admin`, `m1_settings` plus managing the
  * administrators themselves (accounts, roles, groups, the IP allowlist, their own credentials),
- * with the `administration` grant. Each write commits with its audit record.
+ * with the `administration` grant. Each write commits with its audit record. `m3_directory`:
+ * `m2_admin` plus three tenant and client writes in the Core database (tenant update, client
+ * update, client secret rotation), with the `directory` grant and the Core writer role in place of
+ * the Core reader; each is recorded as an intent, a marker committed with the change and an outcome.
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
-export type AwsAdminApiRouteProfile = 'm0' | 'm0_setup' | 'm1_settings' | 'm2_admin';
+export type AwsAdminApiRouteProfile =
+  | 'm0'
+  | 'm0_setup'
+  | 'm1_settings'
+  | 'm2_admin'
+  | 'm3_directory';
 
 export interface AwsAdminApiConfig {
   /**
@@ -24,7 +32,7 @@ export interface AwsAdminApiConfig {
   profile: AwsAdminApiRouteProfile;
   /**
    * The Admin API mode: `read_only`, or `read_write` together with a writing profile
-   * (`m1_settings`, `m2_admin`) and nothing else: that profile's allowlist is then the only thing
+   * (`m1_settings`, `m2_admin`, `m3_directory`) and nothing else: that profile's allowlist is then the only thing
    * that keeps other writes out.
    */
   mode: 'read_only' | 'read_write';
@@ -37,6 +45,7 @@ const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm0_setup',
   'm1_settings',
   'm2_admin',
+  'm3_directory',
 ]);
 const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
 export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
@@ -85,7 +94,23 @@ export const AWS_ADMIN_API_PROFILE_WRITES = {
   m0_setup: false,
   m1_settings: true,
   m2_admin: true,
+  m3_directory: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+/**
+ * Whether a route profile writes the Core database (through the Core writer role, never the
+ * reader). Total over the profiles, like AWS_ADMIN_API_PROFILE_WRITES.
+ */
+export const AWS_ADMIN_API_PROFILE_WRITES_CORE = {
+  m0: false,
+  m0_setup: false,
+  m1_settings: false,
+  m2_admin: false,
+  m3_directory: true,
+} as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+export const AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED =
+  'aws_admin_api_core_writer_database_url_required';
 
 /** Whether this composition lets administrative writes reach ar-management's handlers. */
 export function awsAdminApiComposesWrites(config: AwsAdminApiConfig): boolean {
@@ -128,6 +153,11 @@ export interface AwsAdminApiSecretFields {
   /** The SELECT-only Core and PII reader roles' URLs; never the tenant's owner URLs. */
   adminCoreDatabaseUrl?: string;
   adminPiiDatabaseUrl?: string;
+  /**
+   * The Admin API's Core writer role's URL (`<core database>_admin_writer`); used only by a profile
+   * that writes the Core database (`m3_directory`), and never the owner's URL.
+   */
+  adminCoreWriterDatabaseUrl?: string;
   /** The tenant's own (owner) URLs, only to refuse a reader URL that names the same user. */
   coreDatabaseUrl?: string;
   piiDatabaseUrl?: string;
@@ -180,6 +210,33 @@ export function assertAwsAdminApiSecrets(secrets: AwsAdminApiSecretFields): void
     if (user === undefined || user === '' || owners.includes(user))
       throw new Error('aws_admin_api_reader_database_url_invalid');
   }
+  if (secrets.adminCoreWriterDatabaseUrl !== undefined) {
+    // Its own login role: never an owner, nor either reader.
+    const writer = databaseUser(secrets.adminCoreWriterDatabaseUrl);
+    if (
+      writer === undefined ||
+      writer === '' ||
+      owners.includes(writer) ||
+      writer === databaseUser(secrets.adminCoreDatabaseUrl) ||
+      writer === databaseUser(secrets.adminPiiDatabaseUrl)
+    )
+      throw new Error('aws_admin_api_writer_database_url_invalid');
+  }
+}
+
+/**
+ * The Core URL the admin Env connects with for a route profile: the writer's for a profile that
+ * writes the Core database (refused without it), otherwise the SELECT-only reader's. A writer URL
+ * is never used by any other profile.
+ */
+export function awsAdminCoreDatabaseUrl(
+  config: Pick<AwsAdminApiConfig, 'profile'>,
+  urls: { adminCoreDatabaseUrl: string; adminCoreWriterDatabaseUrl?: string }
+): string {
+  if (!AWS_ADMIN_API_PROFILE_WRITES_CORE[config.profile]) return urls.adminCoreDatabaseUrl;
+  if (urls.adminCoreWriterDatabaseUrl === undefined)
+    throw new Error(AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED);
+  return urls.adminCoreWriterDatabaseUrl;
 }
 
 /**

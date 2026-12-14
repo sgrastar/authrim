@@ -65,6 +65,12 @@ export interface AwsSamlDeploymentSecrets {
   adminCoreDatabaseUrl?: string;
   adminPiiDatabaseUrl?: string;
   /**
+   * A fresh environment with the admin audit log store only: the Admin API's Core writer login role
+   * (`<core database>_admin_writer`). Its grants are given only under the `directory` Admin grant
+   * profile; the admin Env connects with it only under the `m3_directory` route profile.
+   */
+  adminCoreWriterDatabaseUrl?: string;
+  /**
    * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
    */
@@ -291,6 +297,7 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? ['adminDatabaseOwnerUrl'] : []),
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? ['adminCoreDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'adminCoreWriterDatabaseUrl') ? ['adminCoreWriterDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? ['controlDatabaseUrl'] : []),
@@ -339,6 +346,9 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminDatabaseOwnerUrl') ? [value.adminDatabaseOwnerUrl] : []),
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? [value.adminCoreDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? [value.adminPiiDatabaseUrl] : []),
+      ...(Object.hasOwn(value, 'adminCoreWriterDatabaseUrl')
+        ? [value.adminCoreWriterDatabaseUrl]
+        : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? [value.controlDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? [value.controlDatabaseOwnerUrl] : []),
     ])

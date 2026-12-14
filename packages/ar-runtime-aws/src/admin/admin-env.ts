@@ -19,7 +19,9 @@ import type { AwsAdminApiConfig } from './admin-api-config';
 import {
   AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  AWS_ADMIN_API_PROFILE_WRITES_CORE,
   awsAdminApiComposesWrites,
+  awsAdminCoreDatabaseUrl,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
@@ -45,6 +47,8 @@ export const AWS_ADMIN_ENV_KEYS = [
   'ADMIN_API_MODE',
   // Set (to `enabled`) under the `m0_setup` profile only; removed under `m0`.
   'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
+  // Set (to `enabled`) under a profile that writes the Core database (`m3_directory`) only.
+  'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
   'ADMIN_WEBAUTHN_CHALLENGE_STORE',
   'ADMIN_UI_URL',
   'ALLOWED_ORIGINS',
@@ -105,7 +109,10 @@ export const AWS_ADMIN_ENV_UNSET = [
 
 export interface AwsAdminDatabases {
   admin: DatabaseAdapter;
-  /** Admin-only SELECT-only connection to the tenant's Core database (int8 as numbers). */
+  /**
+   * Admin-only connection to the tenant's Core database (int8 as numbers): the SELECT-only reader,
+   * or the Core writer role under a profile that writes the Core database (`m3_directory`).
+   */
   core: DatabaseAdapter;
   /** Admin-only SELECT-only connection to the tenant's PII database (int8 as numbers). */
   pii: DatabaseAdapter;
@@ -207,6 +214,12 @@ export function composeAwsAdminEnv(
     // Lets the read-only Admin API take the three setup-token enrolment requests. Composed from
     // the route profile only; under `m0` it is deleted below, whatever the base carried.
     ADMIN_API_READ_ONLY_SETUP_ENROLMENT: config.profile === 'm0_setup' ? 'enabled' : undefined,
+    // Tenant and client writes recorded as intent, marker and outcome (ar-management
+    // admin-directory-audited-mutation.ts). Composed from the route profile only; deleted below
+    // under every other profile, whatever the base carried.
+    ADMIN_DIRECTORY_AUDIT_CO_COMMIT: AWS_ADMIN_API_PROFILE_WRITES_CORE[config.profile]
+      ? 'enabled'
+      : undefined,
     ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
       state: input.state,
       tenantId: input.tenantId,
@@ -233,6 +246,7 @@ export function composeAwsAdminEnv(
   } satisfies Record<(typeof AWS_ADMIN_ENV_KEYS)[number], unknown>);
   if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
     delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
+  if (env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT === undefined) delete env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT;
   return env as unknown as Env;
 }
 
@@ -326,6 +340,11 @@ export interface CreateLazyAwsAdminRuntimeInput {
   adminDatabaseUrl: string;
   adminCoreDatabaseUrl: string;
   adminPiiDatabaseUrl: string;
+  /**
+   * The Admin API's Core writer role's URL; required by a profile that writes the Core database
+   * (`m3_directory`, a fresh environment only) and connected in place of the reader, never otherwise.
+   */
+  adminCoreWriterDatabaseUrl?: string;
   /** The Control database's runtime role URL; a fresh environment with that family only. */
   controlDatabaseUrl?: string;
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
@@ -335,11 +354,18 @@ export interface CreateLazyAwsAdminRuntimeInput {
 
 /**
  * The lazy runtime both paths share. Only the URLs given here are ever opened: the restricted
- * Admin runtime role, the SELECT-only Core and PII readers and, when given, the Control
- * database's SELECT-only runtime role.
+ * Admin runtime role, the SELECT-only Core and PII readers (the Core writer role instead of the
+ * Core reader under `m3_directory`) and, when given, the Control database's SELECT-only runtime
+ * role.
  */
 export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput): AwsAdminRuntime {
   const config = normalizeAwsAdminApiConfig(input.config);
+  const coreUrl = awsAdminCoreDatabaseUrl(config, {
+    adminCoreDatabaseUrl: input.adminCoreDatabaseUrl,
+    ...(input.adminCoreWriterDatabaseUrl !== undefined
+      ? { adminCoreWriterDatabaseUrl: input.adminCoreWriterDatabaseUrl }
+      : {}),
+  });
   const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
   const opened: Array<{ close(): Promise<void> }> = [];
   let built: Env | undefined;
@@ -353,7 +379,7 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       if (closed) throw new Error('aws_admin_runtime_closed');
       if (built) return built;
       const admin = createDatabase(input.adminDatabaseUrl);
-      const core = createDatabase(input.adminCoreDatabaseUrl);
+      const core = createDatabase(coreUrl);
       const pii = createDatabase(input.adminPiiDatabaseUrl);
       opened.push(admin, core, pii);
       const databases: AwsAdminDatabases = { admin, core, pii };

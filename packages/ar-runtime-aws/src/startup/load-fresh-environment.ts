@@ -90,6 +90,9 @@ export async function loadAwsFreshEnvironment(
       adminDatabaseUrl: input.adminApi.adminDatabaseUrl,
       adminCoreDatabaseUrl: input.adminApi.adminCoreDatabaseUrl,
       adminPiiDatabaseUrl: input.adminApi.adminPiiDatabaseUrl,
+      ...(input.adminApi.adminCoreWriterDatabaseUrl !== undefined
+        ? { adminCoreWriterDatabaseUrl: input.adminApi.adminCoreWriterDatabaseUrl }
+        : {}),
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),

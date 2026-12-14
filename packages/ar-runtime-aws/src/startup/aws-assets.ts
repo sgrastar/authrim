@@ -10,7 +10,9 @@ import { normalizeAwsAuthStateConfig } from '../storage/auth-state-config';
 import {
   AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
   AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
+  AWS_ADMIN_API_PROFILE_WRITES_CORE,
   assertAwsAdminApiDeployment,
   assertAwsAdminAuditComposition,
   assertAwsAdminApiSecrets,
@@ -271,8 +273,9 @@ export async function loadAwsSamlDeployment(input: {
       // Nor a Control database (provisioned for fresh environments only).
       config.controlDatabaseUrl !== undefined ||
       config.controlDatabaseOwnerUrl !== undefined ||
-      // Nor an admin audit log store, nor (so) a writing Admin API.
+      // Nor an admin audit log store, nor (so) a writing Admin API or its Core writer role.
       config.adminAuditLogStore !== undefined ||
+      config.adminCoreWriterDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -402,6 +405,19 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     const adminDatabaseUrl = config.adminDatabaseUrl as string;
     const adminCoreDatabaseUrl = config.adminCoreDatabaseUrl as string;
     const adminPiiDatabaseUrl = config.adminPiiDatabaseUrl as string;
+    // The Core writer role: stored only beside the audit store, connected only by a profile that
+    // writes the Core database, which refuses to start without it (named, below).
+    const adminCoreWriterDatabaseUrl = config.adminCoreWriterDatabaseUrl;
+    if (adminCoreWriterDatabaseUrl !== undefined && config.adminAuditLogStore === undefined)
+      invalid();
+    if (
+      AWS_ADMIN_API_PROFILE_WRITES_CORE[manifest.adminApi.profile] &&
+      adminCoreWriterDatabaseUrl === undefined
+    )
+      throw new Error(AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED);
+    const servedCoreWriter = AWS_ADMIN_API_PROFILE_WRITES_CORE[manifest.adminApi.profile]
+      ? adminCoreWriterDatabaseUrl
+      : undefined;
     // The restricted runtime roles are never an owner, and the served connections are all
     // different databases (a reader URL naming the Admin database would be refused here).
     const owners = [
@@ -411,10 +427,24 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       config.stateDatabaseUrl,
       config.controlDatabaseOwnerUrl,
     ].map(databaseUser);
-    for (const url of [adminDatabaseUrl, ...(controlDatabaseUrl ? [controlDatabaseUrl] : [])]) {
+    for (const url of [
+      adminDatabaseUrl,
+      ...(controlDatabaseUrl ? [controlDatabaseUrl] : []),
+      ...(adminCoreWriterDatabaseUrl ? [adminCoreWriterDatabaseUrl] : []),
+    ]) {
       const runtimeUser = databaseUser(url);
       if (!runtimeUser || owners.includes(runtimeUser)) invalid();
     }
+    // The writer is its own role, on the Core reader's database.
+    if (
+      adminCoreWriterDatabaseUrl !== undefined &&
+      ([adminDatabaseUrl, adminCoreDatabaseUrl, adminPiiDatabaseUrl, controlDatabaseUrl]
+        .filter((url): url is string => url !== undefined)
+        .map(databaseUser)
+        .includes(databaseUser(adminCoreWriterDatabaseUrl)) ||
+        databaseTarget(adminCoreWriterDatabaseUrl) !== databaseTarget(adminCoreDatabaseUrl))
+    )
+      invalid();
     if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
       invalid();
     const targets = [
@@ -433,6 +463,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         adminDatabaseUrl,
         adminCoreDatabaseUrl,
         adminPiiDatabaseUrl,
+        ...(servedCoreWriter !== undefined ? { adminCoreWriterDatabaseUrl: servedCoreWriter } : {}),
         loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
       },
       state: { connectionString: config.stateDatabaseUrl },
@@ -449,6 +480,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
         AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
         AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
+        AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
       ].includes(error.message)
     )
       throw error;

@@ -400,6 +400,16 @@ export interface ClientUpdateOptions {
   expectedUpdatedAt?: number;
   /** Internal evidence, committed atomically with an identity-mapping change. */
   identityMappingHistoryReceipt?: import('../../services/identity-mapping-client-history-receipt').IdentityMappingClientHistoryReceiptInput;
+  /**
+   * An audit marker committed in the same batch as the update, or not at all (the Admin API's
+   * directory audit, ar-management admin-directory-audited-mutation.ts). Called with the row the
+   * update's own version guard selects; its statement must write one row exactly when that row
+   * exists. Placed before the UPDATE, which then also requires the marker row (`id`).
+   */
+  directoryMarker?: (source: { table: 'oauth_clients'; where: string; params: unknown[] }) => {
+    id: string;
+    statement: import('../../db/adapter').PreparedStatement;
+  };
 }
 
 /**
@@ -1135,6 +1145,18 @@ export class ClientRepository {
           ]
         : [];
     const receipt = options.identityMappingHistoryReceipt;
+    // The directory audit marker: selected by the same tenant, client and version as the UPDATE
+    // (under the PostgreSQL row lock above), which then requires it, so the two commit together.
+    const marker = options.directoryMarker?.({
+      table: 'oauth_clients',
+      where: 'tenant_id = ? AND client_id = ? AND updated_at = ?',
+      params: [this.tenantId, clientId, options.expectedUpdatedAt],
+    });
+    const markerCondition = marker
+      ? ' AND EXISTS (SELECT 1 FROM idempotency_records WHERE id = ?)'
+      : '';
+    const markerParams = marker ? [marker.id] : [];
+    const markerStatements = marker ? [marker.statement] : [];
     let result: { rowsAffected: number };
     if (receipt) {
       const {
@@ -1166,8 +1188,12 @@ export class ClientRepository {
       const update = {
         sql: `UPDATE oauth_clients SET ${updates.join(', ')}
           WHERE tenant_id = ? AND client_id = ?${versionCondition}
-            AND EXISTS (SELECT 1 FROM idempotency_records WHERE id = ?)`,
-        params: [...params, identityMappingClientHistoryReceiptId(receipt.historyId)],
+            AND EXISTS (SELECT 1 FROM idempotency_records WHERE id = ?)${markerCondition}`,
+        params: [
+          ...params,
+          identityMappingClientHistoryReceiptId(receipt.historyId),
+          ...markerParams,
+        ],
       };
       // The receipt SELECT and UPDATE name the same tenant, client and source version. D1's
       // atomic batch keeps a failed CAS, receipt collision or failed UPDATE from writing either.
@@ -1176,22 +1202,37 @@ export class ClientRepository {
         this.adapter.getType() === 'sqlite' ||
         this.adapter.getType() === 'postgres'
       ) {
-        const results = await this.adapter.batch([...lock, ...dependent, statement, update]);
+        const results = await this.adapter.batch([
+          ...lock,
+          ...markerStatements,
+          ...dependent,
+          statement,
+          update,
+        ]);
         result = results[results.length - 1];
         if (result.rowsAffected !== (results[results.length - 2]?.rowsAffected ?? -1)) {
           throw new Error('history_receipt_atomicity_failed');
         }
+        if (marker && result.rowsAffected !== results[lock.length].rowsAffected)
+          throw new Error('directory_marker_atomicity_failed');
       } else {
         throw new Error('history_receipt_adapter_unsupported');
       }
     } else {
       const statement = {
-        sql: `UPDATE oauth_clients SET ${updates.join(', ')} WHERE tenant_id = ? AND client_id = ?${versionCondition}`,
-        params,
+        sql: `UPDATE oauth_clients SET ${updates.join(', ')} WHERE tenant_id = ? AND client_id = ?${versionCondition}${markerCondition}`,
+        params: [...params, ...markerParams],
       };
-      if (dependent.length) {
-        const results = await this.adapter.batch([...lock, ...dependent, statement]);
+      if (dependent.length || marker) {
+        const results = await this.adapter.batch([
+          ...lock,
+          ...markerStatements,
+          ...dependent,
+          statement,
+        ]);
         result = results[results.length - 1];
+        if (marker && result.rowsAffected !== results[lock.length].rowsAffected)
+          throw new Error('directory_marker_atomicity_failed');
       } else result = await this.adapter.execute(statement.sql, statement.params);
     }
 
