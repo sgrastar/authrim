@@ -404,18 +404,16 @@ describe('declared admin route access', () => {
     ).toEqual([ADMIN_PERMISSIONS.AGENT_GRANTS_WRITE]);
   });
 
-  it('requires Agent use permission for central login-handoff approval', async () => {
+  it('leaves the permission of central login-handoff approval to its handler', async () => {
+    // An Admin Agent handoff needs Agent use, an administrator credential handoff only an Admin
+    // session: the handler decides by the handoff's continuation (agent-login-handoffs tests).
     const reader = createHarness([ADMIN_PERMISSIONS.AGENT_GRANTS_READ]);
-    const agentUser = createHarness([ADMIN_PERMISSIONS.AGENT_USE]);
     const path = '/api/admin/agent-login-handoffs/alh_test/approve';
 
-    await expect(reader.request(path, { method: 'POST' })).resolves.toMatchObject({ status: 403 });
-    await expect(agentUser.request(path, { method: 'POST' })).resolves.toMatchObject({
-      status: 200,
-    });
-    expect(findAdminRouteAccessRule('POST', path)?.permissions).toEqual([
-      ADMIN_PERMISSIONS.AGENT_USE,
-    ]);
+    await expect(reader.request(path, { method: 'POST' })).resolves.toMatchObject({ status: 200 });
+    const rule = findAdminRouteAccessRule('POST', path);
+    expect(rule?.authenticated).toBe(true);
+    expect(rule?.permissions).toBeUndefined();
   });
 
   it('uses category-specific permissions for Agent-exposed tenant setting writes', async () => {
