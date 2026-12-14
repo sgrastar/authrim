@@ -361,9 +361,9 @@ describe('closeAdminSetup', () => {
       `INSERT INTO admin_setup_tokens (id, tenant_id, admin_user_id, status, expires_at, created_at)
        VALUES ('t1', 'default', 'u1', 'pending', ?, 1)`
     ).run(NOW + 1000);
-    await expect(closeAdminSetup(client(), 'p_admin_runtime', { now: () => NOW })).rejects.toThrow(
-      'aws_admin_setup_not_enrolled'
-    );
+    await expect(
+      closeAdminSetup(client(), 'p_admin_runtime', 'setup', { now: () => NOW })
+    ).rejects.toThrow('aws_admin_setup_not_enrolled');
     expect(granted).toEqual([]);
     expect(rows('SELECT status FROM admin_setup_tokens')).toEqual([{ status: 'pending' }]);
   });
@@ -382,7 +382,9 @@ describe('closeAdminSetup', () => {
         `INSERT INTO admin_setup_tokens (id, tenant_id, admin_user_id, status, expires_at, created_at)
          VALUES (?, 'default', ?, ?, ?, 1)`
       ).run(id, user, status, NOW + 1000);
-    expect(await closeAdminSetup(client(), 'p_admin_runtime', { now: () => NOW })).toStrictEqual({
+    expect(
+      await closeAdminSetup(client(), 'p_admin_runtime', 'setup', { now: () => NOW })
+    ).toStrictEqual({
       status: 'admin-setup-closed',
       runtimeProfile: 'read_only',
       revokedTokens: 2,
@@ -394,14 +396,29 @@ describe('closeAdminSetup', () => {
       { id: 't3', status: 'revoked' },
     ]);
     granted = [];
-    expect(await closeAdminSetup(client(), 'p_admin_runtime', { now: () => NOW })).toMatchObject({
+    expect(
+      await closeAdminSetup(client(), 'p_admin_runtime', 'setup', { now: () => NOW })
+    ).toMatchObject({
       revokedTokens: 0,
     });
     expect(granted).toEqual(adminRuntimeGrantStatements('p_admin_runtime', 'read_only'));
   });
 
+  it('keeps a configured write profile instead of lowering it to read_only (after phase two)', async () => {
+    addUser('u1', 'admin@example.com');
+    assignSuperAdmin('u1');
+    addPasskey('u1');
+    for (const profile of ['administration', 'settings', 'read_only'] as const) {
+      granted = [];
+      expect(
+        await closeAdminSetup(client(), 'p_admin_runtime', profile, { now: () => NOW })
+      ).toStrictEqual({ status: 'admin-setup-closed', runtimeProfile: profile, revokedTokens: 0 });
+      expect(granted).toEqual(adminRuntimeGrantStatements('p_admin_runtime', profile));
+    }
+  });
+
   it('refuses an invalid runtime role name before any query', async () => {
-    await expect(closeAdminSetup(client(), 'Bad-Role')).rejects.toThrow(
+    await expect(closeAdminSetup(client(), 'Bad-Role', 'setup')).rejects.toThrow(
       'aws_database_initialization_invalid'
     );
   });
@@ -456,7 +473,7 @@ describe('adminSetupStatus', () => {
       enrolled: true,
       pendingToken: true,
     });
-    await closeAdminSetup(client(), 'p_admin_runtime', { now: () => NOW });
+    await closeAdminSetup(client(), 'p_admin_runtime', 'setup', { now: () => NOW });
     expect(await adminSetupStatus(client(), { now: () => NOW })).toStrictEqual({
       status: 'admin-setup-status',
       enrolled: true,

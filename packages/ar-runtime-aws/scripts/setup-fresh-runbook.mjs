@@ -166,10 +166,13 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       step: 2,
       id: 'console-ingress',
       note:
-        'Deploy (or update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
-        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the NoEcho ' +
-        'AdminApiOriginVerifySecret (the awsAdminIngressVerifySecret value of your input secret; ' +
-        'this tooling never reads it), then point the console host DNS at the distribution. ' +
+        'The guided path (setup-guided.mjs run) does this step itself. Otherwise deploy (or ' +
+        'update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
+        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the origin ' +
+        'secret: preferably AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId ' +
+        '(your input secret; CloudFormation resolves its awsAdminIngressVerifySecret key), or the ' +
+        'NoEcho AdminApiOriginVerifySecret value (this tooling never reads it). Then point the ' +
+        'console host DNS at the distribution. ' +
         '/api/admin/* then reaches the serving function on the console host itself; requests ' +
         'that reach API Gateway without CloudFront are refused.',
       consoleOrigin: adminApi.origin,

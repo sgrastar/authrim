@@ -220,7 +220,7 @@ postgresIt(
       expect(JSON.stringify(session.body)).toContain('ar_super_admin');
 
       // close-admin-setup (as the owner) withdraws the setup grant.
-      expect(await asOwner((owner) => closeAdminSetup(owner, runtimeUser))).toMatchObject({
+      expect(await asOwner((owner) => closeAdminSetup(owner, runtimeUser, 'setup'))).toMatchObject({
         status: 'admin-setup-closed',
         runtimeProfile: 'read_only',
       });

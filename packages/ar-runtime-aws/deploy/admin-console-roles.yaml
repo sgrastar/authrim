@@ -1,0 +1,278 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim admin console deployment rights for a new environment; deployed by the bootstrap
+  administrator. One CloudFormation service role for the console stack only, the permissions
+  boundary of the console function's role, and the operator's console policy.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: >-
+      A separate bootstrap-side stack: the bootstrap roles template has no room left. The operator
+      creates the console stack's change sets through the service role here, as it does for the
+      foundation, database and workload stacks.
+    must:
+      - Every right names the console stack, its generated resources or an exact parameter value.
+      - No Route 53, no certificate requests and no IAM rights for the operator.
+      - The console function's role is boundary-capped; only that boundary may be attached.
+      - The origin-verify secret is read by CloudFormation only (a version-pinned dynamic reference).
+
+Parameters:
+  OperatorRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,44}-operator$'
+    Description: The bootstrap stack's operator role (name only; it is under /authrim-dr/operator/).
+  ConsoleStackName:
+    Type: String
+    MaxLength: 36
+    AllowedPattern: '^[a-z][a-z0-9-]{0,35}$'
+    Description: >-
+      The console stack. Lowercase: it is also the prefix of its static bucket's generated name.
+  AssetsBucketName:
+    Type: String
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+  AssetPrefix:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*/$'
+  WebAdapterLayerArn:
+    Type: String
+    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):lambda:[a-z0-9-]+:753240598075:layer:LambdaAdapterLayerArm64:[0-9]+$'
+    Description: The exact Lambda Web Adapter layer version the console function may use.
+  ConsoleCertificateArn:
+    Type: String
+    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):acm:us-east-1:[0-9]{12}:certificate/[0-9a-fA-F-]+$'
+  OriginVerifySecretArn:
+    Type: String
+    AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$'
+    Description: The input secret holding awsAdminIngressVerifySecret.
+  OriginVerifySecretVersionId:
+    Type: String
+    AllowedPattern: '^[A-Za-z0-9-]{32,64}$'
+
+Resources:
+  ConsolePermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Caps the console function's role at its own logging.
+        must:
+          - No secret, network or data access; the console only calls the Admin API over HTTPS.
+    Properties:
+      Path: /authrim-dr/boundary/
+      ManagedPolicyName: !Sub '${AWS::StackName}-boundary'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*'
+
+  ConsoleCfnServiceRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Builds the console stack (HTTP API, function, static bucket, distribution).
+        must:
+          - IAM writes only to the console stack's generated function role, boundary required.
+          - Operator change sets restricted to ConsoleStackName.
+    Properties:
+      Path: /authrim-dr/cfn/
+      RoleName: !Sub '${AWS::StackName}-cfn'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: cloudformation.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: console-resources
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: CreateOnlyBoundaryCappedConsoleRole
+                Effect: Allow
+                Action: iam:CreateRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+                Condition:
+                  ArnEquals:
+                    iam:PermissionsBoundary: !Ref ConsolePermissionsBoundary
+              - Sid: ManageOnlyConsoleRoleInlinePolicy
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [iam:GetRole, iam:DeleteRole, iam:PutRolePolicy, iam:DeleteRolePolicy,
+                   iam:GetRolePolicy, iam:ListRolePolicies, iam:ListAttachedRolePolicies,
+                   iam:TagRole, iam:UntagRole]
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+              - Sid: PassOnlyConsoleRoleToLambda
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ConsoleStackName}-ConsoleRole-*'
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: lambda.amazonaws.com
+              - Sid: CreateConsoleFunctionWithPinnedLayerOnly
+                Effect: Allow
+                Action: [lambda:CreateFunction, lambda:UpdateFunctionConfiguration]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ConsoleStackName}'
+                Condition:
+                  ForAllValues:StringEquals:
+                    lambda:Layer: [!Ref WebAdapterLayerArn]
+              - Sid: ManageConsoleFunction
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [lambda:DeleteFunction, lambda:GetFunction, lambda:GetFunctionConfiguration,
+                   lambda:GetFunctionCodeSigningConfig, lambda:GetFunctionRecursionConfig,
+                   lambda:GetRuntimeManagementConfig, lambda:GetFunctionScalingConfig,
+                   lambda:GetPolicy, lambda:UpdateFunctionCode, lambda:PutFunctionConcurrency,
+                   lambda:DeleteFunctionConcurrency, lambda:GetFunctionConcurrency,
+                   lambda:AddPermission, lambda:RemovePermission, lambda:TagResource,
+                   lambda:UntagResource, lambda:ListTags]
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ConsoleStackName}'
+              - Sid: UsePinnedWebAdapterLayer
+                Effect: Allow
+                Action: lambda:GetLayerVersion
+                Resource: !Ref WebAdapterLayerArn
+              - Sid: ReadPinnedConsoleArtifact
+                Effect: Allow
+                Action: [s3:GetObject, s3:GetObjectVersion]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${AssetsBucketName}/${AssetPrefix}*'
+              - Sid: ManageOnlyConsoleLogs
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [logs:CreateLogGroup, logs:DeleteLogGroup, logs:PutRetentionPolicy,
+                   logs:DescribeLogStreams, logs:TagResource, logs:UntagResource,
+                   logs:ListTagsForResource]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}'
+                  - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*'
+              - Sid: DescribeLogGroupsInRegion
+                Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: '*'
+                Condition:
+                  StringEquals: { 'aws:RequestedRegion': !Ref 'AWS::Region' }
+              - Sid: ManageOnlyConsoleStaticBucket
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [s3:CreateBucket, s3:ListBucket, s3:GetBucketLocation, s3:GetBucketAcl,
+                   s3:PutBucketTagging, s3:GetBucketTagging, s3:PutEncryptionConfiguration,
+                   s3:GetEncryptionConfiguration, s3:PutBucketPublicAccessBlock,
+                   s3:GetBucketPublicAccessBlock, s3:PutBucketOwnershipControls,
+                   s3:GetBucketOwnershipControls, s3:PutBucketPolicy, s3:GetBucketPolicy,
+                   s3:DeleteBucketPolicy, s3:GetBucketVersioning, s3:GetBucketCORS,
+                   s3:GetBucketWebsite, s3:GetBucketLogging, s3:GetBucketNotification,
+                   s3:GetLifecycleConfiguration, s3:GetReplicationConfiguration,
+                   s3:GetAccelerateConfiguration, s3:GetBucketObjectLockConfiguration,
+                   s3:GetAnalyticsConfiguration, s3:GetInventoryConfiguration,
+                   s3:GetMetricsConfiguration, s3:GetIntelligentTieringConfiguration]
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConsoleStackName}-staticbucket-*'
+              - Sid: CreateConsoleHttpApi
+                Effect: Allow
+                Action: apigateway:POST
+                Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+              - Sid: ManageOnlyConsoleTaggedHttpApi
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:PUT,
+                   apigateway:DELETE]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apis/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
+              - Sid: CreateConsoleDistribution
+                Effect: Allow
+                Action: [cloudfront:CreateDistribution, cloudfront:CreateDistributionWithTags]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/authrim:stack: !Ref ConsoleStackName
+              - Sid: ManageOnlyConsoleTaggedDistribution
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [cloudfront:GetDistribution, cloudfront:GetDistributionConfig,
+                   cloudfront:UpdateDistribution, cloudfront:TagResource,
+                   cloudfront:UntagResource, cloudfront:ListTagsForResource]
+                Resource: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/*'
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/authrim:stack: !Ref ConsoleStackName
+              - Sid: ManageConsoleOriginAccessAndHeaders
+                Effect: Allow
+                # prettier-ignore
+                Action:
+                  [cloudfront:CreateOriginAccessControl, cloudfront:GetOriginAccessControl,
+                   cloudfront:UpdateOriginAccessControl, cloudfront:CreateResponseHeadersPolicy,
+                   cloudfront:GetResponseHeadersPolicy, cloudfront:UpdateResponseHeadersPolicy]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:origin-access-control/*'
+                  - !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:response-headers-policy/*'
+              - Sid: UseOnlyTheConsoleCertificate
+                Effect: Allow
+                Action: acm:DescribeCertificate
+                Resource: !Ref ConsoleCertificateArn
+              - Sid: ResolveOnlyThePinnedOriginVerifySecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref OriginVerifySecretArn
+                Condition:
+                  StringEquals:
+                    secretsmanager:VersionId: !Ref OriginVerifySecretVersionId
+
+  ConsoleOperatorPolicy:
+    Type: AWS::IAM::Policy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the operator deploy the console stack and publish its hashed static files.
+        must:
+          - Change sets only on ConsoleStackName, only through ConsoleCfnServiceRole.
+          - Static writes only under the immutable prefix of the console's own bucket.
+    Properties:
+      PolicyName: admin-console-operator
+      Roles: [!Ref OperatorRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ConsoleChangesUseConsoleServiceRole
+            Effect: Allow
+            Action: cloudformation:CreateChangeSet
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ConsoleStackName}/*'
+            Condition:
+              ArnEquals:
+                cloudformation:RoleArn: !GetAtt ConsoleCfnServiceRole.Arn
+          - Sid: ExecuteAndInspectOnlyConsoleStack
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [cloudformation:ExecuteChangeSet, cloudformation:DescribeChangeSet,
+               cloudformation:DescribeStacks, cloudformation:DescribeStackEvents,
+               cloudformation:ListStackResources, cloudformation:GetTemplate]
+            Resource: !Sub 'arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ConsoleStackName}/*'
+          - Sid: PassOnlyConsoleServiceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt ConsoleCfnServiceRole.Arn
+            Condition:
+              StringEquals: { 'iam:PassedToService': cloudformation.amazonaws.com }
+          - Sid: PublishOnlyConsoleStaticFiles
+            Effect: Allow
+            Action: [s3:PutObject, s3:GetObject]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${ConsoleStackName}-staticbucket-*/_authrim_admin/immutable/*'
+
+Outputs:
+  ConsoleCfnServiceRoleArn:
+    Description: For ConsoleStackName only.
+    Value: !GetAtt ConsoleCfnServiceRole.Arn
+  ConsolePermissionsBoundaryArn:
+    Description: The console template's PermissionsBoundaryArn.
+    Value: !Ref ConsolePermissionsBoundary

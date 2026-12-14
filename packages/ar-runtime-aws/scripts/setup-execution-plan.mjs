@@ -26,6 +26,13 @@ import {
   normalizeDatabaseEngineParameters,
   planDatabaseEngine,
 } from './setup-database-engine.mjs';
+import {
+  CONSOLE_ROLES_STACK,
+  CONSOLE_ROLES_TEMPLATE,
+  CONSOLE_STACK,
+  CONSOLE_TEMPLATE,
+  normalizeSetupConsole,
+} from './setup-console-config.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -97,20 +104,26 @@ const PARAMETERS = {
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
   [AURORA_ROLES_STACK]: [],
   [SIGNING_KEY_STACK]: [],
+  [CONSOLE_STACK]: [],
+  [CONSOLE_ROLES_STACK]: [],
 };
 
 /**
  * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
- * template only with the signing-key store.
+ * template only with the signing-key store, the console templates only with the console.
  */
 export function executionTemplates(config) {
   const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
   const signingKeys = config.signingKeyStore !== undefined;
-  if (!aurora && !signingKeys) return EXECUTION_TEMPLATES;
+  const withConsole = config.freshEnvironment?.console !== undefined;
+  if (!aurora && !signingKeys && !withConsole) return EXECUTION_TEMPLATES;
   return {
     ...EXECUTION_TEMPLATES,
     ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
     ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
+    ...(withConsole
+      ? { [CONSOLE_STACK]: CONSOLE_TEMPLATE, [CONSOLE_ROLES_STACK]: CONSOLE_ROLES_TEMPLATE }
+      : {}),
   };
 }
 
@@ -200,7 +213,13 @@ export function normalizeExecutionConfig(input) {
     'workload',
     AURORA_ROLES_STACK,
     SIGNING_KEY_STACK,
+    CONSOLE_STACK,
+    CONSOLE_ROLES_STACK,
   ]);
+  // The console and its roles stack exist exactly when freshEnvironment.console is set.
+  const withConsole = fresh && input.freshEnvironment?.console !== undefined;
+  for (const name of [CONSOLE_STACK, CONSOLE_ROLES_STACK])
+    if (withConsole !== (input.stacks[name] !== undefined)) fail();
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
     'aurora-postgresql';
@@ -228,6 +247,7 @@ export function normalizeExecutionConfig(input) {
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
+    ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK] : []),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -236,6 +256,8 @@ export function normalizeExecutionConfig(input) {
     if (name === 'foundation' && !/^[a-z][a-z0-9-]{0,27}$/u.test(stack.name)) fail();
     names.push(stack.name);
     if (!['create', 'reuse'].includes(stack.disposition)) fail();
+    // The console stack's name is also the prefix of its static bucket's generated name.
+    if (name === CONSOLE_STACK && !/^[a-z][a-z0-9-]{0,35}$/u.test(stack.name)) fail();
     if (stack.disposition === 'reuse') {
       if (!['bootstrap', 'foundation'].includes(name)) fail();
       text(
@@ -286,7 +308,9 @@ export function normalizeExecutionConfig(input) {
       'certificateArn',
       'inputSecretArn',
       'inputSecretVersionId',
+      'console',
     ]);
+    normalizeSetupConsole(input);
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
     text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
     // Regional (API Gateway) certificate for the console host, in this account and Region.

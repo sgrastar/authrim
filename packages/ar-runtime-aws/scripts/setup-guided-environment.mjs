@@ -24,6 +24,7 @@ import {
 } from './setup-execution-plan.mjs';
 import { writeSetupState } from './setup-execution-state.mjs';
 import { ENVIRONMENT_NAME } from './setup-guided-layout.mjs';
+import { CONSOLE_ROLES_STACK, CONSOLE_STACK, webAdapterLayerArn } from './setup-console-config.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
@@ -94,7 +95,14 @@ export async function deriveGuidedTarget({ bootstrapProfile, region }, dependenc
   };
 }
 
-/** The answers object: exact keys, plain values; everything else is a fresh environment's default. */
+/**
+ * The answers object: exact keys, plain values; everything else is a fresh environment's default.
+ *
+ * `certificateArn` (target Region, for the API custom domain) and `consoleCertificateArn`
+ * (us-east-1, for CloudFront) are optional: absent, `configure` requests them in ACM. Given, they
+ * are used as is. `webAdapterLayerVersion` is the exact Lambda Web Adapter arm64 layer version the
+ * console runs on; there is no default on purpose (the console template's rule).
+ */
 export function normalizeGuidedAnswers(answers) {
   const allowed = [
     'name',
@@ -102,11 +110,19 @@ export function normalizeGuidedAnswers(answers) {
     'bootstrapProfile',
     'consoleOrigin',
     'certificateArn',
+    'consoleCertificateArn',
+    'webAdapterLayerVersion',
     'database',
     'aurora',
     'caBundlePath',
   ];
-  const required = ['name', 'region', 'bootstrapProfile', 'consoleOrigin', 'certificateArn'];
+  const required = ['name', 'region', 'bootstrapProfile', 'consoleOrigin'];
+  const arn = (value, region) =>
+    value === undefined ||
+    (typeof value === 'string' &&
+      new RegExp(`^arn:aws:acm:${region}:\\d{12}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
+        value
+      ));
   if (
     !answers ||
     Object.getPrototypeOf(answers) !== Object.prototype ||
@@ -115,6 +131,11 @@ export function normalizeGuidedAnswers(answers) {
     !ENVIRONMENT_NAME.test(answers.name) ||
     !REGION.test(answers.region) ||
     !PROFILE.test(answers.bootstrapProfile) ||
+    !arn(answers.certificateArn, answers.region) ||
+    !arn(answers.consoleCertificateArn, 'us-east-1') ||
+    !Number.isSafeInteger(answers.webAdapterLayerVersion) ||
+    answers.webAdapterLayerVersion < 1 ||
+    answers.webAdapterLayerVersion > 99_999 ||
     (answers.database !== undefined &&
       !['postgresql', 'aurora-postgresql'].includes(answers.database)) ||
     (answers.aurora !== undefined && answers.database !== 'aurora-postgresql') ||
@@ -128,17 +149,18 @@ export function normalizeGuidedAnswers(answers) {
   } catch {
     fail('answers_invalid');
   }
-  if (origin.protocol !== 'https:' || origin.origin !== answers.consoleOrigin)
+  if (origin.protocol !== 'https:' || origin.origin !== answers.consoleOrigin || origin.port)
     fail('answers_invalid');
   return { ...answers, database: answers.database ?? 'postgresql' };
 }
 
 /**
  * The strict configuration of a fresh environment whose first phase is open enrolment, with the
- * operator by assume-role (OPERATOR_ASSUME_ROLE, no profile). `derived` is deriveGuidedTarget's
- * result; `inputSecret` the created secret's `{ arn, versionId }`.
+ * operator by assume-role (OPERATOR_ASSUME_ROLE, no profile) and the console as part of the plan.
+ * `derived` is deriveGuidedTarget's result; `inputSecret` the created secret's
+ * `{ arn, versionId }`; `certificates` the `{ regional, global }` ARNs (prepareGuidedDomain).
  */
-export function guidedConfiguration(answers, derived, inputSecret, outputPath) {
+export function guidedConfiguration(answers, derived, inputSecret, certificates, outputPath) {
   if (derived.region !== answers.region) fail('region_mismatch');
   const config = createSetupConfiguration(
     {
@@ -164,7 +186,7 @@ export function guidedConfiguration(answers, derived, inputSecret, outputPath) {
       adminApi: { enabled: true, setupEnrolment: 'open' },
       freshEnvironment: {
         environmentName: answers.name,
-        certificateArn: answers.certificateArn,
+        certificateArn: certificates.regional,
         inputSecretArn: inputSecret.arn,
         inputSecretVersionId: inputSecret.versionId,
       },
@@ -181,6 +203,18 @@ export function guidedConfiguration(answers, derived, inputSecret, outputPath) {
       operator: {
         source: OPERATOR_ASSUME_ROLE,
         principalArn: config.identities.operator.principalArn,
+      },
+    },
+    stacks: {
+      ...config.stacks,
+      [CONSOLE_STACK]: { name: `${answers.name}-console`, disposition: 'create' },
+      [CONSOLE_ROLES_STACK]: { name: `${answers.name}-console-roles`, disposition: 'create' },
+    },
+    freshEnvironment: {
+      ...config.freshEnvironment,
+      console: {
+        certificateArn: certificates.global,
+        webAdapterLayerArn: webAdapterLayerArn(answers.region, answers.webAdapterLayerVersion),
       },
     },
   });

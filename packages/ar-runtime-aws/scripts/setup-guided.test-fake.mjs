@@ -2,8 +2,10 @@
 // child process), extending the approach of setup-new-environment.test.mjs to the guided path:
 // two identities (a bootstrap profile, an operator on environment credentials), sts assume-role,
 // the S3 prefix list, Secrets Manager create/describe, CloudFormation CREATE and UPDATE change
-// sets, the job function's environment from the database stack, and the maintenance actions.
-import { readFile, writeFile } from 'node:fs/promises';
+// sets, the job function's environment from the database stack, and the maintenance actions;
+// and the console host: Route 53 (one public zone, or none), ACM in two Regions, the console
+// roles and console stacks, the static bucket, DNS resolution and the readiness probe.
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { canonicalSetupJson, readSetupFile, setupDigest } from './setup-execution-state.mjs';
@@ -12,6 +14,7 @@ import {
   executionTemplates,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
+import { staticDigest } from './setup-guided-console.mjs';
 
 export const ACCOUNT = '123456789012';
 export const REGION = 'ap-northeast-1';
@@ -21,10 +24,17 @@ export const TOKEN = `SETUP_TOKEN_${'x'.repeat(31)}`;
 export const SECRET_ACCESS_KEY = 'OperatorSecretKeyNeverOnDisk0000000000000';
 export const SESSION_TOKEN = 'OperatorSessionTokenNeverOnDisk00000000000000000000';
 export const ACCESS_KEY_ID = 'ASIAOPERATORTEST0001';
+export const HOST = 'console.example.test';
+export const ZONE_ID = 'Z0123456789ABCDEFGHIJ';
+export const DISTRIBUTION = 'd111111abcdef8.cloudfront.net';
+export const VALIDATION = {
+  name: `_a1b2c3.${HOST}`,
+  value: '_d4e5f6.abcdefghij.acm-validations.aws',
+};
 const uuid = '11111111-1111-4111-8111-111111111111';
 const SIGNING_KEY_ARN = `arn:aws:kms:${REGION}:${ACCOUNT}:key/0123abcd-0123-4abc-8def-0123456789ab`;
 
-export function createFakeAws(root, { bootstrap = 'role' } = {}) {
+export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   const operatorRole = `arn:aws:iam::${ACCOUNT}:role/authrim-dr/operator/${NAME}-bootstrap-operator`;
   const bootstrapRole = `arn:aws:iam::${ACCOUNT}:role/aws-reserved/sso.amazonaws.com/Admin`;
   const bootstrapUser = `arn:aws:iam::${ACCOUNT}:user/admin`;
@@ -39,7 +49,21 @@ export function createFakeAws(root, { bootstrap = 'role' } = {}) {
     sourceChanged: false,
     bootstrapPrincipalArn: bootstrap === 'role' ? bootstrapRole : bootstrapUser,
     assumeRequests: [],
+    // Route 53: the account's public zone for example.test (absent: the manual mode).
+    zone: zone ? { Id: `/hostedzone/${ZONE_ID}`, Name: 'example.test.', records: [] } : undefined,
+    certificates: new Map(),
+    // The manual mode: what the owner's DNS provider holds.
+    externalDns: { validation: false, host: undefined },
+    readyRequests: [],
+    packaged: 0,
   };
+  const hasRecord = (name, type) =>
+    world.zone?.records.some(
+      (record) => record.Name.replace(/\.$/u, '') === name && record.Type === type
+    ) ?? false;
+  world.validated = () => world.externalDns.validation || hasRecord(VALIDATION.name, 'CNAME');
+  world.hostPointed = () =>
+    world.externalDns.host === DISTRIBUTION || (hasRecord(HOST, 'A') && hasRecord(HOST, 'AAAA'));
   const role = (name) => `arn:aws:iam::${ACCOUNT}:role/authrim-dr/${name}`;
   const secret = (name) => `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${name}-abcdef`;
   const outputs = {
@@ -73,6 +97,19 @@ export function createFakeAws(root, { bootstrap = 'role' } = {}) {
       LambdaFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:idp`,
       RegionalDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
       ApiId: 'abcdefghij',
+    },
+    'console-roles': {
+      ConsoleCfnServiceRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/cfn/${NAME}-console-roles-cfn`,
+      ConsolePermissionsBoundaryArn: `arn:aws:iam::${ACCOUNT}:policy/authrim-dr/boundary/${NAME}-console-roles-boundary`,
+    },
+    console: {
+      ApiId: 'consoleapi',
+      ConsoleOrigin: CONSOLE,
+      DistributionId: 'E1234567890ABC',
+      DistributionDomainName: DISTRIBUTION,
+      StaticBucketName: `${NAME}-console-staticbucket-abc123def456`,
+      StaticAssetsPrefix: '',
+      ConsoleFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:${NAME}-console`,
     },
   };
   const lookup = (name) =>
@@ -279,6 +316,73 @@ export function createFakeAws(root, { bootstrap = 'role' } = {}) {
           })
         : missing();
     }
+    if (service === 'route53' || service === 'acm') {
+      // DNS and certificates are the bootstrap identity's only.
+      if (asOperator) return { exitCode: 255, stderr: 'AccessDenied: operator' };
+      const region = args[args.indexOf('--region') + 1];
+      if (operation === 'route53/list-hosted-zones-by-name') {
+        const name = `${input.DNSName.replace(/\.$/u, '')}.`;
+        const zones = world.zone && world.zone.Name >= name ? [world.zone] : [];
+        return okay({
+          HostedZones: zones.map((z) => ({
+            Id: z.Id,
+            Name: z.Name,
+            Config: { PrivateZone: false },
+          })),
+        });
+      }
+      if (operation === 'route53/list-resource-record-sets')
+        return okay({ ResourceRecordSets: world.zone.records.slice(0, 20) });
+      if (operation === 'route53/change-resource-record-sets') {
+        for (const change of input.ChangeBatch.Changes) {
+          const set = change.ResourceRecordSet;
+          if (hasRecord(set.Name.replace(/\.$/u, ''), set.Type))
+            return { exitCode: 254, stderr: 'InvalidChangeBatch: but it already exists' };
+        }
+        for (const change of input.ChangeBatch.Changes)
+          world.zone.records.push(change.ResourceRecordSet);
+        return okay({ ChangeInfo: { Id: '/change/C1', Status: 'PENDING' } });
+      }
+      if (operation === 'acm/request-certificate') {
+        const existing = [...world.certificates.values()].find(
+          (c) => c.token === input.IdempotencyToken && c.region === region
+        );
+        if (existing) return okay({ CertificateArn: existing.arn });
+        const arn = `arn:aws:acm:${region}:${ACCOUNT}:certificate/${region === 'us-east-1' ? 'e' : 'a'}${world.certificates.size}c0ffee-0000-4000-8000-000000000000`;
+        world.certificates.set(arn, {
+          arn,
+          region,
+          token: input.IdempotencyToken,
+          host: input.DomainName,
+        });
+        return okay({ CertificateArn: arn });
+      }
+      if (operation === 'acm/describe-certificate') {
+        const found = world.certificates.get(input.CertificateArn) ?? {
+          arn: input.CertificateArn,
+          host: HOST,
+          given: true,
+        };
+        return okay({
+          Certificate: {
+            CertificateArn: found.arn,
+            DomainName: found.host,
+            Status: found.given || world.validated() ? 'ISSUED' : 'PENDING_VALIDATION',
+            DomainValidationOptions: [
+              {
+                DomainName: found.host,
+                ValidationStatus: 'PENDING_VALIDATION',
+                ResourceRecord: {
+                  Name: `${VALIDATION.name}.`,
+                  Type: 'CNAME',
+                  Value: `${VALIDATION.value}.`,
+                },
+              },
+            ],
+          },
+        });
+      }
+    }
     if (action === 'describe-stacks') {
       const stack = lookup(input.StackName);
       return stack ? okay({ Stacks: [stack] }) : missing();
@@ -332,6 +436,8 @@ export function createFakeAws(root, { bootstrap = 'role' } = {}) {
       return okay({});
     }
     if (action === 'get-bucket-versioning') return okay({ Status: 'Enabled' });
+    if (action === 'head-object')
+      return okay({ ContentLength: 0, ChecksumSHA256: '', VersionId: 'v' });
     if (action === 'validate-template') return okay({});
     if (action === 'put-object')
       return okay({
@@ -411,6 +517,36 @@ export function createFakeAws(root, { bootstrap = 'role' } = {}) {
         artifacts[name] = { path, sha256: setupDigest(name), size: name.length };
       }
       return { artifacts };
+    },
+    packageConsole: async ({ directory }) => {
+      world.packaged += 1;
+      const files = join(directory, 'static/_authrim_admin/immutable');
+      await mkdir(join(files, 'entry'), { recursive: true, mode: 0o700 });
+      await writeFile(join(files, 'entry/app.js'), 'app', { mode: 0o600 });
+      await writeFile(join(files, 'app.css'), 'css', { mode: 0o600 });
+      const zip = join(directory, 'console.zip');
+      await writeFile(zip, 'console', { mode: 0o600 });
+      const pin = await staticDigest(join(directory, 'static'));
+      return {
+        zip: { path: zip, sha256: setupDigest('console'), size: 7 },
+        static: {
+          path: join(directory, 'static'),
+          filesSha256: pin.filesSha256,
+          fileCount: pin.files.length,
+        },
+      };
+    },
+    resolver: {
+      resolveCname: async (host) =>
+        host === HOST && world.externalDns.host ? [world.externalDns.host] : [],
+      resolve4: async () => [],
+      resolve6: async () => [],
+    },
+    httpsGet: async (url) => {
+      world.readyRequests.push(url);
+      return world.hostPointed()
+        ? { statusCode: 200, body: '{"status":"ready"}' }
+        : { statusCode: 0, body: '' };
     },
     sleep: async () => undefined,
     progress: (event) => progress.push(event),

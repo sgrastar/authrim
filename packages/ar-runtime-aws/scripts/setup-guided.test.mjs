@@ -29,7 +29,7 @@ import {
 
 const root = fileURLToPath(new URL('../../..', import.meta.url));
 
-async function environment(t, options) {
+async function environment(t, options, extraAnswers = {}) {
   const home = await mkdtemp(join(tmpdir(), 'authrim-guided-'));
   t.after(() => rm(home, { recursive: true, force: true }));
   const fake = createFakeAws(root, options);
@@ -48,8 +48,9 @@ async function environment(t, options) {
     region: REGION,
     bootstrapProfile: 'bootstrap',
     consoleOrigin: CONSOLE,
-    certificateArn: `arn:aws:acm:${REGION}:${ACCOUNT}:certificate/abc-123`,
+    webAdapterLayerVersion: 25,
     caBundlePath: '/tmp/ca.pem',
+    ...extraAnswers,
   };
   await writeFile(answersPath, JSON.stringify(answers));
   return { home, fake, progress, directory, command, refused, answersPath, answers };
@@ -222,6 +223,8 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     steps: {
       configure: true,
       run: 'complete',
+      domain: 'route53',
+      console: 'complete',
       signingKeys: true,
       issueAdmin: true,
       enrolled: true,

@@ -117,7 +117,19 @@ Parameters:
       The serving function's origin-verify secret (the operator's input secret field
       awsAdminIngressVerifySecret), sent to the Admin API origin as X-Authrim-Origin-Verify. The
       function refuses every console-host request without it, so API Gateway cannot be used
-      directly. Required with AdminApiDomainName.
+      directly. AdminApiDomainName needs this or AdminApiOriginVerifySecretArn.
+  AdminApiOriginVerifySecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
+    Description: >-
+      In place of AdminApiOriginVerifySecret: the input secret whose awsAdminIngressVerifySecret
+      field CloudFormation reads itself (a dynamic reference pinned to
+      AdminApiOriginVerifySecretVersionId), so no deployment tool ever handles the value.
+  AdminApiOriginVerifySecretVersionId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
 Rules:
   AdminApiNeedsOriginVerifySecret:
     RuleCondition:
@@ -127,11 +139,39 @@ Rules:
             - ''
     Assertions:
       - Assert:
-          Fn::Not:
+          Fn::Or:
+            - Fn::Not:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecret
+                    - ''
+            - Fn::Not:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretArn
+                    - ''
+        AssertDescription: >-
+          AdminApiDomainName needs AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn.
+  OriginVerifySecretOneSource:
+    Assertions:
+      - Assert:
+          Fn::Or:
             - Fn::Equals:
                 - Ref: AdminApiOriginVerifySecret
                 - ''
-        AssertDescription: AdminApiDomainName needs AdminApiOriginVerifySecret.
+            - Fn::Equals:
+                - Ref: AdminApiOriginVerifySecretArn
+                - ''
+        AssertDescription: Give AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn, not both.
+      - Assert:
+          Fn::Equals:
+            - Fn::Equals:
+                - Ref: AdminApiOriginVerifySecretArn
+                - ''
+            - Fn::Equals:
+                - Ref: AdminApiOriginVerifySecretVersionId
+                - ''
+        AssertDescription: >-
+          AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId must be both empty
+          or both set.
   ConsoleAliasNeedsOrigin:
     RuleCondition:
       Fn::Not:
@@ -225,6 +265,11 @@ Conditions:
     Fn::Not:
       - Fn::Equals:
           - Ref: AdminApiDomainName
+          - ''
+  HasOriginVerifySecretReference:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: AdminApiOriginVerifySecretArn
           - ''
 Mappings:
   # AWS managed CloudFront policy IDs.
@@ -467,8 +512,12 @@ Resources:
                   Ref: AdminApiDomainName
                 OriginCustomHeaders:
                   - HeaderName: X-Authrim-Origin-Verify
+                    # The only dynamic reference: resolved by CloudFormation into this header.
                     HeaderValue:
-                      Ref: AdminApiOriginVerifySecret
+                      Fn::If:
+                        - HasOriginVerifySecretReference
+                        - Fn::Sub: '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}'
+                        - Ref: AdminApiOriginVerifySecret
                 CustomOriginConfig:
                   OriginProtocolPolicy: https-only
                   OriginSSLProtocols:

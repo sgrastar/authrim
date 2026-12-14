@@ -41,7 +41,9 @@ test('required environment keys are present and the private key is never a varia
   ])
     assert.ok(key in variables, key);
   assert.ok(!body.includes('ADMIN_UI_BFF_PRIVATE_KEY_PEM'));
-  assert.ok(!body.includes('{{resolve:'));
+  // The only dynamic reference is the origin-verify header (below): never in the function.
+  assert.ok(!JSON.stringify(resources.ConsoleFunction).includes('{{resolve:'));
+  assert.equal(body.split('{{resolve:').length, 2);
 });
 
 test('ORIGIN falls back to the distribution domain without a circular dependency', () => {
@@ -359,11 +361,33 @@ test('the console host carries /api/admin/* to the serving API with Host forward
   assert.equal(secret.NoEcho, true);
   assert.equal(secret.Default, '');
   assert.equal(secret.AllowedPattern, '^$|^[A-Za-z0-9_-]{43,128}$');
+  // Or, in its place, a dynamic reference CloudFormation resolves itself: the input secret's
+  // awsAdminIngressVerifySecret field at the pinned version, so no tool ever reads the value.
   assert.deepEqual(origin[1].OriginCustomHeaders, [
-    { HeaderName: 'X-Authrim-Origin-Verify', HeaderValue: { Ref: 'AdminApiOriginVerifySecret' } },
+    {
+      HeaderName: 'X-Authrim-Origin-Verify',
+      HeaderValue: {
+        'Fn::If': [
+          'HasOriginVerifySecretReference',
+          {
+            'Fn::Sub':
+              '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}',
+          },
+          { Ref: 'AdminApiOriginVerifySecret' },
+        ],
+      },
+    },
   ]);
+  assert.equal(template.Parameters.AdminApiOriginVerifySecretArn.Default, '');
+  assert.equal(template.Parameters.AdminApiOriginVerifySecretVersionId.Default, '');
   assert.ok(!JSON.stringify(template.Outputs ?? {}).includes('AdminApiOriginVerifySecret'));
-  assert.ok(template.Rules.AdminApiNeedsOriginVerifySecret);
+  const needs = JSON.stringify(template.Rules.AdminApiNeedsOriginVerifySecret);
+  assert.ok(needs.includes('"AdminApiOriginVerifySecret"'));
+  assert.ok(needs.includes('"AdminApiOriginVerifySecretArn"'));
+  // One source only, and the reference always version-pinned.
+  const one = JSON.stringify(template.Rules.OriginVerifySecretOneSource);
+  assert.ok(one.includes('AdminApiOriginVerifySecretVersionId'));
+  assert.equal(template.Rules.OriginVerifySecretOneSource.Assertions.length, 2);
   assert.match(
     'd-abc123.execute-api.ap-northeast-1.amazonaws.com',
     new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')

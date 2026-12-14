@@ -862,7 +862,7 @@ export async function handler(event: unknown) {
         try {
           await assertMaintenanceTls(adminDb);
           if (action.action === 'close-admin-setup')
-            return await closeAdminSetup(adminDb, adminRuntime.user);
+            return await closeAdminSetup(adminDb, adminRuntime.user, adminRuntime.profile);
           // Read-only: no secret, email or user id in the response.
           if (action.action === 'admin-setup-status') return await adminSetupStatus(adminDb);
           return await issueAdminSetup(adminDb, action.adminSetup ?? invalid());

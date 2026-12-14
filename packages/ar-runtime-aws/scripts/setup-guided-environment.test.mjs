@@ -105,8 +105,12 @@ const answers = {
   region,
   bootstrapProfile: 'bootstrap',
   consoleOrigin: 'https://console.example.test',
-  certificateArn: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
+  webAdapterLayerVersion: 25,
   caBundlePath: '/tmp/ca.pem',
+};
+const certificates = {
+  regional: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
+  global: `arn:aws:acm:us-east-1:${account}:certificate/def-456`,
 };
 const derived = {
   accountId: account,
@@ -121,6 +125,14 @@ const secret = {
 
 test('answers: exact keys, an https origin, the database choice', () => {
   assert.equal(normalizeGuidedAnswers(answers).database, 'postgresql');
+  // Explicit certificates are optional; given, each must be in its own Region.
+  const given = normalizeGuidedAnswers({
+    ...answers,
+    certificateArn: certificates.regional,
+    consoleCertificateArn: certificates.global,
+  });
+  assert.equal(given.certificateArn, certificates.regional);
+  assert.equal(given.consoleCertificateArn, certificates.global);
   for (const bad of [
     { ...answers, extra: 1 },
     { ...answers, consoleOrigin: 'http://console.example.test' },
@@ -130,6 +142,12 @@ test('answers: exact keys, an https origin, the database choice', () => {
     { ...answers, aurora: { minCapacity: 1 } },
     { ...answers, caBundlePath: 'ca.pem' },
     { ...answers, region: undefined },
+    { ...answers, consoleOrigin: 'https://console.example.test:8443' },
+    { ...answers, webAdapterLayerVersion: undefined },
+    { ...answers, webAdapterLayerVersion: 0 },
+    { ...answers, webAdapterLayerVersion: '25' },
+    { ...answers, certificateArn: `arn:aws:acm:us-east-1:${account}:certificate/abc-123` },
+    { ...answers, consoleCertificateArn: certificates.regional },
   ])
     assert.throws(() => normalizeGuidedAnswers(bad), { code: 'aws_setup_guided_answers_invalid' });
 });
@@ -139,6 +157,7 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     normalizeGuidedAnswers(answers),
     derived,
     secret,
+    certificates,
     '/tmp/x/config.json'
   );
   assert.deepEqual(normalizeExecutionConfig(config), config);
@@ -155,10 +174,16 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
   });
   assert.deepEqual(config.freshEnvironment, {
     environmentName: 'fresh-test',
-    certificateArn: answers.certificateArn,
+    certificateArn: certificates.regional,
     inputSecretArn: secret.arn,
     inputSecretVersionId: secret.versionId,
+    console: {
+      certificateArn: certificates.global,
+      webAdapterLayerArn: `arn:aws:lambda:${region}:753240598075:layer:LambdaAdapterLayerArm64:25`,
+    },
   });
+  assert.equal(config.stacks.console.name, 'fresh-test-console');
+  assert.equal(config.stacks.consoleRoles.name, 'fresh-test-console-roles');
   assert.deepEqual(config.identities.operator, {
     source: 'bootstrap-assume-role',
     principalArn: `arn:aws:iam::${account}:role/authrim-dr/operator/fresh-test-bootstrap-operator`,
@@ -172,6 +197,7 @@ test('configure: open enrolment, every store on, the operator by assume-role', (
     }),
     derived,
     secret,
+    certificates,
     '/tmp/x/config.json'
   );
   assert.equal(aurora.stacks.foundation.parameters.DatabaseEngine, 'aurora-postgresql');

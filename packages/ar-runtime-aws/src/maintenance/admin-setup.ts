@@ -19,7 +19,12 @@ import {
   PLATFORM_TENANT_ID,
   adminSetupClosedSql,
 } from '../admin/admin-setup-state';
-import { adminRuntimeGrantStatements, type MaintenanceSqlClient } from './database';
+import {
+  adminRuntimeGrantStatements,
+  effectiveAdminRuntimeProfile,
+  type AdminDatabaseProfile,
+  type MaintenanceSqlClient,
+} from './database';
 
 export const ADMIN_SETUP_TTL_SECONDS = { default: 3600, min: 600, max: 86_400 } as const;
 /** As the Cloudflare setup form (ar-auth setup.ts MAX_NAME_LENGTH). */
@@ -59,7 +64,8 @@ export interface AdminSetupStatusResult {
 
 export interface CloseAdminSetupResult {
   status: 'admin-setup-closed';
-  runtimeProfile: 'read_only';
+  /** The profile re-applied: `read_only` for a configured `setup`, otherwise the configured one. */
+  runtimeProfile: Exclude<AdminDatabaseProfile, 'setup'>;
   revokedTokens: number;
 }
 
@@ -252,28 +258,34 @@ export async function issueAdminSetup(
 }
 
 /**
- * Withdraw the setup grant: re-apply the `read_only` grant to the Admin runtime role (so the
- * serving role can no longer consume setup tokens or insert credentials) and revoke every pending
- * setup token, in one transaction. Idempotent. Refuses with `aws_admin_setup_not_enrolled` while
- * no active super admin with an active passkey exists, so the operator cannot close setup before
- * anyone can sign in.
+ * Withdraw the setup grant: re-apply the Admin runtime role's grant for a closed environment
+ * (`effectiveAdminRuntimeProfile`: `read_only` for a configured `setup`, otherwise the configured
+ * profile, so a run after phase two keeps `settings`/`administration`), so the serving role can no
+ * longer consume setup tokens or insert credentials, and revoke every pending setup token, in one
+ * transaction. Idempotent. Refuses with `aws_admin_setup_not_enrolled` while no active super admin
+ * with an active passkey exists, so the operator cannot close setup before anyone can sign in.
  */
 export async function closeAdminSetup(
   client: MaintenanceSqlClient,
   runtimeRole: string,
+  configuredProfile: AdminDatabaseProfile,
   dependencies: Pick<AdminSetupDependencies, 'now'> = {}
 ): Promise<CloseAdminSetupResult> {
   const now = (dependencies.now ?? Date.now)();
-  const statements = adminRuntimeGrantStatements(runtimeRole, 'read_only');
+  // Checks the role name and the profile before any query.
+  adminRuntimeGrantStatements(runtimeRole, configuredProfile);
   return inTransaction(client, async () => {
     if (!(await isClosed(client, now))) refuse('not_enrolled');
-    for (const sql of statements) await client.query(sql);
+    const profile = await effectiveAdminRuntimeProfile(client, configuredProfile, now);
+    // Closed was just established, so a configured `setup` resolves to `read_only`.
+    if (profile === 'setup') refuse('not_enrolled');
+    for (const sql of adminRuntimeGrantStatements(runtimeRole, profile)) await client.query(sql);
     const revoked = await client.query(
       "UPDATE admin_setup_tokens SET status = 'revoked' WHERE status = 'pending'"
     );
     return {
       status: 'admin-setup-closed',
-      runtimeProfile: 'read_only',
+      runtimeProfile: profile,
       revokedTokens: revoked.rowCount ?? 0,
     };
   });

@@ -6,8 +6,11 @@
  * - `config.json`   the strict execution configuration derived from it;
  * - `plan.json`, `state.json`        phase one (open enrolment);
  * - `plan-2.json`, `state-2.json`    phase two (`finalize`: closed enrolment, Admin API writes);
- * - `guided.json`   the guided steps' own record (input secret location, signing keys, issue,
- *                   close, finalize), public values only.
+ * - `console-state.json`  the console host's stages (domain, certificates, the console stack,
+ *                   its static files, DNS, readiness); its `.assets` directory holds the packaged
+ *                   console;
+ * - `guided.json`   the guided steps' own record (input secret location, console host domain and
+ *                   certificates, signing keys, issue, close, finalize), public values only.
  *
  * No file here ever holds a secret value, a setup token or operator credentials.
  */
@@ -31,6 +34,7 @@ export function guidedPaths(root, name) {
     plan2: join(directory, 'plan-2.json'),
     state2: join(directory, 'state-2.json'),
     guided: join(directory, 'guided.json'),
+    console: join(directory, 'console-state.json'),
   };
 }
 

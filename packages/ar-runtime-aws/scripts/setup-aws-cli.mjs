@@ -25,6 +25,13 @@ const OPERATIONS = new Set([
   'secretsmanager/put-secret-value',
   'lambda/get-function-configuration',
   'lambda/invoke',
+  // The guided path's console host (bootstrap identity, transport `scope` required): the public
+  // hosted zone lookup, its records, CREATE-only record changes, and DNS-validated certificates.
+  'route53/list-hosted-zones-by-name',
+  'route53/list-resource-record-sets',
+  'route53/change-resource-record-sets',
+  'acm/request-certificate',
+  'acm/describe-certificate',
 ]);
 const MUTATIONS = new Set([
   'cloudformation/create-change-set',
@@ -33,6 +40,8 @@ const MUTATIONS = new Set([
   'secretsmanager/create-secret',
   'secretsmanager/put-secret-value',
   'lambda/invoke',
+  'route53/change-resource-record-sets',
+  'acm/request-certificate',
 ]);
 /**
  * The `lambda invoke` output file that keeps the response in memory: the CLI writes the function's
@@ -41,12 +50,110 @@ const MUTATIONS = new Set([
  */
 export const STDOUT_RESPONSE = '/dev/stdout';
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
+const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
+const HOSTED_ZONE_ID = /^Z[A-Z0-9]{1,32}$/u;
+/** CloudFront's fixed hosted zone id for alias records (the same in every partition Region). */
+export const CLOUDFRONT_HOSTED_ZONE_ID = 'Z2FDTNDATAQYW2';
 const exactKeys = (value, required, optional = []) =>
   Object.keys(value).every((key) => required.includes(key) || optional.includes(key)) &&
   required.every((key) => Object.hasOwn(value, key));
 
+const lowerName = (value) =>
+  typeof value === 'string' ? value.toLowerCase().replace(/\.$/u, '') : '';
+/** A validation record name ACM gives: one underscore label in front of the console host. */
+const validationName = (value, host) => {
+  const name = lowerName(value);
+  return name.endsWith(`.${host}`) && /^_[a-z0-9]{1,63}$/u.test(name.slice(0, -host.length - 1));
+};
+
+/**
+ * Route 53 and ACM: only with a transport `scope` `{ host, hostedZoneId? }` naming the console
+ * host (and, for records, the one hosted zone found for it). Record changes are CREATE only (never
+ * UPSERT or DELETE): an ACM validation CNAME under the host, or an A/AAAA alias of the host to a
+ * CloudFront distribution. Certificates: the host only, DNS validation, the environment tag.
+ */
+function validDomainInput(operation, input, region, scope) {
+  const host = scope?.host;
+  if (!HOST.test(host ?? '')) return false;
+  if (operation === 'route53/list-hosted-zones-by-name') {
+    const name = lowerName(input.DNSName);
+    return (
+      exactKeys(input, ['DNSName', 'MaxItems']) &&
+      (name === host || host.endsWith(`.${name}`)) &&
+      name.includes('.') &&
+      input.MaxItems === '2'
+    );
+  }
+  if (operation === 'acm/request-certificate') {
+    const tag = input.Tags?.[0];
+    return (
+      exactKeys(input, ['DomainName', 'ValidationMethod', 'IdempotencyToken', 'Tags']) &&
+      input.DomainName === host &&
+      input.ValidationMethod === 'DNS' &&
+      /^[A-Za-z0-9]{1,32}$/u.test(input.IdempotencyToken ?? '') &&
+      Array.isArray(input.Tags) &&
+      input.Tags.length === 1 &&
+      exactKeys(tag ?? {}, ['Key', 'Value']) &&
+      tag.Key === 'authrim:environment' &&
+      /^[a-z][a-z0-9-]{0,27}$/u.test(tag.Value ?? '')
+    );
+  }
+  if (operation === 'acm/describe-certificate')
+    return (
+      exactKeys(input, ['CertificateArn']) &&
+      new RegExp(`^arn:aws:acm:${region}:\\d{12}:certificate/[A-Za-z0-9-]{1,64}$`, 'u').test(
+        input.CertificateArn ?? ''
+      )
+    );
+  // Record reads and writes: the scope's hosted zone only.
+  if (!HOSTED_ZONE_ID.test(scope.hostedZoneId ?? '') || input.HostedZoneId !== scope.hostedZoneId)
+    return false;
+  if (operation === 'route53/list-resource-record-sets')
+    return (
+      exactKeys(input, ['HostedZoneId', 'StartRecordName', 'MaxItems']) &&
+      (lowerName(input.StartRecordName) === host || validationName(input.StartRecordName, host)) &&
+      input.MaxItems === '20'
+    );
+  const changes = input.ChangeBatch?.Changes;
+  return (
+    exactKeys(input, ['HostedZoneId', 'ChangeBatch']) &&
+    exactKeys(input.ChangeBatch ?? {}, ['Changes', 'Comment']) &&
+    typeof input.ChangeBatch.Comment === 'string' &&
+    /^[A-Za-z0-9 .,:()/_-]{1,256}$/u.test(input.ChangeBatch.Comment) &&
+    Array.isArray(changes) &&
+    changes.length >= 1 &&
+    changes.length <= 2 &&
+    changes.every((change) => {
+      const set = change?.ResourceRecordSet;
+      if (!exactKeys(change ?? {}, ['Action', 'ResourceRecordSet']) || change.Action !== 'CREATE')
+        return false;
+      if (set?.Type === 'CNAME')
+        return (
+          exactKeys(set, ['Name', 'Type', 'TTL', 'ResourceRecords']) &&
+          validationName(set.Name, host) &&
+          set.TTL === 300 &&
+          Array.isArray(set.ResourceRecords) &&
+          set.ResourceRecords.length === 1 &&
+          exactKeys(set.ResourceRecords[0] ?? {}, ['Value']) &&
+          /^_[a-z0-9]{1,63}\.(?:[a-z0-9-]{1,63}\.)*acm-validations\.aws\.?$/u.test(
+            set.ResourceRecords[0].Value ?? ''
+          )
+        );
+      return (
+        ['A', 'AAAA'].includes(set?.Type) &&
+        exactKeys(set, ['Name', 'Type', 'AliasTarget']) &&
+        lowerName(set.Name) === host &&
+        exactKeys(set.AliasTarget ?? {}, ['HostedZoneId', 'DNSName', 'EvaluateTargetHealth']) &&
+        set.AliasTarget.HostedZoneId === CLOUDFRONT_HOSTED_ZONE_ID &&
+        /^d[a-z0-9]{1,32}\.cloudfront\.net\.?$/u.test(set.AliasTarget.DNSName ?? '') &&
+        set.AliasTarget.EvaluateTargetHealth === false
+      );
+    })
+  );
+}
+
 /** Argument checks of the operations that have their own (the rest take generic JSON input). */
-function validOperationInput(operation, input, region) {
+function validOperationInput(operation, input, region, scope) {
   if (operation === 'sts/assume-role') {
     const mfa = Object.hasOwn(input, 'SerialNumber') || Object.hasOwn(input, 'TokenCode');
     return (
@@ -82,6 +189,8 @@ function validOperationInput(operation, input, region) {
       filter.Values[0] === `com.amazonaws.${region}.s3`
     );
   }
+  if (operation.startsWith('route53/') || operation.startsWith('acm/'))
+    return validDomainInput(operation, input, region, scope);
   if (operation === 'secretsmanager/create-secret')
     return (
       exactKeys(input, ['Name', 'ClientRequestToken', 'Description']) &&
@@ -233,15 +342,21 @@ function sessionCredentials(value) {
 }
 
 /**
- * Fixed operations and argv only. This transport cannot call Cloudflare, DNS or destructive CFN APIs.
+ * Fixed operations and argv only. This transport cannot call Cloudflare or destructive CFN APIs;
+ * DNS only as Route 53 CREATE changes inside the `scope` (console host, hosted zone) it was made for.
  *
  * The identity is either a named AWS CLI `profile` or, for the guided path's operator, in-memory
  * temporary `credentials` (an async function returning `sts assume-role` credentials), handed to
  * the CLI process as environment variables only, never as arguments or files.
  */
-export function createAwsSetupCli({ region, profile, credentials }, dependencies = {}) {
+export function createAwsSetupCli({ region, profile, credentials, scope }, dependencies = {}) {
   if (
     !REGION.test(region ?? '') ||
+    (scope !== undefined &&
+      (!scope ||
+        typeof scope !== 'object' ||
+        !exactKeys(scope, ['host'], ['hostedZoneId']) ||
+        !HOST.test(scope.host ?? ''))) ||
     (credentials === undefined
       ? !/^[A-Za-z0-9_+=,.@-]{1,128}$/u.test(profile ?? '')
       : typeof credentials !== 'function' || profile !== undefined)
@@ -256,7 +371,7 @@ export function createAwsSetupCli({ region, profile, credentials }, dependencies
       !OPERATIONS.has(operation) ||
       !input ||
       Array.isArray(input) ||
-      !validOperationInput(operation, input, region) ||
+      !validOperationInput(operation, input, region, scope) ||
       Object.keys(files).some((key) => !['body', 'secret', 'payload', 'response'].includes(key)) ||
       (files.body && operation !== 's3api/put-object') ||
       (files.secret &&
@@ -305,6 +420,8 @@ export function createAwsSetupCli({ region, profile, credentials }, dependencies
       '10',
       '--cli-read-timeout',
       operation === 'lambda/invoke' ? '910' : '30',
+      // One page only: the CLI would otherwise walk the whole zone.
+      ...(operation === 'route53/list-resource-record-sets' ? ['--no-paginate'] : []),
     ];
     if (files.body) args.push('--body', files.body);
     if (files.secret) args.push('--secret-string', `file://${files.secret}`);

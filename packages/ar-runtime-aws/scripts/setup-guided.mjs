@@ -3,8 +3,12 @@
  * nothing to a new environment whose first administrator has enrolled a passkey.
  *
  *   derive        --bootstrap-profile <p> [--region <r>]       read-only account facts
- *   configure     --answers <file>                             config.json + the input secret
- *   run           --name <n> [--through <stage>]               plan, apply and resume to the end
+ *   configure     --answers <file>                             config.json, the input secret, the
+ *                                                              console host's zone and certificates
+ *   domain        --name <n>                                   the console host's DNS records
+ *   domain-status --name <n>                                   certificates issued? host resolves?
+ *   run           --name <n> [--through <stage>]               plan, apply and resume to the end,
+ *                                                              the console included
  *   signing-keys  --name <n>                                   initialize-signing-keys (idempotent)
  *   issue-admin   --name <n> --email <e> [--display-name <d>] [--ttl-seconds <s>]
  *   admin-status  --name <n>                                   enrolled? pending token?
@@ -37,6 +41,7 @@ import {
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
 import { executeAwsSetup } from './setup-executor.mjs';
+import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { normalizeSetupSigningKeyStore } from './setup-signing-key-store.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
@@ -53,6 +58,23 @@ import {
   normalizeGuidedAnswers,
 } from './setup-guided-environment.mjs';
 import { createOperatorSession } from './setup-operator-session.mjs';
+import {
+  aliasRecords,
+  CERTIFICATES,
+  domainTransports,
+  hostResolvesTo,
+  manualRecords,
+  prepareGuidedDomain,
+  readCertificates,
+  validationRecords,
+} from './setup-guided-domain.mjs';
+import {
+  CONSOLE_STAGES,
+  GUIDED_STAGES,
+  consoleStateSaver,
+  readConsoleState,
+  runGuidedStages,
+} from './setup-guided-console.mjs';
 import {
   checkGuidedJobFunction,
   closeGuidedAdminSetup,
@@ -80,6 +102,8 @@ const MFA = ['mfa-serial', 'mfa-code'];
 const COMMANDS = {
   derive: ['bootstrap-profile', 'region'],
   configure: ['answers'],
+  domain: ['name'],
+  'domain-status': ['name'],
   run: ['name', 'through', ...MFA],
   'signing-keys': ['name', ...MFA],
   'issue-admin': ['name', 'email', 'display-name', 'ttl-seconds', ...MFA],
@@ -187,6 +211,98 @@ async function executePhase({ plan, planSha256, statePath, root, through, sessio
   }
 }
 
+/**
+ * The run's ordered stages: the executor's, with the console host's around them (see
+ * setup-guided-console.mjs): `domain` first, `certificates` after `manifest` (only the workload
+ * needs the regional certificate), the console stages after `complete`.
+ */
+export function guidedRunStages(config) {
+  if (config.freshEnvironment?.console === undefined) return [...EXECUTION_STAGES];
+  const split = EXECUTION_STAGES.indexOf('manifest') + 1;
+  return [
+    'domain',
+    ...EXECUTION_STAGES.slice(0, split),
+    'certificates',
+    ...EXECUTION_STAGES.slice(split),
+    ...CONSOLE_STAGES,
+  ];
+}
+
+/** Consecutive runs of executor stages and of guided stages. */
+function runSegments(stages) {
+  const segments = [];
+  for (const stage of stages) {
+    const kind = EXECUTION_STAGES.includes(stage) ? 'executor' : 'guided';
+    if (segments.at(-1)?.kind === kind) segments.at(-1).stages.push(stage);
+    else segments.push({ kind, stages: [stage] });
+  }
+  return segments;
+}
+
+/** The guided stages, polled until complete, blocked or out of time. */
+async function guidedPhase({ stages, context, dependencies }) {
+  const now = dependencies.now ?? Date.now;
+  const sleep = dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  const progress = dependencies.progress ?? (() => undefined);
+  const deadline = now() + (dependencies.timeoutMs ?? GUIDED_RUN_TIMEOUT_MS);
+  for (;;) {
+    if (now() > deadline) fail('run_timeout');
+    const result = await runGuidedStages(stages, { ...context, progress });
+    if (result.status === 'complete') return result;
+    progress({ stage: result.stage, status: 'waiting' });
+    await sleep(dependencies.pollMs ?? GUIDED_POLL_MS);
+  }
+}
+
+/** The console host's certificates, records and resolution, as the bootstrap identity. */
+async function describeDomain({ paths, config, record, dependencies, full }) {
+  const domain = record.domain;
+  if (!domain || config.freshEnvironment?.console === undefined) fail('domain_not_prepared');
+  const transports = domainTransports({
+    createAws: dependencies.createAws ?? createAwsSetupCli,
+    profile: config.identities.bootstrap.profile,
+    region: config.target.region,
+    domain,
+  });
+  await assertSetupIdentity(transports.regional, config.identities.bootstrap, config.target);
+  const certificates = await readCertificates(transports, domain);
+  const statuses = Object.fromEntries(
+    CERTIFICATES.map((which) => [which, certificates[which].status])
+  );
+  const consoleState = await readGuidedFile(paths.console);
+  const distribution = consoleState?.stages?.console?.outputs?.DistributionDomainName;
+  const zone = domain.mode === 'route53' ? { hostedZoneId: domain.hostedZoneId } : {};
+  if (full)
+    return {
+      status: domain.mode,
+      host: domain.host,
+      ...zone,
+      certificates: statuses,
+      // route53: what the tool creates in the zone; manual: what the owner must create.
+      records:
+        domain.mode === 'manual'
+          ? manualRecords(certificates, domain.host, distribution)
+          : [
+              ...validationRecords(certificates),
+              ...(distribution ? aliasRecords(domain.host, distribution) : []),
+            ],
+      ...(distribution ? { distribution } : { pending: 'distribution' }),
+    };
+  const resolves = distribution
+    ? await hostResolvesTo(domain.host, distribution, dependencies.resolver)
+    : false;
+  const issued = Object.values(statuses).every((status) => status === 'ISSUED');
+  return {
+    status: 'domain-status',
+    host: domain.host,
+    mode: domain.mode,
+    certificates: statuses,
+    distribution: distribution ?? null,
+    resolves,
+    ready: issued && resolves,
+  };
+}
+
 /** The deployment the job function currently follows: phase two once its database stage ran. */
 async function currentDeployment(paths) {
   const plan = await readGuidedFile(paths.plan);
@@ -243,7 +359,14 @@ const commands = {
         target: { accountId: derived.accountId, region: derived.region },
         name: answers.name,
       });
-      const config = guidedConfiguration(answers, derived, secret, paths.config);
+      const certificates = await prepareGuidedDomain({
+        record,
+        save: () => writeGuidedFile(paths.guided, record),
+        answers,
+        accountId: derived.accountId,
+        createAws: dependencies.createAws ?? createAwsSetupCli,
+      });
+      const config = guidedConfiguration(answers, derived, secret, certificates, paths.config);
       const existing = await readGuidedFile(paths.config);
       if (existing && !same(existing, config)) fail('config_changed');
       if (!existing) await writeGuidedFile(paths.config, config);
@@ -254,32 +377,77 @@ const commands = {
         region: derived.region,
         configSha256: digest(config),
         inputSecret: { arn: secret.arn, versionId: secret.versionId },
+        domain: {
+          host: record.domain.host,
+          mode: record.domain.mode,
+          ...(record.domain.hostedZoneId ? { hostedZoneId: record.domain.hostedZoneId } : {}),
+        },
       };
     });
   },
 
   async run({ options, root, home, dependencies }) {
     const through = options.through ?? 'complete';
-    if (!EXECUTION_STAGES.includes(through)) fail('arguments_invalid');
-    const { paths, config } = await loadEnvironment(home, options.name);
+    if (![...EXECUTION_STAGES, ...GUIDED_STAGES].includes(through)) fail('arguments_invalid');
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    const stages = guidedRunStages(config);
+    // `complete` is the end of the whole sequence (the console included).
+    if (!stages.includes(through)) fail('arguments_invalid');
+    const target = through === 'complete' ? stages.length - 1 : stages.indexOf(through);
     return withGuidedLock(paths, async () => {
       const { plan, planSha256 } = await pinnedPlan(paths.plan, config, root, dependencies);
-      const result = await executePhase({
-        plan,
-        planSha256,
-        statePath: paths.state,
-        root,
-        through,
-        session: operatorSession(plan.config, options, dependencies),
-        dependencies,
-      });
-      return {
-        status: result.status,
-        stage: result.stage,
-        name: options.name,
-        ...(result.status === 'complete' ? { origin: result.origin } : {}),
-      };
+      const session = operatorSession(plan.config, options, dependencies);
+      let consoleState;
+      let origin;
+      for (const segment of runSegments(stages)) {
+        const first = stages.indexOf(segment.stages[0]);
+        if (first > target) break;
+        const upto = segment.stages.slice(0, target - first + 1);
+        if (segment.kind === 'executor') {
+          const result = await executePhase({
+            plan,
+            planSha256,
+            statePath: paths.state,
+            root,
+            through: upto.at(-1),
+            session,
+            dependencies,
+          });
+          if (result.status === 'complete') origin = result.origin;
+          continue;
+        }
+        if (!record.domain) fail('domain_not_prepared');
+        consoleState ??= await readConsoleState(paths.console, planSha256);
+        await guidedPhase({
+          stages: upto,
+          dependencies,
+          context: {
+            plan,
+            phaseOne: (await readGuidedFile(paths.state)) ?? { stages: {} },
+            state: consoleState,
+            save: consoleStateSaver(paths.console, consoleState),
+            root,
+            directory: `${paths.console}.assets`,
+            domain: record.domain,
+            session,
+            dependencies,
+          },
+        });
+      }
+      if (target === stages.length - 1)
+        return { status: 'complete', stage: 'complete', name: options.name, origin };
+      return { status: 'inProgress', stage: through, name: options.name };
     });
+  },
+
+  async domain({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return describeDomain({ paths, config, record, dependencies, full: true });
+  },
+
+  async 'domain-status'({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return describeDomain({ paths, config, record, dependencies, full: false });
   },
 
   async 'signing-keys'({ options, home, dependencies }) {
@@ -308,6 +476,12 @@ const commands = {
     const { paths, config, record } = await loadEnvironment(home, options.name);
     return withGuidedLock(paths, async () => {
       if (record.closed || record.finalized) fail('admin_setup_closed');
+      // The setup URL must open: the console is deployed and answers on its host.
+      if (
+        config.freshEnvironment?.console !== undefined &&
+        (await readGuidedFile(paths.console))?.status !== 'complete'
+      )
+        fail('console_not_ready');
       const job = await jobContext(paths, operatorSession(config, options, dependencies));
       if (
         job.deployment.started ||
@@ -406,6 +580,16 @@ const commands = {
         session,
         dependencies,
       });
+      // The console is left alone; it only follows the workload's API custom domain, which an
+      // in-place update keeps. Should it ever differ, say so rather than leave a broken console.
+      const consoleState = await readGuidedFile(paths.console);
+      if (consoleState?.stages?.console) {
+        const updated = (await readGuidedFile(paths.state2)).stages.workload?.outputs;
+        if (
+          consoleState.stages.console.parameters?.AdminApiDomainName !== updated?.RegionalDomainName
+        )
+          fail('console_dependency_changed');
+      }
       record.finalized = { writes: phaseTwoWrites(plan2) };
       await writeGuidedFile(paths.guided, record);
       return {
@@ -421,6 +605,8 @@ const commands = {
     const { paths, config, record } = await loadEnvironment(home, options.name);
     const state = await readGuidedFile(paths.state);
     const state2 = await readGuidedFile(paths.state2);
+    const consoleState = await readGuidedFile(paths.console);
+    const withConsole = config.freshEnvironment?.console !== undefined;
     let remote;
     if (state?.status === 'complete') {
       try {
@@ -439,13 +625,23 @@ const commands = {
       steps: {
         configure: true,
         run: state?.status ?? 'absent',
+        ...(withConsole
+          ? {
+              domain: record.domain?.mode ?? 'absent',
+              console: consoleState?.status ?? 'absent',
+            }
+          : {}),
         signingKeys: record.signingKeys?.status === 'complete',
         issueAdmin: record.issueAdmin !== undefined,
         enrolled: remote?.available ? remote.enrolled : (record.enrolled ?? false),
         closed: record.closed !== undefined,
         finalized: state2?.status ?? 'absent',
       },
-      ...(state?.currentStage && state.status !== 'complete' ? { stage: state.currentStage } : {}),
+      ...(state?.currentStage && state.status !== 'complete'
+        ? { stage: state.currentStage }
+        : consoleState?.currentStage && consoleState.status !== 'complete'
+          ? { stage: consoleState.currentStage }
+          : {}),
       ...(remote ? { remote } : {}),
     };
   },

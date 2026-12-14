@@ -28,7 +28,7 @@ const config = guidedConfiguration(
     region,
     bootstrapProfile: 'bootstrap',
     consoleOrigin: 'https://console.example.test',
-    certificateArn: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
+    webAdapterLayerVersion: 25,
     caBundlePath: '/tmp/ca.pem',
   }),
   {
@@ -40,6 +40,10 @@ const config = guidedConfiguration(
   {
     arn: `arn:aws:secretsmanager:${region}:${account}:secret:fresh-test-db-input-AbCdEf`,
     versionId: '22222222-2222-4222-8222-222222222222',
+  },
+  {
+    regional: `arn:aws:acm:${region}:${account}:certificate/abc-123`,
+    global: `arn:aws:acm:us-east-1:${account}:certificate/def-456`,
   },
   '/tmp/x/config.json'
 );
