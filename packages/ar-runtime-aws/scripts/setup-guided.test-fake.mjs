@@ -1,0 +1,419 @@
+// Test-only: an in-memory AWS behind the real fixed-argv transport (createAwsSetupCli with a fake
+// child process), extending the approach of setup-new-environment.test.mjs to the guided path:
+// two identities (a bootstrap profile, an operator on environment credentials), sts assume-role,
+// the S3 prefix list, Secrets Manager create/describe, CloudFormation CREATE and UPDATE change
+// sets, the job function's environment from the database stack, and the maintenance actions.
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
+import { canonicalSetupJson, readSetupFile, setupDigest } from './setup-execution-state.mjs';
+import {
+  EXECUTION_STAGES,
+  executionTemplates,
+  normalizeExecutionConfig,
+} from './setup-execution-plan.mjs';
+
+export const ACCOUNT = '123456789012';
+export const REGION = 'ap-northeast-1';
+export const NAME = 'fresh-test';
+export const CONSOLE = 'https://console.example.test';
+export const TOKEN = `SETUP_TOKEN_${'x'.repeat(31)}`;
+export const SECRET_ACCESS_KEY = 'OperatorSecretKeyNeverOnDisk0000000000000';
+export const SESSION_TOKEN = 'OperatorSessionTokenNeverOnDisk00000000000000000000';
+export const ACCESS_KEY_ID = 'ASIAOPERATORTEST0001';
+const uuid = '11111111-1111-4111-8111-111111111111';
+const SIGNING_KEY_ARN = `arn:aws:kms:${REGION}:${ACCOUNT}:key/0123abcd-0123-4abc-8def-0123456789ab`;
+
+export function createFakeAws(root, { bootstrap = 'role' } = {}) {
+  const operatorRole = `arn:aws:iam::${ACCOUNT}:role/authrim-dr/operator/${NAME}-bootstrap-operator`;
+  const bootstrapRole = `arn:aws:iam::${ACCOUNT}:role/aws-reserved/sso.amazonaws.com/Admin`;
+  const bootstrapUser = `arn:aws:iam::${ACCOUNT}:user/admin`;
+  const world = {
+    stacks: new Map(),
+    changes: new Map(),
+    secrets: new Map(),
+    calls: [],
+    secretValues: [],
+    admin: { enrolled: false, pending: null, grant: undefined, keysRevision: 0 },
+    failOnce: undefined,
+    sourceChanged: false,
+    bootstrapPrincipalArn: bootstrap === 'role' ? bootstrapRole : bootstrapUser,
+    assumeRequests: [],
+  };
+  const role = (name) => `arn:aws:iam::${ACCOUNT}:role/authrim-dr/${name}`;
+  const secret = (name) => `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${name}-abcdef`;
+  const outputs = {
+    bootstrap: {
+      OperatorRoleArn: operatorRole,
+      FoundationCfnServiceRoleArn: role('foundation'),
+      WorkloadCfnServiceRoleArn: role('workload'),
+      RuntimePermissionsBoundaryArn: role('boundary'),
+      DbBootstrapCfnServiceRoleArn: role('job'),
+      DbBootstrapPermissionsBoundaryArn: role('job-boundary'),
+    },
+    'bootstrap-kms': { SigningKeyKmsKeyArn: SIGNING_KEY_ARN },
+    foundation: {
+      AssetsBucketName: 'fresh-assets',
+      VpcId: 'vpc-123',
+      PrivateSubnetIds: 'subnet-a,subnet-b',
+      BootstrapSecurityGroupId: 'sg-123',
+      DatabaseSecurityGroupId: 'sg-db',
+      SecretsEndpointSecurityGroupId: 'sg-secrets',
+      S3GatewayPrefixListId: 'pl-12345678',
+      HttpApiId: 'abcdefghij',
+      DatabaseEndpointAddress: `fresh.${REGION}.rds.amazonaws.com`,
+      DatabaseMasterSecretArn: secret('master'),
+    },
+    db: {
+      JobFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:job`,
+      RuntimeSecretArn: secret('runtime'),
+      InitializationId: uuid,
+    },
+    workload: {
+      LambdaFunctionArn: `arn:aws:lambda:${REGION}:${ACCOUNT}:function:idp`,
+      RegionalDomainName: `d-abc123.execute-api.${REGION}.amazonaws.com`,
+      ApiId: 'abcdefghij',
+    },
+  };
+  const lookup = (name) =>
+    [...world.stacks.values()].find((stack) => [stack.StackName, stack.StackId].includes(name));
+  const parameters = (name) =>
+    Object.fromEntries(
+      (lookup(name)?.Parameters ?? []).map((x) => [x.ParameterKey, x.ParameterValue])
+    );
+  const okay = (value) => ({ exitCode: 0, stdout: JSON.stringify(value) });
+  const missing = () => ({ exitCode: 1, stderr: 'ResourceNotFoundException does not exist' });
+  const metadata = (extra = {}) =>
+    `\n${JSON.stringify({ StatusCode: 200, ...extra, ExecutedVersion: '$LATEST' }, null, 4)}\n`;
+  const jobEnvironment = () => {
+    const p = parameters(`${NAME}-db`);
+    return {
+      AUTHRIM_AWS_DEPLOYMENT_KIND: p.DeploymentKind,
+      AUTHRIM_AWS_DB_HOST: p.DatabaseHost,
+      AUTHRIM_AWS_DB_PORT: p.DatabasePort,
+      AUTHRIM_AWS_MASTER_SECRET_ARN: p.MasterSecretArn,
+      AUTHRIM_AWS_JOB_CONFIG_SECRET_ARN: p.JobConfigSecretArn,
+      AUTHRIM_AWS_JOB_CONFIG_SECRET_VERSION_ID: p.JobConfigSecretVersionId,
+      AUTHRIM_AWS_RUNTIME_SECRET_ARN: secret('runtime'),
+      AUTHRIM_AWS_INITIALIZATION_ID: p.InitializationId,
+      AUTHRIM_AWS_DATABASE_PREFIX: p.DatabasePrefix,
+      AUTHRIM_AWS_ASSETS_BUCKET: p.AssetsBucketName,
+      AUTHRIM_AWS_BUCKET_OWNER: p.BucketOwnerAccountId,
+      AUTHRIM_AWS_ASSET_PREFIX: p.AssetPrefix,
+      NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
+      AUTHRIM_AWS_ADMIN_DATABASE: 'enabled',
+      ...(p.AdminDatabaseProfile !== 'read_only'
+        ? { AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: p.AdminDatabaseProfile }
+        : {}),
+      ...(p.ControlDatabase === 'enabled' ? { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled' } : {}),
+      ...(p.AdminAuditStore === 'enabled' ? { AUTHRIM_AWS_ADMIN_AUDIT_STORE: 'enabled' } : {}),
+      ...(p.SigningKeyKmsKeyArn
+        ? { AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN: p.SigningKeyKmsKeyArn }
+        : {}),
+    };
+  };
+  const functionError = (stage, name) => ({
+    errorType: 'Error',
+    errorMessage: `aws_database_maintenance_failed:${stage}${name ? `:${name}` : ''}`,
+    trace: [],
+  });
+  function maintenance(event) {
+    const p = parameters(`${NAME}-db`);
+    const admin = world.admin;
+    if (event.action === 'initialize') {
+      admin.grant =
+        p.AdminDatabaseProfile === 'setup' && admin.enrolled ? 'read_only' : p.AdminDatabaseProfile;
+      return {
+        status: 'initialized',
+        initializationId: p.InitializationId,
+        runtimeSecretVersionId: p.InitializationId,
+      };
+    }
+    if (event.action === 'initialize-signing-keys') {
+      const first = admin.keysRevision === 0;
+      admin.keysRevision = 1;
+      return {
+        tenantId: event.tenantId,
+        changed: first,
+        previousRevision: first ? null : 1,
+        revision: 1,
+        created: first
+          ? ['rsa', 'oidcEs256', 'oidcPs256', 'requestObjectEnc'].map((purpose, index) => ({
+              purpose,
+              kid: `key-${index}`,
+            }))
+          : [],
+      };
+    }
+    if (event.action === 'issue-admin-setup') {
+      if (p.AdminDatabaseProfile !== 'setup')
+        return { error: functionError('issue-admin-setup', 'aws_admin_setup_profile_not_setup') };
+      if (admin.enrolled)
+        return { error: functionError('issue-admin-setup', 'aws_admin_setup_closed') };
+      admin.pending = { expiresAt: Date.now() + 3_600_000 };
+      return {
+        status: 'admin-setup-issued',
+        adminUserId: 'admin-1',
+        email: event.email.toLowerCase(),
+        createdAdminUser: true,
+        token: TOKEN,
+        expiresAt: admin.pending.expiresAt,
+      };
+    }
+    if (event.action === 'admin-setup-status')
+      return {
+        status: 'admin-setup-status',
+        enrolled: admin.enrolled,
+        pendingToken: admin.pending !== null,
+        pendingExpiresAt: admin.pending?.expiresAt ?? null,
+      };
+    if (event.action === 'close-admin-setup') {
+      if (!admin.enrolled)
+        return { error: functionError('close-admin-setup', 'aws_admin_setup_not_enrolled') };
+      admin.grant = 'read_only';
+      const revokedTokens = admin.pending ? 1 : 0;
+      admin.pending = null;
+      return { status: 'admin-setup-closed', runtimeProfile: 'read_only', revokedTokens };
+    }
+    throw new Error(`unexpected maintenance action ${event.action}`);
+  }
+  const runProcess = async (_binary, args, options) => {
+    const [service, action] = args;
+    if (service === 'configure') return { exitCode: 0, stdout: `${REGION}\n` };
+    const operation = `${service}/${action}`;
+    const input =
+      operation === 'lambda/invoke'
+        ? { FunctionName: args[args.indexOf('--function-name') + 1] }
+        : JSON.parse(args[args.indexOf('--cli-input-json') + 1]);
+    const profile = args.includes('--profile') ? args[args.indexOf('--profile') + 1] : undefined;
+    const env = options.env;
+    const asOperator = profile === undefined;
+    world.calls.push({
+      service,
+      action,
+      args,
+      input,
+      profile,
+      credentials: asOperator
+        ? {
+            AWS_ACCESS_KEY_ID: env.AWS_ACCESS_KEY_ID,
+            AWS_SECRET_ACCESS_KEY: env.AWS_SECRET_ACCESS_KEY,
+            AWS_SESSION_TOKEN: env.AWS_SESSION_TOKEN,
+            AWS_PROFILE: env.AWS_PROFILE,
+          }
+        : undefined,
+    });
+    if (world.failOnce?.(world.calls.at(-1))) {
+      world.failOnce = undefined;
+      return { exitCode: 255, stderr: 'AccessDenied: injected interruption' };
+    }
+    if (asOperator && env.AWS_SESSION_TOKEN !== SESSION_TOKEN)
+      return { exitCode: 255, stderr: 'InvalidClientTokenId' };
+    if (operation === 'sts/get-caller-identity')
+      return okay(
+        asOperator
+          ? {
+              Account: ACCOUNT,
+              Arn: `arn:aws:sts::${ACCOUNT}:assumed-role/${NAME}-bootstrap-operator/session`,
+              UserId: 'AROAOPERATOR:session',
+            }
+          : bootstrap === 'role'
+            ? {
+                Account: ACCOUNT,
+                Arn: `arn:aws:sts::${ACCOUNT}:assumed-role/Admin/me@example.test`,
+                UserId: 'AROABOOTSTRAP:me@example.test',
+              }
+            : { Account: ACCOUNT, Arn: bootstrapUser, UserId: 'AIDABOOTSTRAP' }
+      );
+    if (operation === 'iam/get-role')
+      return okay({
+        Role:
+          input.RoleName === 'Admin'
+            ? { Arn: bootstrapRole, RoleId: 'AROABOOTSTRAP' }
+            : { Arn: operatorRole, RoleId: 'AROAOPERATOR' },
+      });
+    if (operation === 'sts/assume-role') {
+      world.assumeRequests.push(input);
+      if (bootstrap === 'user' && (!input.SerialNumber || input.TokenCode !== '908172'))
+        return { exitCode: 254, stderr: 'AccessDenied: MultiFactorAuthentication failed' };
+      return okay({
+        Credentials: {
+          AccessKeyId: ACCESS_KEY_ID,
+          SecretAccessKey: SECRET_ACCESS_KEY,
+          SessionToken: SESSION_TOKEN,
+          Expiration: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        AssumedRoleUser: {
+          Arn: `arn:aws:sts::${ACCOUNT}:assumed-role/${NAME}-bootstrap-operator/${input.RoleSessionName}`,
+          AssumedRoleId: `AROAOPERATOR:${input.RoleSessionName}`,
+        },
+      });
+    }
+    if (operation === 'ec2/describe-managed-prefix-lists')
+      return okay({
+        PrefixLists: [{ PrefixListId: 'pl-12345678', PrefixListName: input.Filters[0].Values[0] }],
+      });
+    if (operation === 'secretsmanager/create-secret') {
+      const path = args[args.indexOf('--secret-string') + 1].slice('file://'.length);
+      const value = JSON.parse(await readFile(path, 'utf8'));
+      world.secretValues.push(value);
+      if (world.secrets.has(input.Name))
+        return { exitCode: 254, stderr: 'ResourceExistsException: exists' };
+      const arn = `arn:aws:secretsmanager:${REGION}:${ACCOUNT}:secret:${input.Name}-AbCdEf`;
+      world.secrets.set(input.Name, {
+        ARN: arn,
+        Name: input.Name,
+        version: input.ClientRequestToken,
+      });
+      return okay({ ARN: arn, Name: input.Name, VersionId: input.ClientRequestToken });
+    }
+    if (operation === 'secretsmanager/describe-secret') {
+      const found = [...world.secrets.values()].find((item) =>
+        [item.ARN, item.Name].includes(input.SecretId)
+      );
+      return found
+        ? okay({
+            ARN: found.ARN,
+            Name: found.Name,
+            VersionIdsToStages: { [found.version]: ['AWSCURRENT'] },
+          })
+        : missing();
+    }
+    if (action === 'describe-stacks') {
+      const stack = lookup(input.StackName);
+      return stack ? okay({ Stacks: [stack] }) : missing();
+    }
+    if (action === 'describe-change-set') {
+      const change =
+        world.changes.get(input.ChangeSetName) ??
+        [...world.changes.values()].find((x) => x.ChangeSetId === input.ChangeSetName);
+      return change ? okay(change) : missing();
+    }
+    if (action === 'create-change-set') {
+      const name = lookup(input.StackName)?.StackName ?? input.StackName;
+      const stack = lookup(name) ?? {
+        StackName: name,
+        StackId: `arn:aws:cloudformation:${REGION}:${ACCOUNT}:stack/${name}/${uuid}`,
+        StackStatus: 'REVIEW_IN_PROGRESS',
+      };
+      world.stacks.set(name, stack);
+      const change = {
+        ...input,
+        StackId: stack.StackId,
+        ChangeSetId: `change-${world.changes.size}`,
+        Status: 'CREATE_COMPLETE',
+        ExecutionStatus: 'AVAILABLE',
+        Changes: [],
+        kind: name === NAME ? 'foundation' : name.replace(`${NAME}-`, ''),
+      };
+      world.changes.set(input.ChangeSetName, change);
+      return okay({ Id: change.ChangeSetId, StackId: stack.StackId });
+    }
+    if (action === 'get-template')
+      return okay({
+        TemplateBody: input.ChangeSetName
+          ? [...world.changes.values()].find((x) => x.ChangeSetId === input.ChangeSetName)
+              .TemplateBody
+          : lookup(input.StackName).TemplateBody,
+      });
+    if (action === 'execute-change-set') {
+      const change = [...world.changes.values()].find((x) => x.ChangeSetId === input.ChangeSetName);
+      change.ExecutionStatus = 'EXECUTE_COMPLETE';
+      Object.assign(lookup(input.StackName), {
+        StackStatus: change.ChangeSetType === 'CREATE' ? 'CREATE_COMPLETE' : 'UPDATE_COMPLETE',
+        Parameters: change.Parameters,
+        RoleARN: change.RoleARN,
+        TemplateBody: change.TemplateBody,
+        Outputs: Object.entries(outputs[change.kind]).map(([OutputKey, OutputValue]) => ({
+          OutputKey,
+          OutputValue,
+        })),
+      });
+      return okay({});
+    }
+    if (action === 'get-bucket-versioning') return okay({ Status: 'Enabled' });
+    if (action === 'validate-template') return okay({});
+    if (action === 'put-object')
+      return okay({
+        VersionId: `version-${world.calls.length}`,
+        ChecksumSHA256: input.ChecksumSHA256,
+      });
+    if (action === 'get-function-configuration') {
+      const name = input.FunctionName.split(':').at(-1);
+      const key =
+        name === 'job'
+          ? parameters(`${NAME}-db`).ArtifactKey
+          : parameters(`${NAME}-workload`).ArtifactKey;
+      return okay({
+        FunctionArn: input.FunctionName,
+        State: 'Active',
+        LastUpdateStatus: 'Successful',
+        CodeSha256: Buffer.from(key.split('/')[1], 'hex').toString('base64'),
+        Environment: { Variables: name === 'job' ? jobEnvironment() : {} },
+      });
+    }
+    if (operation === 'lambda/invoke') {
+      const payloadPath = args[args.indexOf('--payload') + 1].slice('fileb://'.length);
+      const event = JSON.parse(await readFile(payloadPath, 'utf8'));
+      const result = maintenance(event);
+      const response = args.at(-1);
+      if (response === '/dev/stdout')
+        return result.error
+          ? {
+              exitCode: 0,
+              stdout: `${JSON.stringify(result.error)}${metadata({ FunctionError: 'Unhandled' })}`,
+            }
+          : { exitCode: 0, stdout: `${JSON.stringify(result)}${metadata()}` };
+      await writeFile(response, JSON.stringify(result.error ?? result));
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify(
+          result.error ? { StatusCode: 200, FunctionError: 'Unhandled' } : { StatusCode: 200 }
+        ),
+      };
+    }
+    throw new Error(`unexpected ${operation}`);
+  };
+
+  async function createPlan(config) {
+    const normalized = normalizeExecutionConfig(config);
+    const templates = {};
+    for (const [id, file] of Object.entries(executionTemplates(normalized))) {
+      const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', file), {
+        maxBytes: 51_200,
+      });
+      templates[id] = { file, sha256: setupDigest(bytes), bytes: bytes.length };
+    }
+    return {
+      formatVersion: 2,
+      config: normalized,
+      templates,
+      sourceSha256: (world.sourceChanged ? 'b' : 'a').repeat(64),
+      stages: EXECUTION_STAGES,
+    };
+  }
+  async function verifyPlan(plan, planSha256) {
+    if (setupDigest(canonicalSetupJson(plan)) !== planSha256)
+      throw new AwsSetupError('aws_setup_plan_digest_mismatch');
+    if (canonicalSetupJson(await createPlan(plan.config)) !== canonicalSetupJson(plan))
+      throw new AwsSetupError('aws_setup_plan_inputs_changed');
+  }
+  const dependencies = (home, progress = []) => ({
+    createAws: (target) => createAwsSetupCli(target, { runProcess }),
+    runProcess,
+    createPlan,
+    verifyPlan,
+    prepare: async () => {
+      const artifacts = {};
+      for (const name of ['job', 'idp']) {
+        const path = join(home, `${name}.zip`);
+        await writeFile(path, name);
+        artifacts[name] = { path, sha256: setupDigest(name), size: name.length };
+      }
+      return { artifacts };
+    },
+    sleep: async () => undefined,
+    progress: (event) => progress.push(event),
+  });
+  return { world, runProcess, parameters, lookup, dependencies, createPlan };
+}

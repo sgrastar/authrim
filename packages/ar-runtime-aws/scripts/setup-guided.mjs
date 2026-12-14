@@ -1,0 +1,478 @@
+/**
+ * The guided AWS setup: non-interactive, JSON-in/JSON-out steps that a front end sequences, from
+ * nothing to a new environment whose first administrator has enrolled a passkey.
+ *
+ *   derive        --bootstrap-profile <p> [--region <r>]       read-only account facts
+ *   configure     --answers <file>                             config.json + the input secret
+ *   run           --name <n> [--through <stage>]               plan, apply and resume to the end
+ *   signing-keys  --name <n>                                   initialize-signing-keys (idempotent)
+ *   issue-admin   --name <n> --email <e> [--display-name <d>] [--ttl-seconds <s>]
+ *   admin-status  --name <n>                                   enrolled? pending token?
+ *   close-admin   --name <n>                                   close-admin-setup
+ *   finalize      --name <n> [--writes administration|settings|none]   phase two
+ *   status        --name <n>                                   where the environment is
+ *
+ * Commands that act as the operator also take `--mfa-serial <arn> --mfa-code <123456>` when the
+ * bootstrap principal is an IAM user (the operator role's trust requires MFA); the code is used
+ * once and never stored.
+ *
+ * Every command prints exactly one JSON line on stdout; a refusal is `{ status: 'blocked', code }`
+ * with exit status 2. `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
+ * The setup token appears only in `issue-admin`'s stdout line; operator credentials appear nowhere.
+ * Files live in the fixed layout of setup-guided-layout.mjs; digests are carried internally and
+ * every apply/resume still re-derives the plan (verifyExecutionPlan).
+ */
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
+import {
+  canonicalSetupJson,
+  lockSetupState,
+  readSetupJson,
+  setupDigest,
+} from './setup-execution-state.mjs';
+import {
+  createExecutionPlan,
+  EXECUTION_STAGES,
+  normalizeExecutionConfig,
+} from './setup-execution-plan.mjs';
+import { executeAwsSetup } from './setup-executor.mjs';
+import { normalizeSetupSigningKeyStore } from './setup-signing-key-store.mjs';
+import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import {
+  guidedPaths,
+  prepareGuidedDirectory,
+  readGuidedFile,
+  readGuidedRecord,
+  writeGuidedFile,
+} from './setup-guided-layout.mjs';
+import {
+  deriveGuidedTarget,
+  ensureGuidedInputSecret,
+  guidedConfiguration,
+  normalizeGuidedAnswers,
+} from './setup-guided-environment.mjs';
+import { createOperatorSession } from './setup-operator-session.mjs';
+import {
+  checkGuidedJobFunction,
+  closeGuidedAdminSetup,
+  guidedAdminSetupStatus,
+  initializeGuidedSigningKeys,
+  issueGuidedAdminSetup,
+} from './setup-guided-maintenance.mjs';
+import {
+  assertPhaseTwoPlan,
+  FINALIZE_WRITES,
+  phaseTwoConfig,
+  phaseTwoState,
+  phaseTwoWrites,
+} from './setup-guided-phase-two.mjs';
+
+const fail = (code) => {
+  throw new AwsSetupError(`aws_setup_guided_${code}`);
+};
+const same = (left, right) => canonicalSetupJson(left) === canonicalSetupJson(right);
+const digest = (value) => setupDigest(canonicalSetupJson(value));
+/** A run never loops forever: two hours of observations at most, then a named refusal. */
+export const GUIDED_RUN_TIMEOUT_MS = 2 * 60 * 60_000;
+const GUIDED_POLL_MS = 15_000;
+const MFA = ['mfa-serial', 'mfa-code'];
+const COMMANDS = {
+  derive: ['bootstrap-profile', 'region'],
+  configure: ['answers'],
+  run: ['name', 'through', ...MFA],
+  'signing-keys': ['name', ...MFA],
+  'issue-admin': ['name', 'email', 'display-name', 'ttl-seconds', ...MFA],
+  'admin-status': ['name', ...MFA],
+  'close-admin': ['name', ...MFA],
+  finalize: ['name', 'writes', ...MFA],
+  status: ['name', ...MFA],
+};
+
+function parseArguments(args) {
+  const [command, ...rest] = args;
+  const allowed = COMMANDS[command];
+  if (!allowed || rest.length % 2) fail('arguments_invalid');
+  const options = {};
+  for (let index = 0; index < rest.length; index += 2) {
+    const key = rest[index]?.slice(2);
+    if (
+      !rest[index]?.startsWith('--') ||
+      !allowed.includes(key) ||
+      options[key] !== undefined ||
+      !rest[index + 1]
+    )
+      fail('arguments_invalid');
+    options[key] = rest[index + 1];
+  }
+  if (allowed.includes('name') && !options.name) fail('arguments_invalid');
+  if ((options['mfa-serial'] === undefined) !== (options['mfa-code'] === undefined))
+    fail('arguments_invalid');
+  return { command, options };
+}
+
+/** The environment as written by configure; the config is required for every later step. */
+async function loadEnvironment(home, name) {
+  const paths = guidedPaths(home, name);
+  const config = await readGuidedFile(paths.config);
+  if (!config) fail('not_configured');
+  return { paths, config: normalizeExecutionConfig(config), record: await readGuidedRecord(paths) };
+}
+
+async function withGuidedLock(paths, run) {
+  await prepareGuidedDirectory(paths);
+  const unlock = await lockSetupState(paths.guided);
+  try {
+    return await run();
+  } finally {
+    await unlock();
+  }
+}
+
+function operatorSession(config, options, dependencies) {
+  return createOperatorSession({
+    config,
+    ...(options['mfa-serial']
+      ? { mfa: { serialNumber: options['mfa-serial'], tokenCode: options['mfa-code'] } }
+      : {}),
+    ...(dependencies.createAws ? { createAws: dependencies.createAws } : {}),
+    ...(dependencies.now ? { now: dependencies.now } : {}),
+  });
+}
+
+/** A plan file, written once; a later call refuses a config that no longer matches it. */
+async function pinnedPlan(path, config, root, dependencies) {
+  let plan = await readGuidedFile(path);
+  if (plan) {
+    if (!same(plan.config, normalizeExecutionConfig(config))) fail('inputs_changed');
+  } else {
+    plan = await (dependencies.createPlan ?? createExecutionPlan)(config, root);
+    await writeGuidedFile(path, plan);
+  }
+  return { plan, planSha256: digest(plan) };
+}
+
+/** Apply, then resume until complete (or `through`), blocked or out of time. Resumable. */
+async function executePhase({ plan, planSha256, statePath, root, through, session, dependencies }) {
+  const now = dependencies.now ?? Date.now;
+  const sleep = dependencies.sleep ?? ((ms) => new Promise((done) => setTimeout(done, ms)));
+  const progress = dependencies.progress ?? (() => undefined);
+  const deadline = now() + (dependencies.timeoutMs ?? GUIDED_RUN_TIMEOUT_MS);
+  const throughStages = EXECUTION_STAGES.slice(0, EXECUTION_STAGES.indexOf(through) + 1);
+  for (;;) {
+    if (now() > deadline) fail('run_timeout');
+    const exists = (await readGuidedFile(statePath)) !== undefined;
+    const result = await executeAwsSetup(
+      { mode: exists ? 'resume' : 'apply', plan, planSha256, statePath, root, through },
+      {
+        verifyPlan: dependencies.verifyPlan,
+        createAws: dependencies.createAws,
+        prepare: dependencies.prepare,
+        progress: ({ stage, status }) => progress({ stage, status }),
+        assumedOperator: () => session.operator(),
+      }
+    );
+    if (result.status === 'complete') {
+      progress({ stage: 'complete', status: 'complete' });
+      return result;
+    }
+    const state = await readGuidedFile(statePath);
+    if (
+      through !== 'complete' &&
+      throughStages.every((stage) => state.stages[stage]?.status === 'complete')
+    )
+      return { status: 'inProgress', stage: through, operationId: result.operationId };
+    progress({ stage: result.stage, status: 'waiting' });
+    await sleep(dependencies.pollMs ?? GUIDED_POLL_MS);
+  }
+}
+
+/** The deployment the job function currently follows: phase two once its database stage ran. */
+async function currentDeployment(paths) {
+  const plan = await readGuidedFile(paths.plan);
+  const state = await readGuidedFile(paths.state);
+  if (!plan || state?.status !== 'complete' || state.planSha256 !== digest(plan))
+    fail('run_incomplete');
+  const plan2 = await readGuidedFile(paths.plan2);
+  const state2 = await readGuidedFile(paths.state2);
+  if (plan2 && state2?.stages?.database?.status === 'complete') {
+    if (state2.planSha256 !== digest(plan2)) fail('finalize_state_invalid');
+    return { phase: 2, plan: plan2, state: state2, statePath: paths.state2, started: true };
+  }
+  return { phase: 1, plan, state, statePath: paths.state, started: state2 !== undefined };
+}
+
+async function jobContext(paths, session) {
+  const deployment = await currentDeployment(paths);
+  const aws = await session.operator();
+  const functionArn = await checkGuidedJobFunction(aws, deployment.plan.config, deployment.state);
+  return { deployment, aws, functionArn, directory: `${deployment.statePath}.assets` };
+}
+
+const commands = {
+  async derive({ options, dependencies }) {
+    if (!options['bootstrap-profile']) fail('arguments_invalid');
+    return deriveGuidedTarget(
+      { bootstrapProfile: options['bootstrap-profile'], region: options.region },
+      dependencies
+    );
+  },
+
+  async configure({ options, home, dependencies }) {
+    if (!options.answers) fail('arguments_invalid');
+    const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
+    const paths = guidedPaths(home, answers.name);
+    return withGuidedLock(paths, async () => {
+      const saved = await readGuidedFile(paths.answers);
+      if (saved && !same(saved, answers)) fail('answers_changed');
+      if (!saved) await writeGuidedFile(paths.answers, answers);
+      const derived = await deriveGuidedTarget(
+        { bootstrapProfile: answers.bootstrapProfile, region: answers.region },
+        dependencies
+      );
+      const record = await readGuidedRecord(paths);
+      const bootstrap = (dependencies.createAws ?? createAwsSetupCli)({
+        region: answers.region,
+        profile: answers.bootstrapProfile,
+      });
+      const secret = await ensureGuidedInputSecret({
+        aws: bootstrap,
+        record,
+        save: () => writeGuidedFile(paths.guided, record),
+        directory: paths.directory,
+        target: { accountId: derived.accountId, region: derived.region },
+        name: answers.name,
+      });
+      const config = guidedConfiguration(answers, derived, secret, paths.config);
+      const existing = await readGuidedFile(paths.config);
+      if (existing && !same(existing, config)) fail('config_changed');
+      if (!existing) await writeGuidedFile(paths.config, config);
+      return {
+        status: 'configured',
+        name: answers.name,
+        accountId: derived.accountId,
+        region: derived.region,
+        configSha256: digest(config),
+        inputSecret: { arn: secret.arn, versionId: secret.versionId },
+      };
+    });
+  },
+
+  async run({ options, root, home, dependencies }) {
+    const through = options.through ?? 'complete';
+    if (!EXECUTION_STAGES.includes(through)) fail('arguments_invalid');
+    const { paths, config } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, async () => {
+      const { plan, planSha256 } = await pinnedPlan(paths.plan, config, root, dependencies);
+      const result = await executePhase({
+        plan,
+        planSha256,
+        statePath: paths.state,
+        root,
+        through,
+        session: operatorSession(plan.config, options, dependencies),
+        dependencies,
+      });
+      return {
+        status: result.status,
+        stage: result.stage,
+        name: options.name,
+        ...(result.status === 'complete' ? { origin: result.origin } : {}),
+      };
+    });
+  },
+
+  async 'signing-keys'({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    if (normalizeSetupSigningKeyStore(config) === undefined) return { status: 'skipped' };
+    return withGuidedLock(paths, async () => {
+      const job = await jobContext(paths, operatorSession(config, options, dependencies));
+      const receipt = await initializeGuidedSigningKeys(job);
+      record.signingKeys = { status: 'complete', revision: receipt.revision };
+      await writeGuidedFile(paths.guided, record);
+      return {
+        status: 'signing-keys-initialized',
+        changed: receipt.changed,
+        revision: receipt.revision,
+        created: receipt.created,
+      };
+    });
+  },
+
+  async 'issue-admin'({ options, home, dependencies }) {
+    const email = options.email;
+    if (typeof email !== 'string' || email.length > 254 || !email.includes('@'))
+      fail('arguments_invalid');
+    const ttl = options['ttl-seconds'];
+    if (ttl !== undefined && !/^\d{1,6}$/u.test(ttl)) fail('arguments_invalid');
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, async () => {
+      if (record.closed || record.finalized) fail('admin_setup_closed');
+      const job = await jobContext(paths, operatorSession(config, options, dependencies));
+      if (
+        job.deployment.started ||
+        normalizeSetupAdminApi(job.deployment.plan.config).profile !== 'm0_setup'
+      )
+        fail('admin_setup_closed');
+      const issued = await issueGuidedAdminSetup({
+        ...job,
+        input: {
+          email,
+          ...(options['display-name'] === undefined
+            ? {}
+            : { displayName: options['display-name'] }),
+          ...(ttl === undefined ? {} : { ttlSeconds: Number(ttl) }),
+        },
+        ...(dependencies.now ? { now: dependencies.now } : {}),
+      });
+      // Public values only: never the token.
+      record.issueAdmin = { adminUserId: issued.adminUserId, expiresAt: issued.expiresAt };
+      await writeGuidedFile(paths.guided, record);
+      const origin = normalizeSetupAdminApi(config).origin;
+      return {
+        status: 'issued',
+        adminUserId: issued.adminUserId,
+        email: issued.email,
+        expiresAt: issued.expiresAt,
+        setupUrl: `${origin}/setup/complete?token=${encodeURIComponent(issued.token)}`,
+      };
+    });
+  },
+
+  async 'admin-status'({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, async () => {
+      const job = await jobContext(paths, operatorSession(config, options, dependencies));
+      const result = await guidedAdminSetupStatus(job);
+      if (result.enrolled && !record.enrolled) {
+        record.enrolled = true;
+        await writeGuidedFile(paths.guided, record);
+      }
+      return { status: 'admin-status', ...result };
+    });
+  },
+
+  async 'close-admin'({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, async () => {
+      const job = await jobContext(paths, operatorSession(config, options, dependencies));
+      // After phase two started, close-admin-setup would re-apply read_only over the write grant.
+      if (job.deployment.started) fail('finalize_started');
+      const result = await closeGuidedAdminSetup(job);
+      record.enrolled = true;
+      record.closed = { revokedTokens: result.revokedTokens };
+      await writeGuidedFile(paths.guided, record);
+      return { status: 'closed', revokedTokens: result.revokedTokens };
+    });
+  },
+
+  async finalize({ options, root, home, dependencies }) {
+    const writes = options.writes ?? 'administration';
+    if (!FINALIZE_WRITES.includes(writes)) fail('arguments_invalid');
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    return withGuidedLock(paths, async () => {
+      if (!record.closed) fail('finalize_requires_close');
+      const session = operatorSession(config, options, dependencies);
+      // Before phase two starts the job must agree: enrolled, no token pending (close-admin-setup
+      // revoked them). Once state-2 exists the job's environment is phase two's while the update
+      // runs, so a resumed finalize goes straight on (the check passed when state-2 was written).
+      if (!(await readGuidedFile(paths.state2))) {
+        const remote = await guidedAdminSetupStatus(await jobContext(paths, session));
+        if (!remote.enrolled || remote.pendingToken) fail('finalize_requires_close');
+      }
+      const plan = await readGuidedFile(paths.plan);
+      const state = await readGuidedFile(paths.state);
+      const planSha256 = digest(plan);
+      const config2 = phaseTwoConfig(plan.config, writes);
+      let plan2 = await readGuidedFile(paths.plan2);
+      if (plan2 && !same(plan2.config, config2)) fail('finalize_inputs_changed');
+      if (!plan2) {
+        plan2 = await (dependencies.createPlan ?? createExecutionPlan)(config2, root);
+        assertPhaseTwoPlan(plan, plan2);
+        await writeGuidedFile(paths.plan2, plan2);
+      } else assertPhaseTwoPlan(plan, plan2);
+      const plan2Sha256 = digest(plan2);
+      if (!(await readGuidedFile(paths.state2)))
+        await writeGuidedFile(
+          paths.state2,
+          phaseTwoState({ plan, planSha256, state, plan2Sha256 })
+        );
+      const result = await executePhase({
+        plan: plan2,
+        planSha256: plan2Sha256,
+        statePath: paths.state2,
+        root,
+        through: 'complete',
+        session,
+        dependencies,
+      });
+      record.finalized = { writes: phaseTwoWrites(plan2) };
+      await writeGuidedFile(paths.guided, record);
+      return {
+        status: 'finalized',
+        writes,
+        adminApi: normalizeSetupAdminApi(plan2.config),
+        origin: result.origin,
+      };
+    });
+  },
+
+  async status({ options, home, dependencies }) {
+    const { paths, config, record } = await loadEnvironment(home, options.name);
+    const state = await readGuidedFile(paths.state);
+    const state2 = await readGuidedFile(paths.state2);
+    let remote;
+    if (state?.status === 'complete') {
+      try {
+        const job = await jobContext(paths, operatorSession(config, options, dependencies));
+        remote = { available: true, ...(await guidedAdminSetupStatus(job)) };
+      } catch (error) {
+        remote = {
+          available: false,
+          code: error instanceof AwsSetupError ? error.code : 'aws_setup_execution_failed',
+        };
+      }
+    }
+    return {
+      status: 'status',
+      name: options.name,
+      steps: {
+        configure: true,
+        run: state?.status ?? 'absent',
+        signingKeys: record.signingKeys?.status === 'complete',
+        issueAdmin: record.issueAdmin !== undefined,
+        enrolled: remote?.available ? remote.enrolled : (record.enrolled ?? false),
+        closed: record.closed !== undefined,
+        finalized: state2?.status ?? 'absent',
+      },
+      ...(state?.currentStage && state.status !== 'complete' ? { stage: state.currentStage } : {}),
+      ...(remote ? { remote } : {}),
+    };
+  },
+};
+
+/** `home` holds `.authrim/` (the repository root by default); `root` is the source root. */
+export async function runGuidedCommand(
+  args,
+  { root = process.cwd(), home = root, dependencies = {} } = {}
+) {
+  const { command, options } = parseArguments(args);
+  return commands[command]({ options, root: resolve(root), home: resolve(home), dependencies });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  runGuidedCommand(process.argv.slice(2), {
+    dependencies: {
+      progress: (event) => process.stderr.write(`${JSON.stringify(event)}\n`),
+    },
+  })
+    .then((result) => {
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+    })
+    .catch((error) => {
+      process.stdout.write(
+        `${JSON.stringify({ status: 'blocked', code: error instanceof AwsSetupError ? error.code : 'aws_setup_execution_failed' })}\n`
+      );
+      process.exitCode = 2;
+    });
+}

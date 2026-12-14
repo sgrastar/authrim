@@ -11,6 +11,7 @@ import { beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
   ADMIN_SETUP_TTL_SECONDS,
+  adminSetupStatus,
   closeAdminSetup,
   issueAdminSetup,
   parseIssueAdminSetupInput,
@@ -402,6 +403,82 @@ describe('closeAdminSetup', () => {
   it('refuses an invalid runtime role name before any query', async () => {
     await expect(closeAdminSetup(client(), 'Bad-Role')).rejects.toThrow(
       'aws_database_initialization_invalid'
+    );
+  });
+});
+
+describe('adminSetupStatus', () => {
+  const token = (id: string, user: string, status: string, expiresAt: number) =>
+    db
+      .prepare(
+        `INSERT INTO admin_setup_tokens (id, tenant_id, admin_user_id, status, expires_at, created_at)
+         VALUES (?, 'default', ?, ?, ?, 1)`
+      )
+      .run(id, user, status, expiresAt);
+
+  it('reports nothing pending on an empty Admin database', async () => {
+    expect(await adminSetupStatus(client(), { now: () => NOW })).toStrictEqual({
+      status: 'admin-setup-status',
+      enrolled: false,
+      pendingToken: false,
+      pendingExpiresAt: null,
+    });
+  });
+
+  it('reports the latest unexpired pending token, ignoring expired, used and revoked ones', async () => {
+    addUser('u1', 'admin@example.com');
+    assignSuperAdmin('u1');
+    token('t1', 'u1', 'pending', NOW - 1);
+    token('t2', 'u1', 'pending', NOW + 1000);
+    token('t3', 'u1', 'pending', NOW + 5000);
+    token('t4', 'u1', 'used', NOW + 9000);
+    token('t5', 'u1', 'revoked', NOW + 9000);
+    const before = snapshot();
+    const result = await adminSetupStatus(client(), { now: () => NOW });
+    expect(result).toStrictEqual({
+      status: 'admin-setup-status',
+      enrolled: false,
+      pendingToken: true,
+      pendingExpiresAt: NOW + 5000,
+    });
+    // Read-only, and no token id, email or user id in the result.
+    expect(snapshot()).toEqual(before);
+    expect(granted).toEqual([]);
+    expect(JSON.stringify(result)).not.toMatch(/t3|admin@example\.com|u1/u);
+  });
+
+  it('reports enrolment by the closed predicate, and a token still pending until close', async () => {
+    addUser('u1', 'admin@example.com');
+    assignSuperAdmin('u1');
+    addPasskey('u1');
+    token('t1', 'u1', 'pending', NOW + 1000);
+    expect(await adminSetupStatus(client(), { now: () => NOW })).toMatchObject({
+      enrolled: true,
+      pendingToken: true,
+    });
+    await closeAdminSetup(client(), 'p_admin_runtime', { now: () => NOW });
+    expect(await adminSetupStatus(client(), { now: () => NOW })).toStrictEqual({
+      status: 'admin-setup-status',
+      enrolled: true,
+      pendingToken: false,
+      pendingExpiresAt: null,
+    });
+  });
+
+  it('reads a BIGINT expiry returned as a string, and refuses a malformed one', async () => {
+    const stub = (value: unknown): MaintenanceSqlClient => ({
+      connect: async () => undefined,
+      end: async () => undefined,
+      query: (async (sql: string) =>
+        sql.includes('admin_setup_tokens')
+          ? { rows: [{ expires_at: value }], rowCount: 1 }
+          : { rows: [], rowCount: 0 }) as MaintenanceSqlClient['query'],
+    });
+    await expect(
+      adminSetupStatus(stub(String(NOW + 7)), { now: () => NOW })
+    ).resolves.toMatchObject({ pendingExpiresAt: NOW + 7 });
+    await expect(adminSetupStatus(stub('soon'), { now: () => NOW })).rejects.toThrow(
+      'aws_maintenance_configuration_invalid'
     );
   });
 });

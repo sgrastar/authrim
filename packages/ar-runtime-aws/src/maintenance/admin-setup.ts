@@ -8,6 +8,8 @@
  * assignment with no expiry, and a pending setup token created by `initial_setup`. The token is
  * then redeemed on the admin host (`m0_setup` routes) while the runtime role has the `setup`
  * grant. `close-admin-setup` withdraws that grant again and revokes any token still pending.
+ * `admin-setup-status` only reads: whether the first administrator has enrolled and whether an
+ * unexpired token is pending.
  *
  * Refusals are named errors (`aws_admin_setup_*`); the handler passes only the name on.
  */
@@ -42,6 +44,17 @@ export interface IssueAdminSetupResult {
   /** The setup token. Returned here only: never logged or stored anywhere else by this action. */
   token: string;
   expiresAt: number;
+}
+
+/** Read-only: no token, no email, no user id. */
+export interface AdminSetupStatusResult {
+  status: 'admin-setup-status';
+  /** The closed predicate (adminSetupClosedSql): the first administrator has enrolled. */
+  enrolled: boolean;
+  /** Whether an unexpired pending setup token exists (any user). */
+  pendingToken: boolean;
+  /** The latest expiry of those tokens (epoch milliseconds), or null when there is none. */
+  pendingExpiresAt: number | null;
 }
 
 export interface CloseAdminSetupResult {
@@ -262,6 +275,38 @@ export async function closeAdminSetup(
       status: 'admin-setup-closed',
       runtimeProfile: 'read_only',
       revokedTokens: revoked.rowCount ?? 0,
+    };
+  });
+}
+
+/**
+ * Where the first administrator's setup stands, read in one snapshot on the Admin database's owner
+ * connection: enrolled (the closed predicate), and the latest unexpired pending token's expiry.
+ * Writes nothing and returns no secret, email or user id.
+ */
+export async function adminSetupStatus(
+  client: MaintenanceSqlClient,
+  dependencies: Pick<AdminSetupDependencies, 'now'> = {}
+): Promise<AdminSetupStatusResult> {
+  const now = (dependencies.now ?? Date.now)();
+  return inTransaction(client, async () => {
+    const enrolled = await isClosed(client, now);
+    const pending = await client.query<{ expires_at: unknown }>(
+      `SELECT expires_at FROM admin_setup_tokens
+        WHERE status = 'pending' AND expires_at > $1
+        ORDER BY expires_at DESC
+        LIMIT 1`,
+      [now]
+    );
+    // node-pg returns BIGINT as a string.
+    const raw = pending.rows[0]?.expires_at;
+    const expiresAt = raw === undefined ? null : Number(raw);
+    if (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= now)) invalid();
+    return {
+      status: 'admin-setup-status',
+      enrolled,
+      pendingToken: expiresAt !== null,
+      pendingExpiresAt: expiresAt,
     };
   });
 }

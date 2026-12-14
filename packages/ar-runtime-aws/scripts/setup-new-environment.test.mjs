@@ -597,6 +597,14 @@ test('new-environment runs the shared pipeline: no restore, a fresh job and serv
     assert.ok(!text.includes('issue-admin-setup"') || text === JSON.stringify(runbook));
   }
   assert.ok(!calls.some((call) => JSON.stringify(call).includes('issue-admin-setup')));
+  // The low-level runbook still prints the manual command (response to the terminal only) and
+  // points at the guided path, which invokes the action in memory (setup-guided.test.mjs checks
+  // that its token never reaches a file, an argv or a progress line).
+  const issue = runbook.steps.find((step) => JSON.stringify(step).includes('issue-admin-setup'));
+  assert.ok(issue);
+  assert.match(JSON.stringify(issue), /lambda/u);
+  assert.match(issue.note, /setup-guided\.mjs issue-admin/u);
+  assert.match(issue.note, /in memory/u);
 });
 
 test('the Control database opt-in reaches the database stack and the initialize job only', async (t) => {

@@ -37,6 +37,12 @@ export const EXECUTION_TEMPLATES = Object.freeze({
 });
 /** The mode with no restored backup: the first administrator enrols on the console host. */
 export const NEW_ENVIRONMENT_MODE = 'new-environment';
+/**
+ * The guided path's operator identity marker (`identities.operator.source`, in place of
+ * `profile`): no AWS CLI profile, the bootstrap identity assumes the operator role and the
+ * temporary credentials stay in memory. A new environment only; configs without it are unchanged.
+ */
+export const OPERATOR_ASSUME_ROLE = 'bootstrap-assume-role';
 export const EXECUTION_STAGES = Object.freeze([
   'bootstrap',
   'foundation',
@@ -173,8 +179,13 @@ export function normalizeExecutionConfig(input) {
   keys(input.identities, ['bootstrap', 'operator']);
   for (const name of ['bootstrap', 'operator']) {
     const identity = input.identities[name];
-    keys(identity, ['profile', 'principalArn']);
-    text(identity.profile, /^[A-Za-z0-9_+=,.@-]{1,128}$/u);
+    if (name === 'operator' && identity && Object.hasOwn(identity, 'source')) {
+      keys(identity, ['source', 'principalArn']);
+      if (identity.source !== OPERATOR_ASSUME_ROLE || !fresh) fail();
+    } else {
+      keys(identity, ['profile', 'principalArn']);
+      text(identity.profile, /^[A-Za-z0-9_+=,.@-]{1,128}$/u);
+    }
     text(
       identity.principalArn,
       new RegExp(`^arn:aws:iam::${account}:(?:role|user)/[A-Za-z0-9/+=,.@_-]+$`, 'u')
