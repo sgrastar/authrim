@@ -159,6 +159,128 @@ describe('ensureLoginUiClient', () => {
     expect(progress.some((message) => message.includes('runtime lookup registry'))).toBe(true);
   });
 
+  it('keeps waiting past the retry count while the lookup registry is propagating', async () => {
+    const progress: string[] = [];
+    const propagating = () =>
+      textResponse(
+        JSON.stringify({
+          error: 'lookup_registry_snapshot_unavailable',
+          error_description: 'Runtime lookup registry snapshot is propagating; retry shortly',
+        }),
+        503
+      );
+    for (let round = 0; round < 5; round += 1) {
+      fetchMock
+        .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
+        .mockResolvedValueOnce(propagating());
+    }
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
+      .mockResolvedValueOnce(
+        jsonResponse({ client: { client_id: 'client-after-wait', client_name: 'Login UI' } })
+      );
+
+    const result = await ensureLoginUiClient({
+      apiBaseUrl: 'https://auth.example.test',
+      loginUiUrl: 'https://auth.example.test',
+      keysDir: tempDir,
+      adminBearerToken,
+      onProgress: (message) => progress.push(message),
+      retryDelayMs: 1,
+      // Five propagation answers are more than the retry count allows on its own.
+      maxRetries: 2,
+      propagationWaitMs: 60_000,
+    });
+
+    expect(result).toEqual({ success: true, clientId: 'client-after-wait', alreadyExists: false });
+    // Said once, with the reason and that nothing needs to be rerun.
+    expect(progress.filter((message) => message.startsWith('Paused:'))).toHaveLength(1);
+    expect(progress.some((message) => /\d+s left\)\. Retrying in/u.test(message))).toBe(true);
+  });
+
+  it('does not spend the retry count of other errors on propagation rounds', async () => {
+    const list = () => jsonResponse({ clients: [], pagination: { total: 0 } });
+    const propagating = () =>
+      textResponse(JSON.stringify({ error: 'lookup_registry_snapshot_unavailable' }), 503);
+    // Three propagation rounds, then one ordinary temporary error, then success. With
+    // `maxRetries: 2` the ordinary error is the first of its kind and is retried.
+    for (let round = 0; round < 3; round += 1) {
+      fetchMock.mockResolvedValueOnce(list()).mockResolvedValueOnce(propagating());
+    }
+    fetchMock
+      .mockResolvedValueOnce(list())
+      .mockResolvedValueOnce(textResponse('Bad Gateway', 502))
+      .mockResolvedValueOnce(list())
+      .mockResolvedValueOnce(
+        jsonResponse({ client: { client_id: 'client-after-mix', client_name: 'Login UI' } })
+      );
+
+    const result = await ensureLoginUiClient({
+      apiBaseUrl: 'https://auth.example.test',
+      loginUiUrl: 'https://auth.example.test',
+      keysDir: tempDir,
+      adminBearerToken,
+      retryDelayMs: 1,
+      maxRetries: 2,
+      propagationWaitMs: 60_000,
+    });
+
+    expect(result).toEqual({ success: true, clientId: 'client-after-mix', alreadyExists: false });
+  });
+
+  it('keeps waiting when another API candidate fails differently in the same round', async () => {
+    let rounds = 0;
+    fetchMock.mockImplementation(async (url: unknown, init?: { method?: string }) => {
+      const target = String(url);
+      if (target.startsWith('https://second.example.test')) throw new Error('fetch failed');
+      if (init?.method !== 'POST') return jsonResponse({ clients: [], pagination: { total: 0 } });
+      rounds += 1;
+      return rounds <= 4
+        ? textResponse(JSON.stringify({ error: 'lookup_registry_snapshot_unavailable' }), 503)
+        : jsonResponse({
+            client: { client_id: 'client-first-candidate', client_name: 'Login UI' },
+          });
+    });
+
+    const result = await ensureLoginUiClient({
+      apiBaseUrl: 'https://first.example.test',
+      apiBaseUrls: ['https://first.example.test', 'https://second.example.test'],
+      loginUiUrl: 'https://first.example.test',
+      keysDir: tempDir,
+      adminBearerToken,
+      retryDelayMs: 1,
+      maxRetries: 2,
+      propagationWaitMs: 60_000,
+    });
+
+    expect(result).toMatchObject({ success: true, clientId: 'client-first-candidate' });
+  });
+
+  it('stops with the reason when the lookup registry does not propagate in time', async () => {
+    let clock = 0;
+    fetchMock.mockImplementation(async (_url: unknown, init?: { method?: string }) => {
+      clock += 20_000;
+      return init?.method === 'POST'
+        ? textResponse(JSON.stringify({ error: 'lookup_registry_snapshot_unavailable' }), 503)
+        : jsonResponse({ clients: [], pagination: { total: 0 } });
+    });
+
+    const result = await ensureLoginUiClient({
+      apiBaseUrl: 'https://auth.example.test',
+      loginUiUrl: 'https://auth.example.test',
+      keysDir: tempDir,
+      adminBearerToken,
+      retryDelayMs: 1,
+      maxRetries: 50,
+      propagationWaitMs: 60_000,
+      now: () => clock,
+    });
+
+    expect(result.success).toBe(false);
+    expect(result.error).toContain('lookup_registry_snapshot_unavailable');
+    expect(result.error).toContain('did not finish propagating within 1 minute(s)');
+  });
+
   it('sends X-Tenant-Id for tenant-scoped admin APIs', async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ clients: [], pagination: { total: 0 } }))
