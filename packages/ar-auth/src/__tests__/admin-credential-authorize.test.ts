@@ -74,7 +74,7 @@ function admin(overrides: Partial<AdminAuthContext> = {}): AdminAuthContext {
     sessionId: 'sess',
     sessionExpiresAt: Date.now() + 3_600_000,
     ...overrides,
-  } as AdminAuthContext;
+  };
 }
 
 function run(
@@ -91,7 +91,7 @@ function run(
   return app.request(
     '/authorize',
     { method: options.method ?? 'GET', headers: cookie ? { Cookie: cookie } : {} },
-    { AUTH_CODE_STORE: authCodeStore } as unknown as Env
+    { AUTH_CODE_STORE: authCodeStore }
   );
 }
 
@@ -132,7 +132,7 @@ describe('administrator credential /authorize', () => {
     expect(mocks.eligibility).toHaveBeenCalledWith(expect.anything(), {
       tenantId: 'tenant-1',
       adminUserId: 'admin-1',
-      now: expect.any(Number),
+      now: expect.any(Number) as number,
     });
     expect(mocks.consumePar).toHaveBeenCalledTimes(1);
     expect(mocks.writeAudit).toHaveBeenCalledWith(
@@ -179,7 +179,7 @@ describe('administrator credential /authorize', () => {
     expect(mocks.writeAudit).toHaveBeenCalledWith(
       expect.objectContaining({
         action: 'admin_credential.authorize.denied',
-        metadata: expect.objectContaining({ reason: 'session_stale' }),
+        metadata: expect.objectContaining({ reason: 'session_stale' }) as object,
       })
     );
     expect(mocks.storeCode).not.toHaveBeenCalled();
