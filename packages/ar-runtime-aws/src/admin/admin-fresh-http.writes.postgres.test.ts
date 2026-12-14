@@ -34,6 +34,7 @@ import {
   assertAwsFreshAdminGrantsReady,
   createAwsFreshAdminRuntime,
 } from './admin-fresh-env';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const REPO_ROOT = resolve(__dirname, '../../../..');
 const adminMigrations = new URL('../../../../migrations/admin/postgresql/', import.meta.url);
@@ -130,15 +131,7 @@ function migratedSqlite(family: 'core' | 'pii' | 'control') {
     await owner?.end();
     if (master) {
       if (databaseCreated) {
-        for (let attempt = 0; attempt < 50; attempt += 1) {
-          const { rows } = await master.query<{ n: string }>(
-            'SELECT COUNT(*) AS n FROM pg_stat_activity WHERE datname = $1',
-            [databaseName]
-          );
-          if (Number(rows[0]?.n ?? 0) === 0) break;
-          await new Promise((done) => setTimeout(done, 100));
-        }
-        await master.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+        await dropTestDatabase(master, databaseName, { ifExists: true });
       }
       if (roleCreated) await master.query(`DROP ROLE IF EXISTS "${role}"`);
       await master.end();

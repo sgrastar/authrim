@@ -19,6 +19,7 @@ import {
   signSyntheticPasskeyAssertion,
   type buildBackupFiles,
 } from './synthetic-fixture';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const postgresIt = databaseUrl ? it : it.skip;
@@ -447,8 +448,7 @@ postgresIt.each(['embedded', 'external'] as const)(
       externalFetch.mockRestore();
       await restored?.close();
       await Promise.all(connected.map((client) => client.end()));
-      for (const name of created.reverse())
-        await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+      for (const name of created.reverse()) await dropTestDatabase(admin, name);
       await admin.end();
       await rm(directory, { recursive: true, force: true });
     }

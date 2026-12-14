@@ -16,6 +16,7 @@ import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { initializeSigningKeys, rotateSigningKeys } from '../maintenance/signing-keys';
 import { createAwsKeyRuntimePorts } from './key-runtime-ports';
 import { createKeyStateStore, KeyStateConflictError } from './key-state-store';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const coreMigrations = new URL('../../../../migrations/core/postgresql/', import.meta.url);
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
@@ -77,8 +78,7 @@ function memoryDataKeys(): KeyStateDataKeyPort {
     await Promise.allSettled(opened.splice(0).map((client) => client.end()));
     await observer?.end();
     if (admin) {
-      if (databaseCreated)
-        await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      if (databaseCreated) await dropTestDatabase(admin, databaseName, { ifExists: true });
       await admin.end();
     }
   });
