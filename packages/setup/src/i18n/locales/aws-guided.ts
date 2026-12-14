@@ -152,6 +152,10 @@ export const awsGuidedEn = {
   'awsGuided.final.console': 'Console: {{url}}',
   'awsGuided.final.enabled':
     'Enabled now: sign in to the console with your passkey. Changes: {{writes}}',
+  'awsGuided.final.writes.clients':
+    'settings, administrators, tenant details, and applications (add, edit, delete, issue a new secret)',
+  'awsGuided.final.writes.directory':
+    'settings, administrators, tenant details, and editing applications (no adding or deleting them)',
   'awsGuided.final.writes.administration': 'settings and administrator management',
   'awsGuided.final.writes.settings': 'settings only',
   'awsGuided.final.writes.none': 'none (read only)',
@@ -262,7 +266,7 @@ export const awsGuidedEn = {
   'awsWeb.step.8.label': 'Build',
   'awsWeb.step.8.title': 'Creating the AWS resources',
   'awsWeb.step.8.aside':
-    'This takes a while. Closing this tab does not stop it; open the setup page again to follow it.',
+    'This takes about 40 minutes. Closing this tab does not stop it; open the setup page again to follow it.',
   'awsWeb.step.9.label': 'Complete',
   'awsWeb.step.9.title': 'First administrator and finish',
   'awsWeb.step.9.aside':
@@ -352,6 +356,97 @@ export const awsGuidedEn = {
     'The setup engine could not run. Check Node.js and the source folder.',
   'awsWeb.blocked.sourceMissing':
     'The setup engine was not found. Start the setup from the Authrim repository root.',
+
+  'awsWeb.run.heading': 'Building on AWS',
+  'awsWeb.log.title': 'Setup log',
+  'awsWeb.stageState.todo': 'Not started',
+  'awsWeb.stageState.running': 'Running',
+  'awsWeb.stageState.waiting': 'Waiting',
+  'awsWeb.stageState.done': 'Done',
+  'awsWeb.stageState.failed': 'Failed',
+  'awsWeb.stageState.stopped': 'Stopped',
+  'awsWeb.stage.domain': 'Domain check',
+  'awsWeb.stage.bootstrap': 'Setup roles',
+  'awsWeb.stage.foundation': 'Network and storage',
+  'awsWeb.stage.access': 'Access rules',
+  'awsWeb.stage.endpoint': 'Private endpoints',
+  'awsWeb.stage.access-bind': 'Access rule binding',
+  'awsWeb.stage.prepare': 'Program preparation',
+  'awsWeb.stage.upload': 'Program upload',
+  'awsWeb.stage.database': 'Database',
+  'awsWeb.stage.initialize': 'Database initialization',
+  'awsWeb.stage.restore': 'Initial data',
+  'awsWeb.stage.verify': 'Database check',
+  'awsWeb.stage.sp-prepare': 'SAML service provider',
+  'awsWeb.stage.manifest': 'Deployment record',
+  'awsWeb.stage.certificates': 'Certificates',
+  'awsWeb.stage.runtime-bind': 'Runtime binding',
+  'awsWeb.stage.workload': 'API',
+  'awsWeb.stage.complete': 'API completion',
+  'awsWeb.stage.console-bind': 'Console roles',
+  'awsWeb.stage.console-package': 'Console package',
+  'awsWeb.stage.console-upload': 'Console upload',
+  'awsWeb.stage.console': 'Console',
+  'awsWeb.stage.console-static': 'Console files',
+  'awsWeb.stage.console-dns': 'Console DNS',
+  'awsWeb.stage.console-ready': 'Console response check',
+  'awsWeb.summary.account': 'Account',
+  'awsWeb.summary.region': 'Region',
+  'awsWeb.summary.principal': 'Signed in as',
+  'awsWeb.summary.name': 'Environment',
+  'awsWeb.summary.stacks': 'CloudFormation stacks',
+  'awsWeb.summary.stacksGeneric': 'For the roles, network, database, API and console',
+  'awsWeb.summary.database': 'Database engine',
+  'awsWeb.summary.console': 'Console',
+  'awsWeb.summary.dns': 'Certificates and DNS',
+  'awsWeb.summary.dns.automatic': 'Created automatically in the Route 53 zone {{zone}}',
+  'awsWeb.summary.dns.auto': 'Records are created automatically in Route 53',
+  'awsWeb.summary.dns.manual': 'You create the records yourself; they are shown in the next step',
+  'awsWeb.summary.dns.unknown':
+    'Decided in the next step: automatic when a Route 53 zone for the host is in this account, otherwise you create the records',
+  'awsWeb.summary.layer': 'Web Adapter layer version',
+  'awsWeb.summary.caPath': 'RDS CA bundle',
+  'awsWeb.summary.caDigest': 'SHA-256 of the CA bundle',
+  'awsWeb.summary.email': 'First administrator',
+  'awsWeb.summary.writes': 'What the console can change',
+  'awsWeb.admin.emailFixed':
+    'A setup link was already issued for this address. AWS accepts only this address for the first administrator, so it cannot be changed here.',
+  'awsWeb.admin.dnsPending':
+    'The DNS record of {{host}} has not reached this computer yet, so the link would not open here. This can take up to about 15 minutes. The wizard keeps checking and issues the link as soon as the name resolves.',
+  'awsWeb.admin.issueAnyway': 'Issue the link anyway',
+  'awsWeb.admin.finishingTitle': 'Finishing the setup',
+  'awsWeb.admin.finishing':
+    'The passkey is registered. The setup is now closing the link and enabling administrator access. This takes a few minutes; until then the console may answer with errors. Do not close this window.',
+  'awsWeb.blocked.adminPendingConflict':
+    'The first administrator was already started with another e-mail address. Issue the link again with that address.',
+  'awsWeb.blocked.adminClosed':
+    'The first administrator has already registered a passkey, so no new setup link can be issued. Sign in to the console with that passkey.',
+  'awsWeb.blocked.adminHasPasskey':
+    'The administrator with this e-mail address already has a passkey. Sign in to the console with it.',
+  'awsWeb.blocked.adminInactive':
+    'The administrator account with this e-mail address is disabled, so no setup link can be issued for it.',
+  'awsWeb.blocked.adminNotEnrolled':
+    'No passkey is registered yet. Open the setup link and register one, or issue a new link.',
+  'awsWeb.blocked.adminSetupState':
+    'The database of this environment is not ready for the first administrator. Choose Try again to continue the build; if this repeats, report the code below.',
+  'awsWeb.blocked.consoleNotReady':
+    'The console is not ready yet, so the setup link would not open. Choose Try again to finish building it.',
+  'awsWeb.blocked.notConfigured':
+    'No saved settings were found for this environment on this computer. Start it again from the start screen.',
+  'awsWeb.blocked.regionRequired':
+    'The AWS CLI profile has no default Region. Enter the Region in the first step, then continue.',
+  'awsWeb.blocked.runIncomplete':
+    'The AWS resources are not complete yet. Choose Try again to continue the build.',
+  'awsWeb.blocked.finalizeStarted':
+    'Administrator access is already being enabled. Choose Try again to let it finish.',
+  'awsWeb.blocked.certificate':
+    'A certificate for the console host could not be requested or issued. Check the certificate in AWS Certificate Manager (and any CAA record of the domain), then choose Try again.',
+  'awsWeb.blocked.unexpectedAws':
+    'AWS returned an answer the setup did not expect, so it stopped without changing anything more. Check the stacks in the AWS console, then choose Try again.',
+  'awsWeb.blocked.localState':
+    'The setup files of this environment on this computer (.authrim/aws/<name>) are not as the setup left them. Do not edit them by hand; restore them, or start with a new environment name.',
+  'awsWeb.blocked.internal':
+    'The setup engine refused the request because of an internal error. Update the source and try again; if it repeats, report the code below.',
 
   'menu.aws': 'AWS setup',
   'menu.awsDesc': 'Guided setup of Authrim on AWS',
@@ -461,7 +556,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.summary.dnsAutomatic':
     '証明書とDNSレコードは、Route 53のゾーン {{zone}} に自動で作ります',
   'awsGuided.summary.identities':
-    '2つの権限を使います。最初の管理者がロールを作り、そのあとは、その管理者が引き受ける別の運用ロールが残りを行います。',
+    'AWSの権限を2つ使います。いまログインしているAWSの利用者がロールを作り、そのあとは、その利用者が引き受ける別の運用ロールが残りを行います。',
   'awsGuided.summary.confirm': 'これらを今から作りますか？',
   'awsGuided.summary.declined':
     '何も作っていません。やり直すときは、同じコマンドを実行してください。',
@@ -507,6 +602,10 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.final.console': 'コンソール: {{url}}',
   'awsGuided.final.enabled':
     '使えるようになったこと: パスキーでコンソールにログインできます。変更できる範囲: {{writes}}',
+  'awsGuided.final.writes.clients':
+    '設定の変更、管理者の管理、テナント情報の編集、アプリケーションの追加・編集・削除とシークレットの再発行',
+  'awsGuided.final.writes.directory':
+    '設定の変更、管理者の管理、テナント情報の編集、アプリケーションの編集とシークレットの再発行（追加と削除はできません）',
   'awsGuided.final.writes.administration': '設定の変更と管理者の管理',
   'awsGuided.final.writes.settings': '設定の変更のみ',
   'awsGuided.final.writes.none': 'なし（閲覧のみ）',
@@ -618,7 +717,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.step.8.label': '構築',
   'awsWeb.step.8.title': 'AWSのリソースを作成中',
   'awsWeb.step.8.aside':
-    '時間がかかります。このタブを閉じても止まりません。セットアップの画面を開き直すと、続きを確認できます。',
+    '終わるまで40分ほどかかります。このタブを閉じても止まりません。セットアップの画面を開き直すと、続きを確認できます。',
   'awsWeb.step.9.label': '完了',
   'awsWeb.step.9.title': '最初の管理者と仕上げ',
   'awsWeb.step.9.aside':
@@ -710,6 +809,97 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'セットアップの処理を実行できませんでした。Node.jsとソースの場所を確かめてください。',
   'awsWeb.blocked.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下からセットアップを始めてください。',
+
+  'awsWeb.run.heading': 'リソースを作成中',
+  'awsWeb.log.title': 'セットアップのログ',
+  'awsWeb.stageState.todo': '未実行',
+  'awsWeb.stageState.running': '実行中',
+  'awsWeb.stageState.waiting': '待機中',
+  'awsWeb.stageState.done': '終了',
+  'awsWeb.stageState.failed': '失敗',
+  'awsWeb.stageState.stopped': '停止',
+  'awsWeb.stage.domain': 'ドメインの確認',
+  'awsWeb.stage.bootstrap': 'セットアップ用のロール',
+  'awsWeb.stage.foundation': 'ネットワークと保管先',
+  'awsWeb.stage.access': 'アクセスの規則',
+  'awsWeb.stage.endpoint': '内部の接続口',
+  'awsWeb.stage.access-bind': 'アクセスの規則の結び付け',
+  'awsWeb.stage.prepare': 'プログラムの準備',
+  'awsWeb.stage.upload': 'プログラムのアップロード',
+  'awsWeb.stage.database': 'データベース',
+  'awsWeb.stage.initialize': 'データベースの初期化',
+  'awsWeb.stage.restore': '初期データ',
+  'awsWeb.stage.verify': 'データベースの検証',
+  'awsWeb.stage.sp-prepare': 'SAMLの接続先',
+  'awsWeb.stage.manifest': '構成の記録',
+  'awsWeb.stage.certificates': '証明書',
+  'awsWeb.stage.runtime-bind': '実行環境の結び付け',
+  'awsWeb.stage.workload': 'API',
+  'awsWeb.stage.complete': 'APIの仕上げ',
+  'awsWeb.stage.console-bind': 'コンソール用のロール',
+  'awsWeb.stage.console-package': 'コンソールのパッケージ',
+  'awsWeb.stage.console-upload': 'コンソールのアップロード',
+  'awsWeb.stage.console': 'コンソール',
+  'awsWeb.stage.console-static': 'コンソールのファイル',
+  'awsWeb.stage.console-dns': 'コンソールのDNS',
+  'awsWeb.stage.console-ready': 'コンソールの応答確認',
+  'awsWeb.summary.account': 'アカウント',
+  'awsWeb.summary.region': 'リージョン',
+  'awsWeb.summary.principal': 'ログイン中',
+  'awsWeb.summary.name': '環境名',
+  'awsWeb.summary.stacks': 'CloudFormationのスタック',
+  'awsWeb.summary.stacksGeneric': 'ロール・ネットワーク・データベース・API・コンソール用',
+  'awsWeb.summary.database': 'データベース',
+  'awsWeb.summary.console': 'コンソール',
+  'awsWeb.summary.dns': '証明書とDNS',
+  'awsWeb.summary.dns.automatic': 'Route 53のゾーン {{zone}} に自動で作ります',
+  'awsWeb.summary.dns.auto': 'Route 53にレコードを自動で作ります',
+  'awsWeb.summary.dns.manual': 'レコードはあなたが作ります。内容は次の手順で示します',
+  'awsWeb.summary.dns.unknown':
+    '次の手順で決まります。ホストのRoute 53のゾーンがこのアカウントにあれば自動、なければレコードをあなたが作ります',
+  'awsWeb.summary.layer': 'Web Adapterレイヤーのバージョン',
+  'awsWeb.summary.caPath': 'RDS CA証明書',
+  'awsWeb.summary.caDigest': 'CA証明書のSHA-256',
+  'awsWeb.summary.email': '最初の管理者',
+  'awsWeb.summary.writes': 'コンソールで変更できること',
+  'awsWeb.admin.emailFixed':
+    'このアドレスでセットアップ用リンクを発行済みです。最初の管理者としてAWSが受け付けるのはこのアドレスだけなので、ここでは変更できません。',
+  'awsWeb.admin.dnsPending':
+    '{{host}} のDNSレコードが、まだこのコンピューターに届いていません。今リンクを開いても表示されません。届くまで最大15分ほどかかることがあります。このまま確認を続け、名前が引けるようになったらリンクを発行します。',
+  'awsWeb.admin.issueAnyway': 'このままリンクを発行する',
+  'awsWeb.admin.finishingTitle': 'セットアップの仕上げ中',
+  'awsWeb.admin.finishing':
+    'パスキーが登録されました。いま、セットアップ用リンクを閉じて管理者の操作を有効にしています。数分かかり、その間はコンソールがエラーを返すことがあります。この画面は閉じないでください。',
+  'awsWeb.blocked.adminPendingConflict':
+    '最初の管理者の登録は、別のメールアドレスですでに始まっています。そのアドレスでリンクを発行し直してください。',
+  'awsWeb.blocked.adminClosed':
+    '最初の管理者はすでにパスキーを登録しているので、新しいセットアップ用リンクは発行できません。そのパスキーでコンソールにログインしてください。',
+  'awsWeb.blocked.adminHasPasskey':
+    'このメールアドレスの管理者は、すでにパスキーを持っています。そのパスキーでコンソールにログインしてください。',
+  'awsWeb.blocked.adminInactive':
+    'このメールアドレスの管理者アカウントは無効になっているため、セットアップ用リンクを発行できません。',
+  'awsWeb.blocked.adminNotEnrolled':
+    'パスキーがまだ登録されていません。セットアップ用リンクを開いて登録するか、新しいリンクを発行してください。',
+  'awsWeb.blocked.adminSetupState':
+    'この環境のデータベースが、最初の管理者を登録できる状態になっていません。「もう一度試す」で構築を続けてください。繰り返すときは、下のコードを添えて報告してください。',
+  'awsWeb.blocked.consoleNotReady':
+    'コンソールの準備がまだ終わっていないため、セットアップ用リンクを開けません。「もう一度試す」で構築を最後まで進めてください。',
+  'awsWeb.blocked.notConfigured':
+    'この環境の保存済みの設定が、このコンピューターに見つかりません。開始の画面からやり直してください。',
+  'awsWeb.blocked.regionRequired':
+    'AWS CLIのプロファイルにリージョンの設定がありません。最初の手順でリージョンを入力してから続けてください。',
+  'awsWeb.blocked.runIncomplete':
+    'AWSのリソースがまだ揃っていません。「もう一度試す」で構築を続けてください。',
+  'awsWeb.blocked.finalizeStarted':
+    '管理者の操作を有効にする処理が、すでに始まっています。「もう一度試す」で最後まで進めてください。',
+  'awsWeb.blocked.certificate':
+    'コンソールのホスト名の証明書を申請または発行できませんでした。AWS Certificate Managerで証明書の状態（とドメインのCAAレコード）を確かめてから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.unexpectedAws':
+    'AWSから想定外の応答があったため、これ以上は何も変えずに止めました。AWSのコンソールでスタックの状態を確かめてから、「もう一度試す」を選んでください。',
+  'awsWeb.blocked.localState':
+    'このコンピューターにあるこの環境のセットアップ用ファイル（.authrim/aws/<環境名>）が、セットアップが残した状態と違います。手で編集せずに元に戻すか、新しい環境名で始めてください。',
+  'awsWeb.blocked.internal':
+    'セットアップの処理が内部のエラーで要求を断りました。ソースを更新してから、もう一度試してください。繰り返すときは、下のコードを添えて報告してください。',
 
   'menu.aws': 'AWSのセットアップ',
   'menu.awsDesc': 'AWSにAuthrimを作る案内つきのセットアップ',

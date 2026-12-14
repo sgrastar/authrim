@@ -6,8 +6,11 @@
  *
  * Secrets: the browser never sends one (no MFA code, no key). The one-time setup URL of
  * `issue-admin` is returned to the one caller of `issueAdmin()` and kept nowhere else: not in the
- * snapshot, not in a file, not in a log.
+ * snapshot, not in a file, not in a log. The snapshot's detailed log holds only the runner's own
+ * lines (phases, engine subcommand names and codes, validated stage lines) and the build output,
+ * every line through redactLogLine, which drops anything shaped like a setup link.
  */
+import { lookup } from 'node:dns/promises';
 import { join, resolve } from 'node:path';
 import {
   createGuidedEngine,
@@ -38,10 +41,10 @@ import {
   ENROLMENT_POLL_MS,
   GUIDED_BUILD_STEPS,
   GUIDED_WAIT_LIMIT_MS,
-  guidedBlockedGroup,
   guidedDnsFacts,
   guidedRemainingSteps,
-  guidedSummaryItems,
+  guidedSummaryTable,
+  guidedWebBlockedGroup,
   hostRecordRows,
   LOGIN_REQUIRED,
   MFA_INVALID,
@@ -61,7 +64,7 @@ import {
   type AwsGuidedWrites,
   type GuidedProgress,
   type GuidedRecord,
-  type GuidedText,
+  type GuidedSummaryTable,
 } from '../core/aws-guided-steps.js';
 
 export const SIGN_IN_CODES: readonly string[] = [LOGIN_REQUIRED, MFA_REQUIRED, MFA_INVALID];
@@ -74,6 +77,61 @@ const sameInput = (left: NewEnvironmentInput, right: NewEnvironmentInput) =>
   INPUT_KEYS.every((key) => left[key] === right[key]);
 const STAGE_STATUS = /^[A-Za-z][A-Za-z-]{0,31}$/u;
 const MAX_STAGES = 64;
+/** The detailed log keeps this many lines (the latest ones). */
+export const LOG_LINES = 2000;
+const LOG_LINE_LENGTH = 500;
+/** How long the console host may take to resolve before the check counts it as not resolving. */
+const HOST_LOOKUP_TIMEOUT_MS = 10_000;
+
+// eslint-disable-next-line no-control-regex
+const ANSI_CODE = /\u001b\[[0-9;?]*[A-Za-z]/gu;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/gu;
+/** A setup link (`/setup/complete?token=`) or any URL with a `token` query parameter. */
+const SETUP_LINK_SHAPE = /\/setup\/complete|[?&]token=/iu;
+/**
+ * A name that holds a secret (`password`, `AWS_SECRET_ACCESS_KEY`, `sessionToken`, `api-key` ...)
+ * followed by `:` or `=`: everything after it on the line is masked, since a value may be quoted
+ * and hold spaces.
+ */
+const SECRET_ASSIGNMENT =
+  /([A-Za-z0-9_.-]*(?:token|secret|password|passwd|credential|access[_-]?key|private[_-]?key|api[_-]?key)[A-Za-z0-9_.-]*["']?\s*[:=]).*$/iu;
+/** `Authorization: Basic ...` and the like: the scheme stays, the credential does not. */
+const AUTH_HEADER = /\b((?:proxy-)?authorization\s*[:=]\s*).*$/iu;
+/** The user and password of a URL (`scheme://user:password@host`). */
+const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/giu;
+/** A secret given as a command-line argument (`--password hunter2`, `--token=...`). */
+const SECRET_ARGUMENT =
+  /(--?[A-Za-z0-9-]*(?:token|secret|password|passwd|credential|key)[A-Za-z0-9-]*)(?:\s+|=)\S+/giu;
+/** An AWS access key id (the secret's companion; masked so a pair is never shown). */
+const AWS_KEY_ID = /\b(?:AKIA|ASIA|AROA|AIDA)[A-Z0-9]{12,}\b/gu;
+/**
+ * 32 or more characters of the base64 or URL-safe alphabets in a row: the shape of a setup token,
+ * an AWS secret access key (40, with `/` and `+`), a key or a digest.
+ */
+const TOKEN_LIKE = /[A-Za-z0-9_+/=-]{32,}/gu;
+
+/**
+ * One line for the detailed log, or undefined when it must not be shown at all. A line shaped
+ * like a setup link (or any `token=` query) is dropped whole; after a secret-holding name and its
+ * `:` or `=` the rest of the line is masked, and so are authorization headers, a URL's user and
+ * password, secrets given as command-line arguments, AWS key ids and long token-like runs (32 or
+ * more base64 or URL-safe characters). Control characters and colour codes are removed; long lines are cut.
+ */
+export function redactLogLine(line: string): string | undefined {
+  const plain = line.replace(ANSI_CODE, '').replace(CONTROL_CHARACTER, ' ');
+  if (SETUP_LINK_SHAPE.test(plain)) return undefined;
+  const masked = plain
+    .replace(AUTH_HEADER, '$1[redacted]')
+    .replace(URL_USERINFO, '$1[redacted]@')
+    .replace(SECRET_ARGUMENT, '$1 [redacted]')
+    .replace(SECRET_ASSIGNMENT, '$1[redacted]')
+    .replace(AWS_KEY_ID, '[redacted]')
+    .replace(TOKEN_LIKE, '[redacted]')
+    .trimEnd();
+  if (!masked.trim()) return undefined;
+  return masked.length > LOG_LINE_LENGTH ? `${masked.slice(0, LOG_LINE_LENGTH)}…` : masked;
+}
 
 export class AwsGuidedWebError extends Error {
   constructor(
@@ -117,11 +175,19 @@ export type AwsGuidedPhase =
 export interface AwsGuidedSnapshot {
   state: 'idle' | 'running' | 'stopping' | 'done' | 'blocked' | 'cancelled' | 'failed';
   job?: 'infrastructure' | 'admin';
+  /** Counts the jobs of this server process: a new number is a new job (and a new log). */
+  jobId: number;
   name?: string;
   phase?: AwsGuidedPhase;
   configured?: boolean;
   /** Engine stages seen during `run` / `finalize`, in order, with their latest status. */
   stages: { stage: string; status: string }[];
+  /** The stage the saved `run` had reached when this job started (earlier ones are done). */
+  runStart?: string;
+  /** The detailed log: the latest LOG_LINES lines, each through redactLogLine. */
+  log: string[];
+  /** How many lines this job has logged in all (the browser appends only the new ones). */
+  logTotal: number;
   code?: string;
   group?: string;
   signInRequired?: boolean;
@@ -134,6 +200,8 @@ export interface AwsGuidedSnapshot {
   /** An open setup link (issued earlier or just now): its expiry only, never its address. */
   linkExpiresAt?: number;
   linkIssuedEarlier?: boolean;
+  /** The address the first setup link was issued for: the engine refuses any other one. */
+  adminEmail?: string;
   enrolled?: boolean;
   writes?: AwsGuidedWrites;
   consoleUrl?: string;
@@ -164,13 +232,51 @@ export interface AwsGuidedRunnerOptions {
   io?: Pick<GuidedIo, 'build' | 'writeAnswers' | 'readEnvironmentFile' | 'sleep' | 'now'>;
   fetchCaBundle?: CaFetcher;
   pollMs?: { dns?: number; enrolment?: number; records?: number };
+  /**
+   * Whether the console host resolves on this computer, as a browser here would see it. The
+   * default asks the operating system's resolver (getaddrinfo, through dns.lookup), which is what
+   * the browser uses, with its cache; dns.resolve4/resolve6 would ask the DNS servers directly
+   * and miss a negative answer the system still holds.
+   */
+  resolveHost?: (host: string) => Promise<boolean>;
+}
+
+/** What /issue-admin answers: the link (once), a DNS wait, or a refusal. */
+export type IssueAdminResult =
+  | {
+      setupUrl: string;
+      expiresAt: number;
+      /** Only when the wait for the passkey could not start: the link is still valid. */
+      waitStarted?: false;
+      waitCode?: string;
+    }
+  | { status: 'dns-pending'; host: string }
+  | Blocked;
+
+/** The system resolver's answer for the host, within HOST_LOOKUP_TIMEOUT_MS. */
+async function systemResolves(host: string): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<boolean>((done) => {
+    timer = setTimeout(() => done(false), HOST_LOOKUP_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([
+      lookup(host, { all: true }).then(
+        (addresses) => addresses.length > 0,
+        () => false
+      ),
+      timeout,
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 type Blocked = { status: 'blocked'; code: string; group?: string; signInRequired: boolean };
 const blocked = (code: string): Blocked => ({
   status: 'blocked',
   code,
-  ...(guidedBlockedGroup(code) ? { group: guidedBlockedGroup(code) } : {}),
+  ...(guidedWebBlockedGroup(code) ? { group: guidedWebBlockedGroup(code) } : {}),
   signInRequired: SIGN_IN_CODES.includes(code),
 });
 
@@ -205,7 +311,10 @@ interface Activity {
 
 const emptySnapshot = (): AwsGuidedSnapshot => ({
   state: 'idle',
+  jobId: 0,
   stages: [],
+  log: [],
+  logTotal: 0,
   records: [],
   hostRecords: [],
   cancelRequests: 0,
@@ -221,6 +330,7 @@ export class AwsGuidedWebRunner {
   private reviewed?: Reviewed;
   /** Set when the server starts shutting down: nothing new starts from then on. */
   private closing = false;
+  private jobs = 0;
 
   constructor(private readonly options: AwsGuidedRunnerOptions) {
     this.root = resolve(options.root);
@@ -288,12 +398,12 @@ export class AwsGuidedWebRunner {
     return this.exclusive(async (activity) => {
       const progress = await this.probe(activity, name);
       if (!progress) return { status: 'status' as const, configured: false };
-      let summary: GuidedText[] | undefined;
+      let summary: GuidedSummaryTable | undefined;
       if (progress.run === 'absent') {
         const answers = (await this.io.readEnvironmentFile(this.root, name, 'answers.json')) ?? {};
         const config = (await this.io.readEnvironmentFile(this.root, name, 'config.json')) ?? {};
         const facts = savedGuidedFacts(answers, config, progress);
-        summary = guidedSummaryItems(
+        summary = guidedSummaryTable(
           { ...facts, caDigest: (await digestCaFile(facts.caPath)) ?? '?' },
           name
         );
@@ -343,27 +453,76 @@ export class AwsGuidedWebRunner {
           caPath: facts.caPath,
           caDigest: facts.caDigest,
         };
-      return { status: 'review' as const, summary: guidedSummaryItems(facts, input.name) };
+      return { status: 'review' as const, summary: guidedSummaryTable(facts, input.name) };
     });
   }
 
   /**
    * Issues the setup link and starts waiting for the passkey. The URL goes only to this caller.
+   *
+   * Before the engine is asked, the console host must resolve on this computer (a link that does
+   * not open yet is of no use, and a lookup that fails now is cached); `skipDnsCheck` issues
+   * anyway. Once the engine has issued, the answer always carries the link: a wait that cannot
+   * start is reported beside it (`waitStarted: false`), never instead of it.
    */
   async issueAdmin(
     name: string,
-    email: string
-  ): Promise<{ setupUrl: string; expiresAt: number } | Blocked> {
-    const link = await this.exclusive(async (activity) => {
+    email: string,
+    options: { skipDnsCheck?: boolean } = {}
+  ): Promise<IssueAdminResult> {
+    await this.untilJobUnwinds();
+    const outcome = await this.exclusive(async (activity) => {
+      if (!options.skipDnsCheck) {
+        const host = await this.consoleHost(name);
+        if (host && !(await (this.options.resolveHost ?? systemResolves)(host)))
+          return { status: 'dns-pending' as const, host };
+      }
       const value = await this.call(activity, 'issue-admin', ['--name', name, '--email', email]);
       const issued = readIssuedLink(value);
       if (!issued) throw new Stop('blocked', PROCESS_FAILED);
-      return issued;
+      const issuedEmail = typeof value.email === 'string' ? value.email : email.toLowerCase();
+      return { ...issued, email: issuedEmail };
     });
-    if ('status' in link) return link;
-    const expiresAt = link.expiresAt;
-    this.launch('admin', name, (activity) => this.adminJob(activity, name, expiresAt));
-    return link;
+    if ('status' in outcome) return outcome;
+    const { setupUrl, expiresAt, email: issuedEmail } = outcome;
+    try {
+      this.launch('admin', name, (activity) => this.adminJob(activity, name, expiresAt));
+      this.current.adminEmail = issuedEmail;
+      return { setupUrl, expiresAt };
+    } catch (error) {
+      const waitCode = error instanceof AwsGuidedWebError ? error.code : 'aws_web_operation_failed';
+      if (this.current.name === name) this.current.adminEmail = issuedEmail;
+      return { setupUrl, expiresAt, waitStarted: false, waitCode };
+    }
+  }
+
+  /**
+   * A job that has reached its end (the build ends at awaiting-admin, a wait at link-ended or
+   * complete) may still be unwinding: a request that comes in right then waits for it instead of
+   * being refused. Also when the build's last step (the signing keys) is about to hand over.
+   */
+  private async untilJobUnwinds() {
+    const activity = this.activity;
+    if (activity?.kind !== 'job' || this.current.state !== 'running') return;
+    if (
+      !['signing-keys', 'awaiting-admin', 'link-ended', 'complete'].includes(
+        this.current.phase ?? ''
+      )
+    )
+      return;
+    await activity.done;
+  }
+
+  /** The console host of a saved environment (its answers' origin), if it has one. */
+  private async consoleHost(name: string): Promise<string | undefined> {
+    const answers = await this.io.readEnvironmentFile(this.root, name, 'answers.json');
+    const origin = typeof answers?.consoleOrigin === 'string' ? answers.consoleOrigin : '';
+    try {
+      const url = new URL(origin);
+      return url.protocol === 'https:' && url.hostname ? url.hostname : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   // ---- jobs ------------------------------------------------------------------------------------
@@ -417,6 +576,7 @@ export class AwsGuidedWebRunner {
     this.current.configured = true;
     this.current.inputs = undefined;
     this.current.profile = (await this.savedProfile(name)) ?? this.current.profile;
+    this.known(progress);
     if (progress.run === 'absent' && !confirmed)
       throw new Stop('blocked', 'aws_web_confirmation_required');
     const remaining = guidedRemainingSteps(progress);
@@ -452,6 +612,7 @@ export class AwsGuidedWebRunner {
     this.current.configured = true;
     this.current.inputs = undefined;
     this.current.profile = (await this.savedProfile(name)) ?? this.current.profile;
+    this.known(progress);
     if (!progress.enrolled && !progress.closed && progress.finalized !== 'complete') {
       this.phase('enrolment');
       let expiresAt = issuedExpiresAt;
@@ -513,7 +674,12 @@ export class AwsGuidedWebRunner {
         { command: step.command, args: [...step.args] },
         this.root,
         activity.controller.signal,
-        { force: activity.force.signal, stopGraceMs: BUILD_STOP_GRACE_MS }
+        {
+          force: activity.force.signal,
+          stopGraceMs: BUILD_STOP_GRACE_MS,
+          // Shown in the detailed log only, line by line through redactLogLine.
+          onOutput: (line) => this.log(`build ${step.id}: ${line}`),
+        }
       );
       if (activity.controller.signal.aborted) throw new Stop('cancelled', 'interrupted');
       if (!result.ok) throw new Stop('failed', `aws_web_build_failed_${step.id}`);
@@ -650,12 +816,32 @@ export class AwsGuidedWebRunner {
 
   // ---- plumbing --------------------------------------------------------------------------------
 
+  /** What the saved progress says that the browser shows: where `run` stopped, the admin address. */
+  private known(progress: GuidedProgress) {
+    // The engine names a stage only while `run` (the console included) is unfinished.
+    if (progress.stage) this.current.runStart = progress.stage;
+    if (progress.adminEmail) this.current.adminEmail = progress.adminEmail;
+  }
+
+  /** One line of the detailed log (redacted; the oldest lines go once LOG_LINES are kept). */
+  private log(line: string) {
+    const text = redactLogLine(line);
+    if (text === undefined) return;
+    const snapshot = this.current;
+    const time = new Date(this.io.now()).toTimeString().slice(0, 8);
+    snapshot.log.push(`[${time}] ${text}`);
+    if (snapshot.log.length > LOG_LINES) snapshot.log.splice(0, snapshot.log.length - LOG_LINES);
+    snapshot.logTotal += 1;
+  }
+
   private phase(phase: AwsGuidedPhase) {
     this.current.phase = phase;
+    this.log(`phase: ${phase}`);
   }
 
   private onStage(event: GuidedProgressEvent) {
     if (!STAGE.test(event.stage) || !STAGE_STATUS.test(event.status)) return;
+    this.log(`stage ${event.stage}: ${event.status}`);
     const stages = this.current.stages;
     const last = stages.at(-1);
     if (last?.stage === event.stage) last.status = event.status;
@@ -703,6 +889,9 @@ export class AwsGuidedWebRunner {
     onProgress?: (event: GuidedProgressEvent) => void
   ): Promise<Record<string, unknown>> {
     if (activity.controller.signal.aborted) throw new Stop('cancelled', 'interrupted');
+    // The subcommand's name and its result code only: never its arguments or its answer.
+    const logged = activity.kind === 'job';
+    if (logged) this.log(`engine ${subcommand}: started`);
     const interrupts: InterruptSource = {
       subscribe(listener) {
         activity.listeners.add(listener);
@@ -714,6 +903,7 @@ export class AwsGuidedWebRunner {
       signal: activity.controller.signal,
       interrupts,
     });
+    if (logged) this.log(`engine ${subcommand}: ${result.ok ? 'done' : result.code}`);
     if (result.ok) return result.value;
     if (result.code === ENGINE_STOPPED_FORCED) throw new Stop('blocked', result.code);
     if (
@@ -779,8 +969,10 @@ export class AwsGuidedWebRunner {
   ) {
     const activity = this.begin('job');
     const previous = this.current;
+    this.jobs += 1;
     this.current = {
       ...emptySnapshot(),
+      jobId: this.jobs,
       state: 'running',
       job,
       name,
@@ -794,6 +986,7 @@ export class AwsGuidedWebRunner {
             records: previous.records,
             hostRecords: previous.hostRecords,
             profile: previous.profile,
+            adminEmail: previous.adminEmail,
           }
         : {}),
     };
@@ -820,6 +1013,8 @@ export class AwsGuidedWebRunner {
           snapshot.code = 'aws_web_operation_failed';
         }
       } finally {
+        if (this.current === snapshot)
+          this.log(`job ended: ${snapshot.state}${snapshot.code ? ` ${snapshot.code}` : ''}`);
         this.end(activity);
       }
     })();

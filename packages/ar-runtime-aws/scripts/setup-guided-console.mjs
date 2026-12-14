@@ -11,7 +11,8 @@
  *   console-upload   (operator)  its ZIP, content-addressed and version-pinned in the assets bucket
  *   console          (operator)  deploy/admin-console-workload.yaml through the console service role
  *   console-static   (operator)  the hashed static files into the stack's static bucket
- *   console-dns      (bootstrap) route53 mode: A/AAAA aliases; manual mode waits until it resolves
+ *   console-dns      (bootstrap) route53 mode: A/AAAA aliases, then waits until Route 53 reports
+ *                                the change in sync; manual mode waits until it resolves
  *   console-ready    (none)      GET <console origin>/health/ready over HTTPS answers ready
  *
  * The console sits after the executor's `complete` because it needs the workload's API custom
@@ -62,6 +63,7 @@ import {
   hostResolvesTo,
   readCertificates,
   validationRecords,
+  zoneChangeInSync,
 } from './setup-guided-domain.mjs';
 import { readGuidedFile, writeGuidedFile } from './setup-guided-layout.mjs';
 
@@ -528,17 +530,29 @@ async function runStage(stage, context) {
     if (!/^d[a-z0-9]{1,32}\.cloudfront\.net$/u.test(distribution)) fail('console_output_invalid');
     const host = consoleHost(origin);
     if (domain.mode === 'route53') {
-      const records = await ensureZoneRecords(
-        (await transports()).regional,
-        domain,
-        aliasRecords(host, distribution),
-        'Authrim console host alias'
-      );
-      return {
-        mode: domain.mode,
-        distribution,
-        records: records.map(({ name, type, state: s }) => ({ name, type, state: s })),
-      };
+      const aws = (await transports()).regional;
+      const listed = (records) =>
+        records.map(({ name, type, state: s }) => ({ name, type, state: s }));
+      // The change sent by an earlier poll (or an interrupted run): only waited for, never re-sent.
+      let change = state.stages['console-dns']?.aliasChange;
+      if (!change) {
+        const records = await ensureZoneRecords(
+          aws,
+          domain,
+          aliasRecords(host, distribution),
+          'Authrim console host alias',
+          async (id, states) => {
+            state.stages['console-dns'] = { aliasChange: { id, records: listed(states) } };
+            await save();
+          }
+        );
+        // Nothing sent: the aliases were already there (no change of this run to wait for).
+        change = state.stages['console-dns']?.aliasChange ?? { records: listed(records) };
+      }
+      // Bounded by the run's deadline: each poll asks once, and the run waits between polls.
+      if (change.id !== undefined && !(await zoneChangeInSync(aws, change.id)))
+        return { status: 'inProgress' };
+      return { mode: domain.mode, distribution, records: change.records };
     }
     if (!(await hostResolvesTo(host, distribution, dependencies.resolver)))
       return { status: 'inProgress' };

@@ -8,16 +8,22 @@
  * created. Every AWS fact and action stays in the engine (packages/ar-runtime-aws).
  */
 
-export type AwsGuidedWrites = 'administration' | 'settings' | 'none';
+export type AwsGuidedWrites = 'clients' | 'directory' | 'administration' | 'settings' | 'none';
 export type AwsGuidedDatabase = 'postgresql' | 'aurora-postgresql';
 
-export const AWS_GUIDED_WRITES: readonly AwsGuidedWrites[] = ['administration', 'settings', 'none'];
+export const AWS_GUIDED_WRITES: readonly AwsGuidedWrites[] = [
+  'clients',
+  'directory',
+  'administration',
+  'settings',
+  'none',
+];
 export const AWS_GUIDED_DATABASES: readonly AwsGuidedDatabase[] = [
   'postgresql',
   'aurora-postgresql',
 ];
 /** What `finalize` enables when nothing else was chosen (the CLI's default for `--writes`). */
-export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'administration';
+export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'clients';
 
 /**
  * The pinned default of the Lambda Web Adapter arm64 layer version the console runs on: the version
@@ -96,6 +102,121 @@ export function guidedBlockedGroup(code: string): string | undefined {
   return undefined;
 }
 
+/**
+ * The web wizard's own message groups (`awsWeb.blocked.<group>`, else `awsGuided.blocked.<group>`)
+ * for the engine's other codes: every `aws_setup_guided_*` and `aws_admin_setup_*` code the engine
+ * can return has a worded message in the wizard (aws-guided-steps.test.ts derives the list from
+ * the engine's source). The terminal keeps GUIDED_BLOCKED_GROUPS only.
+ */
+export const GUIDED_WEB_BLOCKED_GROUPS: Record<string, readonly string[]> = {
+  adminPendingConflict: ['aws_admin_setup_pending_admin_conflict'],
+  adminClosed: ['aws_admin_setup_closed', 'aws_setup_guided_admin_setup_closed'],
+  adminHasPasskey: ['aws_admin_setup_admin_has_passkey'],
+  adminInactive: ['aws_admin_setup_admin_inactive'],
+  adminNotEnrolled: ['aws_admin_setup_not_enrolled', 'aws_setup_guided_finalize_requires_close'],
+  adminSetupState: ['aws_admin_setup_role_missing', 'aws_admin_setup_profile_not_setup'],
+  consoleNotReady: ['aws_setup_guided_console_not_ready'],
+  notConfigured: [NOT_CONFIGURED],
+  regionRequired: [REGION_REQUIRED],
+  runIncomplete: [
+    'aws_setup_guided_run_incomplete',
+    'aws_setup_guided_finalize_requires_complete_phase_one',
+  ],
+  finalizeStarted: [
+    'aws_setup_guided_finalize_started',
+    'aws_setup_guided_finalize_requires_open_phase_one',
+  ],
+  certificate: [
+    'aws_setup_guided_domain_certificate_not_issuable',
+    'aws_setup_guided_domain_certificate_request_unresolved',
+  ],
+  inputs: [
+    'aws_setup_guided_finalize_source_changed',
+    'aws_setup_guided_console_package_changed',
+    'aws_setup_guided_console_static_mismatch',
+    'aws_setup_guided_console_state_plan_mismatch',
+    'aws_setup_guided_console_dependency_changed',
+    'aws_setup_guided_region_mismatch',
+  ],
+  answers: ['aws_setup_guided_domain_changed'],
+  consoleBuild: [
+    'aws_setup_guided_console_package_failed',
+    'aws_setup_guided_console_package_invalid',
+    'aws_setup_guided_console_start_build_failed',
+    'aws_setup_guided_console_static_invalid',
+  ],
+  unexpectedAws: [
+    'aws_setup_guided_domain_response_invalid',
+    'aws_setup_guided_console_output_invalid',
+    'aws_setup_guided_identity_invalid',
+    'aws_setup_guided_prefix_list_invalid',
+    'aws_setup_guided_finalize_state_invalid',
+    'aws_setup_guided_origin_verify_secret_source_invalid',
+  ],
+  localState: [
+    'aws_setup_guided_record_invalid',
+    'aws_setup_guided_directory_invalid',
+    'aws_setup_guided_answers_invalid',
+    'aws_setup_guided_name_invalid',
+  ],
+  internal: [
+    'aws_setup_guided_arguments_invalid',
+    'aws_setup_guided_stage_unknown',
+    'aws_setup_guided_console_origin_invalid',
+    'aws_setup_guided_console_not_planned',
+    'aws_setup_guided_domain_not_prepared',
+  ],
+};
+/** Codes the engine builds with a variable ending (`console_output_missing_<output>`). */
+export const GUIDED_WEB_BLOCKED_PREFIXES: readonly (readonly [string, string])[] = [
+  ['aws_setup_guided_console_output_missing_', 'unexpectedAws'],
+];
+
+/** The wizard's message group of a blocked code: the terminal's group first, then its own. */
+export function guidedWebBlockedGroup(code: string): string | undefined {
+  const shared = guidedBlockedGroup(code);
+  if (shared) return shared;
+  for (const [group, codes] of Object.entries(GUIDED_WEB_BLOCKED_GROUPS))
+    if (codes.includes(code)) return group;
+  for (const [prefix, group] of GUIDED_WEB_BLOCKED_PREFIXES)
+    if (code.startsWith(prefix) && /^[a-z0-9_]{1,100}$/u.test(code)) return group;
+  return undefined;
+}
+
+/**
+ * The stages of the engine's `run` for a new environment with a console, in order: the same list
+ * as `guidedRunStages(config)` of packages/ar-runtime-aws/scripts/setup-guided.mjs (the executor's
+ * stages with `domain` first, `certificates` after `manifest` and the console stages after
+ * `complete`). aws-guided-steps.test.ts compares the two, so they cannot drift apart.
+ */
+export const GUIDED_RUN_STAGES: readonly string[] = [
+  'domain',
+  'bootstrap',
+  'foundation',
+  'access',
+  'endpoint',
+  'access-bind',
+  'prepare',
+  'upload',
+  'database',
+  'initialize',
+  'restore',
+  'verify',
+  'sp-prepare',
+  'manifest',
+  'certificates',
+  'runtime-bind',
+  'workload',
+  'complete',
+  'console-bind',
+  'console-package',
+  'console-upload',
+  'console',
+  'console-static',
+  'console-dns',
+  'console-ready',
+];
+
 /** A value from an engine file or result as text, or the fallback. */
 export const plainText = (value: unknown, fallback: string): string =>
   typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
@@ -113,13 +234,25 @@ export interface GuidedProgress {
   finalized: string;
   /** What the environment was (or is being) finalized with; absent before, or on an older engine. */
   writes?: AwsGuidedWrites;
+  /** The stage an unfinished `run` stopped at (the engine's `stage`), when it says. */
+  stage?: string;
+  /** The address the first setup link was issued for (newer engines record it). */
+  adminEmail?: string;
 }
+
+const PROGRESS_STAGE = /^[a-z0-9][a-z0-9-]{0,63}$/u;
 
 /** The engine's `status` result as progress. */
 export function readGuidedProgress(value: Record<string, unknown>): GuidedProgress {
   const steps = (value.steps ?? {}) as Record<string, unknown>;
   const text = (item: unknown) => (typeof item === 'string' ? item : undefined);
+  const stage = text(value.stage);
+  const adminEmail = text(value.adminEmail);
   return {
+    ...(stage && PROGRESS_STAGE.test(stage) ? { stage } : {}),
+    ...(adminEmail && adminEmail.length <= 254 && GUIDED_EMAIL.test(adminEmail)
+      ? { adminEmail }
+      : {}),
     run: text(steps.run) ?? 'absent',
     console: text(steps.console),
     domain: text(steps.domain),
@@ -403,4 +536,69 @@ export function guidedSummaryItems(facts: GuidedFacts, name: string): GuidedText
     ...(facts.email ? [{ key: 'awsGuided.summary.email', params: { email: facts.email } }] : []),
     { key: 'awsGuided.summary.identities' },
   ];
+}
+
+/**
+ * One row of the web wizard's "What will be created" table: a label key and either a plain value
+ * or a value key (with its parameters). `code` marks a path or digest, shown in monospace.
+ */
+export interface GuidedSummaryRow {
+  label: string;
+  value?: string;
+  valueKey?: string;
+  valueParams?: Record<string, string | number>;
+  code?: boolean;
+}
+
+export interface GuidedSummaryTable {
+  rows: GuidedSummaryRow[];
+  /** The sentence shown below the table. */
+  note: string;
+}
+
+/** The same facts as guidedSummaryItems, as label / value rows for the web wizard. */
+export function guidedSummaryTable(facts: GuidedFacts, name: string): GuidedSummaryTable {
+  const dns: Pick<GuidedSummaryRow, 'valueKey' | 'valueParams'> =
+    facts.dns === 'route53' && facts.zone
+      ? { valueKey: 'awsWeb.summary.dns.automatic', valueParams: { zone: facts.zone } }
+      : {
+          valueKey:
+            facts.dns === 'manual'
+              ? 'awsWeb.summary.dns.manual'
+              : facts.dns === 'route53'
+                ? 'awsWeb.summary.dns.auto'
+                : 'awsWeb.summary.dns.unknown',
+        };
+  return {
+    rows: [
+      { label: 'awsWeb.summary.account', value: facts.account, code: true },
+      { label: 'awsWeb.summary.region', value: facts.region, code: true },
+      ...(facts.principal
+        ? [{ label: 'awsWeb.summary.principal', value: facts.principal, code: true }]
+        : []),
+      { label: 'awsWeb.summary.name', value: name },
+      facts.stacks.length > 0
+        ? { label: 'awsWeb.summary.stacks', value: facts.stacks.join(', ') }
+        : { label: 'awsWeb.summary.stacks', valueKey: 'awsWeb.summary.stacksGeneric' },
+      {
+        label: 'awsWeb.summary.database',
+        valueKey:
+          facts.database === 'aurora-postgresql'
+            ? 'awsGuided.database.aurora'
+            : 'awsGuided.database.rds',
+      },
+      { label: 'awsWeb.summary.console', value: `https://${facts.host}` },
+      { label: 'awsWeb.summary.dns', ...dns },
+      { label: 'awsWeb.summary.layer', value: String(facts.layer) },
+      { label: 'awsWeb.summary.caPath', value: facts.caPath, code: true },
+      { label: 'awsWeb.summary.caDigest', value: facts.caDigest, code: true },
+      ...(facts.email ? [{ label: 'awsWeb.summary.email', value: facts.email }] : []),
+      // The web wizard always finalizes a new environment with the default write set.
+      {
+        label: 'awsWeb.summary.writes',
+        valueKey: `awsGuided.final.writes.${DEFAULT_GUIDED_WRITES}`,
+      },
+    ],
+    note: 'awsGuided.summary.identities',
+  };
 }

@@ -323,9 +323,11 @@ export function aliasRecords(host, distributionDomain) {
  * Creates the wanted records in the hosted zone unless they already exist with the same value.
  * Any other record at a wanted name that would be replaced or clash (a CNAME, or an A/AAAA with
  * another target) is a conflict; the tool never changes or deletes it. Returns each record's
- * state: `created` or `present`.
+ * state: `created` or `present`. When a change was sent, `onChange(changeId, states)` is awaited
+ * right after Route 53 accepted it, so that a caller can keep the id and wait for it to be in sync
+ * (`zoneChangeInSync`).
  */
-export async function ensureZoneRecords(aws, domain, wanted, comment) {
+export async function ensureZoneRecords(aws, domain, wanted, comment, onChange) {
   const states = [];
   const changes = [];
   for (const record of wanted) {
@@ -378,8 +380,24 @@ export async function ensureZoneRecords(aws, domain, wanted, comment) {
       ChangeBatch: { Comment: comment, Changes: changes },
     });
     if (typeof response.ChangeInfo?.Id !== 'string') fail('domain_response_invalid');
+    await onChange?.(response.ChangeInfo.Id, states);
   }
   return states;
+}
+
+/**
+ * Whether a record change is in sync: Route 53 reports `INSYNC` once every one of its
+ * authoritative servers answers with it. Until then a resolver can still be told the name does
+ * not exist and keep that answer for the zone's negative TTL, so nothing resolves or requests the
+ * host before this is true. `PENDING` is false; any other answer is refused.
+ */
+export async function zoneChangeInSync(aws, changeId) {
+  const response = await aws('route53', 'get-change', { Id: changeId });
+  const status = response.ChangeInfo?.Status;
+  const bare = (id) => (typeof id === 'string' ? id.replace(/^\/change\//u, '') : undefined);
+  if (bare(response.ChangeInfo?.Id) !== bare(changeId) || !['PENDING', 'INSYNC'].includes(status))
+    fail('domain_response_invalid');
+  return status === 'INSYNC';
 }
 
 /** The manual mode's list: validation CNAMEs, then the host's record once the target exists. */
@@ -431,21 +449,50 @@ export function readinessUrl(origin) {
   return `${origin}/health/ready`;
 }
 
+/** The DNS servers answered that the name (or its records) does not exist: a real answer. */
+const NOT_FOUND = new Set(['ENOTFOUND', 'ENODATA', 'NXDOMAIN', 'NOTFOUND']);
+
 /**
- * Address lookup for the readiness request. The name was created minutes ago, and the operating
- * system's cache can keep answering "no such host" from before the record existed, long after
- * the DNS servers answer. Ask the configured DNS servers directly (as `hostResolvesTo` does) and
- * fall back to the system lookup. The TLS check still verifies the host name.
+ * Set to `1` on a computer whose operating system resolves the console host through a resolver of
+ * its own for that domain (a VPN's, say) while the default DNS servers deny the name: the
+ * readiness lookup then asks the system only, giving up the protection described below.
  */
-export function freshLookup(hostname, options, callback) {
-  const resolver = defaultResolver();
+export const SYSTEM_DNS_ENV = 'AUTHRIM_SETUP_SYSTEM_DNS';
+
+/**
+ * Address lookup for the readiness request. The name was created moments ago, and the operating
+ * system's resolver caches a "no such host" answer (for the zone's negative TTL, 15 minutes with
+ * Route 53's default SOA) long after the DNS servers know the record. So the configured DNS
+ * servers are asked directly (as `hostResolvesTo` does), and the system lookup is used only when
+ * a query to those servers failed outright: never when they answered that the name does not exist
+ * yet, since that is exactly the answer the system would then keep and hand to the browser. The
+ * TLS check still verifies the host name.
+ */
+export function freshLookup(
+  hostname,
+  options,
+  callback,
+  {
+    resolver = defaultResolver(),
+    fallback = systemLookup,
+    systemOnly = process.env[SYSTEM_DNS_ENV] === '1',
+  } = {}
+) {
+  if (systemOnly) return fallback(hostname, options, callback);
   const family = typeof options === 'number' ? options : (options?.family ?? 0);
   const wants = (value) => family === 0 || family === value || family === `IPv${value}`;
+  // A family whose query failed for another reason than "not found" (a timeout, an unreachable
+  // server) got no answer: only then may the system be asked, and an answer for the other family
+  // (AAAA "no data" beside an A timeout) does not stand in for it.
+  let unanswered = false;
   const list = (value, query) =>
     wants(value)
       ? query().then(
           (addresses) => addresses.map((address) => ({ address, family: value })),
-          () => []
+          (error) => {
+            if (!NOT_FOUND.has(error?.code)) unanswered = true;
+            return [];
+          }
         )
       : [];
   // Only the wanted family is asked: a query that nobody awaits must not be started.
@@ -454,7 +501,14 @@ export function freshLookup(hostname, options, callback) {
     list(6, () => resolver.resolve6(hostname)),
   ]).then(([v4, v6]) => {
     const found = [...v4, ...v6];
-    if (found.length === 0) return systemLookup(hostname, options, callback);
+    if (found.length === 0) {
+      if (unanswered) return fallback(hostname, options, callback);
+      const error = Object.assign(new Error(`queryA ENOTFOUND ${hostname}`), {
+        code: 'ENOTFOUND',
+        hostname,
+      });
+      return callback(error);
+    }
     if (options?.all) return callback(null, found);
     return callback(null, found[0].address, found[0].family);
   });
