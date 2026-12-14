@@ -4,6 +4,7 @@
  */
 
 import type { Translations } from '../types.js';
+import { awsGuidedEn } from './aws-guided.js';
 
 const id: Translations = {
   // Language selection
@@ -1454,6 +1455,9 @@ const id: Translations = {
 
   // Web UI starting
   'webUi.starting': 'Memulai UI Web...',
+
+  // Not translated yet: the guided AWS setup texts fall back to English (key parity is tested).
+  ...awsGuidedEn,
 };
 
 export default id;

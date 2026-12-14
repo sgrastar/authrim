@@ -4,6 +4,7 @@
  */
 
 import type { Translations } from '../types.js';
+import { awsGuidedEn } from './aws-guided.js';
 
 const de: Translations = {
   // Language selection
@@ -1477,6 +1478,9 @@ const de: Translations = {
 
   // Web UI starting
   'webUi.starting': 'Starte Web-Oberfläche...',
+
+  // Not translated yet: the guided AWS setup texts fall back to English (key parity is tested).
+  ...awsGuidedEn,
 };
 
 export default de;

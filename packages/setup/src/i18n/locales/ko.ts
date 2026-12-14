@@ -4,6 +4,7 @@
  */
 
 import type { Translations } from '../types.js';
+import { awsGuidedEn } from './aws-guided.js';
 
 const ko: Translations = {
   // Language selection
@@ -1432,6 +1433,9 @@ const ko: Translations = {
 
   // Web UI starting
   'webUi.starting': 'Web UI 시작 중...',
+
+  // Not translated yet: the guided AWS setup texts fall back to English (key parity is tested).
+  ...awsGuidedEn,
 };
 
 export default ko;

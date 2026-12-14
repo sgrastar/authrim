@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { Command, Option } from 'commander';
+import type { AwsInitOptions } from './aws-guided.js';
 
 export interface AwsSetupOptions {
   accountId: string;
@@ -35,7 +36,7 @@ function executeScript(script: string, args: string[], rootDir: string): Promise
   });
 }
 
-async function requireScript(rootDir: string, name: string): Promise<string> {
+export async function requireScript(rootDir: string, name: string): Promise<string> {
   const script = join(rootDir, 'packages', 'ar-runtime-aws', 'scripts', name);
   const metadata = await lstat(script);
   if (!metadata.isFile() || metadata.isSymbolicLink()) throw new Error('aws_source_missing');
@@ -159,6 +160,30 @@ export function registerAwsCommands(program: Command): void {
     .option('--config <path>', 'Public deployment config; creates an executable plan locally')
     .action(async (options: AwsSetupOptions) => {
       process.exitCode = await runAwsSetupCommand('plan', options);
+    });
+  aws
+    .command('init')
+    .description('Guided AWS setup: questions, automatic creation, first administrator passkey')
+    .option('--name <env>', 'Environment name (asked when omitted)')
+    .option('--lang <code>', 'Language (en, ja, zh-CN, etc.)')
+    .addOption(
+      new Option('--writes <scope>', 'What Admin API writes are enabled at the end')
+        .choices(['administration', 'settings', 'none'])
+        .default('administration')
+    )
+    .option('--source <path>', 'Authrim source repository (defaults to current directory)')
+    .option(
+      '--web-adapter-layer-version <n>',
+      'Lambda Web Adapter arm64 layer version for the console (default: the pinned version)'
+    )
+    .option(
+      '--ca-bundle <path>',
+      'Absolute path of an RDS CA bundle file (default: AWS regional bundle, downloaded)'
+    )
+    .action(async (options: AwsInitOptions) => {
+      // Loaded on use: the guided flow imports this module for its script lookup.
+      const { runAwsInit } = await import('./aws-guided.js');
+      process.exitCode = await runAwsInit(options);
     });
   for (const mode of ['apply', 'resume', 'status'] as const) {
     const command = aws

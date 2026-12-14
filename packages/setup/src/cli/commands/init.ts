@@ -1522,12 +1522,23 @@ async function runCliSetup(options: InitOptions): Promise<void> {
           description: t('menu.loadDesc'),
         },
         {
+          value: 'aws',
+          name: `☁️  ${t('menu.aws')}`,
+          description: t('menu.awsDesc'),
+        },
+        {
           value: 'exit',
           name: `❌ ${t('menu.exit')}`,
           description: t('menu.exitDesc'),
         },
       ],
     });
+
+    if (setupMode === 'aws') {
+      const { runAwsInit } = await import('./aws-guided.js');
+      process.exitCode = await runAwsInit({ initialized: true });
+      break;
+    }
 
     if (setupMode === 'exit') {
       console.log('');
