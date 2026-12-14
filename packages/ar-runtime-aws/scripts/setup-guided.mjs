@@ -6,10 +6,18 @@
  *                                                              read-only account facts; with a
  *                                                              host also `dns` (automatic|manual)
  *                                                              and `hostedZone` {id, name}
- *   configure     --answers <file>                             the console package (pinned), the
+ *   configure     --answers <file> [--expected-account <id>] [--expected-principal <arn>]
+ *                                                              the console package (pinned), the
  *                                                              input and origin-verify secrets,
  *                                                              the console host's zone and
- *                                                              certificates, config.json
+ *                                                              certificates, config.json; with
+ *                                                              --expected-account (or
+ *                                                              --expected-principal) it refuses
+ *                                                              (expected_account_mismatch,
+ *                                                              expected_principal_mismatch)
+ *                                                              before any write when the profile
+ *                                                              resolves to another account (or
+ *                                                              bootstrap principal)
  *   domain        --name <n>                                   the console host's DNS records
  *   domain-status --name <n>                                   certificates issued? host resolves?
  *   run           --name <n> [--through <stage>]               plan, apply and resume to the end,
@@ -110,10 +118,12 @@ const digest = (value) => setupDigest(canonicalSetupJson(value));
 export const GUIDED_RUN_TIMEOUT_MS = 2 * 60 * 60_000;
 const GUIDED_POLL_MS = 15_000;
 const MFA = ['mfa-serial', 'mfa-code'];
+/** A bootstrap principal as derive reports it: an IAM role or an IAM user of an account. */
+const PRINCIPAL_ARN = /^arn:aws:iam::\d{12}:(?:role|user)\/[A-Za-z0-9/+=,.@_-]{1,512}$/u;
 const CONSOLE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const COMMANDS = {
   derive: ['bootstrap-profile', 'region', 'console-host'],
-  configure: ['answers'],
+  configure: ['answers', 'expected-account', 'expected-principal'],
   domain: ['name'],
   'domain-status': ['name'],
   run: ['name', 'through', ...MFA],
@@ -365,16 +375,29 @@ const commands = {
 
   async configure({ options, root, home, dependencies }) {
     if (!options.answers) fail('arguments_invalid');
+    const expectedAccount = options['expected-account'];
+    if (expectedAccount !== undefined && !/^\d{12}$/u.test(expectedAccount))
+      fail('arguments_invalid');
+    const expectedPrincipal = options['expected-principal'];
+    if (expectedPrincipal !== undefined && !PRINCIPAL_ARN.test(expectedPrincipal))
+      fail('arguments_invalid');
     const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
     const paths = guidedPaths(home, answers.name);
     return withGuidedLock(paths, async () => {
       const saved = await readGuidedFile(paths.answers);
       if (saved && !same(saved, answers)) fail('answers_changed');
-      if (!saved) await writeGuidedFile(paths.answers, answers);
       const derived = await deriveGuidedTarget(
         { bootstrapProfile: answers.bootstrapProfile, region: answers.region },
         dependencies
       );
+      // The account the operator confirmed: the profile's credentials may have changed since.
+      // Checked before anything is written, locally or in AWS.
+      if (expectedAccount !== undefined && derived.accountId !== expectedAccount)
+        fail('expected_account_mismatch');
+      // The same for the bootstrap principal: the operator role created later trusts it.
+      if (expectedPrincipal !== undefined && derived.bootstrapPrincipalArn !== expectedPrincipal)
+        fail('expected_principal_mismatch');
+      if (!saved) await writeGuidedFile(paths.answers, answers);
       const record = await readGuidedRecord(paths);
       const existing = await readGuidedFile(paths.config);
       // The console package first, before any AWS write: its digests go into the config and so

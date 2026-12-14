@@ -30,20 +30,49 @@ import {
 } from './aws-guided-engine.js';
 import { CaBundleError, digestCaFile, ensureCaBundle, type CaFetcher } from './aws-guided-ca.js';
 import { createGuidedIo, type GuidedIo, type GuidedSpinner } from './aws-guided-io.js';
+import { blockedMessage, box, phaseName, recordRows, recordsTable } from './aws-guided-messages.js';
 import {
-  blockedMessage,
-  box,
+  afterInfrastructure,
+  buildGuidedAnswers,
+  certificatesIssued,
+  DEFAULT_WEB_ADAPTER_LAYER_VERSION,
+  deriveArguments,
+  DNS_POLL_MS,
+  DOMAIN_RECORD_RETRY_MS,
+  ENROLMENT_POLL_MS,
+  GUIDED_BUILD_STEPS,
+  GUIDED_EMAIL,
+  GUIDED_PRINCIPAL,
+  GUIDED_HOST,
+  GUIDED_REGION,
+  GUIDED_WAIT_LIMIT_MS,
+  guidedDnsFacts,
+  guidedRemainingSteps,
+  guidedSummaryItems,
+  hostRecordRows,
   LOGIN_REQUIRED,
   MFA_INVALID,
   MFA_REQUIRED,
   NOT_CONFIGURED,
-  phaseName,
-  recordRows,
-  recordsTable,
+  plainText as plain,
+  PROCESS_FAILED,
+  readAdminState,
+  readGuidedProgress as readProgress,
+  readIssuedLink,
   REGION_REQUIRED,
-} from './aws-guided-messages.js';
+  resolveFinalizeWrites,
+  RUN_TIMEOUT,
+  savedGuidedFacts,
+  shouldAskForRecordsAgain,
+  translateGuidedText,
+  type AwsGuidedDatabase as Database,
+  type AwsGuidedWrites,
+  type GuidedFacts as Facts,
+  type GuidedProgress as Progress,
+} from '../../core/aws-guided-steps.js';
 
-export type AwsInitWrites = 'administration' | 'settings' | 'none';
+export type AwsInitWrites = AwsGuidedWrites;
+export { DEFAULT_WEB_ADAPTER_LAYER_VERSION };
 
 export interface AwsInitOptions {
   name?: string;
@@ -59,12 +88,6 @@ export interface AwsInitOptions {
   initialized?: boolean;
 }
 
-/**
- * The pinned default of the Lambda Web Adapter arm64 layer version the console runs on: the version
- * the project's real-AWS console trial used. `--web-adapter-layer-version` overrides it.
- */
-export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
-
 export interface AwsInitDependencies {
   engine?: GuidedEngine;
   io?: GuidedIo;
@@ -79,23 +102,18 @@ export interface AwsInitDependencies {
   fetchCaBundle?: CaFetcher;
 }
 
-/** The engine's environment name rule (setup-guided-layout.mjs); the engine re-checks it. */
+/**
+ * The engine's environment name rule (setup-guided-layout.mjs); the engine re-checks it. The shared
+ * GUIDED_ENVIRONMENT_NAME (core/aws-guided-steps.ts) is the same rule; tests pin both to the engine.
+ */
 // Same rule as the engine's ENVIRONMENT_NAME (setup-execution-plan.mjs): the endings below are the
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 const ENVIRONMENT_NAME =
   /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
-const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
-const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
+const REGION = GUIDED_REGION;
+const HOST = GUIDED_HOST;
 const MFA_SERIAL = /^arn:aws:iam::\d{12}:mfa\/[A-Za-z0-9+=,.@_/-]{1,512}$/u;
-const WRITES: readonly AwsInitWrites[] = ['administration', 'settings', 'none'];
-const WAIT_LIMIT_MS = 2 * 60 * 60_000;
-type Database = 'postgresql' | 'aurora-postgresql';
-
-/** A value from an engine file or result as text, or the fallback. */
-const plain = (value: unknown, fallback: string): string =>
-  typeof value === 'string' || typeof value === 'number' ? String(value) : fallback;
-
 class GuidedStop extends Error {
   constructor(
     readonly kind: 'blocked' | 'declined' | 'cancelled' | 'failed',
@@ -106,37 +124,6 @@ class GuidedStop extends Error {
   }
 }
 
-interface Progress {
-  run: string;
-  console?: string;
-  domain?: string;
-  signingKeys: boolean;
-  issueAdmin: boolean;
-  enrolled: boolean;
-  closed: boolean;
-  finalized: string;
-  /** What the environment was (or is being) finalized with; absent before, or on an older engine. */
-  writes?: AwsInitWrites;
-}
-
-function readProgress(value: Record<string, unknown>): Progress {
-  const steps = (value.steps ?? {}) as Record<string, unknown>;
-  const text = (item: unknown) => (typeof item === 'string' ? item : undefined);
-  return {
-    run: text(steps.run) ?? 'absent',
-    console: text(steps.console),
-    domain: text(steps.domain),
-    signingKeys: steps.signingKeys === true,
-    issueAdmin: steps.issueAdmin === true,
-    enrolled: steps.enrolled === true,
-    closed: steps.closed === true,
-    finalized: text(steps.finalized) ?? 'absent',
-    ...(WRITES.includes(value.writes as AwsInitWrites)
-      ? { writes: value.writes as AwsInitWrites }
-      : {}),
-  };
-}
-
 /** The layer version to use: the flag, else the pinned default. */
 export function resolveWebAdapterLayerVersion(options: AwsInitOptions): number {
   if (options.webAdapterLayerVersion === undefined) return DEFAULT_WEB_ADAPTER_LAYER_VERSION;
@@ -144,22 +131,6 @@ export function resolveWebAdapterLayerVersion(options: AwsInitOptions): number {
   if (!/^\d{1,5}$/u.test(options.webAdapterLayerVersion) || layer < 1)
     throw new GuidedStop('failed', undefined, t('awsGuided.invalid.layer'));
   return layer;
-}
-
-interface Facts {
-  account: string;
-  region: string;
-  principal?: string;
-  host: string;
-  database: Database;
-  layer: number;
-  caPath: string;
-  caDigest: string;
-  email?: string;
-  dns: 'route53' | 'manual' | 'unknown';
-  /** The Route 53 zone the records go into, when DNS is automatic and the engine says which. */
-  zone?: string;
-  stacks: string[];
 }
 
 class Flow {
@@ -342,7 +313,8 @@ class Flow {
       // `configure` packages the console and pins its digests into the plan, so the builds come
       // first; they are local and create nothing in AWS.
       await this.buildStep();
-      await this.configure(answers);
+      // The account shown in the summary: configure refuses if the profile now resolves elsewhere.
+      await this.configure(answers, facts.account, facts.principal ?? '');
       progress = await this.probe();
       if (!progress) throw new GuidedStop('blocked', NOT_CONFIGURED);
       confirmed = true;
@@ -352,45 +324,49 @@ class Flow {
 
   private async proceed(initial: Progress, confirmed: boolean) {
     let progress = initial;
-    const infrastructureDone = () =>
-      progress.run === 'complete' &&
-      (progress.console === undefined || progress.console === 'complete');
-    if (!infrastructureDone()) {
-      if (progress.run === 'absent' && !confirmed) await this.summaryAndConfirm(progress);
-      await this.domainStep();
-      await this.runStep();
-      progress = {
-        ...progress,
-        run: 'complete',
-        console: progress.console ? 'complete' : undefined,
-      };
+    const remaining = guidedRemainingSteps(initial);
+    for (const item of remaining) {
+      switch (item) {
+        case 'infrastructure':
+          if (progress.run === 'absent' && !confirmed) await this.summaryAndConfirm(progress);
+          await this.domainStep();
+          await this.runStep();
+          progress = afterInfrastructure(progress);
+          break;
+        case 'signing-keys':
+          await this.step(
+            t('awsGuided.signing.running'),
+            (spinner) => this.call('signing-keys', ['--name', this.name], { spinner }),
+            t('awsGuided.signing.done')
+          );
+          break;
+        case 'enrolment':
+          await this.enrolmentStep(progress);
+          break;
+        case 'close-admin':
+          await this.step(t('awsGuided.close.running'), (spinner) =>
+            this.call('close-admin', ['--name', this.name], { spinner })
+          );
+          break;
+        case 'finalize': {
+          // A finalize already started keeps the writes it started with.
+          this.noteWritesMismatch(progress);
+          const writes = resolveFinalizeWrites(progress, this.options.writes);
+          await this.step(
+            t('awsGuided.finalize.running'),
+            (spinner) =>
+              this.call('finalize', ['--name', this.name, '--writes', writes], {
+                spinner,
+                onProgress: this.progressText(spinner),
+              }),
+            t('awsGuided.finalize.done')
+          );
+          progress = { ...progress, writes: (await this.probe())?.writes ?? writes };
+          break;
+        }
+      }
     }
-    if (!progress.signingKeys)
-      await this.step(
-        t('awsGuided.signing.running'),
-        (spinner) => this.call('signing-keys', ['--name', this.name], { spinner }),
-        t('awsGuided.signing.done')
-      );
-    if (progress.finalized !== 'complete') {
-      if (!progress.enrolled && !progress.closed) await this.enrolmentStep(progress);
-      if (!progress.closed)
-        await this.step(t('awsGuided.close.running'), (spinner) =>
-          this.call('close-admin', ['--name', this.name], { spinner })
-        );
-      // A finalize already started keeps the writes it started with.
-      this.noteWritesMismatch(progress);
-      const writes = progress.writes ?? this.options.writes ?? 'administration';
-      await this.step(
-        t('awsGuided.finalize.running'),
-        (spinner) =>
-          this.call('finalize', ['--name', this.name, '--writes', writes], {
-            spinner,
-            onProgress: this.progressText(spinner),
-          }),
-        t('awsGuided.finalize.done')
-      );
-      progress = { ...progress, writes: (await this.probe())?.writes ?? writes };
-    } else this.noteWritesMismatch(progress);
+    if (!remaining.includes('finalize')) this.noteWritesMismatch(progress);
     await this.finalBox(progress.writes);
   }
 
@@ -500,16 +476,9 @@ class Flow {
       const spinner = this.io.spinner(t('awsGuided.derive.checking'));
       spinner.start();
       try {
-        const value = await this.call(
-          'derive',
-          [
-            '--bootstrap-profile',
-            profile,
-            ...(region ? ['--region', region] : []),
-            ...(consoleHost ? ['--console-host', consoleHost] : []),
-          ],
-          { spinner }
-        );
+        const value = await this.call('derive', deriveArguments(profile, region, consoleHost), {
+          spinner,
+        });
         spinner.stop();
         return value;
       } catch (error) {
@@ -590,7 +559,6 @@ class Flow {
       .toLowerCase();
     // Read-only: does the engine find a Route 53 zone for this host? (older engines omit `dns`)
     const dnsInfo = await this.derive(this.profile, region, host);
-    const zone = (dnsInfo.hostedZone ?? {}) as Record<string, unknown>;
     const database = await this.io.prompts.select<Database>({
       message: t('awsGuided.q.database'),
       choices: [
@@ -601,20 +569,19 @@ class Flow {
     this.email = (
       await this.io.prompts.input({
         message: t('awsGuided.q.email'),
-        validate: (value) =>
-          /^[^\s@]+@[^\s@]+$/u.test(value.trim()) || t('awsGuided.invalid.email'),
+        validate: (value) => GUIDED_EMAIL.test(value.trim()) || t('awsGuided.invalid.email'),
       })
     ).trim();
 
-    const answers = {
+    const answers = buildGuidedAnswers({
       name: this.name,
       region,
-      bootstrapProfile: this.profile,
-      consoleOrigin: `https://${host}`,
-      webAdapterLayerVersion: layer,
+      profile: this.profile,
+      host,
+      layer,
       database,
-      caBundlePath: ca.path,
-    };
+      caPath: ca.path,
+    });
     return {
       answers,
       facts: {
@@ -627,11 +594,7 @@ class Flow {
         caPath: ca.path,
         caDigest: ca.sha256,
         email: this.email,
-        dns:
-          dnsInfo.dns === 'automatic' ? 'route53' : dnsInfo.dns === 'manual' ? 'manual' : 'unknown',
-        ...(dnsInfo.dns === 'automatic' && typeof zone.name === 'string'
-          ? { zone: zone.name }
-          : {}),
+        ...guidedDnsFacts(dnsInfo),
         stacks: [],
       },
     };
@@ -667,12 +630,22 @@ class Flow {
     }
   }
 
-  private async configure(answers: Record<string, unknown>) {
+  private async configure(
+    answers: Record<string, unknown>,
+    expectedAccount: string,
+    expectedPrincipal: string
+  ) {
     const file = await this.io.writeAnswers(answers);
+    const pin = [
+      ...(/^\d{12}$/u.test(expectedAccount) ? ['--expected-account', expectedAccount] : []),
+      ...(GUIDED_PRINCIPAL.test(expectedPrincipal)
+        ? ['--expected-principal', expectedPrincipal]
+        : []),
+    ];
     try {
       await this.step(
         t('awsGuided.configure.running'),
-        (spinner) => this.call('configure', ['--answers', file.path], { spinner }),
+        (spinner) => this.call('configure', ['--answers', file.path, ...pin], { spinner }),
         t('awsGuided.configure.done')
       );
     } finally {
@@ -690,17 +663,10 @@ class Flow {
       this.log(t('awsGuided.domain.auto', { host: this.host }));
       return;
     }
-    const issued = (value: Record<string, unknown>) =>
-      Object.values((value.certificates ?? {}) as Record<string, unknown>).every(
-        (status) => status === 'ISSUED'
-      );
-    for (
-      let attempt = 0;
-      recordRows(described.records).length === 0 && !issued(described) && attempt < 12;
-      attempt += 1
-    ) {
+    const issued = certificatesIssued;
+    for (let attempt = 0; shouldAskForRecordsAgain(described, attempt); attempt += 1) {
       this.log(chalk.gray(t('awsGuided.domain.noRecordsYet')));
-      await this.wait(5000);
+      await this.wait(DOMAIN_RECORD_RETRY_MS);
       described = await this.call('domain', ['--name', this.name]);
     }
     const rows = recordRows(described.records);
@@ -712,16 +678,15 @@ class Flow {
         ''
       );
     if (issued(described)) return;
-    const deadline = this.io.now() + WAIT_LIMIT_MS;
+    const deadline = this.io.now() + GUIDED_WAIT_LIMIT_MS;
     await this.step(
       t('awsGuided.domain.waitCerts'),
       async (spinner) => {
         for (;;) {
           const status = await this.call('domain-status', ['--name', this.name], { spinner });
           if (issued(status)) return;
-          if (this.io.now() > deadline)
-            throw new GuidedStop('blocked', 'aws_setup_guided_run_timeout');
-          await this.wait(this.deps.dnsPollMs ?? 15_000);
+          if (this.io.now() > deadline) throw new GuidedStop('blocked', RUN_TIMEOUT);
+          await this.wait(this.deps.dnsPollMs ?? DNS_POLL_MS);
         }
       },
       t('awsGuided.domain.certsIssued')
@@ -732,7 +697,7 @@ class Flow {
   private showHostRecord(spinner: GuidedSpinner): Promise<void> {
     return (async () => {
       const described = await this.call('domain', ['--name', this.name]);
-      const rows = recordRows(described.records).filter((row) => row.name === this.host);
+      const rows = hostRecordRows(described, this.host ?? '');
       if (rows.length === 0) return;
       spinner.stop();
       this.log(
@@ -751,58 +716,16 @@ class Flow {
   private async summaryAndConfirm(progress: Progress) {
     const answers = (await this.io.readEnvironmentFile(this.root, this.name, 'answers.json')) ?? {};
     const config = (await this.io.readEnvironmentFile(this.root, this.name, 'config.json')) ?? {};
-    const target = (config.target ?? {}) as Record<string, unknown>;
-    const caPath = plain(answers.caBundlePath, '?');
-    await this.confirmSummary({
-      account: plain(target.accountId, '?'),
-      region: plain(target.region ?? answers.region, '?'),
-      host: plain(answers.consoleOrigin, '?').replace(/^https:\/\//u, ''),
-      database: answers.database === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
-      layer: Number(answers.webAdapterLayerVersion) || 0,
-      caPath,
-      caDigest: (await digestCaFile(caPath)) ?? '?',
-      email: this.email,
-      dns:
-        progress.domain === 'manual' || progress.domain === 'route53' ? progress.domain : 'unknown',
-      stacks: Object.values((config.stacks ?? {}) as Record<string, { name?: unknown }>)
-        .map((stack) => stack?.name)
-        .filter((name): name is string => typeof name === 'string'),
-    });
+    const facts = savedGuidedFacts(answers, config, progress, this.email);
+    await this.confirmSummary({ ...facts, caDigest: (await digestCaFile(facts.caPath)) ?? '?' });
   }
 
   private async confirmSummary(facts: Facts) {
     this.log(
-      ...box(t('awsGuided.summary.title'), [
-        t('awsGuided.summary.account', { account: facts.account, region: facts.region }),
-        ...(facts.principal
-          ? [t('awsGuided.summary.principal', { principal: facts.principal })]
-          : []),
-        t('awsGuided.summary.name', { name: this.name }),
-        facts.stacks.length > 0
-          ? t('awsGuided.summary.stacks', { stacks: facts.stacks.join(', ') })
-          : t('awsGuided.summary.stacksGeneric'),
-        t('awsGuided.summary.database', {
-          database: t(
-            facts.database === 'aurora-postgresql'
-              ? 'awsGuided.database.aurora'
-              : 'awsGuided.database.rds'
-          ),
-        }),
-        t('awsGuided.summary.console', { url: `https://${facts.host}` }),
-        facts.dns === 'route53' && facts.zone
-          ? t('awsGuided.summary.dnsAutomatic', { zone: facts.zone })
-          : t(
-              facts.dns === 'manual'
-                ? 'awsGuided.summary.dnsManual'
-                : facts.dns === 'route53'
-                  ? 'awsGuided.summary.dnsAuto'
-                  : 'awsGuided.summary.dnsUnknown'
-            ),
-        t('awsGuided.summary.layer', { layer: facts.layer }),
-        t('awsGuided.summary.ca', { path: facts.caPath, digest: facts.caDigest }),
-        ...(facts.email ? [t('awsGuided.summary.email', { email: facts.email })] : []),
-        t('awsGuided.summary.identities'),
-      ])
+      ...box(
+        t('awsGuided.summary.title'),
+        guidedSummaryItems(facts, this.name).map((item) => translateGuidedText(item, t))
+      )
     );
     const confirmed = await this.io.prompts.confirm({
       message: t('awsGuided.summary.confirm'),
@@ -817,23 +740,12 @@ class Flow {
    * pinned: rebuilding after that would change the pinned inputs.
    */
   private async buildStep() {
-    const steps = [
-      {
-        text: t('awsGuided.build.runtime'),
-        command: 'pnpm',
-        args: ['-w', 'exec', 'turbo', 'run', 'build', '--filter=@authrim/ar-runtime-aws^...'],
-      },
-      {
-        text: t('awsGuided.build.console'),
-        command: 'pnpm',
-        args: ['--filter', '@authrim/ar-admin-console', 'run', 'build:node'],
-      },
-    ];
-    for (const item of steps) {
-      const spinner = this.io.spinner(item.text);
+    for (const item of GUIDED_BUILD_STEPS) {
+      const text = t(item.textKey);
+      const spinner = this.io.spinner(text);
       spinner.start();
       const result = await this.io.build(
-        { command: item.command, args: item.args },
+        { command: item.command, args: [...item.args] },
         this.root,
         this.signal
       );
@@ -842,7 +754,7 @@ class Flow {
         throw new GuidedStop('cancelled');
       }
       if (!result.ok) {
-        spinner.fail(item.text);
+        spinner.fail(text);
         this.log(t('awsGuided.build.failed'), result.output.trimEnd());
         throw new GuidedStop('failed');
       }
@@ -880,9 +792,9 @@ class Flow {
     let expiresAt: number | undefined;
     let reuse = false;
     if (progress.issueAdmin) {
-      const status = await this.adminStatus();
+      const status = readAdminState(await this.adminStatus());
       if (status.enrolled) return;
-      if (status.pendingToken && typeof status.pendingExpiresAt === 'number') {
+      if (status.pending && status.expiresAt !== undefined) {
         this.log(chalk.yellow(t('awsGuided.admin.existingPending')));
         const choice = await this.io.prompts.select({
           message: t('awsGuided.admin.expiredChoice'),
@@ -894,7 +806,7 @@ class Flow {
         });
         if (choice === 'stop') throw new GuidedStop('cancelled');
         reuse = choice === 'wait';
-        expiresAt = status.pendingExpiresAt;
+        expiresAt = status.expiresAt;
       }
     }
     for (;;) {
@@ -927,23 +839,22 @@ class Flow {
     this.email ??= (
       await this.io.prompts.input({
         message: t('awsGuided.admin.email'),
-        validate: (value) =>
-          /^[^\s@]+@[^\s@]+$/u.test(value.trim()) || t('awsGuided.invalid.email'),
+        validate: (value) => GUIDED_EMAIL.test(value.trim()) || t('awsGuided.invalid.email'),
       })
     ).trim();
     const issued = await this.step(t('awsGuided.admin.issuing'), (spinner) =>
       this.call('issue-admin', ['--name', this.name, '--email', this.email ?? ''], { spinner })
     );
-    const expiresAt = Number(issued.expiresAt);
-    if (typeof issued.setupUrl !== 'string' || !Number.isFinite(expiresAt))
-      throw new GuidedStop('blocked', 'aws_setup_process_failed');
+    const link = readIssuedLink(issued);
+    if (!link) throw new GuidedStop('blocked', PROCESS_FAILED);
+    const { expiresAt } = link;
     const time = new Date(expiresAt).toLocaleString();
     // The only place the setup URL is written; nothing else keeps it.
     this.log(
       ...box(t('awsGuided.admin.boxTitle'), [
         t('awsGuided.admin.open'),
         '',
-        `  ${chalk.cyan(issued.setupUrl)}`,
+        `  ${chalk.cyan(link.setupUrl)}`,
         '',
         chalk.yellow(`  - ${t('awsGuided.admin.noteExpires', { time })}`),
         chalk.yellow(`  - ${t('awsGuided.admin.noteOnce')}`),
@@ -969,9 +880,9 @@ class Flow {
         });
         if (choice === 'stop') throw new GuidedStop('cancelled');
         if (choice === 'new') return false;
-        const status = await this.adminStatus();
-        if (status.enrolled === true) return true;
-        if (status.pendingToken !== true) return false;
+        const status = readAdminState(await this.adminStatus());
+        if (status.enrolled) return true;
+        if (!status.pending) return false;
         this.log(t('awsGuided.admin.stillPending'));
         continue;
       }
@@ -979,17 +890,19 @@ class Flow {
       spinner.start();
       try {
         for (;;) {
-          const status = await this.call('admin-status', ['--name', this.name], { spinner });
-          if (status.enrolled === true) {
+          const status = readAdminState(
+            await this.call('admin-status', ['--name', this.name], { spinner })
+          );
+          if (status.enrolled) {
             spinner.stop();
             return true;
           }
-          if (status.pendingToken !== true || this.io.now() > expiresAt) {
+          if (!status.pending || this.io.now() > expiresAt) {
             spinner.stop();
             return false;
           }
           if (this.mfaSerial !== undefined) break;
-          await this.wait(this.deps.enrolmentPollMs ?? 5000);
+          await this.wait(this.deps.enrolmentPollMs ?? ENROLMENT_POLL_MS);
         }
       } finally {
         spinner.stop();

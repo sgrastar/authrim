@@ -82,13 +82,13 @@ describe('setup cloud platform selection', () => {
     const html = template();
     expect(openingTag(html, 'section-platform')).not.toMatch(/class="[^"]*\bhidden\b/u);
     expect(openingTag(html, 'section-prerequisites')).toMatch(/class="[^"]*\bhidden\b/u);
-    expect(openingTag(html, 'section-aws-setup')).toMatch(/class="[^"]*\bhidden\b/u);
+    expect(openingTag(html, 'section-aws-prereq')).toMatch(/class="[^"]*\bhidden\b/u);
     expect(html.indexOf('id="section-platform"')).toBeLessThan(
       html.indexOf('id="section-prerequisites"')
     );
   });
 
-  it('uses native buttons and puts both AWS limitations inside its selectable button', () => {
+  it('uses native buttons and describes AWS as a new environment, without a badge', () => {
     const html = template();
     for (const id of ['btn-platform-cloudflare', 'btn-platform-aws']) {
       expect(openingTag(html, id)).toMatch(/^<button\b/u);
@@ -98,12 +98,11 @@ describe('setup cloud platform selection', () => {
     const opening = openingTag(html, 'btn-platform-aws');
     const start = html.indexOf(opening);
     const button = html.slice(start, html.indexOf('</button>', start));
-    expect(button).toContain('data-i18n="web.platform.development"');
-    expect(button).toContain('data-i18n="web.platform.awsScope"');
-    expect(ja['web.platform.development']).toBe('開発中');
-    expect(ja['web.platform.awsScope']).toBe('現在はSAML DR対応のみ');
-    expect(en['web.platform.development']).toBe('In development');
-    expect(en['web.platform.awsScope']).toBe('Currently supports SAML DR only');
+    expect(button).toContain('data-i18n="awsWeb.platformDescription"');
+    expect(button).not.toContain('platform-badge');
+    expect(button).not.toMatch(/SAML|DR\b/u);
+    for (const key of ['web.platform.development', 'web.platform.awsScope'])
+      expect(key in en || key in ja, key).toBe(false);
   });
 
   it('does not run Cloudflare prerequisite checks when ordinary setup starts', async () => {
@@ -134,20 +133,20 @@ describe('setup cloud platform selection', () => {
     );
   });
 
-  it('opens the AWS setup workflow without invoking the Cloudflare path', async () => {
+  it('opens step 1 of the AWS path without invoking the Cloudflare path', async () => {
     const harness = entryHarness();
+    const initializeAwsGuided = vi.fn().mockResolvedValue(undefined);
+    harness.context.initializeAwsGuided = initializeAwsGuided;
     await vm.runInContext("selectSetupPlatform('aws')", harness.context);
     expect(harness.context.selectedSetupPlatform).toBe('aws');
-    expect(harness.showSection).toHaveBeenCalledExactlyOnceWith('awsSetup');
+    expect(harness.context.currentStep).toBe(1);
+    expect(harness.showSection).toHaveBeenCalledExactlyOnceWith('awsPrereq');
+    expect(initializeAwsGuided).toHaveBeenCalledTimes(1);
     expect(harness.checkPrerequisites).not.toHaveBeenCalled();
     expect(harness.initializeManageOnly).not.toHaveBeenCalled();
     const html = template();
-    const start = html.indexOf('id="section-aws-setup"');
-    const end = html.indexOf('id="section-prerequisites"', start);
-    const awsGuide = html.slice(start, end < 0 ? undefined : end);
-    expect(awsGuide).toContain('id="btn-aws-plan"');
-    expect(awsGuide).toContain('id="aws-database"');
-    expect(awsGuide).toContain('id="btn-aws-resume"');
+    expect(openingTag(html, 'section-aws-prereq')).toBeTruthy();
+    expect(openingTag(html, 'aws-profile')).toMatch(/^<input\b/u);
     expect(openingTag(html, 'btn-aws-platform-back')).toMatch(/^<button\b/u);
   });
 
@@ -182,14 +181,11 @@ describe('setup cloud platform selection', () => {
     finishCheck!();
     await pending;
     expect(harness.context.selectedSetupPlatform).toBe('aws');
-    expect(harness.showSection).toHaveBeenLastCalledWith('awsSetup');
+    expect(harness.showSection).toHaveBeenLastCalledWith('awsPrereq');
     expect(harness.checkPrerequisites).toHaveBeenCalledTimes(1);
   });
 
-  it.each([
-    { section: 'platform', selected: null, title: 'web.platform.title' },
-    { section: 'awsSetup', selected: 'aws', title: 'web.platform.awsTitle' },
-  ])(
+  it.each([{ section: 'platform', selected: null, title: 'web.platform.title' }])(
     'preserves $section and its target when the language changes',
     ({ section, selected, title }) => {
       let translations: Record<string, string> = ja;
@@ -216,7 +212,7 @@ describe('setup cloud platform selection', () => {
         currentStep: 1,
         config: {},
         sections: Object.fromEntries(
-          ['platform', 'awsSetup'].map((name) => [
+          ['platform', 'awsPrereq'].map((name) => [
             name,
             { classList: { contains: () => name !== section } },
           ])
@@ -257,4 +253,27 @@ describe('setup cloud platform selection', () => {
       expect(stepIndicator.classList.add).toHaveBeenCalledWith('hidden');
     }
   );
+
+  it('labels the nine steps for AWS in the selected language', () => {
+    let translations: Record<string, string> = ja;
+    const context = vm.createContext({
+      selectedSetupPlatform: 'aws',
+      t: (key: string) => translations[key] ?? key,
+      getSetupUiRuntimeCopy: () => {
+        throw new Error('the Cloudflare copy is not used for AWS');
+      },
+    });
+    const html = template();
+    for (const name of ['escapeHtml', 'getSetupStepCopy', 'awsGuidedStepCopy'])
+      vm.runInContext(browserFunction(html, name), context);
+    for (const locale of [ja, en]) {
+      translations = locale;
+      for (let step = 1; step <= 9; step += 1) {
+        const copy = vm.runInContext(`getSetupStepCopy(${step})`, context);
+        expect(copy.label).toBe(locale[`awsWeb.step.${step}.label` as keyof typeof locale]);
+        expect(copy.aside).toBe(locale[`awsWeb.step.${step}.aside` as keyof typeof locale]);
+        expect(copy.kicker).toContain(`0${step} / 09`);
+      }
+    }
+  });
 });

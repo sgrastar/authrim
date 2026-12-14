@@ -1,4 +1,5 @@
 import { cloudflareLoginCommand } from '../../core/cloudflare-login.js';
+import { ensureCfSessionOrExit } from '../../core/cf-session.js';
 import { loadPendingBootstrap } from '../../core/pending-control-bootstrap.js';
 import {
   ensureLogArchiveTokens,
@@ -1425,6 +1426,8 @@ export async function initCommand(options: InitOptions): Promise<void> {
     console.log(chalk.gray(`   ${t('wsl.cliOnly')}`));
     console.log('');
 
+    // Plain `init` takes no Cloudflare session up front (the Web UI may be used for AWS only).
+    await ensureCfSessionOrExit();
     const sourceDir = await ensureAuthrimSource(options);
     process.chdir(sourceDir);
     await runCliSetup(options);
@@ -1469,6 +1472,9 @@ export async function initCommand(options: InitOptions): Promise<void> {
     console.log('');
     return;
   }
+
+  // The CLI setup reaches Cloudflare: take the session now (the Web UI takes it per request).
+  if (startupChoice === 'cli') await ensureCfSessionOrExit();
 
   // Ensure source is available
   const sourceDir = await ensureAuthrimSource(options);

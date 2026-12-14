@@ -3,10 +3,16 @@ import { describe, expect, it, vi } from 'vitest';
 vi.mock('../web/api.js', () => ({
   createApiRoutes: vi.fn(),
   generateSessionToken: vi.fn(),
+  getAwsGuidedRunner: vi.fn(),
   getSessionToken: vi.fn(() => 'test-session-token'),
 }));
 
-import { createWebRequestDrainController, createWebShutdownController } from '../web/server.js';
+import { ENGINE_INTERRUPT_WAIT_MS } from '../cli/commands/aws-guided-engine.js';
+import {
+  AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS,
+  createWebRequestDrainController,
+  createWebShutdownController,
+} from '../web/server.js';
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -106,6 +112,47 @@ describe('setup Web server graceful shutdown', () => {
     drain.resolve();
     await firstSignal;
     expect(exit).toHaveBeenCalledOnce();
+  });
+
+  it('reads the grace period when shutdown starts, longer than the AWS engine wait', async () => {
+    let awsJobRunning = false;
+    const scheduled: number[] = [];
+    const shutdown = createWebShutdownController({
+      stopAccepting: vi.fn(),
+      waitForDrain: async () => undefined,
+      exit: vi.fn(),
+      gracePeriodMs: () => (awsJobRunning ? AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS : 60_000),
+      scheduleTimeout: (_callback, milliseconds) => {
+        scheduled.push(milliseconds);
+        return () => undefined;
+      },
+    });
+    awsJobRunning = true;
+    await shutdown.handleSignal('SIGINT');
+    expect(scheduled).toEqual([AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS]);
+    expect(AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS).toBeGreaterThan(ENGINE_INTERRUPT_WAIT_MS);
+  });
+
+  it('forwards a second signal once before forcing the exit', async () => {
+    const drain = deferred();
+    const events: string[] = [];
+    const shutdown = createWebShutdownController({
+      stopAccepting: () => {
+        events.push('interrupt-once');
+      },
+      waitForDrain: () => drain.promise,
+      exit: (code) => events.push(`exit-${code}`),
+      scheduleTimeout: () => () => undefined,
+      onForce: () => events.push('interrupt-again'),
+    });
+    const first = shutdown.handleSignal('SIGINT');
+    await Promise.resolve();
+    await shutdown.handleSignal('SIGINT');
+    await shutdown.handleSignal('SIGINT');
+    expect(events).toEqual(['interrupt-once', 'interrupt-again', 'exit-1']);
+    drain.resolve();
+    await first;
+    expect(events).toEqual(['interrupt-once', 'interrupt-again', 'exit-1']);
   });
 
   it('fails closed if request accounting is decremented twice', () => {

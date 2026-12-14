@@ -49,7 +49,7 @@ import {
   resolveLoginUiExecutionOrigin,
 } from './core/url-config.js';
 import { formatFatalError } from './core/fatal-error.js';
-import { detectSystemLocale, getLocale, initI18n } from './i18n/index.js';
+import { detectSystemLocale, initI18n } from './i18n/index.js';
 
 // Read version from package.json
 const require = createRequire(import.meta.url);
@@ -1136,28 +1136,25 @@ await initI18n(process.env.AUTHRIM_LANG ?? detectSystemLocale());
 // Commands that never reach Cloudflare (local config, source download, local dev, AWS, the
 // --dry-run plan of init) get no session, so they also run without a cf sign-in.
 program.hook('preAction', async (_program, actionCommand) => {
-  const { ensureCfSession, CfSessionError, commandUsesCloudflare, registerCfSessionExitRelease } =
-    await import('./core/cf-session.js');
+  const {
+    commandUsesCloudflare,
+    cfSessionDeferredByCommand,
+    ensureCfSessionOrExit,
+    registerCfSessionExitRelease,
+  } = await import('./core/cf-session.js');
   const path: string[] = [];
   for (let command = actionCommand; command.parent; command = command.parent) {
     path.unshift(command.name());
   }
   if (!commandUsesCloudflare(path, actionCommand.opts())) return;
-  // Before the mint: a refresh or a later mint is covered too, and it does nothing without one.
-  registerCfSessionExitRelease();
-  try {
-    await ensureCfSession();
-  } catch (error) {
-    const { cfUnavailableGuidance } = await import('./core/cf-unavailable-guidance.js');
-    const guidance = cfUnavailableGuidance({ error, locale: getLocale() });
-    if (guidance) {
-      console.error(`\n${guidance}\n`);
-    } else {
-      const message = error instanceof CfSessionError ? error.message : String(error);
-      console.error(`Cloudflare sign-in (cf) failed: ${message}`);
-    }
-    process.exit(1);
+  // Plain `init` may open the Web UI, which an AWS-only operator uses without Cloudflare: the
+  // session is taken there per request, or by `init` when the CLI setup is chosen.
+  if (cfSessionDeferredByCommand(path, actionCommand.opts())) {
+    registerCfSessionExitRelease();
+    return;
   }
+  // Registers the exit release before the mint: a refresh or a later mint is covered too.
+  await ensureCfSessionOrExit();
 });
 program.hook('postAction', async () => {
   const { releaseCfSession } = await import('./core/cf-session.js');

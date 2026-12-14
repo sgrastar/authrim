@@ -11,7 +11,14 @@ import chalk from 'chalk';
 import { readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createApiRoutes, generateSessionToken, getSessionToken } from './api.js';
+import {
+  createApiRoutes,
+  generateSessionToken,
+  getAwsGuidedRunner,
+  getSessionToken,
+} from './api.js';
+import { ENGINE_INTERRUPT_WAIT_MS } from '../cli/commands/aws-guided-engine.js';
+import { isAwsSetupPath } from './aws-guided-api.js';
 import { cloudflareLoginCommand } from '../core/cloudflare-login.js';
 import { ensureCfSession, releaseCfSession, retainCfSession } from '../core/cf-session.js';
 import { cfUnavailableGuidance } from '../core/cf-unavailable-guidance.js';
@@ -124,7 +131,10 @@ export interface WebShutdownControllerOptions {
   stopAccepting: () => void | Promise<void>;
   waitForDrain: () => Promise<void>;
   exit: (code: number) => void;
-  gracePeriodMs?: number;
+  /** Read when the shutdown starts (an AWS setup job needs the engine's longer grace). */
+  gracePeriodMs?: number | (() => number);
+  /** Called on the second signal, before the forced exit. */
+  onForce?: () => void;
   scheduleTimeout?: (callback: () => void, milliseconds: number) => () => void;
   onStopping?: (signal: ShutdownSignal) => void;
   onStopped?: () => void;
@@ -132,6 +142,12 @@ export interface WebShutdownControllerOptions {
 }
 
 const DEFAULT_WEB_SHUTDOWN_GRACE_PERIOD_MS = 60_000;
+/**
+ * While an AWS setup job runs, the first signal is forwarded to the engine once and the shutdown
+ * waits for it to unwind: the engine's own grace (ENGINE_INTERRUPT_WAIT_MS, after which the engine
+ * runner kills it) plus a margin.
+ */
+export const AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS = ENGINE_INTERRUPT_WAIT_MS + 15_000;
 
 /**
  * Coordinate signal shutdown without making tests terminate their own process.
@@ -149,7 +165,10 @@ export function createWebShutdownController(
       timer.unref();
       return () => clearTimeout(timer);
     });
-  const gracePeriodMs = options.gracePeriodMs ?? DEFAULT_WEB_SHUTDOWN_GRACE_PERIOD_MS;
+  const resolveGracePeriodMs = (): number => {
+    const value = options.gracePeriodMs;
+    return (typeof value === 'function' ? value() : value) ?? DEFAULT_WEB_SHUTDOWN_GRACE_PERIOD_MS;
+  };
   let shutdown: Promise<void> | null = null;
   let exitRequested = false;
 
@@ -161,6 +180,7 @@ export function createWebShutdownController(
 
   const startShutdown = async (signal: ShutdownSignal): Promise<void> => {
     options.onStopping?.(signal);
+    const gracePeriodMs = resolveGracePeriodMs();
     let cancelTimeout = (): void => undefined;
     const timeout = new Promise<'timeout'>((resolveTimeout) => {
       cancelTimeout = scheduleTimeout(() => {
@@ -203,6 +223,7 @@ export function createWebShutdownController(
     handleSignal: (signal) => {
       if (shutdown) {
         options.onWarning?.(`Received ${signal} again; forcing setup shutdown.`);
+        if (!exitRequested) options.onForce?.();
         requestExit(1);
         return Promise.resolve();
       }
@@ -264,6 +285,10 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
   // own OAuth login).
   let lastCfSessionError: string | null = null;
   app.use('/api/*', async (c, next) => {
+    if (isAwsSetupPath(c.req.path)) {
+      await next();
+      return;
+    }
     try {
       await ensureCfSession();
       lastCfSessionError = null;
@@ -414,9 +439,19 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
     hostname: host,
   });
   let serverClosed: Promise<void> | null = null;
+  const awsGuidedRunner = getAwsGuidedRunner();
   const shutdown = createWebShutdownController({
+    // A running AWS setup job gets one interrupt (as Ctrl+C in `aws init`); a second signal
+    // forwards the second one, which the engine treats as its forced stop.
+    gracePeriodMs: () =>
+      awsGuidedRunner.busy()
+        ? AWS_GUIDED_SHUTDOWN_GRACE_PERIOD_MS
+        : DEFAULT_WEB_SHUTDOWN_GRACE_PERIOD_MS,
+    onForce: () => void awsGuidedRunner.interrupt(),
     stopAccepting: () => {
       requestDrain.beginDrain();
+      // From here no AWS job starts, also not from a request whose body is still arriving.
+      awsGuidedRunner.shutdown();
       serverClosed ??= new Promise<void>((resolveClosed, rejectClosed) => {
         server.close((error?: Error) => {
           if (error) rejectClosed(error);
@@ -426,6 +461,7 @@ export async function startWebServer(options: WebServerOptions = {}): Promise<vo
     },
     waitForDrain: async () => {
       await requestDrain.waitForIdle();
+      await awsGuidedRunner.idle();
       await serverClosed;
     },
     exit: (code) => {

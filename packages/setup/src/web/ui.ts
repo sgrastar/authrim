@@ -26,7 +26,7 @@ import {
 } from '../core/wildcard-dns-manual-action.js';
 import { SETUP_WEB_FONT_FACE } from './ui-fonts.js';
 import { SETUP_WEB_UI_STYLE } from './ui-style.js';
-import { AWS_SETUP_SCRIPT, getAwsSetupMarkup } from './aws-setup-ui.js';
+import { AWS_GUIDED_SCRIPT, AWS_GUIDED_SECTIONS, getAwsGuidedMarkup } from './aws-guided-ui.js';
 
 const CLOUDFLARE_DNS_ADD_RECORD_IMAGE_DATA_URI = `data:image/png;base64,${readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), 'cloudflare-dns-add-record-example.png')
@@ -5110,8 +5110,8 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       if (typeof refreshSetupStaticCopy === 'function') {
         refreshSetupStaticCopy();
       }
-      if (typeof refreshAwsSetupCopy === 'function') {
-        refreshAwsSetupCopy();
+      if (typeof refreshAwsGuidedCopy === 'function') {
+        refreshAwsGuidedCopy();
       }
       if (typeof refreshDynamicLocaleContent === 'function') {
         refreshDynamicLocaleContent();
@@ -5263,19 +5263,14 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         </button>
         <button type="button" class="platform-choice" id="btn-platform-aws">
           <span class="platform-name">AWS</span>
-          <span class="platform-badge" data-i18n="web.platform.development">In development</span>
-          <span class="platform-description" data-i18n="web.platform.awsScope">Currently supports SAML DR only</span>
+          <span class="platform-description" data-i18n="awsWeb.platformDescription">Build a new Authrim environment in your AWS account.</span>
           <span class="platform-action"><span data-i18n="web.platform.awsAction">Build on AWS</span> <span aria-hidden="true">→</span></span>
         </button>
       </div>
     </div>
 
-    <div id="section-aws-setup" class="setup-start-section hidden">
-      ${getAwsSetupMarkup(locale)}
-      <div class="actions">
-        <button type="button" class="btn btn-back" id="btn-aws-platform-back" data-i18n="web.platform.back">Back to platform selection</button>
-      </div>
-    </div>
+    <!-- AWS: a new environment, in the same order of steps as the Cloudflare path. -->
+    ${getAwsGuidedMarkup()}
 
     <!-- Step 1: Prepare Cloudflare -->
     <div id="section-prerequisites" class="setup-prereq-section hidden">
@@ -7107,6 +7102,9 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       9: document.getElementById('step-9'),
     };
     function getSetupStepCopy(step) {
+      if (selectedSetupPlatform === 'aws' && typeof awsGuidedStepCopy === 'function') {
+        return awsGuidedStepCopy(step);
+      }
       const copy = getSetupUiRuntimeCopy();
 
       const index = Math.max(1, Math.min(9, step)) - 1;
@@ -7141,7 +7139,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
     const sections = {
       platform: document.getElementById('section-platform'),
-      awsSetup: document.getElementById('section-aws-setup'),
+${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById('${id}'),`).join('\n')}
       prerequisites: document.getElementById('section-prerequisites'),
       topMenu: document.getElementById('section-top-menu'),
       loadConfig: document.getElementById('section-load-config'),
@@ -7441,20 +7439,19 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
     }
 
     // Platform entry stays independent from Cloudflare preparation and deployment.
-    function setPlatformHero(platform) {
-      const isAws = platform === 'aws';
+    function setPlatformHero() {
       document.getElementById('step-indicator')?.classList.add('hidden');
       const title = document.getElementById('setup-hero-title');
-      if (title) title.textContent = t(isAws ? 'web.platform.awsTitle' : 'web.platform.title');
+      if (title) title.textContent = t('web.platform.title');
       const kicker = document.querySelector('.setup-hero .header-wizard');
       if (kicker) kicker.textContent = t('web.header.setupWizard');
       const aside = document.getElementById('setup-hero-aside');
-      if (aside) aside.textContent = t(isAws ? 'web.platform.awsDescription' : 'web.platform.description');
+      if (aside) aside.textContent = t('web.platform.description');
       updateSetupPrimaryMeta();
     }
 
     function showPlatformSelection() {
-      if (typeof stopAwsSetupPolling === 'function') stopAwsSetupPolling();
+      if (typeof stopAwsGuidedPolling === 'function') stopAwsGuidedPolling();
       selectedSetupPlatform = null;
       showSection('platform');
       document.getElementById('setup-hero-title')?.focus();
@@ -7464,8 +7461,9 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       if (platform !== 'cloudflare' && platform !== 'aws') return;
       selectedSetupPlatform = platform;
       if (platform === 'aws') {
-        showSection('awsSetup');
-        if (typeof initializeAwsSetup === 'function') initializeAwsSetup();
+        currentStep = 1;
+        showSection('awsPrereq');
+        if (typeof initializeAwsGuided === 'function') void initializeAwsGuided();
       } else {
         currentStep = 1;
         showSection('prerequisites');
@@ -7570,9 +7568,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
             ? 'envDelete'
             : null;
       if (sections.platform && !sections.platform.classList.contains('hidden')) {
-        setPlatformHero(null);
-      } else if (sections.awsSetup && !sections.awsSetup.classList.contains('hidden')) {
-        setPlatformHero('aws');
+        setPlatformHero();
       } else if (activeEnvSection) {
         setEnvManagementHero(activeEnvSection);
       } else {
@@ -7824,11 +7820,11 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
         s.classList.remove('setup-section-enter');
       });
       sections[name].classList.remove('hidden');
-      const isPlatformEntry = name === 'platform' || name === 'awsSetup';
+      const isPlatformEntry = name === 'platform';
       document.body.classList.toggle('platform-entry-mode', isPlatformEntry);
       if (isPlatformEntry) {
         document.body.classList.remove('env-management-mode');
-        setPlatformHero(name === 'awsSetup' ? 'aws' : null);
+        setPlatformHero();
       } else if (['envList', 'envDetail', 'envDelete'].includes(name)) {
         document.body.classList.add('env-management-mode');
         setEnvManagementHero(name);
@@ -16088,7 +16084,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       await Promise.allSettled([runtimeContextPromise, loadEnvironments()]);
     }
 
-    ${AWS_SETUP_SCRIPT}
+    ${AWS_GUIDED_SCRIPT}
 
     function initializeSetupEntry() {
       if (MANAGE_ONLY) {
@@ -16100,6 +16096,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
 
     // Initialize
     initializeSetupEntry();
+    if (!MANAGE_ONLY) void reattachAwsGuided();
   </script>
 </body>
 </html>`;

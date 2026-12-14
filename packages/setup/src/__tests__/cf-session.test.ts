@@ -10,6 +10,7 @@ import {
   cfBootstrapUnavailableReason,
   cfProfileTokenOps,
   CfSessionError,
+  cfSessionDeferredByCommand,
   cleanupStaleSessionTokens,
   commandUsesCloudflare,
   ensureCfSession,
@@ -402,6 +403,21 @@ describe('commandUsesCloudflare', () => {
     expect(commandUsesCloudflare(['deploy'], { dryRun: true })).toBe(true);
     expect(commandUsesCloudflare(['admin', 'recover-second-factor'], {})).toBe(true);
     expect(commandUsesCloudflare(['update'], {})).toBe(true);
+  });
+});
+
+describe('cfSessionDeferredByCommand', () => {
+  it('defers only plain init, which may open the Web UI for an AWS-only operator', () => {
+    expect(cfSessionDeferredByCommand(['init'], {})).toBe(true);
+    expect(cfSessionDeferredByCommand(['init'], { env: 'prod', lang: 'ja' })).toBe(true);
+    // The CLI setup, a saved configuration and every other command keep the session up front.
+    expect(cfSessionDeferredByCommand(['init'], { cli: true })).toBe(false);
+    expect(cfSessionDeferredByCommand(['init'], { config: 'authrim-config.json' })).toBe(false);
+    expect(cfSessionDeferredByCommand(['init'], { dryRun: true })).toBe(false);
+    expect(cfSessionDeferredByCommand(['manage'], {})).toBe(false);
+    expect(cfSessionDeferredByCommand(['deploy'], {})).toBe(false);
+    expect(cfSessionDeferredByCommand(['local', 'init'], {})).toBe(false);
+    expect(cfSessionDeferredByCommand(['aws', 'init'], {})).toBe(false);
   });
 });
 
