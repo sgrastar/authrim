@@ -1323,6 +1323,10 @@ const en: Translations = {
     '{{hostname}} is attached to another Worker ({{other}}), so attaching it to {{worker}} is likely to fail. Detach it from {{other}} in the Cloudflare dashboard first, or use another hostname.',
   'customDomainCheck.configConflict':
     'The configuration gives {{hostname}} to both {{worker}} and {{other}}. A hostname can be the custom domain of one Worker only, so one of the two deployments is likely to fail. Give them different hostnames.',
+  'customDomainCheck.routeConflict':
+    'A route of another deployment ({{other}}: {{pattern}}) matches {{hostname}}, so requests to it would reach {{other}} instead of {{worker}}. The deployment does not start. Use an environment name or hostname that route does not match.',
+  'customDomainCheck.routeShadowsDomain':
+    'The wildcard routes of {{worker}} under {{hostname}} would also match {{otherHostname}}, the custom domain of another deployment ({{other}}), and answer its requests. Use an environment name or hostname that does not end the same way.',
   'customDomainCheck.dnsConflict':
     '{{hostname}} already has DNS records ({{types}}) that are not a Worker custom domain, so attaching it to {{worker}} is likely to fail. Setup does not replace them: remove them in the Cloudflare dashboard first, or use another hostname.',
   'customDomainCheck.zoneNotFound':

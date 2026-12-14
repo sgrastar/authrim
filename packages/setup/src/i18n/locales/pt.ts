@@ -1344,6 +1344,10 @@ const pt: Translations = {
     '{{hostname}} está vinculado a outro Worker ({{other}}), portanto a vinculação a {{worker}} provavelmente falhará. Desvincule-o primeiro de {{other}} no painel da Cloudflare ou use outro nome de host.',
   'customDomainCheck.configConflict':
     'A configuração atribui {{hostname}} tanto a {{worker}} quanto a {{other}}. Um nome de host só pode ser o domínio personalizado de um Worker, portanto uma das duas implantações provavelmente falhará. Use nomes de host diferentes.',
+  'customDomainCheck.routeConflict':
+    'Uma rota de outra implantação ({{other}}: {{pattern}}) corresponde a {{hostname}}, portanto as solicitações a ele chegariam a {{other}} em vez de {{worker}}. A implantação não é iniciada. Use um nome de ambiente ou de host ao qual essa rota não corresponda.',
+  'customDomainCheck.routeShadowsDomain':
+    'As rotas curinga de {{worker}} sob {{hostname}} também corresponderiam a {{otherHostname}}, o domínio personalizado de outra implantação ({{other}}), e responderiam às suas solicitações. Use um nome de ambiente ou de host que não termine da mesma forma.',
   'customDomainCheck.dnsConflict':
     '{{hostname}} já tem registros DNS ({{types}}) que não são um domínio personalizado de Worker, portanto a vinculação a {{worker}} provavelmente falhará. A configuração não os substitui: remova-os primeiro no painel da Cloudflare ou use outro nome de host.',
   'customDomainCheck.zoneNotFound':

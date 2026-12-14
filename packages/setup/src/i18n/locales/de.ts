@@ -1347,6 +1347,10 @@ const de: Translations = {
     '{{hostname}} ist mit einem anderen Worker ({{other}}) verbunden, daher schlägt das Verbinden mit {{worker}} wahrscheinlich fehl. Trennen Sie die Domain zuerst im Cloudflare-Dashboard von {{other}} oder verwenden Sie einen anderen Hostnamen.',
   'customDomainCheck.configConflict':
     'Die Konfiguration weist {{hostname}} sowohl {{worker}} als auch {{other}} zu. Ein Hostname kann nur die benutzerdefinierte Domain eines Workers sein, daher schlägt eine der beiden Bereitstellungen wahrscheinlich fehl. Verwenden Sie unterschiedliche Hostnamen.',
+  'customDomainCheck.routeConflict':
+    'Eine Route einer anderen Bereitstellung ({{other}}: {{pattern}}) passt auf {{hostname}}, daher würden Anfragen dorthin {{other}} statt {{worker}} erreichen. Die Bereitstellung wird nicht gestartet. Verwenden Sie einen Umgebungsnamen oder Hostnamen, auf den diese Route nicht passt.',
+  'customDomainCheck.routeShadowsDomain':
+    'Die Wildcard-Routen von {{worker}} unter {{hostname}} würden auch auf {{otherHostname}} passen, die benutzerdefinierte Domain einer anderen Bereitstellung ({{other}}), und deren Anfragen beantworten. Verwenden Sie einen Umgebungsnamen oder Hostnamen, der nicht gleich endet.',
   'customDomainCheck.dnsConflict':
     '{{hostname}} hat bereits DNS-Einträge ({{types}}), die keine benutzerdefinierte Worker-Domain sind, daher schlägt das Verbinden mit {{worker}} wahrscheinlich fehl. Das Setup ersetzt sie nicht: Entfernen Sie sie zuerst im Cloudflare-Dashboard oder verwenden Sie einen anderen Hostnamen.',
   'customDomainCheck.zoneNotFound':
