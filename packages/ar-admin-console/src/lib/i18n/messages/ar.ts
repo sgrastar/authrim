@@ -928,12 +928,11 @@ export const ar = {
 	'me.keyring.issue': 'إصدار بيانات اعتماد المسؤول',
 	'me.keyringDesc': 'بيانات اعتماد المسؤول الخاصة بك. يمكنك استخدامها لتسجيل الدخول وغيره.',
 	'keyring.page.title': 'إصدار بيانات اعتماد المسؤول',
-	'keyring.page.desc':
-		'أصدر بيانات اعتماد المسؤول الخاصة بك إلى Authrim Keyring. رمز QR صالح لوقت قصير ويمكن استخدامه مرة واحدة فقط.',
+	'keyring.page.desc': 'أصدر بيانات اعتماد المسؤول الخاصة بك إلى تطبيق محفظة.',
 	'keyring.back': 'العودة إلى الحساب',
 	'keyring.start.title': 'إصدار بيانات اعتماد',
 	'keyring.start.body':
-		'اضغط الزر لعرض رمز QR، ثم امسحه باستخدام Authrim Keyring على جهاز iPhone. يظهر رمز التأكيد بعد أن يمسح Keyring رمز QR.',
+		'اضغط الزر لعرض رمز QR، ثم امسحه باستخدام Authrim Keyring على جهاز iPhone. يظهر رمز التأكيد بعد أن يمسح Keyring رمز QR. رمز QR صالح لوقت قصير ويمكن استخدامه مرة واحدة فقط.',
 	'keyring.start.button': 'الإضافة إلى Keyring',
 	'keyring.creating': 'جارٍ إنشاء رمز QR…',
 	'keyring.step1.title': 'الخطوة 1: امسح رمز QR',
@@ -965,6 +964,21 @@ export const ar = {
 	'keyring.error.unavailable': 'إصدار بيانات الاعتماد غير مفعّل في هذه البيئة.',
 	'keyring.error.generic': 'تعذّر إكمال الإجراء. حاول مرة أخرى بعد قليل.',
 	'keyring.error.polling': 'تعذّر التحقق من الحالة. أنشئ رمزًا جديدًا وحاول مرة أخرى.',
+	'keyring.haip.title': 'الإضافة إلى محفظة HAIP',
+	'keyring.haip.body':
+		'استخدم محفظة متوافقة مع HAIP على هذا الجهاز بدلًا من Authrim Keyring. فتح المحفظة لا يحتاج إلى رمز QR ولا إلى رمز معاملة.',
+	'keyring.haip.button': 'الإضافة إلى محفظة HAIP على هذا الجهاز',
+	'keyring.haip.creating': 'جارٍ تجهيز رابط المحفظة…',
+	'keyring.haip.ready.title': 'افتح المحفظة',
+	'keyring.haip.open': 'افتح المحفظة على هذا الجهاز',
+	'keyring.haip.qrLabel': 'تستخدم هاتفًا آخر؟ امسح رمز QR هذا بكاميرته.',
+	'keyring.haip.qr.alt': 'رمز QR يفتح محفظة HAIP لإضافة بيانات اعتماد المسؤول',
+	'keyring.haip.signInNote':
+		'ستطلب المحفظة من هذا المتصفح تسجيل الدخول. يجب أن تكون قد سجّلت الدخول إلى وحدة التحكم على الجهاز الذي تفتح عليه المحفظة خلال آخر 5 دقائق. إذا طلبت المحفظة ذلك مجددًا، فسجّل الدخول أولًا.',
+	'keyring.haip.notConfigured':
+		'لا توجد محفظة HAIP مُعدّة في هذه البيئة، لذا هذا الخيار غير متاح. يجب أولًا إضافة محفظة تدعم إثبات المفتاح إلى قائمة المحافظ المسموح بها.',
+	'keyring.haip.retry': 'حاول مرة أخرى',
+	'keyring.haip.refresh': 'جهّز رابطًا جديدًا',
 	'keyring.credentials.title': 'بيانات اعتمادك',
 	'keyring.credentials.desc':
 		'بيانات الاعتماد الصادرة لك من أجل Authrim Keyring. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',

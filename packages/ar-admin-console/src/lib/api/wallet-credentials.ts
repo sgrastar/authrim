@@ -3,6 +3,8 @@
  *
  *   POST /api/admin/me/wallet-credentials/offers          create an offer (QR + transaction code)
  *   GET  /api/admin/me/wallet-credentials/offers/:offerId its progress, read-only
+ *   POST /api/admin/me/wallet-credentials/haip-offer      issuer-initiated offer for a HAIP wallet
+ *                                                         (`haip-vci://`, nothing secret, not stored)
  *   GET  /api/admin/me/wallet-credentials                 the admin's own credentials (and which
  *                                                         carry a second-factor key)
  *   POST /api/admin/me/wallet-credentials/:id/revoke      revoke one (fresh sign-in required)
@@ -55,6 +57,12 @@ export interface WalletOfferStatus {
 	holderKeyThumbprint?: string;
 }
 
+/** An issuer-initiated offer for a HAIP wallet. It carries no secret and nothing is stored. */
+export interface HaipOffer {
+	/** `haip-vci://?credential_offer=…`: opened on the phone itself, or drawn as a QR code. */
+	credentialOffer: string;
+}
+
 export type WalletCredentialStatus = 'active' | 'suspended' | 'revoked';
 
 /** One of the signed-in admin's own credentials. */
@@ -82,6 +90,10 @@ const CREDENTIAL_STATUSES: ReadonlySet<string> = new Set<WalletCredentialStatus>
 
 export const FRESH_AUTH_REQUIRED = 'wallet_credential_fresh_auth_required';
 export const NOT_ELIGIBLE = 'wallet_credential_not_eligible';
+export const HAIP_NOT_CONFIGURED = 'wallet_credential_haip_not_configured';
+export const WALLET_UNAVAILABLE = 'wallet_credential_unavailable';
+/** Only this scheme is ever handed to a link or a QR code. */
+const HAIP_SCHEME = 'haip-vci://';
 
 /** A failed wallet-credential call. `code` is the API's error code, or a local one. */
 export class WalletCredentialError extends Error {
@@ -99,6 +111,8 @@ export class WalletCredentialError extends Error {
 export interface WalletCredentialsClient {
 	createOffer(): Promise<WalletOffer>;
 	getOfferStatus(offerId: string): Promise<WalletOfferStatus>;
+	/** Absent in clients that cannot offer the HAIP flow; the page then does not show it. */
+	createHaipOffer?(): Promise<HaipOffer>;
 }
 
 /** Listing and revoking the admin's credentials (the Keyring page's credential list). */
@@ -137,6 +151,17 @@ function parseOffer(body: unknown): WalletOffer {
 		transactionCode: body.transactionCode,
 		expiresAt: body.expiresAt
 	};
+}
+
+function parseHaipOffer(body: unknown): HaipOffer {
+	if (
+		!isRecord(body) ||
+		typeof body.credentialOffer !== 'string' ||
+		!body.credentialOffer.startsWith(HAIP_SCHEME)
+	) {
+		throw new WalletCredentialError('invalid_response', 200);
+	}
+	return { credentialOffer: body.credentialOffer };
 }
 
 function parseStatus(body: unknown): WalletOfferStatus {
@@ -240,6 +265,15 @@ export const httpWalletCredentials: WalletCredentialsClient & WalletCredentialMa
 		return parseOffer(await response.json().catch(() => null));
 	},
 
+	async createHaipOffer() {
+		const response = await adminFetch(
+			`${API_BASE_URL}/api/admin/me/wallet-credentials/haip-offer`,
+			{ method: 'POST', credentials: 'include', skipTenantHeader: true }
+		);
+		if (!response.ok) throw await errorFrom(response);
+		return parseHaipOffer(await response.json().catch(() => null));
+	},
+
 	async getOfferStatus(offerId) {
 		const response = await adminFetch(
 			`${API_BASE_URL}/api/admin/me/wallet-credentials/offers/${encodeURIComponent(offerId)}`,
@@ -260,7 +294,10 @@ export function walletCredentialErrorKey(error: unknown): MessageKey {
 			case NOT_ELIGIBLE:
 				return 'keyring.error.notEligible';
 			case 'vc_unavailable':
+			case WALLET_UNAVAILABLE:
 				return 'keyring.error.unavailable';
+			case HAIP_NOT_CONFIGURED:
+				return 'keyring.haip.notConfigured';
 		}
 	}
 	return 'keyring.error.generic';
