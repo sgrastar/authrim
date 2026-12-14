@@ -5,3 +5,4 @@ export * from './repository';
 export * from './resolver';
 export * from './publication';
 export * from './shard-registry';
+export * from './tenant-alias-directory';

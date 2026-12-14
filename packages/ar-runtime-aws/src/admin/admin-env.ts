@@ -6,6 +6,8 @@
  * mode), not by runtime checks in shared code.
  */
 import type { Env } from '@authrim/ar-lib-core';
+import { createSqlLookupAliasDirectory } from '@authrim/ar-lib-core/services/lookup-directory/tenant-alias-directory';
+import type { TenantAliasRouteProjection } from '@authrim/ar-lib-core/services/control-plane/control-plane-contracts';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
 import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-ports';
@@ -20,12 +22,15 @@ import {
   AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
+  AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
   awsAdminApiComposesWrites,
   awsAdminCoreDatabaseUrl,
+  awsAdminLookupDatabaseUrl,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
 import { awsAdminAuditLogStoreEnv, type AwsAdminAuditLogStore } from './admin-audit-store';
+import { createAwsAdminClientConfiguration } from './admin-client-configuration';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
 import { createAdminSetupClosedCheck } from './admin-setup-state';
 import type { RateLimitStore } from '../storage/state-ports';
@@ -49,6 +54,9 @@ export const AWS_ADMIN_ENV_KEYS = [
   'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
   // Set (to `enabled`) under a profile that writes the Core database (`m3_directory`) only.
   'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
+  // Set under a profile that writes the Lookup database (`m4_clients`) only; removed otherwise.
+  'LOOKUP_ALIAS_DIRECTORY',
+  'CLIENT_OWNED_CONFIGURATION',
   'ADMIN_WEBAUTHN_CHALLENGE_STORE',
   'ADMIN_UI_URL',
   'ALLOWED_ORIGINS',
@@ -121,7 +129,31 @@ export interface AwsAdminDatabases {
    * SELECT the release rollout fence's tables and nothing else. The restored path never has it.
    */
   control?: DatabaseAdapter;
+  /**
+   * A fresh environment under a profile that writes the Lookup database (`m4_clients`) only: the
+   * Lookup writer role's connection (every virtual bucket lives in this one database).
+   */
+  lookup?: DatabaseAdapter;
 }
+
+/**
+ * The route projection a discovery alias carries in an AWS environment: its one Core store. No
+ * reader of the alias directory runs on AWS yet; the values only have to be valid and stable.
+ */
+export const AWS_ADMIN_DISCOVERY_ROUTE_PROJECTION: TenantAliasRouteProjection = Object.freeze({
+  schemaVersion: 1,
+  tenantRouteGeneration: 1,
+  residencyPolicyId: 'builtin:residency:default',
+  target: Object.freeze({
+    dataRole: 'tenant_core/default' as const,
+    residencyPartition: 'default',
+    shardId: 'platform-core-default',
+    bindingRef: 'PLATFORM_TDB_DEFAULT',
+    requiredBindingRouteGeneration: 1,
+  }),
+});
+
+export const AWS_ADMIN_API_LOOKUP_DATABASE_REQUIRED = 'aws_admin_api_lookup_database_required';
 
 export interface CreateAwsAdminEnvInput {
   tenantEnv: Env;
@@ -197,6 +229,9 @@ export function composeAwsAdminEnv(
     if (!input.control) throw new Error(AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED);
     if (!input.auditStore) throw new Error(AWS_ADMIN_API_AUDIT_STORE_REQUIRED);
   }
+  const writesLookup = AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[config.profile];
+  if (writesLookup !== (input.databases.lookup !== undefined))
+    throw new Error(AWS_ADMIN_API_LOOKUP_DATABASE_REQUIRED);
   const env: Record<string, unknown> = { ...base };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
   for (const name of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) delete env[name];
@@ -219,6 +254,17 @@ export function composeAwsAdminEnv(
     // under every other profile, whatever the base carried.
     ADMIN_DIRECTORY_AUDIT_CO_COMMIT: AWS_ADMIN_API_PROFILE_WRITES_CORE[config.profile]
       ? 'enabled'
+      : undefined,
+    // The clients' discovery aliases, in the Lookup database through its writer role, and the
+    // client-owned configuration check of a client delete. Composed from the route profile only.
+    LOOKUP_ALIAS_DIRECTORY: input.databases.lookup
+      ? createSqlLookupAliasDirectory({
+          database: input.databases.lookup,
+          routeProjection: () => AWS_ADMIN_DISCOVERY_ROUTE_PROJECTION,
+        })
+      : undefined,
+    CLIENT_OWNED_CONFIGURATION: writesLookup
+      ? createAwsAdminClientConfiguration(input.databases.admin)
       : undefined,
     ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
       state: input.state,
@@ -247,6 +293,8 @@ export function composeAwsAdminEnv(
   if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
     delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
   if (env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT === undefined) delete env.ADMIN_DIRECTORY_AUDIT_CO_COMMIT;
+  if (env.LOOKUP_ALIAS_DIRECTORY === undefined) delete env.LOOKUP_ALIAS_DIRECTORY;
+  if (env.CLIENT_OWNED_CONFIGURATION === undefined) delete env.CLIENT_OWNED_CONFIGURATION;
   return env as unknown as Env;
 }
 
@@ -345,6 +393,11 @@ export interface CreateLazyAwsAdminRuntimeInput {
    * (`m3_directory`, a fresh environment only) and connected in place of the reader, never otherwise.
    */
   adminCoreWriterDatabaseUrl?: string;
+  /**
+   * The Admin API's Lookup writer role's URL; required by a profile that writes the Lookup database
+   * (`m4_clients`, a fresh environment only) and opened by it alone.
+   */
+  adminLookupWriterDatabaseUrl?: string;
   /** The Control database's runtime role URL; a fresh environment with that family only. */
   controlDatabaseUrl?: string;
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
@@ -364,6 +417,11 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
     adminCoreDatabaseUrl: input.adminCoreDatabaseUrl,
     ...(input.adminCoreWriterDatabaseUrl !== undefined
       ? { adminCoreWriterDatabaseUrl: input.adminCoreWriterDatabaseUrl }
+      : {}),
+  });
+  const lookupUrl = awsAdminLookupDatabaseUrl(config, {
+    ...(input.adminLookupWriterDatabaseUrl !== undefined
+      ? { adminLookupWriterDatabaseUrl: input.adminLookupWriterDatabaseUrl }
       : {}),
   });
   const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
@@ -387,6 +445,11 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
         const control = createDatabase(input.controlDatabaseUrl);
         opened.push(control);
         databases.control = control;
+      }
+      if (lookupUrl !== undefined) {
+        const lookup = createDatabase(lookupUrl);
+        opened.push(lookup);
+        databases.lookup = lookup;
       }
       try {
         built = input.compose(config, databases);

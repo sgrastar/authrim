@@ -6,6 +6,7 @@ import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
   adminDirectoryWriterPrivileges,
   runtimeRolePrivileges,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
@@ -13,10 +14,12 @@ import {
   AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED,
   AWS_FRESH_ADMIN_GRANTS_NOT_READY,
+  AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES,
   assertAwsFreshAdminGrantsReady,
   assertAwsFreshCoreWriterGrantsReady,
+  assertAwsFreshLookupWriterGrantsReady,
   awsFreshAdminWritingGrantProfile,
 } from './admin-fresh-env';
 
@@ -67,6 +70,15 @@ function catalogue(held: Set<string>, type = 'postgres') {
       }
       if (part.includes('relowner')) {
         row[`c${index}`] = values.some((table) => held.has(`owner|${table}`));
+        continue;
+      }
+      if (part.includes('c.relname NOT IN') && part.includes("'SELECT')")) {
+        // Any SELECT (table-level or of a column) on a table or view not one of the listed names.
+        const listed = new Set(values);
+        row[`c${index}`] = [...held].some((item) => {
+          const [t, privilege] = item.split('|');
+          return !listed.has(t) && privilege === 'SELECT';
+        });
         continue;
       }
       if (part.includes('c.relname NOT IN')) {
@@ -222,11 +234,12 @@ describe('the Admin role grant check of a writing fresh composition', () => {
 });
 
 describe('the grant profile each writing route profile needs', () => {
-  it('pairs m1_settings with settings, m2_admin with administration and m3_directory with directory, and nothing else', () => {
+  it('pairs m1_settings with settings, m2_admin with administration, m3_directory with directory and m4_clients with clients, and nothing else', () => {
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES).toEqual({
       m1_settings: 'settings',
       m2_admin: 'administration',
       m3_directory: 'directory',
+      m4_clients: 'clients',
     });
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE).toBe('settings');
     const origin = 'https://admin.example.test';
@@ -369,6 +382,142 @@ describe('the Core writer grant check of the m3_directory composition', () => {
   it('refuses any engine but PostgreSQL without asking it', async () => {
     const { adapter, queryOne } = catalogue(WRITER_GRANTS(), 'sqlite');
     await expect(assertAwsFreshCoreWriterGrantsReady(adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED
+    );
+    expect(queryOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('the Core writer grant check of the m4_clients composition', () => {
+  const CLIENT_GRANTS = () =>
+    new Set(
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+        key(item.table, item.privilege, item.column)
+      )
+    );
+
+  it('accepts the directory grants plus the client create and delete', async () => {
+    const held = CLIENT_GRANTS();
+    expect(held.has(key('oauth_clients', 'INSERT'))).toBe(true);
+    expect(held.has(key('oauth_clients', 'DELETE'))).toBe(true);
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+    ).resolves.toBeUndefined();
+    // The same role is refused at the directory level: it holds more than m3_directory uses.
+    await expect(assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it.each([
+    ['oauth_clients', 'INSERT'],
+    ['oauth_clients', 'DELETE'],
+  ] as const)('refuses a role without %s %s', async (table, privilege) => {
+    const held = CLIENT_GRANTS();
+    held.delete(key(table, privilege));
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['device_codes', 'DELETE'],
+    ['oauth_clients', 'TRUNCATE'],
+    ['tenants', 'DELETE'],
+  ] as const)('refuses a role that also holds %s %s', async (table, privilege) => {
+    const held = CLIENT_GRANTS();
+    held.add(key(table, privilege));
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  });
+});
+
+describe('the Lookup writer grant check of the m4_clients composition', () => {
+  const LOOKUP_GRANTS = () =>
+    new Set(
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+        key(item.table, item.privilege, item.column)
+      )
+    );
+
+  it('accepts a role with exactly the alias writes, in one catalogue query', async () => {
+    const { adapter, queryOne } = catalogue(LOOKUP_GRANTS());
+    await expect(assertAwsFreshLookupWriterGrantsReady(adapter)).resolves.toBeUndefined();
+    expect(queryOne).toHaveBeenCalledTimes(1);
+    expect(queryOne.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(['public.lookup_tenant_aliases', 'public.lookup_bucket_counters'])
+    );
+    // It also refuses SELECT anywhere but the two tables; the Core writer's check does not.
+    const selectElsewhere = "has_any_column_privilege(current_user, c.oid, 'SELECT')";
+    expect(queryOne.mock.calls[0]?.[0]).toContain(selectElsewhere);
+    const core = catalogue(
+      new Set(
+        adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+          key(item.table, item.privilege, item.column)
+        )
+      )
+    );
+    await expect(assertAwsFreshCoreWriterGrantsReady(core.adapter, true)).resolves.toBeUndefined();
+    expect(core.queryOne.mock.calls[0]?.[0]).not.toContain(selectElsewhere);
+  });
+
+  it.each([
+    ['lookup_tenant_aliases', 'INSERT', undefined],
+    ['lookup_tenant_aliases', 'UPDATE', 'lifecycle_state'],
+    ['lookup_tenant_aliases', 'UPDATE', 'disabled_at'],
+    ['lookup_bucket_counters', 'UPDATE', 'estimated_active_alias_count'],
+    ['lookup_tenant_aliases', 'SELECT', undefined],
+    ['lookup_bucket_counters', 'SELECT', undefined],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = LOOKUP_GRANTS();
+    held.delete(key(table, privilege, column));
+    await expect(assertAwsFreshLookupWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it.each([
+    ['lookup_tenant_aliases', 'DELETE', undefined],
+    ['lookup_tenant_aliases', 'UPDATE', undefined],
+    ['lookup_tenant_aliases', 'UPDATE', 'tenant_id'],
+    ['lookup_tenant_aliases', 'UPDATE', 'alias_sha256_digest'],
+    ['lookup_tenant_aliases', 'TRUNCATE', undefined],
+    ['lookup_bucket_counters', 'INSERT', undefined],
+    ['lookup_bucket_counters', 'DELETE', undefined],
+    ['lookup_bucket_counters', 'UPDATE', 'virtual_bucket'],
+    ['lookup_identifiers', 'INSERT', undefined],
+    ['lookup_identifier_claims', 'UPDATE', 'claim_status'],
+    // SELECT only on the two tables the alias statements read.
+    ['lookup_identifiers', 'SELECT', undefined],
+    ['lookup_identifier_claims', 'SELECT', undefined],
+    ['lookup_discovery_otp_challenges', 'SELECT', 'id'],
+    ['lookup_coordination_state', 'SELECT', undefined],
+    ['migration_metadata', 'SELECT', undefined],
+    ['unlisted_table', 'SELECT', undefined],
+    ['unlisted_table', 'INSERT', undefined],
+    ['role', 'member', undefined],
+    ['role', 'attribute', undefined],
+    ['owner', 'schema', undefined],
+    ['owner', 'database', undefined],
+    ['schema', 'public', 'CREATE'],
+  ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
+    const held = LOOKUP_GRANTS();
+    held.add(
+      table === 'schema'
+        ? `schema|${privilege}|${column}`
+        : table === 'role' || table === 'owner'
+          ? `${table}|${privilege}`
+          : key(table, privilege, column)
+    );
+    await expect(assertAwsFreshLookupWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it('refuses any engine but PostgreSQL without asking it', async () => {
+    const { adapter, queryOne } = catalogue(LOOKUP_GRANTS(), 'sqlite');
+    await expect(assertAwsFreshLookupWriterGrantsReady(adapter)).rejects.toThrow(
       AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED
     );
     expect(queryOne).not.toHaveBeenCalled();

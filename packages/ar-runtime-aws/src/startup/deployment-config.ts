@@ -71,6 +71,14 @@ export interface AwsSamlDeploymentSecrets {
    */
   adminCoreWriterDatabaseUrl?: string;
   /**
+   * A fresh environment with the admin audit log store only: the Lookup database's owner URL (the
+   * bootstrap's, for its migrations and grants; serving never uses it) and the Admin API's Lookup
+   * writer login role (`<lookup database>_admin_writer`). Its grants are given only under the
+   * `clients` Admin grant profile; the admin Env connects with it only under `m4_clients`.
+   */
+  lookupDatabaseOwnerUrl?: string;
+  adminLookupWriterDatabaseUrl?: string;
+  /**
    * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
    */
@@ -298,6 +306,10 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminCoreDatabaseUrl') ? ['adminCoreDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? ['adminPiiDatabaseUrl'] : []),
       ...(Object.hasOwn(value, 'adminCoreWriterDatabaseUrl') ? ['adminCoreWriterDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'lookupDatabaseOwnerUrl') ? ['lookupDatabaseOwnerUrl'] : []),
+      ...(Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')
+        ? ['adminLookupWriterDatabaseUrl']
+        : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? ['controlDatabaseUrl'] : []),
@@ -348,6 +360,10 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminPiiDatabaseUrl') ? [value.adminPiiDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'adminCoreWriterDatabaseUrl')
         ? [value.adminCoreWriterDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'lookupDatabaseOwnerUrl') ? [value.lookupDatabaseOwnerUrl] : []),
+      ...(Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')
+        ? [value.adminLookupWriterDatabaseUrl]
         : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? [value.controlDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? [value.controlDatabaseOwnerUrl] : []),

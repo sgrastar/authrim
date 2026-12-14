@@ -97,11 +97,16 @@ describe('createAwsAdminEnv', () => {
       (key) => admin[key] !== record[key]
     );
     const removed = AWS_ADMIN_ENV_UNSET.filter((key) => Object.hasOwn(record, key));
-    // Under m0 the setup enrolment and directory keys are absent from both, so they are not among
-    // the changes.
+    // Under m0 the setup enrolment, directory and client-write keys are absent from both, so they
+    // are not among the changes.
     const composed = AWS_ADMIN_ENV_KEYS.filter(
       (key) =>
-        key !== 'ADMIN_API_READ_ONLY_SETUP_ENROLMENT' && key !== 'ADMIN_DIRECTORY_AUDIT_CO_COMMIT'
+        ![
+          'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
+          'ADMIN_DIRECTORY_AUDIT_CO_COMMIT',
+          'LOOKUP_ALIAS_DIRECTORY',
+          'CLIENT_OWNED_CONFIGURATION',
+        ].includes(key)
     );
     expect(changed.sort()).toEqual([...composed, ...removed].sort());
   });

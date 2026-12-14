@@ -3,7 +3,15 @@ import { AwsSetupError } from './setup-aws-cli.mjs';
 const invalid = () => {
   throw new AwsSetupError('aws_setup_admin_database_invalid');
 };
-const PROFILES = ['read_only', 'read_write', 'setup', 'settings', 'administration', 'directory'];
+const PROFILES = [
+  'read_only',
+  'read_write',
+  'setup',
+  'settings',
+  'administration',
+  'directory',
+  'clients',
+];
 
 /** Absent keeps the Admin database family off; present selects the Admin runtime role's rights (default read_only). */
 export function normalizeSetupAdminDatabase(value) {

@@ -391,6 +391,21 @@ export interface UpdateClientInput {
   login_ui_url?: string | null;
 }
 
+export interface ClientCreateOptions {
+  /**
+   * An audit marker committed in the same batch as the INSERT, or not at all (the Admin API's
+   * directory audit, ar-management admin-directory-audited-mutation.ts). Called with the row the
+   * INSERT writes; its statement must write one row exactly when that row exists. Without it the
+   * create is the single INSERT it always was, and `dependent` is ignored.
+   */
+  directoryMarker?: (source: { table: 'oauth_clients'; where: string; params: unknown[] }) => {
+    id: string;
+    statement: import('../../db/adapter').PreparedStatement;
+  };
+  /** Rows written with the client in the marker's batch (its web origin registry). */
+  dependent?: (client: OAuthClient) => import('../../db/adapter').PreparedStatement[];
+}
+
 export interface ClientUpdateOptions {
   webOriginRegistry?: import('../../utils/web-origin-registry').WebOriginRegistryWritePayload;
   /**
@@ -586,7 +601,7 @@ export class ClientRepository {
   /**
    * Create a new client
    */
-  async create(input: CreateClientInput): Promise<OAuthClient> {
+  async create(input: CreateClientInput, options: ClientCreateOptions = {}): Promise<OAuthClient> {
     const now = getCurrentTimestamp();
     const clientId = input.client_id || generateId();
     const tenantId = resolveInputTenantId(
@@ -597,8 +612,8 @@ export class ClientRepository {
 
     const client = clientRowForCreate(input, tenantId, clientId, now);
 
-    await this.adapter.execute(
-      `INSERT INTO oauth_clients (
+    const insert = {
+      sql: `INSERT INTO oauth_clients (
         enabled, client_id, client_secret_hash, client_name, description, tenant_id,
         application_type, trust_group, trust_group_id,
         browser_public_client_mode, browser_refresh_token_policy,
@@ -631,7 +646,7 @@ export class ClientRepository {
         initiate_login_uri, login_ui_url,
         created_at, updated_at
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
+      params: [
         client.enabled ? 1 : 0,
         client.client_id,
         client.client_secret_hash,
@@ -719,9 +734,25 @@ export class ClientRepository {
         client.login_ui_url,
         client.created_at,
         client.updated_at,
-      ]
-    );
-
+      ],
+    };
+    const marker = options.directoryMarker?.({
+      table: 'oauth_clients',
+      where: 'tenant_id = ? AND client_id = ? AND created_at = ?',
+      params: [tenantId, clientId, client.created_at],
+    });
+    if (!marker) {
+      // Exactly as before: one statement, nothing else.
+      await this.adapter.execute(insert.sql, insert.params);
+      return client;
+    }
+    // The client row, then its marker (selected from that row), then the dependent rows, in one
+    // atomic batch: all of them commit, or none.
+    await this.adapter.batch([
+      { ...insert, expectedRowsAffected: 1 },
+      { ...marker.statement, expectedRowsAffected: 1 },
+      ...(options.dependent?.(client) ?? []),
+    ]);
     return client;
   }
 

@@ -39,6 +39,7 @@ import {
   putClient,
   buildKVKey,
   GRANT_TYPES,
+  clientOriginReplacementStatements,
   getWebOriginRegistry,
   replaceWebOriginRegistry,
   validateWebOriginRegistryPayload,
@@ -104,6 +105,56 @@ import {
   runAdminDirectoryAuditedWrite,
   type AdminDirectoryMarker,
 } from './admin-directory-audited-mutation';
+
+/** The adapter's answer when a batch statement's `expectedRowsAffected` did not hold (rolled back). */
+const BATCH_ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
+
+/**
+ * The client delete with its directory audit marker in one Core batch, and nothing else: the
+ * client's configuration was checked before the intent (adminClientDeleteHandler), and the
+ * discovery alias is disabled by the action's follow-up once the Core database has decided
+ * (admin-directory-audited-mutation.ts), so a delete that fails leaves the client and its alias
+ * as they were. The marker is selected from the client row before the DELETE removes it; each
+ * statement must write exactly one row, or the batch rolls back:
+ *
+ * - SQLite (one writer): the two statements run with nothing in between, so the marker exists
+ *   exactly when the row did, and the DELETE then removes it.
+ * - PostgreSQL READ COMMITTED: the marker's INSERT ... SELECT reads the row as committed when it
+ *   starts and does not lock it. A concurrent delete that commits after that leaves this DELETE
+ *   (which waits for that row lock, then re-reads) with no row: one row expected, the batch fails
+ *   and the marker rolls back with it. One that committed before leaves no marker row: the batch
+ *   fails too. So a marker commits only with the DELETE that removed the row.
+ *
+ * A client gone before the batch is `applied: false` (answered 404 by the handler).
+ */
+async function deleteClientWithDirectoryMarker(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  clientId: string,
+  marker: AdminDirectoryMarker
+): Promise<{ value: boolean; applied: boolean }> {
+  const authCtx = createAuthContextFromHono(c, tenantId);
+  const { statement } = marker({
+    table: 'oauth_clients',
+    where: 'tenant_id = ? AND client_id = ?',
+    params: [tenantId, clientId],
+  });
+  try {
+    await authCtx.coreAdapter.batch([
+      { ...statement, expectedRowsAffected: 1 },
+      {
+        sql: 'DELETE FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
+        params: [tenantId, clientId],
+        expectedRowsAffected: 1,
+      },
+    ]);
+  } catch (error) {
+    if (error instanceof Error && error.message === BATCH_ROWS_AFFECTED_MISMATCH)
+      return { value: false, applied: false };
+    throw error;
+  }
+  return { value: true, applied: true };
+}
 
 type AdminClientApplicationType = 'web' | 'native' | 'spa' | 'service';
 type AdminBrowserPublicClientMode = 'strict' | 'cookie_fallback';
@@ -188,6 +239,11 @@ async function deleteClientOwnedConfiguration(
   tenantId: string,
   clientId: string
 ): Promise<void> {
+  // Where the deployment keeps a client's configuration elsewhere, its own port deletes it.
+  if (env.CLIENT_OWNED_CONFIGURATION) {
+    await env.CLIENT_OWNED_CONFIGURATION.deleteClientConfiguration(tenantId, clientId);
+    return;
+  }
   await samlDrAll([
     deleteKvPrefix(env.SETTINGS, `settings:client:${tenantId}:${clientId}:`),
     env.AUTHRIM_CONFIG?.delete(buildContractKey(env, 'client', tenantId, clientId)),
@@ -1668,12 +1724,63 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
     // Reserve the discovery alias before the client row, as dynamic registration does, so a
     // failure here leaves no client behind.
     createInput.client_id = newClientId;
-    await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
-    const client = await authCtx.repositories.client.create(createInput);
-    clientStored = true;
-
+    const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
+    let client: Awaited<ReturnType<typeof authCtx.repositories.client.create>>;
     let webOriginRegistry: WebOriginRegistryDocument = { origins: [] };
-    if (webOriginRegistryPayload) {
+    if (directoryAudit) {
+      // The client row, its web origin rows and its audit marker in one Core batch, between the
+      // intent and the outcome recorded in the Admin database (admin-directory-audited-mutation.ts).
+      // The client's own ID is the intent's: a request that ends before its outcome is settled for
+      // that client (its alias activated, or a pending one disabled). The alias is prepared inside
+      // the change and activated by the action's follow-up, before the outcome.
+      client = await runAdminDirectoryAuditedWrite(c, {
+        action: 'client.created',
+        resourceId: newClientId,
+        intentUuid: newClientId,
+        core: authCtx.coreAdapter,
+        intentMetadata: { client_name: body.client_name },
+        change: async (marker) => {
+          await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+          const created = await authCtx.repositories.client.create(createInput, {
+            directoryMarker: marker,
+            ...(webOriginRegistryPayload
+              ? {
+                  dependent: (row) =>
+                    clientOriginReplacementStatements(
+                      tenantId,
+                      row.client_id,
+                      webOriginRegistryPayload,
+                      row.updated_at
+                    ),
+                }
+              : {}),
+          });
+          clientStored = true;
+          return {
+            value: created,
+            applied: true,
+            metadata: { client_name: created.client_name, grant_types: created.grant_types },
+          };
+        },
+      });
+      clientStored = true;
+      if (webOriginRegistryPayload) {
+        webOriginRegistry = await getWebOriginRegistry(
+          c.env,
+          tenantId,
+          client.client_id,
+          authCtx.coreAdapter,
+          { bypassCache: true }
+        );
+        await invalidateWebOriginRegistryCache(c.env, tenantId, client.client_id);
+      }
+    } else {
+      await prepareTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+      client = await authCtx.repositories.client.create(createInput);
+      clientStored = true;
+    }
+
+    if (webOriginRegistryPayload && !directoryAudit) {
       try {
         webOriginRegistry = await replaceWebOriginRegistry(
           authCtx.coreAdapter,
@@ -1694,7 +1801,8 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       }
     }
 
-    await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
+    // With the directory audit the write's follow-up activated it.
+    if (!directoryAudit) await ensureActiveTenantDiscoveryAliasDirectory(c.env, discoveryAlias);
 
     await putClient(c.env, {
       enabled: client.enabled,
@@ -1813,15 +1921,17 @@ export async function adminClientCreateHandler(c: Context<{ Bindings: Env }>) {
       );
     });
 
-    await recordAdminOperationAudit(c, {
-      action: 'client.created',
-      resourceType: 'client',
-      resourceId: client.client_id,
-      metadata: {
-        client_name: client.client_name,
-        grant_types: client.grant_types,
-      },
-    });
+    // With the directory audit the outcome recorded above is this record.
+    if (!directoryAudit)
+      await recordAdminOperationAudit(c, {
+        action: 'client.created',
+        resourceType: 'client',
+        resourceId: client.client_id,
+        metadata: {
+          client_name: client.client_name,
+          grant_types: client.grant_types,
+        },
+      });
 
     const tokenExchangeWarnings = await tokenExchangeCeilingWarnings(c, tenantId, client);
 
@@ -3503,7 +3613,21 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
       params: { action: 'client.delete' },
     });
     if (refused) return refused;
-    const deleted = await deleteClientAndOwnedPolicy(c, tenantId, clientId);
+    const directoryAudit = adminDirectoryAuditCoCommitEnabled(c.env);
+    // With the directory audit, the client's configuration is dealt with before the intent: the
+    // deployment that enables it supplies CLIENT_OWNED_CONFIGURATION, whose answer there is a
+    // check that writes nothing (it refuses while the client has configuration it cannot delete).
+    if (directoryAudit) await deleteClientOwnedConfiguration(c.env, tenantId, clientId);
+    const deleted = directoryAudit
+      ? // Between the intent and the outcome recorded in the Admin database
+        // (admin-directory-audited-mutation.ts); the alias follows in the action's follow-up.
+        await runAdminDirectoryAuditedWrite(c, {
+          action: 'client.deleted',
+          resourceId: clientId,
+          core: authCtx.coreAdapter,
+          change: (marker) => deleteClientWithDirectoryMarker(c, tenantId, clientId, marker),
+        })
+      : await deleteClientAndOwnedPolicy(c, tenantId, clientId);
 
     if (!deleted) {
       return c.json(
@@ -3540,12 +3664,14 @@ export async function adminClientDeleteHandler(c: Context<{ Bindings: Env }>) {
       );
     });
 
-    await recordAdminOperationAudit(c, {
-      action: 'client.deleted',
-      resourceType: 'client',
-      resourceId: clientId,
-      metadata: {},
-    });
+    // With the directory audit the outcome recorded above is this record.
+    if (!directoryAudit)
+      await recordAdminOperationAudit(c, {
+        action: 'client.deleted',
+        resourceType: 'client',
+        resourceId: clientId,
+        metadata: {},
+      });
 
     return c.json({
       success: true,

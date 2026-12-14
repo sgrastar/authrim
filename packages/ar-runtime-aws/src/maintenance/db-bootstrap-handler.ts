@@ -243,11 +243,12 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
-    // The settings, administration and directory grants serve writes that commit only with their
-    // audit record and pass the release rollout fence: both families must be there.
+    // The settings, administration, directory and clients grants serve writes that commit only
+    // with their audit record and pass the release rollout fence: both families must be there.
     ((value.adminDatabaseProfile === 'settings' ||
       value.adminDatabaseProfile === 'administration' ||
-      value.adminDatabaseProfile === 'directory') &&
+      value.adminDatabaseProfile === 'directory' ||
+      value.adminDatabaseProfile === 'clients') &&
       (!value.adminAuditStore || !value.controlDatabase)) ||
     // The signing-key store serves the fresh environment's own tenant only, with a key of this
     // account and Region.
@@ -447,13 +448,27 @@ function parseFixture(raw: Uint8Array): MaintenanceFixture {
     });
   return fixture;
 }
-/** The families this environment initializes: the three required ones, plus admin and control on opt-in. */
-function maintenanceFamilies(config: MaintenanceConfiguration): MaintenanceDatabaseFamily[] {
+/**
+ * The families this environment initializes: the three required ones, plus admin and control on
+ * opt-in, and lookup where the runtime secret has its credentials. Those are generated beside the
+ * admin audit log store when the secret is first written (`lookupFor`), so an environment whose
+ * secret was written before they existed keeps initializing exactly as before (and cannot take the
+ * `clients` profile).
+ */
+function maintenanceFamilies(
+  config: MaintenanceConfiguration,
+  lookup: boolean
+): MaintenanceDatabaseFamily[] {
   return [
     ...DATABASE_FAMILIES,
     ...(config.adminDatabase ? (['admin'] as const) : []),
     ...(config.controlDatabase ? (['control'] as const) : []),
+    ...(lookup ? (['lookup'] as const) : []),
   ];
+}
+/** Whether a written runtime secret has the Lookup database (its owner URL). */
+function lookupFor(secret: AwsSamlDeploymentSecrets): boolean {
+  return Object.hasOwn(secret, 'lookupDatabaseOwnerUrl');
 }
 function databases(
   config: MaintenanceConfiguration,
@@ -473,6 +488,12 @@ function databases(
     // The Core writer role is generated only beside the audit store (an environment initialized
     // before it existed has none, and cannot take the `directory` profile).
     (Object.hasOwn(secret, 'adminCoreWriterDatabaseUrl') && !config.adminAuditStore) ||
+    // The Lookup database's owner and its Admin API writer are generated together beside the Core
+    // writer, or not at all.
+    Object.hasOwn(secret, 'lookupDatabaseOwnerUrl') !==
+      Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') ||
+    (Object.hasOwn(secret, 'lookupDatabaseOwnerUrl') &&
+      !Object.hasOwn(secret, 'adminCoreWriterDatabaseUrl')) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
@@ -485,9 +506,11 @@ function databases(
     ...(config.adminDatabase ? { admin: secret.adminDatabaseOwnerUrl } : {}),
     // Likewise: controlDatabaseUrl is the Control database's SELECT-only runtime role.
     ...(config.controlDatabase ? { control: secret.controlDatabaseOwnerUrl } : {}),
+    // Likewise: adminLookupWriterDatabaseUrl is the Lookup database's Admin API writer.
+    ...(lookupFor(secret) ? { lookup: secret.lookupDatabaseOwnerUrl } : {}),
   };
   return Object.fromEntries(
-    maintenanceFamilies(config).map((family) => {
+    maintenanceFamilies(config, lookupFor(secret)).map((family) => {
       const name = `${config.databasePrefix}_${family}`;
       const connectionString = urls[family];
       if (typeof connectionString !== 'string') invalid();
@@ -582,11 +605,42 @@ function adminCoreWriterRole(
 ): MaintenanceReaderRole | undefined {
   const connectionString = secret.adminCoreWriterDatabaseUrl;
   if (connectionString === undefined) {
-    if (config.adminDatabaseProfile === 'directory') invalid();
+    if (config.adminDatabaseProfile === 'directory' || config.adminDatabaseProfile === 'clients')
+      invalid();
     return undefined;
   }
   if (!config.adminDatabase || !config.adminAuditStore) invalid();
   const name = `${config.databasePrefix}_core`;
+  const url = new URL(connectionString);
+  if (
+    url.hostname !== config.host ||
+    Number(url.port) !== config.port ||
+    url.pathname !== `/${name}` ||
+    decodeURIComponent(url.username) !== `${name}_admin_writer` ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+  )
+    invalid();
+  return {
+    user: `${name}_admin_writer`,
+    password: decodeURIComponent(url.password),
+    connectionString,
+  };
+}
+/**
+ * The Admin API's Lookup writer role stored as adminLookupWriterDatabaseUrl: the Lookup database,
+ * `<database>_admin_writer` user. Required by the `clients` profile.
+ */
+function adminLookupWriterRole(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceReaderRole | undefined {
+  const connectionString = secret.adminLookupWriterDatabaseUrl;
+  if (connectionString === undefined) {
+    if (config.adminDatabaseProfile === 'clients') invalid();
+    return undefined;
+  }
+  if (!config.adminDatabase || !config.adminAuditStore) invalid();
+  const name = `${config.databasePrefix}_lookup`;
   const url = new URL(connectionString);
   if (
     url.hostname !== config.host ||
@@ -748,7 +802,9 @@ export async function handler(event: unknown) {
         )
           invalid();
         const targets = await inspectMaintenanceTargets(admin, [
-          ...maintenanceFamilies(config).map((family) => `${config.databasePrefix}_${family}`),
+          ...maintenanceFamilies(config, Boolean(config.adminAuditStore)).map(
+            (family) => `${config.databasePrefix}_${family}`
+          ),
           ...(config.adminDatabase
             ? [
                 `${config.databasePrefix}_admin_runtime`,
@@ -757,7 +813,12 @@ export async function handler(event: unknown) {
                 ),
               ]
             : []),
-          ...(config.adminAuditStore ? [`${config.databasePrefix}_core_admin_writer`] : []),
+          ...(config.adminAuditStore
+            ? [
+                `${config.databasePrefix}_core_admin_writer`,
+                `${config.databasePrefix}_lookup_admin_writer`,
+              ]
+            : []),
           ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
         ]);
         if (targets.databases.length || targets.roles.length) invalid();
@@ -780,7 +841,7 @@ export async function handler(event: unknown) {
               awsLookupReadKeys: AwsSamlDeploymentSecrets['lookupReadKeys'];
             });
         const urls = Object.fromEntries(
-          maintenanceFamilies(config).map((family) => [
+          maintenanceFamilies(config, Boolean(config.adminAuditStore)).map((family) => [
             family,
             maintenanceDatabaseUrl({
               host: config.host,
@@ -853,6 +914,17 @@ export async function handler(event: unknown) {
                     username: `${config.databasePrefix}_core_admin_writer`,
                     password: password(),
                   }),
+                  // The Lookup database (the clients' discovery aliases) and the Admin API's
+                  // Lookup writer: created with the rest, the writer granted writes only while the
+                  // Admin database is at the `clients` profile.
+                  lookupDatabaseOwnerUrl: urls.lookup,
+                  adminLookupWriterDatabaseUrl: maintenanceDatabaseUrl({
+                    host: config.host,
+                    port: config.port,
+                    database: `${config.databasePrefix}_lookup`,
+                    username: `${config.databasePrefix}_lookup_admin_writer`,
+                    password: password(),
+                  }),
                 }
               : {}),
             ...('awsAdminIngressVerifySecret' in seed
@@ -878,6 +950,7 @@ export async function handler(event: unknown) {
       const adminRuntime = adminRuntimeRole(config, runtime);
       const adminReaders = adminReaderRoles(config, runtime);
       const adminCoreWriter = adminCoreWriterRole(config, runtime);
+      const adminLookupWriter = adminLookupWriterRole(config, runtime);
       const controlRuntime = controlRuntimeRole(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
@@ -968,7 +1041,7 @@ export async function handler(event: unknown) {
         stage = 'initialize_databases';
         const migrations = Object.fromEntries(
           await Promise.all(
-            maintenanceFamilies(config).map(async (family) => [
+            maintenanceFamilies(config, lookupFor(runtime)).map(async (family) => [
               family,
               await loadMaintenanceMigrations(family),
             ])
@@ -990,6 +1063,7 @@ export async function handler(event: unknown) {
             : {}),
           ...(adminReaders ? { adminReaders } : {}),
           ...(adminCoreWriter ? { adminCoreWriter } : {}),
+          ...(adminLookupWriter ? { adminLookupWriter } : {}),
           ...(controlRuntime ? { controlRuntime } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup
