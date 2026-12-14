@@ -253,6 +253,81 @@ describe('deploying the core Workers of an environment switched to cf', () => {
     ]);
   });
 
+  it('uploads a version with Wrangler when cf refuses a Worker last updated through the API', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+    const record = vi.mocked(execa).getMockImplementation()!;
+    vi.mocked(execa).mockImplementation((async (...args: Parameters<typeof record>) => {
+      const words = args[1] as string[];
+      if (words[0] === CF_ENTRY && words.includes('versions')) {
+        // Recorded like any other call, then refused the way cf does without a terminal.
+        await record(...args);
+        throw Object.assign(new Error('Command failed with exit code 1'), {
+          exitCode: 1,
+          stdout:
+            'You are about to upload a Worker that was last updated via the script API.\n' +
+            'Aborting the upload operation because of conflicts.',
+          stderr: '',
+        });
+      }
+      return record(...args);
+    }) as never);
+    // Set after the mock's own stubs: a name inherited from the caller's shell.
+    vi.stubEnv('WRANGLER_CI_OVERRIDE_NAME', 'someone-elses-worker');
+    const progress: string[] = [];
+
+    const summary = await deployAll(rootDir, { onProgress: (line) => progress.push(line) });
+
+    expect(summary.results.map((result) => [result.component, result.error])).toEqual([
+      ['ar-lib-core', undefined],
+      ['ar-token', undefined],
+    ]);
+    const tokenCalls = calls
+      .filter((call) => call.component === 'ar-token')
+      .map((call) => `${call.program} | ${call.command.split(' ').slice(0, 3).join(' ')}`);
+    expect(tokenCalls.slice(0, 2)).toEqual([
+      'cf | workers versions create',
+      'pnpm exec wrangler | versions upload --minify',
+    ]);
+    // Wrangler must upload to the Worker that was checked, whatever the caller's shell names.
+    const fallback = calls.find((call) => call.program === 'pnpm exec wrangler')!;
+    expect('WRANGLER_CI_OVERRIDE_NAME' in fallback.env).toBe(true);
+    expect(fallback.env.WRANGLER_CI_OVERRIDE_NAME).toBeUndefined();
+    // Only the refused upload changes tool: the triggers still go through cf.
+    expect(tokenCalls.slice(2)).toEqual([
+      'cf | workers triggers deploy',
+      'cf | workers triggers deploy',
+    ]);
+    expect(progress.some((line) => line.includes('uploading this version with Wrangler'))).toBe(
+      true
+    );
+  });
+
+  it('does not fall back to Wrangler for another cf failure', async () => {
+    const rootDir = createRoot();
+    const calls: Call[] = [];
+    installExecaMock(calls);
+    const record = vi.mocked(execa).getMockImplementation()!;
+    vi.mocked(execa).mockImplementation((async (...args: Parameters<typeof record>) => {
+      const words = args[1] as string[];
+      if (words[0] === CF_ENTRY && words.includes('versions')) {
+        await record(...args);
+        throw Object.assign(new Error('Command failed with exit code 1'), {
+          exitCode: 1,
+          stdout: 'Build failed',
+          stderr: '',
+        });
+      }
+      return record(...args);
+    }) as never);
+
+    const summary = await deployAll(rootDir);
+
+    expect(summary.results.find((result) => result.component === 'ar-token')?.success).toBe(false);
+    expect(calls.some((call) => call.program === 'pnpm exec wrangler')).toBe(false);
+  });
+
   it('keeps deploying with Wrangler when the lock records nothing', async () => {
     const rootDir = createRoot();
     // Left by a cf deployment of another environment from the same checkout: Wrangler refuses
