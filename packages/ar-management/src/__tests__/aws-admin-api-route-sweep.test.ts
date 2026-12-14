@@ -165,4 +165,26 @@ describe('the AWS Admin API profiles against every registered route', () => {
     const reads = registered(READS);
     expect(reachable(reads, 'm3_directory')).toEqual(reachable(reads, 'm2_admin'));
   });
+
+  // `m4_clients` is `m3_directory` plus the client create and delete, and nothing else.
+  it('reaches under m4_clients the writes of m3_directory plus exactly the client create and delete', () => {
+    expect(
+      reachable(writes, 'm4_clients').filter(
+        (entry) => !reachable(writes, 'm3_directory').includes(entry)
+      )
+    ).toEqual(['DELETE /api/admin/clients/id-1', 'POST /api/admin/clients']);
+    expect(reachable(writes, 'm4_clients')).toEqual(
+      expect.arrayContaining(reachable(writes, 'm3_directory'))
+    );
+  });
+
+  it('reaches under m4_clients the reads of m3_directory plus exactly the client list and detail', () => {
+    const reads = registered(READS);
+    const before = new Set(reachable(reads, 'm3_directory'));
+    expect(reachable(reads, 'm4_clients').filter((entry) => !before.has(entry))).toEqual([
+      'GET /api/admin/clients',
+      'GET /api/admin/clients/id-1',
+    ]);
+    expect(reachable(reads, 'm4_clients')).toEqual(expect.arrayContaining([...before]));
+  });
 });

@@ -50,6 +50,23 @@ describe('the directory audit identifiers', () => {
   });
 });
 
+describe('the client create and delete intents', () => {
+  it('derives their IDs, with the created client’s ID as the intent’s UUID', () => {
+    const created = adminDirectoryIntentRecordId('client.created', UUID);
+    expect(created).toBe(`admin-directory-intent-client-created-${UUID}`);
+    expect(adminDirectoryOutcomeRecordId(created)).toBe(
+      `admin-directory-outcome-client-created-${UUID}`
+    );
+    expect(adminDirectoryIntentRecordId('client.deleted', UUID)).toBe(
+      `admin-directory-intent-client-deleted-${UUID}`
+    );
+    // The intents recorded before these actions existed keep their IDs.
+    expect(adminDirectoryIntentRecordId('client.updated', UUID)).toBe(
+      `admin-directory-intent-client-updated-${UUID}`
+    );
+  });
+});
+
 /** The marker table, keyed by ID, with INSERT ... ON CONFLICT DO NOTHING semantics. */
 function markerTable() {
   const rows = new Map<string, Record<string, unknown>>();

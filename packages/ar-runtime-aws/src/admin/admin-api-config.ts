@@ -14,6 +14,9 @@
  * `m2_admin` plus three tenant and client writes in the Core database (tenant update, client
  * update, client secret rotation), with the `directory` grant and the Core writer role in place of
  * the Core reader; each is recorded as an intent, a marker committed with the change and an outcome.
+ * `m4_clients`: `m3_directory` plus the client create and delete, with the `clients` grant, the
+ * Core writer role's client rights and the Lookup writer role (the clients' discovery aliases, in
+ * the environment's Lookup database), recorded the same way.
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
@@ -22,7 +25,8 @@ export type AwsAdminApiRouteProfile =
   | 'm0_setup'
   | 'm1_settings'
   | 'm2_admin'
-  | 'm3_directory';
+  | 'm3_directory'
+  | 'm4_clients';
 
 export interface AwsAdminApiConfig {
   /**
@@ -32,7 +36,7 @@ export interface AwsAdminApiConfig {
   profile: AwsAdminApiRouteProfile;
   /**
    * The Admin API mode: `read_only`, or `read_write` together with a writing profile
-   * (`m1_settings`, `m2_admin`, `m3_directory`) and nothing else: that profile's allowlist is then the only thing
+   * (`m1_settings`, `m2_admin`, `m3_directory`, `m4_clients`) and nothing else: that profile's allowlist is then the only thing
    * that keeps other writes out.
    */
   mode: 'read_only' | 'read_write';
@@ -46,6 +50,7 @@ const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm1_settings',
   'm2_admin',
   'm3_directory',
+  'm4_clients',
 ]);
 const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
 export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
@@ -95,6 +100,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES = {
   m1_settings: true,
   m2_admin: true,
   m3_directory: true,
+  m4_clients: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 /**
@@ -107,10 +113,27 @@ export const AWS_ADMIN_API_PROFILE_WRITES_CORE = {
   m1_settings: false,
   m2_admin: false,
   m3_directory: true,
+  m4_clients: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED =
   'aws_admin_api_core_writer_database_url_required';
+
+/**
+ * Whether a route profile writes the Lookup database (the clients' discovery aliases, through the
+ * Lookup writer role). Total over the profiles, like AWS_ADMIN_API_PROFILE_WRITES.
+ */
+export const AWS_ADMIN_API_PROFILE_WRITES_LOOKUP = {
+  m0: false,
+  m0_setup: false,
+  m1_settings: false,
+  m2_admin: false,
+  m3_directory: false,
+  m4_clients: true,
+} as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+export const AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED =
+  'aws_admin_api_lookup_writer_database_url_required';
 
 /** Whether this composition lets administrative writes reach ar-management's handlers. */
 export function awsAdminApiComposesWrites(config: AwsAdminApiConfig): boolean {
@@ -158,9 +181,16 @@ export interface AwsAdminApiSecretFields {
    * that writes the Core database (`m3_directory`), and never the owner's URL.
    */
   adminCoreWriterDatabaseUrl?: string;
+  /**
+   * The Admin API's Lookup writer role's URL (`<lookup database>_admin_writer`); used only by a
+   * profile that writes the Lookup database (`m4_clients`), and never the owner's URL.
+   */
+  adminLookupWriterDatabaseUrl?: string;
   /** The tenant's own (owner) URLs, only to refuse a reader URL that names the same user. */
   coreDatabaseUrl?: string;
   piiDatabaseUrl?: string;
+  /** The Lookup database's owner URL, only to refuse a Lookup writer URL naming the same user. */
+  lookupDatabaseOwnerUrl?: string;
   loggingCursorHmacSecret?: string;
 }
 
@@ -222,6 +252,36 @@ export function assertAwsAdminApiSecrets(secrets: AwsAdminApiSecretFields): void
     )
       throw new Error('aws_admin_api_writer_database_url_invalid');
   }
+  if (secrets.adminLookupWriterDatabaseUrl !== undefined) {
+    // Its own login role: never an owner (the Lookup database's included), a reader or the Core
+    // writer.
+    const writer = databaseUser(secrets.adminLookupWriterDatabaseUrl);
+    if (
+      writer === undefined ||
+      writer === '' ||
+      owners.includes(writer) ||
+      writer === databaseUser(secrets.lookupDatabaseOwnerUrl) ||
+      writer === databaseUser(secrets.adminCoreDatabaseUrl) ||
+      writer === databaseUser(secrets.adminPiiDatabaseUrl) ||
+      writer === databaseUser(secrets.adminCoreWriterDatabaseUrl) ||
+      writer === databaseUser(secrets.adminDatabaseUrl)
+    )
+      throw new Error('aws_admin_api_writer_database_url_invalid');
+  }
+}
+
+/**
+ * The Lookup writer URL the admin Env connects with for a route profile: required by a profile
+ * that writes the Lookup database, never used (undefined) by any other.
+ */
+export function awsAdminLookupDatabaseUrl(
+  config: Pick<AwsAdminApiConfig, 'profile'>,
+  urls: { adminLookupWriterDatabaseUrl?: string }
+): string | undefined {
+  if (!AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[config.profile]) return undefined;
+  if (urls.adminLookupWriterDatabaseUrl === undefined)
+    throw new Error(AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED);
+  return urls.adminLookupWriterDatabaseUrl;
 }
 
 /**

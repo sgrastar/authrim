@@ -10,6 +10,9 @@ import type { MigrationSchemaFamily } from '../services/control-plane/migration-
  * `directory` likewise: `administration` plus the Admin-side writes of the tenant and client writes
  * of the Admin API (see `directoryWriteExceptions`). Their Core-side writes are not a profile of the
  * Core runtime role: a separate login role holds them (see `adminDirectoryWriterExceptions`).
+ * `clients` likewise: `directory` on the Admin side (it adds no Admin-side write: the client create
+ * and delete record only audit intents and outcomes), with the Admin API's writer roles also given
+ * `adminClientWriterExceptions` (Core: creating and deleting a client; Lookup: its discovery alias).
  */
 export type RuntimeDatabaseProfile =
   | 'read_write'
@@ -17,7 +20,8 @@ export type RuntimeDatabaseProfile =
   | 'setup'
   | 'settings'
   | 'administration'
-  | 'directory';
+  | 'directory'
+  | 'clients';
 
 export interface StandbyWriteException {
   table: string;
@@ -65,6 +69,18 @@ export interface RuntimeRolePermissionManifest {
    * runtime role's profile: none of `readOnlyWriteExceptions` applies to it.
    */
   adminDirectoryWriterExceptions?: readonly StandbyWriteException[];
+  /**
+   * What the same writer login role (`<database>_admin_writer`) holds in addition at the `clients`
+   * profile (the `m4_clients` Admin API: client create and delete). A family may have this list
+   * alone (Lookup: its writer exists only for that profile).
+   */
+  adminClientWriterExceptions?: readonly StandbyWriteException[];
+  /**
+   * The tables the writer login role may SELECT, where that is fewer than every manifest table and
+   * view (Lookup: only the tables its alias statements read). Absent: every manifest table and
+   * view, as the SELECT-only reader (Core).
+   */
+  adminWriterReadTables?: readonly string[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -112,13 +128,15 @@ export function buildPostgresRuntimeGrantStatements(
       profile !== 'setup' &&
       profile !== 'settings' &&
       profile !== 'administration' &&
-      profile !== 'directory') ||
+      profile !== 'directory' &&
+      profile !== 'clients') ||
     (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
     (profile === 'settings' && !manifest.settingsWriteExceptions?.length) ||
-    ((profile === 'administration' || profile === 'directory') &&
+    ((profile === 'administration' || profile === 'directory' || profile === 'clients') &&
       (!manifest.settingsWriteExceptions?.length ||
         !manifest.administrationWriteExceptions?.length)) ||
-    (profile === 'directory' && !manifest.directoryWriteExceptions?.length)
+    ((profile === 'directory' || profile === 'clients') &&
+      !manifest.directoryWriteExceptions?.length)
   ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
@@ -160,13 +178,18 @@ function profileWriteExceptions(
   return [
     manifest.readOnlyWriteExceptions,
     ...(profile === 'setup' ? [manifest.setupWriteExceptions ?? []] : []),
-    ...(profile === 'settings' || profile === 'administration' || profile === 'directory'
+    ...(profile === 'settings' ||
+    profile === 'administration' ||
+    profile === 'directory' ||
+    profile === 'clients'
       ? [manifest.settingsWriteExceptions ?? []]
       : []),
-    ...(profile === 'administration' || profile === 'directory'
+    ...(profile === 'administration' || profile === 'directory' || profile === 'clients'
       ? [manifest.administrationWriteExceptions ?? []]
       : []),
-    ...(profile === 'directory' ? [manifest.directoryWriteExceptions ?? []] : []),
+    ...(profile === 'directory' || profile === 'clients'
+      ? [manifest.directoryWriteExceptions ?? []]
+      : []),
   ];
 }
 
@@ -245,36 +268,87 @@ export function buildPostgresSelectOnlyGrantStatements(
 }
 
 /**
- * The statements that set the Admin API's Core writer role's rights (`<core database>_admin_writer`,
- * used only by the `m3_directory` Admin API): revoke everything, then SELECT on every manifest table
- * and view as the SELECT-only reader has, plus `adminDirectoryWriterExceptions` and nothing else.
- * `enabled: false` (the Admin database is at any other profile) leaves the role with no table
- * right at all. A manifest without the list refuses.
+ * The writes an Admin API writer login role holds when enabled: `adminDirectoryWriterExceptions`,
+ * plus `adminClientWriterExceptions` at the `clients` level. A manifest with neither list, or
+ * without the client list when the `clients` level is asked for, refuses.
+ */
+function adminWriterExceptions(
+  manifest: RuntimeRolePermissionManifest,
+  clients: boolean
+): StandbyWriteException[] {
+  if (clients && !manifest.adminClientWriterExceptions?.length)
+    throw new Error('runtime_role_permission_invalid_profile:clients');
+  const exceptions = [
+    ...(manifest.adminDirectoryWriterExceptions ?? []),
+    ...(clients ? (manifest.adminClientWriterExceptions ?? []) : []),
+  ];
+  if (!exceptions.length) throw new Error('runtime_role_permission_invalid_profile:directory');
+  return exceptions;
+}
+
+/**
+ * The manifest narrowed to what the writer login role reads: `adminWriterReadTables` when the
+ * family lists them (each must be one of its tables), else every table and view.
+ */
+function adminWriterReadManifest(
+  manifest: RuntimeRolePermissionManifest
+): RuntimeRolePermissionManifest {
+  const read = manifest.adminWriterReadTables;
+  if (read === undefined) return manifest;
+  if (!read.length || read.some((table) => !manifest.tables.includes(table)))
+    throw new Error('runtime_role_permission_invalid_profile:writer_read_tables');
+  return { ...manifest, tables: [...read], views: [] };
+}
+
+/**
+ * The statements that set an Admin API writer role's rights (`<core database>_admin_writer`, used
+ * by the `m3_directory` and `m4_clients` Admin APIs; `<lookup database>_admin_writer`, used by
+ * `m4_clients`): revoke everything, then SELECT on every manifest table and view as the SELECT-only
+ * reader has (only `adminWriterReadTables` where the family lists them), plus
+ * `adminDirectoryWriterExceptions` (and, with `clients`,
+ * `adminClientWriterExceptions`) and nothing else. `enabled: false` (the Admin database is at a
+ * profile that does not use the role) leaves the role with no table right at all. A manifest with
+ * neither list refuses.
  */
 export function buildPostgresAdminDirectoryWriterGrantStatements(
   manifest: RuntimeRolePermissionManifest,
   granteeRole: string,
-  enabled: boolean
+  enabled: boolean,
+  clients = false
 ): string[] {
-  const exceptions = manifest.adminDirectoryWriterExceptions;
-  if (!exceptions?.length) throw new Error('runtime_role_permission_invalid_profile:directory');
-  const reader = buildPostgresSelectOnlyGrantStatements(manifest, granteeRole);
+  if (
+    !manifest.adminDirectoryWriterExceptions?.length &&
+    !manifest.adminClientWriterExceptions?.length
+  )
+    throw new Error('runtime_role_permission_invalid_profile:directory');
+  const reader = buildPostgresSelectOnlyGrantStatements(
+    adminWriterReadManifest(manifest),
+    granteeRole
+  );
   if (!enabled) return reader.filter((sql) => !sql.startsWith('GRANT SELECT '));
-  return [...reader, ...exceptionGrantStatements(exceptions, pgIdentifier(granteeRole))];
+  return [
+    ...reader,
+    ...exceptionGrantStatements(
+      adminWriterExceptions(manifest, clients),
+      pgIdentifier(granteeRole)
+    ),
+  ];
 }
 
 /**
- * Every privilege the Core writer role holds when enabled (one per table, or per column), read from
- * the same lists as its grants: for the readiness check of the connected role.
+ * Every privilege a writer role holds when enabled (one per table, or per column), read from the
+ * same lists as its grants: for the readiness check of the connected role.
  */
 export function adminDirectoryWriterPrivileges(
-  manifest: RuntimeRolePermissionManifest
+  manifest: RuntimeRolePermissionManifest,
+  clients = false
 ): RuntimeRolePrivilege[] {
-  const exceptions = manifest.adminDirectoryWriterExceptions;
-  if (!exceptions?.length) throw new Error('runtime_role_permission_invalid_profile:directory');
-  const privileges: RuntimeRolePrivilege[] = [...manifest.tables, ...manifest.views].map(
-    (table) => ({ table, privilege: 'SELECT' })
-  );
+  const exceptions = adminWriterExceptions(manifest, clients);
+  const read = adminWriterReadManifest(manifest);
+  const privileges: RuntimeRolePrivilege[] = [...read.tables, ...read.views].map((table) => ({
+    table,
+    privilege: 'SELECT',
+  }));
   for (const exception of exceptions) {
     for (const privilege of exception.tablePrivileges ?? [])
       privileges.push({ table: exception.table, privilege });
@@ -611,6 +685,42 @@ export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
   views: [],
   migrationTables: ['migration_metadata'],
   readOnlyWriteExceptions: [],
+  // The Admin API's Lookup writer (`<lookup database>_admin_writer`, the `m4_clients` routes only):
+  // exactly the discovery alias writes of POST and DELETE /api/admin/clients(/:id), through the
+  // tenant alias directory (lookup-directory/tenant-alias-directory.ts). Its upsert inserts a row
+  // or, on its primary key, sets the lifecycle columns below (an ON CONFLICT DO UPDATE needs the
+  // UPDATE right on each column it sets); each alias write updates its bucket's counter row. Reads
+  // (the transition check, the counter row, the read-back, the upsert's arbiter) are SELECT. No
+  // DELETE anywhere.
+  // SELECT on exactly the two tables those statements read (LOOKUP_ALIAS_SQL and the SQL-backed
+  // port's counter row claim), none on the other Lookup tables.
+  adminWriterReadTables: ['lookup_bucket_counters', 'lookup_tenant_aliases'],
+  adminClientWriterExceptions: [
+    {
+      table: 'lookup_tenant_aliases',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'route_schema_version',
+        'route_projection_json',
+        'tenant_lifecycle_state',
+        'runtime_route_status',
+        'lifecycle_state',
+        'disabled_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'lookup_bucket_counters',
+      updatableColumns: [
+        'estimated_active_alias_count',
+        'reconciliation_cursor',
+        'reconciliation_error_code',
+        'updated_at',
+        'successful_route_publication_count',
+        'publication_counter_updated_at',
+      ],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const PLUGIN_RUNNER_RUNTIME_PERMISSION_MANIFEST = {
@@ -853,6 +963,18 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       table: 'idempotency_records',
       tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: ['status', 'response_status', 'response_body', 'updated_at', 'expires_at'],
+    },
+  ],
+  // What the same writer adds at the `clients` profile (the `m4_clients` routes): POST
+  // /api/admin/clients inserts the client row (its web origin rows and its audit marker use the
+  // grants above; the create's idempotency middleware too) and DELETE /api/admin/clients/:id
+  // deletes it. Its ON DELETE CASCADE children (web_origin_registry, device_codes, ciba_requests)
+  // are deleted by PostgreSQL's referential action, which runs as the owner of each child table,
+  // so no right on those tables is needed for it (and none is granted here).
+  adminClientWriterExceptions: [
+    {
+      table: 'oauth_clients',
+      tablePrivileges: ['INSERT', 'DELETE'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;

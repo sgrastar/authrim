@@ -746,9 +746,13 @@ describe('fresh environment with the admin audit log store and settings writes',
 
   it('refuses the directory profile on a secret stored before the writer existed', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
-    const { adminCoreWriterDatabaseUrl: _dropped, ...earlier } = JSON.parse(
-      state.runtime ?? '{}'
-    ) as Record<string, unknown>;
+    // A secret that old has no Lookup database either (generated after the Core writer).
+    const {
+      adminCoreWriterDatabaseUrl: _dropped,
+      lookupDatabaseOwnerUrl: _owner,
+      adminLookupWriterDatabaseUrl: _writer,
+      ...earlier
+    } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
     state.runtime = canonicalRestoreJson(earlier);
     h.initDatabases.mockClear();
     // Still fine at the profiles that do not need it.
@@ -766,6 +770,102 @@ describe('fresh environment with the admin audit log store and settings writes',
       )
     ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
     expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
+  it('parses the clients profile under the same rules as settings', () => {
+    const CLIENTS = { ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' };
+    expect(mod.parseMaintenanceConfiguration(freshEnv(CLIENTS))).toMatchObject({
+      adminAuditStore: true,
+      controlDatabase: true,
+      adminDatabaseProfile: 'clients',
+    });
+    for (const overrides of [
+      { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled', AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' },
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' },
+    ])
+      expect(() => mod.parseMaintenanceConfiguration(freshEnv(overrides))).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+  });
+
+  it('generates the Lookup database and its writer with the store, and hands them to every initialise', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const stored = JSON.parse(state.runtime ?? '{}') as {
+      lookupDatabaseOwnerUrl: string;
+      adminLookupWriterDatabaseUrl: string;
+    };
+    const owner = new URL(stored.lookupDatabaseOwnerUrl);
+    const writer = new URL(stored.adminLookupWriterDatabaseUrl);
+    expect(owner.pathname).toMatch(/_lookup$/u);
+    expect(decodeURIComponent(owner.username)).toBe(owner.pathname.slice(1));
+    expect(decodeURIComponent(writer.username)).toBe(`${owner.pathname.slice(1)}_admin_writer`);
+    expect(writer.pathname).toBe(owner.pathname);
+    expect(writer.password).not.toBe(owner.password);
+    const settings = h.initDatabases.mock.calls[0][0] as {
+      databases: Record<string, { name: string }>;
+      migrations: Record<string, unknown>;
+      adminLookupWriter?: { user: string; connectionString: string };
+    };
+    expect(settings.databases.lookup?.name).toBe(owner.pathname.slice(1));
+    expect(settings.migrations.lookup).toBeDefined();
+    expect(settings.adminLookupWriter?.connectionString).toBe(stored.adminLookupWriterDatabaseUrl);
+    await run(
+      { action: 'initialize' },
+      freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' })
+    );
+    const clients = h.initDatabases.mock.calls[1][0] as {
+      adminRuntime?: { profile: string };
+      adminLookupWriter?: { user: string };
+      adminCoreWriter?: { user: string };
+    };
+    expect(clients.adminRuntime?.profile).toBe('clients');
+    expect(clients.adminLookupWriter?.user).toBe(settings.adminLookupWriter?.user);
+    expect(clients.adminCoreWriter).toBeDefined();
+  });
+
+  it('keeps a secret stored before the Lookup database without it, and refuses the clients profile there', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const {
+      lookupDatabaseOwnerUrl: _owner,
+      adminLookupWriterDatabaseUrl: _writer,
+      ...earlier
+    } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    state.runtime = canonicalRestoreJson(earlier);
+    h.initDatabases.mockClear();
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'directory' })
+      )
+    ).resolves.toMatchObject({ status: 'initialized' });
+    const directory = h.initDatabases.mock.calls[0][0] as {
+      databases: Record<string, unknown>;
+      adminLookupWriter?: unknown;
+    };
+    expect(directory.databases.lookup).toBeUndefined();
+    expect(directory.adminLookupWriter).toBeUndefined();
+    h.initDatabases.mockClear();
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' })
+      )
+    ).rejects.toThrow(/^aws_database_maintenance_failed:/u);
+    expect(h.initDatabases).not.toHaveBeenCalled();
+    // One of the pair alone is refused.
+    const { lookupDatabaseOwnerUrl: _only, ...half } = JSON.parse(
+      canonicalRestoreJson({
+        ...earlier,
+        lookupDatabaseOwnerUrl: String(earlier.adminCoreDatabaseUrl),
+      })
+    ) as Record<string, unknown>;
+    state.runtime = canonicalRestoreJson({
+      ...half,
+      adminLookupWriterDatabaseUrl: String(earlier.adminCoreWriterDatabaseUrl),
+    });
+    await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).rejects.toThrow(
+      /^aws_database_maintenance_failed:/u
+    );
   });
 
   it('refuses a stored store the log store would not accept', async () => {
