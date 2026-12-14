@@ -4,6 +4,7 @@
  */
 
 import type { Translations } from '../types.js';
+import { awsGuidedEn } from './aws-guided.js';
 
 const en: Translations = {
   // Language selection
@@ -1457,6 +1458,8 @@ const en: Translations = {
 
   // Web UI starting
   'webUi.starting': 'Starting Web UI...',
+
+  ...awsGuidedEn,
 };
 
 export default en;

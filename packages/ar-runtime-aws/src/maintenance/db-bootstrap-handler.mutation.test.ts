@@ -1992,12 +1992,26 @@ describe('optional admin database family', () => {
         expect(h.issueSetup).not.toHaveBeenCalled();
       }
     );
-    it('closes setup under any profile (it re-applies read_only itself)', async () => {
+    it('closes setup under any profile, passing the configured one (applied as closed)', async () => {
       await setup(optIn);
       storeAdmin();
       h.createSql.mockReturnValue(adminDb());
       await run({ action: 'close-admin-setup' });
       expect(h.closeSetup).toHaveBeenCalledOnce();
+      expect(h.closeSetup.mock.calls[0][2]).toBe('read_only');
+    });
+    it('passes a configured write profile to close-admin-setup, never read_only in its place', async () => {
+      // read_write needs no other family; settings/administration are passed the same way.
+      await setup({ ...optIn, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'read_write' });
+      storeAdmin();
+      const db = adminDb();
+      h.createSql.mockReturnValue(db);
+      await run({ action: 'close-admin-setup' });
+      expect(h.closeSetup).toHaveBeenCalledWith(
+        db,
+        'authrim_dr_rehearsal_admin_runtime',
+        'read_write'
+      );
     });
     it.each([issue, { action: 'close-admin-setup' }])(
       'refuses %j without the Admin database opt-in before any secret or database access',
@@ -2049,7 +2063,11 @@ describe('optional admin database family', () => {
         runtimeProfile: 'read_only',
         revokedTokens: 1,
       });
-      expect(h.closeSetup).toHaveBeenCalledWith(db, 'authrim_dr_rehearsal_admin_runtime');
+      expect(h.closeSetup).toHaveBeenCalledWith(
+        db,
+        'authrim_dr_rehearsal_admin_runtime',
+        'read_only'
+      );
       expect(db.end).toHaveBeenCalledOnce();
     });
     it.each([

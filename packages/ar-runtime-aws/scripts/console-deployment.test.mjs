@@ -41,7 +41,9 @@ test('required environment keys are present and the private key is never a varia
   ])
     assert.ok(key in variables, key);
   assert.ok(!body.includes('ADMIN_UI_BFF_PRIVATE_KEY_PEM'));
-  assert.ok(!body.includes('{{resolve:'));
+  // The only dynamic reference is the origin-verify header (below): never in the function.
+  assert.ok(!JSON.stringify(resources.ConsoleFunction).includes('{{resolve:'));
+  assert.equal(body.split('{{resolve:').length, 2);
 });
 
 test('ORIGIN falls back to the distribution domain without a circular dependency', () => {
@@ -64,7 +66,11 @@ test('the static bucket is private, encrypted and retained', () => {
   const bucket = resources.StaticBucket;
   assert.equal(bucket.DeletionPolicy, 'Retain');
   assert.equal(bucket.UpdateReplacePolicy, 'Retain');
-  assert.equal(bucket.Properties.BucketName, undefined);
+  // Generated unless the guided path passes its exact name (granted exactly by the roles stack).
+  assert.deepEqual(bucket.Properties.BucketName, {
+    'Fn::If': ['HasStaticBucketName', { Ref: 'StaticBucketName' }, { Ref: 'AWS::NoValue' }],
+  });
+  assert.equal(template.Parameters.StaticBucketName.Default, '');
   assert.deepEqual(bucket.Properties.PublicAccessBlockConfiguration, {
     BlockPublicAcls: true,
     BlockPublicPolicy: true,
@@ -157,15 +163,36 @@ test('reserved concurrency defaults to 20', () => {
   assert.equal(fn.ReservedConcurrentExecutions.Ref, 'ReservedConcurrency');
 });
 
-test('the role only logs and reads the version-pinned secret', () => {
-  const [policy] = resources.ConsoleRole.Properties.Policies;
+const roleBody = await readFile(
+  new URL('../deploy/admin-console-function-role.yaml', import.meta.url),
+  'utf8'
+);
+const roleTemplate = parse(roleBody);
+
+test('the stack holds no IAM resource: the function role is a parameter', () => {
+  assert.ok(!Object.values(resources).some((resource) => resource.Type.startsWith('AWS::IAM::')));
+  assert.deepEqual(fn.Role, { Ref: 'ConsoleRoleArn' });
+  assert.equal(template.Parameters.ConsoleRoleArn.Default, undefined);
+  assert.equal(template.Parameters.PermissionsBoundaryArn, undefined);
+});
+
+test('the manual path role (admin-console-function-role.yaml) only logs and reads the pinned secret', () => {
+  assert.deepEqual(Object.keys(roleTemplate.Resources), ['ConsoleRole']);
+  assert.deepEqual(Object.keys(roleTemplate.Outputs), ['ConsoleRoleArn']);
+  const role = roleTemplate.Resources.ConsoleRole.Properties;
+  assert.deepEqual(role.PermissionsBoundary['Fn::If'][0], 'HasPermissionsBoundary');
+  const [policy] = role.Policies;
   const statements = policy.PolicyDocument.Statement;
   assert.equal(statements.length, 2);
   assert.deepEqual(statements[0].Action, ['logs:CreateLogStream', 'logs:PutLogEvents']);
+  // The console stack's log group (the function writes there).
   assert.match(
     statements[0].Resource['Fn::Sub'],
-    /log-group:\/authrim\/aws-console\/\$\{AWS::StackName\}:\*$/u
+    /log-group:\/authrim\/aws-console\/\$\{ConsoleStackName\}:\*$/u
   );
+  assert.deepEqual(resources.ConsoleLogGroup.Properties.LogGroupName, {
+    'Fn::Sub': '/authrim/aws-console/${AWS::StackName}',
+  });
   const [condition, secret, none] = statements[1]['Fn::If'];
   assert.equal(condition, 'HasSecret');
   assert.deepEqual(none, { Ref: 'AWS::NoValue' });
@@ -174,7 +201,7 @@ test('the role only logs and reads the version-pinned secret', () => {
   assert.deepEqual(secret.Condition, {
     StringEquals: { 'secretsmanager:VersionId': { Ref: 'ConsoleSecretVersionId' } },
   });
-  assert.ok(!/"Resource":\s*"\*"/u.test(JSON.stringify(template)));
+  assert.ok(!/"Resource":\s*"\*"/u.test(JSON.stringify(roleTemplate)));
   assert.equal(statements[0].Effect, 'Allow');
 });
 
@@ -359,11 +386,33 @@ test('the console host carries /api/admin/* to the serving API with Host forward
   assert.equal(secret.NoEcho, true);
   assert.equal(secret.Default, '');
   assert.equal(secret.AllowedPattern, '^$|^[A-Za-z0-9_-]{43,128}$');
+  // Or, in its place, a dynamic reference CloudFormation resolves itself: the input secret's
+  // awsAdminIngressVerifySecret field at the pinned version, so no tool ever reads the value.
   assert.deepEqual(origin[1].OriginCustomHeaders, [
-    { HeaderName: 'X-Authrim-Origin-Verify', HeaderValue: { Ref: 'AdminApiOriginVerifySecret' } },
+    {
+      HeaderName: 'X-Authrim-Origin-Verify',
+      HeaderValue: {
+        'Fn::If': [
+          'HasOriginVerifySecretReference',
+          {
+            'Fn::Sub':
+              '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}',
+          },
+          { Ref: 'AdminApiOriginVerifySecret' },
+        ],
+      },
+    },
   ]);
+  assert.equal(template.Parameters.AdminApiOriginVerifySecretArn.Default, '');
+  assert.equal(template.Parameters.AdminApiOriginVerifySecretVersionId.Default, '');
   assert.ok(!JSON.stringify(template.Outputs ?? {}).includes('AdminApiOriginVerifySecret'));
-  assert.ok(template.Rules.AdminApiNeedsOriginVerifySecret);
+  const needs = JSON.stringify(template.Rules.AdminApiNeedsOriginVerifySecret);
+  assert.ok(needs.includes('"AdminApiOriginVerifySecret"'));
+  assert.ok(needs.includes('"AdminApiOriginVerifySecretArn"'));
+  // One source only, and the reference always version-pinned.
+  const one = JSON.stringify(template.Rules.OriginVerifySecretOneSource);
+  assert.ok(one.includes('AdminApiOriginVerifySecretVersionId'));
+  assert.equal(template.Rules.OriginVerifySecretOneSource.Assertions.length, 2);
   assert.match(
     'd-abc123.execute-api.ap-northeast-1.amazonaws.com',
     new RegExp(template.Parameters.AdminApiDomainName.AllowedPattern, 'u')

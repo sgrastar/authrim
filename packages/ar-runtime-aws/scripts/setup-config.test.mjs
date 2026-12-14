@@ -85,6 +85,28 @@ test('rejects foundation names that cannot form the derived S3 bucket before pla
     assert.throws(() => normalizeExecutionConfig(config));
   }
 });
+test('refuses environment names that end in a stack suffix (another environment stack name)', () => {
+  for (const suffix of [
+    '-console',
+    '-console-roles',
+    '-db',
+    '-workload',
+    '-bootstrap',
+    '-access',
+  ]) {
+    const name = `new-test${suffix}`;
+    assert.throws(() => createSetupConfiguration({ ...input(), name }, '/tmp/config.json'));
+    const config = createSetupConfiguration(input(), '/tmp/config.json');
+    config.stacks.foundation.name = name;
+    assert.throws(() => normalizeExecutionConfig(config));
+  }
+  // A name that only contains such a word is fine.
+  assert.equal(
+    createSetupConfiguration({ ...input(), name: 'new-consolex' }, '/tmp/config.json').stacks
+      .foundation.name,
+    'new-consolex'
+  );
+});
 test('configuration cannot override stacks, target identity, credential fields or fixture destination', () => {
   for (const key of ['password', 'statePath', 'stacks', 'script'])
     assert.throws(() =>

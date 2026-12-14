@@ -1,0 +1,117 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Authrim admin console function role for the manual (non-guided) path: deploy this first and pass
+  its ConsoleRoleArn to deploy/admin-console-workload.yaml, which holds no IAM resource. The guided
+  path creates the same role in deploy/admin-console-roles.yaml instead.
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    must:
+      - Logging to the console stack's own log group and, when configured, one version-pinned secret.
+      - No VPC, no wildcard resources and no other actions.
+Parameters:
+  ConsoleStackName:
+    Type: String
+    AllowedPattern: ^[a-z][a-z0-9-]{0,35}$
+    Description: The console stack that will use this role (its log group is named after it).
+  ConsoleSecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
+    Description: The same ConsoleSecretArn the console stack gets; empty for no BFF credentials.
+  ConsoleSecretVersionId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
+  PermissionsBoundaryArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/[A-Za-z0-9/+=,.@_-]+$
+Rules:
+  SecretPairMustBeComplete:
+    Assertions:
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals:
+                    - Ref: ConsoleSecretArn
+                    - ''
+                - Fn::Equals:
+                    - Ref: ConsoleSecretVersionId
+                    - ''
+            - Fn::And:
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretArn
+                        - ''
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: ConsoleSecretVersionId
+                        - ''
+        AssertDescription: ConsoleSecretArn and ConsoleSecretVersionId are set together.
+Conditions:
+  HasSecret:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: ConsoleSecretArn
+          - ''
+  HasPermissionsBoundary:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: PermissionsBoundaryArn
+          - ''
+Resources:
+  ConsoleRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the console with logging and, when configured, one version-pinned secret.
+        must:
+          - No VPC, no wildcard resources and no other actions.
+    Properties:
+      PermissionsBoundary:
+        Fn::If:
+          - HasPermissionsBoundary
+          - Ref: PermissionsBoundaryArn
+          - Ref: AWS::NoValue
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: console-serving
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${ConsoleStackName}:*
+              - Fn::If:
+                  - HasSecret
+                  - Effect: Allow
+                    Action: secretsmanager:GetSecretValue
+                    Resource:
+                      Ref: ConsoleSecretArn
+                    Condition:
+                      StringEquals:
+                        secretsmanager:VersionId:
+                          Ref: ConsoleSecretVersionId
+                  - Ref: AWS::NoValue
+      Tags:
+        - Key: authrim:stack
+          Value:
+            Ref: ConsoleStackName
+Outputs:
+  ConsoleRoleArn:
+    Description: The console stack's ConsoleRoleArn.
+    Value:
+      Fn::GetAtt:
+        - ConsoleRole
+        - Arn

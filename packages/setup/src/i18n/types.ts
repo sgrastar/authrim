@@ -2,6 +2,8 @@
  * i18n Type Definitions for Authrim Setup Tool
  */
 
+import type { AwsGuidedKey } from './locales/aws-guided.js';
+
 // Supported locales
 export type Locale =
   | 'en'
@@ -43,7 +45,8 @@ export const SUPPORTED_LOCALES: LocaleInfo[] = [
 export const DEFAULT_LOCALE: Locale = 'en';
 
 // Translation keys interface - flat structure for simplicity
-export interface Translations {
+// The guided AWS setup keys are declared in locales/aws-guided.ts (typed by `AwsGuidedKey`).
+export interface Translations extends Record<AwsGuidedKey, string> {
   // Language selection
   'language.select': string;
   'language.selected': string;

@@ -8,6 +8,8 @@
  * assignment with no expiry, and a pending setup token created by `initial_setup`. The token is
  * then redeemed on the admin host (`m0_setup` routes) while the runtime role has the `setup`
  * grant. `close-admin-setup` withdraws that grant again and revokes any token still pending.
+ * `admin-setup-status` only reads: whether the first administrator has enrolled and whether an
+ * unexpired token is pending.
  *
  * Refusals are named errors (`aws_admin_setup_*`); the handler passes only the name on.
  */
@@ -17,7 +19,12 @@ import {
   PLATFORM_TENANT_ID,
   adminSetupClosedSql,
 } from '../admin/admin-setup-state';
-import { adminRuntimeGrantStatements, type MaintenanceSqlClient } from './database';
+import {
+  adminRuntimeGrantStatements,
+  effectiveAdminRuntimeProfile,
+  type AdminDatabaseProfile,
+  type MaintenanceSqlClient,
+} from './database';
 
 export const ADMIN_SETUP_TTL_SECONDS = { default: 3600, min: 600, max: 86_400 } as const;
 /** As the Cloudflare setup form (ar-auth setup.ts MAX_NAME_LENGTH). */
@@ -44,9 +51,21 @@ export interface IssueAdminSetupResult {
   expiresAt: number;
 }
 
+/** Read-only: no token, no email, no user id. */
+export interface AdminSetupStatusResult {
+  status: 'admin-setup-status';
+  /** The closed predicate (adminSetupClosedSql): the first administrator has enrolled. */
+  enrolled: boolean;
+  /** Whether an unexpired pending setup token exists (any user). */
+  pendingToken: boolean;
+  /** The latest expiry of those tokens (epoch milliseconds), or null when there is none. */
+  pendingExpiresAt: number | null;
+}
+
 export interface CloseAdminSetupResult {
   status: 'admin-setup-closed';
-  runtimeProfile: 'read_only';
+  /** The profile re-applied: `read_only` for a configured `setup`, otherwise the configured one. */
+  runtimeProfile: Exclude<AdminDatabaseProfile, 'setup'>;
   revokedTokens: number;
 }
 
@@ -239,29 +258,67 @@ export async function issueAdminSetup(
 }
 
 /**
- * Withdraw the setup grant: re-apply the `read_only` grant to the Admin runtime role (so the
- * serving role can no longer consume setup tokens or insert credentials) and revoke every pending
- * setup token, in one transaction. Idempotent. Refuses with `aws_admin_setup_not_enrolled` while
- * no active super admin with an active passkey exists, so the operator cannot close setup before
- * anyone can sign in.
+ * Withdraw the setup grant: re-apply the Admin runtime role's grant for a closed environment
+ * (`effectiveAdminRuntimeProfile`: `read_only` for a configured `setup`, otherwise the configured
+ * profile, so a run after phase two keeps `settings`/`administration`), so the serving role can no
+ * longer consume setup tokens or insert credentials, and revoke every pending setup token, in one
+ * transaction. Idempotent. Refuses with `aws_admin_setup_not_enrolled` while no active super admin
+ * with an active passkey exists, so the operator cannot close setup before anyone can sign in.
  */
 export async function closeAdminSetup(
   client: MaintenanceSqlClient,
   runtimeRole: string,
+  configuredProfile: AdminDatabaseProfile,
   dependencies: Pick<AdminSetupDependencies, 'now'> = {}
 ): Promise<CloseAdminSetupResult> {
   const now = (dependencies.now ?? Date.now)();
-  const statements = adminRuntimeGrantStatements(runtimeRole, 'read_only');
+  // Checks the role name and the profile before any query.
+  adminRuntimeGrantStatements(runtimeRole, configuredProfile);
   return inTransaction(client, async () => {
     if (!(await isClosed(client, now))) refuse('not_enrolled');
-    for (const sql of statements) await client.query(sql);
+    const profile = await effectiveAdminRuntimeProfile(client, configuredProfile, now);
+    // Closed was just established, so a configured `setup` resolves to `read_only`.
+    if (profile === 'setup') refuse('not_enrolled');
+    for (const sql of adminRuntimeGrantStatements(runtimeRole, profile)) await client.query(sql);
     const revoked = await client.query(
       "UPDATE admin_setup_tokens SET status = 'revoked' WHERE status = 'pending'"
     );
     return {
       status: 'admin-setup-closed',
-      runtimeProfile: 'read_only',
+      runtimeProfile: profile,
       revokedTokens: revoked.rowCount ?? 0,
+    };
+  });
+}
+
+/**
+ * Where the first administrator's setup stands, read in one snapshot on the Admin database's owner
+ * connection: enrolled (the closed predicate), and the latest unexpired pending token's expiry.
+ * Writes nothing and returns no secret, email or user id.
+ */
+export async function adminSetupStatus(
+  client: MaintenanceSqlClient,
+  dependencies: Pick<AdminSetupDependencies, 'now'> = {}
+): Promise<AdminSetupStatusResult> {
+  const now = (dependencies.now ?? Date.now)();
+  return inTransaction(client, async () => {
+    const enrolled = await isClosed(client, now);
+    const pending = await client.query<{ expires_at: unknown }>(
+      `SELECT expires_at FROM admin_setup_tokens
+        WHERE status = 'pending' AND expires_at > $1
+        ORDER BY expires_at DESC
+        LIMIT 1`,
+      [now]
+    );
+    // node-pg returns BIGINT as a string.
+    const raw = pending.rows[0]?.expires_at;
+    const expiresAt = raw === undefined ? null : Number(raw);
+    if (expiresAt !== null && (!Number.isSafeInteger(expiresAt) || expiresAt <= now)) invalid();
+    return {
+      status: 'admin-setup-status',
+      enrolled,
+      pendingToken: expiresAt !== null,
+      pendingExpiresAt: expiresAt,
     };
   });
 }

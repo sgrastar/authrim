@@ -3,9 +3,11 @@
  * `setup-execute.mjs runbook`. Local only: it reads the plan (and, when given, the state) and
  * calls no AWS API.
  *
- * The setup token is issued by the maintenance action `issue-admin-setup` and is shown once. The
- * setup tooling never invokes that action: the operator runs the printed command, whose response
- * goes to the terminal only. So the token is in no plan, state, log or CloudFormation output.
+ * The setup token is issued by the maintenance action `issue-admin-setup`: invoked, in memory
+ * only, and shown once. The guided path (`setup-guided.mjs issue-admin`) invokes it and receives
+ * the response on the AWS CLI's stdout, never a file, printing the token only in its own result.
+ * On this low-level path the operator runs the printed command, whose response goes to the
+ * terminal only. Either way the token is in no plan, state, log or CloudFormation output.
  */
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
@@ -27,7 +29,8 @@ function invoke(config, functionArn, payload) {
     'lambda',
     'invoke',
     '--profile',
-    config.identities.operator.profile,
+    // A guided plan's operator has no profile (its session is assumed in memory).
+    config.identities.operator.profile ?? '<operator-profile>',
     '--region',
     config.target.region,
     '--function-name',
@@ -163,10 +166,17 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       step: 2,
       id: 'console-ingress',
       note:
-        'Deploy (or update) the admin console stack (deploy/admin-console-workload.yaml) with ' +
-        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the NoEcho ' +
-        'AdminApiOriginVerifySecret (the awsAdminIngressVerifySecret value of your input secret; ' +
-        'this tooling never reads it), then point the console host DNS at the distribution. ' +
+        'The guided path (setup-guided.mjs run) does this step itself. Otherwise deploy (or ' +
+        'update) the admin console stack (deploy/admin-console-workload.yaml; it holds no IAM ' +
+        'resource, so first deploy deploy/admin-console-function-role.yaml and pass its ' +
+        'ConsoleRoleArn) with ' +
+        'ConsoleOrigin, its us-east-1 ConsoleCertificateArn, AdminApiDomainName and the origin ' +
+        'secret: preferably AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId ' +
+        '(a secret holding only the awsAdminIngressVerifySecret key, with the same value as your ' +
+        'input secret; not the input secret itself, whose other keys the stack role must not ' +
+        'read), or the ' +
+        'NoEcho AdminApiOriginVerifySecret value (this tooling never reads it). Then point the ' +
+        'console host DNS at the distribution. ' +
         '/api/admin/* then reaches the serving function on the console host itself; requests ' +
         'that reach API Gateway without CloudFront are refused.',
       consoleOrigin: adminApi.origin,
@@ -196,8 +206,9 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       note:
         'The response holds the one-time setup token (default lifetime one hour; ttlSeconds ' +
         '600-86400). It is written to your terminal only: do not redirect it to a file or paste ' +
-        'it into a ticket. The setup tooling never runs this action, so the token is not in the ' +
-        'plan, the state, the job logs or any stack output. Issuing again revokes the earlier token.',
+        'it into a ticket. The guided path (setup-guided.mjs issue-admin) runs the same action ' +
+        'in memory and shows the token once; neither path puts it in the plan, the state, the ' +
+        'job logs or any stack output. Issuing again revokes the earlier token.',
     },
     {
       step: 4,
@@ -223,7 +234,8 @@ export function freshEnvironmentRunbook({ plan, planSha256, state, paths }) {
       note:
         'Redeploying with setupEnrolment "closed" (adminDatabase.profile read_only, route profile ' +
         'm0) needs an update of the database and workload stacks of this completed state, which ' +
-        'the setup executor does not do yet. Without it, this stays true: the setup routes answer ' +
+        'this low-level path does not do; the guided path does it (setup-guided.mjs finalize, ' +
+        'after close-admin). Without it, this stays true: the setup routes answer ' +
         '404 (the serving function checks on every setup request whether setup is closed); the ' +
         'setup grants stay withdrawn even if initialize runs again (initialize applies read_only ' +
         'instead of setup once setup is closed); only the route profile label in the manifest ' +

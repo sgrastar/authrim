@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
+import { AwsSetupError, createAwsSetupCli, notExecuted } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
@@ -80,9 +80,41 @@ const evidenceKeys = [
   'maxSnapshotAgeMs',
 ];
 
+const OIDC_KEY_PURPOSES = ['rsa', 'oidcEs256', 'oidcPs256', 'requestObjectEnc'];
+
+/**
+ * The `initialize-signing-keys` response: revisions, purposes and key ids only (no status field;
+ * src/maintenance/db-bootstrap-handler.ts). Exact keys, the expected tenant, and bounded values.
+ */
+function signingKeysReceipt(value, expected) {
+  const kid = (item) => typeof item === 'string' && /^[A-Za-z0-9._:-]{1,128}$/u.test(item);
+  if (
+    Object.keys(value).sort().join() !== 'changed,created,previousRevision,revision,tenantId' ||
+    value.tenantId !== expected.tenantId ||
+    typeof value.changed !== 'boolean' ||
+    (value.previousRevision !== null &&
+      (!Number.isSafeInteger(value.previousRevision) || value.previousRevision < 1)) ||
+    !Number.isSafeInteger(value.revision) ||
+    value.revision < 1 ||
+    !Array.isArray(value.created) ||
+    value.created.length > OIDC_KEY_PURPOSES.length ||
+    value.created.some(
+      (item) =>
+        !item ||
+        Object.keys(item).sort().join() !== 'kid,purpose' ||
+        !OIDC_KEY_PURPOSES.includes(item.purpose) ||
+        !kid(item.kid)
+    ) ||
+    value.changed !== value.created.length > 0
+  )
+    fail('maintenance_response_invalid');
+  return JSON.parse(canonicalSetupJson(value));
+}
+
 export function maintenanceReceipt(value, action, expected) {
   if (!value || typeof value !== 'object' || Array.isArray(value))
     fail('maintenance_response_invalid');
+  if (action === 'initialize-signing-keys') return signingKeysReceipt(value, expected);
   const allowedStatuses = {
     initialize: 'initialized',
     restore: 'restored',
@@ -235,6 +267,14 @@ export async function executeSetupMaintenance({
     await save();
     return result;
   } catch (error) {
+    // Certainly not run (refused before sending, or by AWS before running): back to the record as
+    // it was, so a restore is not turned into an inspection by a call that never happened.
+    if (notExecuted(error)) {
+      if (prior === undefined) delete state.stages[stage];
+      else state.stages[stage] = prior;
+      await save();
+      throw error;
+    }
     state.stages[stage].status = stage === 'restore' ? 'requiresInspection' : 'failed';
     state.stages[stage].code =
       error instanceof AwsSetupError ? error.code : 'aws_setup_maintenance_response_invalid';
@@ -248,6 +288,36 @@ export async function executeSetupMaintenance({
         if (error.code !== 'ENOENT') throw error;
       });
   }
+}
+
+/**
+ * A new environment's maintenance job environment as the template sets it for the fresh kind (no
+ * fixture), from the plan's config and the state's stack outputs. The executor compares it before
+ * every invocation; the guided commands compare it before theirs.
+ */
+export function freshJobConfiguration(config, state) {
+  const output = (stage, key) =>
+    state.stages[stage]?.outputs?.[key] ?? fail(`output_missing_${stage}_${key}`);
+  const foundation = (key) => output('foundation', key);
+  return {
+    AUTHRIM_AWS_DEPLOYMENT_KIND: 'fresh_environment',
+    AUTHRIM_AWS_DB_HOST: foundation('DatabaseEndpointAddress'),
+    AUTHRIM_AWS_DB_PORT: '5432',
+    AUTHRIM_AWS_MASTER_SECRET_ARN: foundation('DatabaseMasterSecretArn'),
+    AUTHRIM_AWS_JOB_CONFIG_SECRET_ARN: config.freshEnvironment.inputSecretArn,
+    AUTHRIM_AWS_JOB_CONFIG_SECRET_VERSION_ID: config.freshEnvironment.inputSecretVersionId,
+    AUTHRIM_AWS_RUNTIME_SECRET_ARN: output('database', 'RuntimeSecretArn'),
+    AUTHRIM_AWS_INITIALIZATION_ID: state.initializationId,
+    AUTHRIM_AWS_DATABASE_PREFIX: config.databasePrefix,
+    AUTHRIM_AWS_ASSETS_BUCKET: foundation('AssetsBucketName'),
+    AUTHRIM_AWS_BUCKET_OWNER: config.target.accountId,
+    AUTHRIM_AWS_ASSET_PREFIX: config.assets.prefix,
+    NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
+    ...adminDatabaseEnvironment(config),
+    ...controlDatabaseEnvironment(config),
+    ...adminAuditEnvironment(config),
+    ...signingKeyStoreEnvironment(config, () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT)),
+  };
 }
 
 /** Backend-specific execution; primary/secondary is intent and never changes traffic or writer authority. */
@@ -311,10 +381,15 @@ export async function executeAwsSetup(
     async function client(name) {
       if (!clients.has(name)) {
         const identity = config.identities[name];
-        const aws = (dependencies.createAws ?? createAwsSetupCli)({
-          region: config.target.region,
-          profile: identity.profile,
-        });
+        // The guided path's operator has no profile: its caller hands over a transport on the
+        // in-memory session the bootstrap identity assumed (OPERATOR_ASSUME_ROLE).
+        const aws =
+          identity.profile === undefined
+            ? await (dependencies.assumedOperator ?? (() => fail('operator_session_required')))()
+            : (dependencies.createAws ?? createAwsSetupCli)({
+                region: config.target.region,
+                profile: identity.profile,
+              });
         await assertSetupIdentity(aws, identity, config.target);
         clients.set(name, aws);
       }
@@ -397,6 +472,8 @@ export async function executeAwsSetup(
         )
       ).toString();
       if (setupDigest(body) !== plan.templates[templateId].sha256) fail('template_changed');
+      // A successor state (the guided finalize) names the existing stacks its stages update.
+      const update = previous ? state.stages[previous].stackId : state.stackUpdates?.[stage];
       return executeSetupStack({
         aws: await client(identity),
         state,
@@ -406,8 +483,8 @@ export async function executeAwsSetup(
         body,
         parameters: { ...(previous ? state.stages[previous]?.parameters : {}), ...parameters },
         roleArn,
-        allowUpdate: Boolean(previous),
-        expectedStackId: previous ? state.stages[previous].stackId : undefined,
+        allowUpdate: Boolean(update),
+        expectedStackId: update,
       });
     }
     async function run(stage) {
@@ -552,26 +629,7 @@ export async function executeAwsSetup(
         // Nothing to restore or verify in a new environment; `initialize` alone runs.
         if (fresh && stage !== 'initialize') return { skipped: true };
         if (fresh) {
-          // The job's environment as the template sets it for the fresh kind: no fixture.
-          const configuration = {
-            AUTHRIM_AWS_DEPLOYMENT_KIND: 'fresh_environment',
-            AUTHRIM_AWS_DB_HOST: foundation('DatabaseEndpointAddress'),
-            AUTHRIM_AWS_DB_PORT: '5432',
-            AUTHRIM_AWS_MASTER_SECRET_ARN: foundation('DatabaseMasterSecretArn'),
-            AUTHRIM_AWS_JOB_CONFIG_SECRET_ARN: inputSecret(),
-            AUTHRIM_AWS_JOB_CONFIG_SECRET_VERSION_ID: inputVersion(),
-            AUTHRIM_AWS_RUNTIME_SECRET_ARN: output('database', 'RuntimeSecretArn'),
-            AUTHRIM_AWS_INITIALIZATION_ID: state.initializationId,
-            AUTHRIM_AWS_DATABASE_PREFIX: config.databasePrefix,
-            AUTHRIM_AWS_ASSETS_BUCKET: foundation('AssetsBucketName'),
-            AUTHRIM_AWS_BUCKET_OWNER: config.target.accountId,
-            AUTHRIM_AWS_ASSET_PREFIX: config.assets.prefix,
-            NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
-            ...adminDatabaseEnvironment(config),
-            ...controlDatabaseEnvironment(config),
-            ...adminAuditEnvironment(config),
-            ...signingKeyStoreEnvironment(config, signingKeyArn),
-          };
+          const configuration = freshJobConfiguration(config, state);
           return {
             receipt: await executeSetupMaintenance({
               aws: await client('operator'),

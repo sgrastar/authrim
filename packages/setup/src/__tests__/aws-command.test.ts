@@ -151,6 +151,7 @@ describe('AWS setup command', () => {
     expect(aws?.commands.map((command) => command.name())).toEqual([
       'check',
       'plan',
+      'init',
       'apply',
       'resume',
       'status',

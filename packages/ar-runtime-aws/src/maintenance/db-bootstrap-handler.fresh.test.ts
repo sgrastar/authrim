@@ -43,6 +43,7 @@ const h = vi.hoisted(() => {
     assertTls: vi.fn(),
     issueSetup: vi.fn(),
     closeSetup: vi.fn(),
+    setupStatus: vi.fn(),
   };
 });
 
@@ -73,6 +74,7 @@ vi.mock('./admin-setup', async (importOriginal) => ({
   ...(await importOriginal<typeof import('./admin-setup')>()),
   issueAdminSetup: h.issueSetup,
   closeAdminSetup: h.closeSetup,
+  adminSetupStatus: h.setupStatus,
 }));
 
 type Handler = typeof import('./db-bootstrap-handler');
@@ -135,6 +137,12 @@ beforeEach(async () => {
   h.assertTls.mockResolvedValue(undefined);
   h.issueSetup.mockResolvedValue({ status: 'admin-setup-issued', token: 'T'.repeat(43) });
   h.closeSetup.mockResolvedValue({ status: 'admin-setup-closed' });
+  h.setupStatus.mockResolvedValue({
+    status: 'admin-setup-status',
+    enrolled: false,
+    pendingToken: false,
+    pendingExpiresAt: null,
+  });
   h.send.mockImplementation(async (command: { input: Record<string, string> }) => {
     const input = command.input;
     if (command instanceof h.PutSecretValueCommand) {
@@ -295,9 +303,11 @@ describe('fresh environment actions', () => {
     await expect(run({ action: 'close-admin-setup' })).resolves.toMatchObject({
       status: 'admin-setup-closed',
     });
+    // The configured profile travels with the role: closing re-grants what the plan asks for.
     expect(h.closeSetup).toHaveBeenCalledWith(
       expect.anything(),
-      'authrim_dr_runtime_admin_runtime'
+      'authrim_dr_runtime_admin_runtime',
+      'setup'
     );
     // Issuing needs the `setup` profile, in a fresh environment too.
     await expect(
@@ -306,6 +316,59 @@ describe('fresh environment actions', () => {
         freshEnv({ AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: undefined })
       )
     ).rejects.toThrow(/aws_admin_setup_profile_not_setup/u);
+  });
+});
+
+describe('admin-setup-status', () => {
+  it('reads the setup state as the Admin database owner, under any Admin profile', async () => {
+    await run({ action: 'initialize' });
+    for (const profile of ['setup', undefined]) {
+      await expect(
+        run(
+          { action: 'admin-setup-status' },
+          freshEnv({ AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: profile })
+        )
+      ).resolves.toStrictEqual({
+        status: 'admin-setup-status',
+        enrolled: false,
+        pendingToken: false,
+        pendingExpiresAt: null,
+      });
+    }
+    expect(h.setupStatus).toHaveBeenCalledTimes(2);
+    // Under the maintenance lock, on the owner connection (the admin family's owner URL).
+    expect(h.withLock).toHaveBeenCalled();
+    const urls = h.createSql.mock.calls.map((call) => String(call[0]));
+    expect(urls.at(-1)).toContain('authrim_dr_runtime_admin');
+    expect(h.issueSetup).not.toHaveBeenCalled();
+    expect(h.closeSetup).not.toHaveBeenCalled();
+  });
+
+  it('takes no other key and needs the Admin database family', async () => {
+    await expect(run({ action: 'admin-setup-status', email: 'x@example.test' })).rejects.toThrow(
+      /^aws_database_maintenance_failed:validate$/u
+    );
+    const restored = freshEnv({
+      AUTHRIM_AWS_DEPLOYMENT_KIND: undefined,
+      AUTHRIM_AWS_ADMIN_DATABASE: undefined,
+      AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: undefined,
+      AUTHRIM_AWS_FIXTURE_KEY: 'fresh/1/fixture.json',
+      AUTHRIM_AWS_FIXTURE_VERSION_ID: 'version-1',
+      AUTHRIM_AWS_FIXTURE_SHA256: 'a'.repeat(64),
+    });
+    await expect(run({ action: 'admin-setup-status' }, restored)).rejects.toThrow(
+      /^aws_database_maintenance_failed:validate$/u
+    );
+    expect(h.setupStatus).not.toHaveBeenCalled();
+    expect(h.send).not.toHaveBeenCalled();
+  });
+
+  it('passes a named refusal on and nothing else', async () => {
+    await run({ action: 'initialize' });
+    h.setupStatus.mockRejectedValueOnce(new Error('connection to secret-host failed'));
+    await expect(run({ action: 'admin-setup-status' })).rejects.toThrow(
+      /^aws_database_maintenance_failed:admin-setup-status$/u
+    );
   });
 });
 
