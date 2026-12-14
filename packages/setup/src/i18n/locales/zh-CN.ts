@@ -4,6 +4,7 @@
  */
 
 import type { Translations } from '../types.js';
+import { awsGuidedEn } from './aws-guided.js';
 
 const zhCN: Translations = {
   // Language selection
@@ -1391,6 +1392,9 @@ const zhCN: Translations = {
 
   // Web UI starting
   'webUi.starting': '启动 Web UI...',
+
+  // Not translated yet: the guided AWS setup texts fall back to English (key parity is tested).
+  ...awsGuidedEn,
 };
 
 export default zhCN;

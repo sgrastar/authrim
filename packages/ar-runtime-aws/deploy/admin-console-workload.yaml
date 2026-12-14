@@ -13,7 +13,9 @@ Metadata:
       - Pin the Lambda Web Adapter layer version and the code object version; never use latest.
       - The BFF private key is read from a version-pinned secret at start-up; it is never a template
         parameter, environment variable or dynamic reference.
-      - No VPC attachment, no wildcard resources and no actions beyond logging and the pinned secret.
+      - No IAM resource (the role is passed in as ConsoleRoleArn), so the guided path's change sets
+        need no capability and can carry ResourceTypes.
+      - No VPC attachment; the role passed in allows nothing beyond logging and the pinned secret.
       - Upload the static directory (admin-console-static) to the static bucket under
         StaticAssetsPrefix BEFORE pointing users at a new console ZIP, with the Cache-Control value the
         package receipt gives (static.cacheControl) as object metadata. Hashed file names let old and
@@ -89,10 +91,21 @@ Parameters:
     Default: ''
     AllowedPattern: ^$|^/[A-Za-z0-9!_.()-]+(/[A-Za-z0-9!_.()-]+)*$
     Description: Optional S3 key prefix (leading slash, no trailing slash) the static files are uploaded under.
-  PermissionsBoundaryArn:
+  StaticBucketName:
     Type: String
     Default: ''
-    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/[A-Za-z0-9/+=,.@_-]+$
+    AllowedPattern: ^$|^[a-z][a-z0-9-]{0,35}-static-[a-f0-9]{16}$
+    Description: >-
+      Optional exact name of the static bucket (the guided path's, granted exactly by
+      admin-console-roles.yaml). Empty keeps a generated name.
+  ConsoleRoleArn:
+    Type: String
+    AllowedPattern: ^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}$
+    Description: >-
+      The console function's role, created outside this stack (this stack holds no IAM resource):
+      admin-console-roles.yaml on the guided path, admin-console-function-role.yaml otherwise. It
+      must allow logging to /authrim/aws-console/<this stack>:* and, when ConsoleSecretArn is set,
+      reading that secret version.
   ConsoleCertificateArn:
     Type: String
     Default: ''
@@ -117,7 +130,21 @@ Parameters:
       The serving function's origin-verify secret (the operator's input secret field
       awsAdminIngressVerifySecret), sent to the Admin API origin as X-Authrim-Origin-Verify. The
       function refuses every console-host request without it, so API Gateway cannot be used
-      directly. Required with AdminApiDomainName.
+      directly. AdminApiDomainName needs this or AdminApiOriginVerifySecretArn.
+  AdminApiOriginVerifySecretArn:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^arn:(aws|aws-cn|aws-us-gov):secretsmanager:[a-z0-9-]+:[0-9]{12}:secret:[A-Za-z0-9/_+=.@!-]+$
+    Description: >-
+      In place of AdminApiOriginVerifySecret: a secret whose awsAdminIngressVerifySecret field
+      CloudFormation reads itself (a dynamic reference pinned to
+      AdminApiOriginVerifySecretVersionId), so no deployment tool ever handles the value. Use a
+      secret holding only that field (the guided path's <console stack>-origin-verify), not the
+      job input secret, so the stack's role cannot read the job's other keys.
+  AdminApiOriginVerifySecretVersionId:
+    Type: String
+    Default: ''
+    AllowedPattern: ^$|^[A-Za-z0-9-]{32,64}$
 Rules:
   AdminApiNeedsOriginVerifySecret:
     RuleCondition:
@@ -127,11 +154,49 @@ Rules:
             - ''
     Assertions:
       - Assert:
-          Fn::Not:
+          Fn::Or:
+            - Fn::Not:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecret
+                    - ''
+            - Fn::Not:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretArn
+                    - ''
+        AssertDescription: >-
+          AdminApiDomainName needs AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn.
+  OriginVerifySecretOneSource:
+    Assertions:
+      - Assert:
+          Fn::Or:
             - Fn::Equals:
                 - Ref: AdminApiOriginVerifySecret
                 - ''
-        AssertDescription: AdminApiDomainName needs AdminApiOriginVerifySecret.
+            - Fn::Equals:
+                - Ref: AdminApiOriginVerifySecretArn
+                - ''
+        AssertDescription: Give AdminApiOriginVerifySecret or AdminApiOriginVerifySecretArn, not both.
+      - Assert:
+          Fn::Or:
+            - Fn::And:
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretArn
+                    - ''
+                - Fn::Equals:
+                    - Ref: AdminApiOriginVerifySecretVersionId
+                    - ''
+            - Fn::And:
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: AdminApiOriginVerifySecretArn
+                        - ''
+                - Fn::Not:
+                    - Fn::Equals:
+                        - Ref: AdminApiOriginVerifySecretVersionId
+                        - ''
+        AssertDescription: >-
+          AdminApiOriginVerifySecretArn and AdminApiOriginVerifySecretVersionId must be both empty
+          or both set.
   ConsoleAliasNeedsOrigin:
     RuleCondition:
       Fn::Not:
@@ -206,15 +271,10 @@ Conditions:
       - Fn::Equals:
           - Ref: ConsoleOrigin
           - ''
-  HasSecret:
+  HasStaticBucketName:
     Fn::Not:
       - Fn::Equals:
-          - Ref: ConsoleSecretArn
-          - ''
-  HasPermissionsBoundary:
-    Fn::Not:
-      - Fn::Equals:
-          - Ref: PermissionsBoundaryArn
+          - Ref: StaticBucketName
           - ''
   HasConsoleAlias:
     Fn::Not:
@@ -225,6 +285,11 @@ Conditions:
     Fn::Not:
       - Fn::Equals:
           - Ref: AdminApiDomainName
+          - ''
+  HasOriginVerifySecretReference:
+    Fn::Not:
+      - Fn::Equals:
+          - Ref: AdminApiOriginVerifySecretArn
           - ''
 Mappings:
   # AWS managed CloudFront policy IDs.
@@ -262,52 +327,6 @@ Resources:
       LogGroupName:
         Fn::Sub: /authrim/aws-console/${AWS::StackName}
       RetentionInDays: 14
-  ConsoleRole:
-    Type: AWS::IAM::Role
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: Runs the console with logging and, when configured, one version-pinned secret.
-        must:
-          - No VPC, no wildcard resources and no other actions.
-    Properties:
-      PermissionsBoundary:
-        Fn::If:
-          - HasPermissionsBoundary
-          - Ref: PermissionsBoundaryArn
-          - Ref: AWS::NoValue
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: lambda.amazonaws.com
-            Action: sts:AssumeRole
-      Policies:
-        - PolicyName: console-serving
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action:
-                  - logs:CreateLogStream
-                  - logs:PutLogEvents
-                Resource:
-                  Fn::Sub: arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/authrim/aws-console/${AWS::StackName}:*
-              - Fn::If:
-                  - HasSecret
-                  - Effect: Allow
-                    Action: secretsmanager:GetSecretValue
-                    Resource:
-                      Ref: ConsoleSecretArn
-                    Condition:
-                      StringEquals:
-                        secretsmanager:VersionId:
-                          Ref: ConsoleSecretVersionId
-                  - Ref: AWS::NoValue
-      Tags:
-        - Key: authrim:stack
-          Value:
-            Ref: AWS::StackName
   StaticBucket:
     Type: AWS::S3::Bucket
     DeletionPolicy: Retain
@@ -318,7 +337,14 @@ Resources:
         must:
           - Private; only the CloudFront distribution reads it, through origin access control.
           - Retained, so a stack delete never removes files an older console ZIP still references.
+          - With an exact StaticBucketName a retained bucket keeps its name, so re-creating a deleted
+            stack needs that bucket removed first (resource import is refused to the operator).
     Properties:
+      BucketName:
+        Fn::If:
+          - HasStaticBucketName
+          - Ref: StaticBucketName
+          - Ref: AWS::NoValue
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true
@@ -467,8 +493,12 @@ Resources:
                   Ref: AdminApiDomainName
                 OriginCustomHeaders:
                   - HeaderName: X-Authrim-Origin-Verify
+                    # The only dynamic reference: resolved by CloudFormation into this header.
                     HeaderValue:
-                      Ref: AdminApiOriginVerifySecret
+                      Fn::If:
+                        - HasOriginVerifySecretReference
+                        - Fn::Sub: '{{resolve:secretsmanager:${AdminApiOriginVerifySecretArn}:SecretString:awsAdminIngressVerifySecret::${AdminApiOriginVerifySecretVersionId}}}'
+                        - Ref: AdminApiOriginVerifySecret
                 CustomOriginConfig:
                   OriginProtocolPolicy: https-only
                   OriginSSLProtocols:
@@ -590,9 +620,7 @@ Resources:
       Layers:
         - Ref: WebAdapterLayerArn
       Role:
-        Fn::GetAtt:
-          - ConsoleRole
-          - Arn
+        Ref: ConsoleRoleArn
       Code:
         S3Bucket:
           Ref: AssetsBucketName

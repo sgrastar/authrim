@@ -1,6 +1,10 @@
 import { dirname, join } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
-import { NEW_ENVIRONMENT_MODE, normalizeExecutionConfig } from './setup-execution-plan.mjs';
+import {
+  ENVIRONMENT_NAME,
+  NEW_ENVIRONMENT_MODE,
+  normalizeExecutionConfig,
+} from './setup-execution-plan.mjs';
 import { AURORA_ROLES_STACK, databaseEngineInputParameters } from './setup-database-engine.mjs';
 import { SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
 
@@ -83,7 +87,7 @@ export function createSetupConfiguration(input, outputPath) {
     );
   const engineParameters = databaseEngineInputParameters(input.database, input.aurora, fail);
   const account = text(input.accountId, /^\d{12}$/u);
-  const prefix = text(input.name, /^[a-z][a-z0-9-]{0,27}$/u);
+  const prefix = text(input.name, ENVIRONMENT_NAME);
   const principal = text(
     input.bootstrapPrincipalArn,
     new RegExp(`^arn:aws:iam::${account}:(?:user|role)/[A-Za-z0-9/+=,.@_-]+$`, 'u')

@@ -26,6 +26,36 @@ import {
   normalizeDatabaseEngineParameters,
   planDatabaseEngine,
 } from './setup-database-engine.mjs';
+import {
+  CONSOLE_ROLES_STACK,
+  CONSOLE_ROLES_TEMPLATE,
+  CONSOLE_STACK,
+  CONSOLE_TEMPLATE,
+  normalizeSetupConsole,
+} from './setup-console-config.mjs';
+
+/**
+ * Every stack of an environment is named `<name>` (the foundation) or `<name><suffix>`. A name
+ * that itself ends with one of these suffixes would give its foundation stack the name of another
+ * environment's stack in the same account and Region (`x-console` is environment `x`'s console
+ * stack), and every right scoped to that stack name would then reach it. So those names are
+ * refused: no two environment names can produce the same stack name.
+ */
+export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
+  '-bootstrap',
+  '-bootstrap-aurora',
+  '-bootstrap-kms',
+  '-access',
+  '-db',
+  '-workload',
+  '-console',
+  '-console-roles',
+]);
+/** The environment name: the foundation stack's name rule, without the reserved suffixes. */
+export const ENVIRONMENT_NAME = new RegExp(
+  `^(?!.*(?:${ENVIRONMENT_STACK_SUFFIXES.join('|')})$)[a-z][a-z0-9-]{0,27}$`,
+  'u'
+);
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -37,6 +67,12 @@ export const EXECUTION_TEMPLATES = Object.freeze({
 });
 /** The mode with no restored backup: the first administrator enrols on the console host. */
 export const NEW_ENVIRONMENT_MODE = 'new-environment';
+/**
+ * The guided path's operator identity marker (`identities.operator.source`, in place of
+ * `profile`): no AWS CLI profile, the bootstrap identity assumes the operator role and the
+ * temporary credentials stay in memory. A new environment only; configs without it are unchanged.
+ */
+export const OPERATOR_ASSUME_ROLE = 'bootstrap-assume-role';
 export const EXECUTION_STAGES = Object.freeze([
   'bootstrap',
   'foundation',
@@ -91,20 +127,26 @@ const PARAMETERS = {
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
   [AURORA_ROLES_STACK]: [],
   [SIGNING_KEY_STACK]: [],
+  [CONSOLE_STACK]: [],
+  [CONSOLE_ROLES_STACK]: [],
 };
 
 /**
  * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
- * template only with the signing-key store.
+ * template only with the signing-key store, the console templates only with the console.
  */
 export function executionTemplates(config) {
   const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
   const signingKeys = config.signingKeyStore !== undefined;
-  if (!aurora && !signingKeys) return EXECUTION_TEMPLATES;
+  const withConsole = config.freshEnvironment?.console !== undefined;
+  if (!aurora && !signingKeys && !withConsole) return EXECUTION_TEMPLATES;
   return {
     ...EXECUTION_TEMPLATES,
     ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
     ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
+    ...(withConsole
+      ? { [CONSOLE_STACK]: CONSOLE_TEMPLATE, [CONSOLE_ROLES_STACK]: CONSOLE_ROLES_TEMPLATE }
+      : {}),
   };
 }
 
@@ -173,8 +215,13 @@ export function normalizeExecutionConfig(input) {
   keys(input.identities, ['bootstrap', 'operator']);
   for (const name of ['bootstrap', 'operator']) {
     const identity = input.identities[name];
-    keys(identity, ['profile', 'principalArn']);
-    text(identity.profile, /^[A-Za-z0-9_+=,.@-]{1,128}$/u);
+    if (name === 'operator' && identity && Object.hasOwn(identity, 'source')) {
+      keys(identity, ['source', 'principalArn']);
+      if (identity.source !== OPERATOR_ASSUME_ROLE || !fresh) fail();
+    } else {
+      keys(identity, ['profile', 'principalArn']);
+      text(identity.profile, /^[A-Za-z0-9_+=,.@-]{1,128}$/u);
+    }
     text(
       identity.principalArn,
       new RegExp(`^arn:aws:iam::${account}:(?:role|user)/[A-Za-z0-9/+=,.@_-]+$`, 'u')
@@ -189,7 +236,13 @@ export function normalizeExecutionConfig(input) {
     'workload',
     AURORA_ROLES_STACK,
     SIGNING_KEY_STACK,
+    CONSOLE_STACK,
+    CONSOLE_ROLES_STACK,
   ]);
+  // The console and its roles stack exist exactly when freshEnvironment.console is set.
+  const withConsole = fresh && input.freshEnvironment?.console !== undefined;
+  for (const name of [CONSOLE_STACK, CONSOLE_ROLES_STACK])
+    if (withConsole !== (input.stacks[name] !== undefined)) fail();
   const aurora =
     normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
     'aurora-postgresql';
@@ -217,14 +270,18 @@ export function normalizeExecutionConfig(input) {
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
+    ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK] : []),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
     text(stack.name, /^[A-Za-z][A-Za-z0-9-]{0,44}$/u);
-    // The foundation name is also used verbatim in its S3 bucket's physical name.
-    if (name === 'foundation' && !/^[a-z][a-z0-9-]{0,27}$/u.test(stack.name)) fail();
+    // The foundation name is the environment name, used verbatim in its S3 bucket's physical name
+    // and as the prefix of every other stack's name (ENVIRONMENT_NAME).
+    if (name === 'foundation' && !ENVIRONMENT_NAME.test(stack.name)) fail();
     names.push(stack.name);
     if (!['create', 'reuse'].includes(stack.disposition)) fail();
+    // The console stack's name is also the prefix of its static bucket's generated name.
+    if (name === CONSOLE_STACK && !/^[a-z][a-z0-9-]{0,35}$/u.test(stack.name)) fail();
     if (stack.disposition === 'reuse') {
       if (!['bootstrap', 'foundation'].includes(name)) fail();
       text(
@@ -275,7 +332,9 @@ export function normalizeExecutionConfig(input) {
       'certificateArn',
       'inputSecretArn',
       'inputSecretVersionId',
+      'console',
     ]);
+    normalizeSetupConsole(input);
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
     text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
     // Regional (API Gateway) certificate for the console host, in this account and Region.

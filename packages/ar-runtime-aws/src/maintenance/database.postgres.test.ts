@@ -416,10 +416,12 @@ postgresIt(
       const closer = createMaintenanceSqlClient(targets.admin.connectionString);
       await closer.connect();
       try {
-        expect(await closeAdminSetup(closer, runtimeRole('read_only').user)).toMatchObject({
-          status: 'admin-setup-closed',
-          runtimeProfile: 'read_only',
-        });
+        expect(await closeAdminSetup(closer, runtimeRole('read_only').user, 'setup')).toMatchObject(
+          {
+            status: 'admin-setup-closed',
+            runtimeProfile: 'read_only',
+          }
+        );
       } finally {
         await closer.end();
       }

@@ -1,16 +1,9 @@
-import { AwsSetupError } from './setup-aws-cli.mjs';
+import { AwsSetupError, notExecuted } from './setup-aws-cli.mjs';
 import { canonicalSetupJson, setupDigest } from './setup-execution-state.mjs';
 
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_${code}`);
 };
-/** Failures that mean the request was refused before AWS ran it (see `failure` in the CLI). */
-const EXECUTION_REFUSED = new Set([
-  'aws_setup_login_required',
-  'aws_setup_access_denied',
-  'aws_setup_credential_cache_access_denied',
-  'aws_setup_cli_missing',
-]);
 const complete = (status) =>
   ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'IMPORT_COMPLETE'].includes(status);
 const pending = (status) => typeof status === 'string' && status.endsWith('_IN_PROGRESS');
@@ -95,13 +88,29 @@ export async function executeSetupStack({
   roleArn,
   allowUpdate = false,
   expectedStackId,
+  resourceTypes,
 }) {
+  if (
+    resourceTypes !== undefined &&
+    (!Array.isArray(resourceTypes) ||
+      resourceTypes.length === 0 ||
+      resourceTypes.some(
+        (type) =>
+          typeof type !== 'string' ||
+          !/^AWS::\w+::\w+$/u.test(type) ||
+          // Sent without a capability, so an IAM resource could never be created.
+          type.startsWith('AWS::IAM::')
+      ))
+  )
+    fail('stage_inputs_invalid');
   const inputHash = setupDigest(
     canonicalSetupJson({
       template: setupDigest(body),
       parameters,
       roleArn: roleArn ?? null,
       stack: spec.name,
+      // Only when given, so every other stage keeps its recorded input hash.
+      ...(resourceTypes === undefined ? {} : { resourceTypes }),
     })
   );
   let record = state.stages[stage];
@@ -169,7 +178,12 @@ export async function executeSetupStack({
       Parameters: Object.entries(parameters)
         .sort(([a], [b]) => a.localeCompare(b))
         .map(([ParameterKey, ParameterValue]) => ({ ParameterKey, ParameterValue })),
-      Capabilities: ['CAPABILITY_NAMED_IAM'],
+      // One or the other: CloudFormation accepts only one of Capabilities and ResourceTypes. With
+      // ResourceTypes it refuses a template with any other type (IAM can require the list), and a
+      // template sent that way holds no IAM resource, so it needs no capability.
+      ...(resourceTypes === undefined
+        ? { Capabilities: ['CAPABILITY_NAMED_IAM'] }
+        : { ResourceTypes: resourceTypes }),
       ...(roleArn ? { RoleARN: roleArn } : {}),
       Description: `Authrim ${stage}; pinned input ${inputHash}`,
     });
@@ -226,10 +240,10 @@ export async function executeSetupStack({
           DisableRollback: true,
         });
       } catch (error) {
-        // A refusal AWS gave before it ran anything (an expired login, a denied role) did not
-        // start the execution, so a resume after the login or the role is fixed must send it
-        // again. Any other failure may have reached AWS and is only inspected from then on.
-        if (error instanceof AwsSetupError && EXECUTION_REFUSED.has(error.code)) {
+        // A call refused before it was sent (an interruption, the history guard) or by AWS before
+        // it ran (an expired login, a denied role) did not start the execution, so a resume must
+        // send it again. Any other failure may have reached AWS and is only inspected from then on.
+        if (notExecuted(error)) {
           record.status = statusBeforeExecution;
           await save();
         }
