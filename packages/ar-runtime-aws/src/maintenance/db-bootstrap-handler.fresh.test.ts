@@ -303,9 +303,11 @@ describe('fresh environment actions', () => {
     await expect(run({ action: 'close-admin-setup' })).resolves.toMatchObject({
       status: 'admin-setup-closed',
     });
+    // The configured profile travels with the role: closing re-grants what the plan asks for.
     expect(h.closeSetup).toHaveBeenCalledWith(
       expect.anything(),
-      'authrim_dr_runtime_admin_runtime'
+      'authrim_dr_runtime_admin_runtime',
+      'setup'
     );
     // Issuing needs the `setup` profile, in a fresh environment too.
     await expect(
