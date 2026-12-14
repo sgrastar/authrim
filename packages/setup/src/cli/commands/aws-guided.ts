@@ -78,6 +78,7 @@ const ENVIRONMENT_NAME = /^[a-z][a-z0-9-]{0,27}$/u;
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 const HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const MFA_SERIAL = /^arn:aws:iam::\d{12}:mfa\/[A-Za-z0-9+=,.@_/-]{1,512}$/u;
+const WRITES: readonly AwsInitWrites[] = ['administration', 'settings', 'none'];
 const WAIT_LIMIT_MS = 2 * 60 * 60_000;
 type Database = 'postgresql' | 'aurora-postgresql';
 
@@ -104,6 +105,8 @@ interface Progress {
   enrolled: boolean;
   closed: boolean;
   finalized: string;
+  /** What the environment was (or is being) finalized with; absent before, or on an older engine. */
+  writes?: AwsInitWrites;
 }
 
 function readProgress(value: Record<string, unknown>): Progress {
@@ -118,6 +121,9 @@ function readProgress(value: Record<string, unknown>): Progress {
     enrolled: steps.enrolled === true,
     closed: steps.closed === true,
     finalized: text(steps.finalized) ?? 'absent',
+    ...(WRITES.includes(value.writes as AwsInitWrites)
+      ? { writes: value.writes as AwsInitWrites }
+      : {}),
   };
 }
 
@@ -352,21 +358,21 @@ class Flow {
         await this.step(t('awsGuided.close.running'), (spinner) =>
           this.call('close-admin', ['--name', this.name], { spinner })
         );
+      // A finalize already started keeps the writes it started with.
+      this.noteWritesMismatch(progress);
+      const writes = progress.writes ?? this.options.writes ?? 'administration';
       await this.step(
         t('awsGuided.finalize.running'),
         (spinner) =>
-          this.call(
-            'finalize',
-            ['--name', this.name, '--writes', this.options.writes ?? 'administration'],
-            {
-              spinner,
-              onProgress: this.progressText(spinner),
-            }
-          ),
+          this.call('finalize', ['--name', this.name, '--writes', writes], {
+            spinner,
+            onProgress: this.progressText(spinner),
+          }),
         t('awsGuided.finalize.done')
       );
-    }
-    await this.finalBox();
+      progress = { ...progress, writes: (await this.probe())?.writes ?? writes };
+    } else this.noteWritesMismatch(progress);
+    await this.finalBox(progress.writes);
   }
 
   // ---- language and banner ---------------------------------------------------------------------
@@ -443,6 +449,9 @@ class Flow {
       `  ${t('awsGuided.step.enrolled')}: ${mark(progress.enrolled)}`,
       `  ${t('awsGuided.step.closed')}: ${mark(progress.closed)}`,
       `  ${t('awsGuided.step.finalized')}: ${mark(progress.finalized === 'complete')}`,
+      ...(progress.writes
+        ? [`  ${t('awsGuided.existing.writes')}: ${t(`awsGuided.final.writes.${progress.writes}`)}`]
+        : []),
       ''
     );
     if (progress.finalized === 'complete') return;
@@ -971,15 +980,29 @@ class Flow {
 
   // ---- the end ---------------------------------------------------------------------------------
 
-  private async finalBox() {
+  /** `--writes` has no effect once the environment is finalized (or finalizing): say so. */
+  private noteWritesMismatch(progress: Progress) {
+    if (this.options.writes && progress.writes && this.options.writes !== progress.writes)
+      this.log(
+        chalk.yellow(
+          t('awsGuided.final.writesIgnored', {
+            requested: t(`awsGuided.final.writes.${this.options.writes}`),
+            actual: t(`awsGuided.final.writes.${progress.writes}`),
+          })
+        )
+      );
+  }
+
+  private async finalBox(writes?: AwsInitWrites) {
     const answers = (await this.io.readEnvironmentFile(this.root, this.name, 'answers.json')) ?? {};
-    const writes = this.options.writes ?? 'administration';
     this.log(
       ...box(t('awsGuided.final.title'), [
         t('awsGuided.final.console', {
           url: plain(answers.consoleOrigin, `https://${this.host ?? ''}`),
         }),
-        t('awsGuided.final.enabled', { writes: t(`awsGuided.final.writes.${writes}`) }),
+        writes
+          ? t('awsGuided.final.enabled', { writes: t(`awsGuided.final.writes.${writes}`) })
+          : t('awsGuided.final.enabledUnknown'),
         t('awsGuided.final.state', { path: join(this.root, '.authrim', 'aws', this.name) }),
         t('awsGuided.final.status', { name: this.name }),
       ])

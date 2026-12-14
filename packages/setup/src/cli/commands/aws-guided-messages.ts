@@ -25,7 +25,14 @@ const BLOCKED_MESSAGES: Record<string, string[]> = {
   dnsConflict: ['aws_setup_guided_domain_record_conflict'],
   cli: ['aws_setup_cli_missing'],
   answers: ['aws_setup_guided_answers_changed'],
-  locked: ['aws_setup_locked', 'aws_setup_stale_lock_requires_review'],
+  locked: ['aws_setup_locked'],
+  staleLock: ['aws_setup_stale_lock_requires_review', 'aws_setup_guided_interrupted_forced'],
+  cliHistory: ['aws_setup_cli_history_enabled', 'aws_setup_cli_history_unknown'],
+  interrupted: ['aws_setup_guided_interrupted'],
+  zoneAmbiguous: [
+    'aws_setup_guided_domain_zone_ambiguous',
+    'aws_setup_guided_domain_zone_lookup_incomplete',
+  ],
   processFailed: [ENGINE_PROCESS_FAILED],
   sourceMissing: [ENGINE_SOURCE_MISSING],
 };

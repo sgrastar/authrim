@@ -128,6 +128,8 @@ test('CLI uses fixed argv, one attempt and redacts untrusted AWS stderr', async 
     { region, profile: 'operator' },
     {
       runProcess: async (...args) => {
+        // The CLI history setting (read before secret-bearing operations): unset.
+        if (args[1][0] === 'configure') return { exitCode: 1, stdout: '' };
         calls.push(args);
         return { exitCode: 0, stdout: '{}' };
       },
@@ -196,6 +198,8 @@ test('Lambda invoke uses supported CLI options and preserves file payload and po
     { region, profile: 'operator' },
     {
       runProcess: async (...args) => {
+        // The CLI history setting (read before secret-bearing operations): unset.
+        if (args[1][0] === 'configure') return { exitCode: 1, stdout: '' };
         calls.push(args);
         return { exitCode: 0, stdout: '{"StatusCode":204}' };
       },
@@ -853,6 +857,7 @@ for (const [authBackend, adminProfile, adminConsole, engine] of [
     const lookup = (name) =>
       [...stacks.values()].find((stack) => [stack.StackName, stack.StackId].includes(name));
     const runProcess = async (_binary, args, options) => {
+      if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
       const [service, action] = args;
       const input =
         service === 'lambda' && action === 'invoke'

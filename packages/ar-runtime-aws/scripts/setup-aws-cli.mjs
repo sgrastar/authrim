@@ -64,6 +64,27 @@ export const STDOUT_RESPONSE = '/dev/stdout';
 export const STDIN_SECRET = 'file:///dev/stdin';
 /** The tag key that ties a requested certificate to its idempotency token. */
 export const CERTIFICATE_REQUEST_TAG = 'authrim:certificate-request';
+/**
+ * Operations whose request or response carries a secret: temporary credentials (and an MFA code),
+ * a secret value, or a maintenance action's response (the first administrator's setup token).
+ * The AWS CLI's command history (`cli_history = enabled` in the profile's config section) would
+ * keep their requests and responses in ~/.aws/cli/history/history.db, so they are never run
+ * where it could be on (see historyGuard below).
+ */
+export const SECRET_OPERATIONS = new Set([
+  'sts/assume-role',
+  'secretsmanager/create-secret',
+  'secretsmanager/put-secret-value',
+  'secretsmanager/get-secret-value',
+  'lambda/invoke',
+]);
+/**
+ * In-memory credential mode: the child reads no config or credentials file at all. AWS CLI v2
+ * (botocore configloader) treats a path that is not a regular file as "no config", so the scoped
+ * config is empty and history (read only from that scoped config) cannot be enabled; the
+ * credentials come from the environment and the Region from `--region`.
+ */
+export const NO_CONFIG_FILE = '/dev/null';
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const HOSTED_ZONE_ID = /^Z[A-Z0-9]{1,32}$/u;
@@ -93,7 +114,8 @@ function validDomainInput(operation, input, region, scope) {
   if (operation === 'route53/list-hosted-zones-by-name') {
     const name = lowerName(input.DNSName);
     return (
-      exactKeys(input, ['DNSName', 'MaxItems']) &&
+      exactKeys(input, ['DNSName', 'MaxItems'], ['HostedZoneId']) &&
+      (input.HostedZoneId === undefined || HOSTED_ZONE_ID.test(input.HostedZoneId)) &&
       (name === host || host.endsWith(`.${name}`)) &&
       name.includes('.') &&
       input.MaxItems === '2'
@@ -401,6 +423,17 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
   )
     throw new AwsSetupError('aws_setup_cli_target_invalid');
   const run = dependencies.runProcess ?? runProcess;
+  // Profile mode: the CLI's history setting is read once, locally, before the first secret-bearing
+  // operation. The CLI offers no per-invocation switch or environment variable to turn history
+  // off, and replacing the config file would break SSO and role profiles; so it is refused.
+  let historyChecked;
+  const historyGuard = () =>
+    (historyChecked ??= readAwsProfileHistory(profile, dependencies).then((enabled) => {
+      if (enabled) throw new AwsSetupError('aws_setup_cli_history_enabled');
+    })).catch((error) => {
+      historyChecked = undefined;
+      throw error;
+    });
   return async (service, action, input = {}, files = {}) => {
     const operation = `${service}/${action}`;
     const isInvoke = operation === 'lambda/invoke';
@@ -438,6 +471,7 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
           (input.LogType !== undefined && !['None', 'Tail'].includes(input.LogType))))
     )
       throw new AwsSetupError('aws_setup_operation_invalid');
+    if (credentials === undefined && SECRET_OPERATIONS.has(operation)) await historyGuard();
     // Lambda invoke is a custom CLI command and does not support --cli-input-json.
     const inputArgs = isInvoke
       ? [
@@ -483,6 +517,9 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
     if (credentials !== undefined) {
       // Only these session credentials: no profile, container or web identity source may win.
       for (const key of CREDENTIAL_ENVIRONMENT) delete env[key];
+      // No config file either, so nothing in it (cli_history above all) applies.
+      env.AWS_CONFIG_FILE = NO_CONFIG_FILE;
+      env.AWS_SHARED_CREDENTIALS_FILE = NO_CONFIG_FILE;
       const session = sessionCredentials(await credentials());
       env.AWS_ACCESS_KEY_ID = session.AccessKeyId;
       env.AWS_SECRET_ACCESS_KEY = session.SecretAccessKey;
@@ -494,6 +531,9 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       timeout: operation === 'lambda/invoke' ? 930_000 : 45_000,
       maxBuffer: 4 * 1024 * 1024,
       env,
+      // Its own process group: a Ctrl+C in the terminal reaches the engine, which lets this
+      // request finish instead of having it killed midway (setup-guided-interrupt.mjs).
+      detached: true,
       ...(files.secretValue !== undefined ? { input: files.secretValue } : {}),
     });
     if (result.exitCode !== 0) throw failure(result, operation);
@@ -508,6 +548,26 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       });
     }
   };
+}
+
+/**
+ * Whether the AWS CLI records history for this profile: `aws configure get cli_history`, a local
+ * read through the same scoped config the CLI's history hook reads (the profile's own section;
+ * `[default]` only when that is the profile). Exit 1 with no output means unset.
+ */
+export async function readAwsProfileHistory(profile, dependencies = {}) {
+  if (!/^[A-Za-z0-9_+=,.@-]{1,128}$/u.test(profile ?? ''))
+    throw new AwsSetupError('aws_setup_cli_target_invalid');
+  const result = await (dependencies.runProcess ?? runProcess)(
+    'aws',
+    ['configure', 'get', 'cli_history', '--profile', profile],
+    { shell: false, encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024, env: process.env }
+  );
+  if (result.errorCode === 'ENOENT') throw new AwsSetupError('aws_setup_cli_missing');
+  const value = String(result.stdout ?? '').trim();
+  if (result.exitCode === 0) return value === 'enabled';
+  if (result.exitCode === 1 && value === '') return false;
+  throw new AwsSetupError('aws_setup_cli_history_unknown');
 }
 
 /**

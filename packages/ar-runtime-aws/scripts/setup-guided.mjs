@@ -26,7 +26,8 @@
  * once and never stored.
  *
  * Every command prints exactly one JSON line on stdout; a refusal is `{ status: 'blocked', code }`
- * with exit status 2. `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
+ * with exit status 2. Ctrl+C / SIGTERM: see setup-guided-interrupt.mjs (the request in flight
+ * finishes, the locks are released, `aws_setup_guided_interrupted`; the same command resumes). `run` and `finalize` also print progress lines `{ stage, status }` on stderr.
  * The setup token appears only in `issue-admin`'s stdout line; operator credentials appear nowhere.
  * Files live in the fixed layout of setup-guided-layout.mjs; digests are carried internally and
  * every apply/resume still re-derives the plan (verifyExecutionPlan).
@@ -63,6 +64,7 @@ import {
   normalizeGuidedAnswers,
 } from './setup-guided-environment.mjs';
 import { createOperatorSession } from './setup-operator-session.mjs';
+import { interruptibleDependencies, runWithSignals } from './setup-guided-interrupt.mjs';
 import {
   aliasRecords,
   CERTIFICATES,
@@ -652,6 +654,9 @@ const commands = {
     const state2 = await readGuidedFile(paths.state2);
     const consoleState = await readGuidedFile(paths.console);
     const withConsole = config.freshEnvironment?.console !== undefined;
+    // The writes finalize was started with: the saved phase-two plan (written before its first
+    // AWS change), never a current argument.
+    const plan2 = await readGuidedFile(paths.plan2);
     let remote;
     if (state?.status === 'complete') {
       try {
@@ -687,6 +692,7 @@ const commands = {
         : consoleState?.currentStage && consoleState.status !== 'complete'
           ? { stage: consoleState.currentStage }
           : {}),
+      ...(plan2 ? { writes: phaseTwoWrites(plan2) } : {}),
       ...(remote ? { remote } : {}),
     };
   },
@@ -698,22 +704,24 @@ export async function runGuidedCommand(
   { root = process.cwd(), home = root, dependencies = {} } = {}
 ) {
   const { command, options } = parseArguments(args);
+  // With an interruption (the process wiring below), no AWS call starts after Ctrl+C/SIGTERM and
+  // waiting loops wake up; the command unwinds through its `finally` blocks (locks released).
+  if (dependencies.interruption)
+    dependencies = interruptibleDependencies(
+      dependencies,
+      dependencies.interruption,
+      createAwsSetupCli
+    );
   return commands[command]({ options, root: resolve(root), home: resolve(home), dependencies });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  runGuidedCommand(process.argv.slice(2), {
-    dependencies: {
-      progress: (event) => process.stderr.write(`${JSON.stringify(event)}\n`),
-    },
-  })
-    .then((result) => {
-      process.stdout.write(`${JSON.stringify(result)}\n`);
+  runWithSignals((interruption) =>
+    runGuidedCommand(process.argv.slice(2), {
+      dependencies: {
+        interruption,
+        progress: (event) => process.stderr.write(`${JSON.stringify(event)}\n`),
+      },
     })
-    .catch((error) => {
-      process.stdout.write(
-        `${JSON.stringify({ status: 'blocked', code: error instanceof AwsSetupError ? error.code : 'aws_setup_execution_failed' })}\n`
-      );
-      process.exitCode = 2;
-    });
+  );
 }

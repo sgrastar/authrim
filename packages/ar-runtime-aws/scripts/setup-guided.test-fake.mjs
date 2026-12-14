@@ -45,6 +45,7 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     calls: [],
     secretValues: [],
     secretReads: [],
+    historyChecks: [],
     admin: { enrolled: false, pending: null, grant: undefined, keysRevision: 0 },
     failOnce: undefined,
     sourceChanged: false,
@@ -217,6 +218,13 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
   }
   const runProcess = async (_binary, args, options) => {
     const [service, action] = args;
+    // The CLI's history setting (aws configure get cli_history), unless a test enables it.
+    if (service === 'configure' && args[2] === 'cli_history') {
+      world.historyChecks.push(args[args.indexOf('--profile') + 1]);
+      return world.cliHistory
+        ? { exitCode: 0, stdout: `${world.cliHistory}\n` }
+        : { exitCode: 1, stdout: '' };
+    }
     if (service === 'configure') return { exitCode: 0, stdout: `${REGION}\n` };
     const operation = `${service}/${action}`;
     const input =

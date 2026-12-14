@@ -155,6 +155,8 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   assert.equal((await command(['signing-keys', '--name', NAME])).changed, false);
 
   await refused(['finalize', '--name', NAME], 'aws_setup_guided_finalize_requires_close');
+  // Before finalize has started, status carries no writes.
+  assert.equal((await command(['status', '--name', NAME])).writes, undefined);
   const issued = await command(['issue-admin', '--name', NAME, '--email', 'First@Example.test']);
   assert.deepEqual(issued, {
     status: 'issued',
@@ -245,6 +247,8 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
       closed: true,
       finalized: 'complete',
     },
+    // From the saved phase-two plan, not from any argument of this command.
+    writes: 'administration',
     remote: { available: true, enrolled: true, pendingToken: false, pendingExpiresAt: null },
   });
 
@@ -329,7 +333,9 @@ test('finalize resumes after an interruption at each of its steps', async (t) =>
   assert.equal(state2.stages.initialize.status, 'complete');
   assert.equal(fake.world.admin.grant, 'settings');
   // While phase two is incomplete, status reports it and the old serving manifest is still pinned.
-  assert.equal((await command(['status', '--name', NAME])).steps.finalized, 'blocked');
+  const blockedStatus = await command(['status', '--name', NAME]);
+  assert.equal(blockedStatus.steps.finalized, 'blocked');
+  assert.equal(blockedStatus.writes, 'settings');
   await refused(['close-admin', '--name', NAME], 'aws_setup_guided_finalize_started');
   const finalized = await command(['finalize', '--name', NAME, '--writes', 'settings']);
   assert.equal(finalized.adminApi.profile, 'm1_settings');

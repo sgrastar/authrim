@@ -79,6 +79,10 @@ interface Setup {
   /** Answers by English prompt text; an array is consumed in order. */
   answers?: Record<string, unknown>;
   enrolmentChecksBefore?: number;
+  /** The writes the saved phase-two plan has (status reports it); absent: an older engine. */
+  savedWrites?: string;
+  /** The engine reports `writes` in status after finalize (default true). */
+  reportsWrites?: boolean;
   /** What derive adds when it is given --console-host (absent: an older engine). */
   dnsInfo?: Record<string, unknown>;
   /** Runs inside the CA download (tests abort here). */
@@ -137,6 +141,7 @@ function harness(root: string, setup: Setup = {}) {
     throw new Error(`unexpected prompt: ${message}`);
   };
 
+  const saved: { writes?: string } = setup.savedWrites ? { writes: setup.savedWrites } : {};
   const ok = (value: Record<string, unknown>): GuidedEngineResult => ({ ok: true, value });
   const blocked = (code: string): GuidedEngineResult => ({ ok: false, code });
   const needsCode = (sub: string, args: string[]) =>
@@ -154,6 +159,7 @@ function harness(root: string, setup: Setup = {}) {
           ? ok({
               status: 'status',
               name: 'prod',
+              ...(saved.writes ? { writes: saved.writes } : {}),
               steps: {
                 configure: true,
                 run: steps.run,
@@ -249,6 +255,7 @@ function harness(root: string, setup: Setup = {}) {
         return ok({ status: 'closed', revokedTokens: 1 });
       case 'finalize':
         steps.finalized = 'complete';
+        if (setup.reportsWrites !== false) saved.writes = args[args.indexOf('--writes') + 1];
         return ok({ status: 'finalized' });
       default:
         throw new Error(`unexpected subcommand ${sub}`);
@@ -411,6 +418,7 @@ describe('aws init', () => {
       'admin-status',
       'close-admin',
       'finalize',
+      'status',
     ]);
     // The build commands are the ones the engine's own package script uses.
     expect(
@@ -767,6 +775,79 @@ describe('aws init', () => {
       expect(h.text()).toContain('pnpm setup aws init --name prod');
       expect(h.subs()).not.toContain('signing-keys');
     });
+  });
+});
+
+describe('which Admin API writes are enabled', () => {
+  let root: string;
+  const done = {
+    configured: true,
+    run: 'complete',
+    console: 'complete',
+    signingKeys: true,
+    issueAdmin: true,
+    enrolled: true,
+    closed: true,
+    finalized: 'complete',
+  };
+  beforeAll(async () => {
+    await initI18n('en');
+  });
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'authrim-aws-writes-'));
+  });
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  it('shows the saved value of a finalized environment on resume and in the final box', async () => {
+    const h = harness(root, { steps: done, savedWrites: 'settings' });
+    expect(await h.execute({ writes: undefined })).toBe(0);
+    expect(h.subs()).toEqual(['status']);
+    const text = h.text();
+    expect(text).toContain('Admin API changes: administration and settings');
+    expect(text).toContain('Changes: administration and settings');
+    expect(text).not.toContain('has no effect');
+  });
+
+  it('says plainly that --writes has no effect on a finalized environment', async () => {
+    const h = harness(root, { steps: done, savedWrites: 'administration' });
+    expect(await h.execute({ writes: 'none' })).toBe(0);
+    expect(h.subs()).toEqual(['status']);
+    expect(h.text()).toContain(
+      '--writes (none (read only)) has no effect: this environment is already finalized with administration only.'
+    );
+    expect(h.text()).toContain('Changes: administration only');
+    expect(h.text()).not.toContain('Changes: none');
+  });
+
+  it('claims no value when an older engine does not report it', async () => {
+    const h = harness(root, { steps: done });
+    expect(await h.execute({ writes: 'none' })).toBe(0);
+    expect(h.text()).not.toContain('Changes:');
+    expect(h.text()).not.toContain('has no effect');
+    expect(h.text()).toContain('Enabled now: sign in to the console with your passkey.');
+  });
+
+  it('reports what finalize actually used after a fresh finalize', async () => {
+    const h = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
+    expect(await h.execute({ writes: 'settings' })).toBe(0);
+    expect(h.text()).toContain('Changes: administration and settings');
+  });
+
+  it('a finalize that already started keeps its writes', async () => {
+    const h = harness(root, {
+      steps: { ...done, finalized: 'inProgress' },
+      savedWrites: 'administration',
+    });
+    await h.execute({ writes: 'settings' });
+    expect(h.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
+      '--name',
+      'prod',
+      '--writes',
+      'administration',
+    ]);
+    expect(h.text()).toContain('has no effect');
   });
 });
 

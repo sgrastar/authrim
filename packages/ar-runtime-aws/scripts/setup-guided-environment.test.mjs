@@ -18,6 +18,7 @@ const region = 'ap-northeast-1';
 function cli(handler) {
   const calls = [];
   const runProcess = async (_binary, args, options) => {
+    if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
     const [service, action] = args;
     const json = args.indexOf('--cli-input-json');
     calls.push({

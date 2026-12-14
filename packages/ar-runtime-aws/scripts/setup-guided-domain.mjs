@@ -55,26 +55,45 @@ const CERTIFICATE_STATUSES = [
 
 export const consoleHost = (origin) => new URL(origin).hostname;
 
+/** Pages read per candidate name: 2 zones each, so up to 20 zones of one name. */
+const ZONE_PAGES = 10;
+
 /**
  * The longest public hosted zone in the account whose name is the host or one of its parents,
- * or undefined. Two public zones of the same name are refused (the tool cannot tell which one
- * the domain is delegated to).
+ * or undefined. The CLI does not page this API: every page is read while it still holds zones of
+ * the candidate name (private and public zones of one name can come in any order). Two public
+ * zones of the same name are refused (the tool cannot tell which one the domain is delegated
+ * to), and so is a name with more zones than ZONE_PAGES pages.
  */
 export async function findHostedZone(aws, host) {
   const labels = host.split('.');
   for (let index = 0; index < labels.length - 1; index += 1) {
     const name = labels.slice(index).join('.');
-    const response = await aws('route53', 'list-hosted-zones-by-name', {
-      DNSName: name,
-      MaxItems: '2',
-    });
-    if (!Array.isArray(response.HostedZones)) fail('domain_response_invalid');
-    const zones = response.HostedZones.filter(
-      (zone) => plain(zone?.Name) === name && zone?.Config?.PrivateZone !== true
-    );
-    if (zones.length > 1) fail('domain_zone_ambiguous');
-    if (zones.length === 1) {
-      const id = /^\/hostedzone\/(Z[A-Z0-9]{1,32})$/u.exec(zones[0].Id ?? '')?.[1];
+    const zones = [];
+    let next = { DNSName: name };
+    for (let page = 0; next; page += 1) {
+      if (page === ZONE_PAGES) fail('domain_zone_lookup_incomplete');
+      const response = await aws('route53', 'list-hosted-zones-by-name', {
+        ...next,
+        MaxItems: '2',
+      });
+      if (!Array.isArray(response.HostedZones)) fail('domain_response_invalid');
+      zones.push(...response.HostedZones.filter((zone) => plain(zone?.Name) === name));
+      next =
+        response.IsTruncated === true && plain(response.NextDNSName) === name
+          ? {
+              DNSName: name,
+              // The API documents a bare id here; a /hostedzone/ prefix is accepted as well.
+              HostedZoneId: String(response.NextHostedZoneId ?? '').replace(/^\/hostedzone\//u, ''),
+            }
+          : undefined;
+      if (next && !/^Z[A-Z0-9]{1,32}$/u.test(next.HostedZoneId ?? ''))
+        fail('domain_response_invalid');
+    }
+    const publicZones = zones.filter((zone) => zone?.Config?.PrivateZone !== true);
+    if (publicZones.length > 1) fail('domain_zone_ambiguous');
+    if (publicZones.length === 1) {
+      const id = /^\/hostedzone\/(Z[A-Z0-9]{1,32})$/u.exec(publicZones[0].Id ?? '')?.[1];
       if (!id) fail('domain_response_invalid');
       return { hostedZoneId: id, zoneName: name };
     }

@@ -20,6 +20,7 @@ function world({ user = false } = {}) {
     ? `arn:aws:iam::${account}:user/admin`
     : `arn:aws:iam::${account}:role/Admin`;
   const runProcess = async (_binary, args, options) => {
+    if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
     const [service, action] = args;
     const input = JSON.parse(args[args.indexOf('--cli-input-json') + 1] ?? '{}');
     const profile = args.includes('--profile') ? args[args.indexOf('--profile') + 1] : undefined;

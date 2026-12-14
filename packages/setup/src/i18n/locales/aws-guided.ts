@@ -154,6 +154,10 @@ export const awsGuidedEn = {
   'awsGuided.final.writes.administration': 'administration only',
   'awsGuided.final.writes.settings': 'administration and settings',
   'awsGuided.final.writes.none': 'none (read only)',
+  'awsGuided.final.enabledUnknown': 'Enabled now: sign in to the console with your passkey.',
+  'awsGuided.final.writesIgnored':
+    '--writes ({{requested}}) has no effect: this environment is already finalized with {{actual}}.',
+  'awsGuided.existing.writes': 'Admin API changes',
   'awsGuided.final.state': 'Local state: {{path}}',
   'awsGuided.final.status':
     'Run the same command again at any time to see the status: pnpm setup aws init --name {{name}}',
@@ -181,6 +185,13 @@ export const awsGuidedEn = {
     'This environment name was set up with other answers. Use the same answers, or choose a new name.',
   'awsGuided.blocked.locked':
     'Another setup run is using this environment. Wait for it to end, then run the same command.',
+  'awsGuided.blocked.staleLock':
+    'An earlier setup run ended without releasing its lock, and a request to AWS may still have been in progress. Check the stacks in the AWS console before running again.',
+  'awsGuided.blocked.cliHistory':
+    'The AWS CLI profile records command history (cli_history = enabled), which would save secrets on this computer. Turn it off for this profile ("aws configure set cli_history disabled --profile <name>"), then run the same command.',
+  'awsGuided.blocked.interrupted': 'Stopped. Run the same command to continue.',
+  'awsGuided.blocked.zoneAmbiguous':
+    'More than one public Route 53 zone matches the console host, so the right one cannot be chosen safely. Remove the duplicate zone, then run the same command.',
   'awsGuided.blocked.processFailed':
     'The setup engine could not run. Check Node.js and the source folder.',
   'awsGuided.blocked.generic': 'The setup stopped with the code {{code}}.',
@@ -370,6 +381,11 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.final.writes.administration': '管理の操作のみ',
   'awsGuided.final.writes.settings': '管理の操作と設定',
   'awsGuided.final.writes.none': 'なし（閲覧のみ）',
+  'awsGuided.final.enabledUnknown':
+    '使えるようになったこと: パスキーでコンソールにログインできます。',
+  'awsGuided.final.writesIgnored':
+    '--writes（{{requested}}）は効きません。この環境はすでに {{actual}} で仕上げ済みです。',
+  'awsGuided.existing.writes': '管理APIでの変更',
   'awsGuided.final.state': '手元の記録: {{path}}',
   'awsGuided.final.status':
     '状態は、同じコマンドをいつでも実行すると確認できます: pnpm setup aws init --name {{name}}',
@@ -397,6 +413,13 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
     'この環境名は、別の答えで設定済みです。前と同じ答えにするか、新しい名前にしてください。',
   'awsGuided.blocked.locked':
     '別のセットアップがこの環境を使っています。終わるのを待ってから、同じコマンドを実行してください。',
+  'awsGuided.blocked.staleLock':
+    '前回のセットアップがロックを残したまま終わりました。AWSへの要求が途中だった可能性があります。AWSのコンソールでスタックの状態を確かめてから、もう一度実行してください。',
+  'awsGuided.blocked.cliHistory':
+    'AWS CLIのプロファイルでコマンド履歴の記録が有効です(cli_history = enabled)。このままでは秘密の値がこのコンピューターに保存されます。このプロファイルで無効にしてから(「aws configure set cli_history disabled --profile <名前>」)、同じコマンドを実行してください。',
+  'awsGuided.blocked.interrupted': '中断しました。同じコマンドで続きから再開できます。',
+  'awsGuided.blocked.zoneAmbiguous':
+    'コンソールのホスト名に合うRoute 53の公開ゾーンが複数あり、安全に選べません。重複したゾーンを消してから、同じコマンドを実行してください。',
   'awsGuided.blocked.processFailed':
     'セットアップの処理を実行できませんでした。Node.jsとソースの場所を確かめてください。',
   'awsGuided.blocked.generic': 'セットアップがコード {{code}} で止まりました。',

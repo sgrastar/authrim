@@ -343,6 +343,7 @@ async function runPipeline(t, input) {
   const parameters = (name) =>
     Object.fromEntries(lookup(name).Parameters.map((x) => [x.ParameterKey, x.ParameterValue]));
   const runProcess = async (_binary, args) => {
+    if (args[0] === 'configure' && args[2] === 'cli_history') return { exitCode: 1, stdout: '' };
     const [service, action] = args;
     const input =
       service === 'lambda' && action === 'invoke'

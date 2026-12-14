@@ -58,6 +58,8 @@ test('the transport: stdout mode only with LogType None; the new operations are 
     { region, profile: 'operator' },
     {
       runProcess: async (_binary, args, options) => {
+        if (args[0] === 'configure' && args[2] === 'cli_history')
+          return { exitCode: 1, stdout: '' };
         calls.push({ args, env: options.env });
         return args[0] === 'lambda'
           ? { exitCode: 0, stdout: `{"ok":true}${meta()}` }
@@ -175,6 +177,8 @@ test('session credentials go to the environment only, replacing every other cred
       },
       {
         runProcess: async (_binary, args, options) => {
+          if (args[0] === 'configure' && args[2] === 'cli_history')
+            return { exitCode: 1, stdout: '' };
           seen.push({ args, env: options.env });
           return { exitCode: 0, stdout: '{}' };
         },
@@ -248,6 +252,8 @@ function stdoutFunction(respond) {
       { region, profile: 'operator' },
       {
         runProcess: async (_binary, args) => {
+          if (args[0] === 'configure' && args[2] === 'cli_history')
+            return { exitCode: 1, stdout: '' };
           const { readFile } = await import('node:fs/promises');
           const event = JSON.parse(
             await readFile(args[args.indexOf('--payload') + 1].slice(8), 'utf8')
