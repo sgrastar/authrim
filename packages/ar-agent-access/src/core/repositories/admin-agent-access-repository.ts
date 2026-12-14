@@ -6,6 +6,7 @@ import {
 } from '../audit';
 import { hasCompleteAgentConfigurationSnapshot } from '../authorization';
 import { canonicalizeJson, sha256Base64Url } from '../canonical-json';
+import { isAdminLoginHandoffContinuation } from '../login-handoff';
 import type { AgentScopePolicyDefinition, ResolvedAgentTaskSetVersion } from '../configuration';
 import {
   normalizeSelfServiceAgentAuthorizationDetails,
@@ -1184,8 +1185,7 @@ export class AdminAgentAccessRepository {
       targetOrigin !== input.targetOrigin ||
       !targetOrigin.startsWith('https://') ||
       authorizationContinuation.origin !== targetOrigin ||
-      authorizationContinuation.pathname !== '/oauth/admin-agent/authorize' ||
-      authorizationContinuation.hash ||
+      !isAdminLoginHandoffContinuation(authorizationContinuation) ||
       input.expiresAt <= input.createdAt
     ) {
       throw new TypeError('Invalid Admin Agent login handoff');

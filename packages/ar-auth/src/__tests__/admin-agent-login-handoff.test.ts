@@ -53,6 +53,7 @@ import {
   adminAgentLoginHandoffConsumeHandler,
   buildAdminAgentHandoffLoginUrl,
   createAdminAgentLoginHandoff,
+  createAdminCredentialLoginHandoff,
 } from '../admin-agent-login-handoff';
 
 const handoffId = `alh_${'a'.repeat(32)}`;
@@ -152,6 +153,24 @@ describe('Admin Agent login handoff', () => {
     expect(setCookie).toContain('Secure');
     expect(setCookie).toContain('SameSite=Lax');
     expect(setCookie).not.toContain('Domain=');
+  });
+
+  it('resumes a pushed /authorize request from only its two identifying parameters', async () => {
+    const app = appWith(async (c) =>
+      c.redirect(await createAdminCredentialLoginHandoff(c, 'urn:par:abc', 'wallet'), 302)
+    );
+    const response = await app.fetch(
+      new Request('https://tenant.example.com/authorize?prompt=none&extra=1'),
+      env()
+    );
+
+    expect(response.status).toBe(302);
+    expect(mocks.createLoginHandoff).toHaveBeenCalledWith(
+      expect.objectContaining({
+        targetOrigin: 'https://tenant.example.com',
+        authorizationPath: '/authorize?client_id=wallet&request_uri=urn%3Apar%3Aabc',
+      })
+    );
   });
 
   it.each([undefined, 'http://admin.example.com', 'https://user@admin.example.com'])(

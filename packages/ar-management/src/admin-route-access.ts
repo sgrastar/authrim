@@ -2419,11 +2419,13 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.AGENT_GRANTS_REVOKE,
     'Agent Access grants'
   ),
+  // The handler decides the permission: a handoff resuming an Admin Agent authorization needs
+  // AGENT_USE, one resuming an administrator credential request needs an admin session only.
   rule({
     pattern: '/api/admin/agent-login-handoffs/:id/approve',
     methods: ['POST'],
-    permissions: [ADMIN_PERMISSIONS.AGENT_USE],
-    description: 'Approve an Admin Agent login handoff on the central Admin origin',
+    authenticated: true,
+    description: 'Approve an Admin login handoff on the central Admin origin',
   }),
   ...byMethod(
     '/api/admin/agent-elevations/*',

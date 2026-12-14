@@ -237,6 +237,7 @@ import {
   DEFAULT_ID_JAG_CONFIG,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
+import { issueAdminCredentialGrantToken } from './admin-credential-grant';
 import {
   NATIVE_SSO_ID_TOKEN_CLOCK_SKEW_SECONDS,
   buildNativeSSOInstallationMetadata,
@@ -2669,7 +2670,9 @@ async function handleAuthorizationCodeGrant(
         clientId: client_id,
         codeVerifier: code_verifier,
         expectedAuthorizationServer: 'default',
-        expectedSubjectType: 'end_user',
+        // A wallet redeems only a code an administrator's sign-in produced (the credential grant);
+        // every other client only one an end user's sign-in produced.
+        expectedSubjectType: walletClient ? 'admin_user' : 'end_user',
         ...(redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI
           ? {}
           : { expectedResource: authorizationGrantResource }),
@@ -2940,6 +2943,45 @@ async function handleAuthorizationCodeGrant(
     }
 
     log.debug('Authorization code binding verified successfully', { action: 'DPoP' });
+  }
+
+  // An administrator credential grant has no end-user account behind it: it leaves the end-user
+  // token steps below and gets its own short-lived, DPoP-bound access token.
+  if (walletClient) {
+    const [grantKeyResult, grantTtlResult] = await Promise.allSettled([
+      getSigningKeyFromKeyManager(c.env, tenantId),
+      tokenLifetimes(c, tenantId, client_id).access(),
+    ] as const);
+    if (grantKeyResult.status === 'rejected' || grantTtlResult.status === 'rejected') {
+      log.error('Failed to load token configuration for the credential grant', {});
+      return oauthError(c, 'server_error', 'Failed to load token configuration', 500);
+    }
+    const grantExpiresIn = Math.min(
+      grantTtlResult.value,
+      tenantProfile.max_token_ttl_seconds,
+      // Used once, at the credential endpoint; its revocation record (an hour) must outlast it.
+      600
+    );
+    const grant = await issueAdminCredentialGrantToken(c, {
+      tenantId,
+      clientId: client_id,
+      audience: audienceResolution.audience,
+      code: {
+        userId: authCodeData.sub,
+        scope: authCodeData.scope,
+        dpopJkt: authCodeData.dpopJkt,
+      },
+      privateKey: grantKeyResult.value.privateKey,
+      keyId: grantKeyResult.value.kid,
+      expiresIn: grantExpiresIn,
+      tokenType: dpopProof ? 'DPoP' : 'Bearer',
+      registerIssuedToken: async (jti) =>
+        (await authCodeStore.registerIssuedTokensRpc(validCode, jti, undefined)) !== false,
+    });
+    if (!grant.ok) return oauthError(c, grant.error, grant.description, grant.status);
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+    return c.json(grant.body);
   }
 
   const parsedClaimsRequest = parseClaimsRequest(authCodeData.claims);
