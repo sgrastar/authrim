@@ -941,12 +941,11 @@ export const en = {
 	'me.keyring.issue': 'Issue an administrator credential',
 	'me.keyringDesc': 'Your administrator credentials. You can use them to sign in and more.',
 	'keyring.page.title': 'Issue an administrator credential',
-	'keyring.page.desc':
-		'Issue your administrator credential to Authrim Keyring. The QR code is valid for a short time and can be used only once.',
+	'keyring.page.desc': 'Issue your administrator credential to a wallet app.',
 	'keyring.back': 'Back to account',
 	'keyring.start.title': 'Issue a credential',
 	'keyring.start.body':
-		'Press the button to show a QR code, then scan it with Authrim Keyring on your iPhone. The confirmation code appears after Keyring has scanned the QR code.',
+		'Press the button to show a QR code, then scan it with Authrim Keyring on your iPhone. The confirmation code appears after Keyring has scanned the QR code. The QR code is valid for a short time and can be used only once.',
 	'keyring.start.button': 'Add to Keyring',
 	'keyring.creating': 'Creating the QR code…',
 	'keyring.step1.title': 'Step 1: Scan the QR code',
@@ -979,6 +978,21 @@ export const en = {
 	'keyring.error.unavailable': 'Credential issuing is not enabled in this environment.',
 	'keyring.error.generic': 'The action could not be completed. Try again in a moment.',
 	'keyring.error.polling': 'The status could not be checked. Create a new code and try again.',
+	'keyring.haip.title': 'Add to a HAIP wallet',
+	'keyring.haip.body':
+		'Use a HAIP-compliant wallet on this device instead of Authrim Keyring. Opening the wallet needs no QR code and no transaction code.',
+	'keyring.haip.button': 'Add to a HAIP wallet on this device',
+	'keyring.haip.creating': 'Preparing the wallet link…',
+	'keyring.haip.ready.title': 'Open your wallet',
+	'keyring.haip.open': 'Open the wallet on this device',
+	'keyring.haip.qrLabel': 'On another phone? Scan this QR code with its camera.',
+	'keyring.haip.qr.alt': 'QR code that opens your HAIP wallet to add your administrator credential',
+	'keyring.haip.signInNote':
+		'The wallet will ask this browser to sign in. You must have signed in to the console on the device you open the wallet on within the last 5 minutes. If the wallet asks again, sign in again first.',
+	'keyring.haip.notConfigured':
+		'This environment has no HAIP wallet set up, so this option is not available. An administrator needs to add a wallet with key attestation to the wallet allowlist first.',
+	'keyring.haip.retry': 'Try again',
+	'keyring.haip.refresh': 'Prepare a new link',
 	'keyring.credentials.title': 'Your credentials',
 	'keyring.credentials.desc':
 		'Credentials issued to you for Authrim Keyring. Revoke a credential you no longer use, or one you do not recognize.',

@@ -33,6 +33,9 @@
 	const OFFER_URI =
 		'openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fexample.test%2Foffer';
 
+	const HAIP_URI =
+		'haip-vci://?credential_offer=%7B%22credential_issuer%22%3A%22https%3A%2F%2Fexample.test%22%7D';
+
 	/** base64url thumbprint whose confirmation code is MZXW-6YTB. */
 	const THUMBPRINT = 'Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MGFiY2RlZmdoaWo';
 	const DAY = 86_400_000;
@@ -83,6 +86,8 @@
 			credentials?: WalletCredential[];
 			failRevoke?: string;
 			failList?: boolean;
+			/** Error code of the HAIP offer request; omit for success. */
+			failHaip?: string;
 		} = {}
 	): WalletCredentialsClient & WalletCredentialManager {
 		let index = 0;
@@ -97,6 +102,10 @@
 				credentials = credentials.map((credential) =>
 					credential.id === credentialId ? { ...credential, status: 'revoked' } : credential
 				);
+			},
+			async createHaipOffer() {
+				if (options.failHaip) throw new WalletCredentialError(options.failHaip, 409);
+				return { credentialOffer: HAIP_URI };
 			},
 			async createOffer() {
 				if (options.failCreate) throw new WalletCredentialError(options.failCreate, 403);
@@ -159,6 +168,36 @@
 >
 	{#snippet template()}
 		<Keyring client={client(['pending'])} />
+	{/snippet}
+</Story>
+
+<Story
+	name="HAIP wallet link"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.haip.button') }));
+		const link = await canvas.findByRole('link', { name: t('keyring.haip.open') });
+		expect(link.getAttribute('href')).toBe(HAIP_URI);
+		await canvas.findByRole('img', { name: t('keyring.haip.qr.alt') });
+		await canvas.findByText(t('keyring.haip.signInNote'));
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'])} />
+	{/snippet}
+</Story>
+
+<Story
+	name="HAIP not configured"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.haip.button') }));
+		await canvas.findByText(t('keyring.haip.notConfigured'));
+		expect(canvas.queryByRole('button', { name: t('keyring.haip.button') })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'], { failHaip: 'wallet_credential_haip_not_configured' })} />
 	{/snippet}
 </Story>
 
