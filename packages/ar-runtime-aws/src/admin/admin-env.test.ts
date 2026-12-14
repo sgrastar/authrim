@@ -45,6 +45,9 @@ function tenantEnv(): Env {
     ENVIRONMENT: 'production',
     RUNTIME_DATA_PORTS: { marker: 'tenant-data' },
     AUTH_RUNTIME_PORTS: { marker: 'auth' },
+    // The tenant's durable audit writer; the admin event port records through it.
+    AUDIT_RUNTIME_PORTS: { append: vi.fn(async () => undefined) },
+    EVENT_RUNTIME_PORTS: { marker: 'tenant-events' },
     SETTINGS: { marker: 'settings' },
     // Never on the AWS tenant Env today; present here to prove the admin Env replaces or drops them.
     DB: { marker: 'd1' },
@@ -94,7 +97,34 @@ describe('createAwsAdminEnv', () => {
       (key) => admin[key] !== record[key]
     );
     const removed = AWS_ADMIN_ENV_UNSET.filter((key) => Object.hasOwn(record, key));
-    expect(changed.sort()).toEqual([...AWS_ADMIN_ENV_KEYS, ...removed].sort());
+    // Under m0 the setup enrolment key is absent from both, so it is not among the changes.
+    const composed = AWS_ADMIN_ENV_KEYS.filter(
+      (key) => key !== 'ADMIN_API_READ_ONLY_SETUP_ENROLMENT'
+    );
+    expect(changed.sort()).toEqual([...composed, ...removed].sort());
+  });
+
+  it('sets the setup enrolment opt-in under m0_setup only, still read-only', () => {
+    const setup = derive({ config: { ...config, profile: 'm0_setup' } });
+    expect(setup.ADMIN_API_READ_ONLY_SETUP_ENROLMENT).toBe('enabled');
+    expect(setup.ADMIN_API_MODE).toBe('read_only');
+    const plain = derive();
+    expect(plain).not.toHaveProperty('ADMIN_API_READ_ONLY_SETUP_ENROLMENT');
+    expect(plain.ADMIN_API_MODE).toBe('read_only');
+  });
+
+  it('removes a setup enrolment opt-in the tenant Env carried under m0', () => {
+    const carried = Object.freeze({
+      ...tenantEnv(),
+      ADMIN_API_READ_ONLY_SETUP_ENROLMENT: 'enabled',
+    }) as unknown as Env;
+    expect(derive({ tenantEnv: carried })).not.toHaveProperty(
+      'ADMIN_API_READ_ONLY_SETUP_ENROLMENT'
+    );
+    expect(
+      derive({ tenantEnv: carried, config: { ...config, profile: 'm0_setup' } })
+        .ADMIN_API_READ_ONLY_SETUP_ENROLMENT
+    ).toBe('enabled');
   });
 
   it('sets the admin bindings from the configuration', async () => {
@@ -140,6 +170,46 @@ describe('createAwsAdminEnv', () => {
     expect(String(call.value)).toContain('"value":"v"');
   });
 
+  it("gives the admin side its own event port over the tenant's audit writer", async () => {
+    const append = vi.fn(async () => undefined);
+    const tenant = Object.freeze({
+      ...(tenantEnv() as unknown as Record<string, unknown>),
+      AUDIT_RUNTIME_PORTS: { append },
+    }) as unknown as Env;
+    const env = derive({ tenantEnv: tenant });
+    expect(env.EVENT_RUNTIME_PORTS).not.toBe(tenant.EVENT_RUNTIME_PORTS);
+    expect(env.AUDIT_RUNTIME_PORTS).toBe(tenant.AUDIT_RUNTIME_PORTS);
+    // Admin sign-out's two-segment type is accepted, for this tenant only.
+    await env.EVENT_RUNTIME_PORTS?.publish({
+      tenantId: TENANT,
+      type: 'user.logout',
+      data: {},
+    });
+    expect(append).toHaveBeenCalledWith(
+      expect.objectContaining({ tenantId: TENANT, action: 'user.logout' })
+    );
+    await expect(
+      env.EVENT_RUNTIME_PORTS?.publish({
+        tenantId: 'tenant-b',
+        type: 'user.logout',
+        data: {},
+      })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+    await expect(
+      env.EVENT_RUNTIME_PORTS?.publish({ tenantId: TENANT, type: 'logout', data: {} })
+    ).rejects.toThrow('aws_event_delivery_unsupported');
+  });
+
+  it('refuses a tenant Env without an audit writer', () => {
+    const { AUDIT_RUNTIME_PORTS: _audit, ...rest } = tenantEnv() as unknown as Record<
+      string,
+      unknown
+    >;
+    expect(() => derive({ tenantEnv: rest as unknown as Env })).toThrow(
+      'aws_admin_env_audit_missing'
+    );
+  });
+
   it('refuses an inventory whose routes use more than one store of a kind', () => {
     const inventory = tenantInventory();
     expect(() =>
@@ -170,7 +240,7 @@ describe('createAwsAdminEnv', () => {
     );
     expect(() =>
       derive({ config: { ...config, mode: 'read_write' as unknown as 'read_only' } })
-    ).toThrow('aws_admin_api_config_invalid');
+    ).toThrow('aws_admin_api_mode_profile_mismatch');
   });
 });
 
@@ -222,6 +292,39 @@ describe('createAwsAdminRuntime', () => {
     expect(() => admin.env()).toThrow('aws_admin_runtime_closed');
   });
 
+  it('reads setup closure through the Admin database and caches only "closed"', async () => {
+    const { admin, created } = runtime();
+    const answers: unknown[] = [null, null, { closed: 1 }];
+    const queryOne = vi.fn(async () => answers.shift() ?? null);
+    admin.env();
+    Object.assign(created[0], { queryOne });
+    expect(await admin.isSetupClosed()).toBe(false);
+    expect(await admin.isSetupClosed()).toBe(false);
+    expect(await admin.isSetupClosed()).toBe(true);
+    expect(await admin.isSetupClosed()).toBe(true);
+    expect(queryOne).toHaveBeenCalledTimes(3);
+    const [sql, params] = queryOne.mock.calls[0] as unknown as [string, unknown[]];
+    expect(sql).toContain("ra.admin_role_id = 'role_ar_super_admin'");
+    expect(sql).toContain('ra.expires_at > ?');
+    expect(params).toHaveLength(1);
+    expect(typeof params[0]).toBe('number');
+    // The reader connections are never asked.
+    expect(created[1]).not.toHaveProperty('queryOne');
+  });
+
+  it('rejects a closure read the Admin database fails, and serves none after close', async () => {
+    const { admin, created } = runtime();
+    admin.env();
+    Object.assign(created[0], {
+      queryOne: vi.fn(async () => {
+        throw new Error('boom');
+      }),
+    });
+    await expect(admin.isSetupClosed()).rejects.toThrow('boom');
+    await admin.close();
+    await expect(admin.isSetupClosed()).rejects.toThrow('aws_admin_runtime_closed');
+  });
+
   it('closes nothing when the admin Env was never used', async () => {
     const { admin, createDatabase } = runtime();
     await admin.close();
@@ -233,7 +336,7 @@ describe('createAwsAdminRuntime', () => {
       createAwsAdminRuntime({
         tenantEnv: tenantEnv(),
         tenantId: TENANT,
-        config: { ...config, mode: 'read_write' as unknown as 'read_only' },
+        config: { ...config, mode: 'read_write' },
         inventory: tenantInventory(),
         state,
         assertReady: async () => {},
@@ -243,6 +346,6 @@ describe('createAwsAdminRuntime', () => {
         adminPiiDatabaseUrl: 'p',
         loggingCursorHmacSecret: CURSOR_SECRET,
       })
-    ).toThrow('aws_admin_api_config_invalid');
+    ).toThrow('aws_admin_api_mode_profile_mismatch');
   });
 });

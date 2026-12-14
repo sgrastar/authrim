@@ -357,7 +357,7 @@ describe('tenant deletion jobs', () => {
     );
     // The tenant's jobs kept in DB_ADMIN go with it (all but the deletion's own).
     expect(mockControlAdapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?)',
+      "DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?) AND job_type <> 'log_iceberg_hot_only_purge'",
       ['target-tenant', 'job-1']
     );
     // Admin's removed business table must never be targeted; an engine sentinel may exist instead.
@@ -409,7 +409,7 @@ describe('tenant deletion jobs', () => {
     const adminSql = mockControlAdapter.execute.mock.calls.map((call) => String(call[0]));
     const tombstone = adminSql.findIndex((sql) => sql.includes('UPDATE object_catalog'));
     const removal = adminSql.indexOf(
-      'DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?)'
+      "DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?) AND job_type <> 'log_iceberg_hot_only_purge'"
     );
     expect(tombstone).toBeGreaterThanOrEqual(0);
     expect(removal).toBeGreaterThan(tombstone);
@@ -1268,7 +1268,7 @@ describe('tenant deletion jobs', () => {
     expect(publishes.every((options) => options.operationId === chainId)).toBe(true);
     // The chain's backup survives the cleanup of the tenant's admin jobs.
     expect(mockControlAdapter.execute).toHaveBeenCalledWith(
-      'DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?, ?)',
+      "DELETE FROM admin_jobs WHERE tenant_id = ? AND id NOT IN (?, ?) AND job_type <> 'log_iceberg_hot_only_purge'",
       ['target-tenant', 'job-continued', backupId]
     );
     expect(mockPurgeTenantAuthoritativeShards.mock.calls[0]?.[3]).toEqual([

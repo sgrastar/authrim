@@ -2,25 +2,44 @@
  * Deployment-owned opt-in for the Admin API on the AWS runtime (manifest key `adminApi`).
  *
  * Absent: the runtime serves no Admin API, as before. Present: an admin Env is composed for the
- * named route profile and Admin API mode. Only the read-only M0 profile exists today; the mode is
- * still named so that a wider one is added here, as configuration, when AWS becomes the primary.
+ * named route profile and Admin API mode. Two read-only profiles exist: `m0`, and `m0_setup`, which
+ * is `m0` plus the three setup-token routes that enrol the first administrator on a fresh Admin
+ * database (paired with the Admin database's `setup` grant; both go back to `m0`/`read_only` once
+ * `close-admin-setup` has run). Two writing profiles exist (mode `read_write` only, fresh
+ * environments only), each needing the Control database and the admin audit log store:
+ * `m1_settings`, `m0` plus saving the environment banner and reading the admin audit list, with
+ * the Admin database's `settings` grant; and `m2_admin`, `m1_settings` plus managing the
+ * administrators themselves (accounts, roles, groups, the IP allowlist, their own credentials),
+ * with the `administration` grant. Each write commits with its audit record.
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
+export type AwsAdminApiRouteProfile = 'm0' | 'm0_setup' | 'm1_settings' | 'm2_admin';
+
 export interface AwsAdminApiConfig {
-  /** The Admin API route profile the AWS ingress exposes (ar-management `AWS_ADMIN_API_PROFILES`). */
-  profile: 'm0';
   /**
-   * The Admin API mode. Only `read_only` is accepted: `read_write` is added when AWS becomes the
-   * primary, together with a Control database for the release rollout fence.
+   * The route profile the AWS ingress exposes. Both serve ar-management's `m0` Admin API profile;
+   * `m0_setup` also serves the setup-token enrolment routes until the first administrator exists.
    */
-  mode: 'read_only';
+  profile: AwsAdminApiRouteProfile;
+  /**
+   * The Admin API mode: `read_only`, or `read_write` together with a writing profile
+   * (`m1_settings`, `m2_admin`) and nothing else: that profile's allowlist is then the only thing
+   * that keeps other writes out.
+   */
+  mode: 'read_only' | 'read_write';
   /** The admin console's HTTPS origin (no path, query or credentials). */
   origin: string;
 }
 
-const PROFILES: ReadonlySet<string> = new Set(['m0']);
-const MODES: ReadonlySet<string> = new Set(['read_only']);
+const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
+  'm0',
+  'm0_setup',
+  'm1_settings',
+  'm2_admin',
+]);
+const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
+export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
 
 function invalid(): never {
   throw new Error('aws_admin_api_config_invalid');
@@ -44,7 +63,63 @@ export function normalizeAwsAdminApiConfig(value: unknown): AwsAdminApiConfig {
     !isAwsUiOrigin(origin)
   )
     invalid();
-  return { profile: profile as 'm0', mode: mode as 'read_only', origin };
+  // `read_write` with any other profile would leave only the shared read-only middleware's absence
+  // between the console and every write route; a writing profile without it would serve nothing
+  // new.
+  if ((mode === 'read_write') !== AWS_ADMIN_API_PROFILE_WRITES[profile as AwsAdminApiRouteProfile])
+    throw new Error(AWS_ADMIN_API_MODE_PROFILE_MISMATCH);
+  return {
+    profile: profile as AwsAdminApiRouteProfile,
+    mode: mode as AwsAdminApiConfig['mode'],
+    origin,
+  };
+}
+
+/**
+ * Whether a route profile serves Admin API writes beyond signing in and out (and the setup
+ * enrolment, which ar-auth serves outside the release rollout fence). Total over the profiles, so
+ * a profile added later must say whether it writes.
+ */
+export const AWS_ADMIN_API_PROFILE_WRITES = {
+  m0: false,
+  m0_setup: false,
+  m1_settings: true,
+  m2_admin: true,
+} as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+/** Whether this composition lets administrative writes reach ar-management's handlers. */
+export function awsAdminApiComposesWrites(config: AwsAdminApiConfig): boolean {
+  return (config.mode as string) !== 'read_only' || AWS_ADMIN_API_PROFILE_WRITES[config.profile];
+}
+
+export const AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED = 'aws_admin_api_control_database_required';
+
+/**
+ * A fresh environment's Control rule, checked at startup: a composition that writes needs the
+ * Control database, because every admin write passes the release rollout fence and only a real
+ * Control database can answer it honestly (the no-rollout port refuses to be built for anything
+ * but a read-only Admin API). Read-only compositions run with or without it, as before.
+ */
+export function assertAwsAdminControlComposition(input: {
+  composesWrites: boolean;
+  controlDatabaseUrl: string | undefined;
+}): void {
+  if (input.composesWrites && input.controlDatabaseUrl === undefined)
+    throw new Error(AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED);
+}
+
+export const AWS_ADMIN_API_AUDIT_STORE_REQUIRED = 'aws_admin_api_audit_store_required';
+
+/**
+ * A fresh environment's audit rule, checked at startup: a composition that writes needs the admin
+ * audit log store, because each write commits with its encrypted audit record or not at all.
+ */
+export function assertAwsAdminAuditComposition(input: {
+  composesWrites: boolean;
+  auditStorePresent: boolean;
+}): void {
+  if (input.composesWrites && !input.auditStorePresent)
+    throw new Error(AWS_ADMIN_API_AUDIT_STORE_REQUIRED);
 }
 
 /** What the deployment secret must hold once `adminApi` is set. */
@@ -82,6 +157,15 @@ export function assertAwsAdminApiDeployment(
   if (config === undefined) return;
   if (sharesAwsAdminHost(config.origin, issuerOrigin))
     throw new Error('aws_admin_api_origin_conflict');
+  assertAwsAdminApiSecrets(secrets);
+}
+
+/**
+ * The secret half of assertAwsAdminApiDeployment, alone. A fresh environment (no restored tenant)
+ * calls only this: it has no tenant issuer whose host the console could share, and it serves
+ * nothing but the console's host.
+ */
+export function assertAwsAdminApiSecrets(secrets: AwsAdminApiSecretFields): void {
   if (typeof secrets.adminDatabaseUrl !== 'string')
     throw new Error('aws_admin_api_database_url_required');
   if (typeof secrets.loggingCursorHmacSecret !== 'string')

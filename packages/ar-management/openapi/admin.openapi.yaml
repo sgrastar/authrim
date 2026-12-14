@@ -30378,6 +30378,19 @@ paths:
         `cold_r2_sql_token_bound`: whether it carries its own token for the cold bucket, never
         either value); a tenant caller gets `archive.query_engine: null`. The response is never
         503: a broken archive is reported in `archive.reachability_error` / `archive.read_probe`.
+        A deployment that keeps its records in the Admin database only
+        (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY=enabled`) reports `archive.hot_only: true`,
+        `archive.local_staging_only: false`, `archive.reachable: false`,
+        `archive.reachability_error: log_iceberg_hot_only_archive_not_provided` and
+        `delivery.export: null`: there is no remote archive and no export. Its records are deleted
+        in the Admin database by the log maintenance run when their own expiry passes (records
+        without one, such as the admin audit log, are kept), when their tenant is deleted, and on
+        subject erasure. Completed tenant purges and subject erasures are re-verified in rotation by
+        that run; a platform caller of a hot-only deployment gets
+        `archive.hot_only_reverify_oldest_at`, when the least recently re-verified of them was last
+        visited (epoch milliseconds, the database clock), a value that keeps falling behind meaning
+        the rotation is not keeping up. It is null when the deployment is not hot-only, for a tenant
+        caller, when there is no completed purge or erasure, or when it cannot be read.
       responses:
         '200':
           $ref: '#/components/responses/AdminLoggingDetail'

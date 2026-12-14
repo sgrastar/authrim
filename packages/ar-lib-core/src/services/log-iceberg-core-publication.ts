@@ -29,7 +29,7 @@ import {
   type ResolvedTenantStore,
   type TenantDatabaseResolverEnv,
 } from './tenant-database-resolver';
-import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease } from './log-iceberg-lease';
+import { LOG_ICEBERG_DB_NOW, LogIcebergTableLease, logIcebergDbNow } from './log-iceberg-lease';
 import {
   runTenantBackupCoveredEffect,
   withTenantBackupMutationCoverage,
@@ -288,9 +288,7 @@ async function resolveSource(
   return ensureDatabaseAdapter(route.source, 'log-core-publication');
 }
 function dbNow(core: DatabaseAdapter): string {
-  return /postgres|hyperdrive/u.test(core.getType())
-    ? 'CAST(EXTRACT(EPOCH FROM clock_timestamp())*1000 AS BIGINT)'
-    : LOG_ICEBERG_DB_NOW;
+  return logIcebergDbNow(core);
 }
 function assertIdentity(row: CoreRow | AdminRow, input: CoreLogPublicationIdentity): void {
   if (
@@ -828,11 +826,9 @@ function createCoreLogPublicationImplementation(
         input.publicationId
       );
     else
-      await new SqlLogIcebergRecordStore(admin()).put(
-        input.tenantId,
-        input.record,
-        input.publicationId
-      );
+      await new SqlLogIcebergRecordStore(admin(), {
+        tenantPurgeFence: config.hotOnly === true,
+      }).put(input.tenantId, input.record, input.publicationId);
     if ((await loadAdmin(input.publicationId))?.state === 'aborted')
       throw new Error('log_core_publication_aborted');
     await core.execute(

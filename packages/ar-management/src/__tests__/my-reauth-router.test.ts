@@ -5,6 +5,7 @@ import type { Env } from '@authrim/ar-lib-core';
 const mocks = vi.hoisted(() => ({
   getPasskeysByUser: vi.fn(),
   findByCredentialId: vi.fn(),
+  getPasskey: vi.fn(),
   updateCounter: vi.fn(),
   recordPasskeyVerification: vi.fn(),
   storeChallengeRpc: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   class MockAdminPasskeyRepository {
     getPasskeysByUser = mocks.getPasskeysByUser;
     findByCredentialId = mocks.findByCredentialId;
+    getPasskey = mocks.getPasskey;
     updateCounter = mocks.updateCounter;
   }
   class MockAdminSessionRepository {
@@ -136,6 +138,7 @@ describe('myReauthRouter', () => {
     mocks.generateAuthenticationOptions.mockResolvedValue({ challenge: 'webauthn-challenge' });
     mocks.consumeChallengeRpc.mockResolvedValue(storedChallenge());
     mocks.findByCredentialId.mockResolvedValue(passkey());
+    mocks.getPasskey.mockResolvedValue(passkey());
     mocks.verifyAuthenticationResponse.mockResolvedValue({
       verified: true,
       authenticationInfo: { newCounter: 4 },
@@ -326,6 +329,14 @@ describe('myReauthRouter', () => {
       expect(mocks.updateCounter).not.toHaveBeenCalled();
       expect(mocks.recordPasskeyVerification).not.toHaveBeenCalled();
       expect(mocks.writeAdminAuditLog).not.toHaveBeenCalled();
+    });
+
+    it('does not mark the session when the passkey was removed after the signature check', async () => {
+      mocks.getPasskey.mockResolvedValue(null);
+      const response = await post('verify', verifyBody);
+      expect(response.status).toBe(401);
+      expect(mocks.updateCounter).not.toHaveBeenCalled();
+      expect(mocks.recordPasskeyVerification).not.toHaveBeenCalled();
     });
 
     it('asks for sign-in again when the session ended meanwhile', async () => {

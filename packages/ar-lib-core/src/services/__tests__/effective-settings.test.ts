@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveEffectiveSettings } from '../effective-settings';
+import {
+  resolveEffectiveSettings,
+  resolvePlatformSettingsWithSources,
+} from '../effective-settings';
 
 function kv(values: Record<string, string>): KVNamespace {
   return {
@@ -121,5 +124,46 @@ describe('resolveEffectiveSettings', () => {
     await expect(
       resolveEffectiveSettings(env, 'oauth', { tenantId: 'broken-tenant' })
     ).rejects.toThrow();
+  });
+
+  describe('the runtime cache a SETTINGS store may shorten', () => {
+    function store(policy: Record<string, unknown>) {
+      const values: Record<string, string> = {
+        'settings:platform:environment-banner': JSON.stringify({
+          'environment_banner.text': 'one',
+        }),
+      };
+      const binding = Object.assign(kv(values), policy);
+      return { env: { SETTINGS: binding }, values };
+    }
+    const read = async (env: { SETTINGS: KVNamespace }) =>
+      (await resolvePlatformSettingsWithSources(env, 'environment-banner')).values[
+        'environment_banner.text'
+      ];
+
+    it('reads a store that asks for no cache on every call', async () => {
+      const { env, values } = store({ runtimeCacheTtlMs: 0 });
+      expect(await read(env)).toBe('one');
+      values['settings:platform:environment-banner'] = JSON.stringify({
+        'environment_banner.text': 'two',
+      });
+      expect(await read(env)).toBe('two');
+    });
+
+    it('keeps the minute for a store that says nothing, asks for longer or asks nonsense', async () => {
+      for (const policy of [
+        {},
+        { runtimeCacheTtlMs: 600_000 },
+        { runtimeCacheTtlMs: -1 },
+        { runtimeCacheTtlMs: '0' },
+      ]) {
+        const { env, values } = store(policy);
+        expect(await read(env)).toBe('one');
+        values['settings:platform:environment-banner'] = JSON.stringify({
+          'environment_banner.text': 'two',
+        });
+        expect(await read(env)).toBe('one');
+      }
+    });
   });
 });

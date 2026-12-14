@@ -11,6 +11,21 @@ import { captureExecutionBuild, readExecutionBuildPins } from './setup-build.mjs
 import { validateServingCaBundle } from './package-serving.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
+import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
+import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
+import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
+import {
+  normalizeSetupSigningKeyStore,
+  SIGNING_KEY_STACK,
+  SIGNING_KEY_TEMPLATE,
+} from './setup-signing-key-store.mjs';
+import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import {
+  AURORA_ROLES_STACK,
+  AURORA_ROLES_TEMPLATE,
+  normalizeDatabaseEngineParameters,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
 
 export const EXECUTION_TEMPLATES = Object.freeze({
   bootstrap: 'saml-idp-bootstrap-roles.yaml',
@@ -20,6 +35,8 @@ export const EXECUTION_TEMPLATES = Object.freeze({
   browser: 'saml-browser-workload.yaml',
   workload: 'saml-idp-workload.yaml',
 });
+/** The mode with no restored backup: the first administrator enrols on the console host. */
+export const NEW_ENVIRONMENT_MODE = 'new-environment';
 export const EXECUTION_STAGES = Object.freeze([
   'bootstrap',
   'foundation',
@@ -65,11 +82,31 @@ const PARAMETERS = {
     'DatabaseInstanceClass',
     'AllocatedStorageGiB',
     'BackupRetentionDays',
+    'DatabaseEngine',
+    'AuroraMinCapacity',
+    'AuroraMaxCapacity',
   ],
   access: ['InputSecretName', 'SpSecretName'],
   database: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
+  [AURORA_ROLES_STACK]: [],
+  [SIGNING_KEY_STACK]: [],
 };
+
+/**
+ * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
+ * template only with the signing-key store.
+ */
+export function executionTemplates(config) {
+  const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+  const signingKeys = config.signingKeyStore !== undefined;
+  if (!aurora && !signingKeys) return EXECUTION_TEMPLATES;
+  return {
+    ...EXECUTION_TEMPLATES,
+    ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
+    ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
+  };
+}
 
 /** Configuration contains locations and public parameters only. Credentials stay in AWS profiles/secrets. */
 export function normalizeExecutionConfig(input) {
@@ -88,16 +125,44 @@ export function normalizeExecutionConfig(input) {
     'components',
     'ui',
     'authState',
+    'adminDatabase',
+    'adminApi',
+    'freshEnvironment',
+    'controlDatabase',
+    'adminAudit',
+    'signingKeyStore',
   ]);
   if (
     input.formatVersion !== 1 ||
     input.backend !== 'aws' ||
     !['primary', 'secondary'].includes(input.role) ||
-    !['browser-rehearsal', 'existing-issuer'].includes(input.mode)
+    !['browser-rehearsal', 'existing-issuer', NEW_ENVIRONMENT_MODE].includes(input.mode)
   )
     fail();
+  const fresh = input.mode === NEW_ENVIRONMENT_MODE;
   normalizeSetupUi(input.components, input.ui, input.mode);
   const authentication = normalizeSetupAuthState(input.authState);
+  const adminDatabase = normalizeSetupAdminDatabase(input.adminDatabase);
+  // A new environment only (refused by name otherwise); `{}` and `{ profile: 'read_only' }` agree.
+  const controlDatabase = normalizeSetupControlDatabase(input);
+  // `{}` only; a new environment with the Admin database (refused by name otherwise).
+  const adminAudit = normalizeSetupAdminAudit(input);
+  // `{}` only; a new environment (refused by name otherwise).
+  const signingKeyStore = normalizeSetupSigningKeyStore(input);
+  const adminApi = normalizeSetupAdminApi(input);
+  if (fresh) {
+    // A new environment exists for its console: the Admin API (hence the external console and
+    // the Admin database) is required. It restores nothing and serves no login, so it has no
+    // fixture, issuer, login UI or DynamoDB state.
+    if (
+      adminApi === undefined ||
+      input.fixture !== undefined ||
+      input.issuer !== undefined ||
+      input.ui?.login?.mode !== 'disabled' ||
+      authentication.backend !== 'postgresql'
+    )
+      fail();
+  } else if (input.freshEnvironment !== undefined) fail();
   const dynamoPrefix = input.stacks?.foundation?.parameters?.DynamoDbGatewayPrefixListId;
   if (authentication.backend === 'dynamodb') text(dynamoPrefix, /^pl-[a-f0-9]{8,17}$/u);
   else if (dynamoPrefix !== undefined) fail();
@@ -116,7 +181,33 @@ export function normalizeExecutionConfig(input) {
     );
     if (name === 'operator' && !identity.principalArn.includes(':role/')) fail();
   }
-  keys(input.stacks, ['bootstrap', 'foundation', 'access', 'database', 'workload']);
+  keys(input.stacks, [
+    'bootstrap',
+    'foundation',
+    'access',
+    'database',
+    'workload',
+    AURORA_ROLES_STACK,
+    SIGNING_KEY_STACK,
+  ]);
+  const aurora =
+    normalizeDatabaseEngineParameters(input.stacks.foundation?.parameters ?? {}, fail) ===
+    'aurora-postgresql';
+  // The Aurora roles stack exists exactly when the foundation is Aurora.
+  if (!aurora && input.stacks[AURORA_ROLES_STACK] !== undefined) fail();
+  // The signing-key stack exists exactly when the signing-key store is selected.
+  if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_STACK] !== undefined)) fail();
+  // A reused stack is checked against its recorded parameters only, so it could not be told to
+  // add the KMS endpoint or the job's KMS permission: with the store, these stacks are created.
+  if (
+    signingKeyStore !== undefined &&
+    ['bootstrap', 'foundation', 'database'].some(
+      (name) => input.stacks[name]?.disposition !== 'create'
+    )
+  )
+    fail();
+  // A new environment has no browser access stack (nothing to sign in to).
+  if (fresh && input.stacks.access !== undefined) fail();
   const names = [];
   for (const name of [
     'bootstrap',
@@ -124,6 +215,8 @@ export function normalizeExecutionConfig(input) {
     'database',
     'workload',
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
+    ...(aurora ? [AURORA_ROLES_STACK] : []),
+    ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
   ]) {
     const stack = input.stacks[name];
     keys(stack, ['name', 'disposition', 'stackId', 'templateSha256', 'parameters']);
@@ -165,14 +258,42 @@ export function normalizeExecutionConfig(input) {
   keys(input.assets, ['prefix', 'caBundlePath']);
   text(input.assets.prefix, /^[A-Za-z0-9!_.()-]+(?:\/[A-Za-z0-9!_.()-]+)*\/$/u);
   text(input.assets.caBundlePath, /^\/.+/u);
-  keys(input.fixture, ['directory', 'generate', 'descriptorSha256']);
-  text(input.fixture.directory, /^\/.+/u);
-  if (typeof input.fixture.generate !== 'boolean') fail();
-  if (input.fixture.generate) {
-    if (input.mode !== 'browser-rehearsal' || input.fixture.descriptorSha256 !== undefined) fail();
-  } else text(input.fixture.descriptorSha256, HASH);
+  if (!fresh) {
+    keys(input.fixture, ['directory', 'generate', 'descriptorSha256']);
+    text(input.fixture.directory, /^\/.+/u);
+    if (typeof input.fixture.generate !== 'boolean') fail();
+    if (input.fixture.generate) {
+      if (input.mode !== 'browser-rehearsal' || input.fixture.descriptorSha256 !== undefined)
+        fail();
+    } else text(input.fixture.descriptorSha256, HASH);
+  }
   text(input.databasePrefix, /^authrim_dr_[a-z0-9_]{1,30}$/u);
-  if (input.mode === 'browser-rehearsal') {
+  if (fresh) {
+    const environment = input.freshEnvironment;
+    keys(environment, [
+      'environmentName',
+      'certificateArn',
+      'inputSecretArn',
+      'inputSecretVersionId',
+    ]);
+    // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
+    text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
+    // Regional (API Gateway) certificate for the console host, in this account and Region.
+    text(
+      environment.certificateArn,
+      new RegExp(`^arn:aws:acm:${input.target.region}:${account}:certificate/[a-f0-9-]+$`, 'u')
+    );
+    text(
+      environment.inputSecretArn,
+      new RegExp(
+        `^arn:aws:secretsmanager:${input.target.region}:${account}:secret:[A-Za-z0-9/_+=.@!-]+$`,
+        'u'
+      )
+    );
+    text(environment.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
+    // The console host is the environment's only public host; it is a valid issuer-style host.
+    text(new URL(adminApi.origin).hostname, /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$/u);
+  } else if (input.mode === 'browser-rehearsal') {
     if (input.databasePrefix !== 'authrim_dr_browser' || input.issuer !== undefined) fail();
   } else {
     keys(input.issuer, ['host', 'certificateArn', 'inputSecretArn', 'inputSecretVersionId']);
@@ -189,8 +310,19 @@ export function normalizeExecutionConfig(input) {
       )
     );
     text(input.issuer.inputSecretVersionId, /^[A-Za-z0-9-]{32,64}$/u);
+    // The issuer host is known now; a browser rehearsal's endpoint is checked once it exists.
+    executionAdminApi(input, `https://${input.issuer.host}`);
   }
-  return JSON.parse(canonicalSetupJson(input));
+  // Normalised so that the default profile and an explicit one give the same plan.
+  return JSON.parse(
+    canonicalSetupJson({
+      ...input,
+      ...(adminDatabase === undefined ? {} : { adminDatabase }),
+      ...(controlDatabase === undefined ? {} : { controlDatabase }),
+      ...(adminAudit === undefined ? {} : { adminAudit }),
+      ...(signingKeyStore === undefined ? {} : { signingKeyStore }),
+    })
+  );
 }
 
 /** Build inputs are pinned before any AWS write, including shared handlers and migration SQL. */
@@ -241,6 +373,7 @@ export async function executionSourceDigest(root) {
     'migrations/core/postgresql',
     'migrations/pii/postgresql',
     'migrations/admin/postgresql',
+    'migrations/control/postgresql',
   ])
     await visit(directory);
   for (const file of (await readdir(root)).filter(
@@ -255,7 +388,7 @@ export async function executionSourceDigest(root) {
 export async function createExecutionPlan(config, root, { rebuild = true } = {}) {
   config = normalizeExecutionConfig(config);
   const templates = {};
-  for (const [id, filename] of Object.entries(EXECUTION_TEMPLATES)) {
+  for (const [id, filename] of Object.entries(executionTemplates(config))) {
     const bytes = await readSetupFile(join(root, 'packages/ar-runtime-aws/deploy', filename), {
       maxBytes: 51_200,
     });

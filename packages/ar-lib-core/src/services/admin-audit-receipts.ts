@@ -2,7 +2,8 @@ import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 
 /** Business completion evidence has a lifetime separate from the display log.
- * The keyed digest binds the full event without copying its metadata/body. */
+ * The keyed digest binds the full event without copying its metadata/body.
+ * `created_at` is cast because PostgreSQL types a bare `INSERT ... SELECT ?` as text. */
 export function adminAuditReceiptStatement(
   record: LogArchiveRecord,
   tenantId: string,
@@ -15,7 +16,7 @@ export function adminAuditReceiptStatement(
   )
     throw new Error('admin_audit_receipt_invalid');
   return {
-    sql: `INSERT INTO admin_audit_log(id,tenant_id,event_kind,action,result,receipt_hmac,created_at) SELECT ?,?,'receipt','audit.receipt','recorded',?,? WHERE ${guard ? `(${guard.where})` : '1=1'} ON CONFLICT(id) DO UPDATE SET receipt_hmac=CASE WHEN admin_audit_log.event_kind='receipt' AND admin_audit_log.tenant_id=excluded.tenant_id AND admin_audit_log.receipt_hmac=excluded.receipt_hmac AND admin_audit_log.created_at=excluded.created_at THEN admin_audit_log.receipt_hmac ELSE 'conflict' END`,
+    sql: `INSERT INTO admin_audit_log(id,tenant_id,event_kind,action,result,receipt_hmac,created_at) SELECT ?,?,'receipt','audit.receipt','recorded',?,CAST(? AS BIGINT) WHERE ${guard ? `(${guard.where})` : '1=1'} ON CONFLICT(id) DO UPDATE SET receipt_hmac=CASE WHEN admin_audit_log.event_kind='receipt' AND admin_audit_log.tenant_id=excluded.tenant_id AND admin_audit_log.receipt_hmac=excluded.receipt_hmac AND admin_audit_log.created_at=excluded.created_at THEN admin_audit_log.receipt_hmac ELSE 'conflict' END`,
     params: [
       record.event_id,
       tenantId,

@@ -18,7 +18,7 @@ const sha = (value) => setupDigest(canonicalSetupJson(value));
 const pairs = (values, key, value) =>
   Object.entries(values).map(([k, v]) => ({ [key]: k, [value]: v }));
 
-async function fixture(t, { withUi = false } = {}) {
+async function fixture(t, { withUi = false, admin, adminConsole, cloudAdminApi, aurora } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'authrim-plan-adoption-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const previousStatePath = join(root, 'previous-state.json');
@@ -48,17 +48,43 @@ async function fixture(t, { withUi = false } = {}) {
     fixture: { directory: fixtureDir, generate: true },
     databasePrefix: 'authrim_dr_browser',
   };
+  if (admin) config.adminDatabase = admin;
+  if (aurora) {
+    config.stacks.foundation.parameters = {
+      DatabaseEngine: 'aurora-postgresql',
+      AuroraMinCapacity: '0.5',
+      AuroraMaxCapacity: '2',
+    };
+    config.stacks.auroraRoles = { name: 'example-auroraRoles', disposition: 'create' };
+  }
   if (withUi) {
     // A plan that selects the destination UI: the upload writes it into the cloud fixture too.
     config.components = { loginUi: false, adminUi: false };
     config.ui = { login: { mode: 'disabled' }, admin: { mode: 'disabled' } };
+  }
+  if (adminConsole) {
+    // The external console, with the Admin API switch when adminConsole is 'api'.
+    config.components = { loginUi: false, adminUi: false };
+    config.ui = {
+      login: { mode: 'disabled' },
+      admin: { mode: 'external', baseUrl: 'https://console.example.test' },
+    };
+    if (adminConsole === 'api') config.adminApi = { enabled: true };
   }
   config.stacks.bootstrap.parameters = {
     OperatorPrincipalArn: config.identities.bootstrap.principalArn,
     OperatorPrincipalMode: 'iam-user',
   };
   const templates = Object.fromEntries(
-    ['bootstrap', 'foundation', 'access', 'database', 'browser', 'workload'].map((kind) => [
+    [
+      'bootstrap',
+      'foundation',
+      'access',
+      'database',
+      'browser',
+      'workload',
+      ...(aurora ? ['auroraRoles'] : []),
+    ].map((kind) => [
       kind,
       { file: `${kind}.yaml`, sha256: setupDigest(`template-${kind}`), bytes: 20 },
     ])
@@ -99,14 +125,23 @@ async function fixture(t, { withUi = false } = {}) {
         PrivateSubnetIds: 'subnet-a,subnet-b',
         BootstrapSecurityGroupId: 'sg-example',
         JobPermissionsBoundaryArn: `arn:aws:iam::${account}:policy/job-boundary`,
+        ...(admin
+          ? { AdminDatabase: 'enabled', AdminDatabaseProfile: admin.profile ?? 'read_only' }
+          : {}),
       },
     },
   };
+  if (aurora)
+    stages['bootstrap-aurora'] = {
+      outputs: { FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/example-auroraRoles` },
+      parameters: { FoundationStackName: 'example-foundation', FoundationCfnServiceRoleName: 'x' },
+    };
   stages['access-bind'] = structuredClone(stages.access);
   stages['access-bind'].outputs.BoundApiId = 'abcdefghij';
   const stackMap = new Map();
   for (const [stage, kind, template, role] of [
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
+    ...(aurora ? [['bootstrap-aurora', 'auroraRoles', 'auroraRoles', undefined]] : []),
     ['foundation', 'foundation', 'foundation', iam('foundation-cfn')],
     ['access-bind', 'access', 'access', undefined],
     ['endpoint', 'workload', 'browser', iam('browser-cfn')],
@@ -181,9 +216,10 @@ async function fixture(t, { withUi = false } = {}) {
     ...descriptor,
     backup: { ...descriptor.backup, parts: [uploads.part0] },
     supplement: uploads.supplement,
-    ...(withUi
+    ...(withUi || adminConsole
       ? { destinationUi: normalizeSetupUi(config.components, config.ui, config.mode) }
       : {}),
+    ...(cloudAdminApi ? { adminApi: cloudAdminApi } : {}),
   };
   const cloudBytes = `${canonicalSetupJson(cloud)}\n`;
   await writeFile(`${previousStatePath}.assets/cloud-fixture.json`, cloudBytes, { mode: 0o600 });
@@ -227,6 +263,10 @@ async function fixture(t, { withUi = false } = {}) {
     AUTHRIM_AWS_FIXTURE_SHA256: uploads.fixture.sha256,
     NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
     AUTHRIM_AWS_BROWSER_SP_SECRET_ARN: 'sp-secret',
+    ...(admin ? { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' } : {}),
+    ...(admin?.profile && admin.profile !== 'read_only'
+      ? { AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: admin.profile }
+      : {}),
   };
   const expected = {
     initializationId: uuid,
@@ -463,6 +503,29 @@ test('explicit adoption preserves old evidence and resumes initialize without re
   assert.deepEqual(await readFile(f.options.previousStatePath), before);
 });
 
+test('adoption of an Aurora plan reconciles the Aurora roles stack like the other stacks', async (t) => {
+  const f = await fixture(t, { aurora: true });
+  assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+  assert.ok(
+    f.calls.some(
+      (c) => c.action === 'describe-stacks' && c.input.StackName.includes('/example-auroraRoles/')
+    )
+  );
+  // A drifted Aurora roles stack is refused, as any other stack is.
+  const drifted = await fixture(t, { aurora: true });
+  drifted.stackMap.get(drifted.state.stages['bootstrap-aurora'].stackId).StackStatus =
+    'UPDATE_ROLLBACK_COMPLETE';
+  await assert.rejects(adoptExecutionPlan(drifted.options, drifted.dependencies), /stack_changed/u);
+  // Its record is required for an Aurora plan.
+  const missing = await fixture(t, { aurora: true });
+  delete missing.state.stages['bootstrap-aurora'];
+  await missing.save();
+  await assert.rejects(
+    adoptExecutionPlan(missing.options, missing.dependencies),
+    /state_unsupported/u
+  );
+});
+
 test('adoption accepts the destination UI the upload wrote into the cloud fixture', async (t) => {
   const f = await fixture(t, { withUi: true });
   const result = await adoptExecutionPlan(f.options, f.dependencies);
@@ -471,6 +534,41 @@ test('adoption accepts the destination UI the upload wrote into the cloud fixtur
     await readFile(`${f.options.previousStatePath}.assets/cloud-fixture.json`, 'utf8')
   );
   assert.deepEqual(Object.keys(cloud.destinationUi ?? {}).sort(), ['components', 'ui']);
+});
+
+for (const profile of ['read_only', 'read_write', 'setup'])
+  test(`adoption accepts a plan with the ${profile} Admin database and refuses a mismatch`, async (t) => {
+    const f = await fixture(t, { admin: { profile } });
+    assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+    const other = await fixture(t, { admin: { profile } });
+    delete other.functionConfig.Environment.Variables.AUTHRIM_AWS_ADMIN_DATABASE;
+    await assert.rejects(adoptExecutionPlan(other.options, other.dependencies), /job_changed/u);
+    const flipped = await fixture(t, { admin: { profile } });
+    flipped.functionConfig.Environment.Variables.AUTHRIM_AWS_ADMIN_DATABASE_PROFILE =
+      profile === 'read_only' ? 'setup' : 'read_only';
+    await assert.rejects(adoptExecutionPlan(flipped.options, flipped.dependencies));
+  });
+
+test('adoption accepts the Admin API the upload derived and refuses a mismatch', async (t) => {
+  const derived = { profile: 'm0', mode: 'read_only', origin: 'https://console.example.test' };
+  const admin = { profile: 'read_only' };
+  const f = await fixture(t, { admin, adminConsole: 'api', cloudAdminApi: derived });
+  assert.equal((await adoptExecutionPlan(f.options, f.dependencies)).status, 'adopted');
+  // The console alone, as before: no adminApi in the cloud fixture.
+  const console = await fixture(t, { admin, adminConsole: 'console' });
+  assert.equal((await adoptExecutionPlan(console.options, console.dependencies)).status, 'adopted');
+  for (const [adminConsole, cloudAdminApi] of [
+    ['api', undefined],
+    ['console', derived],
+    ['api', { ...derived, origin: 'https://other.example.test' }],
+    ['api', { ...derived, mode: 'read_write' }],
+  ]) {
+    const changed = await fixture(t, { admin, adminConsole, cloudAdminApi });
+    await assert.rejects(
+      adoptExecutionPlan(changed.options, changed.dependencies),
+      /adoption_fixture_changed/u
+    );
+  }
 });
 
 test('adoption rejects changed deployment inputs and unreviewed digests before AWS calls', async (t) => {

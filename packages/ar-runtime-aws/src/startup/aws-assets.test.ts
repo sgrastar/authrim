@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
 import { expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { loadAwsSamlDeployment, type AwsAssetReader } from './aws-assets';
 import {
@@ -594,6 +595,36 @@ it('passes adminApi with its secrets to the tenant load, and nothing else of the
   await loaded.close();
 });
 
+it('accepts the adminApi the setup tooling derives from its Admin API switch', async () => {
+  const setup = (await import(
+    new URL('../../scripts/setup-admin-api.mjs', import.meta.url).href
+  )) as { executionAdminApi: (config: object, issuerOrigin: string) => unknown };
+  const fromSetup = setup.executionAdminApi(
+    {
+      mode: 'existing-issuer',
+      components: { loginUi: false, adminUi: false },
+      ui: { login: { mode: 'disabled' }, admin: { mode: 'external', baseUrl: adminApi.origin } },
+      adminDatabase: { profile: 'read_only' },
+      adminApi: { enabled: true },
+    },
+    'https://tenant-a.example.test'
+  ) as AwsSamlDeploymentManifest['adminApi'];
+  expect(fromSetup).toEqual(adminApi);
+  expect(
+    parseAwsSamlDeploymentManifest(JSON.stringify({ ...manifest(), adminApi: fromSetup })).adminApi
+  ).toEqual(adminApi);
+  const value = fixture(undefined, undefined, undefined, fromSetup);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets }),
+  });
+  const loadTenant = adminLoader();
+  const loaded = await loadAwsSamlDeployment({ ...value, loadTenant });
+  expect(loadTenant.mock.calls[0][0].adminApi?.config).toEqual(adminApi);
+  await loaded.close();
+});
+
 it('loads with the full tenant readiness unless the serving entry asks otherwise', async () => {
   for (const startupReadiness of [undefined, 'full'] as const) {
     const value = fixture(undefined, undefined, undefined, adminApi);
@@ -700,4 +731,93 @@ it('accepts an optional base64url cursor secret and rejects a short or malformed
         TENANT
       )
     ).toThrow('aws_deployment_config_invalid');
+});
+
+it.each([['controlDatabaseUrl'], ['controlDatabaseOwnerUrl']])(
+  'refuses %s on a restored tenant (the Control database is for fresh environments only)',
+  async (field) => {
+    const value = fixture(undefined, undefined, undefined, adminApi);
+    value.getSecret.mockResolvedValue({
+      arn: value.location.secretArn,
+      versionId: value.location.secretVersionId,
+      value: JSON.stringify({
+        ...secret,
+        ...adminSecrets,
+        [field]: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+      }),
+    });
+    const loadTenant = adminLoader();
+    await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+      'aws_deployment_load_failed'
+    );
+    expect(loadTenant).not.toHaveBeenCalled();
+  }
+);
+
+it('accepts the Control URLs in the shared secret parser only over verified TLS', () => {
+  const control = {
+    controlDatabaseUrl: 'postgres://c_runtime:p@db.example.test/c?sslmode=verify-full',
+    controlDatabaseOwnerUrl: 'postgres://c:p@db.example.test/c?sslmode=verify-full',
+  };
+  expect(parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, ...control }), TENANT)).toEqual({
+    ...secret,
+    ...control,
+  });
+  for (const field of Object.keys(control))
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(
+        JSON.stringify({ ...secret, [field]: 'postgres://c:p@db.example.test/c' }),
+        TENANT
+      )
+    ).toThrow('aws_deployment_config_invalid');
+});
+
+it('accepts the admin audit log store in the shared secret parser only as the log store accepts it', () => {
+  const adminAuditLogStore = generateAwsAdminAuditLogStore();
+  expect(
+    parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, adminAuditLogStore }), TENANT)
+  ).toEqual({ ...secret, adminAuditLogStore });
+  for (const bad of [
+    { ...adminAuditLogStore, keyVersion: '2' },
+    { ...adminAuditLogStore, extra: 'x' },
+    'store',
+  ])
+    expect(() =>
+      parseAwsSamlDeploymentSecrets(JSON.stringify({ ...secret, adminAuditLogStore: bad }), TENANT)
+    ).toThrow(/^aws_(?:deployment_config|admin_audit_log_store)_invalid$/u);
+});
+
+it.each([
+  ['the admin audit log store', { adminAuditLogStore: generateAwsAdminAuditLogStore() }, adminApi],
+  [
+    'a writing Admin API',
+    {},
+    { profile: 'm1_settings', mode: 'read_write', origin: adminApi.origin },
+  ],
+])('refuses %s on a restored tenant (fresh environments only)', async (_name, extra, api) => {
+  const value = fixture(undefined, undefined, undefined, api as typeof adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets, ...extra }),
+  });
+  const loadTenant = adminLoader();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
+});
+
+it('refuses an ingress verify secret on a restored tenant (it has no CloudFront admin ingress)', async () => {
+  const value = fixture(undefined, undefined, undefined, adminApi);
+  value.getSecret.mockResolvedValue({
+    arn: value.location.secretArn,
+    versionId: value.location.secretVersionId,
+    value: JSON.stringify({ ...secret, ...adminSecrets, adminIngressVerifySecret: 'V'.repeat(43) }),
+  });
+  const loadTenant = adminLoader();
+  await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+    'aws_deployment_load_failed'
+  );
+  expect(loadTenant).not.toHaveBeenCalled();
 });

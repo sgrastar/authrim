@@ -58,6 +58,7 @@ function adminTenant(adminReady: () => Promise<void> = async () => undefined) {
     assertReady: vi.fn(adminReady),
     rateLimit: { check: vi.fn() },
     env: vi.fn(() => ({}) as Env),
+    isSetupClosed: vi.fn(async () => true),
     close: vi.fn(async () => undefined),
   };
   return { ...tenant(), admin };

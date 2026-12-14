@@ -1,0 +1,147 @@
+// Every route the real Admin API app registers, against the AWS profiles: deny by default. Under
+// `m1_settings` the only change a request can reach is saving the platform environment banner;
+// under `m0` none but signing out. A route added to the app later is refused unless a profile
+// names it, and this sweep lists it if one does by accident.
+import { describe, expect, it } from 'vitest';
+import { app } from '../index';
+import { AWS_ADMIN_API_PROFILES, isAwsAdminApiRoute } from '../aws-admin-api';
+
+const WRITES = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
+const READS = new Set(['GET', 'HEAD']);
+
+/** A registered path with each parameter (`:name`, `:name{re}`) and wildcard filled in. */
+function concrete(path: string): string {
+  return path
+    .replace(/:([A-Za-z0-9_]+)(\{[^}]*\})?\??/gu, (_all, name: string) =>
+      name === 'category' ? 'environment-banner' : `${name}-1`
+    )
+    .replace(/\*/gu, 'any');
+}
+
+function registered(methods: ReadonlySet<string>) {
+  return [
+    ...new Set(
+      app.routes
+        .filter((route) => methods.has(route.method))
+        .map((route) => `${route.method} ${concrete(route.path)}`)
+    ),
+  ].sort();
+}
+
+function reachable(entries: readonly string[], profile: keyof typeof AWS_ADMIN_API_PROFILES) {
+  return entries.filter((entry) => {
+    const space = entry.indexOf(' ');
+    return isAwsAdminApiRoute(entry.slice(0, space), entry.slice(space + 1), profile);
+  });
+}
+
+describe('the AWS Admin API profiles against every registered route', () => {
+  const writes = registered(WRITES);
+
+  it('sweeps the whole app', () => {
+    expect(writes.length).toBeGreaterThan(300);
+    expect(writes).toContain('PATCH /api/admin/platform/settings/environment-banner');
+  });
+
+  it('reaches no write under m0 but signing out', () => {
+    expect(reachable(writes, 'm0')).toEqual(['POST /api/admin/logout']);
+  });
+
+  it('reaches no write under m1_settings but signing out and saving the environment banner', () => {
+    expect(reachable(writes, 'm1_settings')).toEqual([
+      'PATCH /api/admin/platform/settings/environment-banner',
+      'POST /api/admin/logout',
+    ]);
+  });
+
+  it('reaches the reads of m0 under m1_settings, plus the admin audit list (not its detail)', () => {
+    const reads = registered(READS);
+    expect(reachable(reads, 'm1_settings')).toEqual(
+      [...reachable(reads, 'm0'), 'GET /api/admin/admin-audit-log'].sort()
+    );
+    expect(reads).toContain('GET /api/admin/admin-audit-log/id-1');
+    expect(reachable(reads, 'm1_settings')).not.toContain('GET /api/admin/admin-audit-log/id-1');
+  });
+
+  // The whole reachable surface of `m2_admin`, pinned: a route that joins it later shows up here.
+  it('reaches exactly these writes under m2_admin', () => {
+    expect(reachable(writes, 'm2_admin')).toMatchInlineSnapshot(`
+      [
+        "DELETE /api/admin/admin-groups/id-1",
+        "DELETE /api/admin/admin-groups/id-1/members/adminUserId-1",
+        "DELETE /api/admin/admin-groups/id-1/role-grants/grantId-1",
+        "DELETE /api/admin/admin-roles/id-1",
+        "DELETE /api/admin/admin-roles/id-1/assignments/assignmentId-1",
+        "DELETE /api/admin/admins/id-1",
+        "DELETE /api/admin/admins/id-1/role-assignments/assignmentId-1",
+        "DELETE /api/admin/admins/id-1/roles/roleId-1",
+        "DELETE /api/admin/ip-allowlist/id-1",
+        "DELETE /api/admin/me/onboarding/item_id-1",
+        "DELETE /api/admin/me/passkeys/id-1",
+        "DELETE /api/admin/me/second-factors/id-1",
+        "PATCH /api/admin/admin-groups/id-1",
+        "PATCH /api/admin/admin-groups/id-1/role-grants/grantId-1",
+        "PATCH /api/admin/admin-roles/id-1",
+        "PATCH /api/admin/admin-roles/id-1/assignments/assignmentId-1",
+        "PATCH /api/admin/admins/id-1",
+        "PATCH /api/admin/ip-allowlist/id-1",
+        "PATCH /api/admin/me/passkeys/id-1",
+        "PATCH /api/admin/platform/settings/environment-banner",
+        "POST /api/admin/admin-groups",
+        "POST /api/admin/admin-groups/id-1/role-grants",
+        "POST /api/admin/admin-roles",
+        "POST /api/admin/admin-roles/id-1/assignments",
+        "POST /api/admin/admins/id-1/activate",
+        "POST /api/admin/admins/id-1/roles",
+        "POST /api/admin/admins/id-1/suspend",
+        "POST /api/admin/admins/id-1/unlock",
+        "POST /api/admin/ip-allowlist",
+        "POST /api/admin/ip-allowlist/check",
+        "POST /api/admin/ip-allowlist/id-1/disable",
+        "POST /api/admin/ip-allowlist/id-1/enable",
+        "POST /api/admin/logout",
+        "POST /api/admin/me/passkeys/complete",
+        "POST /api/admin/me/passkeys/options",
+        "POST /api/admin/me/reauth/passkey/options",
+        "POST /api/admin/me/reauth/passkey/verify",
+        "POST /api/admin/me/reauth/second-factor/options",
+        "POST /api/admin/me/reauth/second-factor/verify",
+        "POST /api/admin/me/second-factors/webauthn/options",
+        "POST /api/admin/me/second-factors/webauthn/verify",
+        "POST /api/admin/me/step-up/receipts",
+        "POST /api/admin/notices/id-1/dismiss",
+        "POST /api/admin/notices/id-1/resolve",
+        "PUT /api/admin/admin-groups/id-1/members/adminUserId-1",
+        "PUT /api/admin/me/onboarding/item_id-1",
+      ]
+    `);
+  });
+
+  it('reaches exactly these reads under m2_admin beyond those of m1_settings', () => {
+    const reads = registered(READS);
+    const before = new Set(reachable(reads, 'm1_settings'));
+    expect(reachable(reads, 'm2_admin').filter((entry) => !before.has(entry)))
+      .toMatchInlineSnapshot(`
+        [
+          "GET /api/admin/admin-groups",
+          "GET /api/admin/admin-groups/id-1",
+          "GET /api/admin/admin-groups/id-1/members",
+          "GET /api/admin/admin-groups/id-1/role-grants",
+          "GET /api/admin/admin-roles",
+          "GET /api/admin/admin-roles/id-1",
+          "GET /api/admin/admin-roles/id-1/assignments",
+          "GET /api/admin/admin-roles/id-1/effective-permissions",
+          "GET /api/admin/admin-roles/permissions/list",
+          "GET /api/admin/admins/id-1",
+          "GET /api/admin/ip-allowlist",
+          "GET /api/admin/ip-allowlist/id-1",
+          "GET /api/admin/me/onboarding",
+          "GET /api/admin/me/passkeys",
+          "GET /api/admin/me/second-factors",
+          "GET /api/admin/me/step-up/requirements",
+          "GET /api/admin/notices/id-1",
+        ]
+      `);
+    expect(reachable(reads, 'm2_admin')).toEqual(expect.arrayContaining([...before]));
+  });
+});

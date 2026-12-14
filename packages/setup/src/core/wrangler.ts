@@ -3051,6 +3051,10 @@ export function parseGeneratedLogArchiveVars(
   const result = { ...scopes.root, ...scopes.environment };
   if (result.AUTHRIM_LOG_ARCHIVE_LOCAL_STAGING_ONLY !== undefined)
     throw new Error('local_log_archive_cannot_be_deployed');
+  // Only the AWS runtime composes the hot-only log store (from its deployment secret); no Cloudflare
+  // deployment runs it, so a generated Cloudflare config that carries it fails closed.
+  if (result.AUTHRIM_LOG_ARCHIVE_HOT_ONLY !== undefined)
+    throw new Error('hot_only_log_archive_cannot_be_deployed_to_cloudflare');
   return result;
 }
 

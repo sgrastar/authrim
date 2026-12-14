@@ -40,6 +40,7 @@ const { repoMocks, mockAdminAdapter } = vi.hoisted(() => ({
   mockAdminAdapter: {
     queryOne: vi.fn(),
     query: vi.fn(),
+    getType: vi.fn(() => 'd1'),
   },
 }));
 

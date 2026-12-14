@@ -27,7 +27,10 @@ const mocks = vi.hoisted(() => {
   };
 });
 
-vi.mock('../admin-shared', () => ({ writeAdminAuditLog: mocks.writeAdminAuditLog }));
+vi.mock('../admin-shared', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../admin-shared')>()),
+  writeAdminAuditLog: mocks.writeAdminAuditLog,
+}));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -170,11 +173,16 @@ const PLATFORM = admin({
 });
 
 function call(method: string, path: string, body?: unknown) {
-  return adminNoticesRouter.request(path, {
-    method,
-    headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
+  return adminNoticesRouter.request(
+    path,
+    {
+      method,
+      headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    },
+    // The audited mutation reads its co-commit switch from the environment.
+    {}
+  );
 }
 
 interface NoticeBody {

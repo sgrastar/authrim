@@ -6,6 +6,12 @@ import { join } from 'node:path';
 import { createSetupConfiguration } from './setup-config.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { executionAuthState, normalizeSetupAuthState } from './setup-auth-state.mjs';
+import {
+  adminDatabaseEnvironment,
+  adminDatabaseStackParameters,
+  normalizeSetupAdminDatabase,
+} from './setup-admin-database.mjs';
+import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import { runExecutionCommand } from './setup-execute.mjs';
 import { normalizeExecutionConfig } from './setup-execution-plan.mjs';
 
@@ -165,4 +171,198 @@ test('configure command creates a private public-config file once and cannot ove
   const before = await readFile(out, 'utf8');
   await assert.rejects(runExecutionCommand(['configure', '--input', source, '--out', out]));
   assert.equal(await readFile(out, 'utf8'), before);
+});
+
+test('Admin database selection is optional, defaults to read_only and leaves absent plans unchanged', () => {
+  const absent = createSetupConfiguration(input(), '/tmp/config.json');
+  assert.equal(Object.hasOwn(absent, 'adminDatabase'), false);
+  assert.deepEqual(
+    absent,
+    createSetupConfiguration({ ...input(), adminDatabase: undefined }, '/tmp/config.json')
+  );
+  assert.deepEqual(normalizeExecutionConfig(absent), absent);
+  assert.deepEqual(absent.stacks.database, { name: 'new-test-db', disposition: 'create' });
+  for (const [adminDatabase, profile] of [
+    [{}, 'read_only'],
+    [{ profile: 'read_only' }, 'read_only'],
+    [{ profile: 'read_write' }, 'read_write'],
+    [{ profile: 'setup' }, 'setup'],
+  ]) {
+    const config = createSetupConfiguration({ ...input(), adminDatabase }, '/tmp/config.json');
+    assert.deepEqual(config.adminDatabase, { profile });
+    assert.deepEqual(normalizeExecutionConfig(config), config);
+    // Nothing else changes: the stacks and their parameters are those of the absent plan.
+    assert.deepEqual(
+      { ...config, adminDatabase: undefined },
+      { ...absent, adminDatabase: undefined }
+    );
+    assert.deepEqual(adminDatabaseStackParameters(config), {
+      AdminDatabase: 'enabled',
+      AdminDatabaseProfile: profile,
+    });
+    assert.deepEqual(
+      adminDatabaseEnvironment(config),
+      profile === 'read_only'
+        ? { AUTHRIM_AWS_ADMIN_DATABASE: 'enabled' }
+        : {
+            AUTHRIM_AWS_ADMIN_DATABASE: 'enabled',
+            AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: profile,
+          }
+    );
+  }
+  assert.deepEqual(adminDatabaseStackParameters(absent), {});
+  assert.deepEqual(adminDatabaseEnvironment(absent), {});
+});
+
+test('Admin database selection refuses unknown keys and values by name', () => {
+  for (const adminDatabase of [
+    null,
+    true,
+    'read_only',
+    [],
+    { profile: 'admin' },
+    { profile: undefined },
+    { profile: null },
+    { profile: 'READ_ONLY' },
+    { profile: 'SETUP' },
+    { profile: 'read_only', extra: 1 },
+    { enabled: true },
+  ]) {
+    assert.throws(
+      () => createSetupConfiguration({ ...input(), adminDatabase }, '/tmp/config.json'),
+      { code: 'aws_setup_admin_database_invalid' }
+    );
+    assert.throws(() => normalizeSetupAdminDatabase(adminDatabase), {
+      code: 'aws_setup_admin_database_invalid',
+    });
+  }
+  const config = createSetupConfiguration(input(), '/tmp/config.json');
+  assert.throws(() => normalizeExecutionConfig({ ...config, adminDatabase: { profile: 'x' } }), {
+    code: 'aws_setup_admin_database_invalid',
+  });
+});
+
+const externalAdmin = { mode: 'external', baseUrl: 'https://console.example.test' };
+const adminApiInput = (overrides = {}) => ({
+  ...input(),
+  ui: { login: { mode: 'disabled' }, admin: externalAdmin },
+  adminDatabase: {},
+  adminApi: { enabled: true },
+  ...overrides,
+});
+const existingIssuer = (host, overrides = {}) =>
+  adminApiInput({
+    mode: 'existing-issuer',
+    fixture: { directory: '/tmp/fixture', descriptorSha256: 'a'.repeat(64) },
+    issuer: {
+      host,
+      certificateArn: 'arn:aws:acm:ap-northeast-1:123456789012:certificate/abc-123',
+      inputSecretArn: 'arn:aws:secretsmanager:ap-northeast-1:123456789012:secret:input-abcdef',
+      inputSecretVersionId: 'b'.repeat(32),
+    },
+    ...overrides,
+  });
+
+test('Admin API switch is optional and an external admin console alone changes nothing', () => {
+  const absent = createSetupConfiguration(input(), '/tmp/config.json');
+  assert.equal(Object.hasOwn(absent, 'adminApi'), false);
+  assert.equal(normalizeSetupAdminApi(absent), undefined);
+  assert.equal(executionAdminApi(absent, 'https://issuer.example.test'), undefined);
+  // The external console with the Admin database but without the switch: exactly as before.
+  const { adminApi: _off, ...withoutSwitch } = adminApiInput();
+  const console = createSetupConfiguration(withoutSwitch, '/tmp/config.json');
+  assert.equal(Object.hasOwn(console, 'adminApi'), false);
+  assert.equal(executionAdminApi(console, 'https://console.example.test'), undefined);
+  assert.deepEqual(
+    createSetupConfiguration({ ...withoutSwitch, adminApi: undefined }, '/tmp/config.json'),
+    console
+  );
+});
+
+test('Admin API switch derives the read-only M0 manifest key from the external console', () => {
+  const expected = { profile: 'm0', mode: 'read_only', origin: externalAdmin.baseUrl };
+  for (const value of [adminApiInput(), existingIssuer('issuer.example.test')]) {
+    const config = createSetupConfiguration(value, '/tmp/config.json');
+    assert.deepEqual(config.adminApi, { enabled: true });
+    assert.deepEqual(normalizeExecutionConfig(config), config);
+    assert.deepEqual(normalizeSetupAdminApi(config), expected);
+    assert.deepEqual(executionAdminApi(config, 'https://issuer.example.test'), expected);
+    // Nothing else in the plan changes with the switch.
+    const { adminApi: _switch, ...rest } = config;
+    const { adminApi: _input, ...restInput } = value;
+    assert.deepEqual(rest, createSetupConfiguration(restInput, '/tmp/config.json'));
+  }
+  assert.deepEqual(
+    normalizeSetupAdminApi(
+      createSetupConfiguration(
+        adminApiInput({ adminDatabase: { profile: 'read_write' } }),
+        '/tmp/config.json'
+      )
+    ),
+    expected
+  );
+});
+
+test('Admin API switch refuses other shapes and missing prerequisites by name', () => {
+  for (const adminApi of [
+    null,
+    true,
+    false,
+    'enabled',
+    [],
+    {},
+    { enabled: false },
+    { enabled: 'true' },
+    { enabled: true, origin: 'https://console.example.test' },
+    { enabled: true, profile: 'm0' },
+    { enabled: true, mode: 'read_only' },
+  ]) {
+    assert.throws(() => createSetupConfiguration(adminApiInput({ adminApi }), '/tmp/config.json'), {
+      code: 'aws_setup_admin_api_invalid',
+    });
+  }
+  assert.throws(
+    () =>
+      createSetupConfiguration(
+        adminApiInput({ ui: { login: { mode: 'disabled' }, admin: { mode: 'disabled' } } }),
+        '/tmp/config.json'
+      ),
+    { code: 'aws_setup_admin_api_requires_external_admin_ui' }
+  );
+  // The form requires a UI selection; a plan may omit it, and then has no console either.
+  const {
+    components: _c,
+    ui: _u,
+    ...noUi
+  } = createSetupConfiguration({ ...input(), adminDatabase: {} }, '/tmp/config.json');
+  assert.throws(() => normalizeExecutionConfig({ ...noUi, adminApi: { enabled: true } }), {
+    code: 'aws_setup_admin_api_requires_external_admin_ui',
+  });
+  const { adminDatabase: _db, ...noDatabase } = adminApiInput();
+  assert.throws(() => createSetupConfiguration(noDatabase, '/tmp/config.json'), {
+    code: 'aws_setup_admin_api_requires_admin_database',
+  });
+});
+
+test('Admin API console must not share the issuer host: plan time for an existing issuer', () => {
+  assert.throws(
+    () => createSetupConfiguration(existingIssuer('console.example.test'), '/tmp/config.json'),
+    { code: 'aws_setup_admin_api_origin_conflict' }
+  );
+  // Without the switch the same host is accepted, exactly as before.
+  const { adminApi: _off, ...withoutSwitch } = existingIssuer('console.example.test');
+  assert.equal(
+    Object.hasOwn(createSetupConfiguration(withoutSwitch, '/tmp/config.json'), 'adminApi'),
+    false
+  );
+  // Another port is the same host (cookies and the WebAuthn rpID ignore the port).
+  const config = createSetupConfiguration(adminApiInput(), '/tmp/config.json');
+  for (const issuer of [
+    'https://console.example.test',
+    'https://console.example.test:8443',
+    'not a url',
+  ])
+    assert.throws(() => executionAdminApi(config, issuer), {
+      code: 'aws_setup_admin_api_origin_conflict',
+    });
 });

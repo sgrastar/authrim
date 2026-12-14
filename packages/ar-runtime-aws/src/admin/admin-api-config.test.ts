@@ -1,5 +1,13 @@
 import { describe, expect, it } from 'vitest';
-import { assertAwsAdminApiDeployment, normalizeAwsAdminApiConfig } from './admin-api-config';
+import {
+  AWS_ADMIN_API_PROFILE_WRITES,
+  assertAwsAdminApiDeployment,
+  assertAwsAdminAuditComposition,
+  assertAwsAdminControlComposition,
+  awsAdminApiComposesWrites,
+  normalizeAwsAdminApiConfig,
+  sharesAwsAdminHost,
+} from './admin-api-config';
 
 const valid = { profile: 'm0', mode: 'read_only', origin: 'https://admin.example.test' };
 const ISSUER = 'https://tenant-a.example.test';
@@ -20,11 +28,51 @@ describe('normalizeAwsAdminApiConfig', () => {
     expect(config).not.toBe(input);
   });
 
+  it('accepts m1_settings with read_write only, and read_write with m1_settings only', () => {
+    const writing = { ...valid, profile: 'm1_settings', mode: 'read_write' };
+    expect(normalizeAwsAdminApiConfig(writing)).toEqual(writing);
+    for (const value of [
+      { ...valid, profile: 'm1_settings' },
+      { ...valid, mode: 'read_write' },
+      { ...valid, profile: 'm0_setup', mode: 'read_write' },
+    ])
+      expect(() => normalizeAwsAdminApiConfig(value)).toThrow(
+        /^aws_admin_api_mode_profile_mismatch$/u
+      );
+  });
+
+  it('accepts m2_admin with read_write only; read_write still refuses the read-only profiles', () => {
+    const writing = { ...valid, profile: 'm2_admin', mode: 'read_write' };
+    expect(normalizeAwsAdminApiConfig(writing)).toEqual(writing);
+    for (const value of [
+      { ...valid, profile: 'm2_admin' },
+      { ...valid, profile: 'm0', mode: 'read_write' },
+      { ...valid, profile: 'm0_setup', mode: 'read_write' },
+    ])
+      expect(() => normalizeAwsAdminApiConfig(value)).toThrow(
+        /^aws_admin_api_mode_profile_mismatch$/u
+      );
+  });
+
+  it('accepts the m0_setup profile, still read-only', () => {
+    expect(normalizeAwsAdminApiConfig({ ...valid, profile: 'm0_setup' })).toEqual({
+      ...valid,
+      profile: 'm0_setup',
+    });
+  });
+
   it.each([
-    ['read_write mode (added when AWS becomes primary)', { ...valid, mode: 'read_write' }],
     ['an unknown mode', { ...valid, mode: 'readonly' }],
+    ['a near spelling of m1_settings', { ...valid, profile: 'M1_settings', mode: 'read_write' }],
     ['an unknown profile', { ...valid, profile: 'm1' }],
+    ['a near spelling of m2_admin', { ...valid, profile: 'M2_admin', mode: 'read_write' }],
+    ['a dashed m2_admin', { ...valid, profile: 'm2-admin', mode: 'read_write' }],
+    ['a bare administration profile', { ...valid, profile: 'administration', mode: 'read_write' }],
     ['a non-string profile', { ...valid, profile: 0 }],
+    ['a near spelling of m0_setup', { ...valid, profile: 'M0_setup' }],
+    ['a dashed m0_setup', { ...valid, profile: 'm0-setup' }],
+    ['a padded m0_setup', { ...valid, profile: ' m0_setup' }],
+    ['a bare setup profile', { ...valid, profile: 'setup' }],
     ['an http origin', { ...valid, origin: 'http://admin.example.test' }],
     ['an origin with a path', { ...valid, origin: 'https://admin.example.test/console' }],
     ['an origin with a trailing slash', { ...valid, origin: 'https://admin.example.test/' }],
@@ -108,5 +156,85 @@ describe('assertAwsAdminApiDeployment', () => {
     expect(() =>
       assertAwsAdminApiDeployment(config as never, secrets, 'https://other.example.test')
     ).not.toThrow();
+  });
+});
+
+describe('sharesAwsAdminHost parity with the setup tooling', () => {
+  // The setup scripts are plain JavaScript and refuse the same console at plan time; one table of
+  // cases runs against both implementations so that they cannot drift.
+  const cases: ReadonlyArray<[string, string, boolean]> = [
+    ['https://admin.example.test', 'https://tenant-a.example.test', false],
+    ['https://admin.example.test', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'https://admin.example.test/issuer', true],
+    ['https://admin.example.test', 'https://admin.example.test:8443', true],
+    ['https://admin.example.test:8443', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'http://admin.example.test', true],
+    ['https://ADMIN.example.test', 'https://admin.example.test', true],
+    ['https://admin.example.test', 'https://example.test', false],
+    ['https://a.admin.example.test', 'https://admin.example.test', false],
+    [
+      'https://admin.example.test',
+      'https://abcdefghij.execute-api.ap-northeast-1.amazonaws.com',
+      false,
+    ],
+    ['https://admin.example.test', 'admin.example.test', true],
+    ['https://admin.example.test', '', true],
+    ['not a url', 'https://admin.example.test', true],
+  ];
+
+  it.each(cases)('%s vs %s', async (adminOrigin, issuer, shared) => {
+    const setup = (await import(
+      new URL('../../scripts/setup-admin-api.mjs', import.meta.url).href
+    )) as { sharesSetupAdminHost: (adminOrigin: string, issuer: string) => boolean };
+    expect(sharesAwsAdminHost(adminOrigin, issuer)).toBe(shared);
+    expect(setup.sharesSetupAdminHost(adminOrigin, issuer)).toBe(shared);
+  });
+});
+
+describe('the Control rule (writes need the Control database)', () => {
+  it('finds two writing compositions: m1_settings and m2_admin, each with read_write', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({
+      m0: false,
+      m0_setup: false,
+      m1_settings: true,
+      m2_admin: true,
+    });
+    for (const profile of ['m0', 'm0_setup'] as const)
+      expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
+    for (const profile of ['m1_settings', 'm2_admin'] as const)
+      expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_write' })).toBe(true);
+    // Any mode other than read_only counts as writing, whatever the profile.
+    expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
+  });
+
+  it('refuses a writing composition without the Control database, by name', () => {
+    const url = 'postgres://p_control_runtime:p@db.example.test/p_control?sslmode=verify-full';
+    expect(() =>
+      assertAwsAdminControlComposition({ composesWrites: true, controlDatabaseUrl: undefined })
+    ).toThrow(/^aws_admin_api_control_database_required$/u);
+    for (const [composesWrites, controlDatabaseUrl] of [
+      [true, url],
+      [false, url],
+      [false, undefined],
+    ] as const)
+      expect(() =>
+        assertAwsAdminControlComposition({ composesWrites, controlDatabaseUrl })
+      ).not.toThrow();
+  });
+});
+
+describe('the audit rule (writes need the admin audit log store)', () => {
+  it('refuses a writing composition without the store, by name', () => {
+    expect(() =>
+      assertAwsAdminAuditComposition({ composesWrites: true, auditStorePresent: false })
+    ).toThrow(/^aws_admin_api_audit_store_required$/u);
+    for (const [composesWrites, auditStorePresent] of [
+      [true, true],
+      [false, true],
+      [false, false],
+    ] as const)
+      expect(() =>
+        assertAwsAdminAuditComposition({ composesWrites, auditStorePresent })
+      ).not.toThrow();
   });
 });

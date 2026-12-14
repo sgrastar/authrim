@@ -8,6 +8,7 @@ import {
   type LogArchiveRecord,
 } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
+import { logIcebergDbNow } from './log-iceberg-lease';
 import {
   filterUnErasedLogIcebergRecords,
   assertLogIcebergPiiSubject,
@@ -18,6 +19,11 @@ const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_READ_BYTES = 4 * 1024 * 1024;
 /** Staged heads a counting page holds (headers are at most 16 KiB each). */
 export const LOG_ICEBERG_STAGING_COUNT_PAGE = 512;
+/**
+ * Bytes (stored body and header) one newest-first page of staged rows may hold. Below the 4 MiB the
+ * read path allows a set of records, so a page that was cut here always passes it.
+ */
+export const LOG_ICEBERG_STAGING_PAGE_BYTES = 3 * 1024 * 1024;
 
 export interface LogIcebergTenantScope {
   tenantId: string;
@@ -93,9 +99,37 @@ export function logIcebergPublicationVisibleSql(alias = 'log_iceberg_records'): 
 const STAGED_HEAD_COLUMNS =
   'id,publication_id,tenant_id,tenant_key,source_dataset,event_id,storage_generation,event_at,ingested_at,expires_at,payload_hmac,envelope_digest,header_json,body_bytes,part_count,batch_id';
 
+/** `admin_jobs.job_type` of a hot-only tenant purge request (one row per tenant). */
+export const LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE = 'log_iceberg_hot_only_purge';
+
+export interface SqlLogIcebergRecordStoreOptions {
+  /**
+   * Hot-only (`AUTHRIM_LOG_ARCHIVE_HOT_ONLY`): a tenant with a hot-only purge request row,
+   * requested or completed, is fenced for good. The guarded INSERTs write nothing for it, so no
+   * record can be left behind a completed purge (log-iceberg-hot-only-deletion.ts). Deleted tenant
+   * IDs are never reused (the tenant row stays as `deleted`, and creation refuses an existing ID).
+   * Off for every other mode, whose SQL text stays as it was.
+   */
+  tenantPurgeFence?: boolean;
+}
+
 /** The Admin staging store is never used as a pipeline retry source or log copy. */
 export class SqlLogIcebergRecordStore {
-  constructor(readonly adapter: DatabaseAdapter) {}
+  constructor(
+    readonly adapter: DatabaseAdapter,
+    readonly options: SqlLogIcebergRecordStoreOptions = {}
+  ) {}
+
+  /** Whether the tenant has a hot-only purge request (requested or completed). */
+  private async tenantPurgeRequested(tenantId: string): Promise<boolean> {
+    return Boolean(
+      await this.adapter.queryOne(
+        `SELECT 1 AS present FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}' LIMIT 1`,
+        [tenantId],
+        { consistencyClass: 'primary_required' }
+      )
+    );
+  }
 
   /** May be composed with an Admin business mutation in the same atomic batch. */
   async preparePut(
@@ -106,7 +140,7 @@ export class SqlLogIcebergRecordStore {
   ): Promise<{ id: string; statements: PreparedStatement[] }> {
     const outer = logIcebergGuard(guard);
     const condition = {
-      sql: `${outer.sql} AND ((? IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
+      sql: `${outer.sql} AND ((CAST(? AS TEXT) IS NULL AND NOT EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.record_id=?)) OR EXISTS(SELECT 1 FROM log_object_catalog p WHERE p.object_kind='iceberg_publication' AND p.id=? AND p.status='prepared' AND p.tenant_id=? AND p.record_id=? AND p.payload_hmac=?))`,
       params: [] as unknown[],
     };
     assertLogArchiveRecord(record);
@@ -114,13 +148,17 @@ export class SqlLogIcebergRecordStore {
     assertLogIcebergPiiSubject(record.source_dataset, record.subject_id);
     const id = await logIcebergRecordId(record);
     const receiptId = logIcebergEventReceiptId(id);
-    const restoreGuard = logIcebergRestoreWriteGuard({
-      id,
-      tenantId,
-      hmac: record.payload_hmac,
-      generation: record.storage_generation,
-      expiresAt: record.expires_at,
-    });
+    const restoreGuard = logIcebergRestoreWriteGuard(
+      {
+        id,
+        tenantId,
+        hmac: record.payload_hmac,
+        generation: record.storage_generation,
+        expiresAt: record.expires_at,
+      },
+      // The hold is judged by the Admin database's own clock, on whichever engine it runs.
+      logIcebergDbNow(this.adapter)
+    );
     condition.sql += ` AND (${restoreGuard.where})`;
     condition.params = [
       ...outer.params,
@@ -132,6 +170,10 @@ export class SqlLogIcebergRecordStore {
       record.payload_hmac,
       ...restoreGuard.params,
     ];
+    if (this.options.tenantPurgeFence) {
+      condition.sql += ` AND NOT EXISTS(SELECT 1 FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}')`;
+      condition.params.push(tenantId);
+    }
     const { detail_ciphertext: body, ...header } = record;
     // The envelope is ASCII JSON/base64; splitting cannot cut a UTF-8 code point.
     if (!/^[\x20-\x7e]+$/.test(body) || body.length > MAX_BODY_BYTES)
@@ -148,7 +190,7 @@ export class SqlLogIcebergRecordStore {
     const statements: PreparedStatement[] = [
       {
         sql: `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,expires_at,payload_hmac,created_at)
-        SELECT ?,'event_receipt',?,?,?,'staged',?,?,?,?
+        SELECT ?,'event_receipt',?,?,?,'staged',CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE
           WHEN log_iceberg_records.record_kind='event_receipt'
@@ -176,7 +218,7 @@ export class SqlLogIcebergRecordStore {
         sql: `INSERT INTO log_iceberg_records
         (id,record_kind,tenant_id,tenant_key,source_dataset,event_id,storage_generation,state,event_at,ingested_at,
          expires_at,payload_hmac,envelope_digest,header_json,parts_json,body_bytes,part_count,publication_id,created_at)
-        SELECT ?,'record',?,?,?,?,?,'published',?,?,?,?,?,?,?,?,?,?,?
+        SELECT ?,'record',?,?,?,?,?,'published',CAST(? AS BIGINT),CAST(? AS BIGINT),CAST(? AS BIGINT),?,?,?,?,CAST(? AS BIGINT),CAST(? AS BIGINT),?,CAST(? AS BIGINT)
         WHERE EXISTS(SELECT 1 FROM log_iceberg_records WHERE id=? AND record_kind='event_receipt' AND state='staged')
           AND NOT EXISTS(SELECT 1 FROM log_iceberg_governance WHERE governance_kind='subject_erasure' AND tenant_id=? AND source_dataset=? AND subject_id=?)${condition.sql}
         ON CONFLICT(id) DO UPDATE SET state=CASE
@@ -259,6 +301,8 @@ export class SqlLogIcebergRecordStore {
     );
     if (!saved) {
       if (!(await filterUnErasedLogIcebergRecords(this.adapter, tenantId, [record])).length) return;
+      // A purged tenant's record is dropped, as an erased subject's is.
+      if (this.options.tenantPurgeFence && (await this.tenantPurgeRequested(tenantId))) return;
       const receipt = await this.adapter.queryOne<{
         payload_hmac: string | null;
         tenant_id: string;
@@ -476,6 +520,83 @@ export class SqlLogIcebergRecordStore {
       cursor = { event_at: last.event_at, id: last.id };
     }
     throw new Error('log_iceberg_staging_budget_exceeded');
+  }
+
+  /**
+   * One newest-first page of the tenant's staged rows, bodies included, cut by an exact position:
+   * `(event_at, event_id)` descending, which is a total order because one identity is stored once
+   * (`ux_log_iceberg_records_event`). Unlike `readTenant` this never fails on the size of the scope:
+   * the page ends at `limit` rows or at `LOG_ICEBERG_STAGING_PAGE_BYTES`, whichever comes first, and
+   * always holds at least one row. `last` is the last row read, also when the restore-hold filter
+   * dropped it, so the next page starts strictly after it.
+   *
+   * `ordered` is false when an event id holds a character outside ASCII: SQL orders ids by byte, a
+   * caller's own engine may not, so the caller must not cut by this position.
+   */
+  async readTenantNewestFirst(
+    input: Omit<LogIcebergTenantScope, 'eventId'> & {
+      limit: number;
+      after?: { at: number; id: string };
+    }
+  ): Promise<{
+    records: LogArchiveRecord[];
+    hasMore: boolean;
+    last?: { at: number; id: string };
+    ordered: boolean;
+    /** The byte ceiling ended the page before `limit` rows: asking for more rows will not help. */
+    byteCut: boolean;
+  }> {
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1000)
+      throw new Error('log_iceberg_staging_scope_invalid');
+    const { conditions, params } = this.tenantScope(input);
+    if (input.after) {
+      if (
+        !Number.isSafeInteger(input.after.at) ||
+        input.after.at < 0 ||
+        typeof input.after.id !== 'string' ||
+        input.after.id.length > 256
+      )
+        throw new Error('log_iceberg_staging_scope_invalid');
+      conditions.push('(event_at<? OR (event_at=? AND event_id<?))');
+      params.push(input.after.at, input.after.at, input.after.id);
+    }
+    const found = await this.adapter.query<LogIcebergStagedHead>(
+      `SELECT ${STAGED_HEAD_COLUMNS} FROM log_iceberg_records WHERE ${conditions.join(' AND ')}
+       ORDER BY event_at DESC,event_id DESC LIMIT ${input.limit + 1}`,
+      params,
+      { consistencyClass: 'primary_required' }
+    );
+    const heads: LogIcebergStagedHead[] = [];
+    let bytes = 0;
+    let byteCut = false;
+    for (const head of found.slice(0, input.limit)) {
+      if (
+        !Number.isSafeInteger(head.body_bytes) ||
+        head.body_bytes < 1 ||
+        head.body_bytes > MAX_BODY_BYTES ||
+        typeof head.header_json !== 'string' ||
+        head.header_json.length < 1 ||
+        head.header_json.length > 16 * 1024 ||
+        typeof head.event_id !== 'string'
+      )
+        throw new Error('log_iceberg_staging_invalid');
+      // UTF-8 bytes, as the read path measures a set of records (a header may hold any script).
+      bytes += head.body_bytes + encoder.encode(head.header_json).byteLength;
+      if (heads.length > 0 && bytes > LOG_ICEBERG_STAGING_PAGE_BYTES) {
+        byteCut = true;
+        break;
+      }
+      heads.push(head);
+    }
+    const lastHead = heads[heads.length - 1];
+    return {
+      records: await this.read(heads),
+      hasMore: found.length > heads.length,
+      byteCut,
+      ...(lastHead ? { last: { at: lastHead.event_at, id: lastHead.event_id } } : {}),
+      // eslint-disable-next-line no-control-regex
+      ordered: heads.every((head) => /^[\x00-\x7f]*$/.test(head.event_id)),
+    };
   }
 
   async readTenant(input: LogIcebergTenantScope): Promise<LogArchiveRecord[]> {

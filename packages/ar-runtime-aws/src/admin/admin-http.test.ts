@@ -4,7 +4,13 @@ import { fetchAwsAdminApi, isAwsAdminApiRoute } from '@authrim/ar-management/aws
 import { fetchAwsAdminSignIn, isAwsAdminSignInRoute } from '@authrim/ar-auth/aws-admin-sign-in';
 import type { AwsTenantRuntime } from '../http-runtime';
 import type { AwsAdminRuntime } from './admin-env';
-import { fetchAwsAdminRequest, indexAwsAdminHosts } from './admin-http';
+import {
+  fetchAwsAdminReadiness,
+  fetchAwsAdminRequest,
+  indexAwsAdminHosts,
+  indexAwsPlatformAdminHost,
+  parseViewerAddress,
+} from './admin-http';
 
 function echo(via: string) {
   return (request: Request) =>
@@ -63,6 +69,7 @@ function adminTenant() {
     assertReady: vi.fn(async () => {}),
     rateLimit: memoryRateLimit(),
     env: vi.fn(() => adminEnv),
+    isSetupClosed: vi.fn(async () => true),
     close: vi.fn(async () => {}),
   };
   return {
@@ -477,5 +484,158 @@ describe('admin host inventory', () => {
     expect(() => indexAwsAdminHosts(tenants(first, second))).toThrow(
       'aws_tenant_inventory_invalid'
     );
+  });
+});
+
+describe('admin ingress behind CloudFront (origin-verify and viewer address)', () => {
+  const VERIFY = 'V'.repeat(43);
+  function ingressTenant() {
+    return { ...adminTenant(), ingress: { originVerifySecret: VERIFY } };
+  }
+  function signIn(
+    tenant: ReturnType<typeof ingressTenant>,
+    headers: Record<string, string>,
+    sourceIp = '130.176.0.1'
+  ) {
+    return fetchAwsAdminRequest(
+      new Request(`${ADMIN}/api/admin/auth/passkey/options`, {
+        method: 'POST',
+        headers: { origin: ADMIN, ...headers },
+      }),
+      tenant,
+      sourceIp
+    );
+  }
+  const viaCloudFront = (address = '198.51.100.10:46532') => ({
+    'x-authrim-origin-verify': VERIFY,
+    'cloudfront-viewer-address': address,
+  });
+
+  it('refuses a missing or wrong origin-verify header before any other processing', async () => {
+    const cases: Record<string, string>[] = [
+      {},
+      { 'x-authrim-origin-verify': 'W'.repeat(43) },
+      { 'x-authrim-origin-verify': VERIFY.slice(1) },
+      { 'x-authrim-origin-verify': `${VERIFY}x` },
+      // A viewer address alone (spoofed, straight to API Gateway) is not enough.
+      { 'cloudfront-viewer-address': '198.51.100.10:46532' },
+    ];
+    for (const headers of cases) {
+      const tenant = ingressTenant();
+      const response = await signIn(tenant, headers);
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error: 'untrusted_ingress' });
+      expect(tenant.admin.rateLimit.check).not.toHaveBeenCalled();
+      expect(tenant.admin.env).not.toHaveBeenCalled();
+    }
+    // Even an unknown host or path is refused by the hop check first (no provenance probing).
+    const tenant = ingressTenant();
+    const other = await fetchAwsAdminRequest(
+      new Request('https://elsewhere.example.test/nothing'),
+      tenant,
+      '130.176.0.1'
+    );
+    expect(other.status).toBe(403);
+    const ready = await fetchAwsAdminReadiness(new Request(`${ADMIN}/health/ready`), tenant);
+    expect(ready.status).toBe(403);
+    expect(tenant.admin.assertReady).not.toHaveBeenCalled();
+    expect(delegated()).toBe(0);
+  });
+
+  it('uses the viewer address for the rate-limit key and x-forwarded-for, never the source IP', async () => {
+    const tenant = ingressTenant();
+    const response = await signIn(tenant, viaCloudFront());
+    expect(response.status).toBe(200);
+    expect(vi.mocked(tenant.admin.rateLimit.check).mock.calls[0][0].key).toBe(
+      'aws-admin-sign-in:ip:198.51.100.10'
+    );
+    const seen = await response.json<{ headers: Record<string, string> }>();
+    expect(seen.headers['x-forwarded-for']).toBe('198.51.100.10');
+    // Both hop headers are stripped before the shared app sees the request.
+    expect(seen.headers).not.toHaveProperty('x-authrim-origin-verify');
+    expect(seen.headers).not.toHaveProperty('cloudfront-viewer-address');
+    // IPv6 as CloudFront writes it (no brackets) and bracketed.
+    const v6 = await signIn(tenant, viaCloudFront('2001:db8::1:46532'));
+    expect((await v6.json<{ headers: Record<string, string> }>()).headers['x-forwarded-for']).toBe(
+      '2001:db8::1'
+    );
+    expect(vi.mocked(tenant.admin.rateLimit.check).mock.calls[1][0].key).toBe(
+      'aws-admin-sign-in:ip:2001:db8::1'
+    );
+    // Two administrators behind the same edge address keep separate budgets.
+    for (let index = 0; index < 20; index += 1)
+      await signIn(tenant, viaCloudFront('203.0.113.9:1000'));
+    expect((await signIn(tenant, viaCloudFront('203.0.113.9:1000'))).status).toBe(429);
+    expect((await signIn(tenant, viaCloudFront('203.0.113.10:1000'))).status).toBe(200);
+  });
+
+  it('refuses a missing or malformed viewer address with a valid verify header', async () => {
+    for (const address of [
+      undefined,
+      '',
+      '198.51.100.10',
+      '198.51.100.10:0',
+      '198.51.100.10:70000',
+      '198.51.100.10:443, 203.0.113.1:443',
+      '[198.51.100.10]:443',
+      'example.test:443',
+      '999.1.1.1:443',
+    ]) {
+      const tenant = ingressTenant();
+      const headers: Record<string, string> = { 'x-authrim-origin-verify': VERIFY };
+      if (address !== undefined) headers['cloudfront-viewer-address'] = address;
+      const response = await signIn(tenant, headers, '203.0.113.8');
+      expect(response.status, address).toBe(400);
+      expect(await response.json()).toEqual({ error: 'untrusted_ingress' });
+      expect(tenant.admin.rateLimit.check).not.toHaveBeenCalled();
+    }
+    expect(delegated()).toBe(0);
+  });
+
+  it('parses the viewer address forms', () => {
+    expect(parseViewerAddress('198.51.100.10:46532')).toBe('198.51.100.10');
+    expect(parseViewerAddress('2001:db8::1:46532')).toBe('2001:db8::1');
+    expect(parseViewerAddress('[2001:db8::1]:46532')).toBe('2001:db8::1');
+    expect(parseViewerAddress('::ffff:198.51.100.10:443')).toBe('::ffff:198.51.100.10');
+    expect(parseViewerAddress(null)).toBeUndefined();
+    // Without a port the last group is taken as the port and the rest is not an address.
+    expect(parseViewerAddress('2001:db8::1')).toBeUndefined();
+  });
+
+  it('a host without ingress keeps API Gateway source IP behaviour and ignores the hop headers', async () => {
+    const tenant = adminTenant();
+    const response = await fetchAwsAdminRequest(
+      new Request(`${ADMIN}/api/admin/auth/passkey/options`, {
+        method: 'POST',
+        headers: { origin: ADMIN, 'cloudfront-viewer-address': '198.51.100.10:1' },
+      }),
+      tenant,
+      '203.0.113.8'
+    );
+    expect(response.status).toBe(200);
+    expect(vi.mocked(tenant.admin.rateLimit.check).mock.calls[0][0].key).toBe(
+      'aws-admin-sign-in:ip:203.0.113.8'
+    );
+  });
+
+  it('a platform admin host requires an ingress secret of the right shape', () => {
+    const { admin } = adminTenant();
+    expect(() => indexAwsPlatformAdminHost({ tenantId: 'default', admin })).toThrow(
+      'aws_tenant_inventory_invalid'
+    );
+    expect(() =>
+      indexAwsPlatformAdminHost({
+        tenantId: 'default',
+        admin,
+        ingress: { originVerifySecret: 'short' },
+      })
+    ).toThrow('aws_tenant_inventory_invalid');
+    expect(
+      indexAwsPlatformAdminHost({
+        tenantId: 'default',
+        admin,
+        ingress: { originVerifySecret: VERIFY },
+      }).size
+    ).toBe(1);
   });
 });

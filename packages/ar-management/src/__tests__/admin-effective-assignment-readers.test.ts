@@ -22,7 +22,7 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
   },
   'packages/ar-lib-core/src/db/runtime-role-permissions.ts': {
     why: "names the table in the manifest the database bootstrap grants the admin runtime role's rights on",
-    lines: ["'admin_role_assignments',"],
+    lines: ["'admin_role_assignments',", "table: 'admin_role_assignments',"],
   },
   'packages/ar-lib-core/src/types/admin.ts': {
     why: 'a comment',
@@ -96,6 +96,20 @@ const DIRECT_TABLE_READERS: Record<string, { why: string; globalOnly?: true; lin
       `sql: "DELETE FROM admin_role_assignments WHERE tenant_id = ? AND scope_type <> 'global'",`,
       'SELECT 1 FROM admin_role_assignments ra',
       '`SELECT DISTINCT admin_user_id FROM admin_role_assignments',
+    ],
+  },
+  'packages/ar-runtime-aws/src/admin/admin-setup-state.ts': {
+    why: 'whether the first platform administrator exists: the platform role through a global assignment only (groups cannot give it)',
+    globalOnly: true,
+    lines: ['FROM admin_role_assignments ra'],
+  },
+  'packages/ar-runtime-aws/src/maintenance/admin-setup.ts': {
+    why: "issues the first platform administrator's own global assignment and looks for another holder of it",
+    globalOnly: true,
+    lines: [
+      '`SELECT 1 FROM admin_role_assignments ra',
+      '`INSERT INTO admin_role_assignments (',
+      'SELECT 1 FROM admin_role_assignments',
     ],
   },
   'packages/ar-management/src/tenant-backup-restore-authority.ts': {

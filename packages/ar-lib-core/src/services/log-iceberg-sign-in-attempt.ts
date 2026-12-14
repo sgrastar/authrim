@@ -8,7 +8,7 @@ import {
   logIcebergContentDigest,
 } from './log-iceberg-record';
 import { decodeLogIcebergRow, type LogIcebergSqlRow } from './log-iceberg-row-codec';
-import { SqlLogIcebergRecordStore } from './log-iceberg-store';
+import { LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE, SqlLogIcebergRecordStore } from './log-iceberg-store';
 import { prepareLogIcebergRetentionScope } from './log-iceberg-retention-scope';
 import {
   logIcebergOutboxStatement,
@@ -83,29 +83,54 @@ export function createSignInAttemptLogPort(
       if (!/^[a-f0-9]{64}$/u.test(input.logicalHmac))
         throw new Error('log_sign_in_attempt_digest_invalid');
       const receiptId = logIcebergSignInAttemptReceiptId(input.tenantId, input.eventId);
-      await admin().execute(
-        `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,logical_hmac,payload_hmac,created_at)
-        VALUES(?,'sign_in_attempt_receipt',?,'sign_in_attempt',?,'reserved',?,?,NULL,?)
-        ON CONFLICT(id) DO UPDATE SET state=CASE
+      const conflict = `ON CONFLICT(id) DO UPDATE SET state=CASE
           WHEN log_iceberg_records.record_kind='sign_in_attempt_receipt'
             AND log_iceberg_records.tenant_id=excluded.tenant_id
             AND log_iceberg_records.event_id=excluded.event_id
             AND log_iceberg_records.logical_hmac=excluded.logical_hmac
-          THEN log_iceberg_records.state ELSE NULL END`,
-        [
-          receiptId,
-          input.tenantId,
-          input.eventId,
-          input.failedAt,
-          input.logicalHmac,
-          input.failedAt,
-        ]
-      );
+          THEN log_iceberg_records.state ELSE NULL END`;
+      const values = [
+        receiptId,
+        input.tenantId,
+        input.eventId,
+        input.failedAt,
+        input.logicalHmac,
+        input.failedAt,
+      ];
+      // Hot-only: a tenant with a hot-only purge request (requested or completed) is fenced for
+      // good, as the record writes are (log-iceberg-store.ts `tenantPurgeFence`), so no row of a
+      // purged tenant is created here either. Every other mode keeps its statement as it was.
+      const fenced = config.hotOnly === true;
+      if (fenced)
+        await admin().execute(
+          `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,logical_hmac,payload_hmac,created_at)
+        SELECT ?,'sign_in_attempt_receipt',?,'sign_in_attempt',?,'reserved',CAST(? AS BIGINT),?,NULL,CAST(? AS BIGINT)
+        WHERE NOT EXISTS(SELECT 1 FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}')
+        ${conflict}`,
+          [...values, input.tenantId]
+        );
+      else
+        await admin().execute(
+          `INSERT INTO log_iceberg_records(id,record_kind,tenant_id,source_dataset,event_id,state,event_at,logical_hmac,payload_hmac,created_at)
+        VALUES(?,'sign_in_attempt_receipt',?,'sign_in_attempt',?,'reserved',?,?,NULL,?)
+        ${conflict}`,
+          values
+        );
       const saved = await admin().queryOne<{ failed_at: number; logical_hmac: string | null }>(
         `SELECT event_at AS failed_at,logical_hmac FROM log_iceberg_records WHERE record_kind='sign_in_attempt_receipt' AND tenant_id=? AND event_id=?`,
         [input.tenantId, input.eventId],
         { consistencyClass: 'primary_required' }
       );
+      if (
+        !saved &&
+        fenced &&
+        (await admin().queryOne(
+          `SELECT 1 AS present FROM admin_jobs WHERE tenant_id=? AND job_type='${LOG_ICEBERG_HOT_ONLY_PURGE_JOB_TYPE}' LIMIT 1`,
+          [input.tenantId],
+          { consistencyClass: 'primary_required' }
+        ))
+      )
+        throw new Error('log_sign_in_attempt_tenant_purged');
       if (!saved || saved.logical_hmac !== input.logicalHmac)
         throw new Error('sign_in_attempt_event_id_collision');
       timestamp(saved.failed_at);
@@ -184,11 +209,9 @@ export function createSignInAttemptLogPort(
       const statements =
         config.mode === 'scheduled'
           ? (
-              await new SqlLogIcebergRecordStore(admin()).preparePut(
-                input.tenantId,
-                record,
-                committedReceipt
-              )
+              await new SqlLogIcebergRecordStore(admin(), {
+                tenantPurgeFence: config.hotOnly === true,
+              }).preparePut(input.tenantId, record, committedReceipt)
             ).statements
           : refs.map((ref) =>
               logIcebergOutboxStatement(input.tenantId, ref, Date.now(), committedReceipt)

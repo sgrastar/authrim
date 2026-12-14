@@ -139,7 +139,10 @@ function storageState(env: Env) {
     schema_version: config.schemaVersion,
     activated_at: new Date(config.activatedAt).toISOString(),
     active,
-    local_staging_only: config.localStagingOnly === true,
+    local_staging_only: config.localStagingOnly === true && config.hotOnly !== true,
+    // Records stay in the Admin database only: no remote archive or export. They are deleted there
+    // on their own expiry, tenant purge and subject erasure; `db_retention_days` stays null.
+    hot_only: config.hotOnly === true,
     db_retention_days: config.dbRetentionDays,
     export_interval_minutes: config.exportIntervalMinutes,
   };

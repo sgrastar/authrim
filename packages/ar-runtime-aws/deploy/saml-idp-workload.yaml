@@ -15,6 +15,14 @@ Metadata:
       - Do not change authoritative DNS until restore readiness and external SP checks pass.
 
 Parameters:
+  DeploymentKind:
+    Type: String
+    Default: restored_tenant
+    AllowedValues: [restored_tenant, fresh_environment]
+    Description: >-
+      restored_tenant serves the restored issuer at IssuerHost. fresh_environment (nothing restored)
+      serves only the admin console host's Admin API: IssuerHost is then the console host and the
+      function gets no issuer origin.
   DynamoDbGatewayPrefixListId:
     Type: String
     Default: ''
@@ -27,7 +35,9 @@ Parameters:
     Description: Exact selected foundation auth-state table ARN; empty preserves PostgreSQL state.
   IssuerHost:
     Type: String
-    Description: Existing public issuer hostname, without scheme, port, path, or trailing dot.
+    Description: >-
+      Existing public issuer hostname (the admin console host for fresh_environment), without
+      scheme, port, path, or trailing dot.
     AllowedPattern: '^([a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
   HttpApiId:
     Type: String
@@ -161,6 +171,11 @@ Rules:
     Assertions:
       - Assert: !Not [!Equals [!Ref DynamoDbGatewayPrefixListId, '']]
         AssertDescription: DynamoDB state requires the selected foundation endpoint prefix list.
+  FreshEnvironmentKeepsPostgresqlState:
+    RuleCondition: !Equals [!Ref DeploymentKind, fresh_environment]
+    Assertions:
+      - Assert: !Equals [!Ref AuthStateTableArn, '']
+        AssertDescription: A fresh environment keeps its state in PostgreSQL.
   RejectUnusedAuthStateEndpoint:
     RuleCondition: !Equals [!Ref AuthStateTableArn, '']
     Assertions:
@@ -173,6 +188,7 @@ Conditions:
       - Fn::Equals:
           - Ref: AuthStateTableArn
           - ''
+  IsFreshEnvironment: !Equals [!Ref DeploymentKind, fresh_environment]
   HasRuntimeSecretKmsKey: !Not [!Equals [!Ref RuntimeSecretKmsKeyArn, '']]
   HasSnapshotKmsKey: !Not [!Equals [!Ref SnapshotKmsKeyArn, '']]
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
@@ -430,7 +446,10 @@ Resources:
           AUTHRIM_AWS_MANIFEST_VERSION_ID: !Ref ManifestVersionId
           AUTHRIM_AWS_MANIFEST_SHA256: !Ref ManifestSha256
           AUTHRIM_AWS_BUCKET_OWNER: !Ref BucketOwnerAccountId
-          AUTHRIM_AWS_ISSUER_ORIGIN: !Sub 'https://${IssuerHost}'
+          AUTHRIM_AWS_ISSUER_ORIGIN:
+            !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Sub 'https://${IssuerHost}']
+          AUTHRIM_AWS_DEPLOYMENT_KIND:
+            !If [IsFreshEnvironment, fresh_environment, !Ref 'AWS::NoValue']
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
       LoggingConfig:
         LogFormat: JSON

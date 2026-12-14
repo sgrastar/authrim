@@ -430,6 +430,7 @@ describe('newest-first listing pages', () => {
       filesSkipped: number;
       filesDictionarySkipped: number;
       dictionaryFallbacks: number;
+      byteCut: boolean;
     }> = {}
   ) => ({
     rows: rowsIn,
@@ -550,6 +551,24 @@ describe('newest-first listing pages', () => {
       snapshotId: '7',
       limit: 4,
     });
+  });
+
+  it('asks only for the missing rows after a chunk that was cut by bytes', async () => {
+    mocks.newest
+      .mockResolvedValueOnce(chunk([rows[0]], { hasMore: true, byteCut: true }))
+      .mockResolvedValueOnce(chunk([rows[1]], { hasMore: true, byteCut: true }))
+      .mockResolvedValueOnce(chunk([rows[2]]));
+    const view = createLogReadAdapter({
+      env,
+      tenantId: 't',
+      dataset: 'core.event_log',
+      page: { limit: 2, scope: 'scope' },
+    });
+    expect(await view.adapter.query(sql, ['t', 2, 0])).toHaveLength(2);
+    // Three rows are wanted (the page and one more): 3, then the 2 missing, then the 1 missing.
+    expect(mocks.newest.mock.calls.map((call) => (call[1] as { limit: number }).limit)).toEqual([
+      3, 2, 1,
+    ]);
   });
 
   it('sums the archive read cost over its rounds and sets numeric response headers', async () => {
@@ -737,6 +756,9 @@ describe('newest-first listing pages', () => {
     expect(() => pin('c1.-.-.zz')).not.toThrow();
     // The R2 SQL composite pin carries the completed-day digest alone.
     expect(() => pin('r2sql.1a2b')).not.toThrow();
+    // The marker of a store with no remote archive (a position, no snapshot), and only that form.
+    expect(() => pin('hot.0')).not.toThrow();
+    for (const bad of ['hot.', 'hot.1', 'hot.00', 'hot0']) expect(() => pin(bad)).toThrow();
     for (const bad of ['r2sql.', 'r2sql.ZZ', 'r2sql.123456789', 'r2sql.1a.2b'])
       expect(() => pin(bad)).toThrow(LogQueryInvalidRequestError);
     for (const bad of [

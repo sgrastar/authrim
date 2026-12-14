@@ -180,6 +180,11 @@ export interface LogIcebergNewestFirstResult {
   pendingDeliveries: number;
   filesRead: number;
   filesTotal: number;
+  /**
+   * The chunk ended at a byte ceiling, short of `limit`. The caller should then ask only for the
+   * rows it still misses: a larger request would return the same size of chunk again.
+   */
+  byteCut?: boolean;
   /** Numbers describing how the archive was read (see NewestFirstReadMeter). */
   filesSkipped: number;
   filesDictionarySkipped: number;
@@ -624,6 +629,73 @@ export function createLogIcebergReadPort(
       : config.mode === 'pipeline'
         ? 'eventual'
         : 'snapshot';
+  /**
+   * One newest-first page where the Admin database is the whole store (no remote archive). The
+   * rows are cut by position in SQL, so the size of the window never fails the read, unlike
+   * `readTenant`. Row filters (`equals`) are not applied here: the stored rows are encrypted, and
+   * the caller's own SQL filters the decoded rows and asks for the next chunk while it has too few.
+   */
+  async function hotStorePage(
+    input: LogIcebergNewestFirstInput
+  ): Promise<LogIcebergNewestFirstResult> {
+    const now = validateScope(input);
+    if (!Number.isSafeInteger(input.limit) || input.limit < 1 || input.limit > 1000)
+      throw new Error('log_iceberg_read_scope_invalid');
+    // A cursor of another engine or of a deployment with an archive cannot be continued here.
+    if (
+      input.snapshotId !== undefined &&
+      input.snapshotId !== LOG_ICEBERG_HOT_STORE_POSITION_MARKER
+    )
+      throw new LogIcebergSnapshotExpiredError();
+    const factor = input.timestamp.unit === 'seconds' ? 1000 : 1;
+    const resolveKeys = createLogIcebergKeyResolver(env);
+    const tenantKey = await ports.tenantKey(input.tenantId);
+    const page = await new SqlLogIcebergRecordStore(ports.admin).readTenantNewestFirst({
+      tenantId: input.tenantId,
+      tenantKey,
+      sourceDataset: input.sourceDataset,
+      now,
+      fromMs: input.fromMs,
+      toMs: input.toMs,
+      limit: input.limit,
+      ...(input.after ? { after: input.after } : {}),
+    });
+    // SQL ordered the ids by byte; the caller's engine may order other characters differently.
+    if (!page.ordered) throw new LogIcebergOrderMismatchError();
+    const eligible = await filterPublishedCoreLogRecords(
+      ports.admin,
+      input.tenantId,
+      await filterUnErasedLogIcebergRecords(ports.admin, input.tenantId, page.records)
+    );
+    const rows = await decodeRows(
+      input,
+      tenantKey,
+      mergeRecords(eligible, now),
+      resolveKeys,
+      (row, record) => {
+        if (
+          row.id !== record.event_id ||
+          Number(row[input.timestamp.column]) * factor !== record.event_at
+        )
+          throw new LogIcebergOrderMismatchError();
+      }
+    );
+    return {
+      rows,
+      hasMore: page.hasMore,
+      ...(page.last ? { last: page.last } : {}),
+      ...(page.byteCut ? { byteCut: true } : {}),
+      snapshotId: LOG_ICEBERG_HOT_STORE_POSITION_MARKER,
+      consistency: consistency(),
+      pendingDeliveries: await deliveryStatus(input),
+      filesRead: 0,
+      filesTotal: 0,
+      filesSkipped: 0,
+      filesDictionarySkipped: 0,
+      dictionaryFallbacks: 0,
+      meter: { requests: 0, bytes: 0, summaryCacheHits: 0, summaryLaneMs: 0, dictionaryLaneMs: 0 },
+    };
+  }
   return {
     async readDataset(input: LogIcebergReadScope): Promise<LogIcebergDatasetReadResult> {
       // Key configuration is validated before the archive is touched, as it always was.
@@ -657,7 +729,9 @@ export function createLogIcebergReadPort(
         !ports.sql &&
         (await loadCompleteRuns(ports.admin, markerTables(ports.cold), bounds.lo, bounds.hi))
           .length > 0;
-      if (config.localStagingOnly || ports.sql || readsCold) {
+      // With no remote archive the staged rows are the whole scope: they are paged below, bodies
+      // unread, so the count is not bound by the window read's budget either.
+      if (ports.sql || readsCold) {
         const result = await records(input, input.eventId);
         return {
           count: Math.min(result.all.length, LOG_ICEBERG_COUNT_MAX_ROWS),
@@ -727,7 +801,7 @@ export function createLogIcebergReadPort(
         );
       }
       if (under && pending.length) under = await settle();
-      if (under) {
+      if (under && !config.localStagingOnly) {
         const { table, watermark } = await loadArchiveTable();
         await countSnapshotRecords({
           table,
@@ -782,6 +856,13 @@ export function createLogIcebergReadPort(
     async readNewestFirstPage(
       input: LogIcebergNewestFirstInput
     ): Promise<LogIcebergNewestFirstResult | null> {
+      if (
+        config.localStagingOnly &&
+        config.mode === 'scheduled' &&
+        env.AUTHRIM_LOG_ARCHIVE_NEWEST_FIRST !== 'off' &&
+        LOG_ICEBERG_PRUNABLE_DATASETS.has(input.sourceDataset)
+      )
+        return hotStorePage(input);
       const margin = resolveLogIcebergReadWindowMargin(
         env.AUTHRIM_LOG_ARCHIVE_READ_WINDOW_MARGIN_MS
       );
@@ -1170,6 +1251,11 @@ async function archiveReadConcurrency(env: LogIcebergReadEnv): Promise<number> {
 /** KV override, else the environment variable, else `current`; a failed read keeps `current`. */
 /** The cursor's snapshot slot on R2 SQL, where no snapshot can be pinned. */
 export const R2_SQL_POSITION_MARKER = '0';
+/**
+ * The cursor slot of a listing read from the Admin database alone (no remote archive). Like the
+ * R2 SQL marker it is not a snapshot: pages are cut by an exact (event_at, event_id) position.
+ */
+export const LOG_ICEBERG_HOT_STORE_POSITION_MARKER = 'hot.0';
 /** The cursor's snapshot slot when R2 SQL reads the hot and the cold table (then a day digest). */
 export const R2_SQL_COMPOSITE_PREFIX = 'r2sql.';
 

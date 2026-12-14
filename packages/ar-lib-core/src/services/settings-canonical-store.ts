@@ -3,6 +3,7 @@ import type {
   CanonicalSettingsDocument,
   SettingScope,
   SettingsCanonicalStore,
+  SettingsCoCommit,
 } from '../utils/settings-manager';
 import { generateVersion, settingsStorageKey } from '../utils/settings-manager';
 import { sanitizeObject } from '../utils/security';
@@ -160,6 +161,39 @@ function refusedOnItsOnlyTry(error: unknown): boolean {
   });
 }
 
+/**
+ * Whether the batch was refused, on its only try, by a unique key of the settings document itself:
+ * its primary key or the canonical document key (`ux_settings_docs_canonical`). That is what a
+ * concurrent first save of the same document causes; any other constraint (an audit row's, say) is
+ * not. PostgreSQL names the constraint (`code` 23505 with `table`/`constraint`); SQLite and D1
+ * name the columns in the message ("UNIQUE constraint failed: settings_documents.id").
+ */
+function refusedByDocumentKey(error: unknown): boolean {
+  const chain: unknown[] = [];
+  for (let current: unknown = error; current && chain.length < 5; ) {
+    chain.push(current);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  const field = (value: unknown, key: string): unknown =>
+    value && typeof value === 'object' && key in value
+      ? (value as Record<string, unknown>)[key]
+      : undefined;
+  if (chain.some((item) => Number(field(item, 'attempts')) > 1)) return false;
+  return chain.some((item) => {
+    if (field(item, 'code') === '23505')
+      return (
+        field(item, 'table') === 'settings_documents' &&
+        ['settings_documents_pkey', 'ux_settings_docs_canonical'].includes(
+          String(field(item, 'constraint'))
+        )
+      );
+    const message = item instanceof Error ? item.message : '';
+    return /UNIQUE constraint failed: settings_documents\.(?:id|scope_kind, settings_documents\.tenant_id, settings_documents\.scope_id, settings_documents\.category_or_key)(?![\w.,])/u.test(
+      message
+    );
+  });
+}
+
 export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
   constructor(
     private readonly database: Database,
@@ -292,11 +326,16 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
     scope: SettingScope,
     expectedVersion: string,
     value: CanonicalSettingsDocument,
-    history?: IdentityMappingLevelHistoryInput
+    history?: IdentityMappingLevelHistoryInput,
+    coCommit?: SettingsCoCommit
   ): Promise<boolean> {
     if (!VERSION_HASH_PATTERN.test(expectedVersion)) invalid();
     const key = identity(category, scope);
     const saved = document(value);
+    if (coCommit) {
+      if (history) invalid();
+      return this.compareAndSetWith(key, expectedVersion, saved, coCommit);
+    }
     if (history) {
       if (
         !this.database.batch ||
@@ -452,6 +491,127 @@ export class DatabaseSettingsCanonicalStore implements SettingsCanonicalStore {
       [saved.json, saved.version, this.timestamp(), ...key.params, expectedVersion]
     );
     return result.success && result.rowsAffected === 1;
+  }
+
+  /**
+   * One save and the caller's statements (its audit record) in one atomic batch: the update from
+   * the expected version, the statements, and a last statement that breaks a constraint of the
+   * table on purpose unless the document now holds this save's version, so a lost race rolls the
+   * statements back with it. True when the batch committed; the document then holds this save's
+   * version (the same document saved by another request at the same moment also commits, with
+   * this request's record). False only for a refused race. Any other failure is thrown, nothing
+   * of it saved, and an outcome that cannot be told is thrown too, never reported as saved.
+   */
+  private async compareAndSetWith(
+    key: ReturnType<typeof identity>,
+    expectedVersion: string,
+    saved: { json: string; version: string },
+    coCommit: SettingsCoCommit
+  ): Promise<boolean> {
+    if (!this.database.batch) throw new Error('settings_canonical_batch_required');
+    if (coCommit.statements.length === 0) invalid();
+    const now = this.timestamp();
+    if (coCommit.createsDocument === true) return this.createWith(key, saved, coCommit, now);
+    try {
+      await this.database.batch(
+        [
+          {
+            sql: `UPDATE settings_documents
+            SET document_json=?,version_hash=?,revision=revision+1,projection_state='pending',updated_at=?,projected_at=NULL
+            WHERE ${key.where} AND version_hash=?`,
+            params: [saved.json, saved.version, now, ...key.params, expectedVersion],
+          },
+          ...coCommit.statements.map((statement) => ({ ...statement })),
+          {
+            sql: `INSERT INTO settings_documents (id, doc_kind, scope_kind, category_or_key, created_at, updated_at) SELECT NULL, 'settings_document', 'tenant', '', 0, 0 WHERE NOT EXISTS (SELECT 1 FROM settings_documents WHERE ${key.where} AND version_hash=?)`,
+            params: [...key.params, saved.version],
+          },
+        ],
+        // Never replayed: a try whose answer was lost may have committed.
+        { retry: false }
+      );
+      return true;
+    } catch (error) {
+      const current = await this.database.queryOne<{ version_hash: string | null }>(
+        `SELECT version_hash FROM settings_documents WHERE ${key.where}`,
+        key.params,
+        { consistencyClass: 'primary_required' }
+      );
+      // Moved to another version: a race, refused only when the check refused it on its only try.
+      if (
+        current?.version_hash !== expectedVersion &&
+        current?.version_hash !== saved.version &&
+        refusedOnItsOnlyTry(error)
+      )
+        return false;
+      // Still at the expected version (a statement of the batch failed: nothing saved), or at this
+      // save's version without proof that this batch put it there.
+      throw error;
+    }
+  }
+
+  /**
+   * The first save of a document with its caller's statements, in one atomic batch: a plain
+   * INSERT of the document (no upsert, no ignore), then the statements. The row's key is unique
+   * (the deterministic id and the document key), so when another save created the document
+   * first, committed or not, the INSERT breaks that constraint and the whole batch rolls back:
+   * of two first saves exactly one commits. True when the batch committed. False only for that
+   * refusal: the document's own key refused the batch on its only try and a document now exists
+   * (refusedByDocumentKey). A caller statement's constraint (the audit record's) is thrown even
+   * when another save has since created the document.
+   * Anything else is thrown with nothing of it saved (no document is left behind by a failing
+   * statement), and an outcome that cannot be told is thrown too.
+   */
+  private async createWith(
+    key: ReturnType<typeof identity>,
+    saved: { json: string; version: string },
+    coCommit: SettingsCoCommit,
+    now: number
+  ): Promise<boolean> {
+    if (!this.database.batch) throw new Error('settings_canonical_batch_required');
+    try {
+      await this.database.batch(
+        [
+          {
+            // New documents queue behind existing ones for reconciliation (reconciled_at = now),
+            // as create() does.
+            sql: `INSERT INTO settings_documents (
+               id, doc_kind, scope_kind, tenant_id, scope_id, category_or_key,
+               document_json, version_hash, revision, projection_state,
+               projected_at, reconciled_at, created_at, updated_at
+             )
+             VALUES (?, 'settings_document', ?, ?, ?, ?, ?, ?, 1, 'pending', NULL, ?, ?, ?)`,
+            params: [
+              key.id,
+              key.scopeKind,
+              key.dbTenantId,
+              key.dbScopeId,
+              key.category,
+              saved.json,
+              saved.version,
+              now,
+              now,
+              now,
+            ],
+            expectedRowsAffected: 1,
+          },
+          ...coCommit.statements.map((statement) => ({ ...statement })),
+        ],
+        // Never replayed: a try whose answer was lost may have committed.
+        { retry: false }
+      );
+      return true;
+    } catch (error) {
+      const current = await this.database.queryOne<{ version_hash: string | null }>(
+        `SELECT version_hash FROM settings_documents WHERE ${key.where}`,
+        key.params,
+        { consistencyClass: 'primary_required' }
+      );
+      // The document's key refused the batch on its only try: rolled back, nothing of it saved.
+      // With a document there now, another save created it first.
+      if (current && refusedByDocumentKey(error)) return false;
+      throw error;
+    }
   }
 
   /**

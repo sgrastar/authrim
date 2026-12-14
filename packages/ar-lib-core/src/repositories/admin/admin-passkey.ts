@@ -75,11 +75,95 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       onlyIfFirst?: boolean;
     } = {}
   ): Promise<AdminPasskey> {
-    const id = generateId();
-    const now = getCurrentTimestamp();
+    const passkey = this.newPasskeyEntity(input);
+    const { sql, params } = this.insertPasskeyStatement(passkey, {
+      onlyIfFirst: options.onlyIfFirst === true,
+    });
+    const result = await this.adapter.execute(sql, params);
+    if (result.rowsAffected === 0) {
+      if (options.onlyIfFirst && (await this.getPasskeysByUser(input.admin_user_id)).length > 0) {
+        throw new AdminPasskeyNotFirstError();
+      }
+      throw new Error('Credential is registered as an admin second factor');
+    }
 
-    const passkey: AdminPasskeyEntity = {
-      id,
+    return this.entityToPasskey(passkey);
+  }
+
+  /**
+   * Consume a pending setup token and register the admin's first sign-in passkey in one atomic
+   * batch. Returns `null`, leaving no credential behind and the token as it was, when the token is
+   * not pending, has expired, belongs to another admin or was consumed meanwhile, or when the
+   * admin already has an active passkey or the credential is a step-up second factor.
+   *
+   * The claim is carried by this request's own credential row (a fresh UUID), never by a
+   * timestamp: the credential is inserted first, only while the token is pending and unexpired,
+   * the admin has no active passkey and the credential is not a second factor; the token is then
+   * marked used only if that row exists; the admin is completed only if it exists. Every
+   * statement carries `expectedRowsAffected: 1`.
+   *
+   * - D1 runs batches one at a time and checks rows affected only after the commit. A losing
+   *   request's insert finds the token no longer pending and writes nothing, so its token and
+   *   admin updates match nothing. A refused credential inserts nothing and leaves the token
+   *   pending.
+   * - PostgreSQL (READ COMMITTED): two requests may both insert, as neither sees the other's
+   *   uncommitted row, but the token update serialises on the token row. The loser re-checks
+   *   `status = 'pending'` after the winner commits, matches no row, and the mismatch rolls its
+   *   whole batch back, its credential included. Lock order per request is credential insert
+   *   (KEY SHARE on the admin row through the foreign key), token row, admin row (NO KEY UPDATE,
+   *   which does not conflict with KEY SHARE), so two requests cannot deadlock.
+   */
+  async createFirstPasskeyConsumingSetupToken(
+    input: AdminPasskeyCreateInput,
+    token: { id: string; usedAt: number; usedIp: string | null }
+  ): Promise<AdminPasskey | null> {
+    const passkey = this.newPasskeyEntity(input);
+    const insert = this.insertPasskeyStatement(passkey, {
+      onlyIfFirst: true,
+      pendingSetupToken: { id: token.id, now: token.usedAt },
+    });
+    try {
+      await this.adapter.batch(
+        [
+          { ...insert, expectedRowsAffected: 1 },
+          {
+            sql: `UPDATE admin_setup_tokens SET status = 'used', used_at = ?, used_ip = ?
+                   WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?
+                     AND EXISTS (SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ?)`,
+            params: [
+              token.usedAt,
+              token.usedIp,
+              token.id,
+              passkey.admin_user_id,
+              token.usedAt,
+              passkey.id,
+              passkey.admin_user_id,
+            ],
+            expectedRowsAffected: 1,
+          },
+          {
+            sql: `UPDATE admin_users SET passkey_setup_completed = 1, updated_at = ?
+                   WHERE id = ?
+                     AND EXISTS (SELECT 1 FROM admin_credentials WHERE id = ? AND admin_user_id = ?)`,
+            params: [token.usedAt, passkey.admin_user_id, passkey.id, passkey.admin_user_id],
+            expectedRowsAffected: 1,
+          },
+        ],
+        { retry: false }
+      );
+    } catch (error) {
+      if (error instanceof Error && error.message === 'database_batch_rows_affected_mismatch') {
+        return null;
+      }
+      throw error;
+    }
+    return this.entityToPasskey(passkey);
+  }
+
+  private newPasskeyEntity(input: AdminPasskeyCreateInput): AdminPasskeyEntity {
+    const now = getCurrentTimestamp();
+    return {
+      id: generateId(),
       admin_user_id: input.admin_user_id,
       credential_id: input.credential_id,
       public_key: input.public_key,
@@ -92,7 +176,13 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
       updated_at: now,
       last_used_at: null,
     };
+  }
 
+  private insertPasskeyStatement(
+    passkey: AdminPasskeyEntity,
+    options: { onlyIfFirst: boolean; pendingSetupToken?: { id: string; now: number } }
+  ): { sql: string; params: unknown[] } {
+    const pending = options.pendingSetupToken;
     // A credential registered as a step-up second factor never becomes a sign-in passkey.
     const sql = `
       INSERT INTO admin_credentials (
@@ -111,33 +201,29 @@ export class AdminPasskeyRepository extends BaseRepository<AdminPasskeyEntity> {
            AND factor_role IN ('second_factor_webauthn', 'second_factor_keyring', 'second_factor_totp')
       )
       ${options.onlyIfFirst ? "AND NOT EXISTS (SELECT 1 FROM admin_credentials WHERE admin_user_id = ? AND factor_role = 'primary_passkey' AND status = 'active')" : ''}
+      ${pending ? "AND EXISTS (SELECT 1 FROM admin_setup_tokens WHERE id = ? AND admin_user_id = ? AND status = 'pending' AND expires_at > ?)" : ''}
     `;
-
-    const result = await this.adapter.execute(sql, [
-      passkey.id,
-      passkey.admin_user_id,
-      passkey.admin_user_id,
-      passkey.credential_id,
-      passkey.public_key,
-      passkey.counter,
-      passkey.device_name,
-      passkey.transports_json,
-      passkey.attestation_type,
-      passkey.aaguid,
-      passkey.created_at,
-      passkey.updated_at,
-      passkey.last_used_at,
-      passkey.credential_id,
-      ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
-    ]);
-    if (result.rowsAffected === 0) {
-      if (options.onlyIfFirst && (await this.getPasskeysByUser(input.admin_user_id)).length > 0) {
-        throw new AdminPasskeyNotFirstError();
-      }
-      throw new Error('Credential is registered as an admin second factor');
-    }
-
-    return this.entityToPasskey(passkey);
+    return {
+      sql,
+      params: [
+        passkey.id,
+        passkey.admin_user_id,
+        passkey.admin_user_id,
+        passkey.credential_id,
+        passkey.public_key,
+        passkey.counter,
+        passkey.device_name,
+        passkey.transports_json,
+        passkey.attestation_type,
+        passkey.aaguid,
+        passkey.created_at,
+        passkey.updated_at,
+        passkey.last_used_at,
+        passkey.credential_id,
+        ...(options.onlyIfFirst ? [passkey.admin_user_id] : []),
+        ...(pending ? [pending.id, passkey.admin_user_id, pending.now] : []),
+      ],
+    };
   }
 
   /**

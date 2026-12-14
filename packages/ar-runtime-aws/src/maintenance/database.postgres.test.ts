@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { Client } from 'pg';
 import { expect, it } from 'vitest';
+import { AdminPasskeyRepository, PostgresAdapter } from '@authrim/ar-lib-core';
+import { closeAdminSetup, issueAdminSetup } from './admin-setup';
 import {
   DATABASE_FAMILIES,
   createMaintenanceSqlClient,
@@ -341,6 +343,129 @@ postgresIt(
           )
         ).rejects.toThrow(refused);
         await expect(runtime.query(`UPDATE admin_users SET name = 'x'`)).rejects.toThrow(refused);
+      });
+      // The setup profile: read_only plus exactly the setup-token enrolment writes.
+      expect(await initialize('setup')).toEqual(first);
+      const owner = createMaintenanceSqlClient(targets.admin.connectionString);
+      await owner.connect();
+      let issued: Awaited<ReturnType<typeof issueAdminSetup>>;
+      try {
+        issued = await issueAdminSetup(owner, { email: 'first@example.test', ttlSeconds: 600 });
+      } finally {
+        await owner.end();
+      }
+      const runtimeAdapter = new PostgresAdapter({
+        connectionString: runtimeUrl.toString(),
+        clientFactory: async (url: string) => {
+          const client = createMaintenanceSqlClient(url);
+          await client.connect();
+          return {
+            async query<T>(sql: string, params?: unknown[]) {
+              const result = await client.query(sql, params);
+              return { rows: result.rows as T[], rowCount: result.rowCount ?? result.rows.length };
+            },
+            end: () => client.end(),
+          };
+        },
+      });
+      try {
+        // The shared route's atomic consume-and-enrol batch runs with the setup grant alone.
+        const enrolled = await new AdminPasskeyRepository(
+          runtimeAdapter
+        ).createFirstPasskeyConsumingSetupToken(
+          {
+            admin_user_id: issued.adminUserId,
+            credential_id: 'cred-setup',
+            public_key: 'key',
+            transports: ['internal'],
+          },
+          { id: issued.token, usedAt: Date.now(), usedIp: '198.51.100.7' }
+        );
+        expect(enrolled).toMatchObject({ credential_id: 'cred-setup' });
+      } finally {
+        await runtimeAdapter.close();
+      }
+      await asRuntime(async (runtime) => {
+        await runtime.query(
+          `UPDATE admin_setup_tokens SET status = status, used_at = used_at, used_ip = used_ip`
+        );
+        await runtime.query(
+          `UPDATE admin_users SET passkey_setup_completed = passkey_setup_completed, updated_at = updated_at`
+        );
+        for (const sql of [
+          `INSERT INTO admin_users (id, email, created_at, updated_at) VALUES ('u4', 'd@example.test', 1, 1)`,
+          `INSERT INTO admin_role_assignments (id, admin_user_id, admin_role_id, scope_type, created_at)
+             VALUES ('ra-x', 'u1', 'role_ar_super_admin', 'global', 1)`,
+          `INSERT INTO admin_setup_tokens (id, admin_user_id, status, expires_at, created_at)
+             VALUES ('t-x', 'u1', 'pending', 9999999999999, 1)`,
+          'DELETE FROM admin_setup_tokens',
+          'DELETE FROM admin_users',
+          'DELETE FROM admin_role_assignments',
+          "DELETE FROM admin_credentials WHERE id = 'p1'",
+          'UPDATE admin_setup_tokens SET expires_at = 9999999999999',
+          'UPDATE admin_setup_tokens SET admin_user_id = admin_user_id',
+          "UPDATE admin_users SET email = 'x@example.test'",
+          "UPDATE admin_users SET name = 'x'",
+          'UPDATE admin_users SET is_active = 1',
+          "UPDATE admin_credentials SET status = 'active'",
+          'UPDATE admin_role_assignments SET expires_at = NULL',
+        ])
+          await expect(runtime.query(sql), sql).rejects.toThrow(refused);
+      });
+      // close-admin-setup withdraws the grant again (as the owner), without a profile re-run.
+      const closer = createMaintenanceSqlClient(targets.admin.connectionString);
+      await closer.connect();
+      try {
+        expect(await closeAdminSetup(closer, runtimeRole('read_only').user)).toMatchObject({
+          status: 'admin-setup-closed',
+          runtimeProfile: 'read_only',
+        });
+      } finally {
+        await closer.end();
+      }
+      await asRuntime(async (runtime) => {
+        for (const sql of [
+          "UPDATE admin_setup_tokens SET status = 'used', used_at = 1, used_ip = 'x'",
+          `INSERT INTO admin_credentials (
+             id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+           ) VALUES ('p9', 'u1', 'primary_passkey', 'active', 'cred-9', 'key', 1, 1)`,
+          'UPDATE admin_users SET passkey_setup_completed = 1, updated_at = 1',
+        ])
+          await expect(runtime.query(sql), sql).rejects.toThrow(refused);
+        // Sign-in writes stay.
+        await runtime.query(
+          `UPDATE admin_credentials SET counter = counter, last_used_at = last_used_at`
+        );
+      });
+      // A later initialize with the stack still at the setup profile does not re-grant the setup
+      // writes: setup is closed on the Admin database, so it applies read_only instead.
+      const applied: AdminDatabaseProfile[] = [];
+      expect(
+        await withMaintenanceLock(adminUrl.toString(), initializationId, (master) =>
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: targets,
+            migrations,
+            adminRuntime: runtimeRole('setup'),
+            adminReaders: readers,
+            onAdminRuntimeProfile: (profile) => applied.push(profile),
+          })
+        )
+      ).toEqual(first);
+      expect(applied).toEqual(['read_only']);
+      await asRuntime(async (runtime) => {
+        for (const sql of [
+          "UPDATE admin_setup_tokens SET status = 'used', used_at = 1, used_ip = 'x'",
+          `INSERT INTO admin_credentials (
+             id, admin_user_id, factor_role, status, credential_id, public_key, created_at, updated_at
+           ) VALUES ('p10', 'u1', 'primary_passkey', 'active', 'cred-10', 'key', 1, 1)`,
+          'UPDATE admin_users SET passkey_setup_completed = 1, updated_at = 1',
+        ])
+          await expect(runtime.query(sql), sql).rejects.toThrow(refused);
+        await runtime.query(
+          `UPDATE admin_credentials SET counter = counter, last_used_at = last_used_at`
+        );
       });
       // The admin console's Core and PII readers: SELECT on their family's manifest only.
       const readerProbe = {

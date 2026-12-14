@@ -1,6 +1,19 @@
 import type { MigrationSchemaFamily } from '../services/control-plane/migration-stream-contract';
 
-export type RuntimeDatabaseProfile = 'read_write' | 'read_only';
+/**
+ * `setup` exists for the Admin family only: `read_only` plus the writes that enrol the first
+ * platform administrator's passkey through a setup token (see `setupWriteExceptions`).
+ * `settings` likewise: `read_only` plus the writes of a Settings API save committed with its admin
+ * audit record (see `settingsWriteExceptions`).
+ * `administration` likewise: `settings` plus the writes of managing the administrators themselves,
+ * each committed with its admin audit record (see `administrationWriteExceptions`).
+ */
+export type RuntimeDatabaseProfile =
+  | 'read_write'
+  | 'read_only'
+  | 'setup'
+  | 'settings'
+  | 'administration';
 
 export interface StandbyWriteException {
   table: string;
@@ -20,6 +33,21 @@ export interface RuntimeRolePermissionManifest {
   migrationTables?: readonly string[];
   /** Minimal write exceptions permitted when the runtime is mounted in `read_only` mode. */
   readOnlyWriteExceptions: readonly StandbyWriteException[];
+  /**
+   * The writes the `setup` profile adds to `read_only`. A family without this list refuses the
+   * `setup` profile.
+   */
+  setupWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The writes the `settings` profile adds to `read_only`. A family without this list refuses the
+   * `settings` profile.
+   */
+  settingsWriteExceptions?: readonly StandbyWriteException[];
+  /**
+   * The writes the `administration` profile adds to `settings` (whose list it also needs). A
+   * family without both lists refuses the `administration` profile.
+   */
+  administrationWriteExceptions?: readonly StandbyWriteException[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -31,17 +59,48 @@ function pgIdentifier(name: string): string {
   return `"${name}"`;
 }
 
+function exceptionGrantStatements(
+  exceptions: readonly StandbyWriteException[],
+  grantee: string
+): string[] {
+  const statements: string[] = [];
+  for (const exception of exceptions) {
+    const targetTable = pgIdentifier(exception.table);
+    if (exception.tablePrivileges && exception.tablePrivileges.length > 0) {
+      statements.push(
+        `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
+      );
+    }
+    if (exception.updatableColumns && exception.updatableColumns.length > 0) {
+      const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
+      statements.push(`GRANT UPDATE (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
+    }
+  }
+  return statements;
+}
+
 /**
  * Generate revocable, idempotent PostgreSQL GRANT statements for a family's runtime role.
- * Everything in `public` is revoked first in the same transaction so switching from
- * `read_write` to `read_only` (or dropping a column/table) converges cleanly.
+ * Everything in `public` is revoked first in the same transaction so switching between
+ * `read_write`, `read_only` and `setup` (or dropping a column/table) converges cleanly.
  */
 export function buildPostgresRuntimeGrantStatements(
   manifest: RuntimeRolePermissionManifest,
   granteeRole: string,
   profile: RuntimeDatabaseProfile
 ): string[] {
-  if (profile !== 'read_write' && profile !== 'read_only') {
+  if (
+    (profile !== 'read_write' &&
+      profile !== 'read_only' &&
+      profile !== 'setup' &&
+      profile !== 'settings' &&
+      profile !== 'administration') ||
+    (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
+    (profile === 'settings' && !manifest.settingsWriteExceptions?.length) ||
+    (profile === 'administration' &&
+      (!manifest.settingsWriteExceptions?.length ||
+        !manifest.administrationWriteExceptions?.length))
+  ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
   const grantee = pgIdentifier(granteeRole);
@@ -68,19 +127,68 @@ export function buildPostgresRuntimeGrantStatements(
   if (readTargets.length > 0) {
     statements.push(`GRANT SELECT ON TABLE ${readTargets.join(', ')} TO ${grantee}`);
   }
-  for (const exception of manifest.readOnlyWriteExceptions) {
-    const targetTable = pgIdentifier(exception.table);
-    if (exception.tablePrivileges && exception.tablePrivileges.length > 0) {
-      statements.push(
-        `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
-      );
-    }
-    if (exception.updatableColumns && exception.updatableColumns.length > 0) {
-      const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
-      statements.push(`GRANT UPDATE (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
-    }
-  }
+  for (const exceptions of profileWriteExceptions(manifest, profile))
+    statements.push(...exceptionGrantStatements(exceptions, grantee));
   return statements;
+}
+
+/** The write exceptions a restricted profile grants, in grant order (`read_only`'s first). */
+function profileWriteExceptions(
+  manifest: RuntimeRolePermissionManifest,
+  profile: Exclude<RuntimeDatabaseProfile, 'read_write'>
+): ReadonlyArray<readonly StandbyWriteException[]> {
+  return [
+    manifest.readOnlyWriteExceptions,
+    ...(profile === 'setup' ? [manifest.setupWriteExceptions ?? []] : []),
+    ...(profile === 'settings' || profile === 'administration'
+      ? [manifest.settingsWriteExceptions ?? []]
+      : []),
+    ...(profile === 'administration' ? [manifest.administrationWriteExceptions ?? []] : []),
+  ];
+}
+
+/** One privilege a runtime role holds under a profile: on a table, or on one column of it. */
+export interface RuntimeRolePrivilege {
+  table: string;
+  privilege: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
+  /** Set for a column privilege (`UPDATE` of one column). */
+  column?: string;
+}
+
+/**
+ * Every privilege `buildPostgresRuntimeGrantStatements` grants for a profile, one per table (or
+ * column), read from the same manifest lists: what a role left as that profile's grants holds.
+ * For a readiness check of a connected role.
+ */
+export function runtimeRolePrivileges(
+  manifest: RuntimeRolePermissionManifest,
+  profile: RuntimeDatabaseProfile
+): RuntimeRolePrivilege[] {
+  // The same profile validation as the grant statements (unknown or unsupported profiles throw).
+  buildPostgresRuntimeGrantStatements(manifest, 'runtime_role_privileges_check', profile);
+  const targets = [...manifest.tables, ...manifest.views];
+  if (profile === 'read_write')
+    return [
+      ...manifest.tables.flatMap((table) =>
+        (['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const).map((privilege) => ({
+          table,
+          privilege,
+        }))
+      ),
+      ...manifest.views.map((table) => ({ table, privilege: 'SELECT' as const })),
+    ];
+  const privileges: RuntimeRolePrivilege[] = targets.map((table) => ({
+    table,
+    privilege: 'SELECT',
+  }));
+  for (const exceptions of profileWriteExceptions(manifest, profile))
+    for (const exception of exceptions) {
+      for (const privilege of exception.tablePrivileges ?? [])
+        privileges.push({ table: exception.table, privilege });
+      for (const column of exception.updatableColumns ?? [])
+        privileges.push({ table: exception.table, privilege: 'UPDATE', column });
+    }
+  return privileges;
 }
 
 /**
@@ -202,6 +310,174 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
     {
       table: 'admin_credentials',
       updatableColumns: ['counter', 'last_used_at'],
+    },
+  ],
+  // Setup-token passkey enrolment (ar-auth admin-setup-api.ts, consumed atomically by
+  // AdminPasskeyRepository.createFirstPasskeyConsumingSetupToken): mark the token used, insert
+  // the credential, mark the admin's passkey setup complete. Its WHERE/EXISTS reads are SELECT.
+  // No INSERT of an admin user or of a role assignment, and no DELETE: those stay with the owner.
+  setupWriteExceptions: [
+    {
+      table: 'admin_setup_tokens',
+      updatableColumns: ['status', 'used_at', 'used_ip'],
+    },
+    {
+      table: 'admin_credentials',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      table: 'admin_users',
+      updatableColumns: ['passkey_setup_completed', 'updated_at'],
+    },
+  ],
+  // A Settings API save with its admin audit record in one batch (ar-management settings-support
+  // coCommitAudit). Each grant names the statements that need it; reads (WHERE/EXISTS, the
+  // `revision+1` and ON CONFLICT arbiters) are SELECT. No DELETE anywhere, and nothing on admin
+  // users, roles, assignments or credentials beyond `read_only`.
+  settingsWriteExceptions: [
+    {
+      // INSERT: DatabaseSettingsCanonicalStore.createWith (a document's first save, a plain INSERT
+      // in the batch of its record; no view creates one when the audit is co-committed) and
+      // compareAndSetWith's closing guard row (refused by NOT NULL unless the save won). UPDATE:
+      // compareAndSetWith's guarded update (all six columns); markProjected and markPending after
+      // the projection (projection_state, projected_at).
+      table: 'settings_documents',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'document_json',
+        'version_hash',
+        'revision',
+        'projection_state',
+        'updated_at',
+        'projected_at',
+      ],
+    },
+    {
+      // SqlLogIcebergRecordStore.preparePut: the event receipt and the encrypted record rows,
+      // each INSERT ... ON CONFLICT(id) DO UPDATE SET state=...
+      table: 'log_iceberg_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['state'],
+    },
+    {
+      // adminAuditReceiptStatement: INSERT ... ON CONFLICT(id) DO UPDATE SET receipt_hmac=...
+      table: 'admin_audit_log',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['receipt_hmac'],
+    },
+  ],
+  // Managing the administrators themselves (ar-management's `m2_admin` routes), each change in
+  // one transaction with its audit record (admin-audited-mutation.ts). Each grant names the
+  // repository methods that need it. Nothing on the audit tables beyond `settings`, nothing on
+  // invitations, setup tokens, machine principals or agent tables, and no INSERT of an admin
+  // user: an account is still created only by the setup enrolment's owner.
+  administrationWriteExceptions: [
+    {
+      // AdminUserRepository.updateAdminUser (email, name, status, mfa_enabled), suspendAccount,
+      // activateAccount, unlockAccount, deactivateAccount (is_active). Never a DELETE.
+      table: 'admin_users',
+      updatableColumns: [
+        'email',
+        'name',
+        'status',
+        'mfa_enabled',
+        'is_active',
+        'failed_login_count',
+        'locked_until',
+        // AdminSecondFactorRepository.insertWebAuthn: the re-enrolment window it uses up.
+        'second_factor_reenroll_until',
+        'updated_at',
+      ],
+    },
+    {
+      // AdminPasskeyRepository.createPasskey, updateDeviceName, deletePasskeyIfUserHasAnother;
+      // AdminSecondFactorRepository.insertWebAuthn, recordUse (backup_state) and revoke (status,
+      // revoked_at). `counter` and `last_used_at` are `read_only`'s.
+      table: 'admin_credentials',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['device_name', 'backup_state', 'status', 'revoked_at', 'updated_at'],
+    },
+    {
+      // AdminSessionRepository.recordPasskeyVerification and recordSecondFactorVerification (the
+      // caller's re-authentication evidence); AdminSecondFactorRepository.revoke clears the
+      // second factor's. INSERT, DELETE and `last_activity_at` are `read_only`'s.
+      table: 'admin_sessions',
+      updatableColumns: [
+        'passkey_verified_at',
+        'passkey_credential_id',
+        'second_factor_id',
+        'second_factor_verified_at',
+      ],
+    },
+    {
+      // AdminRoleRepository.createRole, updateRole, deleteRole.
+      table: 'admin_roles',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'display_name',
+        'description',
+        'permissions_json',
+        'hierarchy_level',
+        'inherits_from',
+        'updated_at',
+      ],
+    },
+    {
+      // AdminRoleAssignmentRepository.assignRole, updateAssignment, removeAssignment(ById).
+      table: 'admin_role_assignments',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['scope_type', 'scope_id', 'expires_at'],
+    },
+    {
+      // AdminGroupRepository.create, update, delete; `revision` moves with each role grant change.
+      table: 'admin_groups',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['display_name', 'description', 'revision', 'updated_at'],
+    },
+    {
+      // AdminGroupRepository.addMember, removeMember (and the group's own delete).
+      table: 'admin_group_members',
+      tablePrivileges: ['INSERT', 'DELETE'],
+    },
+    {
+      // AdminGroupRepository.addGrant, updateGrantExpiry, removeGrant (and the group's delete).
+      table: 'admin_group_role_grants',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['expires_at', 'updated_at'],
+    },
+    {
+      // AdminIpAllowlistRepository.createEntry, updateEntry, enableEntry, disableEntry,
+      // deleteEntry.
+      table: 'admin_ip_allowlist',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['ip_range', 'ip_version', 'description', 'enabled', 'updated_at'],
+    },
+    {
+      // AdminNoticeRepository.create (the console notice a group change leaves) and resolve /
+      // resolveWithEvent.
+      table: 'admin_notices',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['resolved_at', 'resolved_by'],
+    },
+    {
+      // AdminNoticeRepository.dismiss: the caller's own dismissal row, ON CONFLICT DO NOTHING.
+      table: 'admin_notice_deliveries',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      // AdminNoticeRepository.resolveWithEvent: the operational notification behind the notice.
+      table: 'internal_notification_events',
+      updatableColumns: ['status', 'updated_at', 'last_error', 'next_attempt_at'],
+    },
+    {
+      // AdminNoticeRepository.resolveWithEvent: that notification's coordination row.
+      table: 'admin_coordination_state',
+      updatableColumns: ['status', 'updated_at'],
+    },
+    {
+      // AdminOnboardingRepository: the caller's own marks, set and cleared.
+      table: 'admin_onboarding_progress',
+      tablePrivileges: ['INSERT', 'DELETE'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;

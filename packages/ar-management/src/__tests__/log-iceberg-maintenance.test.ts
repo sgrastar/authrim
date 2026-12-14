@@ -16,6 +16,10 @@ const mocks = vi.hoisted(() => ({
   retention: vi.fn(),
   snapshots: vi.fn(),
   erasure: vi.fn(),
+  hotExpiry: vi.fn(),
+  hotPurge: vi.fn(),
+  hotPurgeReverify: vi.fn(),
+  erasureReverify: vi.fn(),
   parse: vi.fn(),
   activate: vi.fn(),
   reconcile: vi.fn(),
@@ -51,6 +55,12 @@ vi.mock('@authrim/ar-lib-core/services/log-iceberg-retention', () => ({
 }));
 vi.mock('@authrim/ar-lib-core/services/log-iceberg-subject-erasure', () => ({
   eraseLogIcebergSubject: mocks.erasure,
+  runLogIcebergHotOnlySubjectErasureReverification: mocks.erasureReverify,
+}));
+vi.mock('@authrim/ar-lib-core/services/log-iceberg-hot-only-deletion', () => ({
+  runLogIcebergHotOnlyExpiry: mocks.hotExpiry,
+  runLogIcebergHotOnlyTenantPurge: mocks.hotPurge,
+  runLogIcebergHotOnlyTenantPurgeReverification: mocks.hotPurgeReverify,
 }));
 const env = {} as Env;
 Object.assign(env, {
@@ -81,6 +91,14 @@ describe('new-mode maintenance on the existing minute tick', () => {
     mocks.retention.mockResolvedValue({ complete: false, progressed: false });
     mocks.snapshots.mockResolvedValue({ complete: false, progressed: false });
     mocks.erasure.mockResolvedValue({ complete: false });
+    mocks.hotExpiry.mockResolvedValue({ removed: 0, failed: 0, deferred: 0, complete: true });
+    mocks.hotPurge.mockResolvedValue({
+      removed: 0,
+      failed: 0,
+      deferred: 0,
+      completed: 0,
+      complete: true,
+    });
     // No override stored: the resolver answers with the declared default.
     mocks.settings.mockResolvedValue({ values: { [SECONDS]: 30 }, sources: {}, locked: [] });
   });
@@ -130,6 +148,117 @@ describe('new-mode maintenance on the existing minute tick', () => {
     expect(mocks.query).not.toHaveBeenCalled();
     expect(mocks.export).not.toHaveBeenCalled();
     expect(mocks.snapshots).not.toHaveBeenCalled();
+    // Local staging keeps today's behaviour: no hot-only deletion either.
+    for (const step of [mocks.hotExpiry, mocks.hotPurge, mocks.erasure])
+      expect(step).not.toHaveBeenCalled();
+  });
+  const hotOnly = {
+    mode: 'scheduled',
+    localStagingOnly: true,
+    hotOnly: true,
+    exportIntervalMinutes: null,
+    tableUuid: null,
+    generation: 'generation',
+  };
+  it('runs every database-local deletion in hot-only, and nothing that needs the remote archive', async () => {
+    mocks.parse.mockReturnValue(hotOnly);
+    mocks.query.mockResolvedValueOnce([
+      {
+        id: 'b'.repeat(64),
+        tenant_id: 'tenant-a',
+        subject_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      },
+    ]);
+    // An export minute for any interval: it must still not export.
+    expect(await tick(0)).toEqual({ ran: true, mode: 'scheduled' });
+    expect(mocks.reconcile).toHaveBeenCalledOnce();
+    for (const step of [mocks.hotExpiry, mocks.hotPurge]) {
+      expect(step).toHaveBeenCalledOnce();
+      const [stepEnv, options] = step.mock.calls[0] as [Env, { deadline: number }];
+      expect(stepEnv).toBe(env);
+      expect(Number.isSafeInteger(options.deadline)).toBe(true);
+    }
+    expect(mocks.erasure).toHaveBeenCalledWith(env, {
+      tenantId: 'tenant-a',
+      sourceDataset: 'pii.pii_log',
+      subjectId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    });
+    // Only the erasure page is read: no retention or PII purge scope of the remote archive.
+    expect(mocks.query).toHaveBeenCalledOnce();
+    expect(String(mocks.query.mock.calls[0][0])).toContain('FROM log_iceberg_governance');
+    expect(mocks.put).toHaveBeenCalledWith('jobs:log-iceberg:erasure-cursor:generation', '');
+    for (const step of [mocks.export, mocks.retention, mocks.snapshots, mocks.delivery])
+      expect(step).not.toHaveBeenCalled();
+  });
+  it('re-verifies completed purges and erasures in hot-only, each with its own share after the requested work', async () => {
+    mocks.parse.mockReturnValue(hotOnly);
+    const order: string[] = [];
+    let clock = 1_000_000;
+    const now = vi.spyOn(Date, 'now').mockImplementation(() => clock);
+    try {
+      // The requested purge uses up far more than its own budget.
+      mocks.hotPurge.mockImplementation(async () => {
+        order.push('purge');
+        clock += 60_000;
+        return { removed: 0, failed: 0, deferred: 0, completed: 0, complete: true };
+      });
+      const reverify = (name: string) => async (_env: Env, options: { deadline: number }) => {
+        order.push(name);
+        // Still has its own time left when it starts.
+        expect(options.deadline).toBeGreaterThan(clock);
+        return { verified: 1, stragglers: 0, failed: 0, deferred: 0 };
+      };
+      mocks.hotPurgeReverify.mockImplementation(reverify('purge_reverify'));
+      mocks.erasureReverify.mockImplementation(reverify('erasure_reverify'));
+      await expect(tick(0)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+      expect(order).toEqual(['purge', 'purge_reverify', 'erasure_reverify']);
+      for (const step of [mocks.hotPurgeReverify, mocks.erasureReverify]) {
+        expect(step).toHaveBeenCalledOnce();
+        const [stepEnv, options] = step.mock.calls[0] as [Env, { deadline: number }];
+        expect(stepEnv).toBe(env);
+        expect(Number.isSafeInteger(options.deadline)).toBe(true);
+      }
+      // A failed re-verification is a failed run.
+      mocks.erasureReverify.mockResolvedValueOnce({
+        verified: 0,
+        stragglers: 0,
+        failed: 1,
+        deferred: 0,
+      });
+      await expect(tick(0)).rejects.toThrow('log_iceberg_maintenance_deferred');
+    } finally {
+      now.mockRestore();
+    }
+  });
+  it('re-verifies nothing outside hot-only', async () => {
+    mocks.parse.mockReturnValue({ mode: 'scheduled', localStagingOnly: true });
+    await tick();
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      exportIntervalMinutes: 10,
+      generation: 'generation',
+      tableUuid: 'uuid',
+    });
+    await tick(1);
+    for (const step of [mocks.hotPurgeReverify, mocks.erasureReverify])
+      expect(step).not.toHaveBeenCalled();
+  });
+  it('reports a failed hot-only deletion, but not one a tenant backup deferred', async () => {
+    mocks.parse.mockReturnValue(hotOnly);
+    mocks.hotExpiry.mockResolvedValueOnce({ removed: 0, failed: 0, deferred: 2, complete: false });
+    await expect(tick(0)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+    mocks.hotPurge.mockResolvedValueOnce({
+      removed: 0,
+      failed: 1,
+      deferred: 0,
+      completed: 0,
+      complete: false,
+    });
+    await expect(tick(0)).rejects.toThrow('log_iceberg_maintenance_deferred');
+    mocks.hotExpiry.mockRejectedValueOnce(new Error('log_iceberg_admin_database_unavailable'));
+    await expect(tick(0)).rejects.toThrow('log_iceberg_maintenance_deferred');
+    // A failing stage does not stop the later ones.
+    expect(mocks.hotPurge).toHaveBeenCalledTimes(3);
   });
   it('stops a waiting scope after one step and advances past a failing tenant', async () => {
     const a = { id: 'a'.repeat(64), tenant_id: 'tenant-a', source_dataset: 'core.audit_log' };
@@ -366,6 +495,37 @@ describe('the run log', () => {
     mocks.delivery.mockRejectedValue(new TenantBackupMutationDeferredError());
     await tick(1);
     expect(lines(info)[0]?.failures).toEqual([]);
+    info.mockRestore();
+  });
+  it('logs the work hot-only stages deferred, a skipped re-verification visit included, without failing', async () => {
+    const info = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    mocks.parse.mockReturnValue({
+      mode: 'scheduled',
+      hotOnly: true,
+      exportIntervalMinutes: null,
+      tableUuid: null,
+      generation: 'generation',
+    });
+    mocks.hotExpiry.mockResolvedValue({ removed: 0, failed: 0, deferred: 2, complete: false });
+    mocks.hotPurge.mockResolvedValue({
+      removed: 0,
+      failed: 0,
+      deferred: 0,
+      completed: 0,
+      complete: true,
+    });
+    mocks.hotPurgeReverify.mockResolvedValue({
+      verified: 1,
+      stragglers: 0,
+      failed: 0,
+      deferred: 0,
+    });
+    mocks.erasureReverify.mockResolvedValue({ verified: 0, stragglers: 0, failed: 0, deferred: 1 });
+    await expect(tick(0)).resolves.toEqual({ ran: true, mode: 'scheduled' });
+    const [line] = lines(info);
+    expect(line?.message).toBe('Log archive maintenance run completed');
+    expect(line?.failures).toEqual([]);
+    expect(line?.deferred).toEqual({ expiry: 2, erasure_reverify: 1 });
     info.mockRestore();
   });
 });

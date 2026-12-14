@@ -11,6 +11,13 @@ Metadata:
       - Pin the artifact, fixture, and input secret versions before deployment.
       - Keep DB administration separate from serving; invocation inputs cannot override destinations.
 Parameters:
+  DeploymentKind:
+    Type: String
+    Default: restored_tenant
+    AllowedValues: [restored_tenant, fresh_environment]
+    Description: >-
+      restored_tenant restores the pinned fixture; fresh_environment has no fixture (the three
+      Fixture parameters stay empty), requires AdminDatabase and runs only initialize and admin setup.
   AuthStateTableArn:
     Type: String
     Default: ''
@@ -64,8 +71,23 @@ Parameters:
   AdminDatabaseProfile:
     Type: String
     Default: read_only
-    AllowedValues: [read_only, read_write]
-    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes. Used only with AdminDatabase enabled.
+    AllowedValues: [read_only, read_write, setup, settings, administration]
+    Description: Rights of the Admin runtime role (admin_runtime suffix); read_only allows only sign-in writes, setup adds first-administrator passkey enrolment, settings adds the environment banner save with its admin audit, administration adds managing the administrators themselves. Used only with AdminDatabase enabled.
+  ControlDatabase:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in separate Control database (control suffix) whose control_runtime role may only read the release rollout fence's tables; fresh_environment only, set only on a new InitializationId.
+  AdminAuditStore:
+    Type: String
+    Default: disabled
+    AllowedValues: [disabled, enabled]
+    Description: Opt-in admin audit log store (keys generated once by the maintenance job); fresh_environment with AdminDatabase only.
+  SigningKeyKmsKeyArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):kms:[a-z0-9-]+:[0-9]{12}:key/[A-Za-z0-9-]+$'
+    Description: Opt-in (empty = off) SigningKeyKmsKeyArn output of the signing-key stack, the KMS key that wraps the data keys of the sealed OIDC signing-key state in the core database (the job's initialize-signing-keys and rotate-signing-keys actions); fresh_environment only.
   JobPermissionsBoundaryArn:
     Type: String
     AllowedPattern: '^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:policy/authrim-dr/boundary/[A-Za-z0-9+=,.@_-]+$'
@@ -95,19 +117,61 @@ Parameters:
     Description: Pinned S3 version of the reviewed Lambda ZIP.
   FixtureKey:
     Type: String
-    MinLength: 1
+    Default: ''
     MaxLength: 1024
-    AllowedPattern: '^[^*?]+$'
-    Description: Exact pinned synthetic fixture manifest key under AssetPrefix.
+    AllowedPattern: '^$|^[^*?]+$'
+    Description: Exact pinned fixture manifest key under AssetPrefix; empty exactly for fresh_environment.
   FixtureVersionId:
     Type: String
-    MinLength: 1
+    Default: ''
     MaxLength: 1024
-    Description: Pinned S3 version of the fixture manifest.
+    Description: Pinned S3 version of the fixture manifest; empty exactly for fresh_environment.
   FixtureSha256:
     Type: String
-    AllowedPattern: '^[0-9a-f]{64}$'
-    Description: Trusted SHA256 of the versioned fixture manifest bytes.
+    Default: ''
+    AllowedPattern: '^$|^[0-9a-f]{64}$'
+    Description: Trusted SHA256 of the versioned fixture manifest bytes; empty exactly for fresh_environment.
+Rules:
+  RestoredTenantRequiresFixture:
+    RuleCondition: !Equals [!Ref DeploymentKind, restored_tenant]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref FixtureKey, '']]
+        AssertDescription: A restored tenant requires FixtureKey.
+      - Assert: !Not [!Equals [!Ref FixtureVersionId, '']]
+        AssertDescription: A restored tenant requires FixtureVersionId.
+      - Assert: !Not [!Equals [!Ref FixtureSha256, '']]
+        AssertDescription: A restored tenant requires FixtureSha256.
+  FreshEnvironmentHasNoFixture:
+    RuleCondition: !Equals [!Ref DeploymentKind, fresh_environment]
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref FixtureKey, '']
+          - !Equals [!Ref FixtureVersionId, '']
+          - !Equals [!Ref FixtureSha256, '']
+        AssertDescription: A fresh environment has no fixture.
+      - Assert: !Equals [!Ref AdminDatabase, enabled]
+        AssertDescription: A fresh environment requires the Admin database family.
+      - Assert: !And
+          - !Equals [!Ref BrowserSpSecretArn, '']
+          - !Equals [!Ref AuthStateTableArn, '']
+        AssertDescription: A fresh environment has no browser SP secret and keeps PostgreSQL state.
+  ControlDatabaseRequiresFreshEnvironment:
+    RuleCondition: !Equals [!Ref ControlDatabase, enabled]
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The Control database family is for a fresh environment only.
+  AdminAuditStoreRequiresFreshAdminDatabase:
+    RuleCondition: !Equals [!Ref AdminAuditStore, enabled]
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref DeploymentKind, fresh_environment]
+          - !Equals [!Ref AdminDatabase, enabled]
+        AssertDescription: The admin audit store is for a fresh environment with the Admin database only.
+  SigningKeyStoreRequiresFreshEnvironment:
+    RuleCondition: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The signing-key store is for a fresh environment only.
 Conditions:
   HasAuthStateTable:
     Fn::Not:
@@ -115,10 +179,14 @@ Conditions:
           - Ref: AuthStateTableArn
           - ''
   HasBrowserSpSecret: !Not [!Equals [!Ref BrowserSpSecretArn, '']]
+  IsFreshEnvironment: !Equals [!Ref DeploymentKind, fresh_environment]
   HasAdminDatabase: !Equals [!Ref AdminDatabase, enabled]
-  HasAdminReadWrite: !And
+  HasAdminNonDefaultProfile: !And
     - !Condition HasAdminDatabase
-    - !Equals [!Ref AdminDatabaseProfile, read_write]
+    - !Not [!Equals [!Ref AdminDatabaseProfile, read_only]]
+  HasControlDatabase: !Equals [!Ref ControlDatabase, enabled]
+  HasAdminAuditStore: !Equals [!Ref AdminAuditStore, enabled]
+  HasSigningKeyStore: !Not [!Equals [!Ref SigningKeyKmsKeyArn, '']]
 Resources:
   RuntimeSecret:
     Type: AWS::SecretsManager::Secret
@@ -223,6 +291,15 @@ Resources:
                   Action: [secretsmanager:GetSecretValue, secretsmanager:PutSecretValue]
                   Resource: !Ref BrowserSpSecretArn
                 - !Ref 'AWS::NoValue'
+              - !If
+                - HasSigningKeyStore
+                - Effect: Allow
+                  Action: [kms:GenerateDataKey, kms:Decrypt]
+                  Resource: !Ref SigningKeyKmsKeyArn
+                  Condition:
+                    StringEquals:
+                      kms:EncryptionContext:purpose: authrim-key-manager-state
+                - !Ref 'AWS::NoValue'
               - Effect: Allow
                 Action:
                   [
@@ -290,16 +367,24 @@ Resources:
             - !Ref 'AWS::NoValue'
           AUTHRIM_AWS_ADMIN_DATABASE: !If [HasAdminDatabase, enabled, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_ADMIN_DATABASE_PROFILE:
-            !If [HasAdminReadWrite, read_write, !Ref 'AWS::NoValue']
+            !If [HasAdminNonDefaultProfile, !Ref AdminDatabaseProfile, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_CONTROL_DATABASE: !If [HasControlDatabase, enabled, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_ADMIN_AUDIT_STORE: !If [HasAdminAuditStore, enabled, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_SIGNING_KEY_KMS_KEY_ARN:
+            !If [HasSigningKeyStore, !Ref SigningKeyKmsKeyArn, !Ref 'AWS::NoValue']
           AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecret
           AUTHRIM_AWS_INITIALIZATION_ID: !Ref InitializationId
           AUTHRIM_AWS_DATABASE_PREFIX: !Ref DatabasePrefix
           AUTHRIM_AWS_ASSETS_BUCKET: !Ref AssetsBucketName
           AUTHRIM_AWS_BUCKET_OWNER: !Ref BucketOwnerAccountId
           AUTHRIM_AWS_ASSET_PREFIX: !Ref AssetPrefix
-          AUTHRIM_AWS_FIXTURE_KEY: !Ref FixtureKey
-          AUTHRIM_AWS_FIXTURE_VERSION_ID: !Ref FixtureVersionId
-          AUTHRIM_AWS_FIXTURE_SHA256: !Ref FixtureSha256
+          AUTHRIM_AWS_DEPLOYMENT_KIND:
+            !If [IsFreshEnvironment, fresh_environment, !Ref 'AWS::NoValue']
+          AUTHRIM_AWS_FIXTURE_KEY: !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Ref FixtureKey]
+          AUTHRIM_AWS_FIXTURE_VERSION_ID:
+            !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Ref FixtureVersionId]
+          AUTHRIM_AWS_FIXTURE_SHA256:
+            !If [IsFreshEnvironment, !Ref 'AWS::NoValue', !Ref FixtureSha256]
           NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
       LoggingConfig:
         LogFormat: JSON

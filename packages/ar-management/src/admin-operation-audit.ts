@@ -13,15 +13,18 @@
  */
 import type { Context } from 'hono';
 import {
+  AdminAuditLogRepository,
   AuditLogDeliveryError,
   createAuditLog,
   createLogger,
   getLogger,
   isTenantAuditActionFailClosed,
   mapLegacyAuditResult,
+  requireDedicatedAdminDatabaseAdapter,
   resolveAuditEventFailureBehavior,
   type AdminAuthContext,
   type Env,
+  type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import { buildAdminAuditRow, writeAdminAuditRowOrThrow } from './admin-shared';
 
@@ -194,6 +197,54 @@ export async function recordAdminOperationAudit(
     });
   }
   return recordId;
+}
+
+/** An admin operation's audit record, prepared for the caller's own atomic batch. */
+export interface PreparedAdminOperationAudit {
+  /** The admin audit record's ID. */
+  readonly id: string;
+  /** The receipt and the encrypted record; each must write exactly one row. */
+  readonly statements: readonly PreparedStatement[];
+  /** Reads the receipt back once the batch has committed; throws when it is not there. */
+  confirm(this: void): Promise<void>;
+}
+
+/**
+ * The record recordAdminOperationAudit would write, as statements for the caller's batch: its
+ * change and this record commit together or not at all. Always fails closed: any missing piece
+ * (tenant, administrator, a log store in scheduled mode on PostgreSQL) throws, whatever the
+ * action's audit class, so the caller refuses its change. No end-user history entry is written.
+ */
+export async function prepareAdminOperationAudit(
+  c: AdminContext,
+  input: Omit<AdminOperationAuditInput, 'endUser'>
+): Promise<PreparedAdminOperationAudit> {
+  const routedTenant = input.tenantId ?? contextValue(c, 'tenantId');
+  const tenantId = typeof routedTenant === 'string' ? routedTenant.trim() : '';
+  if (!tenantId)
+    throw new AuditLogDeliveryError('admin_audit_tenant_required', input.action, 'unknown');
+  if (!contextValue(c, 'adminAuth'))
+    throw new AuditLogDeliveryError('admin_audit_actor_required', input.action, tenantId);
+  const metadata = input.metadata ?? {};
+  const row = await buildAdminAuditRow(
+    c,
+    {
+      action: input.action,
+      resourceType: input.resourceType,
+      resourceId: input.resourceId,
+      result: input.result ?? inferResult(input.action, metadata),
+      severity: ADMIN_SEVERITY[input.severity ?? 'info'],
+      metadata,
+      before: input.before,
+      after: input.after,
+    },
+    { tenantId }
+  );
+  const prepared = await new AdminAuditLogRepository(
+    requireDedicatedAdminDatabaseAdapter(c.env, 'admin-operation-audit'),
+    c.env
+  ).prepareAuditLog(row);
+  return { id: prepared.id, statements: prepared.statements, confirm: prepared.confirm };
 }
 
 export interface AdminOperationAuditFromEnvInput {

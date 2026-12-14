@@ -7,11 +7,25 @@
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
-import { createNoRolloutControlReadPort } from '../control/local-control-port';
+import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
+import type { RuntimeDataPorts } from '@authrim/ar-lib-core/types/runtime-data-ports';
+import {
+  createNoRolloutControlReadPort,
+  type LocalControlReadPort,
+} from '../control/local-control-port';
 import { createAwsRuntimeDataPorts, type AwsDataTenantInventory } from '../data-runtime';
+import { createAwsEventRuntimePorts } from '../event-runtime';
 import type { AwsAdminApiConfig } from './admin-api-config';
-import { normalizeAwsAdminApiConfig, sharesAwsAdminHost } from './admin-api-config';
+import {
+  AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
+  AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
+  awsAdminApiComposesWrites,
+  normalizeAwsAdminApiConfig,
+  sharesAwsAdminHost,
+} from './admin-api-config';
+import { awsAdminAuditLogStoreEnv, type AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminDatabaseAdapter } from './admin-database';
+import { createAdminSetupClosedCheck } from './admin-setup-state';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   createAwsAdminWebAuthnChallengeStore,
@@ -21,6 +35,7 @@ import {
 /** The Admin API mode each configured mode composes (by value, never by default). */
 const ADMIN_API_MODES = {
   read_only: 'read_only',
+  read_write: 'read_write',
 } as const satisfies Record<AwsAdminApiConfig['mode'], string>;
 
 /** The bindings the admin Env adds or replaces; nothing else differs from the tenant Env. */
@@ -28,13 +43,42 @@ export const AWS_ADMIN_ENV_KEYS = [
   'DB',
   'DB_ADMIN',
   'ADMIN_API_MODE',
+  // Set (to `enabled`) under the `m0_setup` profile only; removed under `m0`.
+  'ADMIN_API_READ_ONLY_SETUP_ENROLMENT',
   'ADMIN_WEBAUTHN_CHALLENGE_STORE',
   'ADMIN_UI_URL',
   'ALLOWED_ORIGINS',
   'LOGGING_CURSOR_HMAC_SECRET',
   'RUNTIME_DATA_PORTS',
   'CONTROL',
+  // The admin side's own event port (ADMIN_EVENT_TYPE), over the same audit writer.
+  'EVENT_RUNTIME_PORTS',
 ] as const;
+
+/**
+ * The bindings the admin audit log store adds (admin-audit-store.ts): the hot-only log store's
+ * configuration and keys, and the switch that commits each settings change with its audit record.
+ * Present exactly when the store is composed; otherwise removed, whatever the base carried.
+ */
+export const AWS_ADMIN_AUDIT_STORE_ENV_KEYS = [
+  'AUTHRIM_LOG_ARCHIVE_MODE',
+  'AUTHRIM_LOG_ARCHIVE_HOT_ONLY',
+  'AUTHRIM_LOG_ARCHIVE_STORAGE_GENERATION',
+  'AUTHRIM_LOG_ARCHIVE_SCHEMA_VERSION',
+  'AUTHRIM_LOG_ARCHIVE_ACTIVATED_AT',
+  'LOG_ARCHIVE_ROOT_KEYRING',
+  'OBJECT_ENCRYPTION_ROOT_KEY',
+  'OBJECT_ENCRYPTION_KEY_VERSION',
+  'LOG_ARCHIVE_CONTENT_HMAC_KEY',
+  'ADMIN_SETTINGS_AUDIT_CO_COMMIT',
+] as const;
+
+/**
+ * The event types an admin Env accepts: two or more segments. Admin sign-out publishes
+ * `user.logout` besides `session.user.destroyed`; the tenant runtime's pattern (three or more)
+ * would refuse it and fail the sign-out with 503.
+ */
+export const ADMIN_EVENT_TYPE = /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/u;
 
 /**
  * Left out of the admin Env even if the tenant Env ever carried them: the PII database binding
@@ -65,6 +109,11 @@ export interface AwsAdminDatabases {
   core: DatabaseAdapter;
   /** Admin-only SELECT-only connection to the tenant's PII database (int8 as numbers). */
   pii: DatabaseAdapter;
+  /**
+   * A fresh environment with the Control database only: its runtime role's connection, which may
+   * SELECT the release rollout fence's tables and nothing else. The restored path never has it.
+   */
+  control?: DatabaseAdapter;
 }
 
 export interface CreateAwsAdminEnvInput {
@@ -102,23 +151,62 @@ function adminInventory(
   };
 }
 
-/** Derive the admin Env. Pure: it opens nothing (the adapters connect on their first query). */
-export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
+/** What every admin Env adds, whichever way its base was obtained. */
+export interface ComposeAwsAdminEnvInput {
+  tenantId: string;
+  config: AwsAdminApiConfig;
+  databases: AwsAdminDatabases;
+  /** The admin side's account routing, over the admin-only Core and PII connections. */
+  dataPorts: RuntimeDataPorts;
+  state: AwsAdminChallengeKeyStore;
+  loggingCursorHmacSecret: string;
+  /** The durable audit writer of `tenantId`; the admin event port records through it. */
+  audit: AuditRuntimePorts;
+  /**
+   * The release rollout fence's Control read, over a real Control database (a fresh environment
+   * that has one). Absent: the no-rollout port, which only a read-only Admin API may compose.
+   */
+  control?: LocalControlReadPort;
+  /**
+   * The admin audit log store (a fresh environment that has one). Required by a composition that
+   * writes: each settings change then commits with its encrypted audit record or not at all.
+   */
+  auditStore?: AwsAdminAuditLogStore;
+}
+
+/**
+ * The tenant-independent part of the admin Env: `base` (copied, never mutated) without the
+ * AWS_ADMIN_ENV_UNSET bindings, plus the AWS_ADMIN_ENV_KEYS. Shared by the restored-tenant path
+ * (base: the tenant Env) and the fresh-environment path (base: admin-fresh-env.ts).
+ */
+export function composeAwsAdminEnv(
+  base: Readonly<Record<string, unknown>>,
+  input: ComposeAwsAdminEnvInput
+): Env {
   const config = normalizeAwsAdminApiConfig(input.config);
-  if (input.tenantEnv.DEFAULT_TENANT_ID !== input.tenantId)
-    throw new Error('aws_admin_env_tenant_conflict');
-  // A separate host keeps admin passkeys (rpID) and the admin session cookie off the tenant host.
-  if (sharesAwsAdminHost(config.origin, String(input.tenantEnv.ISSUER_URL)))
-    throw new Error('aws_admin_api_origin_conflict');
   const mode = ADMIN_API_MODES[config.mode];
-  const env: Record<string, unknown> = { ...input.tenantEnv };
+  if (typeof input.audit?.append !== 'function') throw new Error('aws_admin_env_audit_missing');
+  if (awsAdminApiComposesWrites(config)) {
+    if (!input.control) throw new Error(AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED);
+    if (!input.auditStore) throw new Error(AWS_ADMIN_API_AUDIT_STORE_REQUIRED);
+  }
+  const env: Record<string, unknown> = { ...base };
   for (const name of AWS_ADMIN_ENV_UNSET) delete env[name];
+  for (const name of AWS_ADMIN_AUDIT_STORE_ENV_KEYS) delete env[name];
+  if (input.auditStore)
+    Object.assign(env, {
+      ...awsAdminAuditLogStoreEnv(input.auditStore),
+      ADMIN_SETTINGS_AUDIT_CO_COMMIT: 'enabled',
+    } satisfies Record<(typeof AWS_ADMIN_AUDIT_STORE_ENV_KEYS)[number], string>);
   Object.assign(env, {
     // The tenant directory the tenant list and tenant info read (ar-management admin-tenants.ts,
     // admin-info.ts accept a runtime adapter in place of D1): the admin-only Core connection.
     DB: input.databases.core,
     DB_ADMIN: input.databases.admin,
     ADMIN_API_MODE: mode,
+    // Lets the read-only Admin API take the three setup-token enrolment requests. Composed from
+    // the route profile only; under `m0` it is deleted below, whatever the base carried.
+    ADMIN_API_READ_ONLY_SETUP_ENROLMENT: config.profile === 'm0_setup' ? 'enabled' : undefined,
     ADMIN_WEBAUTHN_CHALLENGE_STORE: createAwsAdminWebAuthnChallengeStore({
       state: input.state,
       tenantId: input.tenantId,
@@ -131,13 +219,41 @@ export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
     // refuse an Origin other than the console's before delegating.
     ALLOWED_ORIGINS: config.origin,
     LOGGING_CURSOR_HMAC_SECRET: input.loggingCursorHmacSecret,
-    RUNTIME_DATA_PORTS: createAwsRuntimeDataPorts([
-      adminInventory(input.inventory, input.databases),
-    ]),
-    // No Control database: answers "no rollout", which it only builds for a read-only Admin API.
-    CONTROL: createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
+    RUNTIME_DATA_PORTS: input.dataPorts,
+    // Only getReleaseMigrationRolloutStatus is offered; every other Control method is absent, so
+    // shared code that needs one refuses by name. With no Control database the port answers "no
+    // rollout", which it only builds for a read-only Admin API.
+    CONTROL: input.control ?? createNoRolloutControlReadPort({ env: { ADMIN_API_MODE: mode } }),
+    // Never the base's: a restored tenant's event port takes three-segment types only.
+    EVENT_RUNTIME_PORTS: createAwsEventRuntimePorts({
+      tenantId: input.tenantId,
+      audit: input.audit,
+      typePattern: ADMIN_EVENT_TYPE,
+    }),
   } satisfies Record<(typeof AWS_ADMIN_ENV_KEYS)[number], unknown>);
+  if (env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT === undefined)
+    delete env.ADMIN_API_READ_ONLY_SETUP_ENROLMENT;
   return env as unknown as Env;
+}
+
+/** Derive the admin Env. Pure: it opens nothing (the adapters connect on their first query). */
+export function createAwsAdminEnv(input: CreateAwsAdminEnvInput): Env {
+  const config = normalizeAwsAdminApiConfig(input.config);
+  if (input.tenantEnv.DEFAULT_TENANT_ID !== input.tenantId)
+    throw new Error('aws_admin_env_tenant_conflict');
+  // A separate host keeps admin passkeys (rpID) and the admin session cookie off the tenant host.
+  if (sharesAwsAdminHost(config.origin, String(input.tenantEnv.ISSUER_URL)))
+    throw new Error('aws_admin_api_origin_conflict');
+  return composeAwsAdminEnv(input.tenantEnv as unknown as Record<string, unknown>, {
+    tenantId: input.tenantId,
+    config,
+    databases: input.databases,
+    dataPorts: createAwsRuntimeDataPorts([adminInventory(input.inventory, input.databases)]),
+    state: input.state,
+    loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+    // The tenant's own audit writer (bootstrap.ts sets it on the tenant Env), for this tenant.
+    audit: input.tenantEnv.AUDIT_RUNTIME_PORTS as AuditRuntimePorts,
+  });
 }
 
 export interface AwsAdminRuntime {
@@ -152,6 +268,11 @@ export interface AwsAdminRuntime {
   readonly rateLimit: RateLimitStore;
   /** The admin Env, built on first use and reused for the life of the Lambda instance. */
   env(): Env;
+  /**
+   * Whether the first platform administrator has enrolled (admin-setup-state.ts), read through
+   * the admin Env's Admin database. Only "closed" is cached. Used by the `m0_setup` routes.
+   */
+  isSetupClosed(this: void): Promise<boolean>;
   /** Closes the admin connections; called with the tenant runtime's own close. */
   close(): Promise<void>;
 }
@@ -177,40 +298,84 @@ export interface CreateAwsAdminRuntimeInput {
 
 /** Lazy, once-per-instance admin composition; nothing is opened until `env()` is first called. */
 export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdminRuntime {
+  return createLazyAwsAdminRuntime({
+    config: input.config,
+    assertReady: input.assertReady,
+    rateLimit: input.rateLimit,
+    adminDatabaseUrl: input.adminDatabaseUrl,
+    adminCoreDatabaseUrl: input.adminCoreDatabaseUrl,
+    adminPiiDatabaseUrl: input.adminPiiDatabaseUrl,
+    ...(input.createDatabase ? { createDatabase: input.createDatabase } : {}),
+    compose: (config, databases) =>
+      createAwsAdminEnv({
+        tenantEnv: input.tenantEnv,
+        tenantId: input.tenantId,
+        config,
+        databases,
+        inventory: input.inventory,
+        state: input.state,
+        loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+      }),
+  });
+}
+
+export interface CreateLazyAwsAdminRuntimeInput {
+  config: AwsAdminApiConfig;
+  assertReady(this: void): Promise<void>;
+  rateLimit: RateLimitStore;
+  adminDatabaseUrl: string;
+  adminCoreDatabaseUrl: string;
+  adminPiiDatabaseUrl: string;
+  /** The Control database's runtime role URL; a fresh environment with that family only. */
+  controlDatabaseUrl?: string;
+  createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  /** Builds the admin Env over the admin connections (createAwsAdminEnv or the fresh one). */
+  compose(this: void, config: AwsAdminApiConfig, databases: AwsAdminDatabases): Env;
+}
+
+/**
+ * The lazy runtime both paths share. Only the URLs given here are ever opened: the restricted
+ * Admin runtime role, the SELECT-only Core and PII readers and, when given, the Control
+ * database's SELECT-only runtime role.
+ */
+export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput): AwsAdminRuntime {
   const config = normalizeAwsAdminApiConfig(input.config);
   const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
   const opened: Array<{ close(): Promise<void> }> = [];
   let built: Env | undefined;
+  let setupClosed: (() => Promise<boolean>) | undefined;
   let closed = false;
-  return {
+  const runtime: AwsAdminRuntime = {
     config,
     assertReady: input.assertReady,
     rateLimit: input.rateLimit,
     env() {
       if (closed) throw new Error('aws_admin_runtime_closed');
       if (built) return built;
-      const databases = {
-        admin: createDatabase(input.adminDatabaseUrl),
-        core: createDatabase(input.adminCoreDatabaseUrl),
-        pii: createDatabase(input.adminPiiDatabaseUrl),
-      };
-      opened.push(databases.admin, databases.core, databases.pii);
+      const admin = createDatabase(input.adminDatabaseUrl);
+      const core = createDatabase(input.adminCoreDatabaseUrl);
+      const pii = createDatabase(input.adminPiiDatabaseUrl);
+      opened.push(admin, core, pii);
+      const databases: AwsAdminDatabases = { admin, core, pii };
+      if (input.controlDatabaseUrl !== undefined) {
+        const control = createDatabase(input.controlDatabaseUrl);
+        opened.push(control);
+        databases.control = control;
+      }
       try {
-        built = createAwsAdminEnv({
-          tenantEnv: input.tenantEnv,
-          tenantId: input.tenantId,
-          config,
-          databases,
-          inventory: input.inventory,
-          state: input.state,
-          loggingCursorHmacSecret: input.loggingCursorHmacSecret,
-        });
+        built = input.compose(config, databases);
+        setupClosed ??= createAdminSetupClosedCheck(databases.admin);
       } catch (error) {
         const failed = opened.splice(0);
         void Promise.allSettled(failed.map((db) => db.close()));
         throw error;
       }
       return built;
+    },
+    async isSetupClosed() {
+      runtime.env();
+      if (!setupClosed) throw new Error('aws_admin_runtime_closed');
+      return setupClosed();
     },
     async close() {
       if (closed) return;
@@ -219,4 +384,5 @@ export function createAwsAdminRuntime(input: CreateAwsAdminRuntimeInput): AwsAdm
       await Promise.allSettled(opened.splice(0).map((db) => db.close()));
     },
   };
+  return runtime;
 }

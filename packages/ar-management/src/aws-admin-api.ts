@@ -82,8 +82,146 @@ const M0: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M1 (settings): M0 plus saving the one platform settings category the M0 console shows, the
+ * environment banner. Only that exact path: each further category is added here on purpose once
+ * what its save touches has been checked on AWS. Its preflight follows from the GET above.
+ *
+ * Plus the admin audit list, where that save's record is read back (the deployment composes the
+ * admin audit log store with this profile only; without it the list answers an error). Not the
+ * entry detail: it writes a sensitive-read audit record after the read, whose failure is
+ * tolerated, so it would read without its own record on AWS. Composed with mode `read_write`,
+ * this allowlist is the only thing between the console and every other write route.
+ */
+const M1_SETTINGS: AwsAdminApiProfile = {
+  exact: new Set([
+    ...M0.exact,
+    'PATCH /api/admin/platform/settings/environment-banner',
+    'GET /api/admin/admin-audit-log',
+  ]),
+  patterns: M0.patterns,
+};
+
+/** A single path parameter that is not one of the static segments registered beside it. */
+function shapeExcept(
+  method: string,
+  prefix: string,
+  statics: readonly string[]
+): { method: string; path: RegExp } {
+  return {
+    method,
+    path: new RegExp(`^${prefix}/(?!(?:${statics.join('|')})$)${PARAM}$`, 'u'),
+  };
+}
+
+const ADMINS = '/api/admin/admins';
+const ROLES = '/api/admin/admin-roles';
+const GROUPS = '/api/admin/admin-groups';
+const IP = '/api/admin/ip-allowlist';
+const NOTICES = '/api/admin/notices';
+const ME = '/api/admin/me';
+
+/**
+ * M2 (administrators): M1 plus managing the administrators themselves. Every write below commits
+ * with its audit record in one transaction (admin-audited-mutation.ts) or, for the three that
+ * write no audit record on any deployment (onboarding marks, dismissing a notice), writes one row
+ * of the caller's own state.
+ *
+ * - Accounts: edit, suspend, activate, unlock, deactivate; direct role assignments.
+ * - Custom roles and their assignments; groups, their members and role grants.
+ * - The admin IP allowlist.
+ * - The caller's own passkeys and WebAuthn second factor, re-authentication, and step-up receipts
+ *   (role grants and revocations need one).
+ * - Resolving and dismissing console notices; onboarding marks.
+ *
+ * Not here, each for a named reason: invitations (creating one sends an e-mail), TOTP (its rate
+ * limiter and secret sealing key), Keyring factors and wallet credential revocation (the issuer
+ * service and the Core database), second-factor recovery and notice channels (e-mail, an
+ * encryption key), announcements, machine principals, and every tenant, client and user write.
+ */
+const M2_ADMIN: AwsAdminApiProfile = {
+  exact: new Set([
+    ...M1_SETTINGS.exact,
+    // Roles and groups
+    `GET ${ROLES}`,
+    `GET ${ROLES}/permissions/list`,
+    `POST ${ROLES}`,
+    `GET ${GROUPS}`,
+    `POST ${GROUPS}`,
+    // IP allowlist
+    `GET ${IP}`,
+    `POST ${IP}`,
+    `POST ${IP}/check`,
+    // The caller's own credentials and step-up
+    `GET ${ME}/passkeys`,
+    `POST ${ME}/passkeys/options`,
+    `POST ${ME}/passkeys/complete`,
+    `GET ${ME}/second-factors`,
+    `POST ${ME}/second-factors/webauthn/options`,
+    `POST ${ME}/second-factors/webauthn/verify`,
+    `POST ${ME}/reauth/passkey/options`,
+    `POST ${ME}/reauth/passkey/verify`,
+    `POST ${ME}/reauth/second-factor/options`,
+    `POST ${ME}/reauth/second-factor/verify`,
+    `GET ${ME}/step-up/requirements`,
+    `POST ${ME}/step-up/receipts`,
+    `GET ${ME}/onboarding`,
+  ]),
+  patterns: [
+    ...M1_SETTINGS.patterns,
+    // Accounts (`cross-tenant-exceptions` is another read, registered beside `:id`)
+    shapeExcept('GET', ADMINS, ['cross-tenant-exceptions']),
+    shapeExcept('PATCH', ADMINS, ['cross-tenant-exceptions']),
+    shapeExcept('DELETE', ADMINS, ['cross-tenant-exceptions']),
+    shape('POST', `${ADMINS}/:id/suspend`),
+    shape('POST', `${ADMINS}/:id/activate`),
+    shape('POST', `${ADMINS}/:id/unlock`),
+    shape('POST', `${ADMINS}/:id/roles`),
+    shape('DELETE', `${ADMINS}/:id/role-assignments/:assignment`),
+    shape('DELETE', `${ADMINS}/:id/roles/:role`),
+    // Roles
+    shapeExcept('GET', ROLES, ['permissions']),
+    shapeExcept('PATCH', ROLES, ['permissions']),
+    shapeExcept('DELETE', ROLES, ['permissions']),
+    shape('GET', `${ROLES}/:id/effective-permissions`),
+    shape('GET', `${ROLES}/:id/assignments`),
+    shape('POST', `${ROLES}/:id/assignments`),
+    shape('PATCH', `${ROLES}/:id/assignments/:assignment`),
+    shape('DELETE', `${ROLES}/:id/assignments/:assignment`),
+    // Groups
+    shape('GET', `${GROUPS}/:id`),
+    shape('PATCH', `${GROUPS}/:id`),
+    shape('DELETE', `${GROUPS}/:id`),
+    shape('GET', `${GROUPS}/:id/members`),
+    shape('PUT', `${GROUPS}/:id/members/:admin`),
+    shape('DELETE', `${GROUPS}/:id/members/:admin`),
+    shape('GET', `${GROUPS}/:id/role-grants`),
+    shape('POST', `${GROUPS}/:id/role-grants`),
+    shape('PATCH', `${GROUPS}/:id/role-grants/:grant`),
+    shape('DELETE', `${GROUPS}/:id/role-grants/:grant`),
+    // IP allowlist
+    shapeExcept('GET', IP, ['check']),
+    shapeExcept('PATCH', IP, ['check']),
+    shapeExcept('DELETE', IP, ['check']),
+    shape('POST', `${IP}/:id/enable`),
+    shape('POST', `${IP}/:id/disable`),
+    // The caller's own credentials
+    shapeExcept('PATCH', `${ME}/passkeys`, ['options', 'complete']),
+    shapeExcept('DELETE', `${ME}/passkeys`, ['options', 'complete']),
+    shapeExcept('DELETE', `${ME}/second-factors`, ['totp', 'webauthn']),
+    // Notices and onboarding
+    shape('GET', `${NOTICES}/:id`),
+    shape('POST', `${NOTICES}/:id/dismiss`),
+    shape('POST', `${NOTICES}/:id/resolve`),
+    shape('PUT', `${ME}/onboarding/:item`),
+    shape('DELETE', `${ME}/onboarding/:item`),
+  ],
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
+  m1_settings: M1_SETTINGS,
+  m2_admin: M2_ADMIN,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;

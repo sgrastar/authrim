@@ -27,6 +27,7 @@ const BUCKET = 'env-log-archive';
 function adapterOf(db: InstanceType<typeof DatabaseSync>): DatabaseAdapter {
   const run = (sql: string, params: unknown[] = []) => db.prepare(sql).all(...(params as never[]));
   return {
+    getType: () => 'd1',
     query: async (sql: string, params?: unknown[]) => run(sql, params),
     queryOne: async (sql: string, params?: unknown[]) => run(sql, params)[0] ?? null,
     execute: async (sql: string, params?: unknown[]) => {
@@ -114,6 +115,21 @@ function setup(env: Record<string, unknown> = {}) {
   return { env: full as unknown as Env, states };
 }
 
+function hotOnlyOverrides(): Record<string, unknown> {
+  return {
+    AUTHRIM_LOG_ARCHIVE_MODE: 'scheduled',
+    AUTHRIM_LOG_ARCHIVE_HOT_ONLY: 'enabled',
+    AUTHRIM_LOG_ARCHIVE_ACCOUNT_ID: undefined,
+    AUTHRIM_LOG_ARCHIVE_BUCKET: undefined,
+    AUTHRIM_LOG_ARCHIVE_CATALOG_URI: undefined,
+    AUTHRIM_LOG_ARCHIVE_WAREHOUSE: undefined,
+    AUTHRIM_LOG_ARCHIVE_NAMESPACE: undefined,
+    AUTHRIM_LOG_ARCHIVE_TABLE: undefined,
+    AUTHRIM_LOG_ARCHIVE_TABLE_UUID: undefined,
+    AUTHRIM_LOG_ARCHIVE_PHYSICAL_FINGERPRINT: undefined,
+  };
+}
+
 describe('registerHotTenantPurge', () => {
   it("requests the purge of every scope of the tenant's key, once however often it is asked", async () => {
     const s = setup();
@@ -177,7 +193,7 @@ describe('registerHotTenantPurge', () => {
     );
   });
 
-  it('skips only without a hot archive or in local staging; a missing database is an error', async () => {
+  it('skips only without a hot archive or in local staging; a missing database is an error; hot-only requests a purge', async () => {
     expect(
       await registerHotTenantPurge(setup({ AUTHRIM_LOG_ARCHIVE_MODE: undefined }).env, 'gone')
     ).toEqual({ status: 'skipped', reason: 'hot_not_configured' });
@@ -200,6 +216,33 @@ describe('registerHotTenantPurge', () => {
       status: 'skipped',
       reason: 'hot_local_staging',
     });
+    const hotOnly = setup(hotOnlyOverrides());
+    // Hot-only has no retention jobs: one purge request row for the tenant, made once.
+    expect(await registerHotTenantPurge(hotOnly.env, 'gone')).toEqual({
+      status: 'registered',
+      scopes: 1,
+    });
+    expect(await registerHotTenantPurge(hotOnly.env, 'gone')).toEqual({
+      status: 'registered',
+      scopes: 0,
+    });
+    expect(hotOnly.states().every((row) => row.purge_state === 'none')).toBe(true);
+    const admin = hotOnly.env.DB_ADMIN as unknown as DatabaseAdapter;
+    expect(
+      await admin.query(
+        "SELECT tenant_id,status,purge_state FROM admin_jobs WHERE job_type='log_iceberg_hot_only_purge'"
+      )
+    ).toEqual([{ tenant_id: 'gone', status: 'pending', purge_state: 'requested' }]);
+    // Keyed by tenant ID in the Admin database: no Core lookup, but the Admin database is needed.
+    expect(
+      await registerHotTenantPurge(
+        setup({ ...hotOnlyOverrides(), DB: undefined }).env,
+        'never-in-core'
+      )
+    ).toEqual({ status: 'registered', scopes: 1 });
+    await expect(
+      registerHotTenantPurge(setup({ ...hotOnlyOverrides(), DB_ADMIN: undefined }).env, 'gone')
+    ).rejects.toThrow('hot_tenant_purge_admin_database_missing');
     await expect(registerHotTenantPurge(setup({ DB: undefined }).env, 'gone')).rejects.toThrow(
       'hot_tenant_purge_core_database_missing'
     );

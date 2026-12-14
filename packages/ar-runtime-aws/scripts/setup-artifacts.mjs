@@ -13,6 +13,8 @@ import {
 import { readExecutionBuildPins } from './setup-build.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
+import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import { NEW_ENVIRONMENT_MODE } from './setup-execution-plan.mjs';
 
 const execute = promisify(execFile);
 const fail = (code) => {
@@ -119,7 +121,9 @@ export async function prepareExecutionArtifacts({
   await runLocal(root, 'scripts/build.mjs');
   if (canonicalSetupJson(await readExecutionBuildPins(root)) !== canonicalSetupJson(build))
     fail('build_inputs_changed');
-  if (config.fixture.generate) {
+  // A new environment has no fixture: only the job and the serving function are packaged.
+  const fresh = config.mode === NEW_ENVIRONMENT_MODE;
+  if (!fresh && config.fixture.generate) {
     const profile = createSyntheticExecutionProfile(config, origin);
     const profilePath = join(directory, 'fixture-profile.json');
     await writeSetupState(profilePath, profile);
@@ -159,11 +163,11 @@ export async function prepareExecutionArtifacts({
     )
       fail('synthetic_ui_mismatch');
   }
-  const fixture = await readExecutionFixture(
-    config.fixture.directory,
-    config.fixture.descriptorSha256
-  );
-  if (fixture.descriptor.manifest?.source?.issuer !== origin) fail('fixture_origin_mismatch');
+  const fixture = fresh
+    ? undefined
+    : await readExecutionFixture(config.fixture.directory, config.fixture.descriptorSha256);
+  if (fixture && fixture.descriptor.manifest?.source?.issuer !== origin)
+    fail('fixture_origin_mismatch');
   for (const script of [
     'package-db-bootstrap.mjs',
     'package-lambda.mjs',
@@ -196,7 +200,7 @@ export async function prepareExecutionArtifacts({
     });
     artifacts[name] = { path, sha256, size: bytes.length };
   }
-  return { fixtureSha256: fixture.sha256, artifacts };
+  return fixture ? { fixtureSha256: fixture.sha256, artifacts } : { artifacts };
 }
 
 /** Content-addressed immutable writes; recover a lost PutObject response by checking the exact object. */
@@ -258,28 +262,40 @@ export async function uploadExecutionArtifacts({
   });
   if (versioning.Status !== 'Enabled') fail('bucket_versioning_required');
   const prepared = state.stages.prepare.receipt;
-  const { descriptor } = await readExecutionFixture(
-    config.fixture.directory,
-    prepared.fixtureSha256
-  );
-  const upload = (path, sha256) =>
-    uploadExecutionObject({
-      aws,
-      bucket,
-      owner: config.target.accountId,
-      prefix: config.assets.prefix,
-      path,
-      expectedSha256: sha256,
-    });
   const pins = (state.uploads ??= {});
   async function pinned(id, path, sha256) {
     if (!pins[id]) {
-      pins[id] = await upload(path, sha256);
+      pins[id] = await uploadExecutionObject({
+        aws,
+        bucket,
+        owner: config.target.accountId,
+        prefix: config.assets.prefix,
+        path,
+        expectedSha256: sha256,
+      });
       await save();
     }
     if (pins[id].sha256 !== sha256) fail('artifact_changed');
     return pins[id];
   }
+  if (config.mode === NEW_ENVIRONMENT_MODE) {
+    // No fixture, backup or synthetic secret: the operator's input secret version must exist, and
+    // only the two packages are uploaded. The manifest is written by the manifest stage.
+    const secret = await aws('secretsmanager', 'describe-secret', { SecretId: inputSecretArn });
+    if (
+      secret.ARN !== inputSecretArn ||
+      !Object.hasOwn(secret.VersionIdsToStages ?? {}, config.freshEnvironment.inputSecretVersionId)
+    )
+      fail('input_secret_version_missing');
+    const artifacts = {};
+    for (const [name, artifact] of Object.entries(prepared.artifacts))
+      artifacts[name] = await pinned(name, artifact.path, artifact.sha256);
+    return { artifacts };
+  }
+  const { descriptor } = await readExecutionFixture(
+    config.fixture.directory,
+    prepared.fixtureSha256
+  );
   const parts = [];
   for (const [index, pin] of descriptor.backup.parts.entries())
     parts.push(await pinned(`part${index}`, join(config.fixture.directory, pin.path), pin.sha256));
@@ -289,6 +305,7 @@ export async function uploadExecutionArtifacts({
     descriptor.supplement.sha256
   );
   const destinationUi = normalizeSetupUi(config.components, config.ui, config.mode);
+  const adminApi = executionAdminApi(config, origin);
   const cloudFixture = {
     ...descriptor,
     backup: { ...descriptor.backup, parts },
@@ -299,6 +316,7 @@ export async function uploadExecutionArtifacts({
       : {
           authState: executionAuthState(config, state, descriptor.restoreId),
         }),
+    ...(adminApi ? { adminApi } : {}),
   };
   const fixturePath = join(directory, 'cloud-fixture.json');
   await writeSetupState(fixturePath, cloudFixture);
@@ -368,7 +386,32 @@ export async function uploadExecutionArtifacts({
   return { fixture, artifacts, fixtureSha256: prepared.fixtureSha256 };
 }
 
+/**
+ * A new environment's serving manifest (parseAwsFreshEnvironmentManifest): the kind, the
+ * environment name and the Admin API, nothing restored. Written as canonical bytes.
+ */
+export function freshEnvironmentManifest(config) {
+  return {
+    kind: 'fresh_environment',
+    formatVersion: 1,
+    environmentName: config.freshEnvironment.environmentName,
+    adminApi: normalizeSetupAdminApi(config),
+  };
+}
+
 export async function uploadExecutionManifest({ aws, config, state, directory, bucket }) {
+  if (config.mode === NEW_ENVIRONMENT_MODE) {
+    const path = join(directory, 'runtime-manifest.json');
+    // The runtime refuses any byte other than the canonical form: no trailing newline.
+    await writeSetupState(path, freshEnvironmentManifest(config), { newline: false });
+    return uploadExecutionObject({
+      aws,
+      bucket,
+      owner: config.target.accountId,
+      prefix: config.assets.prefix,
+      path,
+    });
+  }
   const fixture = await readSetupJson(join(directory, 'cloud-fixture.json'));
   if (
     setupDigest(await readSetupFile(join(directory, 'cloud-fixture.json'))) !==

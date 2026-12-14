@@ -5,8 +5,18 @@ import { dirname, join, resolve } from 'node:path';
 import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
 import { readExecutionFixture } from './setup-artifacts.mjs';
 import { executionAuthState } from './setup-auth-state.mjs';
+import { adminDatabaseEnvironment } from './setup-admin-database.mjs';
+import { controlDatabaseEnvironment } from './setup-control-database.mjs';
+import { adminAuditEnvironment } from './setup-admin-audit.mjs';
+import { signingKeyStoreEnvironment } from './setup-signing-key-store.mjs';
+import { executionAdminApi } from './setup-admin-api.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { EXECUTION_STAGES, verifyExecutionPlan } from './setup-execution-plan.mjs';
+import {
+  AURORA_ROLES_RECORD,
+  AURORA_ROLES_STACK,
+  planDatabaseEngine,
+} from './setup-database-engine.mjs';
 import { normalizeSetupUi } from './setup-ui-config.mjs';
 import {
   canonicalSetupJson,
@@ -122,9 +132,14 @@ export function validatePlanAdoption({
   )
     fail('state_unsupported');
   const stages = record(state.stages);
+  // An Aurora plan's bootstrap stage also recorded the foundation role's Aurora rights stack.
+  const completed = [
+    ...COMPLETED,
+    ...(planDatabaseEngine(plan.config) === 'aurora-postgresql' ? [AURORA_ROLES_RECORD] : []),
+  ];
   if (
-    Object.keys(stages).sort().join() !== [...COMPLETED, 'initialize'].sort().join() ||
-    COMPLETED.some((stage) => stages[stage]?.status !== 'complete') ||
+    Object.keys(stages).sort().join() !== [...completed, 'initialize'].sort().join() ||
+    completed.some((stage) => stages[stage]?.status !== 'complete') ||
     stages.initialize?.status !== 'failed' ||
     stages.initialize.action !== 'initialize' ||
     !HASH.test(stages.initialize.inputHash ?? '') ||
@@ -139,6 +154,9 @@ async function reconcileStacks({ aws, plan, state }) {
   const stages = state.stages;
   const definitions = [
     ['bootstrap', 'bootstrap', 'bootstrap', undefined],
+    ...(planDatabaseEngine(config) === 'aurora-postgresql'
+      ? [[AURORA_ROLES_RECORD, AURORA_ROLES_STACK, AURORA_ROLES_STACK, undefined]]
+      : []),
     [
       'foundation',
       'foundation',
@@ -257,6 +275,7 @@ async function reconcileArtifacts({ aws, plan, state, previousStatePath }) {
     fail('object_invalid');
   const cloud = JSON.parse(cloudBytes.toString('utf8'));
   const destinationUi = normalizeSetupUi(config.components, config.ui, config.mode);
+  const adminApi = executionAdminApi(config, state.stages.endpoint.outputs.IssuerOrigin);
   const expectedCloud = {
     ...fixture.descriptor,
     backup: {
@@ -268,11 +287,12 @@ async function reconcileArtifacts({ aws, plan, state, previousStatePath }) {
       }),
     },
     supplement: objectPin(state.uploads.supplement, config.assets.prefix),
-    // The upload adds these two from the plan, in the same way, so the file is checked with them.
+    // The upload adds these from the plan, in the same way, so the file is checked with them.
     ...(destinationUi ? { destinationUi } : {}),
     ...(config.authState === undefined
       ? {}
       : { authState: executionAuthState(config, state, fixture.descriptor.restoreId) }),
+    ...(adminApi ? { adminApi } : {}),
   };
   if (
     expectedCloud.supplement.sha256 !== fixture.descriptor.supplement.sha256 ||
@@ -330,6 +350,14 @@ async function reconcileJob({ aws, plan, state, fixture }) {
     AUTHRIM_AWS_FIXTURE_SHA256: pin.sha256,
     NODE_EXTRA_CA_CERTS: '/var/task/certs/rds-ca.pem',
     AUTHRIM_AWS_BROWSER_SP_SECRET_ARN: stages.access.outputs.BrowserSpSecretArn,
+    ...adminDatabaseEnvironment(config),
+    // Always empty here (adoption is a browser rehearsal; the Control family is new-environment
+    // only), kept so the expected environment is the template's for every input.
+    ...controlDatabaseEnvironment(config),
+    // Likewise always empty here (the admin audit store is new-environment only).
+    ...adminAuditEnvironment(config),
+    // Likewise always empty here (the signing-key store is new-environment only).
+    ...signingKeyStoreEnvironment(config, () => fail('state_unsupported')),
   };
   const functionArn = database.outputs.JobFunctionArn;
   const fn = await aws('lambda', 'get-function-configuration', { FunctionName: functionArn });
