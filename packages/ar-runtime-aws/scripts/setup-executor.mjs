@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { AwsSetupError, createAwsSetupCli } from './setup-aws-cli.mjs';
+import { AwsSetupError, createAwsSetupCli, notExecuted } from './setup-aws-cli.mjs';
 import { assertSetupIdentity, executeSetupStack } from './setup-cloudformation.mjs';
 import { normalizeSetupAuthState } from './setup-auth-state.mjs';
 import { adminDatabaseEnvironment, adminDatabaseStackParameters } from './setup-admin-database.mjs';
@@ -267,6 +267,14 @@ export async function executeSetupMaintenance({
     await save();
     return result;
   } catch (error) {
+    // Certainly not run (refused before sending, or by AWS before running): back to the record as
+    // it was, so a restore is not turned into an inspection by a call that never happened.
+    if (notExecuted(error)) {
+      if (prior === undefined) delete state.stages[stage];
+      else state.stages[stage] = prior;
+      await save();
+      throw error;
+    }
     state.stages[stage].status = stage === 'restore' ? 'requiresInspection' : 'failed';
     state.stages[stage].code =
       error instanceof AwsSetupError ? error.code : 'aws_setup_maintenance_response_invalid';

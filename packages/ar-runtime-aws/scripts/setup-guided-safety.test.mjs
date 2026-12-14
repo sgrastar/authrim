@@ -10,7 +10,12 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { createAwsSetupCli, NO_CONFIG_FILE, SECRET_OPERATIONS } from './setup-aws-cli.mjs';
+import {
+  createAwsSetupCli,
+  NO_CONFIG_FILE,
+  readAwsProfileHistory,
+  SECRET_OPERATIONS,
+} from './setup-aws-cli.mjs';
 import { readSetupJson } from './setup-execution-state.mjs';
 import { findHostedZone } from './setup-guided-domain.mjs';
 import {
@@ -448,4 +453,187 @@ test('hosted zones: every page of the candidate name is read, in any order', asy
     }),
     'aws_setup_operation_invalid'
   );
+});
+
+// --- History check: only a clean answer counts ------------------------------------------------
+
+test('the history check accepts only a clean exit as an answer', async () => {
+  const read = (result) => readAwsProfileHistory('bootstrap', { runProcess: async () => result });
+  // Shapes as runProcess returns them.
+  const cases = [
+    [{ exitCode: 0, stdout: 'enabled\n', stderr: '' }, 'enabled'],
+    [{ exitCode: 0, stdout: 'disabled\n', stderr: '' }, false],
+    [{ exitCode: 1, stdout: '', stderr: '', errorCode: 1, exited: true }, false],
+    // Exit 1 with a diagnostic (for example a broken config file) is not "unset".
+    [
+      {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Unable to parse config file',
+        errorCode: 1,
+        exited: true,
+      },
+      'aws_setup_cli_history_unknown',
+    ],
+    // Timed out (runProcess reports exit 1, errorCode ETIMEDOUT).
+    [
+      {
+        exitCode: 1,
+        stdout: '',
+        stderr: '',
+        errorCode: 'ETIMEDOUT',
+        timedOut: true,
+        exited: false,
+      },
+      'aws_setup_cli_history_unknown',
+    ],
+    // Killed by a signal (runProcess reports exit 1, no numeric code).
+    [
+      { exitCode: 1, stdout: '', stderr: '', errorCode: null, signal: 'SIGTERM', exited: false },
+      'aws_setup_cli_history_unknown',
+    ],
+    [{ exitCode: 1, errorCode: 'ENOENT', stderr: '' }, 'aws_setup_cli_missing'],
+  ];
+  for (const [result, expected] of cases) {
+    if (expected === 'enabled') assert.equal(await read(result), true);
+    else if (expected === false) assert.equal(await read(result), false, JSON.stringify(result));
+    else await rejectsWith(read(result), expected);
+  }
+  // And through the transport: an unknown answer stops the secret-bearing call before it runs.
+  const calls = [];
+  const aws = createAwsSetupCli(
+    { region: REGION, profile: 'bootstrap' },
+    {
+      runProcess: async (_binary, args) => {
+        calls.push(args);
+        return args[0] === 'configure'
+          ? { exitCode: 1, stdout: '', stderr: '', errorCode: 'ETIMEDOUT', timedOut: true }
+          : { exitCode: 0, stdout: '{}' };
+      },
+    }
+  );
+  await assert.rejects(aws(...SECRET_CALLS[1]), (error) => {
+    assert.equal(error.code, 'aws_setup_cli_history_unknown');
+    assert.equal(error.notSent, true);
+    return true;
+  });
+  assert.equal(calls.length, 1);
+});
+
+test('the real process runner reports a signal, which the history check refuses', async (t) => {
+  const bin = await mkdtemp(join(tmpdir(), 'authrim-aws-stub-'));
+  t.after(() => rm(bin, { recursive: true, force: true }));
+  // A stand-in `aws` killed by a signal before it answers.
+  await writeFile(
+    join(bin, 'aws'),
+    `#!${process.execPath}\nprocess.kill(process.pid, 'SIGTERM');\nsetTimeout(() => {}, 5000);\n`,
+    { mode: 0o700 }
+  );
+  const previous = process.env.PATH;
+  process.env.PATH = `${bin}:${previous}`;
+  t.after(() => {
+    process.env.PATH = previous;
+  });
+  await rejectsWith(readAwsProfileHistory('bootstrap'), 'aws_setup_cli_history_unknown');
+});
+
+// --- Calls refused before sending roll back what was recorded for them -------------------------
+
+/** A runProcess that requests the interruption while `when` matches a call (which completes). */
+function interruptAt(fake, interruption, when) {
+  const seen = [];
+  const runProcess = async (binary, args, options) => {
+    const input = args.includes('--cli-input-json')
+      ? JSON.parse(args[args.indexOf('--cli-input-json') + 1])
+      : {};
+    const call = { service: args[0], action: args[1], input };
+    seen.push(call);
+    const result = await fake.runProcess(binary, args, options);
+    if (!interruption.requested && when(call)) interruption.request();
+    return result;
+  };
+  return { seen, createAws: (target) => createAwsSetupCli(target, { runProcess }) };
+}
+
+test("an interrupt during the change set's get-template: rolled back, executed once on resume", async (t) => {
+  const { fake, command, answersPath, read, locks } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  const interruption = createInterruption();
+  // The foundation change set's verification reads its template; Ctrl+C arrives during that read.
+  const { createAws } = interruptAt(
+    fake,
+    interruption,
+    (call) =>
+      call.action === 'get-template' &&
+      call.input.StackName?.includes(`stack/${NAME}/`) &&
+      call.input.ChangeSetName !== undefined
+  );
+  // Let the change set exist first (one pass creates it, the next verifies and executes).
+  await command(['run', '--name', NAME, '--through', 'bootstrap']);
+  await rejectsWith(
+    command(['run', '--name', NAME], { interruption, createAws, sleep: async () => undefined }),
+    INTERRUPTED
+  );
+  assert.ok(interruption.requested);
+  assert.deepEqual(await locks(), []);
+  const state = await read('state.json');
+  assert.notEqual(state.stages.foundation.status, 'executing');
+  const executions = () =>
+    fake.world.calls.filter(
+      (call) =>
+        call.action === 'execute-change-set' && call.input.StackName.includes(`stack/${NAME}/`)
+    ).length;
+  assert.equal(executions(), 0);
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.equal(executions(), 1);
+});
+
+test('an interrupt before a certificate request: no request time kept, the request is sent later', async (t) => {
+  const { fake, command, answersPath, read } = await environment(t);
+  const interruption = createInterruption();
+  // Ctrl+C during the lookup that finds the zone; the regional certificate request right after
+  // it is refused unsent.
+  const { createAws } = interruptAt(
+    fake,
+    interruption,
+    (call) => call.action === 'list-hosted-zones-by-name' && call.input.DNSName === 'example.test'
+  );
+  await rejectsWith(
+    command(['configure', '--answers', answersPath], { interruption, createAws }),
+    INTERRUPTED
+  );
+  const record = await read('guided.json');
+  assert.equal(record.domain.certificates.regional.status, 'requesting');
+  assert.equal(record.domain.certificates.regional.requestedAt, undefined);
+  assert.equal(fake.world.calls.filter((call) => call.action === 'request-certificate').length, 0);
+  // Long after: nothing was ever sent, so the request goes out (no lookup, no manual check).
+  const later = Date.now() + 2 * 60 * 60 * 1000;
+  assert.equal(
+    (await command(['configure', '--answers', answersPath], { now: () => later })).status,
+    'configured'
+  );
+  assert.equal(fake.world.calls.filter((call) => call.action === 'request-certificate').length, 2);
+  assert.equal(fake.world.calls.filter((call) => call.action === 'list-certificates').length, 0);
+});
+
+test('an interrupt before a maintenance invoke: the stage record is rolled back, resume invokes', async (t) => {
+  const { fake, command, answersPath, read } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  const interruption = createInterruption();
+  // The executor reads the job function's configuration right before it invokes it.
+  const { createAws } = interruptAt(
+    fake,
+    interruption,
+    (call) => call.action === 'get-function-configuration'
+  );
+  await rejectsWith(
+    command(['run', '--name', NAME], { interruption, createAws, sleep: async () => undefined }),
+    INTERRUPTED
+  );
+  const state = await read('state.json');
+  for (const [stage, record] of Object.entries(state.stages))
+    assert.ok(!['invoking', 'failed', 'requiresInspection'].includes(record.status), stage);
+  const invokes = fake.world.calls.filter((call) => call.action === 'invoke').length;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  assert.ok(fake.world.calls.filter((call) => call.action === 'invoke').length > invokes);
 });

@@ -312,12 +312,36 @@ export function parseInvokeStdout(text) {
 }
 
 export class AwsSetupError extends Error {
-  constructor(code, { ambiguous = false } = {}) {
+  constructor(code, { ambiguous = false, notSent = false } = {}) {
     super(code);
     this.name = 'AwsSetupError';
     this.code = code;
     this.ambiguous = ambiguous;
+    // Refused before anything was sent to AWS (an invalid call, the history guard, a missing
+    // session, an interruption): whatever was recorded for this call must be rolled back.
+    this.notSent = notSent;
   }
+}
+
+/** AWS refusals that mean the request did not run (see `failure`). */
+const REFUSED_BEFORE_RUNNING = new Set([
+  'aws_setup_login_required',
+  'aws_setup_access_denied',
+  'aws_setup_credential_cache_access_denied',
+  'aws_setup_cli_missing',
+]);
+
+/**
+ * True when a call certainly did not execute: refused before it was sent, or refused by AWS
+ * before it ran. A record written as "in flight" before such a call is rolled back; any other
+ * failure may have reached AWS and is only inspected from then on.
+ */
+export function notExecuted(error) {
+  return (
+    error instanceof AwsSetupError &&
+    !error.ambiguous &&
+    (error.notSent || REFUSED_BEFORE_RUNNING.has(error.code))
+  );
 }
 
 /** Never propagate SDK/CLI diagnostics: they can include supplied input or credential material. */
@@ -366,6 +390,11 @@ async function runProcess(file, args, { input, ...options }) {
       exitCode: typeof error.code === 'number' ? error.code : 1,
       errorCode: error.killed ? 'ETIMEDOUT' : error.code,
       stderr: error.stderr ?? '',
+      // What really happened, for callers that must not read a kill as an exit status.
+      stdout: error.stdout ?? '',
+      signal: error.signal ?? undefined,
+      timedOut: error.killed === true,
+      exited: typeof error.code === 'number',
     };
   }
 }
@@ -434,7 +463,7 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       historyChecked = undefined;
       throw error;
     });
-  return async (service, action, input = {}, files = {}) => {
+  const transport = async (service, action, input = {}, files = {}, sending = () => undefined) => {
     const operation = `${service}/${action}`;
     const isInvoke = operation === 'lambda/invoke';
     const inMemory = isInvoke && files.response === STDOUT_RESPONSE;
@@ -525,6 +554,7 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       env.AWS_SECRET_ACCESS_KEY = session.SecretAccessKey;
       env.AWS_SESSION_TOKEN = session.SessionToken;
     }
+    sending();
     const result = await run('aws', args, {
       shell: false,
       encoding: 'utf8',
@@ -548,6 +578,18 @@ export function createAwsSetupCli({ region, profile, credentials, scope }, depen
       });
     }
   };
+  return async (service, action, input, files) => {
+    let sent = false;
+    try {
+      return await transport(service, action, input, files, () => {
+        sent = true;
+      });
+    } catch (error) {
+      // Everything thrown before the CLI process started: nothing reached AWS.
+      if (!sent && error instanceof AwsSetupError) error.notSent = true;
+      throw error;
+    }
+  };
 }
 
 /**
@@ -564,9 +606,18 @@ export async function readAwsProfileHistory(profile, dependencies = {}) {
     { shell: false, encoding: 'utf8', timeout: 15_000, maxBuffer: 64 * 1024, env: process.env }
   );
   if (result.errorCode === 'ENOENT') throw new AwsSetupError('aws_setup_cli_missing');
+  // Only a clean exit is an answer. A time-out, a signal or any other failure is not "unset":
+  // history may well be on, so the secret-bearing call must not run.
+  const clean =
+    !result.signal &&
+    result.timedOut !== true &&
+    result.exited !== false &&
+    (result.errorCode === undefined || typeof result.errorCode === 'number');
   const value = String(result.stdout ?? '').trim();
-  if (result.exitCode === 0) return value === 'enabled';
-  if (result.exitCode === 1 && value === '') return false;
+  const stderr = String(result.stderr ?? '').trim();
+  if (clean && result.exitCode === 0) return value === 'enabled';
+  // `configure get` exits 1 with no output at all when the setting is not set.
+  if (clean && result.exitCode === 1 && value === '' && stderr === '') return false;
   throw new AwsSetupError('aws_setup_cli_history_unknown');
 }
 

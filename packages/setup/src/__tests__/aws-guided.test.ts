@@ -767,6 +767,15 @@ describe('aws init', () => {
       expect(h.subs()).not.toContain('configure');
     });
 
+    it('a forced engine stop is reported as a left lock, with the resume hint', async () => {
+      const h = harness(root, {
+        scripted: { run: [{ ok: false, code: 'aws_setup_guided_interrupted_forced' }] },
+      });
+      expect(await h.execute()).toBe(2);
+      expect(h.text()).toContain('without releasing its lock');
+      expect(h.text()).toContain('pnpm setup aws init --name prod');
+    });
+
     it('an interrupted engine call ends the command with the resume hint', async () => {
       const h = harness(root, {
         scripted: { run: [{ ok: false, code: 'interrupted' }] },

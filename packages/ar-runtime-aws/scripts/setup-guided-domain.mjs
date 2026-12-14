@@ -28,6 +28,7 @@ import {
   AwsSetupError,
   CERTIFICATE_REQUEST_TAG,
   CLOUDFRONT_HOSTED_ZONE_ID,
+  notExecuted,
 } from './setup-aws-cli.mjs';
 
 const fail = (code) => {
@@ -196,24 +197,39 @@ export async function prepareGuidedDomain({
       entry = domain.certificates[which] = {
         managed: true,
         requestToken: randomBytes(16).toString('hex'),
-        requestedAt: now(),
         status: 'requesting',
       };
       await save();
     }
     if (entry.status !== 'requested') {
+      // `requestedAt` marks the first request that may have reached ACM; a call refused before it
+      // was sent (or by AWS before it ran) takes it back, so the window starts with a real send.
+      const first = entry.requestedAt === undefined;
+      if (first) {
+        entry.requestedAt = now();
+        await save();
+      }
       const elapsed = now() - entry.requestedAt;
       let arn;
       if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < CERTIFICATE_RESEND_WINDOW_MS) {
-        const response = await transports[which]('acm', 'request-certificate', {
-          DomainName: host,
-          ValidationMethod: 'DNS',
-          IdempotencyToken: entry.requestToken,
-          Tags: [
-            { Key: 'authrim:environment', Value: answers.name },
-            { Key: CERTIFICATE_REQUEST_TAG, Value: entry.requestToken },
-          ],
-        });
+        let response;
+        try {
+          response = await transports[which]('acm', 'request-certificate', {
+            DomainName: host,
+            ValidationMethod: 'DNS',
+            IdempotencyToken: entry.requestToken,
+            Tags: [
+              { Key: 'authrim:environment', Value: answers.name },
+              { Key: CERTIFICATE_REQUEST_TAG, Value: entry.requestToken },
+            ],
+          });
+        } catch (error) {
+          if (first && notExecuted(error)) {
+            delete entry.requestedAt;
+            await save();
+          }
+          throw error;
+        }
         arn = response.CertificateArn;
       } else {
         arn = await findRequestedCertificate(

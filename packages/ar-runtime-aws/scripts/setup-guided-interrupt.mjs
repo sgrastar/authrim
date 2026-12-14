@@ -32,7 +32,7 @@ export function createInterruption() {
     },
     /** Throws the interrupted refusal once a signal arrived; nothing has been sent at that point. */
     check() {
-      if (requested) throw new AwsSetupError(INTERRUPTED);
+      if (requested) throw new AwsSetupError(INTERRUPTED, { notSent: true });
     },
     /** Resolves when a signal arrives (or at once when one already has). */
     wait() {

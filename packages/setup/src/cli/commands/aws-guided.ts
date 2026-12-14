@@ -23,6 +23,10 @@ import {
   ENGINE_INTERRUPTED,
   type GuidedEngine,
   type GuidedProgressEvent,
+  type InterruptSource,
+  ENGINE_STOPPED,
+  ENGINE_STOPPED_FORCED,
+  interruptsFromSignal,
 } from './aws-guided-engine.js';
 import { CaBundleError, digestCaFile, ensureCaBundle, type CaFetcher } from './aws-guided-ca.js';
 import { createGuidedIo, type GuidedIo, type GuidedSpinner } from './aws-guided-io.js';
@@ -65,6 +69,8 @@ export interface AwsInitDependencies {
   engine?: GuidedEngine;
   io?: GuidedIo;
   signal?: AbortSignal;
+  /** Each user interrupt, forwarded to the engine once. Defaults to the signal's abort. */
+  interrupts?: InterruptSource;
   /** How often the passkey registration is checked (ms). */
   enrolmentPollMs?: number;
   /** How often certificates and the console host are checked while waiting for DNS (ms). */
@@ -156,6 +162,7 @@ class Flow {
   readonly engine: GuidedEngine;
   readonly io: GuidedIo;
   readonly signal: AbortSignal;
+  readonly interrupts: InterruptSource;
   readonly root: string;
   name: string;
   mfaSerial?: string;
@@ -177,6 +184,7 @@ class Flow {
     this.engine = deps.engine ?? createGuidedEngine(this.root);
     this.io = deps.io ?? createGuidedIo();
     this.signal = signal;
+    this.interrupts = deps.interrupts ?? interruptsFromSignal(signal);
   }
 
   log(...lines: string[]) {
@@ -237,9 +245,16 @@ class Flow {
         const result = await this.engine.run(subcommand, argv, {
           onProgress: options.onProgress,
           signal: this.signal,
+          interrupts: this.interrupts,
         });
         if (result.ok) return result.value;
-        if (this.signal.aborted || result.code === ENGINE_INTERRUPTED)
+        // The engine was forced to stop: its lock stays on purpose, say so.
+        if (result.code === ENGINE_STOPPED_FORCED) throw new GuidedStop('blocked', result.code);
+        if (
+          this.signal.aborted ||
+          result.code === ENGINE_INTERRUPTED ||
+          result.code === ENGINE_STOPPED
+        )
           throw new GuidedStop('cancelled');
         if (result.code === MFA_REQUIRED || result.code === MFA_INVALID) {
           mfa = await this.askMfa();
@@ -1016,9 +1031,25 @@ export async function runAwsInit(
   dependencies: AwsInitDependencies = {}
 ): Promise<number> {
   const controller = new AbortController();
-  const onSigint = () => controller.abort();
-  if (!dependencies.signal) process.once('SIGINT', onSigint);
+  const listeners = new Set<() => void>();
+  // Every Ctrl+C (also SIGTERM / SIGHUP) arrives here once: the terminal's signal reaches only
+  // this process (the engine runs in its own process group; with a spinner on, ora's raw-mode
+  // stdin emits SIGINT in-process). Each one is forwarded to the engine as one signal.
+  const onInterrupt = () => {
+    controller.abort();
+    for (const listener of [...listeners]) listener();
+  };
+  const own = !dependencies.signal;
+  const interrupts: InterruptSource = {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  if (own)
+    for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(name, onInterrupt);
   const signal = dependencies.signal ?? controller.signal;
+  if (own) dependencies = { ...dependencies, interrupts };
   const flow = new Flow(options, dependencies, signal);
   const hint = () =>
     flow.log('', chalk.gray(t('awsGuided.resume.hint', { name: flow.name || '<name>' })));
@@ -1050,6 +1081,7 @@ export async function runAwsInit(
     }
     throw error;
   } finally {
-    process.removeListener('SIGINT', onSigint);
+    if (own)
+      for (const name of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.off(name, onInterrupt);
   }
 }
