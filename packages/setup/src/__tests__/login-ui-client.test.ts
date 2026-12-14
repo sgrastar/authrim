@@ -231,8 +231,7 @@ describe('ensureLoginUiClient', () => {
   it('keeps waiting when another API candidate fails differently in the same round', async () => {
     let rounds = 0;
     fetchMock.mockImplementation(async (url: unknown, init?: { method?: string }) => {
-      const target = String(url);
-      if (target.startsWith('https://second.example.test')) throw new Error('fetch failed');
+      if (new URL(String(url)).hostname === 'second.example.test') throw new Error('fetch failed');
       if (init?.method !== 'POST') return jsonResponse({ clients: [], pagination: { total: 0 } });
       rounds += 1;
       return rounds <= 4
