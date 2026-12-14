@@ -433,6 +433,7 @@ export async function executionSourceDigest(root) {
     'migrations/pii/postgresql',
     'migrations/admin/postgresql',
     'migrations/control/postgresql',
+    'migrations/lookup/postgresql',
   ])
     await visit(directory);
   for (const file of (await readdir(root)).filter(

@@ -6,6 +6,7 @@ import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
   CONTROL_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
   PII_RUNTIME_PERMISSION_MANIFEST,
   buildPostgresAdminDirectoryWriterGrantStatements,
   buildPostgresRuntimeGrantStatements,
@@ -19,11 +20,12 @@ import { adminSetupClosedSql } from '../admin/admin-setup-state';
 export const DATABASE_FAMILIES = ['core', 'pii', 'state'] as const;
 export type DatabaseFamily = (typeof DATABASE_FAMILIES)[number];
 /**
- * Families an environment adds only by opting in. The Admin DB and the Control DB each live in
- * their own database and role, never beside another family; an environment that does not opt in
- * initializes exactly as before.
+ * Families an environment adds only by opting in. The Admin DB, the Control DB and the Lookup DB
+ * (the clients' discovery aliases written by the `m4_clients` Admin API, every virtual bucket in
+ * one database) each live in their own database and role, never beside another family; an
+ * environment that does not opt in initializes exactly as before.
  */
-export const OPTIONAL_DATABASE_FAMILIES = ['admin', 'control'] as const;
+export const OPTIONAL_DATABASE_FAMILIES = ['admin', 'control', 'lookup'] as const;
 export type OptionalDatabaseFamily = (typeof OPTIONAL_DATABASE_FAMILIES)[number];
 export type MaintenanceDatabaseFamily = DatabaseFamily | OptionalDatabaseFamily;
 export type MaintenanceDatabases = Record<DatabaseFamily, MaintenanceDatabase> &
@@ -49,7 +51,9 @@ export interface MaintenanceDatabase {
  * `m1_settings` Admin API); `administration` adds to those the writes of managing the administrators
  * themselves, each committed with its audit record (the `m2_admin` Admin API); `directory` adds to
  * those the Admin side of the tenant and client writes (the `m3_directory` Admin API; their Core
- * side is the Core writer role's, see adminCoreWriterGrantStatements); `read_write` is for an AWS side that later becomes the writable
+ * side is the Core writer role's, see adminCoreWriterGrantStatements); `clients` is `directory`
+ * on the Admin side and also gives the Core writer the client create and delete and the Lookup
+ * writer its alias writes (the `m4_clients` Admin API); `read_write` is for an AWS side that later becomes the writable
  * primary. No profile allows DDL,
  * TRUNCATE or ownership.
  */
@@ -60,6 +64,7 @@ export const ADMIN_DATABASE_PROFILES = [
   'settings',
   'administration',
   'directory',
+  'clients',
 ] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
@@ -110,9 +115,10 @@ export function adminReaderGrantStatements(family: AdminReaderFamily, role: stri
 }
 /**
  * The statements that set the Admin API's Core writer role's rights (`<core database>_admin_writer`):
- * revoke everything, then, only while the Admin database is at the `directory` profile, SELECT as
- * the Core reader has plus the Core manifest's adminDirectoryWriterExceptions. At any other profile
- * the role keeps CONNECT and no table right at all.
+ * revoke everything, then, only while the Admin database is at the `directory` or `clients`
+ * profile, SELECT as the Core reader has plus the Core manifest's adminDirectoryWriterExceptions
+ * (and, at `clients`, its adminClientWriterExceptions). At any other profile the role keeps CONNECT
+ * and no table right at all.
  */
 export function adminCoreWriterGrantStatements(
   role: string,
@@ -123,7 +129,27 @@ export function adminCoreWriterGrantStatements(
   return buildPostgresAdminDirectoryWriterGrantStatements(
     CORE_RUNTIME_PERMISSION_MANIFEST,
     role,
-    profile === 'directory'
+    profile === 'directory' || profile === 'clients',
+    profile === 'clients'
+  );
+}
+/**
+ * The statements that set the Admin API's Lookup writer role's rights
+ * (`<lookup database>_admin_writer`): revoke everything, then, only while the Admin database is at
+ * the `clients` profile, SELECT on the Lookup manifest's adminWriterReadTables (the two tables the
+ * alias statements read) plus its adminClientWriterExceptions. At any other profile the role keeps CONNECT and no table right.
+ */
+export function adminLookupWriterGrantStatements(
+  role: string,
+  profile: AdminDatabaseProfile
+): string[] {
+  identifier(role);
+  if (!(ADMIN_DATABASE_PROFILES as readonly string[]).includes(profile)) invalid();
+  return buildPostgresAdminDirectoryWriterGrantStatements(
+    LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    profile === 'clients',
+    true
   );
 }
 /** The fence's Control tables (control/control-rollout-tables.ts), re-exported for maintenance callers. */
@@ -346,9 +372,15 @@ export async function initializeMaintenanceDatabases(input: {
   adminReaders?: MaintenanceAdminReaders;
   /**
    * The Admin API's Core writer role (`<core database>_admin_writer`); only with adminRuntime, and
-   * required when its profile is `directory`. Granted writes only at that profile.
+   * required when its profile is `directory` or `clients`. Granted writes only at those profiles.
    */
   adminCoreWriter?: MaintenanceReaderRole;
+  /**
+   * The Admin API's Lookup writer role (`<lookup database>_admin_writer`); required exactly when the
+   * lookup family takes part, which needs adminRuntime and adminCoreWriter, and required by the
+   * `clients` profile. Granted writes only at that profile.
+   */
+  adminLookupWriter?: MaintenanceReaderRole;
   /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
   controlRuntime?: MaintenanceReaderRole;
   clientFactory?: MaintenanceSqlFactory;
@@ -396,7 +428,8 @@ export async function initializeMaintenanceDatabases(input: {
   }
   const writer = input.adminCoreWriter;
   if (writer !== undefined && runtime === undefined) invalid();
-  if (runtime?.profile === 'directory' && writer === undefined) invalid();
+  if ((runtime?.profile === 'directory' || runtime?.profile === 'clients') && writer === undefined)
+    invalid();
   if (
     writer &&
     (writer.user !== `${target('core').name}_admin_writer` ||
@@ -407,6 +440,21 @@ export async function initializeMaintenanceDatabases(input: {
   )
     invalid();
   if (writer) identifier(writer.user);
+  const lookupWriter = input.adminLookupWriter;
+  if ((lookupWriter === undefined) !== (input.databases.lookup === undefined)) invalid();
+  if (lookupWriter !== undefined && writer === undefined) invalid();
+  if (runtime?.profile === 'clients' && lookupWriter === undefined) invalid();
+  if (
+    lookupWriter &&
+    (lookupWriter.user !== `${target('lookup').name}_admin_writer` ||
+      names.includes(lookupWriter.user) ||
+      lookupWriter.user === runtime?.user ||
+      lookupWriter.user === writer?.user ||
+      readerRoles.some(({ role }) => role.user === lookupWriter.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(lookupWriter.password))
+  )
+    invalid();
+  if (lookupWriter) identifier(lookupWriter.user);
   const control = input.controlRuntime;
   if ((control === undefined) !== (input.databases.control === undefined)) invalid();
   if (
@@ -415,6 +463,7 @@ export async function initializeMaintenanceDatabases(input: {
       names.includes(control.user) ||
       control.user === runtime?.user ||
       control.user === writer?.user ||
+      control.user === lookupWriter?.user ||
       readerRoles.some(({ role }) => role.user === control.user) ||
       !/^[A-Za-z0-9_-]{43}$/u.test(control.password))
   )
@@ -426,6 +475,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...(runtime ? [runtime.user] : []),
     ...readerRoles.map(({ role }) => role.user),
     ...(writer ? [writer.user] : []),
+    ...(lookupWriter ? [lookupWriter.user] : []),
     ...(control ? [control.user] : []),
   ]);
   // Preflight all destinations before changing any one of them.
@@ -456,6 +506,7 @@ export async function initializeMaintenanceDatabases(input: {
   for (const reader of [
     ...readerRoles.map(({ role }) => role),
     ...(writer ? [writer] : []),
+    ...(lookupWriter ? [lookupWriter] : []),
     ...(control ? [control] : []),
   ]) {
     const role = before.roles.find((row) => row.name === reader.user);
@@ -589,6 +640,16 @@ export async function initializeMaintenanceDatabases(input: {
       statements: adminCoreWriterGrantStatements(writer.user, appliedProfile ?? invalid()),
       marker,
       exists: before.roles.some((row) => row.name === writer.user),
+      factory,
+    });
+  if (lookupWriter)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target('lookup'),
+      runtime: lookupWriter,
+      statements: adminLookupWriterGrantStatements(lookupWriter.user, appliedProfile ?? invalid()),
+      marker,
+      exists: before.roles.some((row) => row.name === lookupWriter.user),
       factory,
     });
   if (control)

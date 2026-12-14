@@ -286,6 +286,7 @@ describe('AWS Admin API M3 (directory) surface', () => {
 
   it.each(DIRECTORY)('reaches %s %s under m3_directory only', (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm3_directory')).toBe(true);
+    expect(isAwsAdminApiRoute(method, path, 'm4_clients')).toBe(true);
     for (const profile of ['m0', 'm1_settings', 'm2_admin'] as const)
       expect(isAwsAdminApiRoute(method, path, profile)).toBe(false);
   });
@@ -305,5 +306,38 @@ describe('AWS Admin API M3 (directory) surface', () => {
     ['POST', '/api/admin/users'],
   ])('refuses %s %s under m3_directory', (method, path) => {
     expect(isAwsAdminApiRoute(method, path, 'm3_directory')).toBe(false);
+  });
+});
+
+describe('AWS Admin API M4 (clients) surface', () => {
+  const CLIENTS: ReadonlyArray<[string, string]> = [
+    ['POST', '/api/admin/clients'],
+    ['DELETE', '/api/admin/clients/client-1'],
+    ['GET', '/api/admin/clients'],
+    ['GET', '/api/admin/clients/client-1'],
+  ];
+
+  it.each(CLIENTS)('reaches %s %s under m4_clients only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm4_clients')).toBe(true);
+    for (const profile of ['m0', 'm1_settings', 'm2_admin', 'm3_directory'] as const)
+      expect(isAwsAdminApiRoute(method, path, profile)).toBe(false);
+  });
+
+  it.each([
+    ['DELETE', '/api/admin/clients/bulk'],
+    ['DELETE', '/api/admin/clients'],
+    ['DELETE', '/api/admin/clients/client-1/'],
+    ['POST', '/api/admin/clients/'],
+    ['GET', '/api/admin/clients/'],
+    ['GET', '/api/admin/clients/bulk'],
+    ['GET', '/api/admin/clients/client-1/'],
+    ['GET', '/api/admin/clients/client-1/usage'],
+    ['GET', '/api/admin/clients/client-1/service-flow'],
+    ['DELETE', '/api/admin/clients/client-1/service-flow'],
+    ['POST', '/api/admin/tenants'],
+    ['DELETE', '/api/admin/tenants/tenant-1'],
+    ['POST', '/api/admin/users'],
+  ])('refuses %s %s under m4_clients', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm4_clients')).toBe(false);
   });
 });

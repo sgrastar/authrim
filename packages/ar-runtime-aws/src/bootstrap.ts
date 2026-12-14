@@ -47,6 +47,8 @@ export interface AwsTenantAdminApiInput {
   adminPiiDatabaseUrl: string;
   /** A fresh environment only: the Core writer role, used by `m3_directory` alone. */
   adminCoreWriterDatabaseUrl?: string;
+  /** A fresh environment only: the Lookup writer role, used by `m4_clients` alone. */
+  adminLookupWriterDatabaseUrl?: string;
   loggingCursorHmacSecret: string;
 }
 

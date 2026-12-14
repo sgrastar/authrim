@@ -11,8 +11,10 @@ import {
   AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
   AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
+  AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
   AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
+  AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
   assertAwsAdminApiDeployment,
   assertAwsAdminAuditComposition,
   assertAwsAdminApiSecrets,
@@ -276,6 +278,9 @@ export async function loadAwsSamlDeployment(input: {
       // Nor an admin audit log store, nor (so) a writing Admin API or its Core writer role.
       config.adminAuditLogStore !== undefined ||
       config.adminCoreWriterDatabaseUrl !== undefined ||
+      // Nor the Lookup database of a fresh environment's client writes.
+      config.lookupDatabaseOwnerUrl !== undefined ||
+      config.adminLookupWriterDatabaseUrl !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -418,6 +423,24 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     const servedCoreWriter = AWS_ADMIN_API_PROFILE_WRITES_CORE[manifest.adminApi.profile]
       ? adminCoreWriterDatabaseUrl
       : undefined;
+    // The Lookup database: its owner and writer stored together beside the audit store, or not at
+    // all; the writer connected only by a profile that writes the Lookup database, which refuses
+    // to start without it (named, below).
+    const adminLookupWriterDatabaseUrl = config.adminLookupWriterDatabaseUrl;
+    if (
+      (adminLookupWriterDatabaseUrl === undefined) !==
+        (config.lookupDatabaseOwnerUrl === undefined) ||
+      (adminLookupWriterDatabaseUrl !== undefined && config.adminAuditLogStore === undefined)
+    )
+      invalid();
+    if (
+      AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[manifest.adminApi.profile] &&
+      adminLookupWriterDatabaseUrl === undefined
+    )
+      throw new Error(AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED);
+    const servedLookupWriter = AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[manifest.adminApi.profile]
+      ? adminLookupWriterDatabaseUrl
+      : undefined;
     // The restricted runtime roles are never an owner, and the served connections are all
     // different databases (a reader URL naming the Admin database would be refused here).
     const owners = [
@@ -426,11 +449,13 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       config.piiDatabaseUrl,
       config.stateDatabaseUrl,
       config.controlDatabaseOwnerUrl,
+      config.lookupDatabaseOwnerUrl,
     ].map(databaseUser);
     for (const url of [
       adminDatabaseUrl,
       ...(controlDatabaseUrl ? [controlDatabaseUrl] : []),
       ...(adminCoreWriterDatabaseUrl ? [adminCoreWriterDatabaseUrl] : []),
+      ...(adminLookupWriterDatabaseUrl ? [adminLookupWriterDatabaseUrl] : []),
     ]) {
       const runtimeUser = databaseUser(url);
       if (!runtimeUser || owners.includes(runtimeUser)) invalid();
@@ -445,6 +470,23 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         databaseTarget(adminCoreWriterDatabaseUrl) !== databaseTarget(adminCoreDatabaseUrl))
     )
       invalid();
+    // The Lookup writer is its own role, on its owner's database (no other served one).
+    if (
+      adminLookupWriterDatabaseUrl !== undefined &&
+      ([
+        adminDatabaseUrl,
+        adminCoreDatabaseUrl,
+        adminPiiDatabaseUrl,
+        controlDatabaseUrl,
+        adminCoreWriterDatabaseUrl,
+      ]
+        .filter((url): url is string => url !== undefined)
+        .map(databaseUser)
+        .includes(databaseUser(adminLookupWriterDatabaseUrl)) ||
+        databaseTarget(adminLookupWriterDatabaseUrl) !==
+          databaseTarget(config.lookupDatabaseOwnerUrl as string))
+    )
+      invalid();
     if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
       invalid();
     const targets = [
@@ -453,6 +495,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       adminPiiDatabaseUrl,
       config.stateDatabaseUrl,
       ...(controlDatabaseUrl ? [controlDatabaseUrl] : []),
+      ...(adminLookupWriterDatabaseUrl ? [adminLookupWriterDatabaseUrl] : []),
     ].map(databaseTarget);
     if (new Set(targets).size !== targets.length) invalid();
     signal.throwIfAborted();
@@ -464,6 +507,9 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         adminCoreDatabaseUrl,
         adminPiiDatabaseUrl,
         ...(servedCoreWriter !== undefined ? { adminCoreWriterDatabaseUrl: servedCoreWriter } : {}),
+        ...(servedLookupWriter !== undefined
+          ? { adminLookupWriterDatabaseUrl: servedLookupWriter }
+          : {}),
         loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
       },
       state: { connectionString: config.stateDatabaseUrl },
@@ -481,6 +527,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         AWS_ADMIN_API_AUDIT_STORE_REQUIRED,
         AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
         AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
+        AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
       ].includes(error.message)
     )
       throw error;

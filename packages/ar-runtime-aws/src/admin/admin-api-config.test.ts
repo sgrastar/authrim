@@ -3,6 +3,9 @@ import {
   AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
   AWS_ADMIN_API_PROFILE_WRITES,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
+  AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
+  AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
+  awsAdminLookupDatabaseUrl,
   assertAwsAdminApiSecrets,
   awsAdminCoreDatabaseUrl,
   assertAwsAdminApiDeployment,
@@ -196,17 +199,18 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
 });
 
 describe('the Control rule (writes need the Control database)', () => {
-  it('finds three writing compositions: m1_settings, m2_admin and m3_directory, each with read_write', () => {
+  it('finds four writing compositions: m1_settings, m2_admin, m3_directory and m4_clients, each with read_write', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({
       m0: false,
       m0_setup: false,
       m1_settings: true,
       m2_admin: true,
       m3_directory: true,
+      m4_clients: true,
     });
     for (const profile of ['m0', 'm0_setup'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
-    for (const profile of ['m1_settings', 'm2_admin', 'm3_directory'] as const)
+    for (const profile of ['m1_settings', 'm2_admin', 'm3_directory', 'm4_clients'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_write' })).toBe(true);
     // Any mode other than read_only counts as writing, whatever the profile.
     expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
@@ -247,13 +251,14 @@ describe('the audit rule (writes need the admin audit log store)', () => {
 describe('the Admin API Core writer URL', () => {
   const WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
 
-  it('is used by m3_directory alone, which refuses to compose without it', () => {
+  it('is used by m3_directory and m4_clients alone, which refuse to compose without it', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES_CORE).toEqual({
       m0: false,
       m0_setup: false,
       m1_settings: false,
       m2_admin: false,
       m3_directory: true,
+      m4_clients: true,
     });
     const urls = {
       adminCoreDatabaseUrl: secrets.adminCoreDatabaseUrl,
@@ -287,5 +292,64 @@ describe('the Admin API Core writer URL', () => {
     expect(() => assertAwsAdminApiSecrets({ ...secrets, adminCoreWriterDatabaseUrl: url })).toThrow(
       'aws_admin_api_writer_database_url_invalid'
     );
+  });
+});
+
+describe('the Admin API Lookup writer URL', () => {
+  const WRITER = 'postgres://p_lookup_admin_writer:p@db.example.test/p_lookup?sslmode=verify-full';
+  const LOOKUP_OWNER = 'postgres://p_lookup:p@db.example.test/p_lookup?sslmode=verify-full';
+  const CORE_WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
+
+  it('is used by m4_clients alone, which refuses to compose without it', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES_LOOKUP).toEqual({
+      m0: false,
+      m0_setup: false,
+      m1_settings: false,
+      m2_admin: false,
+      m3_directory: false,
+      m4_clients: true,
+    });
+    expect(
+      awsAdminLookupDatabaseUrl({ profile: 'm4_clients' }, { adminLookupWriterDatabaseUrl: WRITER })
+    ).toBe(WRITER);
+    for (const profile of ['m0', 'm0_setup', 'm1_settings', 'm2_admin', 'm3_directory'] as const)
+      expect(
+        awsAdminLookupDatabaseUrl({ profile }, { adminLookupWriterDatabaseUrl: WRITER })
+      ).toBeUndefined();
+    expect(() => awsAdminLookupDatabaseUrl({ profile: 'm4_clients' }, {})).toThrow(
+      AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED
+    );
+  });
+
+  it('accepts its own role', () => {
+    expect(() =>
+      assertAwsAdminApiSecrets({
+        ...secrets,
+        adminCoreWriterDatabaseUrl: CORE_WRITER,
+        lookupDatabaseOwnerUrl: LOOKUP_OWNER,
+        adminLookupWriterDatabaseUrl: WRITER,
+      })
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['the Lookup owner', LOOKUP_OWNER],
+    ['the Core owner', secrets.coreDatabaseUrl],
+    ['the PII owner', secrets.piiDatabaseUrl],
+    ['the Core reader', secrets.adminCoreDatabaseUrl],
+    ['the PII reader', secrets.adminPiiDatabaseUrl],
+    ['the Core writer', CORE_WRITER],
+    ['the Admin runtime role', secrets.adminDatabaseUrl],
+    ['a URL without a user', 'postgres://db.example.test/p_lookup'],
+    ['a value that is not a URL', 'not a url'],
+  ])('refuses %s as the writer', (_label, url) => {
+    expect(() =>
+      assertAwsAdminApiSecrets({
+        ...secrets,
+        adminCoreWriterDatabaseUrl: CORE_WRITER,
+        lookupDatabaseOwnerUrl: LOOKUP_OWNER,
+        adminLookupWriterDatabaseUrl: url,
+      })
+    ).toThrow('aws_admin_api_writer_database_url_invalid');
   });
 });

@@ -21,6 +21,18 @@
  *
  * No table is added, no trigger, no SERIALIZABLE and no SELECT ... FOR UPDATE here. With the switch
  * unset (Cloudflare) none of this runs: the handlers write their audit after the change, as before.
+ *
+ * An action may have a follow-up outside the Core database (a client's discovery alias): it runs
+ * after the Core database has decided and before the outcome is committed, in the request and in
+ * reconciliation alike. While it fails the outcome is not committed, so the intent stays for the
+ * next reconciliation, which runs the follow-up again (each one is idempotent). The client create
+ * and delete share one follow-up that reads the client row and makes the alias match it, so a
+ * follow-up run late (by a reconciler) cannot undo a later change; and a client delete settles
+ * that client's create intent first when it has no outcome yet.
+ *
+ * The intent ID names the resource only through the marker. An action that creates its resource
+ * under a fresh UUID (a client) uses that UUID as the intent's: reconciliation then knows the
+ * resource even when no marker was committed (the request ended before its Core batch).
  */
 import type { Context } from 'hono';
 import {
@@ -35,6 +47,11 @@ import {
 } from '@authrim/ar-lib-core';
 import { LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS } from '@authrim/ar-lib-core/services/log-iceberg-lease';
 import { buildAdminAuditRow } from './admin-shared';
+import {
+  activateLiveTenantDiscoveryAliasDirectory,
+  disableTenantDiscoveryAliasDirectoryIfPublished,
+  resolveTenantDiscoveryAliasDirectoryInput,
+} from './tenant-alias-directory';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyContext = Context<any, any, any>;
@@ -44,8 +61,119 @@ export const ADMIN_DIRECTORY_ACTIONS = {
   'tenant.updated': { code: 'tenant-updated', resourceType: 'tenant' },
   'client.updated': { code: 'client-updated', resourceType: 'client' },
   'client.secret_regenerated': { code: 'client-secret-regenerated', resourceType: 'client' },
+  // The created client's ID is the intent's UUID (see runAdminDirectoryAuditedWrite's intentUuid).
+  'client.created': { code: 'client-created', resourceType: 'client' },
+  'client.deleted': { code: 'client-deleted', resourceType: 'client' },
 } as const;
 export type AdminDirectoryAction = keyof typeof ADMIN_DIRECTORY_ACTIONS;
+
+/** The actions whose intent UUID is the ID of the resource they create. */
+const RESOURCE_IS_INTENT: ReadonlySet<AdminDirectoryAction> = new Set(['client.created']);
+
+/**
+ * What an action does outside the Core database once the Core database has decided, before its
+ * outcome is committed. Idempotent: it may run again for the same intent, and in any order with
+ * the follow-ups of other intents on the same resource.
+ */
+type AdminDirectoryFollowUp = (input: {
+  env: Env;
+  core: DatabaseAdapter;
+  tenantId: string;
+  resourceId: string;
+}) => Promise<void>;
+
+/** How often the client alias follow-up re-reads the Core database before it gives up. */
+const CLIENT_ALIAS_ROUNDS = 3;
+export const ADMIN_DIRECTORY_CLIENT_ALIAS_UNSETTLED = 'admin_directory_client_alias_unsettled';
+
+async function clientExists(
+  core: DatabaseAdapter,
+  tenantId: string,
+  clientId: string
+): Promise<boolean> {
+  const row = await core.queryOne<{ client_id: string }>(
+    'SELECT client_id FROM oauth_clients WHERE tenant_id = ? AND client_id = ?',
+    [tenantId, clientId],
+    { consistencyClass: 'primary_required' }
+  );
+  return row !== null;
+}
+
+/**
+ * A client's discovery alias made to match the client row, whatever the intent says it did: the
+ * one follow-up of the client create and the client delete. It does not trust `applied` (an
+ * earlier reading, which a later create or delete can have made stale); it reads the Core database
+ * (primary), writes the alias to match, then reads the Core database again, and repeats while the
+ * answer changed. After CLIENT_ALIAS_ROUNDS rounds without a stable answer it throws: its intent
+ * then stays without an outcome, for the next reconciliation.
+ *
+ * The writes, and why each is safe however stale the read behind it:
+ *
+ * - Row present: activateLiveTenantDiscoveryAliasDirectory, which takes the alias from `pending`
+ *   to `active` (or leaves `active` as it is) by a write conditional on that state in the Lookup
+ *   database. A `disabled` alias is never prepared or activated again, and an alias with no row
+ *   (a client never published to discovery, such as the seeded Login UI client) stays absent. So
+ *   for this follow-up `disabled` is terminal: a stale "present" that arrives after the delete's
+ *   follow-up disabled the alias writes nothing, even if this follow-up then stops before its
+ *   re-read (a crash) and its intent already has an outcome.
+ *   It never needs disabled -> active: a created client's ID is a fresh UUID, equal to its create
+ *   intent's, and its alias is prepared `pending` inside the change, before the Core batch. An
+ *   alias is disabled only by this follow-up having read the row as gone (below), which is
+ *   final; nothing else on this path disables it.
+ * - Row gone: disableTenantDiscoveryAliasDirectoryIfPublished. A stale "gone" cannot race a later
+ *   legitimate activation: a follow-up reads the row only after its own intent's change was
+ *   decided in the Core database. A create's follow-up then finds the row unless the create was
+ *   fenced (its marker ID, the client's ID, is taken by the fence, so that client's Core batch can
+ *   never commit: the client never appears) or the client was deleted since (final). A delete runs
+ *   only for a client that existed (its handler checked), so after its create committed; a row it
+ *   reads as gone was deleted, which is final. So "gone", once read by any follow-up, stays true:
+ *   no activation can legitimately follow it.
+ *
+ * The re-read converges the rest (a reconciler holding a stale read that completes): every alias
+ * write of a follow-up is followed by a Core read that starts after that write has committed, and
+ * the follow-up ends only when that read agrees with what it wrote.
+ */
+const clientAliasFollowUp: AdminDirectoryFollowUp = async ({ env, core, tenantId, resourceId }) => {
+  const alias = await resolveTenantDiscoveryAliasDirectoryInput(env, {
+    tenantId,
+    aliasKind: 'client_id',
+    aliasValue: resourceId,
+  });
+  let present = await clientExists(core, tenantId, resourceId);
+  for (let round = 0; round < CLIENT_ALIAS_ROUNDS; round += 1) {
+    if (present) await activateLiveTenantDiscoveryAliasDirectory(env, alias);
+    else await disableTenantDiscoveryAliasDirectoryIfPublished(env, alias);
+    const after = await clientExists(core, tenantId, resourceId);
+    if (after === present) return;
+    present = after;
+  }
+  throw new Error(ADMIN_DIRECTORY_CLIENT_ALIAS_UNSETTLED);
+};
+
+const FOLLOW_UPS: Partial<Record<AdminDirectoryAction, AdminDirectoryFollowUp>> = {
+  // The created client's alias was prepared (pending) inside the change, before its Core batch.
+  'client.created': clientAliasFollowUp,
+  // The delete touches the alias only here, after the Core database has decided.
+  'client.deleted': clientAliasFollowUp,
+};
+
+async function followUp(
+  env: Env,
+  core: DatabaseAdapter,
+  action: AdminDirectoryAction,
+  input: { tenantId: string; resourceId: string | null; applied: boolean }
+): Promise<void> {
+  const run = FOLLOW_UPS[action];
+  if (!run) return;
+  if (input.resourceId === null) {
+    // A change that did not happen and does not name its resource (a delete whose request ended
+    // before its Core batch: only the marker names the client) changed nothing outside the Core
+    // database either: a delete writes the alias only in this follow-up.
+    if (!input.applied) return;
+    throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
+  }
+  await run({ env, core, tenantId: input.tenantId, resourceId: input.resourceId });
+}
 
 /** Admin audit IDs: `<prefix><code>-<uuid>`. The intents are found by this prefix alone. */
 export const ADMIN_DIRECTORY_INTENT_PREFIX = 'admin-directory-intent-';
@@ -340,60 +468,129 @@ export async function reconcileAdminDirectoryIntents(input: {
     { consistencyClass: 'primary_required' }
   );
   let settled = 0;
-  for (const intent of pending) {
-    const parsed = parseIntentRecordId(intent.id);
-    // Not one of ours after all (the range is a prefix only): never touched.
-    if (!parsed) continue;
-    const result = await settleAdminDirectoryIntent(input.core, {
-      tenantId: intent.tenant_id,
-      uuid: parsed.uuid,
-      now,
+  for (const intent of pending)
+    if (await settleOneAdminDirectoryIntent({ ...input, intent, now })) settled += 1;
+  return { settled };
+}
+
+/**
+ * Settles one intent that has no outcome yet, as reconciliation does (whatever its age: settling
+ * fences a change still in flight, which then cannot commit): the Core database decides whether
+ * the change happened, the action's follow-up runs, and the outcome is recorded as the
+ * reconciler's. Answers whether this call recorded the outcome; false when another settler had
+ * already recorded it, or when the ID is not one of ours. A follow-up that fails throws, and the
+ * intent stays unsettled.
+ */
+async function settleOneAdminDirectoryIntent(input: {
+  env: Env;
+  admin: DatabaseAdapter;
+  core: DatabaseAdapter;
+  intent: { id: string; tenant_id: string };
+  now: number;
+}): Promise<boolean> {
+  const { intent, now } = input;
+  const parsed = parseIntentRecordId(intent.id);
+  // Not one of ours after all (the range is a prefix only): never touched.
+  if (!parsed) return false;
+  const result = await settleAdminDirectoryIntent(input.core, {
+    tenantId: intent.tenant_id,
+    uuid: parsed.uuid,
+    now,
+  });
+  const resourceId = result.applied
+    ? result.marker.resourceId
+    : RESOURCE_IS_INTENT.has(parsed.action)
+      ? parsed.uuid
+      : null;
+  // Before the outcome: while the follow-up fails the intent stays unsettled (and this throws).
+  await followUp(input.env, input.core, parsed.action, {
+    tenantId: intent.tenant_id,
+    resourceId,
+    applied: result.applied,
+  });
+  const outcomeId = adminDirectoryOutcomeRecordId(intent.id);
+  const actor = {
+    admin_actor_type: 'system',
+    admin_actor_id: RECONCILE_ACTOR,
+    admin_auth_method: 'deferred',
+  };
+  try {
+    await commitRecord(input.env, input.admin, {
+      id: outcomeId,
+      tenant_id: intent.tenant_id,
+      admin_user_id: 'system',
+      action: parsed.action,
+      resource_type: result.applied
+        ? result.marker.resourceType
+        : ADMIN_DIRECTORY_ACTIONS[parsed.action].resourceType,
+      ...(resourceId !== null ? { resource_id: resourceId } : {}),
+      result: result.applied ? 'success' : 'failure',
+      severity: result.applied ? 'info' : 'warn',
+      ip_address: 'internal',
+      user_agent: 'internal',
+      metadata: {
+        intent_id: intent.id,
+        reconciled: true,
+        ...(result.applied ? {} : { reason: 'not_applied' }),
+        ...actor,
+      },
+      inline_metadata: actor,
+      created_at: now,
     });
-    const outcomeId = adminDirectoryOutcomeRecordId(intent.id);
-    const actor = {
-      admin_actor_type: 'system',
-      admin_actor_id: RECONCILE_ACTOR,
-      admin_auth_method: 'deferred',
-    };
+  } catch (error) {
+    if (await recordExists(input.admin, outcomeId)) return false;
+    throw error;
+  }
+  if (result.applied) {
     try {
-      await commitRecord(input.env, input.admin, {
-        id: outcomeId,
-        tenant_id: intent.tenant_id,
-        admin_user_id: 'system',
-        action: parsed.action,
-        resource_type: result.applied
-          ? result.marker.resourceType
-          : ADMIN_DIRECTORY_ACTIONS[parsed.action].resourceType,
-        ...(result.applied && result.marker.resourceId !== null
-          ? { resource_id: result.marker.resourceId }
-          : {}),
-        result: result.applied ? 'success' : 'failure',
-        severity: result.applied ? 'info' : 'warn',
-        ip_address: 'internal',
-        user_agent: 'internal',
-        metadata: {
-          intent_id: intent.id,
-          reconciled: true,
-          ...(result.applied ? {} : { reason: 'not_applied' }),
-          ...actor,
-        },
-        inline_metadata: actor,
-        created_at: now,
-      });
-    } catch (error) {
-      if (await recordExists(input.admin, outcomeId)) continue;
-      throw error;
-    }
-    settled += 1;
-    if (result.applied) {
-      try {
-        await acknowledgeMarker(input.core, parsed.uuid, now);
-      } catch {
-        // The marker then never expires; the outcome is recorded either way.
-      }
+      await acknowledgeMarker(input.core, parsed.uuid, now);
+    } catch {
+      // The marker then never expires; the outcome is recorded either way.
     }
   }
-  return { settled };
+  return true;
+}
+
+/**
+ * The action that must have its outcome before an action on the same resource starts: a client
+ * delete waits for that client's create. The created client's ID is its create intent's UUID
+ * (RESOURCE_IS_INTENT), so that intent is found by ID.
+ */
+const SETTLED_BEFORE: Partial<Record<AdminDirectoryAction, AdminDirectoryAction>> = {
+  'client.deleted': 'client.created',
+};
+
+/**
+ * Settles, now and whatever its age, the intent of the action SETTLED_BEFORE names for this
+ * resource when it has no outcome yet (settleOneAdminDirectoryIntent). A failure refuses the write
+ * that asked, before its own intent.
+ */
+async function settleIntentBefore(input: {
+  env: Env;
+  admin: DatabaseAdapter;
+  core: DatabaseAdapter;
+  action: AdminDirectoryAction;
+  tenantId: string;
+  resourceId: string;
+}): Promise<void> {
+  const before = SETTLED_BEFORE[input.action];
+  if (!before || !new RegExp(`^${UUID}$`, 'u').test(input.resourceId)) return;
+  const intentId = adminDirectoryIntentRecordId(before, input.resourceId);
+  const intent = await input.admin.queryOne<{ id: string; tenant_id: string }>(
+    `SELECT i.id AS id, i.tenant_id AS tenant_id FROM admin_audit_log i
+      WHERE i.id = ? AND i.event_kind = 'receipt' AND i.tenant_id = ?
+        AND NOT EXISTS (SELECT 1 FROM admin_audit_log o WHERE o.id = ?)`,
+    [intentId, input.tenantId, adminDirectoryOutcomeRecordId(intentId)],
+    { consistencyClass: 'primary_required' }
+  );
+  if (!intent) return;
+  await settleOneAdminDirectoryIntent({
+    env: input.env,
+    admin: input.admin,
+    core: input.core,
+    intent,
+    now: Date.now(),
+  });
 }
 
 export interface AdminDirectoryWriteInput<T> {
@@ -405,6 +602,11 @@ export interface AdminDirectoryWriteInput<T> {
   core: DatabaseAdapter;
   /** What the intent record says was asked for, besides its ID. */
   intentMetadata?: Record<string, unknown>;
+  /**
+   * Required for an action that creates its resource (`client.created`), and refused for any
+   * other: the resource's own fresh UUID, equal to `resourceId`, used as the intent's UUID.
+   */
+  intentUuid?: string;
   /**
    * The change: one Core batch that includes `marker(...)`'s statement, selected from the row it
    * writes. `applied: false` is a change that committed without touching that row (a version
@@ -443,7 +645,26 @@ export async function runAdminDirectoryAuditedWrite<T>(
   await reconcileAdminDirectoryIntents({ env, admin, core: input.core });
 
   const { resourceType } = ADMIN_DIRECTORY_ACTIONS[input.action];
-  const uuid = crypto.randomUUID();
+  if (
+    RESOURCE_IS_INTENT.has(input.action)
+      ? input.intentUuid !== input.resourceId ||
+        !new RegExp(`^${UUID}$`, 'u').test(input.intentUuid ?? '')
+      : input.intentUuid !== undefined
+  )
+    throw new Error(ADMIN_DIRECTORY_MARKER_INVALID);
+  // Per resource, in order: a delete of a client does not start while that client's create has
+  // no outcome (its follow-up could otherwise run after this delete's). The remaining window, a
+  // reconciler still holding an older read of the client, converges by the follow-up's own
+  // re-read (clientAliasFollowUp).
+  await settleIntentBefore({
+    env,
+    admin,
+    core: input.core,
+    action: input.action,
+    tenantId,
+    resourceId: input.resourceId,
+  });
+  const uuid = input.intentUuid ?? crypto.randomUUID();
   const intentId = adminDirectoryIntentRecordId(input.action, uuid);
   const intentRow = await buildAdminAuditRow(
     c,
@@ -518,6 +739,11 @@ export async function runAdminDirectoryAuditedWrite<T>(
     // now, fencing a commit still in flight, and record what the Core database says.
     try {
       const settled = await settleAdminDirectoryIntent(input.core, { tenantId, uuid });
+      await followUp(env, input.core, input.action, {
+        tenantId,
+        resourceId: input.resourceId,
+        applied: settled.applied,
+      });
       await outcome(settled.applied, settled.applied ? { settled_after_error: true } : {});
       if (settled.applied) await acknowledgeMarker(input.core, uuid, Date.now());
     } catch {
@@ -525,12 +751,30 @@ export async function runAdminDirectoryAuditedWrite<T>(
     }
     throw error;
   }
+  // "Not applied" is the change's own reading (a row count, or a row read back after the commit),
+  // which a lost answer or a later deletion can make wrong. The Core database decides: the marker
+  // means it committed; otherwise the fence now keeps it from ever committing.
+  let applied: boolean;
   try {
-    // "Not applied" is the change's own reading (a row count, or a row read back after the commit),
-    // which a lost answer or a later deletion can make wrong. The Core database decides: the
-    // marker means it committed; otherwise the fence now keeps it from ever committing.
-    const applied =
+    applied =
       result.applied || (await settleAdminDirectoryIntent(input.core, { tenantId, uuid })).applied;
+  } catch {
+    log.error('Directory write outcome left for reconciliation', { action: input.action });
+    return result.value;
+  }
+  // A follow-up that fails is this request's failure (the change itself is what it is): its intent
+  // stays without an outcome, and reconciliation runs the follow-up again.
+  try {
+    await followUp(env, input.core, input.action, {
+      tenantId,
+      resourceId: input.resourceId,
+      applied,
+    });
+  } catch (error) {
+    log.error('Directory write follow-up left for reconciliation', { action: input.action });
+    throw error;
+  }
+  try {
     await outcome(applied, {
       ...(result.metadata ?? {}),
       ...(applied && !result.applied ? { settled_after_error: true } : {}),
