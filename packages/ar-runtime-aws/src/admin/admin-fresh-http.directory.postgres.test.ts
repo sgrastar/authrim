@@ -466,15 +466,22 @@ async function migrate(url: string, family: 'admin' | 'core') {
       expect(verified).toMatchObject({ status: 200, body: { verified: true, userId: FIRST } });
       cookie = /authrim_admin_session=[^;]+/u.exec(verified.cookie ?? '')?.[0];
       expect(cookie).toBeDefined();
-      await new ClientRepository(createAwsAdminDatabaseAdapter(urlOf(coreName)), 'default').create({
-        client_id: CLIENT,
-        client_secret: 'initial-secret-value-0123456789',
-        client_name: 'Directory App',
-        redirect_uris: ['https://rp.example.test/callback'],
-        grant_types: ['authorization_code'],
-        response_types: ['code'],
-        token_endpoint_auth_method: 'client_secret_basic',
-      } as never);
+      // The owner's connection is closed again at once: one left open would be terminated by the
+      // forced drop of the database at the end, as an unhandled error.
+      const seeding = createAwsAdminDatabaseAdapter(urlOf(coreName));
+      try {
+        await new ClientRepository(seeding, 'default').create({
+          client_id: CLIENT,
+          client_secret: 'initial-secret-value-0123456789',
+          client_name: 'Directory App',
+          redirect_uris: ['https://rp.example.test/callback'],
+          grant_types: ['authorization_code'],
+          response_types: ['code'],
+          token_endpoint_auth_method: 'client_secret_basic',
+        } as never);
+      } finally {
+        await seeding.close();
+      }
       // Disabled: the secret rotation is then L1, which this fresh sign-in satisfies.
       await coreOwner.query('UPDATE oauth_clients SET enabled = 0 WHERE client_id = $1', [CLIENT]);
     }, 120_000);
