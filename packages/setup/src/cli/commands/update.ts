@@ -609,7 +609,13 @@ async function printCustomDomainPrecheck(
   for (const check of checks) {
     const message = customDomainMessage(check);
     const line = t(message.key, message.params);
-    console.log(message.level === 'ok' ? chalk.green(line) : chalk.yellow(line));
+    console.log(
+      message.level === 'ok'
+        ? chalk.green(line)
+        : message.level === 'blocking'
+          ? chalk.red(line)
+          : chalk.yellow(line)
+    );
   }
 }
 

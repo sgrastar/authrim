@@ -1324,6 +1324,10 @@ const id: Translations = {
     '{{hostname}} terpasang pada Worker lain ({{other}}), sehingga pemasangan ke {{worker}} kemungkinan gagal. Lepaskan dahulu dari {{other}} di dasbor Cloudflare, atau gunakan nama host lain.',
   'customDomainCheck.configConflict':
     'Konfigurasi memberikan {{hostname}} kepada {{worker}} dan {{other}} sekaligus. Satu nama host hanya dapat menjadi domain kustom satu Worker, sehingga salah satu deployment kemungkinan gagal. Gunakan nama host yang berbeda.',
+  'customDomainCheck.routeConflict':
+    'Rute dari deployment lain ({{other}}: {{pattern}}) cocok dengan {{hostname}}, sehingga permintaan ke host itu akan sampai ke {{other}}, bukan {{worker}}. Deployment tidak dimulai. Gunakan nama lingkungan atau nama host yang tidak cocok dengan rute tersebut.',
+  'customDomainCheck.routeShadowsDomain':
+    'Rute wildcard {{worker}} di bawah {{hostname}} juga akan cocok dengan {{otherHostname}}, domain kustom deployment lain ({{other}}), dan menjawab permintaannya. Gunakan nama lingkungan atau nama host yang akhirannya tidak sama.',
   'customDomainCheck.dnsConflict':
     '{{hostname}} sudah memiliki catatan DNS ({{types}}) yang bukan domain kustom Worker, sehingga pemasangan ke {{worker}} kemungkinan gagal. Setup tidak menggantinya: hapus dahulu di dasbor Cloudflare, atau gunakan nama host lain.',
   'customDomainCheck.zoneNotFound':

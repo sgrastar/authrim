@@ -1356,6 +1356,10 @@ const es: Translations = {
     '{{hostname}} está conectado a otro Worker ({{other}}), por lo que es probable que falle la conexión a {{worker}}. Desconéctelo primero de {{other}} en el panel de Cloudflare o use otro nombre de host.',
   'customDomainCheck.configConflict':
     'La configuración asigna {{hostname}} tanto a {{worker}} como a {{other}}. Un nombre de host solo puede ser el dominio personalizado de un Worker, por lo que es probable que falle uno de los dos despliegues. Use nombres de host distintos.',
+  'customDomainCheck.routeConflict':
+    'Una ruta de otro despliegue ({{other}}: {{pattern}}) coincide con {{hostname}}, por lo que sus solicitudes llegarían a {{other}} en lugar de a {{worker}}. El despliegue no se inicia. Use un nombre de entorno o de host con el que esa ruta no coincida.',
+  'customDomainCheck.routeShadowsDomain':
+    'Las rutas comodín de {{worker}} bajo {{hostname}} también coincidirían con {{otherHostname}}, el dominio personalizado de otro despliegue ({{other}}), y responderían a sus solicitudes. Use un nombre de entorno o de host que no termine igual.',
   'customDomainCheck.dnsConflict':
     '{{hostname}} ya tiene registros DNS ({{types}}) que no son un dominio personalizado de Worker, por lo que es probable que falle la conexión a {{worker}}. La configuración no los reemplaza: elimínelos primero en el panel de Cloudflare o use otro nombre de host.',
   'customDomainCheck.zoneNotFound':

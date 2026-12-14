@@ -1303,6 +1303,10 @@ const ko: Translations = {
     '{{hostname}}은(는) 다른 Worker({{other}})에 연결되어 있어 {{worker}}에 연결하는 작업이 실패할 가능성이 높습니다. 먼저 Cloudflare 대시보드에서 {{other}}와의 연결을 해제하거나 다른 호스트 이름을 사용하세요.',
   'customDomainCheck.configConflict':
     '설정에서 {{hostname}}이(가) {{worker}}와 {{other}} 모두에 지정되어 있습니다. 하나의 호스트 이름은 하나의 Worker의 사용자 지정 도메인만 될 수 있으므로 둘 중 하나의 배포가 실패할 가능성이 높습니다. 서로 다른 호스트 이름을 사용하세요.',
+  'customDomainCheck.routeConflict':
+    '다른 배포의 라우트({{other}}: {{pattern}})가 {{hostname}}과(와) 일치하므로, 이 호스트로 가는 요청이 {{worker}}가 아니라 {{other}}에 도달합니다. 배포를 시작하지 않습니다. 해당 라우트와 일치하지 않는 환경 이름이나 호스트 이름을 사용하세요.',
+  'customDomainCheck.routeShadowsDomain':
+    '{{hostname}} 아래에 만들어지는 {{worker}}의 와일드카드 라우트가 다른 배포({{other}})의 사용자 지정 도메인 {{otherHostname}}과(와)도 일치하여 그 요청에 응답하게 됩니다. 끝부분이 겹치지 않는 환경 이름이나 호스트 이름을 사용하세요.',
   'customDomainCheck.dnsConflict':
     '{{hostname}}에는 Worker 사용자 지정 도메인이 아닌 DNS 레코드({{types}})가 이미 있어 {{worker}}에 연결하는 작업이 실패할 가능성이 높습니다. 설정은 이 레코드를 교체하지 않습니다. 먼저 Cloudflare 대시보드에서 삭제하거나 다른 호스트 이름을 사용하세요.',
   'customDomainCheck.zoneNotFound':
