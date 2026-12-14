@@ -20,6 +20,7 @@ import {
 import { POSTGRES_RESTORE_TABLE_CONTRACTS } from '../postgres-restore-table-contract';
 import { POSTGRES_RESTORE_EXTENSION_CONTRACTS } from '../postgres-restore-extension-contract';
 import { expectPostgresRestoreReceiptTables } from './postgres-restore-receipt-expectations';
+import { dropTestDatabase } from '../../__tests__/postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const run = databaseUrl ? it : it.skip;
@@ -59,7 +60,7 @@ async function withFamilyDatabase<T>(
       return await runTest(urlFor(name), client);
     } finally {
       await client.end();
-      await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+      await dropTestDatabase(admin, name);
     }
   } finally {
     await admin.end();

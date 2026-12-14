@@ -37,6 +37,7 @@ import {
   seedSource,
   buildBackupFiles,
 } from '../../rehearsal/synthetic-fixture';
+import { dropTestDatabase } from '../../__tests__/postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const useBundledRuntime = process.env.AUTHRIM_AWS_TEST_BUNDLE === 'true';
@@ -888,8 +889,7 @@ postgresIt.each(['legacy', 'external', 'disabled'] as const)(
       if (restored) await restored.close();
       for (const client of connected.reverse()) await client.end();
       if (adminConnected) {
-        for (const name of created.reverse())
-          await admin.query(`DROP DATABASE "${name}" WITH (FORCE)`);
+        for (const name of created.reverse()) await dropTestDatabase(admin, name);
         await admin.end();
       }
       if (dynamoAdmin) {

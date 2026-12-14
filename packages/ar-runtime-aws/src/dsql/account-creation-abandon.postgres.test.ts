@@ -16,6 +16,7 @@ import { PostgresAdapter } from '../../../ar-lib-core/src/db/adapters/postgres-a
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import { AccountCreationOperationRepository } from '../../../ar-management/src/account-creation-operation';
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 const coreMigrations = new URL('../../../../migrations/core/postgresql/', import.meta.url);
@@ -104,7 +105,7 @@ async function creation(): Promise<AccountDirectoryPublication> {
   afterAll(async () => {
     await pool?.end();
     if (admin) {
-      await admin.query(`DROP DATABASE IF EXISTS "${databaseName}" WITH (FORCE)`);
+      await dropTestDatabase(admin, databaseName, { ifExists: true });
       await admin.end();
     }
   });

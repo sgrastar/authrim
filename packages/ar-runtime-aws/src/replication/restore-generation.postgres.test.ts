@@ -25,6 +25,7 @@ import { createAwsSamlRuntime } from '../http-runtime';
 import { restoreReplicationGeneration } from './restore-generation';
 import type { ReplicationConfiguration, ReplicationSqlFile } from './plan';
 import type { DownloadedReplicationExport } from './export-client';
+import { dropTestDatabase } from '../__tests__/postgres-test-database';
 
 const mock = vi.hoisted(() => ({ send: vi.fn() }));
 vi.mock('@aws-sdk/credential-providers', () => ({
@@ -520,7 +521,7 @@ postgresIt(
       for (const generation of generations)
         for (const family of ['core', 'pii', 'state']) {
           const name = `${prefix}_${generation.replaceAll('-', '')}_${family}`;
-          await admin.query(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`);
+          await dropTestDatabase(admin, name, { ifExists: true });
           await admin.query(`DROP ROLE IF EXISTS "${name}"`);
         }
       await admin.end();

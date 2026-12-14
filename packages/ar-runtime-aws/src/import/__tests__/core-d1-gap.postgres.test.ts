@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { expect, it } from 'vitest';
 import { freshInstallMigrationFiles } from '../../migrations/fresh-install-files';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/src/migrations/sql-portability';
+import { dropTestDatabase } from '../../__tests__/postgres-test-database';
 
 type TestPgClient = {
   connect(): Promise<void>;
@@ -144,7 +145,7 @@ const coreMigrations = new URL('../../../../../migrations/core/postgresql/', imp
       ).rejects.toThrow();
     } finally {
       if (coreConnected) await core.end();
-      if (databaseCreated) await admin.query(`DROP DATABASE "${databaseName}" WITH (FORCE)`);
+      if (databaseCreated) await dropTestDatabase(admin, databaseName);
       if (adminConnected) await admin.end();
     }
   }
