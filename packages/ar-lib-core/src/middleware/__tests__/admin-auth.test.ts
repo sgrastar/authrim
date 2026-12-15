@@ -251,8 +251,16 @@ function createTestApp(
     '/api/admin/me/keyring/step-up',
     '/api/admin/me/keyring/enroll/g1:apac:0:vp_x/response',
     '/api/admin/me/wallet-credentials/haip-offer',
+    '/api/admin/me/wallet-credentials/refusals/capture',
   ]) {
     app.post(path, (c) => {
+      const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
+      return c.json({ success: true, adminAuth });
+    });
+  }
+
+  for (const method of ['get', 'delete'] as const) {
+    app[method]('/api/admin/me/wallet-credentials/refusals', (c) => {
       const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth');
       return c.json({ success: true, adminAuth });
     });
@@ -2477,6 +2485,17 @@ describe('adminAuthMiddleware', () => {
       // Notice email choices belong to the admin, kept under the session's own tenant.
       expect(preferences.status).toBe(200);
       expect((await preferences.json<Body>()).adminAuth.tenantId).toBe('default');
+      // The refused-wallet record is read where the session lives: roles and permissions are
+      // those of that tenant, the one whose record the route serves.
+      for (const [method, path] of [
+        ['GET', '/api/admin/me/wallet-credentials/refusals'],
+        ['DELETE', '/api/admin/me/wallet-credentials/refusals'],
+        ['POST', '/api/admin/me/wallet-credentials/refusals/capture'],
+      ]) {
+        const refusals = await call(method, path);
+        expect(refusals.status, `${method} ${path}`).toBe(200);
+        expect((await refusals.json<Body>()).adminAuth.tenantId).toBe('default');
+      }
     });
 
     it('treats only a bounded central login-handoff approval path as platform-scoped', async () => {

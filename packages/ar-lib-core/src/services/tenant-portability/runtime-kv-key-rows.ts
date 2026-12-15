@@ -344,6 +344,23 @@ export const RUNTIME_KV_KEY_ROWS: readonly RuntimeKvKeyRow[] = [
       note: 'SETTINGS also holds transient state: classify by key, not by binding.',
     })
   ),
+  // ---- SETTINGS (else AUTHRIM_CONFIG): the refused-wallet diagnostic, transient ----
+  ...(
+    [
+      ['wallet-refusal-window', 'diag:tenant:{t}:wallet-refusals'],
+      ['wallet-refusal-items', 'diag:tenant:{t}:wallet-refusals:{id}'],
+    ] as const
+  ).map(([id, pattern]) =>
+    two(
+      id,
+      pattern,
+      'T',
+      ...bindingFallback(S, A, 'ar-lib-core/vc/wallet-refusal-log.ts', true, 'treat_as_absent'),
+      {
+        note: 'What unauthenticated requests said, kept for a day at most. Never part of a backup.',
+      }
+    )
+  ),
   // ---- AUTHRIM_CONFIG: policy contracts and older shared settings ----
   one(
     'contract-tenant',

@@ -19,6 +19,9 @@ const mocks = vi.hoisted(() => ({
   revokeKeyring: vi.fn(async () => true),
   stepUp: vi.fn(async (_c: unknown, _descriptor: unknown): Promise<Response | null> => null),
   allowlist: vi.fn(),
+  refusalLog: vi.fn(),
+  refusalStart: vi.fn(),
+  refusalClear: vi.fn(),
 }));
 
 vi.mock('../admin-step-up-gate', () => ({ requireAdminStepUp: mocks.stepUp }));
@@ -47,6 +50,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     requireDedicatedAdminDatabaseAdapter: vi.fn(() => ({ queryOne: mocks.queryOne })),
     evaluateAdminCredentialEligibility: mocks.evaluate,
     loadWalletAllowlist: mocks.allowlist,
+    loadWalletRefusalLog: mocks.refusalLog,
+    startWalletRefusalCapture: mocks.refusalStart,
+    clearWalletRefusalLog: mocks.refusalClear,
     createAuthContextFromHono: () => ({
       coreAdapter: { query: mocks.coreQuery, queryOne: mocks.coreQueryOne },
     }),
@@ -100,6 +106,8 @@ function createApp(env: Partial<Env> = {}) {
     haip: () =>
       app.request('/api/admin/me/wallet-credentials/haip-offer', { method: 'POST' }, fullEnv),
     list: () => app.request('/api/admin/me/wallet-credentials', {}, fullEnv),
+    refusals: (method = 'GET', suffix = '') =>
+      app.request(`/api/admin/me/wallet-credentials/refusals${suffix}`, { method }, fullEnv),
     revoke: (id = 'cred-1') =>
       app.request(`/api/admin/me/wallet-credentials/${id}/revoke`, { method: 'POST' }, fullEnv),
   };
@@ -118,6 +126,56 @@ describe('my wallet credential offers', () => {
     mocks.issuer.mockResolvedValue('https://idp.example.test/some/path');
     mocks.createOffer.mockResolvedValue(OFFER);
     mocks.getStatus.mockResolvedValue({ offerId: 'offer-1', state: 'pending', expiresAt: 5 });
+  });
+
+  describe('refused wallets (/refusals)', () => {
+    const EMPTY = { version: 1, captureUntil: 0, items: [] };
+    beforeEach(() => {
+      mocks.refusalLog.mockResolvedValue(EMPTY);
+      mocks.refusalStart.mockResolvedValue({ ...EMPTY, captureUntil: Date.now() + 60_000 });
+      mocks.refusalClear.mockResolvedValue(undefined);
+    });
+
+    it('reads, opens and clears the record of the verified home tenant', async () => {
+      mocks.getAuth.mockReturnValue(freshAuth({ permissions: ['admin:settings:write'] }));
+      const read = await createApp().refusals();
+      expect(read.status).toBe(200);
+      expect(mocks.refusalLog.mock.calls[0][1]).toBe('tenant-1');
+      expect(await read.json()).toMatchObject({ can_manage: true, capturing: false, items: [] });
+
+      const started = await createApp().refusals('POST', '/capture');
+      expect(started.status).toBe(200);
+      expect(mocks.refusalStart.mock.calls[0][1]).toBe('tenant-1');
+      expect(await started.json()).toMatchObject({ capturing: true });
+
+      expect((await createApp().refusals('DELETE')).status).toBe(200);
+      expect(mocks.refusalClear.mock.calls[0][1]).toBe('tenant-1');
+    });
+
+    it('tells a caller without the write permission that it cannot manage the record', async () => {
+      mocks.getAuth.mockReturnValue(freshAuth({ permissions: ['admin:settings:read'] }));
+      expect(await (await createApp().refusals()).json()).toMatchObject({ can_manage: false });
+    });
+
+    it('serves no record on a session that is not the home tenant, or to a machine', async () => {
+      mocks.queryOne.mockImplementation(async (sql: string) =>
+        sql.includes('FROM admin_sessions')
+          ? { tenant_id: 'tenant-1', derived_target_tenant_id: 'tenant-2' }
+          : { tenant_id: 'tenant-1' }
+      );
+      for (const [method, suffix] of [
+        ['GET', ''],
+        ['POST', '/capture'],
+        ['DELETE', ''],
+      ]) {
+        expect((await createApp().refusals(method, suffix)).status, method).toBe(403);
+      }
+      mocks.getAuth.mockReturnValue(freshAuth({ authMethod: 'bearer' }));
+      expect((await createApp().refusals()).status).toBe(403);
+      expect(mocks.refusalLog).not.toHaveBeenCalled();
+      expect(mocks.refusalStart).not.toHaveBeenCalled();
+      expect(mocks.refusalClear).not.toHaveBeenCalled();
+    });
   });
 
   describe('POST /haip-offer', () => {

@@ -223,6 +223,21 @@ describe('binding is checked after the most specific row is chosen', () => {
     }
     expect(classifyRuntimeKvKey('AUTHRIM_CONFIG', 'settings:tenant:t1:session').kind).toBe('known');
   });
+
+  it('knows the refused-wallet diagnostic as transient state of its tenant, in both bindings', () => {
+    for (const binding of ['SETTINGS', 'AUTHRIM_CONFIG']) {
+      expect(classifyRuntimeKvKey(binding, 'diag:tenant:t1:wallet-refusals')).toMatchObject({
+        kind: 'known',
+        row: { id: 'wallet-refusal-window', runtimeClass: 'T' },
+      });
+      expect(
+        classifyRuntimeKvKey(
+          binding,
+          'diag:tenant:t1:wallet-refusals:6f1c2a34-0000-4000-8000-000000000000'
+        )
+      ).toMatchObject({ kind: 'known', row: { id: 'wallet-refusal-items', runtimeClass: 'T' } });
+    }
+  });
 });
 
 describe('legacy keys superseded by a settings document', () => {

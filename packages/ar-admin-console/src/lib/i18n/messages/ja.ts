@@ -997,6 +997,37 @@ export const ja = {
 		'この環境ではHAIPウォレットが設定されていないため、この方法は使えません。先に、鍵構成証明（key attestation）に対応したウォレットをウォレット許可リストに追加する必要があります。',
 	'keyring.haip.retry': 'もう一度試す',
 	'keyring.haip.refresh': '新しいリンクを準備',
+	'keyring.refusals.title': 'ウォレットで追加できないとき',
+	'keyring.refusals.desc':
+		'許可リストに無いウォレットが送ってきた内容を、一時的に記録して確認できます。',
+	'keyring.refusals.idle':
+		'記録は止まっています。記録を始めてから、ウォレットでもう一度追加を試してください。',
+	'keyring.refusals.capturing': '記録中です。終了時刻:',
+	'keyring.refusals.stale': '記録の状態を確認できませんでした。「更新」を押して確かめてください。',
+	'keyring.refusals.start': '記録を開始（10分間）',
+	'keyring.refusals.restart': '記録をやり直す',
+	'keyring.refusals.refresh': '更新',
+	'keyring.refusals.empty':
+		'記録はまだありません。開始してから記録されるようになるまで、1分ほどかかることがあります。',
+	'keyring.refusals.unverified':
+		'以下はウォレットが自分で名乗った内容で、検証されていません。許可リストに加える前に、ウォレットの提供元の公開情報と照らし合わせてください。',
+	'keyring.refusals.failed':
+		'記録を読み書きできませんでした。少し待ってから、もう一度試してください。',
+	'keyring.refusals.copy': 'JSONをコピー',
+	'keyring.refusals.download': 'JSONを保存',
+	'keyring.refusals.clear': '記録を止めて消去',
+	'keyring.refusals.idleReadOnly':
+		'記録は止まっています。記録を始められるのは、設定を変更できる管理者だけです。',
+	'keyring.refusals.field.at': '日時',
+	'keyring.refusals.field.reason': '理由',
+	'keyring.refusals.field.clientId': 'クライアントID',
+	'keyring.refusals.field.redirectUri': 'リダイレクトURI',
+	'keyring.refusals.field.issuer': '証明の発行元',
+	'keyring.refusals.field.userAgent': 'アプリ',
+	'keyring.refusals.field.certificate': '証明書 {number}',
+	'keyring.refusals.certificate.unnamed': '（名前なし）',
+	'keyring.refusals.certificate.selfIssued': '自己発行',
+	'keyring.refusals.certificate.ca': '認証局',
 	'keyring.credentials.title': '発行済みの資格情報',
 	'keyring.credentials.desc':
 		'Authrim Keyring用に発行された資格情報です。使わなくなったものや心当たりのないものは取り消してください。',

@@ -34869,6 +34869,84 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /api/admin/me/wallet-credentials/refusals:
+    get:
+      tags: [Settings - Security]
+      operationId: getWalletAttestationRefusals
+      summary: Read the record of refused wallet attestations.
+      description: >-
+        Requires admin:settings:read and a session of the administrator's home tenant (no tenant
+        header). A diagnostic for adding a wallet type to the allowlist of that tenant: what
+        refused pushed authorization requests said about themselves while a capture window was open
+        (client id, redirect URI without its query, the attestation's issuer and its x5c
+        certificates). Everything in it comes from unauthenticated requests and is unverified. At
+        most 5 distinct entries, newest first, after which nothing more is recorded; the record
+        expires 24 hours after it was last written.
+        Only refusals for a wallet that is not allowed, or whose chain ends at no listed root, are
+        recorded. The store is eventually consistent: a refusal within about a minute of opening
+        or closing the window may be missed, and the limit is approximate.
+      security:
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The record of refused wallet attestations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletAttestationRefusalLog'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          description: The record cannot be read at the moment; nothing is said about its content.
+          $ref: '#/components/responses/Error'
+    delete:
+      tags: [Settings - Security]
+      operationId: clearWalletAttestationRefusals
+      summary: Close the capture window and forget the record.
+      description: >-
+        Requires admin:settings:write. Audited as wallet_allowlist.refusal_log_cleared.
+      security:
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The record of refused wallet attestations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletAttestationRefusalLog'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+  /api/admin/me/wallet-credentials/refusals/capture:
+    post:
+      tags: [Settings - Security]
+      operationId: startWalletAttestationRefusalCapture
+      summary: Open a capture window for refused wallet attestations.
+      description: >-
+        Requires admin:settings:write. For the next 10 minutes, wallet attestations this tenant
+        refuses at the pushed authorization request endpoint are recorded. An earlier record is
+        forgotten. Nothing is recorded outside a window. Audited as
+        wallet_allowlist.refusal_capture_started.
+      security:
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The record of refused wallet attestations.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletAttestationRefusalLog'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
   /api/admin/me/wallet-credentials/offers:
     post:
       tags:
@@ -43322,57 +43400,57 @@ components:
       schema:
         type: boolean
     LogReadRounds:
-      description: "Archive reads this response needed. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Archive reads this response needed. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadRequests:
-      description: "Object-store requests the archive read budget admitted, taken at the end of each archive read and summed. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Object-store requests the archive read budget admitted, taken at the end of each archive read and summed. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadBytes:
-      description: "Bytes the archive reads reserved, counted the same way as Requests. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Bytes the archive reads reserved, counted the same way as Requests. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesTotal:
-      description: "Candidate data files. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Candidate data files. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesRead:
-      description: "Data files read for their rows (files a dictionary check excluded are not counted); summed over the archive reads of the page. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Data files read for their rows (files a dictionary check excluded are not counted); summed over the archive reads of the page. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesSkipped:
-      description: "Data files proven to add nothing. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Data files proven to add nothing. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesDictionarySkipped:
-      description: "Of those, files excluded by a dictionary check. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Of those, files excluded by a dictionary check. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadDictionaryFallbacks:
-      description: "Dictionary checks that failed or timed out without an answer (the file was then read or skipped by another proof). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Dictionary checks that failed or timed out without an answer (the file was then read or skipped by another proof). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadSummaryCacheHits:
-      description: "Cached file summaries used. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Cached file summaries used. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadSummaryLaneMs:
-      description: "Milliseconds of the summary allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Milliseconds of the summary allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadDictionaryLaneMs:
-      description: "Milliseconds of the dictionary-check allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Milliseconds of the dictionary-check allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
@@ -55837,6 +55915,60 @@ components:
           maxItems: 8
           description: HTTPS redirect URIs without a fragment.
           items: { type: string, format: uri, maxLength: 2048 }
+    WalletAttestationRefusalLog:
+      type: object
+      required: [can_manage, capturing, capture_until, items]
+      properties:
+        can_manage:
+          type: boolean
+          description: Whether the caller may open a window and clear the record.
+        capturing: { type: boolean, description: Whether a capture window is open now. }
+        capture_until:
+          type: integer
+          description: Epoch milliseconds at which the window ends; 0 when none was opened.
+        items:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            required: [at, endpoint, reason, client_id]
+            properties:
+              at: { type: integer, description: Epoch milliseconds. }
+              endpoint: { type: string, enum: [par] }
+              reason:
+                type: string
+                description: Why the attestation was refused, e.g. wallet_not_allowed.
+              client_id: { type: string, maxLength: 256 }
+              redirect_uri:
+                type: string
+                description: As requested, without query or fragment. May use a custom scheme.
+              user_agent: { type: string, maxLength: 256 }
+              attestation:
+                type: object
+                required: [x5c_count, certificates]
+                description: Read from the client attestation without verifying it.
+                properties:
+                  alg: { type: string }
+                  typ: { type: string }
+                  iss: { type: string }
+                  sub: { type: string }
+                  x5c_count: { type: integer, minimum: 0 }
+                  certificates:
+                    type: array
+                    maxItems: 5
+                    items:
+                      type: object
+                      required:
+                        [sha256, certificate, subject_common_names, is_ca, self_issued, not_after]
+                      properties:
+                        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+                        certificate: { type: string, description: Base64 DER. }
+                        subject_common_names:
+                          type: array
+                          items: { type: string }
+                        is_ca: { type: boolean }
+                        self_issued: { type: boolean }
+                        not_after: { type: integer, description: Epoch seconds. }
     WalletAttestationAllowlistView:
       type: object
       required: [revision, updated_at, entries]
