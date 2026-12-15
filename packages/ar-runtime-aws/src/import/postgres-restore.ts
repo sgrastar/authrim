@@ -323,13 +323,41 @@ function stableJson(value: unknown): string {
 }
 
 /**
- * Nullable columns a migration added to a table that older backups and receipts predate: a
- * source row without the column gets NULL, and an older receipt is checked without it while
- * every restored row still has NULL there. One per table.
+ * Columns a migration added to a table that older backups and receipts predate: a source row
+ * without the column gets its legacy value (NULL, or an integer given as text), and an older
+ * receipt is checked without those columns while every restored row still holds the legacy value.
  */
-const NULLABLE_COLUMNS_ADDED_LATER: ReadonlyArray<{ table: string; column: string }> = [
+const COLUMNS_ADDED_LATER: ReadonlyArray<{
+  table: string;
+  column: string;
+  /** What a source row without the column gets */
+  legacy: string | null;
+  /**
+   * Further values an older receipt may see there because the migration itself wrote them on a
+   * database restored before it (status_lists.haip_signing_required: 0 for a list without an
+   * administrator credential; checked separately below).
+   */
+  migrated?: readonly string[];
+}> = [
   // Migration 023: Related Origin Requests opt-in.
-  { table: 'oauth_clients', column: 'webauthn_related_origins' },
+  { table: 'oauth_clients', column: 'webauthn_related_origins', legacy: null },
+  // Core migration 010: how an issued credential was issued (legacy rows say nothing).
+  ...[
+    'credential_configuration_id',
+    'wallet_client_id',
+    'wallet_instance_key_thumbprint',
+    'wallet_label',
+    'included_claims',
+    'claims_digest',
+    'claims_digest_key_generation',
+    'policy_revision',
+    'consent_id',
+    'account_lifecycle_version',
+    'reevaluate_at',
+    'issuance_mode',
+  ].map((column) => ({ table: 'issued_credentials', column, legacy: null })),
+  // Core migration 010: a list from an older backup may hold HAIP credentials; keep x5c.
+  { table: 'status_lists', column: 'haip_signing_required', legacy: '1', migrated: ['0'] },
 ];
 
 function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId: string) {
@@ -342,8 +370,8 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // Backups from before grant tiers use the same default as an in-place upgrade.
   if (spec.table === 'roles' && row && typeof row === 'object' && !('grant_tier' in row))
     row = { ...row, grant_tier: ['integer', '1'] };
-  // A backup from before a nullable column was added gets the NULL its migration gives.
-  for (const added of NULLABLE_COLUMNS_ADDED_LATER) {
+  // A backup from before a column was added gets the legacy value for it.
+  for (const added of COLUMNS_ADDED_LATER) {
     if (
       spec.table === added.table &&
       row &&
@@ -351,7 +379,10 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
       !Array.isArray(row) &&
       !(added.column in row)
     )
-      row = { ...row, [added.column]: ['null', null] };
+      row = {
+        ...row,
+        [added.column]: added.legacy === null ? ['null', null] : ['integer', added.legacy],
+      };
   }
   if (
     !row ||
@@ -873,15 +904,46 @@ export async function verifyPostgresFamilyStagingRows(
         observed.set(key, returnedRow(row, spec, extended));
       }
       if (rowsDigest(observed) !== tableReceipt.targetSha256) {
-        // A nullable column added by a later migration (023, 024). A receipt written before it
-        // still covers the original columns, but cannot authorize a value set in the new one.
-        const added = NULLABLE_COLUMNS_ADDED_LATER.find((entry) => entry.table === spec.table);
-        if (!added || selected.rows.some((row) => row[added.column] !== null)) invalid();
-        const column = spec.columns.indexOf(added.column);
+        // Columns added by a later migration (023, core 010). A receipt written before them
+        // still covers the original columns, but cannot authorize a value other than the
+        // legacy one in the new columns.
+        const added = COLUMNS_ADDED_LATER.filter((entry) => entry.table === spec.table);
+        if (!added.length) invalid();
+        if (
+          selected.rows.some((row) =>
+            added.some((entry) =>
+              entry.legacy === null
+                ? row[entry.column] !== null
+                : row[entry.column] === null ||
+                  (String(row[entry.column]) !== entry.legacy &&
+                    !(entry.migrated ?? []).includes(String(row[entry.column])))
+            )
+          )
+        )
+          invalid();
+        const dropped = new Set(added.map((entry) => spec.columns.indexOf(entry.column)));
         const legacy = new Map(
-          [...observed].map(([key, values]) => [key, values.filter((_, index) => index !== column)])
+          [...observed].map(([key, values]) => [
+            key,
+            values.filter((_, index) => !dropped.has(index)),
+          ])
         );
         if (rowsDigest(legacy) !== tableReceipt.targetSha256) invalid();
+        if (spec.table === 'status_lists') {
+          // Migration 010 marks every list holding an administrator credential: a 0 on such a
+          // list was not written by the migration.
+          const unmarked = await client.query(
+            `SELECT 1 FROM status_lists s
+              WHERE s.tenant_id = $1 AND s.haip_signing_required = 0
+                AND EXISTS (
+                  SELECT 1 FROM issued_credentials c
+                   WHERE c.status_list_internal_id = s.internal_id
+                     AND c.credential_type = 'https://authrim.com/credentials/admin/v1')
+              LIMIT 1`,
+            [receipt.tenantId]
+          );
+          if (unmarked.rowCount) invalid();
+        }
       }
       if (version === 2 && spec.datasetId === 'core.relationships') {
         // A version 2 receipt does not cover from_relation: on a database with the column

@@ -5,15 +5,38 @@ import { createDsqlGroupBoundarySchemaPlan } from './group-input-mutations';
 
 const clean = (sql: string) => sql.replace(/\s+/gu, ' ').trim();
 
+/**
+ * The consolidated core schema with the later constraint changes applied: 010 adds the
+ * outbox kind 'credential_revocation' (it replaces the CHECK under the same name).
+ */
+function consolidatedCoreSchema(): string {
+  const sql = readFileSync(
+    new URL(
+      '../../../../migrations/core/postgresql/008_consolidate_core_schema.sql',
+      import.meta.url
+    ),
+    'utf8'
+  );
+  const later = readFileSync(
+    new URL(
+      '../../../../migrations/core/postgresql/010_end_user_credential_issuance.sql',
+      import.meta.url
+    ),
+    'utf8'
+  );
+  const kinds = later.match(
+    /core_event_outbox_outbox_kind_check CHECK \((outbox_kind IN \([^)]*\))\)/u
+  )?.[1];
+  if (!kinds) throw new Error('outbox kind change not found in 010');
+  return sql.replace(
+    /(outbox_kind TEXT COLLATE "C" NOT NULL CHECK \()outbox_kind IN \([^)]*\)/u,
+    `$1${kinds}`
+  );
+}
+
 describe('native protection schema contracts', () => {
   it('preserves consolidated core governance constraints and zero triggers', () => {
-    const consolidated = readFileSync(
-      new URL(
-        '../../../../migrations/core/postgresql/008_consolidate_core_schema.sql',
-        import.meta.url
-      ),
-      'utf8'
-    );
+    const consolidated = consolidatedCoreSchema();
     const plan = createDsqlGovernanceSchemaPlan('authrim_core_test', 'authrim_events_test');
     const qualify = (sql: string) =>
       sql.replace(
@@ -37,13 +60,7 @@ describe('native protection schema contracts', () => {
   });
 
   it('preserves every consolidated index key, predicate and uniqueness contract', () => {
-    const consolidated = readFileSync(
-      new URL(
-        '../../../../migrations/core/postgresql/008_consolidate_core_schema.sql',
-        import.meta.url
-      ),
-      'utf8'
-    );
+    const consolidated = consolidatedCoreSchema();
     const plan = createDsqlGovernanceSchemaPlan('authrim_core_test', 'authrim_events_test');
     expect(plan.indexes.length).toBeGreaterThanOrEqual(6);
     for (const index of plan.indexes) {

@@ -47,6 +47,10 @@
             {
               "path": "009_core_coordination_key_manager_state.sql",
               "checksum": "46647bf76b2639e6871b8ec9495d98b68d16ad525ea53d5273145a0646efaf54"
+            },
+            {
+              "path": "010_end_user_credential_issuance.sql",
+              "checksum": "b68c92ee5bfa4edc2233824e03248873ac3e0bf7e8f35416c1c67ca1d01edbff"
             }
           ]
         },
@@ -216,6 +220,10 @@
             {
               "path": "009_core_coordination_key_manager_state.sql",
               "checksum": "380c9c2802b7d44ae35392e5bad05dc17e11850b1b4301148f38f54a65a48b46"
+            },
+            {
+              "path": "010_end_user_credential_issuance.sql",
+              "checksum": "862841dc05548c05976d4d0961842fe2bcba5ccc63cb54d41ec63f19544ae9dd"
             }
           ]
         },
@@ -499,6 +507,10 @@
         {
           "path": "009_core_coordination_key_manager_state.sql",
           "checksum": "46647bf76b2639e6871b8ec9495d98b68d16ad525ea53d5273145a0646efaf54"
+        },
+        {
+          "path": "010_end_user_credential_issuance.sql",
+          "checksum": "b68c92ee5bfa4edc2233824e03248873ac3e0bf7e8f35416c1c67ca1d01edbff"
         }
       ]
     },
@@ -964,6 +976,10 @@
         {
           "path": "009_core_coordination_key_manager_state.sql",
           "checksum": "380c9c2802b7d44ae35392e5bad05dc17e11850b1b4301148f38f54a65a48b46"
+        },
+        {
+          "path": "010_end_user_credential_issuance.sql",
+          "checksum": "862841dc05548c05976d4d0961842fe2bcba5ccc63cb54d41ec63f19544ae9dd"
         }
       ]
     },

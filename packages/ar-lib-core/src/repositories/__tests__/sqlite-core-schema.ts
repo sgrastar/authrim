@@ -26,7 +26,9 @@ const values = (params: unknown[] = []) =>
 /** The executable D1 schema, so a statement naming a column the table lacks fails here. */
 export function sqliteAdapter(
   plane: keyof typeof MIGRATIONS = 'core',
-  through = Infinity
+  through = Infinity,
+  /** With the fresh-install path: stop before the first file at or after this name */
+  stopBefore?: string
 ): {
   db: DatabaseSync;
   adapter: DatabaseAdapter;
@@ -39,7 +41,9 @@ export function sqliteAdapter(
     const stopIndex = allFiles.findIndex((name) => Number(name.split('_')[0]) > through);
     files = stopIndex >= 0 ? allFiles.slice(0, stopIndex) : allFiles;
   } else {
-    files = [`001_0_5_0_${plane}_baseline.sql`, ...migrationsAfterBaseline(migrations)];
+    files = [`001_0_5_0_${plane}_baseline.sql`, ...migrationsAfterBaseline(migrations)].filter(
+      (name) => stopBefore === undefined || name < stopBefore
+    );
   }
   for (const file of files) {
     db.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));

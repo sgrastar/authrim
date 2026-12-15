@@ -24,7 +24,7 @@ export const PHASE4_SQLITE_TABLE_GROUPS: readonly Phase4TableGroup[] = [
   {
     family: 'core',
     module: 'credentials',
-    tables: ['credential_configurations', 'trusted_issuers'],
+    tables: ['credential_configurations', 'credential_issuance_settings', 'trusted_issuers'],
   },
   {
     family: 'admin',

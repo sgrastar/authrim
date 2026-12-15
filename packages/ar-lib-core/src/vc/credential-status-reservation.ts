@@ -14,6 +14,11 @@
  */
 
 import type { DatabaseAdapter } from '../db/adapter';
+import {
+  ISSUANCE_RECORD_COLUMNS,
+  credentialIssuanceRecordValues,
+  type CredentialIssuanceRecord,
+} from '../repositories/vc/issued-credential';
 import { D1StatusListRepository } from '../repositories/vc/status-list';
 import {
   IETF_TSL_FORMAT,
@@ -35,6 +40,13 @@ export interface ReserveCredentialStatusSlotInput {
   /** Signed credential expiry (`exp`, epoch seconds) */
   expiresAt?: number | null;
   purpose?: StatusListPurpose;
+  /** How and for whom the credential is issued (core migration 010); legacy callers omit it */
+  issuance?: CredentialIssuanceRecord;
+  /**
+   * The credential is a HAIP credential: the list it lands on is marked so its tokens keep x5c
+   * for good (`status_lists.haip_signing_required`, never cleared).
+   */
+  haipSigning?: boolean;
   now?: number;
 }
 
@@ -66,9 +78,17 @@ function randomIndex(capacity: number): number {
   return bytes[0] & mask;
 }
 
+/**
+ * Only a unique violation is retried: a slot collision, or the row of a batch that committed but
+ * whose response was lost (the caller checks for its own row first). A CHECK or foreign key
+ * violation is a real error and goes back to the caller unchanged.
+ */
 function isUniqueConstraintError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /UNIQUE constraint failed|constraint failed/i.test(message);
+  const { message, code } = (error ?? {}) as { message?: unknown; code?: unknown };
+  if (code === '23505') return true;
+  return /UNIQUE constraint failed|duplicate key value violates unique constraint/i.test(
+    typeof message === 'string' ? message : String(error)
+  );
 }
 
 async function findUsableList(
@@ -157,6 +177,16 @@ export async function reserveCredentialStatusSlot(
   const now = input.now ?? Date.now();
   const credentialId = crypto.randomUUID();
   const credentialInternalId = crypto.randomUUID();
+  // Validated before any write: an incomplete end-user record never reaches the database.
+  const issuanceValues = credentialIssuanceRecordValues(input.issuance);
+  // A HAIP issuance always marks its list (status list tokens then carry x5c); the flag is never
+  // cleared once set.
+  const haipSigning =
+    input.haipSigning === true ||
+    input.issuance?.issuanceMode === 'admin_haip' ||
+    input.issuance?.issuanceMode === 'end_user_haip'
+      ? 1
+      : 0;
   const manager = new StatusListManager(new D1StatusListRepository(adapter));
 
   let collisions = 0;
@@ -195,17 +225,20 @@ export async function reserveCredentialStatusSlot(
       results = await adapter.batch([
         {
           sql: `UPDATE status_lists
-                   SET used_count = used_count + 1, last_operation_id = ?, updated_at = ?
+                   SET used_count = used_count + 1, last_operation_id = ?, updated_at = ?,
+                       haip_signing_required = CASE WHEN ? = 1 THEN 1 ELSE haip_signing_required END
                  WHERE internal_id = ? AND tenant_id = ? AND state = 'active' AND format = ?
                    AND used_count < capacity / 2`,
-          params: [operationId, isoNow, list.internal_id, tenantId, IETF_TSL_FORMAT],
+          params: [operationId, isoNow, haipSigning, list.internal_id, tenantId, IETF_TSL_FORMAT],
         },
         {
           sql: `INSERT INTO issued_credentials (
                   internal_id, public_id, tenant_id, user_id, credential_type, format, claims,
                   status, status_list_id, status_list_internal_id, status_list_index,
-                  holder_binding, expires_at, created_at, updated_at)
-                SELECT ?, ?, ?, ?, ?, ?, '{}', 'pending', ?, ?, ?, ?, CAST(? AS INTEGER), ?, ?
+                  holder_binding, expires_at, created_at, updated_at,
+                  ${ISSUANCE_RECORD_COLUMNS.join(', ')})
+                SELECT ?, ?, ?, ?, ?, ?, '{}', 'pending', ?, ?, ?, ?, CAST(? AS INTEGER), ?, ?,
+                       ${ISSUANCE_RECORD_COLUMNS.map(() => '?').join(', ')}
                  WHERE EXISTS (
                    SELECT 1 FROM status_lists WHERE internal_id = ? AND last_operation_id = ?)`,
           params: [
@@ -222,6 +255,7 @@ export async function reserveCredentialStatusSlot(
             input.expiresAt ?? null,
             now,
             now,
+            ...issuanceValues,
             list.internal_id,
             operationId,
           ],

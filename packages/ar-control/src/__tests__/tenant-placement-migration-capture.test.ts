@@ -275,4 +275,52 @@ describe('tenant placement migration capture triggers', () => {
         .run('user-b', 'tenant-b', 'User B')
     ).not.toThrow();
   });
+
+  it('keeps NULL columns past the 24th in the captured row (no json_patch merge)', async () => {
+    const columns = Array.from({ length: 30 }, (_, index) => `c${index}`);
+    database.exec(
+      `CREATE TABLE wide (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, ${columns
+        .map((column) => `${column} TEXT`)
+        .join(', ')})`
+    );
+    const plan = await buildTenantMigrationCapturePlan({
+      operationId: 'placement-migration:test-wide',
+      tenantId: 'tenant-a',
+      tenantKey: 'tenant-key-a',
+      sourceShardId: 'shared-users-jp-1',
+      migrationGeneration: 2,
+      fencingToken: 7,
+      inventory: [
+        {
+          table: 'wide',
+          columns: [
+            { name: 'id', primaryKeyPosition: 1 },
+            { name: 'tenant_id', primaryKeyPosition: 0 },
+            ...columns.map((name) => ({ name, primaryKeyPosition: 0 })),
+          ],
+          primaryKey: ['id'],
+          ownership: { kind: 'tenant_column', column: 'tenant_id' },
+          disposition: 'migrate',
+        },
+      ],
+      now: 100,
+    });
+    for (const query of plan.install) {
+      if (query.params) database.prepare(query.sql).run(...(query.params as string[]));
+      else database.exec(query.sql);
+    }
+    // c0 and c29 set, every other column NULL (including several after the 24th).
+    database
+      .prepare('INSERT INTO wide (id, tenant_id, c0, c29) VALUES (?, ?, ?, ?)')
+      .run('w1', 'tenant-a', 'first', 'last');
+    const row = database
+      .prepare(
+        `SELECT payload_json FROM core_event_outbox WHERE outbox_kind = 'tenant_placement_migration'`
+      )
+      .get() as { payload_json: string };
+    const captured = (JSON.parse(row.payload_json) as { row_json: Record<string, unknown> })
+      .row_json;
+    expect(Object.keys(captured).sort()).toEqual(['id', 'tenant_id', ...columns].sort());
+    expect(captured).toMatchObject({ id: 'w1', c0: 'first', c29: 'last', c25: null, c28: null });
+  });
 });

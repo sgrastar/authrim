@@ -15,7 +15,10 @@
  */
 
 import type { DatabaseAdapter } from '../db/adapter';
-import type { CredentialStatus } from '../repositories/vc/issued-credential';
+import type {
+  CredentialIssuanceMode,
+  CredentialStatus,
+} from '../repositories/vc/issued-credential';
 import {
   IETF_TSL_FORMAT,
   TSL_STATUS_SUSPENDED,
@@ -42,7 +45,23 @@ export interface CredentialStatusTransitionInput {
   to: CredentialStatusTransitionTarget;
   /** Stored in revoked_reason when `to` is 'revoked' */
   reason?: string;
+  /**
+   * Owner constraints: the credential must belong to this user (and, when given, have this
+   * configuration and issuance mode), in the read and in every write. A credential that does not
+   * match is reported as `not_found`, like one that does not exist.
+   */
+  owner?: CredentialOwnerConstraint;
   now?: number;
+}
+
+/**
+ * Configuration and issuance mode are required so a user's end-user credential and an
+ * administrator credential of the same user id never match each other's owner.
+ */
+export interface CredentialOwnerConstraint {
+  userId: string;
+  credentialConfigurationId: string;
+  issuanceMode: CredentialIssuanceMode;
 }
 
 export type CredentialStatusTransitionResult =
@@ -86,6 +105,17 @@ function placeholders(count: number): string {
   return Array.from({ length: count }, () => '?').join(', ');
 }
 
+/** The owner conditions as an `AND ...` SQL fragment over the given table alias or name. */
+function ownerClause(owner: CredentialOwnerConstraint | undefined): {
+  sql: string;
+  params: string[];
+} {
+  if (!owner) return { sql: '', params: [] };
+  const sql = ' AND user_id = ? AND credential_configuration_id = ? AND issuance_mode = ?';
+  const params = [owner.userId, owner.credentialConfigurationId, owner.issuanceMode];
+  return { sql, params };
+}
+
 function jitter(attempt: number): Promise<void> {
   const delay = 5 * (attempt + 1) + Math.floor(Math.random() * 20);
   return new Promise((resolve) => setTimeout(resolve, delay));
@@ -101,14 +131,15 @@ export async function transitionCredentialStatus(
   const now = input.now ?? Date.now();
   const revokedAt = to === 'revoked' ? new Date(now).toISOString() : null;
   const revokedReason = to === 'revoked' ? (input.reason ?? null) : null;
+  const owner = ownerClause(input.owner);
 
   for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
     if (attempt > 0) await jitter(attempt);
 
     const credential = await adapter.queryOne<CredentialRow>(
       `SELECT status, status_list_internal_id, status_list_index
-         FROM issued_credentials WHERE tenant_id = ? AND public_id = ?`,
-      [tenantId, credentialId]
+         FROM issued_credentials WHERE tenant_id = ? AND public_id = ?${owner.sql}`,
+      [tenantId, credentialId, ...owner.params]
     );
     if (!credential) return { outcome: 'not_found' };
     if (credential.status === to) return { outcome: 'unchanged' };
@@ -122,8 +153,17 @@ export async function transitionCredentialStatus(
         `UPDATE issued_credentials
             SET status = ?, revoked_at = COALESCE(?, revoked_at), revoked_reason = COALESCE(?, revoked_reason),
                 updated_at = ?
-          WHERE tenant_id = ? AND public_id = ? AND status = ?`,
-        [to, revokedAt, revokedReason, now, tenantId, credentialId, credential.status]
+          WHERE tenant_id = ? AND public_id = ? AND status = ?${owner.sql}`,
+        [
+          to,
+          revokedAt,
+          revokedReason,
+          now,
+          tenantId,
+          credentialId,
+          credential.status,
+          ...owner.params,
+        ]
       );
       if (result.rowsAffected === 1) return { outcome: 'changed', previous: credential.status };
       continue;
@@ -164,7 +204,7 @@ export async function transitionCredentialStatus(
                    SELECT 1 FROM issued_credentials
                     WHERE tenant_id = ? AND public_id = ?
                       AND status_list_internal_id = ? AND status_list_index = ?
-                      AND status IN (${fromSql}))`,
+                      AND status IN (${fromSql})${owner.sql})`,
         params: [
           encoded,
           operationId,
@@ -177,13 +217,14 @@ export async function transitionCredentialStatus(
           credential.status_list_internal_id,
           credential.status_list_index,
           ...from,
+          ...owner.params,
         ],
       },
       {
         sql: `UPDATE issued_credentials
                  SET status = ?, revoked_at = COALESCE(?, revoked_at),
                      revoked_reason = COALESCE(?, revoked_reason), updated_at = ?
-               WHERE tenant_id = ? AND public_id = ? AND status IN (${fromSql})
+               WHERE tenant_id = ? AND public_id = ? AND status IN (${fromSql})${owner.sql}
                  AND EXISTS (SELECT 1 FROM status_lists WHERE internal_id = ? AND last_operation_id = ?)`,
         params: [
           to,
@@ -193,6 +234,7 @@ export async function transitionCredentialStatus(
           tenantId,
           credentialId,
           ...from,
+          ...owner.params,
           credential.status_list_internal_id,
           operationId,
         ],
