@@ -45,6 +45,10 @@ export async function loadLookupHmacRuntimeKeys(
   env: Env,
   options: { nowMs?: number; bypassCache?: boolean } = {}
 ): Promise<ResolvedLookupHmacKeys> {
+  // A runtime without the signed registry provides the keys itself (absent on Cloudflare).
+  if (env.LOOKUP_HMAC_KEYS) {
+    return env.LOOKUP_HMAC_KEYS.load({ nowMs: options.nowMs ?? Date.now() });
+  }
   const environmentId = env.AUTHRIM_ENVIRONMENT_NAME;
   if (
     !environmentId ||

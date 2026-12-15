@@ -21,6 +21,7 @@ import {
 import { attemptImmediateAccountDirectoryRemovals } from './account-directory-removal-producer';
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { runAccountDeletion, type AccountDeletionPorts } from './account-deletion-runner';
+import { accountStoreResolverFromEnv } from './account-store-resolver';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 import {
   auditSessionEndLogoutStarted,
@@ -173,11 +174,11 @@ export async function runAccountDeletionRecovery(
 }
 
 function databaseBinding(env: Env, bindingRef: string): DatabaseAdapter {
-  const binding = (env as unknown as Record<string, unknown>)[bindingRef];
+  const binding = accountStoreResolverFromEnv(env).byBindingRef(bindingRef);
   if (!binding || typeof binding !== 'object') {
     throw new Error('account_deletion_recovery_binding_unavailable');
   }
-  return ensureDatabaseAdapter(binding as D1Database, `account-deletion-recovery:${bindingRef}`);
+  return ensureDatabaseAdapter(binding, `account-deletion-recovery:${bindingRef}`);
 }
 
 /** The PII binding of the deletion's route (its rows' `routeProjection`). */
@@ -262,16 +263,29 @@ export function accountDeletionPortsFromEnv(
 export async function processAccountDeletionRecovery(
   env: Env,
   log: ScheduledJobLogger,
-  options: { budgetMs?: number; now?: () => number } = {}
+  options: {
+    budgetMs?: number;
+    now?: () => number;
+    /** Where the run's cursor is kept; `AUTHRIM_CONFIG` when absent (Cloudflare). */
+    cursorStore?: AccountDeletionRecoveryDeps['kv'];
+  } = {}
 ): Promise<{ attempted: number; failed: number }> {
   const now = options.now ?? Date.now;
   const kv = env.AUTHRIM_CONFIG;
-  if (!kv || !env.CONTROL?.listAccountDirectorySourceShards) {
+  const cursorStore =
+    options.cursorStore ??
+    (kv
+      ? {
+          get: (key: string) => kv.get(key),
+          put: (key: string, value: string) => kv.put(key, value),
+        }
+      : null);
+  if (!cursorStore || !env.CONTROL?.listAccountDirectorySourceShards) {
     return { attempted: 0, failed: 0 };
   }
   const control = env.CONTROL;
   return runAccountDeletionRecovery({
-    kv: { get: (key) => kv.get(key), put: (key, value) => kv.put(key, value) },
+    kv: cursorStore,
     listShards: async (input) =>
       (await control.listAccountDirectorySourceShards(input)).map((shard) => ({
         shardId: shard.shardId,

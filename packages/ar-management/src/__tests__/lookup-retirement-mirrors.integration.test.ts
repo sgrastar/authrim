@@ -26,6 +26,7 @@ import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.
 import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
 import { createLookupBucketWriteResolver } from '../lookup-bucket-write-route';
 import { LookupBucketMigrationWorker } from '../lookup-bucket-migration-worker';
+import { noRetryDatabaseAdapter } from '../account-store-resolver';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -375,5 +376,37 @@ describe('account removal on a bucket under migration (mirrored Lookup writes)',
     for (const index of publication.indexes) {
       await expect(verify(index.virtualBucket)).resolves.toMatchObject({ done: true });
     }
+  });
+
+  it('a read through the adapter refuses mirrors that differ, with the error a direct read gives', async () => {
+    target.exec(`UPDATE lookup_identifiers SET updated_at = 7`);
+    const virtualBucket = publication.indexes[0].virtualBucket;
+    const lookup = await (await createLookupBucketWriteResolver(env()))(virtualBucket);
+    const sql = `SELECT updated_at FROM lookup_identifiers WHERE virtual_bucket = ? LIMIT 1`;
+
+    const direct = await lookup
+      .withSession('first-primary')
+      .prepare(sql)
+      .bind(virtualBucket)
+      .first()
+      .then(
+        () => null,
+        (error: unknown) => error
+      );
+    expect(direct).toBeInstanceOf(Error);
+    expect((direct as Error).message).toBe('lookup_write_reflection_mismatch');
+
+    const adapter = noRetryDatabaseAdapter(lookup, 'account-directory-lookup');
+    const failure = await adapter.queryOne(sql, [virtualBucket]).then(
+      () => null,
+      (error: unknown) => error
+    );
+    expect(failure).toBeInstanceOf(Error);
+    expect((failure as Error).message).toBe((direct as Error).message);
+    expect((failure as Error).constructor).toBe((direct as Error).constructor);
+
+    // Identical mirrors still read through.
+    target.exec(`UPDATE lookup_identifiers SET updated_at = 1`);
+    await expect(adapter.queryOne(sql, [virtualBucket])).resolves.toEqual({ updated_at: 1 });
   });
 });

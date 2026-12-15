@@ -6,8 +6,10 @@
  * database outage keeps the account's rows prepared until it ends.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { Env } from '@authrim/ar-lib-core';
 import {
   ACCOUNT_DELETION_RECOVERY_CURSOR_KEY,
+  processAccountDeletionRecovery,
   runAccountDeletionRecovery,
   type AccountDeletionRecoveryDeps,
 } from '../account-deletion-recovery';
@@ -174,5 +176,40 @@ describe('account deletion recovery', () => {
     await runAccountDeletionRecovery(run);
     expect(listShards.mock.calls[0][0]).toEqual({ afterShardId: null, limit: 1 });
     expect(run.ran).toEqual(['user-1']);
+  });
+
+  it('keeps its cursor in the store it is given and reads shards through ACCOUNT_STORES', async () => {
+    fixture = deletionFixture();
+    const cursor = memoryKv();
+    const byBindingRef = vi.fn(() => fixture!.core.adapter);
+    const listAccountDirectorySourceShards = vi.fn(
+      async (input: { afterShardId: string | null }) =>
+        input.afterShardId === null ? [{ shardId: 'users-1', bindingRef: 'TDB_USERS_1' }] : []
+    );
+    const env = {
+      CONTROL: { listAccountDirectorySourceShards },
+      ACCOUNT_STORES: { byBindingRef },
+    } as unknown as Env;
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await expect(
+      processAccountDeletionRecovery(env, log, {
+        cursorStore: cursor,
+        now: () => fixture!.now.ms,
+      })
+    ).resolves.toEqual({ attempted: 0, failed: 0 });
+    expect(byBindingRef).toHaveBeenCalledWith('TDB_USERS_1');
+    expect(listAccountDirectorySourceShards).toHaveBeenCalled();
+    expect(cursor.values.has(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)).toBe(true);
+  });
+
+  it('does nothing without a cursor store (no AUTHRIM_CONFIG and none given)', async () => {
+    const listAccountDirectorySourceShards = vi.fn(async () => []);
+    const env = { CONTROL: { listAccountDirectorySourceShards } } as unknown as Env;
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    await expect(processAccountDeletionRecovery(env, log)).resolves.toEqual({
+      attempted: 0,
+      failed: 0,
+    });
+    expect(listAccountDirectorySourceShards).not.toHaveBeenCalled();
   });
 });

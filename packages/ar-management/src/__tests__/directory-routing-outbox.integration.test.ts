@@ -20,6 +20,7 @@ import {
   processAccountLifecycleEventForOperation,
 } from '../directory-scheduled';
 import { AccountCreationOperationRepository } from '../account-creation-operation';
+import { withLostResponse } from './helpers/lost-response-d1';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -550,6 +551,114 @@ describe('directory routing outbox processor', () => {
         )
         .get()
     ).toEqual({ status: 'succeeded', attempt_count: 1 });
+  });
+
+  it('takes the account event targets from ACCOUNT_EVENT_TARGETS before the plugin runner', async () => {
+    insertOutbox();
+    await operationRepository().recordDirectoryOutcome({
+      publication: value,
+      outcome: 'succeeded',
+      now: NOW,
+    });
+    const resolveAccountEventInstallations = vi.fn(async () => [
+      { installationId: 'installation-runner', capability: 'hook.account.lifecycle' as const },
+    ]);
+    const resolveTargets = vi.fn(async () => [
+      { installationId: 'installation-port', capability: 'hook.account.lifecycle' as const },
+    ]);
+    const settings = new Map<string, string>();
+    const workerEnv = env() as Env & Record<string, unknown>;
+    workerEnv.PLUGIN_RUNNER = {
+      ...gateService(),
+      resolveAccountEventInstallations,
+    } as unknown as Env['PLUGIN_RUNNER'];
+    workerEnv.ACCOUNT_EVENT_TARGETS = { resolve: resolveTargets };
+    workerEnv.SETTINGS = {
+      get: async (key: string) => settings.get(key) ?? null,
+      put: async (key: string, value: string) => {
+        settings.set(key, value);
+      },
+    } as unknown as Env['SETTINGS'];
+
+    await expect(
+      processAccountLifecycleEventForOperation(workerEnv, tenant.binding, {
+        tenantId: value.tenantId,
+        operationId: value.operationId,
+        now: NOW,
+      })
+    ).resolves.toBe(true);
+    expect(resolveTargets).toHaveBeenCalledTimes(1);
+    expect(resolveTargets).toHaveBeenCalledWith('tenant-a');
+    expect(resolveAccountEventInstallations).not.toHaveBeenCalled();
+    expect(
+      tenantDatabase
+        .prepare(
+          `SELECT plugin_installation_id FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+        )
+        .all()
+    ).toEqual([{ plugin_installation_id: 'installation-port' }]);
+  });
+
+  it.each([
+    ['a transient error', () => new Error('D1_ERROR: Network connection lost')],
+    [
+      'a UNIQUE constraint error',
+      () => new Error('D1_ERROR: UNIQUE constraint failed: core_event_outbox.id'),
+    ],
+  ] as const)(
+    'surfaces %s from a lost lifecycle event claim as it is, after one commit',
+    async (_name, make) => {
+      insertOutbox();
+      await operationRepository().recordDirectoryOutcome({
+        publication: value,
+        outcome: 'succeeded',
+        now: NOW,
+      });
+      const failure = make();
+      const losing = withLostResponse(
+        tenant.binding,
+        "SET status = 'leased', attempt_count = attempt_count + 1",
+        failure
+      );
+      await expect(
+        processAccountLifecycleEventForOperation(env(), losing.binding, {
+          tenantId: value.tenantId,
+          operationId: value.operationId,
+          now: NOW,
+        })
+      ).rejects.toBe(failure);
+      expect(losing.commits()).toBe(1);
+      expect(
+        tenantDatabase
+          .prepare(
+            `SELECT status, attempt_count FROM core_event_outbox
+              WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+          )
+          .get()
+      ).toEqual({ status: 'leased', attempt_count: 1 });
+    }
+  );
+
+  it('surfaces a lost routing claim response as it is, after one commit', async () => {
+    insertOutbox();
+    const failure = new Error('D1_ERROR: Network connection lost');
+    const losing = withLostResponse(
+      tenant.binding,
+      "WHERE id = ? AND outbox_kind = 'account_routing' AND (",
+      failure
+    );
+    const workerEnv = env() as Env & Record<string, unknown>;
+    workerEnv.TDB_USERS_1 = losing.binding;
+    await expect(run(workerEnv)).rejects.toBe(failure);
+    expect(losing.commits()).toBe(1);
+    expect(
+      tenantDatabase
+        .prepare(
+          `SELECT status, attempt_count FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing' LIMIT 1`
+        )
+        .get()
+    ).toEqual({ status: 'leased', attempt_count: 1 });
   });
 
   describe('external plugin code is allowed per tenant (plugin.enabled)', () => {

@@ -1,10 +1,10 @@
-import type { D1Database } from '@cloudflare/workers-types';
 import {
   createEnvAccountAuthStateFollower,
   ensureDatabaseAdapter,
   isCanonicalAccountIdForUser,
   settleAccountLifecycle,
   type AccountDirectoryPublication,
+  type DatabaseSource,
   type Env,
 } from '@authrim/ar-lib-core';
 
@@ -15,8 +15,8 @@ import {
  * transitions recorded on the account are settled first, as part of the same adoption.
  */
 export async function activatePublishedAccountAuthenticationState(
-  env: Pick<Env, 'SESSION_REVOCATION_STORE'>,
-  tenantCore: D1Database,
+  env: Pick<Env, 'SESSION_REVOCATION_STORE' | 'AUTH_RUNTIME_PORTS'>,
+  tenantCore: DatabaseSource,
   publication: AccountDirectoryPublication,
   activatedAtSeconds: number
 ): Promise<void> {

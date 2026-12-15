@@ -571,6 +571,101 @@ describe('account directory producer', () => {
     ).rejects.toThrow('account_directory_write_binding_unavailable');
   });
 
+  it('takes the write targets from ACCOUNT_STORES when the runtime sets it', async () => {
+    const { workerEnv } = env();
+    const publication = await buildInitialAccountDirectoryPublication(workerEnv, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      residencyPolicyId: 'policy-a',
+      residencyPartition: 'jp',
+      idempotencyKey: 'create-account-a',
+      operationId: 'operation-account-a',
+    });
+    const core = {
+      query: vi.fn(),
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      getType: vi.fn(),
+      close: vi.fn(),
+    };
+    const pii = {
+      query: vi.fn(),
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      getType: vi.fn(),
+      close: vi.fn(),
+    };
+    const byBindingRef = vi.fn((ref: string) =>
+      ref === 'TEST_TDB_USERS_JP_1' ? core : ref === 'TEST_TDB_PII_JP_1' ? pii : null
+    );
+    Object.assign(workerEnv as unknown as Record<string, unknown>, {
+      ACCOUNT_STORES: { byBindingRef },
+      // Ignored while the port is set.
+      TEST_TDB_USERS_JP_1: { prepare: vi.fn(), batch: vi.fn(), withSession: vi.fn() },
+    });
+    await expect(
+      resolveInitialAccountDirectoryWriteTargets(workerEnv, publication)
+    ).resolves.toEqual({ tenantCoreUsers: core, tenantPii: pii, residencyPartition: 'jp' });
+    byBindingRef.mockImplementation((ref: string) => (ref === 'TEST_TDB_USERS_JP_1' ? core : null));
+    await expect(
+      resolveInitialAccountDirectoryWriteTargets(workerEnv, publication)
+    ).rejects.toThrow('account_directory_write_binding_unavailable');
+  });
+
+  it('still retries the authoritative write once on a transient failure', async () => {
+    const { workerEnv, commitAccountRoute } = env();
+    let attempts = 0;
+    const statement = {
+      bind: () => statement,
+      run: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('D1_ERROR: Network connection lost');
+        return { success: true, results: [], meta: { changes: 1 } };
+      },
+    };
+    const binding = {
+      prepare: () => statement,
+      batch: vi.fn(),
+      withSession: () => ({ prepare: () => statement, batch: vi.fn() }),
+    };
+    Object.assign(workerEnv as unknown as Record<string, unknown>, {
+      TEST_TDB_USERS_JP_1: binding,
+      TEST_TDB_PII_JP_1: binding,
+    });
+    const stop = new Error('test_stop_after_write');
+    await expect(
+      executeInitialAccountDirectoryWrite(
+        workerEnv,
+        {
+          tenantId: 'tenant-a',
+          accountId: 'account-a',
+          email: 'person@example.com',
+          residencyPolicyId: 'policy-a',
+          residencyPartition: 'jp',
+          idempotencyKey: 'create-account-a',
+          operationId: 'operation-account-a',
+        },
+        {
+          now: () => 100,
+          reserveIdentifiers: async () => {},
+          releaseIdentifiers: async () => {},
+          writeAuthoritative: async ({ tenantCoreUsers }) => {
+            await tenantCoreUsers.execute('UPDATE identity_accounts SET updated_at = ?', [100]);
+            throw stop;
+          },
+        }
+      )
+    ).rejects.toBe(stop);
+    expect(attempts).toBe(2);
+    expect(commitAccountRoute).not.toHaveBeenCalled();
+  });
+
   it('runs reservation, authoritative write, ready transition, and immediate RPC in order', async () => {
     const { workerEnv, commitAccountRoute } = env();
     const order: string[] = [];

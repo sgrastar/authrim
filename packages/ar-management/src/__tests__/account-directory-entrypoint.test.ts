@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { Env } from '@authrim/ar-lib-core';
+import { createLookupBlindIndex, type Env } from '@authrim/ar-lib-core';
 import { AccountDirectoryEntrypoint } from '../account-directory-entrypoint';
 
 function worker(
@@ -69,4 +69,74 @@ describe('AccountDirectoryEntrypoint', () => {
       'account_directory_internal_error'
     );
   });
+
+  it.each(['publishAccountDirectory', 'removeAccountDirectory'] as const)(
+    '%s verifies the Lookup registry snapshot before any Core SQL',
+    async (method) => {
+      const KEY = { generation: 1, secret: '0123456789abcdef0123456789abcdef' };
+      const routeProjection = {
+        schemaVersion: 1,
+        accountRouteGeneration: 1,
+        residencyPolicyId: 'default-policy',
+        targets: [
+          {
+            dataRole: 'tenant_core/users',
+            residencyPartition: 'default',
+            shardId: 'users-1',
+            bindingRef: 'TDB_USERS_1',
+            requiredBindingRouteGeneration: 1,
+          },
+          {
+            dataRole: 'tenant_pii',
+            residencyPartition: 'default',
+            shardId: 'pii-1',
+            bindingRef: 'TDB_PII_1',
+            requiredBindingRouteGeneration: 1,
+          },
+        ],
+      };
+      const indexes = [await createLookupBlindIndex('account_id', 'account-a', KEY)];
+      const input =
+        method === 'publishAccountDirectory'
+          ? {
+              operationId: 'operation-a',
+              tenantId: 'tenant-a',
+              accountId: 'account-a',
+              idempotencyKey: 'operation-a',
+              routeProjection,
+              indexes,
+            }
+          : {
+              operationId: 'remove-a',
+              tenantId: 'tenant-a',
+              accountId: 'account-a',
+              idempotencyKey: 'remove-a',
+              routeProjection,
+              scope: 'account',
+              indexes,
+            };
+      const sql = vi.fn(() => {
+        throw new Error('core_sql_must_not_run');
+      });
+      // The registry is bound but its snapshot is missing; the account does not exist.
+      const get = vi.fn(async () => null);
+      const entrypoint = worker(
+        {
+          caller: 'ar-management',
+          environmentId: 'test',
+          audience: 'authrim-account-directory-v1',
+        },
+        {
+          TENANT_RUNTIME_REGISTRY: { get } as unknown as KVNamespace,
+          TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS: JSON.stringify({ keys: [] }),
+          TDB_USERS_1: { prepare: sql, batch: sql, withSession: sql },
+        } as unknown as Partial<Env>
+      );
+      await expect(entrypoint[method](input)).rejects.toThrow(
+        'lookup_registry_snapshot_unavailable'
+      );
+      expect(get).toHaveBeenCalled();
+      expect(sql).not.toHaveBeenCalled();
+    }
+  );
 });

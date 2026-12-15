@@ -11,9 +11,9 @@ import {
   type AccountDirectoryPublishResult,
   type AccountDirectoryServiceBinding,
   type DatabaseAdapter,
+  type DatabaseSource,
   type Env,
 } from '@authrim/ar-lib-core';
-import type { D1Database } from '@cloudflare/workers-types';
 import {
   AccountCreationOperationRepository,
   type AccountCreationOperation,
@@ -30,7 +30,11 @@ import {
 } from './account-creation-generation';
 import { InitialAccountIdentifierReservationService } from './account-directory-reservation';
 import { ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE } from './account-directory-errors';
-import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
+import {
+  accountStoreByBindingRef,
+  accountStoreResolverFromEnv,
+  lookupWriteRouteFromEnv,
+} from './account-store-resolver';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 
 const log = createLogger().module('ACCOUNT-DIRECTORY-PRODUCER');
@@ -55,8 +59,8 @@ export interface InitialAccountDirectoryPublicationInput {
 }
 
 export interface InitialAccountDirectoryWriteTargets {
-  tenantCoreUsers: D1Database;
-  tenantPii: D1Database;
+  tenantCoreUsers: DatabaseSource;
+  tenantPii: DatabaseSource;
   residencyPartition: string;
 }
 
@@ -71,7 +75,7 @@ export interface InitialAccountDirectoryWriteDependencies {
   writeAuthoritative(context: InitialAccountDirectoryWriteContext): Promise<void>;
   reserveIdentifiers?: (publication: AccountDirectoryPublication) => Promise<void>;
   releaseIdentifiers?: (publication: AccountDirectoryPublication) => Promise<void>;
-  lookupForBucket?: (virtualBucket: number) => Promise<D1Database>;
+  lookupForBucket?: (virtualBucket: number) => Promise<DatabaseSource>;
   now?: () => number;
 }
 
@@ -216,22 +220,6 @@ async function allocateAccountRouteWithElasticCapacity(
   }
 }
 
-function d1Binding(env: Env, bindingRef: string): D1Database {
-  const value = (env as unknown as Record<string, unknown>)[bindingRef];
-  if (!value || typeof value !== 'object') {
-    throw new Error(ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE);
-  }
-  const binding = value as Partial<D1Database>;
-  if (
-    typeof binding.prepare !== 'function' ||
-    typeof binding.batch !== 'function' ||
-    typeof binding.withSession !== 'function'
-  ) {
-    throw new Error(ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE);
-  }
-  return value as D1Database;
-}
-
 export async function resolveInitialAccountDirectoryWriteTargets(
   env: Env,
   value: AccountDirectoryPublication
@@ -255,9 +243,18 @@ export async function resolveInitialAccountDirectoryWriteTargets(
   ) {
     throw new Error('account_directory_write_route_invalid');
   }
+  const stores = accountStoreResolverFromEnv(env);
   return {
-    tenantCoreUsers: d1Binding(env, coreTargets[0].bindingRef),
-    tenantPii: d1Binding(env, piiTargets[0].bindingRef),
+    tenantCoreUsers: accountStoreByBindingRef(
+      stores,
+      coreTargets[0].bindingRef,
+      ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE
+    ),
+    tenantPii: accountStoreByBindingRef(
+      stores,
+      piiTargets[0].bindingRef,
+      ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE
+    ),
     residencyPartition: coreTargets[0].residencyPartition,
   };
 }
@@ -311,8 +308,8 @@ export async function buildInitialAccountDirectoryPublication(
 
 async function lookupResolverFromEnvironment(
   env: Env
-): Promise<(virtualBucket: number) => Promise<D1Database>> {
-  return createLookupBucketWriteResolver(env);
+): Promise<(virtualBucket: number) => Promise<DatabaseSource>> {
+  return lookupWriteRouteFromEnv(env);
 }
 
 async function reserveInitialIdentifiers(

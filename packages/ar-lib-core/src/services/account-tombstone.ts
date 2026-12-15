@@ -88,6 +88,17 @@ async function defaultPiiStores(env: Env, tenantId: string): Promise<DatabaseAda
   );
 }
 
+/** The PII stores through the account store port, when the runtime sets one (not Cloudflare). */
+async function portPiiStores(env: Env, tenantId: string): Promise<DatabaseAdapter[]> {
+  const sources = await env.ACCOUNT_STORES!.activeSources(tenantId, 'tenant_pii');
+  // A tenant always has a PII store: none is a fault (the registry path throws too), never "no
+  // deletions", so the check fails closed.
+  if (sources.length === 0) throw new Error('account_tombstone_pii_stores_unavailable');
+  return sources.map((source, index) =>
+    ensureDatabaseAdapter(source.store, `account-tombstone-pii:${index}`)
+  );
+}
+
 /**
  * The email index a new tombstone carries: made with the keyring's current key, under the
  * tombstone's own label. Null when the account has no email to keep a fingerprint of (or one the
@@ -132,7 +143,9 @@ export async function findActiveEmailTombstone(
       await Promise.all(keys.readKeys.map((key) => createTombstoneEmailIndex(normalized, key)))
     ),
   ];
-  const stores = await (deps.resolvePiiStores ?? defaultPiiStores)(env, input.tenantId);
+  const stores = await (
+    deps.resolvePiiStores ?? (env.ACCOUNT_STORES ? portPiiStores : defaultPiiStores)
+  )(env, input.tenantId);
   const found = await Promise.all(
     stores.map((store) =>
       new TombstoneRepository(store).findActiveByEmailIndexes(indexes, input.tenantId, store)

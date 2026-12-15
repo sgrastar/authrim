@@ -85,6 +85,7 @@ import {
   executeDurableInitialAccountDirectoryWrite,
   resolveInitialAccountDirectoryWriteTargets,
 } from './account-directory-producer';
+import { accountStoreResolverFromEnv } from './account-store-resolver';
 import {
   isAccountDirectoryWriteBindingUnavailable,
   isLookupRegistryGenerationPropagating,
@@ -447,7 +448,7 @@ function accountRouteAdapter(
   bindingRef: string,
   partition: 'core' | 'pii'
 ): DatabaseAdapter {
-  const source = (env as unknown as Record<string, unknown>)[bindingRef];
+  const source = accountStoreResolverFromEnv(env).byBindingRef(bindingRef);
   if (!isDatabaseSource(source)) throw new Error('admin_user_route_binding_unavailable');
   return ensureDatabaseAdapter(source, `admin-user-${partition}`);
 }
@@ -1562,7 +1563,10 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
     // bootstrap PII binding still proves that PII storage is configured; Control allocates the
     // account's authoritative D1 targets below.
     const hasInitialPiiTarget =
-      customClaimSources.piiDb !== null || hasPIIDatabase(c) || c.env.DB_PII !== undefined;
+      customClaimSources.piiDb !== null ||
+      hasPIIDatabase(c) ||
+      c.env.DB_PII !== undefined ||
+      c.env.ACCOUNT_STORES !== undefined;
     if (!hasInitialPiiTarget) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
