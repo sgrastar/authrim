@@ -44,9 +44,10 @@
 	let tick = $state(0);
 	// Reading was given up without an answer that the window ended: what is shown may be old.
 	let stale = $state(false);
-	function act(action: () => Promise<void>) {
-		stale = false;
-		void action();
+	async function act(action: () => Promise<void>) {
+		await action();
+		// Only an answer says what the state is; a failed read leaves it unknown.
+		if (!record.failed) stale = false;
 	}
 	$effect(() => {
 		void tick;
@@ -122,7 +123,7 @@
 			{:else}
 				<p class="refusals__note">{t('keyring.refusals.unverified')}</p>
 				<ol class="refusals__list">
-					{#each record.log.items as item (item.at + item.clientId)}
+					{#each record.log.items as item, index (index)}
 						<li class="refusals__item">
 							<DetailList size="sm">
 								<DetailItem label={t('keyring.refusals.field.at')}>

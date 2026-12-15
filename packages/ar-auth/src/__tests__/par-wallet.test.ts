@@ -74,11 +74,15 @@ async function push(
     headers?: Record<string, string>;
     settings?: KVNamespace;
     executionCtx?: ExecutionContext;
+    startTime?: number;
   } = {}
 ): Promise<Response> {
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
     (c as unknown as { set: (k: string, v: string) => void }).set('tenantId', 'default');
+    if (options.startTime !== undefined) {
+      (c as unknown as { set: (k: string, v: number) => void }).set('startTime', options.startTime);
+    }
     await next();
   });
   app.post('/par', parHandler);
@@ -197,6 +201,9 @@ describe('PAR wallet attestation', () => {
       });
       await push(walletBody('authrim_admin_credential'));
       expect(mocks.recordRefusedWalletAttempt.mock.calls.at(-1)?.[2]).toMatchObject({ now: 1_000 });
+      // With a request context, its start is the time: before the body was read.
+      await push(walletBody('authrim_admin_credential'), { startTime: 500 });
+      expect(mocks.recordRefusedWalletAttempt.mock.calls.at(-1)?.[2]).toMatchObject({ now: 500 });
     } finally {
       clock.mockRestore();
     }

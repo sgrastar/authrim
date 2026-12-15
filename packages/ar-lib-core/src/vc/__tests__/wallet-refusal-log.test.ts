@@ -143,6 +143,13 @@ describe('wallet refusal log', () => {
       );
       expect(described.attestation?.x5cCount).toBe(6);
       expect(described.attestation?.certificates).toHaveLength(4);
+      // A full chain, as long as the verifier reads: all of it is kept (the root is the last).
+      const full = await describeRefusedWalletAttempt(
+        await attempt({
+          attestation: await attestationJwt(pki, instance, { x5c: [leaf, leaf, leaf, leaf, leaf] }),
+        })
+      );
+      expect(full.attestation?.certificates).toHaveLength(5);
       const huge = await describeRefusedWalletAttempt(
         await attempt({ attestation: 'a'.repeat(17 * 1024) })
       );

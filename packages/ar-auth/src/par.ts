@@ -372,8 +372,10 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     let walletAuthenticated = false;
     let clientData: Awaited<ReturnType<typeof getClientCached>>;
     if (hasWalletAttestationHeaders(requestHeaders)) {
-      // Before the allowlist is read: a capture window opened meanwhile does not take this request.
-      const walletRequestAt = Date.now();
+      // When the request came in (the request context's clock; now, where there is none): a
+      // capture window opened while it was being read and judged does not take this request.
+      const requestStart = (c as unknown as { get(key: string): unknown }).get('startTime');
+      const walletRequestAt = typeof requestStart === 'number' ? requestStart : Date.now();
       const wallet = await authenticateWalletClient({
         env: c.env,
         tenantId: getTenantIdFromContext(c),

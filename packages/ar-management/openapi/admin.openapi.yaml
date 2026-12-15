@@ -55955,7 +55955,7 @@ components:
                   x5c_count: { type: integer, minimum: 0 }
                   certificates:
                     type: array
-                    maxItems: 4
+                    maxItems: 5
                     items:
                       type: object
                       required:
