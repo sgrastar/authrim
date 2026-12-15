@@ -2,6 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import type { D1Database } from '@cloudflare/workers-types';
 import type { DatabaseAdapter } from '../../../db';
 import { getRequiredCustomClaimViolationStatuses } from '../required-violations';
+import { setUserLifecycleState } from '../user-lifecycle';
+
+// The lifecycle write itself (AccountLifecycleService, audited) is covered in user-lifecycle.test.ts.
+vi.mock('../user-lifecycle', () => ({
+  setUserLifecycleState: vi.fn(async (params: { lifecycleState: string }) => params.lifecycleState),
+}));
+import { createMemoryAccountLifecycleAuditStore } from '../../account-lifecycle/audit-memory';
+import { systemLifecycleAuditActor } from '../../account-lifecycle/audit';
 import type { CustomClaimSchema } from '../resolver';
 
 function makeSchema(overrides: Partial<CustomClaimSchema> = {}): CustomClaimSchema {
@@ -137,11 +145,17 @@ describe('required-violations', () => {
       ]),
     };
 
+    const lifecycleAudit = {
+      store: createMemoryAccountLifecycleAuditStore(),
+      action: 'user.lifecycle_changed' as const,
+      actor: systemLifecycleAuditActor('test'),
+    };
     const result = await getRequiredCustomClaimViolationStatuses({
       db: createMockCoreDb(state),
       tenantId: 'default',
       userIds: ['user-1', 'user-2'],
       syncLifecycleState: true,
+      lifecycleAudit,
     });
 
     expect(result.requiredSchemaCount).toBe(1);
@@ -163,7 +177,25 @@ describe('required-violations', () => {
         missingRequiredFields: [],
       },
     ]);
-    expect(state.lifecycleStates.get('user-1')).toBe('incomplete');
-    expect(state.lifecycleStates.get('user-2')).toBe('active');
+    // Each account's stage is set through the audited lifecycle write.
+    expect(vi.mocked(setUserLifecycleState).mock.calls.map(([params]) => params)).toEqual([
+      expect.objectContaining({ userId: 'user-1', lifecycleState: 'incomplete', lifecycleAudit }),
+      expect.objectContaining({ userId: 'user-2', lifecycleState: 'active', lifecycleAudit }),
+    ]);
+  });
+
+  it('refuses to sync without the lifecycle audit (fail closed)', async () => {
+    await expect(
+      getRequiredCustomClaimViolationStatuses({
+        db: createMockCoreDb({
+          schemas: [makeSchema()],
+          userCustomFields: new Map(),
+          lifecycleStates: new Map(),
+        }),
+        tenantId: 'default',
+        userIds: ['user-1'],
+        syncLifecycleState: true,
+      })
+    ).rejects.toThrow('account_lifecycle_audit_unavailable');
   });
 });

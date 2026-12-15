@@ -69,6 +69,7 @@ export async function cibaDetailsHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const authenticatedUser = await getAuthenticatedAsyncUser(c, tenantId);
+    if (authenticatedUser instanceof Response) return authenticatedUser;
     const mockAuthEnabled = await isMockAuthEnabled(c.env);
     if (!authenticatedUser && !mockAuthEnabled) {
       return createErrorResponse(c, AR_ERROR_CODES.AUTH_LOGIN_REQUIRED);

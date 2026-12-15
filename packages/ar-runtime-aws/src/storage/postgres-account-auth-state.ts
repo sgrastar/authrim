@@ -4,6 +4,7 @@ import type {
   AccountAuthenticationLifecycle,
   AccountAuthenticationSnapshot,
 } from '@authrim/ar-lib-core';
+import { adoptCoreLifecycle } from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
 import type { PostgresQueryClient } from './postgres-transient-state';
 
 type AccountRow = {
@@ -130,6 +131,80 @@ export class PostgresAccountAuthStateStore {
     );
     if (!result.rows[0]) throw new Error('Account authentication state unavailable');
     return accountSnapshot(result.rows[0]);
+  }
+
+  /**
+   * The state adopts Core's lifecycle (ar-lib-core account-lifecycle/adopt.ts) in one conditional
+   * upsert: it writes only when not settled and not a terminal divergence. When it writes
+   * nothing, the row is read and the same rule (in TypeScript) tells settled from terminal.
+   */
+  async adoptCoreLifecycleRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    lifecycle: AccountAuthenticationLifecycle,
+    coreVersionMs: number,
+    operationId: string | null,
+    nowMs: number
+  ): Promise<{
+    state: AccountAuthenticationSnapshot;
+    endedSessions: never[];
+    changed: boolean;
+  }> {
+    assertIdentity(tenantId, userId, accountId);
+    assertPositiveTimestamp(nowMs, 'session_list');
+    if (!LIFECYCLES.has(lifecycle)) throw new Error('account_authentication_lifecycle_invalid');
+    assertPositiveTimestamp(coreVersionMs, 'account_auth_state');
+    if (operationId !== null && !SAFE_CREDENTIAL_ID.test(operationId)) {
+      throw new Error('account_authentication_operation_id_invalid');
+    }
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const result = await this.db.query<AccountRow>(
+        `/* aws-account-auth:adopt-core-lifecycle */
+         INSERT INTO ${STATE_TABLE} AS current
+           (tenant_id, user_id, account_id, lifecycle, lifecycle_version_ms,
+            lifecycle_operation_id, revoked_after_ms, last_login_at_ms)
+         VALUES ($1, $2, $3, $4::text, $5::bigint, COALESCE($6::text, 'core-follow'),
+                 CASE WHEN $4::text <> 'active' THEN GREATEST($5::bigint, $7::bigint) ELSE NULL END,
+                 NULL)
+         ON CONFLICT (tenant_id, user_id) DO UPDATE
+           SET lifecycle = $4::text,
+               lifecycle_version_ms =
+                 GREATEST(COALESCE(current.lifecycle_version_ms, 0) + 1, $5::bigint),
+               lifecycle_operation_id = COALESCE($6::text, 'core-follow'),
+               revoked_after_ms = CASE WHEN $4::text <> 'active'
+                 THEN GREATEST(COALESCE(current.revoked_after_ms, 0),
+                               COALESCE(current.last_login_at_ms, 0),
+                               -- Every session issued until now (this store keeps no last
+                               -- issue time): one issued after Core's version, before this
+                               -- denial landed, never comes back on a resume.
+                               $7::bigint,
+                               GREATEST(COALESCE(current.lifecycle_version_ms, 0) + 1, $5::bigint))
+                 ELSE current.revoked_after_ms END
+         WHERE current.account_id = $3
+           AND NOT (current.lifecycle IS NOT DISTINCT FROM $4::text
+                    AND ($4::text = 'active' OR COALESCE(current.revoked_after_ms, 0) >= $5::bigint))
+           AND NOT (COALESCE(current.lifecycle, '') IN ('deleting', 'deleted')
+                    AND $4::text NOT IN ('deleting', 'deleted'))
+           AND NOT (COALESCE(current.lifecycle, '') = 'deleted' AND $4::text = 'deleting')
+           AND NOT (current.lifecycle_operation_id IS NOT NULL
+                    AND current.lifecycle_version_ms IS NOT NULL
+                    AND $5::bigint < current.lifecycle_version_ms)
+         RETURNING lifecycle, lifecycle_version_ms, lifecycle_operation_id,
+                   revoked_after_ms, last_login_at_ms`,
+        [tenantId, userId, accountId, lifecycle, coreVersionMs, operationId, nowMs]
+      );
+      if (result.rows[0]) {
+        return { state: accountSnapshot(result.rows[0]), endedSessions: [], changed: true };
+      }
+      const current = await this.getAccountStateRpc(tenantId, userId, accountId);
+      // Throws lifecycle_divergence_terminal; null: settled. Otherwise a concurrent write: again.
+      if (
+        adoptCoreLifecycle(current, { lifecycle, versionMs: coreVersionMs, operationId }) === null
+      )
+        return { state: current, endedSessions: [], changed: false };
+    }
+    throw new Error('account_auth_state_contended');
   }
 
   /**

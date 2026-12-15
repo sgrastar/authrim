@@ -1,13 +1,19 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import {
+  createEnvAccountAuthStateFollower,
   ensureDatabaseAdapter,
-  findCanonicalAccountAuthenticationState,
   isCanonicalAccountIdForUser,
-  transitionAccountAuthenticationState,
+  settleAccountLifecycle,
   type AccountDirectoryPublication,
   type Env,
 } from '@authrim/ar-lib-core';
 
+/**
+ * Once an account's directory publication is active, its authentication state settles from the
+ * Core account (Core decides; AccountLifecycleService's adopt rule): an account published active
+ * becomes able to sign in, a restricted one stays refused with its sessions revoked. Earlier
+ * transitions recorded on the account are settled first, as part of the same adoption.
+ */
 export async function activatePublishedAccountAuthenticationState(
   env: Pick<Env, 'SESSION_REVOCATION_STORE'>,
   tenantCore: D1Database,
@@ -20,26 +26,18 @@ export async function activatePublishedAccountAuthenticationState(
   if (!isCanonicalAccountIdForUser(publication.accountId, userId)) {
     throw new Error('directory_account_authentication_identity_invalid');
   }
-
-  const authenticationState = await findCanonicalAccountAuthenticationState(
-    ensureDatabaseAdapter(tenantCore, 'account-directory-authentication-state'),
-    publication.tenantId,
-    userId
-  );
-  if (!authenticationState) {
-    throw new Error('directory_account_authentication_state_invalid');
-  }
-
   const activatedAtMs = activatedAtSeconds * 1000;
   if (!Number.isSafeInteger(activatedAtMs) || activatedAtMs < 1) {
     throw new Error('directory_account_authentication_version_invalid');
   }
-  await transitionAccountAuthenticationState(env, {
-    tenantId: publication.tenantId,
-    userId,
-    lifecycle: authenticationState.lifecycle,
-    sourceVersionMs: Math.max(authenticationState.sourceVersionMs + 1, activatedAtMs),
-    operationId: `directory.${publication.operationId}`,
-    revokeSessions: authenticationState.lifecycle !== 'active',
-  });
+  const settled = await settleAccountLifecycle(
+    {
+      core: ensureDatabaseAdapter(tenantCore, 'account-directory-authentication-state'),
+      authState: createEnvAccountAuthStateFollower(env),
+    },
+    { tenantId: publication.tenantId, userId, expectedAccountId: publication.accountId }
+  );
+  if (!settled) {
+    throw new Error('directory_account_authentication_state_invalid');
+  }
 }

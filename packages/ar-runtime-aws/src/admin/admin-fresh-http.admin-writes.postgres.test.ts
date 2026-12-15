@@ -224,6 +224,7 @@ type Reply = { status: number; body: Record<string, unknown>; cookie: string | n
           authorizationCodes: stores.authorizationCodes,
           rateLimit: { check: allow },
           replayGuard: stores.replayGuard,
+          lifecycleCore: null,
         }),
         audit,
         lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],

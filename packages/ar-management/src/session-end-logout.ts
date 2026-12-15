@@ -51,6 +51,8 @@ export const SESSIONS_PER_LOGOUT_JOB = 10;
 export type AdminSessionEndAction =
   | 'user.suspend'
   | 'user.lock'
+  // A resume that first settled a denial Core held (its sessions ended then).
+  | 'user.activate'
   | 'user.sessions_revoked'
   | 'session.revoke'
   | 'support_ops.action.execute'
@@ -58,11 +60,13 @@ export type AdminSessionEndAction =
   | 'user.deleted'
   | 'user.anonymized'
   | 'scim.user.deactivate'
+  | 'scim.user.activate'
   | 'scim.user.delete';
 
 const ADMIN_SESSION_END_ACTIONS: ReadonlySet<string> = new Set<AdminSessionEndAction>([
   'user.suspend',
   'user.lock',
+  'user.activate',
   'user.sessions_revoked',
   'session.revoke',
   'support_ops.action.execute',
@@ -70,6 +74,7 @@ const ADMIN_SESSION_END_ACTIONS: ReadonlySet<string> = new Set<AdminSessionEndAc
   'user.deleted',
   'user.anonymized',
   'scim.user.deactivate',
+  'scim.user.activate',
   'scim.user.delete',
 ]);
 

@@ -298,13 +298,41 @@ export async function createSecurityMatrixEnv(ledger: CallLedger): Promise<Secur
     LOG_FORMAT: 'json',
   } as unknown as Env;
 
-  // Attach the real env to DO namespaces after construction so instances read bindings.
+  // The SessionStore's host resolves the session's account to its Core database for the
+  // lifecycle gate (Cloudflare: the Durable Object worker's runtime registry and lookup directory;
+  // AWS: the runtime data ports). Here that resolution is the ports' shape: the account's Core is
+  // the matrix Core database, which holds the matrix user's account row (active, as published).
+  (sessionStoreNamespace as unknown as { setEnv(env: Env): void }).setEnv({
+    ...env,
+    RUNTIME_DATA_PORTS: {
+      resolveAccountCoreForLifecycleGate: async () => coreAdapter,
+    },
+  } as unknown as Env);
+  coreAdapter.addBehavior({
+    match: (sql, params) =>
+      sql.includes('FROM identity_accounts a') &&
+      sql.includes('LEFT JOIN identity_subjects s') &&
+      params.includes(TEST_USER),
+    result: () => [
+      {
+        id: TEST_ACCOUNT,
+        user_id: TEST_USER,
+        lifecycle_state: 'active',
+        metadata_json: null,
+        primary_subject_id: `subject:${TEST_USER}`,
+        directory_publication_state: 'active',
+        registration_state: 'registered',
+        subject_lifecycle_state: 'active',
+      },
+    ],
+  });
+
+  // Attach the real env to the other DO namespaces after construction so instances read bindings.
   for (const namespace of [
     authCodeNamespace,
     rotatorNamespace,
     deviceCodeNamespace,
     cibaNamespace,
-    sessionStoreNamespace,
     sessionRevocationNamespace,
     challengeNamespace,
     parNamespace,

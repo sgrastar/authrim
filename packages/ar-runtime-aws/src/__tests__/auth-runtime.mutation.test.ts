@@ -37,6 +37,7 @@ function stores(sessionRegion?: never) {
     rateLimit,
     replayGuard,
     sessionRegion,
+    lifecycleCore: null,
   } as never);
   return { state, accountAuthentication, authorizationCodes, rateLimit, replayGuard, ports };
 }

@@ -490,6 +490,15 @@ describe('applying the plan', () => {
       tenantId: 'tenant-a',
       userId: 'user-a',
       accountAuthenticationEnv: ENV,
+      // Every lifecycle change it makes co-commits its audit (a system actor: the JIT flow).
+      /* eslint-disable @typescript-eslint/no-unsafe-assignment -- asymmetric matchers */
+      lifecycleAudit: expect.objectContaining({
+        action: 'user.lifecycle_changed',
+        actor: expect.objectContaining({
+          inline_metadata: expect.objectContaining({ admin_actor_id: 'system:external-idp-jit' }),
+        }),
+      }),
+      /* eslint-enable @typescript-eslint/no-unsafe-assignment */
     });
     expect(m.activate).toHaveBeenCalledWith(
       ENV,

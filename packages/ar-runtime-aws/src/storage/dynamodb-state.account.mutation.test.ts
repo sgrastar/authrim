@@ -341,3 +341,65 @@ describe('advancePasskeyCounterRpc', () => {
     await rethrown('not an error');
   });
 });
+
+describe('adopting Core lifecycle', () => {
+  it('revokes every session the account recorded issuing, even past the caller clock', async () => {
+    const { store } = fixture({
+      // A session was issued at 9000 (recorded); this caller's clock says 1000.
+      GetItem: () => ({ Item: activeItem({ lastLoginAtMs: { N: '9000' } }) }),
+      PutItem: () => ({}),
+    });
+    const result = await store.adoptCoreLifecycleRpc(T, U, A, 'suspended', 5, 'op-s', 1000);
+    expect(result.state.revokedAfterMs).toBe(9000);
+  });
+
+  it('writes the adopted state conditioned on the revision it read', async () => {
+    const puts: any[] = [];
+    const { store } = fixture({
+      GetItem: () => ({ Item: activeItem() }),
+      PutItem: (input) => {
+        puts.push(input);
+        return {};
+      },
+    });
+    const result = await store.adoptCoreLifecycleRpc(T, U, A, 'suspended', 5, 'op-s', 1000);
+    // Ahead of Core (7): the state moves past its own version, and revokes every session issued
+    // until the denial landed (now = 1000), so one issued after Core's version never comes back.
+    expect(result).toMatchObject({
+      changed: true,
+      state: { lifecycle: 'suspended', lifecycleVersionMs: 8, revokedAfterMs: 1000 },
+    });
+    expect(puts[0].ConditionExpression).toBe('revision = :old');
+    expect(puts[0].ExpressionAttributeValues).toEqual({ ':old': { S: 'rev-1' } });
+    expect(puts[0].Item.lifecycleOperationId).toEqual({ S: 'op-s' });
+  });
+
+  it('changes nothing once settled, retries a lost race and refuses leaving deletion', async () => {
+    const settled = fixture({ GetItem: () => ({ Item: activeItem() }) });
+    await expect(
+      settled.store.adoptCoreLifecycleRpc(T, U, A, 'active', 9, 'op', 1000)
+    ).resolves.toMatchObject({ changed: false });
+
+    let gets = 0;
+    const racing = fixture({
+      GetItem: () => {
+        gets += 1;
+        return { Item: activeItem() };
+      },
+      PutItem: () => {
+        throw conditional;
+      },
+    });
+    await expect(
+      racing.store.adoptCoreLifecycleRpc(T, U, A, 'locked', 9, 'op', 1000)
+    ).rejects.toThrow('account_auth_state_contended');
+    expect(gets).toBe(5);
+
+    const deleting = fixture({
+      GetItem: () => ({ Item: activeItem({ lifecycle: { S: 'deleting' } }) }),
+    });
+    await expect(
+      deleting.store.adoptCoreLifecycleRpc(T, U, A, 'active', 9, 'op', 1000)
+    ).rejects.toThrow('lifecycle_divergence_terminal');
+  });
+});

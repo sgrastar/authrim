@@ -18,6 +18,9 @@ const sources = vi.hoisted(() => ({
   lookup: null as D1Database | null,
   audit: vi.fn(),
 }));
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   resolveCustomClaimRuntimeSourcesFromEnv: async () => ({
@@ -79,7 +82,14 @@ describe('administrator initial email addition over real SQL and the real additi
     ACCOUNT_DIRECTORY: { publishAccountDirectory: directory },
     SESSION_REVOCATION_STORE: {
       idFromName: (name: string) => name,
-      get: () => ({ getAccountStateRpc: async () => ({ lifecycle: 'active' }) }),
+      get: () => ({
+        getAccountStateRpc: async () => ({ lifecycle: 'active' }),
+        adoptCoreLifecycleRpc: async (...args: unknown[]) => ({
+          state: { lifecycle: args[3] },
+          endedSessions: [],
+          changed: false,
+        }),
+      }),
     },
   } as unknown as Env;
   beforeEach(async () => {

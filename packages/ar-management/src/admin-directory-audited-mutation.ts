@@ -21,6 +21,9 @@
  *
  * No table is added, no trigger, no SERIALIZABLE and no SELECT ... FOR UPDATE here. With the switch
  * unset (Cloudflare) none of this runs: the handlers write their audit after the change, as before.
+ * The switch governs tenant and client writes only. End-user lifecycle changes (`user.*`) always
+ * co-commit their audit, on both runtimes, through their own protocol and prefixes (ar-lib-core
+ * `account-lifecycle/audit.ts`), settled against each account's own Core.
  *
  * An action may have a follow-up outside the Core database (a client's discovery alias): it runs
  * after the Core database has decided and before the outcome is committed, in the request and in

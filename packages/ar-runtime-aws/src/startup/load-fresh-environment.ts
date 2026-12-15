@@ -84,6 +84,8 @@ export async function loadAwsFreshEnvironment(
         authorizationCodes: stores.authorizationCodes,
         rateLimit: stores.rateLimit,
         replayGuard: stores.replayGuard,
+        // The platform admin runtime serves no end-user accounts: no Core lifecycle to read.
+        lifecycleCore: null,
       }),
       audit: createPostgresAuditRuntimePorts(stateDb, [PLATFORM_TENANT_ID]),
       lookupReadKeys: input.lookupReadKeys,

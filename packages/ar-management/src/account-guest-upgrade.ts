@@ -1,3 +1,4 @@
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import { Context } from 'hono';
 import {
   CanonicalRuntimeUserStore,
@@ -547,6 +548,7 @@ async function writeRegistration(
     tenantId: ctx.tenantId,
     userId: ctx.userId,
     accountAuthenticationEnv: c.env,
+    lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
   });
   // Durable, non-PII audit evidence and resume-credential deactivation on guest_accounts are idempotent across retries.
   let upgradedRecorded = false;

@@ -1,6 +1,21 @@
-import { describe, expect, it, vi } from 'vitest';
+// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
+import { DatabaseSync } from 'node:sqlite';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { D1Database } from '@cloudflare/workers-types';
+import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
+import { renderPortableMigrationSql } from '../../../migrations/sql-portability';
+import type { DatabaseAdapter, PreparedStatement } from '../../../db/adapter';
+import { adoptCoreLifecycle } from '../../account-lifecycle/adopt';
+import type { AccountAuthenticationSnapshot } from '../../../durable-objects/SessionRevocationStore';
 import { syncUserLifecycleState } from '../user-lifecycle';
+import { createMemoryAccountLifecycleAuditStore } from '../../account-lifecycle/audit-memory';
+import { systemLifecycleAuditActor } from '../../account-lifecycle/audit';
+
+const lifecycleAudit = () => ({
+  store: createMemoryAccountLifecycleAuditStore(),
+  action: 'user.lifecycle_changed' as const,
+  actor: systemLifecycleAuditActor('test'),
+});
 import type { CustomClaimSchema } from '../resolver';
 
 function makeSchema(overrides: Partial<CustomClaimSchema> = {}): CustomClaimSchema {
@@ -108,241 +123,274 @@ function createMockCoreDb(
   } as unknown as D1Database;
 }
 
+interface Sqlite {
+  exec(sql: string): void;
+  prepare(sql: string): {
+    all(...params: unknown[]): unknown[];
+    get(...params: unknown[]): unknown;
+    run(...params: unknown[]): { changes: number | bigint };
+  };
+  close(): void;
+}
+
+const CORE_MIGRATIONS = new URL('../../../../../../migrations/core/d1/', import.meta.url);
+const open: Sqlite[] = [];
+afterEach(() => {
+  for (const db of open.splice(0)) db.close();
+});
+
+/** The tenant Core with every D1 migration applied, one account (with its subject) seeded. */
+function stateStore(accountLifecycle: string, subjectLifecycle = accountLifecycle) {
+  // eslint-disable-next-line @typescript-eslint/no-unsafe-call -- node:sqlite is untyped here
+  const db = new DatabaseSync(':memory:') as Sqlite;
+  open.push(db);
+  for (const sql of readCurrentStreamSql(CORE_MIGRATIONS))
+    db.exec(renderPortableMigrationSql(sql, 'sqlite'));
+  db.exec('PRAGMA foreign_keys = ON');
+  db.prepare(
+    `INSERT INTO identity_subjects (id, tenant_id, subject_type, lifecycle_state, created_at, updated_at)
+     VALUES ('subject-1', 'default', 'person', ?, 1, 1)`
+  ).run(subjectLifecycle);
+  db.prepare(
+    `INSERT INTO identity_accounts (id, tenant_id, account_type, lifecycle_state, user_id,
+       primary_subject_id, directory_publication_state, created_at, updated_at)
+     VALUES ('account:user-1', 'default', 'user', ?, 'user-1', 'subject-1', 'active', 1, 1)`
+  ).run(accountLifecycle);
+  const values = (params: unknown[] = []) => params.map((v) => (v === undefined ? null : v));
+  const adapter = {
+    query: async (sql: string, params?: unknown[]) => db.prepare(sql).all(...values(params)),
+    queryOne: async (sql: string, params?: unknown[]) =>
+      db.prepare(sql).get(...values(params)) ?? null,
+    execute: async (sql: string, params?: unknown[]) => ({
+      success: true,
+      rowsAffected: Number(db.prepare(sql).run(...values(params)).changes),
+    }),
+    batch: async (statements: PreparedStatement[]) => {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => ({
+          success: true,
+          rowsAffected: Number(db.prepare(statement.sql).run(...values(statement.params)).changes),
+        }));
+        db.exec('COMMIT');
+        statements.forEach((statement, index) => {
+          if (
+            statement.expectedRowsAffected !== undefined &&
+            results[index].rowsAffected !== statement.expectedRowsAffected
+          )
+            throw new Error('database_batch_rows_affected_mismatch');
+        });
+        return results;
+      } catch (error) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          /* committed already */
+        }
+        throw error;
+      }
+    },
+    transaction: async () => {
+      throw new Error('unused');
+    },
+    isHealthy: async () => ({ healthy: true, latencyMs: 0 }),
+    close: async () => undefined,
+    getType: () => 'sqlite',
+  } as unknown as DatabaseAdapter;
+  const row = () =>
+    db
+      .prepare(
+        `SELECT a.lifecycle_state AS account, s.lifecycle_state AS subject
+           FROM identity_accounts a JOIN identity_subjects s ON s.id = a.primary_subject_id`
+      )
+      .get() as { account: string; subject: string };
+  return { db, adapter, row };
+}
+
+/** The account's authentication state (one DO), following Core by the shared adopt rule. */
+function authenticationEnv(order: string[], store: { row: () => { account: string } }) {
+  let state: AccountAuthenticationSnapshot = {
+    revokedAfterMs: null,
+    lastLoginAtMs: null,
+    lifecycle: 'active',
+    lifecycleVersionMs: 1,
+    lifecycleOperationId: null,
+  };
+  const adopted: string[] = [];
+  const env = {
+    SESSION_REVOCATION_STORE: {
+      idFromName: (name: string) => name,
+      get: () => ({
+        adoptCoreLifecycleRpc: async (
+          _tenant: string,
+          _user: string,
+          _account: string,
+          lifecycle: NonNullable<AccountAuthenticationSnapshot['lifecycle']>,
+          versionMs: number,
+          operationId: string | null
+        ) => {
+          order.push(`adopt ${lifecycle} (core ${store.row().account})`);
+          adopted.push(lifecycle);
+          const next = adoptCoreLifecycle(state, { lifecycle, versionMs, operationId });
+          if (next) state = next;
+          return { state, endedSessions: [], changed: next !== null };
+        },
+      }),
+    },
+  } as never;
+  return { env, adopted, current: () => state };
+}
+
+const missing = () => ({
+  schemas: [makeSchema()],
+  userCustomFields: new Map<string, Record<string, string>>(),
+  lifecycleStates: new Map<string, string | null>(),
+});
+const present = () => ({
+  schemas: [makeSchema()],
+  userCustomFields: new Map<string, Record<string, string>>([
+    ['user-1', { department: 'Engineering' }],
+  ]),
+  lifecycleStates: new Map<string, string | null>(),
+});
+
 describe('user-lifecycle', () => {
-  function accountAuthenticationEnv(
-    operations: string[],
-    lifecycles?: string[],
-    accountState: { lifecycle: string | null; lifecycleVersionMs: number | null } = {
-      lifecycle: 'active',
-      lifecycleVersionMs: 1_000,
-    }
-  ) {
-    return {
-      SESSION_REVOCATION_STORE: {
-        idFromName: vi.fn((name: string) => name),
-        get: vi.fn(() => ({
-          getAccountStateRpc: vi.fn(async () => ({
-            revokedAfterMs: null,
-            lastLoginAtMs: null,
-            lifecycleOperationId: null,
-            ...accountState,
-          })),
-          setAccountLifecycleRpc: vi.fn(async (...args: unknown[]) => {
-            operations.push('do');
-            lifecycles?.push(String(args[3]));
-            return { lifecycle: 'active' };
-          }),
-        })),
-      },
-    } as never;
-  }
-
   it('materializes incomplete when required custom claims are missing', async () => {
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>(),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'active']]),
-    };
-
+    const store = stateStore('active');
     const result = await syncUserLifecycleState({
-      db: createMockCoreDb(state),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(missing()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
     });
-
     expect(result.lifecycleState).toBe('incomplete');
     expect(result.missingRequiredFields).toEqual([
-      {
-        fieldKey: 'department',
-        label: 'Department',
-        fieldType: 'string',
-      },
+      { fieldKey: 'department', label: 'Department', fieldType: 'string' },
     ]);
-    expect(state.lifecycleStates.get('user-1')).toBe('incomplete');
+    // The account only: the subject keeps its own state.
+    expect(store.row()).toEqual({ account: 'incomplete', subject: 'active' });
   });
 
   it('materializes active when all required custom claims are present', async () => {
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'incomplete']]),
-    };
-
+    const store = stateStore('incomplete', 'active');
     const result = await syncUserLifecycleState({
-      db: createMockCoreDb(state),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(present()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
     });
-
-    expect(result.lifecycleState).toBe('active');
-    expect(result.missingRequiredFields).toEqual([]);
-    expect(state.lifecycleStates.get('user-1')).toBe('active');
+    expect(result).toEqual({ lifecycleState: 'active', missingRequiredFields: [] });
+    expect(store.row().account).toBe('active');
   });
 
   it('never moves an account being deleted, or deleted, back to another state', async () => {
     for (const removed of ['deleting', 'deleted']) {
-      const state = {
-        schemas: [makeSchema()],
-        userCustomFields: new Map<string, Record<string, string>>([
-          ['user-1', { department: 'Engineering' }],
-        ]),
-        lifecycleStates: new Map<string, string | null>([['user-1', removed]]),
-      };
-
+      const store = stateStore(removed);
       await expect(
         syncUserLifecycleState({
-          db: createMockCoreDb(state),
+          lifecycleAudit: lifecycleAudit(),
+          db: createMockCoreDb(present()),
+          stateDb: store.adapter,
           tenantId: 'default',
           userId: 'user-1',
         })
-      ).rejects.toThrow('canonical_account_removed');
-      expect(state.lifecycleStates.get('user-1')).toBe(removed);
+      ).rejects.toThrow();
+      expect(store.row().account).toBe(removed);
     }
   });
 
-  it('can read schemas and custom data separately from the lifecycle state backend', async () => {
-    const schemaState = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>(),
-      lifecycleStates: new Map<string, string | null>(),
-    };
-    const dataState = {
-      schemas: [],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>(),
-    };
-    const stateDb = {
-      schemas: [],
-      userCustomFields: new Map<string, Record<string, string>>(),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'incomplete']]),
-    };
+  it('never lifts a restriction when required claims complete', async () => {
+    for (const restricted of ['suspended', 'locked', 'deprovisioned']) {
+      const store = stateStore(restricted);
+      const order: string[] = [];
+      const auth = authenticationEnv(order, store);
+      await syncUserLifecycleState({
+        lifecycleAudit: lifecycleAudit(),
+        db: createMockCoreDb(present()),
+        stateDb: store.adapter,
+        tenantId: 'default',
+        userId: 'user-1',
+        accountAuthenticationEnv: auth.env,
+      });
+      expect(store.row()).toEqual({ account: restricted, subject: restricted });
+      // The authentication state is settled to Core's restriction, not enabled.
+      expect(auth.current().lifecycle).not.toBe('active');
+    }
+  });
 
+  it('reads schemas and custom data apart from the lifecycle state backend', async () => {
+    const store = stateStore('incomplete', 'active');
     const result = await syncUserLifecycleState({
-      db: createMockCoreDb(dataState),
-      schemaDb: createMockCoreDb(schemaState),
-      stateDb: createMockCoreDb(stateDb),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb({ ...present(), schemas: [] }),
+      schemaDb: createMockCoreDb({ ...missing() }),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
     });
-
     expect(result.lifecycleState).toBe('active');
-    expect(result.missingRequiredFields).toEqual([]);
-    expect(stateDb.lifecycleStates.get('user-1')).toBe('active');
+    expect(store.row().account).toBe('active');
   });
 
-  it('restricts the account DO before materializing an incomplete lifecycle in D1', async () => {
-    const operations: string[] = [];
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>(),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'active']]),
-    };
-
+  it('decides on Core first; the authentication state follows (restricting and enabling)', async () => {
+    const store = stateStore('active');
+    const order: string[] = [];
+    const auth = authenticationEnv(order, store);
     await syncUserLifecycleState({
-      db: createMockCoreDb(state, operations),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(missing()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
-      accountAuthenticationEnv: accountAuthenticationEnv(operations),
+      accountAuthenticationEnv: auth.env,
     });
-
-    expect(operations).toEqual(['do', 'd1']);
-  });
-
-  it('materializes an active lifecycle in D1 before enabling the account DO', async () => {
-    const operations: string[] = [];
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'incomplete']]),
-    };
-
+    // The settle of the snapshot read, then the follower after Core committed.
+    expect(order.at(-1)).toBe('adopt inactive (core incomplete)');
+    expect(auth.current().lifecycle).toBe('inactive');
     await syncUserLifecycleState({
-      db: createMockCoreDb(state, operations),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(present()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
-      accountAuthenticationEnv: accountAuthenticationEnv(operations),
+      accountAuthenticationEnv: auth.env,
     });
-
-    expect(operations).toEqual(['d1', 'do']);
+    expect(order.at(-1)).toBe('adopt active (core active)');
+    expect(auth.current().lifecycle).toBe('active');
   });
 
   it('does not enable authentication when required claims complete on a suspended subject', async () => {
-    const operations: string[] = [];
-    const lifecycles: string[] = [];
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'incomplete']]),
-      subjectLifecycleStates: new Map<string, string | null>([['user-1', 'suspended']]),
-    };
-
+    const store = stateStore('incomplete', 'suspended');
+    const order: string[] = [];
+    const auth = authenticationEnv(order, store);
     await syncUserLifecycleState({
-      db: createMockCoreDb(state, operations),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(present()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
-      accountAuthenticationEnv: accountAuthenticationEnv(operations, lifecycles),
+      accountAuthenticationEnv: auth.env,
     });
-
-    expect(operations).toEqual(['do', 'd1']);
-    expect(lifecycles).toEqual(['suspended']);
+    expect(store.row()).toEqual({ account: 'active', subject: 'suspended' });
+    expect(auth.adopted.at(-1)).toBe('suspended');
+    expect(auth.current().lifecycle).toBe('suspended');
   });
 
-  it('repairs an older DO when the D1 lifecycle write already completed', async () => {
-    const operations: string[] = [];
-    const lifecycles: string[] = [];
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'active']]),
-      accountUpdatedAt: new Map<string, number>([['user-1', 1_700_000_002_000]]),
-    };
-
+  it('repairs an authentication state behind Core when the account already holds the stage', async () => {
+    const store = stateStore('incomplete', 'active');
+    const order: string[] = [];
+    const auth = authenticationEnv(order, store);
     await syncUserLifecycleState({
-      db: createMockCoreDb(state, operations),
+      lifecycleAudit: lifecycleAudit(),
+      db: createMockCoreDb(missing()),
+      stateDb: store.adapter,
       tenantId: 'default',
       userId: 'user-1',
-      accountAuthenticationEnv: accountAuthenticationEnv(operations, lifecycles, {
-        lifecycle: 'inactive',
-        lifecycleVersionMs: 1_700_000_001_000,
-      }),
+      accountAuthenticationEnv: auth.env,
     });
-
-    expect(operations).toEqual(['do']);
-    expect(lifecycles).toEqual(['active']);
-  });
-
-  it('does not overwrite a newer restrictive DO from an older D1 lifecycle', async () => {
-    const operations: string[] = [];
-    const state = {
-      schemas: [makeSchema()],
-      userCustomFields: new Map<string, Record<string, string>>([
-        ['user-1', { department: 'Engineering' }],
-      ]),
-      lifecycleStates: new Map<string, string | null>([['user-1', 'active']]),
-      accountUpdatedAt: new Map<string, number>([['user-1', 1_700_000_002_000]]),
-    };
-
-    await expect(
-      syncUserLifecycleState({
-        db: createMockCoreDb(state, operations),
-        tenantId: 'default',
-        userId: 'user-1',
-        accountAuthenticationEnv: accountAuthenticationEnv(operations, undefined, {
-          lifecycle: 'suspended',
-          lifecycleVersionMs: 1_700_000_003_000,
-        }),
-      })
-    ).rejects.toThrow('account_authentication_lifecycle_reconciliation_conflict');
-    expect(operations).toEqual([]);
+    expect(auth.adopted).toEqual(['inactive']);
+    expect(store.row().account).toBe('incomplete');
   });
 });

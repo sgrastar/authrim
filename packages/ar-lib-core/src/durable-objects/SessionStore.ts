@@ -30,6 +30,12 @@ import {
   getSessionRevocationStore,
   SESSION_REVOCATION_AUTHORITY,
 } from '../services/session-revocation-store';
+import {
+  admitByAccountLifecycle,
+  createCoreAccountLifecycleGateReader,
+  type AccountLifecycleGateReader,
+} from '../services/account-lifecycle/gate-reader';
+import { resolveAccountCoreForLifecycleGate } from '../services/runtime-data-context';
 
 const log = createLogger().module('DO-SESSION-STORE');
 
@@ -170,6 +176,7 @@ export class SessionStore extends DurableObject<Env> {
   private sessionRebinds = new Map<string, Promise<unknown>>();
   private actorCtx: ActorContext;
   private tenantId: string | null = null;
+  private lifecycleGateReader: AccountLifecycleGateReader | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -373,6 +380,59 @@ export class SessionStore extends DurableObject<Env> {
     return undefined;
   }
 
+  /** The Core side of the session lifecycle gate (account-lifecycle/gate-reader.ts). */
+  private lifecycleGate(): AccountLifecycleGateReader {
+    this.lifecycleGateReader ??= createCoreAccountLifecycleGateReader({
+      resolveCore: (tenantId, accountId) =>
+        resolveAccountCoreForLifecycleGate(this.env, { tenantId, accountId }),
+    });
+    return this.lifecycleGateReader;
+  }
+
+  /**
+   * The session lifecycle gate for a stored session: `deny_auth` when the account's
+   * authentication state refuses it (the session is then dropped), `deny_core` when only Core
+   * refuses it so far (kept; the gate only decides, the lifecycle service settles). Throws
+   * `account_lifecycle_unavailable` when Core cannot be read.
+   */
+  private async lifecycleVerdict(session: Session): Promise<'allow' | 'deny_auth' | 'deny_core'> {
+    const tenantId = this.requireTenantId(session.tenantId, 'Session revocation validation');
+    return admitByAccountLifecycle({
+      gate: this.lifecycleGate(),
+      tenantId,
+      userId: session.userId,
+      authDenies: () => this.isRevokedByUserEpoch(session),
+    });
+  }
+
+  /**
+   * Refuses a new session binding for `userId` (create, rebind) unless the authentication state
+   * and Core both allow the account. Read before the session index registration.
+   */
+  private async assertAccountAdmitsNewSession(tenantId: string, userId: string): Promise<void> {
+    const authDenies = async () => {
+      let state: { revokedAfterMs: number | null; lifecycle: string | null };
+      try {
+        state = await getSessionRevocationStore(
+          this.env,
+          tenantId,
+          userId
+        ).getSessionValidationStateRpc(tenantId, userId, `account:${userId}`);
+      } catch (error) {
+        log.error('Session revocation store lookup error', {}, error as Error);
+        throw new Error('session_revocation_store_unavailable');
+      }
+      return state.lifecycle !== null && state.lifecycle !== 'active';
+    };
+    const verdict = await admitByAccountLifecycle({
+      gate: this.lifecycleGate(),
+      tenantId,
+      userId,
+      authDenies,
+    });
+    if (verdict !== 'allow') throw new Error('account_authentication_not_allowed');
+  }
+
   private async isRevokedByUserEpoch(session: Session): Promise<boolean> {
     const tenantId = this.requireTenantId(session.tenantId, 'Session revocation validation');
     if (session.accountId !== `account:${session.userId}`) {
@@ -484,17 +544,19 @@ export class SessionStore extends DurableObject<Env> {
       await this.dropLegacySessionClientNamespace(session);
       return false;
     }
-    if (await this.isRevokedByUserEpoch(session)) {
-      await this.dropRevokedSession(session);
-      return false;
-    }
     if (this.isExpired(session)) {
       // Cleanup expired session
       this.sessionCache.delete(sessionId);
       await this.actorCtx.storage.delete(this.buildSessionKey(sessionId));
       return false;
     }
-    return true;
+    const verdict = await this.lifecycleVerdict(session);
+    if (verdict === 'deny_auth') {
+      await this.dropRevokedSession(session);
+      return false;
+    }
+    // Core alone refuses so far: refused, but kept (the authentication state catches up).
+    return verdict === 'allow';
   }
 
   /**
@@ -511,6 +573,7 @@ export class SessionStore extends DurableObject<Env> {
     const resolvedTenantId = this.requireTenantId(tenantId, 'Session creation');
     await this.setTenantContext(resolvedTenantId);
 
+    await this.assertAccountAdmitsNewSession(resolvedTenantId, userId);
     const accountId = `account:${userId}`;
     const createdAt = Date.now();
     const expiresAt = createdAt + ttl * 1000;
@@ -648,7 +711,7 @@ export class SessionStore extends DurableObject<Env> {
       if (
         session.userId === userId &&
         session.expiresAt > now &&
-        !(await this.isRevokedByUserEpoch(session))
+        (await this.lifecycleVerdict(session)) === 'allow'
       ) {
         sessions.push({
           id: session.id,
@@ -799,6 +862,7 @@ export class SessionStore extends DurableObject<Env> {
 
     const accountId = `account:${newUserId}`;
     const tenantId = this.requireTenantId(current.tenantId, 'Session user update');
+    await this.assertAccountAdmitsNewSession(tenantId, newUserId);
     const registeredAt = Date.now();
     const revocationStore = getSessionRevocationStore(this.env, tenantId, newUserId);
     const registration = await revocationStore.registerSessionRpc(

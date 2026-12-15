@@ -23,6 +23,15 @@ const sessionRevocationStub = {
   getLastLoginAtRpc: vi.fn(),
 };
 
+const lifecycleGate = vi.hoisted(() => ({
+  read: vi.fn(),
+  settle: vi.fn(),
+}));
+vi.mock('../../services/account-lifecycle/gate-reader', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  createCoreAccountLifecycleGateReader: () => lifecycleGate,
+}));
+
 vi.mock('../../services/runtime-data-context', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   resolveAccountCoreDataContext: runtimeDataContextMocks.resolveAccountCoreDataContext,
@@ -147,6 +156,14 @@ describe('SessionStore', () => {
 
   beforeEach(() => {
     runtimeDataContextMocks.resolveAccountCoreDataContext.mockReset();
+    lifecycleGate.read.mockReset();
+    lifecycleGate.settle.mockReset();
+    lifecycleGate.read.mockResolvedValue({
+      lifecycleState: 'active',
+      subjectLifecycleState: 'active',
+      directoryPublicationState: 'active',
+    });
+    lifecycleGate.settle.mockResolvedValue(undefined);
     for (const mock of Object.values(sessionRevocationStub)) mock.mockReset();
     sessionRevocationStub.registerSessionRpc.mockResolvedValue({
       revokedAfterMs: null,
@@ -539,10 +556,6 @@ describe('SessionStore', () => {
     });
 
     it('rejects an otherwise-current session when the account lifecycle is restricted', async () => {
-      sessionRevocationStub.getSessionValidationStateRpc.mockResolvedValue({
-        revokedAfterMs: null,
-        lifecycle: 'suspended',
-      });
       sessionStore = new SessionStore(mockState as unknown as DurableObjectState, createMockEnv());
       await sessionStore.createSessionRpc(
         '0_session_restricted_account',
@@ -1488,6 +1501,81 @@ describe('SessionStore', () => {
 
       const body = (await listResponse.json()) as any;
       expect(body.sessions).toEqual([]);
+    });
+  });
+
+  describe('the account lifecycle gate (Core decides)', () => {
+    const id = '0_lifecycle_gate';
+    const denied = {
+      lifecycleState: 'suspended',
+      subjectLifecycleState: 'suspended',
+      directoryPublicationState: 'active',
+    };
+    const stored = () => mockState.storage.get(`session:${id}`);
+
+    it('refuses a session Core denies without deleting it, and never settles from the gate', async () => {
+      await sessionStore.createSessionRpc(id, 'user_123', 3600, undefined, 'tenant-a');
+      lifecycleGate.read.mockResolvedValue(denied);
+      await expect(sessionStore.getSessionRpc(id)).resolves.toBeNull();
+      expect(await stored()).toBeTruthy();
+      // Decision only: the lifecycle service applies the revocation and reports what it ends.
+      expect(lifecycleGate.settle).not.toHaveBeenCalled();
+      // extend and update read through the same gate.
+      await expect(sessionStore.extendSessionRpc(id, 60)).resolves.toBeNull();
+      await expect(sessionStore.updateSessionDataRpc(id, { acr: 'x' })).resolves.toBeNull();
+      expect(await sessionStore.listUserSessionsRpc('user_123')).toEqual([]);
+      // Core allows again: the kept session is usable.
+      lifecycleGate.read.mockResolvedValue({
+        ...denied,
+        lifecycleState: 'active',
+        subjectLifecycleState: 'active',
+      });
+      await expect(sessionStore.getSessionRpc(id)).resolves.toMatchObject({ id });
+    });
+
+    it('answers account_lifecycle_unavailable when Core cannot be read, keeping the session', async () => {
+      await sessionStore.createSessionRpc(id, 'user_123', 3600, undefined, 'tenant-a');
+      lifecycleGate.read.mockRejectedValue(new Error('account_lifecycle_unavailable'));
+      await expect(sessionStore.getSessionRpc(id)).rejects.toThrow('account_lifecycle_unavailable');
+      expect(await stored()).toBeTruthy();
+    });
+
+    it('does not read Core when the authentication state already denies', async () => {
+      await sessionStore.createSessionRpc(id, 'user_123', 3600, undefined, 'tenant-a');
+      lifecycleGate.read.mockClear();
+      sessionRevocationStub.getSessionValidationStateRpc.mockResolvedValue({
+        revokedAfterMs: null,
+        lifecycle: 'locked',
+      });
+      await expect(sessionStore.getSessionRpc(id)).resolves.toBeNull();
+      expect(lifecycleGate.read).not.toHaveBeenCalled();
+    });
+
+    it('refuses to create a session, before registering it, when Core denies', async () => {
+      lifecycleGate.read.mockResolvedValue(denied);
+      await expect(
+        sessionStore.createSessionRpc(id, 'user_123', 3600, undefined, 'tenant-a')
+      ).rejects.toThrow('account_authentication_not_allowed');
+      expect(sessionRevocationStub.registerSessionRpc).not.toHaveBeenCalled();
+    });
+
+    it('refuses to rebind a session to a user Core denies', async () => {
+      await sessionStore.createSessionRpc(id, 'user_123', 3600, undefined, 'tenant-a');
+      sessionRevocationStub.registerSessionRpc.mockClear();
+      lifecycleGate.read.mockImplementation(async ({ userId }: { userId: string }) =>
+        userId === 'user_456'
+          ? denied
+          : {
+              lifecycleState: 'active',
+              subjectLifecycleState: 'active',
+              directoryPublicationState: 'active',
+            }
+      );
+      await expect(sessionStore.updateSessionUserIdRpc(id, 'user_456')).rejects.toThrow(
+        'account_authentication_not_allowed'
+      );
+      expect(sessionRevocationStub.registerSessionRpc).not.toHaveBeenCalled();
+      await expect(sessionStore.getSessionRpc(id)).resolves.toMatchObject({ userId: 'user_123' });
     });
   });
 });

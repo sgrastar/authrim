@@ -30,6 +30,9 @@ const mocks = vi.hoisted(() => ({
   audit: vi.fn(),
   logError: vi.fn(),
 }));
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('../account-operation-log', () => ({ recordAccountOperation: mocks.audit }));
 vi.mock('../account-page', () => ({ requireAccountSession: mocks.accountSession }));
 vi.mock('../account-passkeys', () => ({

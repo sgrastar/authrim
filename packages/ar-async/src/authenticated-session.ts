@@ -6,6 +6,7 @@ import {
   createAccountAuthContextFromHono,
   createPIIContextFromHono,
   getSessionStoreBySessionId,
+  isAccountLifecycleUnavailable,
   isShardedSessionId,
   resolveAccountDataContextFromHono,
 } from '@authrim/ar-lib-core';
@@ -35,10 +36,15 @@ function getSessionIdFromRequest(c: Context<{ Bindings: Env }>): string | null {
   return null;
 }
 
+/**
+ * The signed-in user of the request's browser session; null when there is none (sign in).
+ * A Response (503 `temporarily_unavailable`) when Core cannot say whether the account may keep
+ * its session: not signed out, and never treated as an anonymous (mock) request.
+ */
 export async function getAuthenticatedAsyncUser(
   c: Context<{ Bindings: Env }>,
   tenantId: string
-): Promise<AuthenticatedAsyncUser | null> {
+): Promise<AuthenticatedAsyncUser | null | Response> {
   try {
     const sessionId = getSessionIdFromRequest(c);
     if (!sessionId || !isShardedSessionId(sessionId)) {
@@ -71,7 +77,16 @@ export async function getAuthenticatedAsyncUser(
       sub: session.userId,
       email: user.email ?? null,
     };
-  } catch {
+  } catch (error) {
+    if (isAccountLifecycleUnavailable(error)) {
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'The account state is temporarily unavailable',
+        },
+        503
+      );
+    }
     return null;
   }
 }

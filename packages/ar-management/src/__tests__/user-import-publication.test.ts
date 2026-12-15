@@ -20,6 +20,9 @@ const state = vi.hoisted(() => ({
   resumeWrites: false,
   store: null as unknown,
 }));
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('../user-import-assurance', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../user-import-assurance')>();
   return {

@@ -39,7 +39,10 @@ const activeSession = {
 
 function createApp() {
   const app = new Hono<{ Bindings: Env }>();
-  app.get('/', async (c) => c.json(await getAuthenticatedAsyncUser(c, 'tenant-a')));
+  app.get('/', async (c) => {
+    const user = await getAuthenticatedAsyncUser(c, 'tenant-a');
+    return user instanceof Response ? user : c.json(user);
+  });
   return app;
 }
 
@@ -62,6 +65,16 @@ describe('authenticated async session security', () => {
     const response = await createApp().request('http://localhost/', { headers }, {} as Env);
     expect(await response.json()).toBe(expected);
     expect(mocks.getSession).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 (not signed out) when Core cannot say whether the session may stay', async () => {
+    mocks.getSession.mockRejectedValue(new Error('account_lifecycle_unavailable'));
+    const response = await createApp().request(
+      'http://localhost/',
+      { headers: { Cookie: 'authrim_session=s1_cookie' } },
+      {}
+    );
+    expect(response.status).toBe(503);
   });
 
   it.each([

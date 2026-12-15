@@ -21,6 +21,7 @@
  * @see https://datatracker.ietf.org/doc/html/rfc7644
  */
 
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Hono, Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
@@ -49,7 +50,9 @@ import {
   syncUserLifecycleState,
   resolveCustomClaimRuntimeSourcesFromEnv,
   ensureDatabaseAdapter,
-  transitionAccountAuthenticationState,
+  settleAccountLifecycle,
+  transitionAccountLifecycleOnCore,
+  createEnvAccountAuthStateFollower,
   DefaultIALUnavailableError,
   ScimMaxIALUnavailableError,
   resolveTenantPolicyInitialAssurance,
@@ -110,7 +113,7 @@ import { getScimInboundSettings } from './scim-settings';
 import { syncScimIdentifierReplacements } from './scim-identifier-replacement';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { withAdminSessionEndLogout } from './admin-session-end';
-import { transitionEndingSessions } from './session-end-logout';
+import { endedSessionsOf } from './session-end-logout';
 import {
   applyScimAssurance,
   claimOf,
@@ -330,27 +333,6 @@ async function maybeSyncCanonicalRuntimeUser(
   internalUser: Partial<InternalUser>
 ): Promise<void> {
   const active = internalUser.active === undefined ? true : internalUser.active !== 0;
-  const lifecycleVersionMs = Date.now();
-  if (!active) {
-    // The sessions the deactivation ends: their relying parties are told after the response.
-    const operationId = crypto.randomUUID();
-    await withAdminSessionEndLogout(
-      c,
-      {
-        tenantId,
-        trigger: { action: 'scim.user.deactivate', operationId, actorId: await scimActorRef(c) },
-        audit: 'tenant',
-      },
-      (ended) =>
-        transitionEndingSessions(c.env, ended, {
-          tenantId,
-          userId,
-          lifecycle: 'inactive',
-          sourceVersionMs: lifecycleVersionMs,
-          operationId,
-        })
-    );
-  }
   const writer = new CanonicalRuntimeUserWriter(
     new CanonicalIdentityRepository(coreAdapter, tenantId),
     piiAdapter
@@ -359,6 +341,7 @@ async function maybeSyncCanonicalRuntimeUser(
     userId,
     tenantId,
     active,
+    keepExistingLifecycle: true,
     emailVerified: Boolean(internalUser.email_verified),
     phoneNumberVerified: Boolean(internalUser.phone_number_verified),
     userType: 'end_user',
@@ -405,16 +388,48 @@ async function maybeSyncCanonicalRuntimeUser(
       locale: internalUser.locale,
     },
   });
-  if (active) {
-    await transitionAccountAuthenticationState(c.env, {
+  // The runtime sync above kept the lifecycle: the `active` flag is a lifecycle transition of its
+  // own, audited and co-committed (Core decides; the authentication state follows). Core already
+  // there: only settled. A deactivation's ended sessions are told to their relying parties.
+  const settle = async (onSessionsEnded?: (sessionIds: string[]) => void) =>
+    transitionAccountLifecycleOnCore(
+      { core: coreAdapter, authState: createEnvAccountAuthStateFollower(c.env) },
+      {
+        tenantId,
+        userId,
+        lifecycleState: active ? 'active' : 'deprovisioned',
+        status: active ? 'active' : 'inactive',
+        operationId: crypto.randomUUID(),
+        // Superseded when a change was requested after this SCIM request: the lifecycle is then
+        // left as that change set it, and the response (read back from the store) shows the
+        // `active` actually held, never the one asked for.
+        requestedVersionMs: scimRequestedAtMs(c),
+        audit: await accountLifecycleAuditFromContext(
+          c,
+          active ? 'user.activated' : 'user.lifecycle_changed',
+          { source: 'scim' }
+        ),
+        convergeOnTarget: true,
+        ...(onSessionsEnded ? { onSessionsEnded } : {}),
+      }
+    );
+  // Both directions: an activation can first settle a denial Core held, ending sessions too.
+  await withAdminSessionEndLogout(
+    c,
+    {
       tenantId,
-      userId,
-      lifecycle: 'active',
-      sourceVersionMs: lifecycleVersionMs,
-      operationId: crypto.randomUUID(),
-      revokeSessions: false,
-    });
-  }
+      trigger: {
+        action: active ? 'scim.user.activate' : 'scim.user.deactivate',
+        operationId: crypto.randomUUID(),
+        actorId: await scimActorRef(c),
+      },
+      audit: 'tenant',
+    },
+    async (ended) => {
+      // Told as each step ends sessions, so a later failure never loses them.
+      await settle((sessionIds) => ended.push(...endedSessionsOf(userId, sessionIds)));
+    }
+  );
 }
 
 /**
@@ -591,6 +606,8 @@ async function persistScimCustomClaimWrite(
     stateDb: ensureDatabaseAdapter(customClaimSources.nonPiiDb, 'scim-account-state'),
     tenantId,
     userId,
+    requestedAtMs: scimRequestedAtMs(c),
+    lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
   });
 }
 
@@ -712,14 +729,14 @@ async function executeScimAccountCreation(
           validation: customFieldValidation,
         });
         if (internalUser.active === 0) {
-          await transitionAccountAuthenticationState(c.env, {
-            tenantId,
-            userId,
-            lifecycle: 'inactive',
-            sourceVersionMs: Date.now(),
-            operationId: context.publication.operationId,
-            revokeSessions: true,
-          });
+          // Created inactive (Core decided in the authoritative write): the state follows.
+          await settleAccountLifecycle(
+            {
+              core: ensureDatabaseAdapter(context.tenantCoreUsers, 'scim-account-lifecycle'),
+              authState: createEnvAccountAuthStateFollower(c.env),
+            },
+            { tenantId, userId }
+          );
         } else {
           await syncUserLifecycleState({
             db: context.tenantCoreUsers,
@@ -729,6 +746,8 @@ async function executeScimAccountCreation(
             tenantId,
             userId,
             accountAuthenticationEnv: c.env,
+            requestedAtMs: scimRequestedAtMs(c),
+            lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
           });
         }
       },
@@ -1262,6 +1281,24 @@ function resolveScimTenantId(c: ScimContext): string | null {
   }
 
   return null;
+}
+
+/**
+ * When each SCIM request was received, taken before anything else runs. A lifecycle change orders
+ * by it (request order, not execution order): an administrator's change requested after a delayed
+ * SCIM request is never lifted by it. A Bulk request's operations share the Bulk request's time.
+ */
+const scimRequestReceivedAt = new WeakMap<Request, number>();
+app.use('*', async (c, next) => {
+  scimRequestReceivedAt.set(c.req.raw, Date.now());
+  await next();
+});
+
+function scimRequestedAtMs(c: Context<{ Bindings: Env }>): number {
+  const receivedAt = scimRequestReceivedAt.get(c.req.raw);
+  // Every request passes the middleware above; a missing entry is a wiring fault.
+  if (receivedAt === undefined) throw new Error('scim_request_time_missing');
+  return receivedAt;
 }
 
 // Set SCIM Content-Type for all responses (RFC 7644 Section 3.1)

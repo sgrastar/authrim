@@ -167,18 +167,26 @@ export class PostgresTransientStateStore {
     });
     const result = await this.db.query<StoredRow>(
       `/* aws-transient:create-session */
-       WITH at AS (SELECT ${DB_NOW_MS} AS now_ms)
+       WITH at AS (SELECT ${DB_NOW_MS} AS now_ms),
+       -- The account records the highest bound it issued, in the same statement (the row lock
+       -- orders it against a denial): a denial's epoch then covers every session issued before it.
+       account AS (
+         UPDATE authrim_aws_account_auth_state AS state
+            SET last_login_at_ms = GREATEST(
+                  COALESCE(state.last_login_at_ms, 0),
+                  (SELECT now_ms FROM at), COALESCE(state.revoked_after_ms, 0) + 1)
+          WHERE state.tenant_id = $1 AND state.user_id = $3
+            AND state.account_id = 'account:' || $3
+            AND state.lifecycle = 'active'
+          RETURNING state.revoked_after_ms
+       )
        INSERT INTO ${TABLE} (tenant_id, kind, id, payload, immutable_payload,
                              created_at_ms, expires_at_ms, consumed_at_ms,
                              revocation_bound_at_ms)
        SELECT $1, 'session', $2, $4::jsonb, '{}'::jsonb,
               at.now_ms, at.now_ms + $5::bigint, NULL,
               GREATEST(at.now_ms, COALESCE(account.revoked_after_ms, 0) + 1)
-       FROM at
-       JOIN authrim_aws_account_auth_state AS account
-         ON account.tenant_id = $1 AND account.user_id = $3
-        AND account.account_id = 'account:' || $3
-        AND account.lifecycle = 'active'
+       FROM at CROSS JOIN account
        WHERE true
        ON CONFLICT (tenant_id, kind, id) DO NOTHING
        RETURNING payload, created_at_ms, expires_at_ms, revocation_bound_at_ms`,

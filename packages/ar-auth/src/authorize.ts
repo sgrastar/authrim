@@ -36,6 +36,7 @@ import {
   buildAuthCodeShardInstanceName,
   getShardCount,
   buildDOInstanceName,
+  isAccountLifecycleUnavailable,
   getSessionStoreBySessionId,
   deriveOidcSid,
   isShardedSessionId,
@@ -995,7 +996,16 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           `${AUTHORIZE_CONFIRMATION_COOKIE_NAME}=; Path=/authorize; HttpOnly; SameSite=${getSessionCookieSameSite(c.env)}; Secure; Max-Age=0`
         );
       }
-    } catch {
+    } catch (error) {
+      if (isAccountLifecycleUnavailable(error)) {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The account state is temporarily unavailable',
+          },
+          503
+        );
+      }
       return c.json(
         {
           error: 'invalid_request',
@@ -1178,7 +1188,16 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           c.env
         )}; Secure; Max-Age=0`
       );
-    } catch {
+    } catch (error) {
+      if (isAccountLifecycleUnavailable(error)) {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The account state is temporarily unavailable',
+          },
+          503
+        );
+      }
       return c.json(
         {
           error: 'invalid_request',
@@ -3334,6 +3353,11 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       }
     } catch (error) {
       log.error('Failed to retrieve session', { action: 'session_retrieve' }, error as Error);
+      // Core cannot say whether the account may sign in: not signed out, just unavailable (a
+      // prompt=none would otherwise answer login_required for a signed-in person).
+      if (isAccountLifecycleUnavailable(error)) {
+        return sendError('temporarily_unavailable', 'The account state is temporarily unavailable');
+      }
       // Continue without session
     }
   }

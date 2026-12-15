@@ -3,6 +3,7 @@ import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
 import type { UserLifecycleState } from './user-lifecycle';
 import { setUserLifecycleState } from './user-lifecycle';
+import type { AccountLifecycleAudit } from '../account-lifecycle/audit';
 import { SchemaLoader } from './schema-loader';
 import type { MissingRequiredCustomClaim } from './write-validator';
 import { collectMissingRequiredCustomClaims } from './write-validator';
@@ -26,11 +27,18 @@ export interface GetRequiredCustomClaimViolationStatusesParams {
   tenantId: string;
   userIds: string[];
   syncLifecycleState?: boolean;
+  /** Required with syncLifecycleState: the audit each lifecycle change co-commits. */
+  lifecycleAudit?: AccountLifecycleAudit;
 }
 
 export interface GetRequiredCustomClaimViolationStatusesResult {
   requiredSchemaCount: number;
   users: RequiredCustomClaimViolationStatus[];
+}
+
+function requireLifecycleAudit(audit: AccountLifecycleAudit | undefined): AccountLifecycleAudit {
+  if (!audit) throw new Error('account_lifecycle_audit_unavailable');
+  return audit;
 }
 
 function chunk<T>(items: T[], size: number): T[][] {
@@ -84,6 +92,7 @@ export async function getRequiredCustomClaimViolationStatuses(
           tenantId,
           userId: user.userId,
           lifecycleState: user.lifecycleState,
+          lifecycleAudit: requireLifecycleAudit(params.lifecycleAudit),
         });
       }
     }
@@ -174,6 +183,7 @@ export async function getRequiredCustomClaimViolationStatuses(
           tenantId,
           userId,
           lifecycleState,
+          lifecycleAudit: requireLifecycleAudit(params.lifecycleAudit),
         });
       }
 

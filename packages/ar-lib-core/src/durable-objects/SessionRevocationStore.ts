@@ -1,4 +1,5 @@
 import { runSamlDrCoveredOperation } from '../services/tenant-portability/saml-dr-writer';
+import { adoptCoreLifecycle } from '../services/account-lifecycle/adopt';
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../types/env';
 import {
@@ -147,6 +148,7 @@ export const SAML_DR_SESSION_REVOCATION_SURFACE = {
     'initializeAccountStateRpc',
     'setAccountLifecycleRpc',
     'setAccountLifecycleEndingSessionsRpc',
+    'adoptCoreLifecycleRpc',
     'beginSupportOpsSuspensionRpc',
     'readSupportOpsSuspensionReceiptRpc',
     'acknowledgeSupportOpsSuspensionReceiptRpc',
@@ -699,6 +701,57 @@ export class SessionRevocationStore extends DurableObject<Env> {
         revokeSessions,
         this.#validateTimestamp(nowMs, 'session_list')
       );
+    });
+  }
+
+  /**
+   * Makes this state follow the Core account's lifecycle (`lifecycle` at `coreVersionMs`, taken by
+   * `operationId`), the one rule of `account-lifecycle/adopt.ts`. Settled already: unchanged.
+   * Otherwise the lifecycle is set at a version past both, and a denying lifecycle moves the
+   * revocation epoch over every session issued so far. Returns the sessions it ended (unexpired).
+   */
+  async adoptCoreLifecycleRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    lifecycle: AccountAuthenticationLifecycle,
+    coreVersionMs: number,
+    operationId: string | null,
+    nowMs: number
+  ): Promise<{
+    state: AccountAuthenticationSnapshot;
+    endedSessions: UserSessionIndexEntry[];
+    changed: boolean;
+  }> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      const identity = this.#validateIdentity(tenantId, userId, accountId);
+      const validatedLifecycle = this.#validateLifecycle(lifecycle);
+      const version = this.#validateTimestamp(coreVersionMs, 'account_auth_state');
+      const now = this.#validateTimestamp(nowMs, 'session_list');
+      if (operationId !== null && !SAFE_CREDENTIAL_ID.test(operationId)) {
+        throw new Error('account_authentication_operation_id_invalid');
+      }
+      return this.ctx.storage.transaction(async (storage) => {
+        await this.#ensureIdentity(storage, identity);
+        const state = this.#normalizeState(await storage.get<SessionRevocationState>(STATE_KEY));
+        const next = adoptCoreLifecycle(state, {
+          lifecycle: validatedLifecycle,
+          versionMs: version,
+          operationId,
+        });
+        if (next === null) return { state, endedSessions: [], changed: false };
+        await storage.put(STATE_KEY, next);
+        return {
+          state: next,
+          endedSessions: await this.#sessionsRevokedBetween(
+            storage,
+            state.revokedAfterMs,
+            next.revokedAfterMs,
+            now
+          ),
+          changed: true,
+        };
+      });
     });
   }
 

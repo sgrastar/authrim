@@ -56,6 +56,11 @@ export interface AdminOperationAuditInput {
     /** Metadata for the user's history; the admin record's metadata when omitted. */
     metadata?: Record<string, unknown>;
   };
+  /**
+   * The admin record was already committed with the change (an account lifecycle change records
+   * its intent and outcome itself): only the end user's history entry is written here.
+   */
+  adminRecordCoCommitted?: true;
 }
 
 type AdminContext = Context<{ Bindings: Env }>;
@@ -146,30 +151,31 @@ export async function recordAdminOperationAudit(
   // One outcome for both records, whatever each one's action is called.
   const result = input.result ?? inferResult(input.action, metadata);
   const failsClosed = await isTenantAuditActionFailClosed(env, tenantId, input.action);
-  let recordId: string | null;
-  try {
-    const row = await buildAdminAuditRow(
-      c,
-      {
-        action: input.action,
-        resourceType: input.resourceType,
-        resourceId: input.resourceId,
-        result,
-        severity: ADMIN_SEVERITY[input.severity ?? 'info'],
-        metadata,
-        before: input.before,
-        after: input.after,
-      },
-      { tenantId }
-    );
-    recordId = await writeAdminAuditRowOrThrow(env, row);
-  } catch (error) {
-    log.error('Admin operation not recorded', { action: input.action }, error as Error);
-    if (failsClosed) {
-      throw new AuditLogDeliveryError('admin_audit_write_failed', input.action, tenantId);
+  let recordId: string | null = null;
+  if (!input.adminRecordCoCommitted)
+    try {
+      const row = await buildAdminAuditRow(
+        c,
+        {
+          action: input.action,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          result,
+          severity: ADMIN_SEVERITY[input.severity ?? 'info'],
+          metadata,
+          before: input.before,
+          after: input.after,
+        },
+        { tenantId }
+      );
+      recordId = await writeAdminAuditRowOrThrow(env, row);
+    } catch (error) {
+      log.error('Admin operation not recorded', { action: input.action }, error as Error);
+      if (failsClosed) {
+        throw new AuditLogDeliveryError('admin_audit_write_failed', input.action, tenantId);
+      }
+      recordId = null;
     }
-    recordId = null;
-  }
 
   if (input.endUser) {
     const action = input.endUser.action ?? input.action;

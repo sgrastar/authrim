@@ -268,6 +268,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     validateCustomClaimWrite: mockValidateCustomClaimWrite,
     persistCustomClaimWrite: mockPersistCustomClaimWrite,
     syncUserLifecycleState: mockSyncUserLifecycleState,
+    accountLifecycleAuditFromEnv: vi.fn(() => ({ store: {}, action: 'user.lifecycle_changed' })),
+    systemLifecycleAuditActor: vi.fn(() => ({})),
     createAuditLog: mockCreateAuditLog,
     resolveAccountDataContextByIdentifier: mockResolveAccountDataContextByIdentifier,
     resolveTenantMetadataContext: mockResolveTenantMetadataContext,

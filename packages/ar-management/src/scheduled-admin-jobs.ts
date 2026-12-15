@@ -1,3 +1,9 @@
+import {
+  accountLifecycleAuditStore,
+  ensureDatabaseAdapter,
+  resolveAccountCoreForLifecycleGate,
+  sweepAccountLifecycleIntents,
+} from '@authrim/ar-lib-core';
 import { processPendingSupportOpsExecuteJobs } from './support-ops-execute-job';
 import type { Env } from '@authrim/ar-lib-core';
 import { processPendingIdentityMappingHistory } from './identity-mapping-history-maintenance';
@@ -57,6 +63,38 @@ export async function processInteractiveAdminJobQueues(
     await processPendingDataExportRequests(env, log);
   } catch (jobsError) {
     log.error('Data export job processing failed', {}, jobsError as Error);
+  }
+
+  try {
+    // Account lifecycle intents left without an outcome, each settled in its account's own Core,
+    // one page per run from the position the last run saved (so unsettleable ones never block).
+    const cursorKey = 'account-lifecycle:intent-sweep-cursor';
+    const after = (await env.AUTHRIM_CONFIG?.get(cursorKey).catch(() => null)) ?? null;
+    const swept = await sweepAccountLifecycleIntents({
+      store: accountLifecycleAuditStore(env),
+      after,
+      resolveCore: async (tenantId, userId) => {
+        const core = await resolveAccountCoreForLifecycleGate(env, {
+          tenantId,
+          accountId: `account:${userId}`,
+        });
+        return core === 'not_found'
+          ? null
+          : ensureDatabaseAdapter(core, 'account-lifecycle-intent-sweep');
+      },
+    });
+    if (swept.next !== after) {
+      await (swept.next === null
+        ? env.AUTHRIM_CONFIG?.delete(cursorKey)
+        : env.AUTHRIM_CONFIG?.put(cursorKey, swept.next));
+    }
+    if (swept.settled > 0 || swept.failed > 0)
+      log.info('Account lifecycle intents swept', {
+        settled: swept.settled,
+        failed: swept.failed,
+      });
+  } catch (jobsError) {
+    log.error('Account lifecycle intent sweep failed', {}, jobsError as Error);
   }
 
   const supportOpsBudget = { remaining: 600 };

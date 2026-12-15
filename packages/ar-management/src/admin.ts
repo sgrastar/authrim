@@ -18,7 +18,11 @@ import { logQueryErrorResponse } from './log-archive-query';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Context } from 'hono';
 import type { Env, Session } from '@authrim/ar-lib-core';
-import { getCanonicalAccountStatus, transitionAccountLifecycle } from './account-status';
+import { getCanonicalAccountStatus } from './account-status';
+import {
+  lifecycleErrorResponse,
+  transitionAccountLifecycleAudited,
+} from './account-status-audited';
 import { adminAccountCoreAdapter } from './admin-account-storage';
 import { withdrawOAuthClientConsent } from './oauth-client-consent-withdrawal';
 import {
@@ -401,6 +405,9 @@ const LOCK_REASON_CODES = new Set([
  * - Audit log entry created
  */
 export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
+  // The request time, taken when received (before any wait) and kept across retries: request
+  // order is judged on it, never on the version Core runs the change at.
+  const requestedAtMs = Date.now();
   const log = getLogger(c).module('ADMIN-USER');
   const tenantId = getTenantIdFromContext(c);
   const userId = c.req.param('id')!;
@@ -450,17 +457,20 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const previousStatus = user.status ?? 'active';
-    const lifecycleVersionMs = Date.now();
+    const lifecycleVersionMs = requestedAtMs;
     const nowTs = Math.floor(lifecycleVersionMs / 1000);
-    const expiresAt = body.duration_hours ? nowTs + body.duration_hours * 3600 : null;
+    // Whole seconds, rounded up (a fractional duration never stores a fractional deadline, and the
+    // suspension is never shorter than asked). The response reports this same stored value.
+    const expiresAt = body.duration_hours ? nowTs + Math.ceil(body.duration_hours * 3600) : null;
 
     const lifecycleOperationId = crypto.randomUUID();
     // Sessions this transition ended: their relying parties are told after the response, also
     // when a later step fails or the account turns out superseded.
     const ended: EndedSession[] = [];
-    let lifecycle: Awaited<ReturnType<typeof transitionAccountLifecycle>>;
+    let lifecycle: Awaited<ReturnType<typeof transitionAccountLifecycleAudited>>;
     try {
-      lifecycle = await transitionAccountLifecycle(c.env, accountAdapter, {
+      lifecycle = await transitionAccountLifecycleAudited(c, 'user.suspended', accountAdapter, {
+        intentMetadata: { reason_code: body.reason_code, previous_status: previousStatus },
         tenantId,
         userId,
         lifecycle: 'suspended',
@@ -503,8 +513,10 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
     const revokedTokens = body.revoke_tokens !== false ? -1 : 0; // -1 indicates implicit revocation via status
     const revokedSessions = body.revoke_sessions !== false ? -1 : 0;
 
-    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    // The admin record (intent and outcome, reason_code only) committed with the change; here
+    // the user's history only (reason_code only, not reason_detail).
     await recordAdminOperationAudit(c, {
+      adminRecordCoCommitted: true,
       action: 'user.suspended',
       resourceType: 'user',
       resourceId: userId,
@@ -571,6 +583,8 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
       },
     });
   } catch (error) {
+    const refused = lifecycleErrorResponse(c, error);
+    if (refused) return refused;
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
     logSanitizedError('Admin suspend user error', error);
@@ -594,6 +608,9 @@ export async function adminUserSuspendHandler(c: Context<{ Bindings: Env }>) {
  * - Lock is more severe: blocks new logins and API access
  */
 export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
+  // The request time, taken when received (before any wait) and kept across retries: request
+  // order is judged on it, never on the version Core runs the change at.
+  const requestedAtMs = Date.now();
   const log = getLogger(c).module('ADMIN-USER');
   const tenantId = getTenantIdFromContext(c);
   const userId = c.req.param('id')!;
@@ -632,7 +649,8 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
           variables: { field: 'unlock_at', reason: 'Must be valid ISO 8601 datetime' },
         });
       }
-      unlockAtTs = Math.floor(unlockDate.getTime() / 1000);
+      // Whole seconds, rounded up: the lock never ends before the time asked.
+      unlockAtTs = Math.ceil(unlockDate.getTime() / 1000);
     }
 
     const accountAdapter = await adminAccountCoreAdapter(c, tenantId, userId);
@@ -645,16 +663,17 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const previousStatus = user.status ?? 'active';
-    const lifecycleVersionMs = Date.now();
+    const lifecycleVersionMs = requestedAtMs;
     const nowTs = Math.floor(lifecycleVersionMs / 1000);
 
     const lifecycleOperationId = crypto.randomUUID();
     // Sessions this transition ended: their relying parties are told after the response, also
     // when a later step fails or the account turns out superseded.
     const ended: EndedSession[] = [];
-    let lifecycle: Awaited<ReturnType<typeof transitionAccountLifecycle>>;
+    let lifecycle: Awaited<ReturnType<typeof transitionAccountLifecycleAudited>>;
     try {
-      lifecycle = await transitionAccountLifecycle(c.env, accountAdapter, {
+      lifecycle = await transitionAccountLifecycleAudited(c, 'user.locked', accountAdapter, {
+        intentMetadata: { reason_code: body.reason_code, previous_status: previousStatus },
         tenantId,
         userId,
         lifecycle: 'locked',
@@ -695,8 +714,10 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
     const revokedTokens = body.revoke_tokens !== false ? -1 : 0; // -1 indicates implicit revocation via status
     const revokedSessions = body.revoke_sessions !== false ? -1 : 0;
 
-    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    // The admin record (intent and outcome, reason_code only) committed with the change; here
+    // the user's history only (reason_code only, not reason_detail).
     await recordAdminOperationAudit(c, {
+      adminRecordCoCommitted: true,
       action: 'user.locked',
       resourceType: 'user',
       resourceId: userId,
@@ -763,6 +784,8 @@ export async function adminUserLockHandler(c: Context<{ Bindings: Env }>) {
       },
     });
   } catch (error) {
+    const refused = lifecycleErrorResponse(c, error);
+    if (refused) return refused;
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
     logSanitizedError('Admin lock user error', error);
@@ -802,6 +825,9 @@ const ACTIVATE_REASON_CODES = new Set([
  * - Audit log entry created
  */
 export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
+  // The request time, taken when received (before any wait) and kept across retries: request
+  // order is judged on it, never on the version Core runs the change at.
+  const requestedAtMs = Date.now();
   const log = getLogger(c).module('ADMIN-USER');
   const tenantId = getTenantIdFromContext(c);
   const userId = c.req.param('id')!;
@@ -852,22 +878,8 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
         400
       );
     }
-    // Already active, unless its authentication state still holds a restriction (one that
-    // crossed an activation): activating again settles both.
-    if (
-      user.status === 'active' &&
-      user.lifecycle_state === 'active' &&
-      (authenticationLifecycle === null || authenticationLifecycle === 'active')
-    ) {
-      return c.json(
-        {
-          error: 'invalid_request',
-          error_description: 'User is already active',
-        },
-        400
-      );
-    }
-
+    // Already active: the service settles the authentication state from Core and answers
+    // success (a repeated activation converges; a retry repairs a follower left behind).
     // Check if user is deleted (cannot activate deleted users)
     if (user.status === 'deleted') {
       return c.json(
@@ -880,25 +892,44 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const previousStatus = user.status;
-    const lifecycleVersionMs = Date.now();
+    const lifecycleVersionMs = requestedAtMs;
     const lifecycleOperationId = crypto.randomUUID();
     const nowTs = Math.floor(lifecycleVersionMs / 1000);
 
-    const lifecycle = await transitionAccountLifecycle(c.env, accountAdapter, {
-      tenantId,
-      userId,
-      lifecycle: 'active',
-      status: 'active',
-      metadataPatch: {
-        suspended_at: null,
-        suspended_until: null,
-        locked_at: null,
-        locked_until: null,
-      },
-      versionMs: lifecycleVersionMs,
-      operationId: lifecycleOperationId,
-      revokeSessions: false,
-    });
+    // Sessions ended on the way (settling a denial Core held before this resume): their relying
+    // parties are told after the response, also when a later step fails.
+    const ended: EndedSession[] = [];
+    let lifecycle: Awaited<ReturnType<typeof transitionAccountLifecycleAudited>>;
+    try {
+      lifecycle = await transitionAccountLifecycleAudited(c, 'user.activated', accountAdapter, {
+        intentMetadata: { reason_code: body.reason_code, previous_status: previousStatus },
+        tenantId,
+        userId,
+        lifecycle: 'active',
+        status: 'active',
+        metadataPatch: {
+          suspended_at: null,
+          suspended_until: null,
+          locked_at: null,
+          locked_until: null,
+        },
+        versionMs: lifecycleVersionMs,
+        operationId: lifecycleOperationId,
+        revokeSessions: false,
+        onSessionsEnded: (sessionIds) => ended.push(...endedSessionsOf(userId, sessionIds)),
+      });
+    } finally {
+      await startAdminSessionEndLogout(c, {
+        tenantId,
+        sessions: ended,
+        trigger: {
+          action: 'user.activate',
+          operationId: lifecycleOperationId,
+          actorId: adminActorIdFromContext(c),
+        },
+        log,
+      });
+    }
     if (lifecycle === 'superseded') {
       // Another status change of a newer (or the same) version got there first.
       return c.json(
@@ -910,8 +941,10 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // Audit: the admin record, and the user's history (reason_code only, not reason_detail).
+    // The admin record (intent and outcome, reason_code only) committed with the change; here
+    // the user's history only (reason_code only, not reason_detail).
     await recordAdminOperationAudit(c, {
+      adminRecordCoCommitted: true,
       action: 'user.activated',
       resourceType: 'user',
       resourceId: userId,
@@ -968,6 +1001,8 @@ export async function adminUserActivateHandler(c: Context<{ Bindings: Env }>) {
       reason_code: body.reason_code,
     });
   } catch (error) {
+    const refused = lifecycleErrorResponse(c, error);
+    if (refused) return refused;
     const incomplete = logQueryErrorResponse(c, error);
     if (incomplete) return incomplete;
     logSanitizedError('Admin activate user error', error);

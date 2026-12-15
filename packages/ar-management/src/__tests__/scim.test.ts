@@ -13,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { fakeAdoptCoreLifecycleRpc } from './helpers/fake-adopt-lifecycle';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import scimApp from '../scim';
@@ -49,6 +50,9 @@ const sessionEndLogout = vi.hoisted(() => ({
   audited: [] as unknown[],
 }));
 
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('../session-end-logout', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../session-end-logout')>();
   return {
@@ -1227,6 +1231,12 @@ describe('SCIM 2.0 Endpoints', () => {
               return { lifecycle, lifecycleVersionMs };
             }
           ),
+          // The authentication state following Core (the shared adopt rule).
+          adoptCoreLifecycleRpc: vi.fn(
+            fakeAdoptCoreLifecycleRpc(sessionRevocationStates, () =>
+              endedSessionsOnTransition.splice(0)
+            )
+          ),
           // A transition that ends sessions returns those it ended (none were registered here).
           setAccountLifecycleEndingSessionsRpc: vi.fn(
             async (_tenant, _user, account, lifecycle, lifecycleVersionMs) => {
@@ -2240,10 +2250,12 @@ describe('SCIM 2.0 Endpoints', () => {
       expect(body.schemas).toContain('urn:ietf:params:scim:schemas:core:2.0:User');
       expect(body.id).toBe('user-001');
       const namespace = mockEnv.SESSION_REVOCATION_STORE as any;
-      expect(namespace.get).toHaveBeenCalledOnce();
-      expect(
-        namespace.get.mock.results[0].value.setAccountLifecycleEndingSessionsRpc.mock.calls[0][3]
-      ).toBe('inactive');
+      // After Core deactivated the account, the authentication state followed it.
+      const adopted = namespace.get.mock.results.flatMap(
+        (result: { value: { adoptCoreLifecycleRpc: { mock: { calls: unknown[][] } } } }) =>
+          result.value.adoptCoreLifecycleRpc.mock.calls.map((call) => call[3])
+      );
+      expect(adopted).toContain('inactive');
     });
 
     it('reactivates an inactive user', async () => {

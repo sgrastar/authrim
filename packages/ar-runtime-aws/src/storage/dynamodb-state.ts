@@ -1,6 +1,7 @@
 /** Regional DynamoDB implementations of the existing AWS authentication state ports. */
 import { createHash, randomUUID } from 'node:crypto';
 import { trackReplicationStorageOperation } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
+import { adoptCoreLifecycle } from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
 import {
   GetItemCommand,
   PutItemCommand,
@@ -385,6 +386,78 @@ export class DynamoAccountAuthStateStore implements AccountAuthStateStore {
     if (!result) throw new Error('account_auth_state_uninitialized');
     return snapshot(result);
   }
+  /**
+   * The state adopts Core's lifecycle (account-lifecycle/adopt.ts): read, decide, then one write
+   * conditional on the item read (its revision, or its absence). A lost race reads again.
+   */
+  async adoptCoreLifecycleRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    lifecycle: AccountAuthenticationLifecycle,
+    coreVersionMs: number,
+    operationId: string | null,
+    nowMs: number
+  ): Promise<{
+    state: AccountAuthenticationSnapshot;
+    endedSessions: never[];
+    changed: boolean;
+  }> {
+    accountIdentity(tenantId, userId, accountId);
+    if (!LIFECYCLES.has(lifecycle)) throw new Error('account_authentication_lifecycle_invalid');
+    integer(coreVersionMs, 'account auth state timestamp');
+    integer(nowMs, 'state clock');
+    if (operationId !== null && !/^[a-zA-Z0-9_.:-]{1,256}$/u.test(operationId))
+      throw new Error('account_authentication_operation_id_invalid');
+    const key = this.table.accountKey(tenantId, userId);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const item = await this.table.get(key);
+      const current = snapshot(item);
+      const next = adoptCoreLifecycle(current, {
+        lifecycle,
+        versionMs: coreVersionMs,
+        operationId,
+      });
+      if (next === null) return { state: current, endedSessions: [], changed: false };
+      // Every session issued until now (this store keeps no last issue time): one issued after
+      // Core's version, before this denial landed, never comes back on a resume.
+      if (next.lifecycle !== 'active')
+        next.revokedAfterMs = Math.max(next.revokedAfterMs ?? 0, nowMs);
+      const written: Item = { ...(item ?? {}), ...key };
+      written.lifecycle = S(next.lifecycle as string);
+      written.lifecycleVersionMs = N(next.lifecycleVersionMs as number);
+      if (next.lifecycleOperationId === null) delete written.lifecycleOperationId;
+      else written.lifecycleOperationId = S(next.lifecycleOperationId);
+      if (next.revokedAfterMs === null) delete written.revokedAfterMs;
+      else written.revokedAfterMs = N(next.revokedAfterMs);
+      written.revision = S(randomUUID());
+      const revision = (item?.revision as { S?: string } | undefined)?.S;
+      try {
+        await this.table.client.send(
+          new PutItemCommand({
+            TableName: this.table.tableName,
+            Item: written,
+            ConditionExpression: !item
+              ? 'attribute_not_exists(pk)'
+              : revision
+                ? 'revision = :old'
+                : 'attribute_not_exists(revision) AND lifecycleVersionMs = :version',
+            ...(item
+              ? {
+                  ExpressionAttributeValues: revision
+                    ? { ':old': S(revision) }
+                    : { ':version': N(current.lifecycleVersionMs ?? 0) },
+                }
+              : {}),
+          })
+        );
+        return { state: next, endedSessions: [], changed: true };
+      } catch (error) {
+        if (!conditional(error)) throw error;
+      }
+    }
+    throw new Error('account_auth_state_contended');
+  }
   async advancePasskeyCounterRpc(
     tenantId: string,
     userId: string,
@@ -476,13 +549,21 @@ export class DynamoTransientStateStore implements TransientStateStore {
           new TransactWriteItemsCommand({
             TransactItems: [
               {
-                ConditionCheck: {
+                // The account records the highest bound it issued, on the revision it read (an
+                // adopt writing meanwhile conflicts, and this retries): a denial's epoch then
+                // covers every session issued before it.
+                Update: {
                   TableName: this.table.tableName,
                   Key: accountKey,
+                  UpdateExpression: 'SET lastLoginAtMs = :issued, revision = :next',
                   ConditionExpression: 'lifecycle = :active AND revision = :revision',
                   ExpressionAttributeValues: {
                     ':active': S('active'),
                     ':revision': S(text(account, 'revision')),
+                    ':next': S(randomUUID()),
+                    ':issued': N(
+                      Math.max(snapshot(account).lastLoginAtMs ?? 0, revocationBoundAtMs)
+                    ),
                   },
                 },
               },

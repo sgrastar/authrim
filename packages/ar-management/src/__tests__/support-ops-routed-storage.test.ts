@@ -528,13 +528,26 @@ describe('Support Ops under routed account storage', () => {
     const executed = await finishExecution(await post('/actions/action-1/execute', {}));
 
     expect(executed.status).toBe(200);
-    expect(await logging.rows('admin.admin_audit_log')).toEqual([
+    const auditRows = (await logging.rows('admin.admin_audit_log')) as Array<{
+      action: string;
+      result: string;
+      resource_id: string;
+    }>;
+    expect(auditRows.filter((row) => !row.action.startsWith('user.'))).toEqual([
       expect.objectContaining({
         action: 'support_ops.action.execute',
         result: 'success',
         resource_id: 'action-1',
       }),
     ]);
+    // Each suspension co-committed its lifecycle audit: an intent and a success outcome.
+    const lifecycleRows = auditRows.filter((row) => row.action.startsWith('user.'));
+    expect(lifecycleRows.filter((row) => row.action === 'user.suspended.requested')).toHaveLength(
+      20
+    );
+    expect(
+      lifecycleRows.filter((row) => row.action === 'user.suspended' && row.result === 'success')
+    ).toHaveLength(20);
     expect(
       logging.adminDb
         .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'audit'")
@@ -544,7 +557,7 @@ describe('Support Ops under routed account storage', () => {
       logging.adminDb
         .prepare("SELECT count(*) n FROM admin_audit_log WHERE event_kind = 'receipt'")
         .get()?.n
-    ).toBe(1);
+    ).toBe(41);
     expect(executed.body).toMatchObject({
       status: 'completed',
       succeeded_count: 20,

@@ -17,7 +17,10 @@ export type AuthChallengeStoreRpc = Pick<
 /** The per-account authentication state needed to verify a passkey assertion. */
 export type AuthSessionRevocationRpc = Pick<
   SessionRevocationStore,
-  'getAccountStateRpc' | 'initializeAccountStateRpc' | 'advancePasskeyCounterRpc'
+  | 'getAccountStateRpc'
+  | 'initializeAccountStateRpc'
+  | 'advancePasskeyCounterRpc'
+  | 'adoptCoreLifecycleRpc'
 >;
 
 /** The session operations needed to complete and use a managed browser sign-in. */

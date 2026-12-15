@@ -282,6 +282,7 @@ const SURFACES: Partial<Record<SamlDrWriterComponent, readonly string[]>> = {
     'guarded:do:KeyManager.updateConfig',
     'guarded:do:KeyManager.updateConfigRpc',
     'guarded:do:SessionRevocationStore.acknowledgeSupportOpsSuspensionReceiptRpc',
+    'guarded:do:SessionRevocationStore.adoptCoreLifecycleRpc',
     'guarded:do:SessionRevocationStore.advancePasskeyCounterRpc',
     'guarded:do:SessionRevocationStore.assertAccountActiveRpc',
     'guarded:do:SessionRevocationStore.beginSupportOpsSuspensionRpc',

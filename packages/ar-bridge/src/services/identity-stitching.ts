@@ -24,6 +24,8 @@ import {
   validateCustomClaimWrite,
   persistCustomClaimWrite,
   syncUserLifecycleState,
+  accountLifecycleAuditFromEnv,
+  systemLifecycleAuditActor,
   type ValidatedCustomClaimWriteResult,
   resolveCustomClaimRuntimeSourcesFromEnv,
   resolveTenantUserStoreSourcesFromEnv,
@@ -1270,6 +1272,11 @@ async function applyTenantD1JITPlan(
     tenantId: input.tenantId,
     userId: input.userId,
     accountAuthenticationEnv: env,
+    lifecycleAudit: accountLifecycleAuditFromEnv(
+      env,
+      'user.lifecycle_changed',
+      systemLifecycleAuditActor('external-idp-jit')
+    ),
   });
   await activatePendingLinkedIdentity(env, pending, account.piiDb);
   return {

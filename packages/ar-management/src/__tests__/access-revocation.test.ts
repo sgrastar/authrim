@@ -1,3 +1,4 @@
+import { testLifecycleAudit } from './helpers/test-lifecycle-audit';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -38,6 +39,7 @@ function context(
       tenantId: 'tenant-a',
       adapter: adapter as never,
       audit,
+      lifecycleAudit: async () => testLifecycleAudit('user.suspended'),
       log: log as never,
       onCacheFailure: options.onCacheFailure ?? 'throw',
     } satisfies RevocationContext,
@@ -176,6 +178,8 @@ describe('access revocation', () => {
       versionMs: 1_800_000_000_000,
       operationId: 'access-review:rev-1:item-1',
       revokeSessions: true,
+      // eslint-disable-next-line @typescript-eslint/no-unsafe-assignment -- an asymmetric matcher
+      audit: expect.objectContaining({ action: 'user.suspended' }),
     });
     expect(ctx.audit).toHaveBeenCalledWith(
       'user.suspend',

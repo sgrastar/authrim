@@ -128,15 +128,23 @@ describe('DynamoTransientStateStore sessions', () => {
       data: { a: 1 },
     });
     const [tx] = inputs(send, 'TransactWriteItems');
+    // The account records the issued bound on the revision it read (a concurrent adopt
+    // conflicts), so a later denial's epoch covers this session.
     expect(tx.TransactItems[0]).toEqual({
-      ConditionCheck: {
+      Update: {
         TableName: 'test-state',
         Key: {
           pk: { S: `generation-one#T#${hash(T)}#ACCOUNT#${hash('user-1')}` },
           sk: { S: 'STATE' },
         },
+        UpdateExpression: 'SET lastLoginAtMs = :issued, revision = :next',
         ConditionExpression: 'lifecycle = :active AND revision = :revision',
-        ExpressionAttributeValues: { ':active': { S: 'active' }, ':revision': { S: 'rev-1' } },
+        ExpressionAttributeValues: {
+          ':active': { S: 'active' },
+          ':revision': { S: 'rev-1' },
+          ':next': { S: expect.any(String) },
+          ':issued': { N: '4001' },
+        },
       },
     });
     expect(tx.TransactItems[1]).toEqual({

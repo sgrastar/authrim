@@ -9,6 +9,12 @@ import type {
 } from '@authrim/ar-lib-core/durable-objects/ChallengeStore';
 import type { Session } from '@authrim/ar-lib-core/durable-objects/SessionStore';
 import type { RegionKey } from '@authrim/ar-lib-core/utils/region-sharding';
+import type { DatabaseSource } from '@authrim/ar-lib-core';
+import {
+  admitByAccountLifecycle,
+  createCoreAccountLifecycleGateReader,
+  type AccountLifecycleGateReader,
+} from '@authrim/ar-lib-core/services/account-lifecycle/gate-reader';
 import type {
   AccountAuthStateStore,
   AuthorizationCodeStore,
@@ -32,6 +38,15 @@ export interface CreateAuthRuntimePortsInput {
   rateLimit: RateLimitStore;
   /** One-time token jtis (DPoP, client assertions, Native SSO, logout tokens). */
   replayGuard: ReplayGuardStore;
+  /**
+   * The account's Core database for the session lifecycle gate (Core decides: a session is
+   * admitted only while the Core account, subject and publication are active). `null` only for a
+   * composition that serves no end-user accounts (the platform admin runtime); every session there
+   * is then judged by the authentication state alone.
+   */
+  lifecycleCore:
+    | ((tenantId: string, accountId: string) => Promise<DatabaseSource | 'not_found'>)
+    | null;
   /** Stored only in the opaque session ID; The state store does not shard by this label. */
   sessionRegion?: RegionKey;
 }
@@ -109,19 +124,32 @@ function sessionRecord(row: TransientSession): Session {
 
 async function requireActiveSessionAccount(
   accountAuthentication: AccountAuthStateStore,
+  gate: AccountLifecycleGateReader | null,
   row: TransientSession
 ): Promise<void> {
-  const state = await accountAuthentication.getAccountStateRpc(
-    row.tenantId,
-    row.userId,
-    `account:${row.userId}`
-  );
-  if (
-    state.lifecycle !== 'active' ||
-    (state.revokedAfterMs !== null && row.revocationBoundAtMs <= state.revokedAfterMs)
-  ) {
-    throw new Error('account_authentication_not_allowed');
+  const authDenies = async () => {
+    const state = await accountAuthentication.getAccountStateRpc(
+      row.tenantId,
+      row.userId,
+      `account:${row.userId}`
+    );
+    return (
+      state.lifecycle !== 'active' ||
+      (state.revokedAfterMs !== null && row.revocationBoundAtMs <= state.revokedAfterMs)
+    );
+  };
+  if (gate === null) {
+    if (await authDenies()) throw new Error('account_authentication_not_allowed');
+    return;
   }
+  // Throws account_lifecycle_unavailable when Core cannot be read (the session is kept).
+  const verdict = await admitByAccountLifecycle({
+    gate,
+    tenantId: row.tenantId,
+    userId: row.userId,
+    authDenies,
+  });
+  if (verdict !== 'allow') throw new Error('account_authentication_not_allowed');
 }
 
 /**
@@ -130,6 +158,14 @@ async function requireActiveSessionAccount(
  */
 export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): AuthRuntimePorts {
   const sessionRegion = input.sessionRegion ?? 'apac';
+  if (input.lifecycleCore === undefined) throw new Error('auth_runtime_lifecycle_gate_required');
+  const lifecycleCore = input.lifecycleCore;
+  const gate: AccountLifecycleGateReader | null =
+    lifecycleCore === null
+      ? null
+      : // Decision only: the gate never settles the authentication state (the lifecycle service
+        // does, and reports the sessions it ends).
+        createCoreAccountLifecycleGateReader({ resolveCore: lifecycleCore });
   if (!REGION_KEYS.has(sessionRegion)) throw new Error('auth_runtime_session_region_invalid');
 
   return {
@@ -227,6 +263,28 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               sourceVersionMs
             );
           },
+          async adoptCoreLifecycleRpc(
+            requestTenantId,
+            requestUserId,
+            accountId,
+            lifecycle,
+            coreVersionMs,
+            operationId,
+            nowMs
+          ) {
+            assertAccountIdentity(tenantId, userId, requestTenantId, requestUserId, accountId);
+            const result = await input.accountAuthentication.adoptCoreLifecycleRpc(
+              tenantId,
+              userId,
+              accountId,
+              lifecycle,
+              coreVersionMs,
+              operationId,
+              nowMs
+            );
+            // AWS sessions are refused by the epoch at use; no index lists them here.
+            return { ...result, endedSessions: [] };
+          },
           async advancePasskeyCounterRpc(
             requestTenantId,
             requestUserId,
@@ -277,6 +335,22 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
             if (before.lifecycle !== 'active') {
               throw new Error('account_authentication_not_allowed');
             }
+            if (gate) {
+              const verdict = await admitByAccountLifecycle({
+                gate,
+                tenantId,
+                userId,
+                authDenies: async () =>
+                  (
+                    await input.accountAuthentication.getAccountStateRpc(
+                      tenantId,
+                      userId,
+                      `account:${userId}`
+                    )
+                  ).lifecycle !== 'active',
+              });
+              if (verdict !== 'allow') throw new Error('account_authentication_not_allowed');
+            }
             const row = await input.state.createSession({
               tenantId,
               sessionId,
@@ -285,7 +359,7 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               ...(data ? { data } : {}),
             });
             try {
-              await requireActiveSessionAccount(input.accountAuthentication, row);
+              await requireActiveSessionAccount(input.accountAuthentication, gate, row);
             } catch (error) {
               await input.state.deleteSession({ tenantId, sessionId });
               throw error;
@@ -299,7 +373,7 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
             const row = await input.state.getSession({ tenantId, sessionId });
             if (!row) return null;
             try {
-              await requireActiveSessionAccount(input.accountAuthentication, row);
+              await requireActiveSessionAccount(input.accountAuthentication, gate, row);
             } catch (error) {
               if (
                 error instanceof Error &&

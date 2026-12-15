@@ -11,6 +11,7 @@
  * All endpoints require admin authentication via adminAuthMiddleware()
  */
 
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { Context } from 'hono';
 import type { Env, AdminAuthContext, DatabaseSource } from '@authrim/ar-lib-core';
@@ -1684,6 +1685,10 @@ export async function adminCustomClaimRequiredViolationsDetectHandler(c: AdminCo
       });
     }
 
+    // Every lifecycle change below co-commits its audit (fails closed without DB_ADMIN).
+    const lifecycleAudit = await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed', {
+      source: 'required_custom_claims',
+    });
     const statusResults = await mapWithConcurrency(userRows, 4, async (row) => {
       const accountSources = await resolveCustomClaimRuntimeSourcesFromEnv(c.env, tenantId, {
         accountId: `account:${row.id}`,
@@ -1697,6 +1702,7 @@ export async function adminCustomClaimRequiredViolationsDetectHandler(c: AdminCo
         tenantId,
         userIds: [row.id],
         syncLifecycleState: true,
+        lifecycleAudit,
       });
     });
     const violationStatuses = {

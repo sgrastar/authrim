@@ -1,3 +1,4 @@
+import { fakeAdoptCoreLifecycleRpc } from './helpers/fake-adopt-lifecycle';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 import { resolve } from 'node:path';
@@ -18,6 +19,9 @@ const mocks = vi.hoisted(() => ({
   audit: vi.fn(),
 }));
 
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
@@ -180,7 +184,16 @@ describe('admin jobs created through the admin API', () => {
     insertAccount(core, USER_B, 1_767_400_000);
     admin = openAdminDatabase();
     mocks.core = ensureDatabaseAdapter(d1OverSqlite(core), 'test-core');
-    env = { DB: d1OverSqlite(inventory), DB_ADMIN: d1OverSqlite(admin) } as unknown as Env;
+    const authStates = new Map<string, { lifecycle: string; lifecycleVersionMs: number | null }>();
+    env = {
+      DB: d1OverSqlite(inventory),
+      DB_ADMIN: d1OverSqlite(admin),
+      // The accounts' authentication state, following Core (a bulk suspension adopts it).
+      SESSION_REVOCATION_STORE: {
+        idFromName: (name: string) => name,
+        get: () => ({ adoptCoreLifecycleRpc: fakeAdoptCoreLifecycleRpc(authStates) }),
+      },
+    } as unknown as Env;
     app = createApp();
   });
 

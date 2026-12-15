@@ -135,6 +135,26 @@ describe('session status OIDC assurance metadata', () => {
     });
   }, 15_000);
 
+  it('answers 503 when Core cannot say whether the account may keep its session', async () => {
+    mocks.sessionStore.getSessionRpc.mockRejectedValue(new Error('account_lifecycle_unavailable'));
+    const { sessionStatusHandler } = await import('../session-management');
+
+    const response = await sessionStatusHandler(createContext() as never);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: 'temporarily_unavailable' });
+  });
+
+  it('answers 503 to a session refresh when Core cannot be read', async () => {
+    mocks.sessionStore.getSessionRpc.mockRejectedValue(new Error('account_lifecycle_unavailable'));
+    const { refreshSessionHandler } = await import('../session-management');
+
+    const response = await refreshSessionHandler(createContext() as never);
+
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: 'temporarily_unavailable' });
+  });
+
   it('skips user profile lookup when the caller requests the basic session shape', async () => {
     mocks.sessionStore.getSessionRpc.mockResolvedValue({
       id: '0_session_123',

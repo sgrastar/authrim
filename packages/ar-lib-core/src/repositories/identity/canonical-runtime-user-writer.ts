@@ -50,6 +50,11 @@ export interface CanonicalRuntimeUserWriteInput {
   customAttributesJson?: string | null;
   /** A sign-up's account made before it is proven: marked with it (only when it is created). */
   registrationPending?: AccountRegistrationPendingMark;
+  /**
+   * An existing account's lifecycle is left as it is (`active` applies on creation only): the
+   * caller changes it through AccountLifecycleService, audited, after this write.
+   */
+  keepExistingLifecycle?: true;
 }
 
 export interface CanonicalRuntimeUserWriteResult {
@@ -212,9 +217,12 @@ export class CanonicalRuntimeUserWriter {
       throw new CanonicalAccountRemovedError();
     }
 
-    const lifecycleState = toLifecycleState(input.active);
+    // keepExistingLifecycle: the lifecycle is not written at all (AccountLifecycleService owns it).
+    const lifecycleState = input.keepExistingLifecycle
+      ? account.lifecycle_state
+      : toLifecycleState(input.active);
     const accountRuntimeUpdate: {
-      lifecycleState: IdentityLifecycleState;
+      lifecycleState?: IdentityLifecycleState;
       displayLabel?: string | null;
       metadata?: Record<string, unknown> | null;
       passwordHash?: string | null;
@@ -222,7 +230,7 @@ export class CanonicalRuntimeUserWriter {
       emailVerified?: boolean;
       phoneNumberVerified?: boolean;
     } = {
-      lifecycleState,
+      ...(input.keepExistingLifecycle ? {} : { lifecycleState }),
       displayLabel: null,
     };
     const accountMetadata = buildAccountMetadata(input);
@@ -254,7 +262,7 @@ export class CanonicalRuntimeUserWriter {
     let contactPointCount = 0;
     if (account.primary_subject_id) {
       await this.repository.updateSubjectRuntimeFields(account.primary_subject_id, {
-        lifecycleState,
+        ...(input.keepExistingLifecycle ? {} : { lifecycleState }),
         displayLabel: null,
       });
       profileAttributeCount = await this.syncProfileEntriesOnSubject(

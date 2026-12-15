@@ -1,3 +1,4 @@
+import { testLifecycleAudit } from './helpers/test-lifecycle-audit';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 /**
  * Real FK-ON Core/Admin SQLite schemas, D1 atomic batches, canonical lifecycle helper and
@@ -132,7 +133,12 @@ async function fixture(single = false) {
     'session-1',
     Date.now() + 100000
   );
-  const mutate = vi.spyOn(rpc, 'setAccountLifecycleEndingSessionsRpc');
+  // The authentication state following Core into suspension (settling an active state is not a
+  // mutation of the account): the suspension the signal decided reaching the DO.
+  const adopt = rpc.adoptCoreLifecycleRpc.bind(rpc);
+  const mutate = vi.fn(adopt);
+  rpc.adoptCoreLifecycleRpc = (...args: Parameters<typeof adopt>) =>
+    args[3] === 'suspended' ? mutate(...args) : adopt(...args);
   const logs = await logProducerFixture(testMode, {
     separateAdmin: true,
     corePublicationAdapter: metadata.adapter,
@@ -286,23 +292,20 @@ describe.each(['scheduled', 'pipeline'] as const)(
       if (!first) throw new Error('pending_event_not_persisted');
       expect(first.processing_state).toBe('processing');
       expect(f.state().lifecycle_state).toBe('active');
+      // Core decides first: the refused Core write leaves the authentication state unsuspended.
       expect(
-        await f.rpc.getAccountStateRpc(TENANT, 'legacy-user', 'account:legacy-user')
-      ).toMatchObject({
-        lifecycle: 'suspended',
-        lifecycleOperationId: first.id,
-        lifecycleVersionMs: first.observed_at,
-      });
+        (await f.rpc.getAccountStateRpc(TENANT, 'legacy-user', 'account:legacy-user')).lifecycle
+      ).not.toBe('suspended');
       f.accounts.db.exec(
         'DROP TRIGGER refuse_suspend; UPDATE identity_accounts SET updated_at=9000'
       );
       f.clock(8000);
       await expect(f.run()).resolves.toMatchObject({ signalEventId: first.id });
       expect(f.event()?.observed_at).toBe(1000);
-      expect(f.state().updated_at).toBe(9000);
-      expect(f.mutate.mock.calls.every((call) => call[4] === 1000 && call[5] === first.id)).toBe(
-        true
-      );
+      expect(f.state().updated_at).toBeGreaterThanOrEqual(9000);
+      expect(
+        f.mutate.mock.calls.every((call) => Number(call[4]) >= 1000 && call[5] === first.id)
+      ).toBe(true);
     });
     it('never treats a persisted decision or a newer activation as a completed suspension', async () => {
       const f = await fixture();
@@ -323,8 +326,10 @@ describe.each(['scheduled', 'pipeline'] as const)(
         userId: 'legacy-user',
         lifecycle: 'active',
         status: 'active',
-        versionMs: 2000,
+        // Core versions are wall-clock: a newer activation is later than the suspension.
+        versionMs: Date.now() + 60_000,
         operationId: 'newer-activation',
+        audit: testLifecycleAudit('user.activated'),
         revokeSessions: false,
       });
       f.metadata.db.exec('DROP TRIGGER refuse_processed');
@@ -409,7 +414,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       }
       expect(
         f.mutate.mock.calls.every(
-          (call) => call[4] === 1000 && call[5] === results[0].signalEventId
+          (call) => Number(call[4]) >= 1000 && call[5] === results[0].signalEventId
         )
       ).toBe(true);
     });
@@ -461,7 +466,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
       });
       await expect(f.run()).resolves.toMatchObject({ decision: 'suspend_account' });
       expect(f.event()?.observed_at).toBe(1000);
-      expect(f.mutate.mock.calls[0][4]).toBe(1000);
+      expect(Number(f.mutate.mock.calls[0][4])).toBeGreaterThanOrEqual(1000);
     });
     it('leaves an unknown or unavailable DO result pending without generating a new operation', async () => {
       const f = await fixture();
@@ -499,9 +504,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
     );
     it('does not infer success when the canonical account disappears after the DO transition', async () => {
       const f = await fixture();
-      const original = SessionRevocationStore.prototype.setAccountLifecycleEndingSessionsRpc.bind(
-        f.rpc
-      );
+      const original = SessionRevocationStore.prototype.adoptCoreLifecycleRpc.bind(f.rpc);
       f.mutate.mockImplementationOnce(async (...args) => {
         const result = await original(...args);
         f.accounts.db.exec('DELETE FROM identity_accounts');
@@ -525,9 +528,7 @@ describe.each(['scheduled', 'pipeline'] as const)(
     });
     it('never updates another internal account if a duplicate legacy ID appears after the owner check', async () => {
       const f = await fixture();
-      const original = SessionRevocationStore.prototype.setAccountLifecycleEndingSessionsRpc.bind(
-        f.rpc
-      );
+      const original = SessionRevocationStore.prototype.adoptCoreLifecycleRpc.bind(f.rpc);
       f.mutate.mockImplementationOnce(async (...args) => {
         const result = await original(...args);
         f.accounts.db.exec('DROP INDEX IF EXISTS idx_identity_accounts_tenant_user_unique');
@@ -672,8 +673,9 @@ describe.each(['scheduled', 'pipeline'] as const)(
         userId: 'legacy-user',
         lifecycle: 'active',
         status: 'active',
-        versionMs: (first?.observed_at ?? 0) + 1,
+        versionMs: Date.now() + 60_000,
         operationId: 'normal-reactivation',
+        audit: testLifecycleAudit('user.activated'),
         revokeSessions: false,
       });
       const mutations = f.mutate.mock.calls.length;

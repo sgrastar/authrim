@@ -33,6 +33,8 @@ import {
   validateCustomClaimWrite,
   persistCustomClaimWrite,
   syncUserLifecycleState,
+  accountLifecycleAuditFromEnv,
+  systemLifecycleAuditActor,
   resolveCustomClaimRuntimeSourcesFromEnv,
   resolveAccountDataContextByIdentifier,
   type AuthAccountProvisioningInput,
@@ -2361,6 +2363,11 @@ async function provisionSamlJitAccount(
     tenantId: input.tenantId,
     userId: account.legacyUserId,
     accountAuthenticationEnv: env,
+    lifecycleAudit: accountLifecycleAuditFromEnv(
+      env,
+      'user.lifecycle_changed',
+      systemLifecycleAuditActor('saml-jit')
+    ),
   });
   const linkedIdentityId = await createSAMLLinkedIdentity({
     adapter: ensureDatabaseAdapter(account.piiDb, 'saml-jit-linked-identity'),

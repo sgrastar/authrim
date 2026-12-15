@@ -63,6 +63,64 @@ describe('SessionRevocationStore', () => {
     store = new SessionRevocationStore(state as unknown as DurableObjectState, {} as Env);
   });
 
+  it('adopts Core lifecycle once, revoking the sessions a denial ends, and refuses leaving deletion', async () => {
+    await store.registerSessionRpc(
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      1_000,
+      'session-1',
+      9_000
+    );
+    const adopted = await store.adoptCoreLifecycleRpc(
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      'suspended',
+      1_500,
+      'op-core',
+      2_000
+    );
+    expect(adopted.changed).toBe(true);
+    expect(adopted.state).toMatchObject({
+      lifecycle: 'suspended',
+      lifecycleVersionMs: 1_500,
+      lifecycleOperationId: 'op-core',
+      revokedAfterMs: 1_500,
+    });
+    expect(adopted.endedSessions.map((entry) => entry.sessionId)).toEqual(['session-1']);
+    const again = await store.adoptCoreLifecycleRpc(
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      'suspended',
+      1_500,
+      'op-core',
+      2_000
+    );
+    expect(again).toMatchObject({ changed: false, endedSessions: [] });
+    await store.adoptCoreLifecycleRpc(
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      'deleting',
+      3_000,
+      'op-del',
+      3_000
+    );
+    await expect(
+      store.adoptCoreLifecycleRpc(
+        'tenant-a',
+        'user-a',
+        'account:user-a',
+        'active',
+        4_000,
+        'op-act',
+        4_000
+      )
+    ).rejects.toThrow('lifecycle_divergence_terminal');
+  });
+
   it('registers a session after the current epoch and records last login', async () => {
     await expect(store.revokeAllRpc('tenant-a', 'user-a', 'account:user-a', 1_000)).resolves.toBe(
       1_000

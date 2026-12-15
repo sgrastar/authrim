@@ -1,3 +1,4 @@
+import { testLifecycleAudit } from './helpers/test-lifecycle-audit';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openCoreStore } from './helpers/core-schema-sqlite';
 import {
@@ -51,7 +52,14 @@ describe('durable Support Ops account results on routed Core shards', () => {
       updated_at: number;
     };
   const apply = (allowed = true) =>
-    suspendSupportOpsAccountOnce(store.adapter, input, allowed, now, now + 20000);
+    suspendSupportOpsAccountOnce(
+      store.adapter,
+      input,
+      allowed,
+      now,
+      now + 20000,
+      testLifecycleAudit('user.suspended')
+    );
 
   it('uses the dedicated schema with FK ON and no tenant row', async () => {
     expect(store.db.prepare('PRAGMA foreign_keys').get()).toMatchObject({ foreign_keys: 1 });
@@ -160,9 +168,23 @@ describe('durable Support Ops account results on routed Core shards', () => {
     });
     const second = { ...input, actionId: 'action-2' },
       unacknowledged = { ...input, actionId: 'action-3' };
-    await suspendSupportOpsAccountOnce(store.adapter, second, false, now, now + 20000);
+    await suspendSupportOpsAccountOnce(
+      store.adapter,
+      second,
+      false,
+      now,
+      now + 20000,
+      testLifecycleAudit('user.suspended')
+    );
     await acknowledgeSupportOpsAccountResult(store.adapter, second, now);
-    await suspendSupportOpsAccountOnce(store.adapter, unacknowledged, false, now, now + 20000);
+    await suspendSupportOpsAccountOnce(
+      store.adapter,
+      unacknowledged,
+      false,
+      now,
+      now + 20000,
+      testLifecycleAudit('user.suspended')
+    );
     expect(
       await cleanupSupportOpsAccountResultReceipts(
         store.adapter,
@@ -182,7 +204,14 @@ describe('durable Support Ops account results on routed Core shards', () => {
   it('cannot recreate a deleted tombstone through an expired invocation permit', async () => {
     const past = Date.now() - 100000;
     await expect(
-      suspendSupportOpsAccountOnce(store.adapter, input, true, past, past + 20000)
+      suspendSupportOpsAccountOnce(
+        store.adapter,
+        input,
+        true,
+        past,
+        past + 20000,
+        testLifecycleAudit('user.suspended')
+      )
     ).rejects.toThrow('permit_expired');
     expect(result().lifecycle_state).toBe('active');
     expect(await readSupportOpsAccountResult(store.adapter, input)).toBeNull();
@@ -192,7 +221,14 @@ describe('durable Support Ops account results on routed Core shards', () => {
     await expect(apply()).rejects.toThrow('unsupported');
     vi.spyOn(store.adapter, 'getType').mockReturnValue('sqlite');
     await expect(
-      suspendSupportOpsAccountOnce(store.adapter, input, true, Number.MAX_SAFE_INTEGER, now)
+      suspendSupportOpsAccountOnce(
+        store.adapter,
+        input,
+        true,
+        Number.MAX_SAFE_INTEGER,
+        now,
+        testLifecycleAudit('user.suspended')
+      )
     ).rejects.toThrow('time_invalid');
     expect(result().lifecycle_state).toBe('active');
   });

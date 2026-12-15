@@ -25,6 +25,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
   return {
     ...actual,
+    // No Admin audit store here: the suspension's lifecycle audit is kept in memory.
+    accountLifecycleAuditFromEnv: (
+      _env: unknown,
+      action: Parameters<typeof actual.accountLifecycleAuditFromEnv>[1],
+      actor: Parameters<typeof actual.accountLifecycleAuditFromEnv>[2]
+    ) => ({ store: actual.createMemoryAccountLifecycleAuditStore(), action, actor }),
     createAuthContextFromHono: vi.fn(() => ({ coreAdapter: stores.core })),
     getTenantMetadataContextFromHono: vi.fn(() => ({
       tenantId: 'tenant-a',
@@ -337,6 +343,26 @@ describe('Support Ops on the Core schema', () => {
         { lifecycle_state: 'suspended', status: 'suspended', subject_lifecycle_state: 'suspended' },
       ]);
     }
+  });
+
+  it('orders by request time, not by the version a resume ran at', async () => {
+    // A resume asked for long ago ran late: its version is ahead of this cohort's source time.
+    addAccount('user-late-resume', {
+      metadata: JSON.stringify({
+        status: 'active',
+        lifecycle_version_ms: 9_000_000_000_000,
+        lifecycle_operation_id: 'resume',
+        lifecycle_requested_at_ms: 1,
+      }),
+    });
+    const created = await post('/cohorts', { resource: 'User', intent: { action: 'suspend' } });
+    expect(created.status).toBe(201);
+    expect((await executeSuspend(String(created.body.cohort_id))).status).toBe(200);
+    expect(
+      core
+        .prepare(`SELECT lifecycle_state FROM identity_accounts WHERE user_id = ?`)
+        .get('user-late-resume')
+    ).toEqual({ lifecycle_state: 'suspended' });
   });
 
   it('snapshots a suspend cohort in the request', async () => {

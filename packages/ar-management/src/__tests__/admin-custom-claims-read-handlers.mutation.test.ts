@@ -6,6 +6,9 @@
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) =>
   (await import('./helpers/custom-claims-mutation-harness')).buildLibCoreOverride(
     importOriginal as never

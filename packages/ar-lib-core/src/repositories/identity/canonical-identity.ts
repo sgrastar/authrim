@@ -12,6 +12,10 @@ import {
   type AccountRegistrationPendingMark,
 } from '../../services/account-registration-pending-mark';
 import { createLogger } from '../../utils/logger';
+import {
+  parseAccountMetadata,
+  recordedLifecycleVersion,
+} from '../../services/account-lifecycle/decide';
 import { generateId, getCurrentTimestamp } from '../base';
 import {
   IAL_FRAMEWORK,
@@ -716,6 +720,47 @@ function activeClause(includeInactive: boolean | undefined, tableAlias?: string)
  * The account (or subject) is being deleted, or deleted: a normal update may not move it back to
  * another state, nor write its PII again (the deletion erased it). Raised instead of updating.
  */
+/**
+ * The account webhook event of `buildCoreAccountWebhookOutboxInsert`, inserted only when the
+ * account row matches `where` (placed before the guarded UPDATE in the same batch, with the same
+ * predicate, so the event commits exactly when the UPDATE matches).
+ */
+function gateAccountWebhookOutboxInsert(
+  statement: PreparedStatement,
+  where: string,
+  whereParams: readonly unknown[]
+): PreparedStatement {
+  return {
+    sql: `INSERT INTO core_event_outbox (
+            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+            status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+          ) SELECT CAST(? AS TEXT), CAST(? AS TEXT), 'account_webhook', 'account.webhook',
+                   CAST(? AS TEXT), 'user', CAST(? AS TEXT), 'pending', 0, 0, CAST(? AS TEXT),
+                   CAST(? AS BIGINT), CAST(? AS BIGINT)
+              FROM identity_accounts WHERE ${where}
+          ON CONFLICT (id) DO NOTHING`,
+    params: [...(statement.params ?? []), ...whereParams],
+  };
+}
+
+export interface AccountRuntimeFieldsUpdate {
+  /** Omitted: the lifecycle is not written (AccountLifecycleService owns it). */
+  lifecycleState?: IdentityLifecycleState;
+  displayLabel?: string | null;
+  metadata?: JsonObject | null;
+  passwordHash?: string | null;
+  externalId?: string | null;
+  emailVerified?: boolean | number;
+  phoneNumberVerified?: boolean | number;
+  piiFieldKeys?: readonly string[];
+  /**
+   * When the caller received the request (request order). Omitted: the time this write was
+   * entered, fixed across its retries. Never the version it runs at (a Core version ahead of the
+   * clock would otherwise outrank every later request).
+   */
+  requestedAtMs?: number;
+}
+
 export class CanonicalAccountRemovedError extends Error {
   constructor() {
     super('canonical_account_removed');
@@ -1125,11 +1170,21 @@ export class CanonicalIdentityRepository {
   async updateSubjectRuntimeFields(
     subjectId: string,
     input: {
-      lifecycleState: IdentityLifecycleState;
+      /** Omitted: the subject's lifecycle is left as it is (only the label is written). */
+      lifecycleState?: IdentityLifecycleState;
       displayLabel?: string | null;
     }
   ): Promise<boolean> {
     const now = getCurrentTimestamp();
+    if (input.lifecycleState === undefined) {
+      const kept = await this.adapter.execute(
+        `UPDATE identity_subjects
+            SET display_label = ?, ${SUBJECT_UPDATED_AT_FORWARD_SQL}
+          WHERE id = ? AND tenant_id = ? ${NOT_REMOVED_SQL}`,
+        [input.displayLabel ?? null, now, now, subjectId, this.tenantId]
+      );
+      return kept.rowsAffected > 0;
+    }
     const deletedAt =
       input.lifecycleState === 'deleted' || input.lifecycleState === 'deleting' ? now : null;
     const result = await this.adapter.execute(
@@ -1223,29 +1278,41 @@ export class CanonicalIdentityRepository {
     return result.rowsAffected > 0;
   }
 
+  /**
+   * Writes an account's runtime fields under a compare-and-swap on the row read. Without
+   * `lifecycleState` the lifecycle is not written at all (AccountLifecycleService owns it). A
+   * swap lost to a concurrent write is retried over a fresh read; still lost after that, it
+   * throws `canonical_account_write_conflict` (never a silent success).
+   */
   async updateAccountRuntimeFields(
     accountId: string,
-    input: {
-      lifecycleState: IdentityLifecycleState;
-      displayLabel?: string | null;
-      metadata?: JsonObject | null;
-      passwordHash?: string | null;
-      externalId?: string | null;
-      emailVerified?: boolean | number;
-      phoneNumberVerified?: boolean | number;
-      piiFieldKeys?: readonly string[];
-    }
+    input: AccountRuntimeFieldsUpdate
   ): Promise<boolean> {
+    const requestedAtMs = input.requestedAtMs ?? Date.now();
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const outcome = await this.updateAccountRuntimeFieldsOnce(accountId, input, requestedAtMs);
+      if (outcome !== 'missed') return outcome === 'ok';
+    }
+    throw new Error('canonical_account_write_conflict');
+  }
+
+  private async updateAccountRuntimeFieldsOnce(
+    accountId: string,
+    input: AccountRuntimeFieldsUpdate,
+    requestedAtMs: number
+  ): Promise<'ok' | 'absent' | 'missed'> {
     const existing = await this.findAccountById(accountId, { includeInactive: true });
-    if (!existing) return false;
+    if (!existing) return 'absent';
+    const writesLifecycle = input.lifecycleState !== undefined;
+    const lifecycleState = input.lifecycleState ?? existing.lifecycle_state;
     if (
-      !isRemovedLifecycleState(input.lifecycleState) &&
+      !isRemovedLifecycleState(lifecycleState) &&
       isRemovedLifecycleState(existing.lifecycle_state)
     ) {
-      return false;
+      return 'absent';
     }
     const now = getCurrentTimestamp();
-    const removing = isRemovedLifecycleState(input.lifecycleState);
+    const removing = isRemovedLifecycleState(lifecycleState);
     const deletedAt = removing ? (existing.deleted_at ?? now) : null;
     const holdGuard = removing
       ? `AND legal_hold_state = 'inactive'
@@ -1259,12 +1326,47 @@ export class CanonicalIdentityRepository {
               AND h.state = 'active'
          )`
       : NOT_REMOVED_SQL;
-    const assignments = ['lifecycle_state = ?', 'display_label = ?'];
     const nextDisplayLabel = input.displayLabel ?? null;
-    const params: unknown[] = [input.lifecycleState, nextDisplayLabel];
-    let nextMetadataJson = existing.metadata_json ?? null;
-    if (Object.prototype.hasOwnProperty.call(input, 'metadata')) {
-      nextMetadataJson = encodeJson(input.metadata);
+    const assignments = writesLifecycle
+      ? ['lifecycle_state = ?', 'display_label = ?']
+      : ['display_label = ?'];
+    const params: unknown[] = writesLifecycle
+      ? [lifecycleState, nextDisplayLabel]
+      : [nextDisplayLabel];
+    const existingMetadataJson = existing.metadata_json ?? null;
+    let nextMetadataJson = existingMetadataJson;
+    // The lifecycle keys belong to AccountLifecycleService (Core decides): a runtime profile write
+    // keeps them, and a lifecycle change it makes is stamped with a new version and operation,
+    // compared against the row read (so it never overwrites a transition committed meanwhile).
+    const lifecycleChanges = !removing && existing.lifecycle_state !== lifecycleState;
+    if (Object.prototype.hasOwnProperty.call(input, 'metadata') || lifecycleChanges) {
+      const current = parseAccountMetadata(existingMetadataJson);
+      const base: Record<string, unknown> = Object.prototype.hasOwnProperty.call(input, 'metadata')
+        ? { ...(input.metadata ?? {}) }
+        : { ...current };
+      for (const key of [
+        'status',
+        'lifecycle_version_ms',
+        'lifecycle_operation_id',
+        'lifecycle_requested_at_ms',
+      ]) {
+        if (key in current) base[key] = current[key];
+        else delete base[key];
+      }
+      if (lifecycleChanges) {
+        base.lifecycle_version_ms = Math.max(
+          Date.now(),
+          (recordedLifecycleVersion(current) ?? 0) + 1
+        );
+        base.lifecycle_operation_id = `runtime-sync:${crypto.randomUUID()}`;
+        // The request time, not the version: a version pushed ahead of the clock must not
+        // outrank a later request.
+        base.lifecycle_requested_at_ms = requestedAtMs;
+      }
+      nextMetadataJson =
+        Object.keys(base).length === 0 && input.metadata == null && !lifecycleChanges
+          ? null
+          : JSON.stringify(base);
       assignments.push('metadata_json = ?');
       params.push(nextMetadataJson);
     }
@@ -1289,18 +1391,30 @@ export class CanonicalIdentityRepository {
       params.push(JSON.stringify([...new Set(input.piiFieldKeys)].sort()));
     }
     assignments.push('updated_at = ?', 'deleted_at = ?');
-    params.push(now, deletedAt, accountId, this.tenantId);
+    params.push(now, deletedAt);
+    const whereParams: unknown[] = [accountId, this.tenantId];
+    // Not over a lifecycle transition committed since the read (see above).
+    const casGuard = removing
+      ? ''
+      : existingMetadataJson === null
+        ? 'AND lifecycle_state = ? AND metadata_json IS NULL'
+        : 'AND lifecycle_state = ? AND metadata_json = ?';
+    if (!removing) {
+      whereParams.push(existing.lifecycle_state);
+      if (existingMetadataJson !== null) whereParams.push(existingMetadataJson);
+    }
+    const where = `id = ? AND tenant_id = ? ${holdGuard} ${casGuard}`;
 
     const updateStmt: PreparedStatement = {
       sql: `UPDATE identity_accounts
                SET ${assignments.join(', ')}
-             WHERE id = ? AND tenant_id = ? ${holdGuard}`,
-      params,
+             WHERE ${where}`,
+      params: [...params, ...whereParams],
     };
 
     const webhookStmts: PreparedStatement[] = [];
     if (existing.account_type === 'user' && existing.user_id) {
-      if (input.lifecycleState === 'deleted' && existing.lifecycle_state !== 'deleted') {
+      if (lifecycleState === 'deleted' && existing.lifecycle_state !== 'deleted') {
         webhookStmts.push(
           buildCoreAccountWebhookOutboxInsert({
             tenantId: this.tenantId,
@@ -1312,7 +1426,7 @@ export class CanonicalIdentityRepository {
       } else if (
         !removing &&
         existing.directory_publication_state === 'active' &&
-        (existing.lifecycle_state !== input.lifecycleState ||
+        (existing.lifecycle_state !== lifecycleState ||
           (existing.display_label ?? null) !== nextDisplayLabel ||
           (existing.metadata_json ?? null) !== nextMetadataJson)
       ) {
@@ -1329,11 +1443,32 @@ export class CanonicalIdentityRepository {
     }
 
     if (webhookStmts.length > 0) {
-      const results = await this.adapter.batch([updateStmt, ...webhookStmts]);
-      return (results[0]?.rowsAffected ?? 0) > 0;
+      // The events first, each gated on the same row predicate as the UPDATE after them (D1 runs
+      // the batch alone: they match together). The UPDATE must match one row, or the batch rolls
+      // back (PostgreSQL checks inside the transaction, where a concurrent commit between the two
+      // statements could otherwise leave the events without their change); then retried.
+      try {
+        const results = await this.adapter.batch([
+          ...webhookStmts.map((statement) =>
+            gateAccountWebhookOutboxInsert(statement, where, whereParams)
+          ),
+          { ...updateStmt, expectedRowsAffected: 1 },
+        ]);
+        return this.runtimeWriteOutcome(results.at(-1)?.rowsAffected ?? 0, removing);
+      } catch (error) {
+        if (error instanceof Error && error.message === 'database_batch_rows_affected_mismatch')
+          return this.runtimeWriteOutcome(0, removing);
+        throw error;
+      }
     }
     const result = await this.adapter.execute(updateStmt.sql, updateStmt.params);
-    return result.rowsAffected > 0;
+    return this.runtimeWriteOutcome(result.rowsAffected, removing);
+  }
+
+  /** A removal refused by its hold guard is final; any other miss lost the swap (retry). */
+  private runtimeWriteOutcome(rowsAffected: number, removing: boolean): 'ok' | 'absent' | 'missed' {
+    if (rowsAffected > 0) return 'ok';
+    return removing ? 'absent' : 'missed';
   }
 
   async writeSubjectProfileDocument(

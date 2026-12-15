@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   revokeDo: vi.fn(),
   getAccountState: vi.fn(),
   initializeAccountState: vi.fn(),
+  adoptCoreLifecycle: vi.fn(),
   advancePasskeyCounter: vi.fn(),
   consumeTotpTimeStep: vi.fn(),
 }));
@@ -22,6 +23,7 @@ function env() {
         revokeAllRpc: mocks.revokeDo,
         getAccountStateRpc: mocks.getAccountState,
         initializeAccountStateRpc: mocks.initializeAccountState,
+        adoptCoreLifecycleRpc: mocks.adoptCoreLifecycle,
         advancePasskeyCounterRpc: mocks.advancePasskeyCounter,
         consumeTotpTimeStepRpc: mocks.consumeTotpTimeStep,
       })),
@@ -89,7 +91,8 @@ describe('authentication proof state', () => {
     mocks.advancePasskeyCounter
       .mockRejectedValueOnce(new Error('account_auth_state_uninitialized'))
       .mockResolvedValueOnce({ counter: 8, advanced: true });
-    mocks.initializeAccountState.mockResolvedValue({ lifecycle: 'active' });
+    mocks.getAccountState.mockResolvedValue({ lifecycle: null });
+    mocks.adoptCoreLifecycle.mockResolvedValue({ state: { lifecycle: 'active' } });
     const loader = vi.fn().mockResolvedValue({ lifecycle: 'active', sourceVersionMs: 1_000 });
 
     await advancePasskeyAuthenticationState(
@@ -105,7 +108,9 @@ describe('authentication proof state', () => {
       loader
     );
     expect(loader).toHaveBeenCalledOnce();
-    expect(mocks.initializeAccountState).toHaveBeenCalledOnce();
+    // An uninitialized state adopts Core (the shared rule), not an operation-less initialization.
+    expect(mocks.adoptCoreLifecycle).toHaveBeenCalledOnce();
+    expect(mocks.initializeAccountState).not.toHaveBeenCalled();
     expect(mocks.advancePasskeyCounter).toHaveBeenCalledTimes(2);
   });
 
@@ -140,19 +145,27 @@ describe('ensureAccountAuthenticationState', () => {
 
   it('hydrates an uninitialized user once and returns active state', async () => {
     mocks.getAccountState.mockResolvedValue({ lifecycle: null });
-    mocks.initializeAccountState.mockResolvedValue({ lifecycle: 'active' });
-    const loader = vi.fn().mockResolvedValue({ lifecycle: 'active', sourceVersionMs: 1_000 });
+    mocks.adoptCoreLifecycle.mockResolvedValue({ state: { lifecycle: 'active' } });
+    const loader = vi.fn().mockResolvedValue({
+      lifecycle: 'active',
+      sourceVersionMs: 1_000,
+      lifecycleVersionMs: 900,
+      lifecycleOperationId: 'op-core',
+    });
 
     await expect(
       ensureAccountAuthenticationState(env(), 'tenant-a', 'user-a', loader)
     ).resolves.toMatchObject({ lifecycle: 'active' });
     expect(loader).toHaveBeenCalledOnce();
-    expect(mocks.initializeAccountState).toHaveBeenCalledWith(
+    // At the version and operation Core recorded.
+    expect(mocks.adoptCoreLifecycle).toHaveBeenCalledWith(
       'tenant-a',
       'user-a',
       'account:user-a',
       'active',
-      1_000
+      900,
+      'op-core',
+      expect.any(Number)
     );
   });
 

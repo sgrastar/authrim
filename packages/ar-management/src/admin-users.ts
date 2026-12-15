@@ -1,3 +1,4 @@
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import { Context } from 'hono';
 import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
 import {
@@ -1694,6 +1695,7 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
             tenantId,
             userId,
             accountAuthenticationEnv: c.env,
+            lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
           });
         },
       }
@@ -2139,6 +2141,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
           tenantId,
           userId,
           accountAuthenticationEnv: c.env,
+          lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
         });
       }
 

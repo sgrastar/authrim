@@ -2326,6 +2326,20 @@ describe('Authorization Handler', () => {
         expect(getAuthCodeStore(env).storeCodeRpc).not.toHaveBeenCalled();
       });
 
+      it('answers temporarily_unavailable, not login_required, when Core cannot be read', async () => {
+        const store = (
+          env.SESSION_STORE as unknown as { get: () => Record<string, ReturnType<typeof vi.fn>> }
+        ).get();
+        store.getSessionRpc.mockRejectedValueOnce(new Error('account_lifecycle_unavailable'));
+
+        const response = await authorizeWithSession('sso-core-down', '&prompt=none');
+
+        expect(response.status).toBe(302);
+        const location = new URL(response.headers.get('Location')!);
+        expect(location.searchParams.get('error')).toBe('temporarily_unavailable');
+        expect(location.searchParams.get('state')).toBe('sso-core-down');
+      });
+
       it('answers consent_required without a screen when the request cannot show one', async () => {
         ssoStatementFixture.required = ['statement_terms'];
         ssoStatementFixture.unsatisfied = ['statement_terms'];
@@ -4781,6 +4795,42 @@ describe('Authorization Handler', () => {
         });
       }
     );
+
+    it('answers 503 to a consent confirmation when Core cannot be read', async () => {
+      seedSession(env);
+      getChallengeMap(env).set('confirm_consent_core_down', {
+        id: 'confirm_consent_core_down',
+        tenantId: 'default',
+        type: 'consent',
+        userId: 'test-user',
+        challenge: 'confirm_consent_core_down',
+        metadata: {
+          purpose: 'authorize_consent_confirmation',
+          consent_generation: 0,
+          sessionId: TEST_SESSION_ID,
+          browserBinding: 'consent-browser-binding',
+        },
+      });
+      const store = (
+        env.SESSION_STORE as unknown as { get: () => Record<string, ReturnType<typeof vi.fn>> }
+      ).get();
+      store.getSessionRpc.mockRejectedValueOnce(new Error('account_lifecycle_unavailable'));
+
+      const response = await app.request(
+        '/authorize?response_type=code&client_id=test-client&redirect_uri=https://example.com/callback&scope=openid&state=s&_consent_confirmation_challenge=confirm_consent_core_down',
+        {
+          method: 'GET',
+          headers: {
+            Cookie:
+              `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}; ` +
+              'authrim_consent_confirmation=consent-browser-binding',
+          },
+        },
+        env
+      );
+
+      expect(response.status).toBe(503);
+    });
 
     it('issues an authorization code for confirmed consent even when SSO is disabled', async () => {
       seedSession(env);
@@ -7690,6 +7740,26 @@ describe('Authorization Handler', () => {
         },
       });
     }
+
+    it('answers 503 to a confirmation callback when Core cannot be read', async () => {
+      seedSessionData(TEST_SESSION_ID, { amr: ['pwd'] });
+      seedStepUpConfirmation('step-up-core-down', TEST_SESSION_ID);
+      // Bound to the session, as a sign-in confirmation is: the bound session is read first.
+      (
+        getChallengeMap(env).get('step-up-core-down') as { metadata: Record<string, unknown> }
+      ).metadata.sessionId = TEST_SESSION_ID;
+      const store = (
+        env.SESSION_STORE as unknown as { get: () => Record<string, ReturnType<typeof vi.fn>> }
+      ).get();
+      store.getSessionRpc.mockRejectedValueOnce(new Error('account_lifecycle_unavailable'));
+
+      const response = await request('/authorize?_confirmation_challenge=step-up-core-down', [
+        `authrim_session=${encodeURIComponent(TEST_SESSION_ID)}`,
+        'authrim_authorize_confirmation=step-up-core-down-browser',
+      ]);
+
+      expect(response.status).toBe(503);
+    });
 
     it("combines the earlier session's password with the TOTP of the step-up", async () => {
       seedSessionData(TEST_SESSION_ID, { amr: ['pwd'] });

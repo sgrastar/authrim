@@ -14,6 +14,8 @@ class FakePostgres implements PostgresQueryClient {
   readonly accountStates = new Map<string, State>();
   readonly counters = new Map<string, number>();
   readonly statements: string[] = [];
+  /** The rows each adopt upsert returns (none: the conditional upsert changed nothing). */
+  adoptRows: Array<Record<string, unknown>[]> = [];
 
   async query<Row extends Record<string, unknown>>(
     sql: string,
@@ -50,6 +52,8 @@ class FakePostgres implements PostgresQueryClient {
         }
       }
       rows = [{ lifecycle: existing?.lifecycle ?? null, counter }];
+    } else if (action === 'adopt-core-lifecycle') {
+      rows = this.adoptRows.shift() ?? [];
     } else {
       throw new Error(`Unexpected SQL action: ${action}`);
     }
@@ -129,5 +133,85 @@ describe('PostgresAccountAuthStateStore', () => {
     const sql = db.statements.find((statement) => statement.includes(':advance-passkey-counter'));
     expect(sql).toMatch(/SELECT lifecycle[\s\S]*FOR UPDATE/);
     expect(sql).toMatch(/ON CONFLICT[\s\S]*EXCLUDED.counter > GREATEST/);
+  });
+
+  describe('adopting Core', () => {
+    const ids = [tenantId, userId, accountId] as const;
+    const row = (lifecycle: string, version: number, revoked: number | null) => ({
+      lifecycle,
+      lifecycle_version_ms: String(version),
+      lifecycle_operation_id: 'op',
+      revoked_after_ms: revoked === null ? null : String(revoked),
+      last_login_at_ms: null,
+    });
+
+    it('answers the row the conditional upsert wrote', async () => {
+      const db = new FakePostgres();
+      db.adoptRows = [[row('suspended', 2_000, 2_000)]];
+      const result = await new PostgresAccountAuthStateStore(db).adoptCoreLifecycleRpc(
+        ...ids,
+        'suspended',
+        2_000,
+        'op',
+        2_000
+      );
+      expect(result).toMatchObject({
+        changed: true,
+        state: { lifecycle: 'suspended', revokedAfterMs: 2_000 },
+      });
+      const sql = db.statements.find((statement) => statement.includes('adopt-core-lifecycle'))!;
+      // One portable conditional upsert: no lock, no SERIALIZABLE.
+      expect(sql).not.toMatch(/FOR UPDATE|SERIALIZABLE/u);
+    });
+
+    it('is settled when nothing changed and the state already matches Core', async () => {
+      const db = new FakePostgres();
+      db.accountStates.set(`${tenantId}\u0000${userId}`, row('suspended', 2_000, 2_000));
+      const result = await new PostgresAccountAuthStateStore(db).adoptCoreLifecycleRpc(
+        ...ids,
+        'suspended',
+        2_000,
+        'op',
+        2_000
+      );
+      expect(result).toMatchObject({ changed: false });
+    });
+
+    it('refuses to leave deletion, and gives up when a concurrent writer keeps winning', async () => {
+      const db = new FakePostgres();
+      db.accountStates.set(`${tenantId}\u0000${userId}`, row('deleting', 2_000, 2_000));
+      await expect(
+        new PostgresAccountAuthStateStore(db).adoptCoreLifecycleRpc(
+          ...ids,
+          'active',
+          3_000,
+          'op',
+          3_000
+        )
+      ).rejects.toThrow('lifecycle_divergence_terminal');
+      const racing = new FakePostgres();
+      racing.accountStates.set(`${tenantId}\u0000${userId}`, row('active', 1_000, null));
+      await expect(
+        new PostgresAccountAuthStateStore(racing).adoptCoreLifecycleRpc(
+          ...ids,
+          'locked',
+          3_000,
+          'op',
+          3_000
+        )
+      ).rejects.toThrow('account_auth_state_contended');
+    });
+
+    it('refuses an operation ID of another shape', async () => {
+      await expect(
+        new PostgresAccountAuthStateStore(new FakePostgres()).adoptCoreLifecycleRpc(
+          ...ids,
+          'active',
+          1_000,
+          'bad id with spaces',
+          1_000
+        )
+      ).rejects.toThrow('account_authentication_operation_id_invalid');
+    });
   });
 });

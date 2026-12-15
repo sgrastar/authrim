@@ -332,6 +332,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   });
   return {
     ...actual,
+    // The lifecycle stage write (AccountLifecycleService over real SQL) has its own tests; these
+    // handler tests run on a statement mock that cannot hold a Core snapshot.
+    syncUserLifecycleState: vi.fn(async () => ({
+      lifecycleState: 'active',
+      missingRequiredFields: [],
+    })),
     // Pass-through, so a test can read an entry's details (the stored copy is encrypted).
     createAuditLogFromContext: vi.fn(actual.createAuditLogFromContext),
     checkEmailRegistration: async (...args: Parameters<typeof actual.checkEmailRegistration>) =>

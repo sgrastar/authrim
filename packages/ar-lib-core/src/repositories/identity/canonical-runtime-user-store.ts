@@ -8,6 +8,10 @@ import {
 import type { AccountAuthenticationLifecycle } from '../../durable-objects/SessionRevocationStore';
 import { CanonicalIdentityRepository, type JsonObject } from './canonical-identity';
 import {
+  recordedLifecycleOperation,
+  recordedLifecycleVersion,
+} from '../../services/account-lifecycle/decide';
+import {
   CanonicalRuntimeUserProjectionRepository,
   CanonicalSensitiveValueResolver,
   type CanonicalRuntimeUserProjection,
@@ -63,6 +67,9 @@ export interface CanonicalAccountAuthenticationState {
   accountType: string;
   lifecycle: AccountAuthenticationLifecycle;
   sourceVersionMs: number;
+  /** The lifecycle version and operation the account records (metadata_json), when any. */
+  lifecycleVersionMs?: number | null;
+  lifecycleOperationId?: string | null;
 }
 
 export interface CanonicalAuthenticationResponseUser {
@@ -124,6 +131,7 @@ interface CanonicalAccountAuthenticationStateRow {
   directory_publication_state: string;
   account_updated_at: number | string;
   subject_updated_at: number | string;
+  account_metadata_json?: string | null;
 }
 
 /** Normalize seconds, milliseconds, microseconds or nanoseconds to the canonical ISO form. */
@@ -192,7 +200,8 @@ export async function findCanonicalAccountAuthenticationState(
             subject.lifecycle_state AS subject_lifecycle_state,
             account.directory_publication_state AS directory_publication_state,
             account.updated_at AS account_updated_at,
-            subject.updated_at AS subject_updated_at
+            subject.updated_at AS subject_updated_at,
+            account.metadata_json AS account_metadata_json
        FROM identity_accounts account
        JOIN identity_subjects subject
          ON subject.id = account.primary_subject_id
@@ -203,10 +212,13 @@ export async function findCanonicalAccountAuthenticationState(
     [tenantId, userId]
   );
   if (!row) return null;
+  const metadata = parseJsonObject(row.account_metadata_json ?? null);
   return {
     userId: row.user_id,
     accountType: row.account_type,
     lifecycle: toAccountAuthenticationLifecycle(row),
+    lifecycleVersionMs: recordedLifecycleVersion(metadata),
+    lifecycleOperationId: recordedLifecycleOperation(metadata),
     sourceVersionMs: Math.max(
       runtimeTimestampToMilliseconds(row.account_updated_at),
       runtimeTimestampToMilliseconds(row.subject_updated_at)
@@ -484,12 +496,14 @@ export class CanonicalRuntimeUserStore {
   }
 
   async syncUser(
-    input: CanonicalRuntimeUserCreateInput
+    input: CanonicalRuntimeUserCreateInput,
+    options: { keepExistingLifecycle?: true } = {}
   ): Promise<CanonicalRuntimeUserWriteResult | null> {
     const writeInput = toCreateInput(input);
     return this.writer.syncFromRuntimeUser({
       ...writeInput,
       tenantId: this.options.tenantId,
+      ...(options.keepExistingLifecycle ? { keepExistingLifecycle: true } : {}),
     });
   }
 

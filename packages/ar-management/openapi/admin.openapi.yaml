@@ -1804,12 +1804,22 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Suspend a user account with a structured reason code and optional token/session revocation
         flags.
         Requires `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other
         callers are refused with 403. 409 `lifecycle_conflict` means the account's state changed
         meanwhile: read the user and try again. Sessions are always ended with the change.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1837,12 +1847,22 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Lock a user account with a structured reason code, optional unlock time, and optional
         token/session revocation flags.
         Requires `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other
         callers are refused with 403. 409 `lifecycle_conflict` means the account's state changed
         meanwhile: read the user and try again. Sessions are always ended with the change.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1870,12 +1890,21 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Restore a suspended or locked user account to the active state. Requires
         `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other callers are
-        refused with 403. An account that is already active is refused with 400, a deleted one with
-        400, and 409 `lifecycle_conflict` means the account's state changed meanwhile: read the user
+        refused with 403. A deleted account is refused with 400, and 409 `lifecycle_conflict` means the account's state changed meanwhile: read the user
         and try again.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
