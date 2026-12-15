@@ -56,6 +56,8 @@ describe('tenant request path classification', () => {
     '/api/admin/me/wallet-credentials/offers',
     '/api/admin/me/wallet-credentials/offers/off-1',
     '/api/admin/me/wallet-credentials/haip-offer',
+    '/api/admin/me/wallet-credentials/refusals',
+    '/api/admin/me/wallet-credentials/refusals/capture',
     '/api/admin/me/wallet-credentials/c-1/revoke',
   ])('keeps Admin identity operations platform-owned: %s', (path) => {
     expect(classifyTenantRequestPath(path)).toBe('platform_admin');

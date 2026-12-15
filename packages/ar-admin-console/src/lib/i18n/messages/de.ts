@@ -1020,6 +1020,38 @@ export const de = {
 		'In dieser Umgebung ist keine HAIP-Wallet eingerichtet, daher ist diese Option nicht verfügbar. Zuerst muss eine Wallet mit Schlüsselattestierung in die Wallet-Zulassungsliste aufgenommen werden.',
 	'keyring.haip.retry': 'Erneut versuchen',
 	'keyring.haip.refresh': 'Neuen Link vorbereiten',
+	'keyring.refusals.title': 'Eine Wallet konnte nicht hinzugefügt werden?',
+	'keyring.refusals.desc':
+		'Zeichnen Sie kurzzeitig auf, was eine Wallet gesendet hat, die nicht in der Zulassungsliste steht, und sehen Sie es hier ein.',
+	'keyring.refusals.idle':
+		'Es wird nichts aufgezeichnet. Starten Sie die Aufzeichnung und versuchen Sie das Hinzufügen mit der Wallet erneut.',
+	'keyring.refusals.capturing': 'Aufzeichnung läuft bis',
+	'keyring.refusals.stale':
+		'Der Status der Aufzeichnung konnte nicht geprüft werden. Aktualisieren Sie, um ihn zu sehen.',
+	'keyring.refusals.start': 'Aufzeichnung starten (10 Minuten)',
+	'keyring.refusals.restart': 'Neu beginnen',
+	'keyring.refusals.refresh': 'Aktualisieren',
+	'keyring.refusals.empty':
+		'Es wurde noch nichts aufgezeichnet. Nach dem Start kann es etwa eine Minute dauern, bis Versuche aufgezeichnet werden.',
+	'keyring.refusals.unverified':
+		'Dies sind Angaben der Wallet über sich selbst; nichts davon wurde geprüft. Vergleichen Sie sie mit den veröffentlichten Angaben des Wallet-Anbieters, bevor Sie die Wallet in die Zulassungsliste aufnehmen.',
+	'keyring.refusals.failed':
+		'Die Aufzeichnung konnte nicht gelesen oder geändert werden. Warten Sie einen Moment und versuchen Sie es erneut.',
+	'keyring.refusals.copy': 'JSON kopieren',
+	'keyring.refusals.download': 'JSON herunterladen',
+	'keyring.refusals.clear': 'Stoppen und löschen',
+	'keyring.refusals.idleReadOnly':
+		'Es wird nichts aufgezeichnet. Nur ein Administrator, der Einstellungen ändern darf, kann die Aufzeichnung starten.',
+	'keyring.refusals.field.at': 'Zeit',
+	'keyring.refusals.field.reason': 'Grund',
+	'keyring.refusals.field.clientId': 'Client-ID',
+	'keyring.refusals.field.redirectUri': 'Weiterleitungs-URI',
+	'keyring.refusals.field.issuer': 'Aussteller der Attestierung',
+	'keyring.refusals.field.userAgent': 'App',
+	'keyring.refusals.field.certificate': 'Zertifikat {number}',
+	'keyring.refusals.certificate.unnamed': '(ohne Namen)',
+	'keyring.refusals.certificate.selfIssued': 'selbst ausgestellt',
+	'keyring.refusals.certificate.ca': 'Zertifizierungsstelle',
 	'keyring.credentials.title': 'Ihre Berechtigungen',
 	'keyring.credentials.desc':
 		'Für Authrim Keyring an Sie ausgestellte Berechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',

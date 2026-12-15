@@ -993,6 +993,37 @@ export const en = {
 		'This environment has no HAIP wallet set up, so this option is not available. An administrator needs to add a wallet with key attestation to the wallet allowlist first.',
 	'keyring.haip.retry': 'Try again',
 	'keyring.haip.refresh': 'Prepare a new link',
+	'keyring.refusals.title': 'A wallet could not be added?',
+	'keyring.refusals.desc':
+		'Record for a short time what a wallet that is not on the allowlist sent, and look at it here.',
+	'keyring.refusals.idle':
+		'Nothing is being recorded. Start recording, then try adding with the wallet again.',
+	'keyring.refusals.capturing': 'Recording until',
+	'keyring.refusals.stale': 'The state of the recording could not be checked. Refresh to see it.',
+	'keyring.refusals.start': 'Start recording (10 minutes)',
+	'keyring.refusals.restart': 'Start over',
+	'keyring.refusals.refresh': 'Refresh',
+	'keyring.refusals.empty':
+		'Nothing has been recorded yet. After starting, it can take about a minute before attempts are recorded.',
+	'keyring.refusals.unverified':
+		'This is what the wallet said about itself; none of it has been verified. Check it against what the provider of the wallet publishes before adding it to the allowlist.',
+	'keyring.refusals.failed':
+		'The record could not be read or changed. Wait a moment and try again.',
+	'keyring.refusals.copy': 'Copy JSON',
+	'keyring.refusals.download': 'Download JSON',
+	'keyring.refusals.clear': 'Stop and clear',
+	'keyring.refusals.idleReadOnly':
+		'Nothing is being recorded. Only an administrator who can change settings can start recording.',
+	'keyring.refusals.field.at': 'Time',
+	'keyring.refusals.field.reason': 'Reason',
+	'keyring.refusals.field.clientId': 'Client ID',
+	'keyring.refusals.field.redirectUri': 'Redirect URI',
+	'keyring.refusals.field.issuer': 'Attestation issuer',
+	'keyring.refusals.field.userAgent': 'App',
+	'keyring.refusals.field.certificate': 'Certificate {number}',
+	'keyring.refusals.certificate.unnamed': '(no name)',
+	'keyring.refusals.certificate.selfIssued': 'self-issued',
+	'keyring.refusals.certificate.ca': 'certificate authority',
 	'keyring.credentials.title': 'Your credentials',
 	'keyring.credentials.desc':
 		'Credentials issued to you for Authrim Keyring. Revoke a credential you no longer use, or one you do not recognize.',

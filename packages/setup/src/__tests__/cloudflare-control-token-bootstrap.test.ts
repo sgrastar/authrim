@@ -3082,3 +3082,30 @@ describe('Cloudflare Control token bootstrap', () => {
     });
   });
 });
+
+describe('isCloudflareApiDeadlineError', () => {
+  it('sees a request timeout through the wrappers it travels in, and nothing else', async () => {
+    const { isCloudflareApiDeadlineError, WorkerApiOutcomeUnknownError } =
+      await import('../core/cloudflare.js');
+    const retried = new Error('Cloudflare Workers API failed after 1 attempts (request timeout)');
+    expect(isCloudflareApiDeadlineError(retried)).toBe(true);
+    expect(
+      isCloudflareApiDeadlineError(
+        new WorkerApiOutcomeUnknownError('request timed out; its outcome is unknown', {
+          cause: retried,
+        })
+      )
+    ).toBe(true);
+    const network = new Error('Cloudflare Workers API failed after 3 attempts (network failure)');
+    expect(isCloudflareApiDeadlineError(network)).toBe(false);
+    expect(
+      isCloudflareApiDeadlineError(
+        new WorkerApiOutcomeUnknownError('request failed (network error); its outcome is unknown', {
+          cause: network,
+        })
+      )
+    ).toBe(false);
+    expect(isCloudflareApiDeadlineError(new Error('HTTP status 500'))).toBe(false);
+    expect(isCloudflareApiDeadlineError('request timeout')).toBe(false);
+  });
+});

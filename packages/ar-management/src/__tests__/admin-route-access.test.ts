@@ -123,6 +123,26 @@ function createHarness(permissions: string[], roles: string[] = []) {
 }
 
 describe('declared admin route access', () => {
+  it('asks for the settings permission on the refused-wallet record, not just a sign-in', () => {
+    const path = '/api/admin/me/wallet-credentials/refusals';
+    expect(findAdminRouteAccessRule('GET', path)?.permissions).toEqual([
+      ADMIN_PERMISSIONS.SETTINGS_READ,
+    ]);
+    expect(findAdminRouteAccessRule('DELETE', path)?.permissions).toEqual([
+      ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ]);
+    expect(findAdminRouteAccessRule('POST', `${path}/capture`)?.permissions).toEqual([
+      ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ]);
+    // The administrator's own credential routes beside it stay open to any signed-in admin.
+    expect(
+      findAdminRouteAccessRule('POST', '/api/admin/me/wallet-credentials/cred-1/revoke')
+    ).toMatchObject({ authenticated: true });
+    expect(
+      findAdminRouteAccessRule('POST', '/api/admin/me/wallet-credentials/haip-offer')
+    ).toMatchObject({ authenticated: true });
+  });
+
   it('admits a machine on the settings read permission alone for platform settings reads, not on write', async () => {
     const path = '/api/admin/platform/settings/login-entry';
     expect((await createHarness([ADMIN_PERMISSIONS.SETTINGS_READ]).request(path)).status).toBe(200);
