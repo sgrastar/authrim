@@ -341,6 +341,25 @@ describe.each(['shared_pool', 'tenant_exclusive', 'single'] as const)(
           world.accountStates.set(`${tenantId}:${userId}`, state);
           return state;
         },
+        getAccountStateRpc: async (tenantId: string, userId: string) => ({
+          lifecycle: world.accountStates.get(`${tenantId}:${userId}`)?.lifecycle ?? null,
+        }),
+        // Hydration adopts the Core account (the shared rule) at the version Core recorded.
+        adoptCoreLifecycleRpc: async (
+          tenantId: string,
+          userId: string,
+          _accountId: string,
+          lifecycle: string,
+          versionMs: number
+        ) => {
+          const known = world.accountStates.get(`${tenantId}:${userId}`);
+          if (known?.lifecycle === lifecycle)
+            return { state: { lifecycle }, endedSessions: [], changed: false };
+          const state = { lifecycle, sourceVersionMs: versionMs };
+          world.hydrations.push({ tenantId, userId, lifecycle });
+          world.accountStates.set(`${tenantId}:${userId}`, state);
+          return { state: { lifecycle }, endedSessions: [], changed: true };
+        },
         consumeTotpTimeStepRpc: async (
           tenantId: string,
           userId: string,

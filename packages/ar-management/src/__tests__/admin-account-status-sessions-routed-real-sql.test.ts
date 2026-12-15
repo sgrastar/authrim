@@ -5,6 +5,9 @@
  * own integration suites. No account context is injected into these admin requests.
  */
 const piiLogRows = vi.hoisted(() => [] as Array<import('@authrim/ar-lib-core').PIIAuditLog>);
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('../../../ar-lib-core/src/repositories/pii/audit-log', async (original) => ({
   ...(await original<Record<string, unknown>>()),
   writePiiAccessAuditRows: async (
@@ -113,6 +116,32 @@ vi.mock('@authrim/ar-lib-core', async (original) => {
       lifecycleVersionMs: null,
     }),
     transitionAccountAuthenticationState: transition,
+    // The authentication state following Core (settling an unchanged state is no transition).
+    createEnvAccountAuthStateFollower: () => ({
+      adopt: async (input: {
+        userId: string;
+        lifecycle: string;
+        versionMs: number;
+        operationId: string | null;
+      }) => {
+        // A denial this fake follows is revoked through Core's version (settled).
+        const revokedAfterMs = input.lifecycle === 'active' ? null : input.versionMs;
+        if ((state.authState.get(input.userId) ?? 'active') === input.lifecycle)
+          return { state: { lifecycle: input.lifecycle, revokedAfterMs }, endedSessionIds: [] };
+        await transition(null, {
+          ...input,
+          sourceVersionMs: input.versionMs,
+        } as { userId: string; lifecycle: string });
+        return {
+          state: {
+            lifecycle: input.lifecycle,
+            lifecycleVersionMs: input.versionMs,
+            revokedAfterMs,
+          },
+          endedSessionIds: input.lifecycle === 'active' ? [] : [`${input.userId}-ended`],
+        };
+      },
+    }),
     transitionAccountAuthenticationStateEndingSessions: async (
       env: unknown,
       input: { userId: string; lifecycle: string }
@@ -387,11 +416,11 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
       ['suspend', 'suspended'],
       ['lock', 'locked'],
     ] as const)(
-      'updates only the owning account and subject: %s, DO-first',
+      'updates only the owning account and subject: %s, Core-first',
       async (action, expected) => {
         state.beforeTransition = (input) => {
           expect(input.lifecycle).toBe(expected);
-          expect(coreStatus()).toBe('active');
+          expect(coreStatus()).toBe(expected);
         };
         const response = await request(`/users/${USER}/${action}`, 'POST', {
           reason_code: 'admin_action',
@@ -439,7 +468,7 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
       }
     );
     it.each(['suspended', 'locked'])(
-      'reactivates a %s owner DB-first and preserves PII',
+      'reactivates a %s owner Core-first and preserves PII',
       async (prior) => {
         restrict(prior);
         state.beforeTransition = (input) => {
@@ -457,15 +486,69 @@ for (const topology of ['shared_pool', 'tenant_exclusive', 'single'] as const) {
         ).toBeGreaterThan(0);
       }
     );
-    it('keeps the account active when the disable DO transition fails', async () => {
+    it('stores a fractional duration as whole seconds rounded up, so a resume still works', async () => {
+      const before = Math.floor(Date.now() / 1000);
+      const suspended = await request(`/users/${USER}/suspend`, 'POST', {
+        reason_code: 'admin_action',
+        duration_hours: 1.23456789,
+      });
+      expect(suspended.status).toBe(200);
+      const metadata = JSON.parse(
+        String(
+          (
+            account.db
+              .prepare(
+                'SELECT metadata_json FROM identity_accounts WHERE tenant_id=? AND user_id=?'
+              )
+              .get(TENANT, USER) as { metadata_json: string }
+          ).metadata_json
+        )
+      ) as { suspended_until: number; suspended_at: number };
+      expect(Number.isInteger(metadata.suspended_until)).toBe(true);
+      // Never shorter than asked: 1.23456789 h = 4444.444404 s, stored as 4445 s.
+      expect(metadata.suspended_until - metadata.suspended_at).toBe(4445);
+      expect(metadata.suspended_at).toBeGreaterThanOrEqual(before);
+      const body = await suspended.json<{ expires_at?: string }>();
+      expect(body.expires_at).toBe(new Date(metadata.suspended_until * 1000).toISOString());
+      expect(
+        (await request(`/users/${USER}/activate`, 'POST', { reason_code: 'admin_action' })).status
+      ).toBe(200);
+      expect(coreStatus()).toBe('active');
+    });
+    it('tells relying parties of the sessions a resume ended settling a denial first', async () => {
+      restrict('suspended');
+      // The authentication state never followed Core's suspension.
+      state.authState.set(USER, 'active');
+      expect(
+        (await request(`/users/${USER}/activate`, 'POST', { reason_code: 'admin_action' })).status
+      ).toBe(200);
+      const logout = state.logout.mock.calls.at(-1)?.[1] as {
+        sessions: Array<{ userId: string; sessionId: string }>;
+        trigger: { action: string };
+      };
+      expect(logout).toMatchObject({
+        sessions: [{ userId: USER, sessionId: `${USER}-ended` }],
+        trigger: { action: 'user.activate' },
+      });
+      expect(state.authState.get(USER)).toBe('active');
+    });
+    it('keeps Core’s suspension when the authentication state cannot follow (a retry settles it)', async () => {
       state.beforeTransition = () => {
         throw new Error('DO unavailable');
       };
       expect(
         (await request(`/users/${USER}/suspend`, 'POST', { reason_code: 'admin_action' })).status
       ).toBe(500);
-      expect(coreStatus()).toBe('active');
+      // Core decided; the session gate refuses on Core's denial until the state follows.
+      expect(coreStatus()).toBe('suspended');
       expect(state.audit).not.toHaveBeenCalled();
+      // A retry converges: Core already holds the suspension, the state follows, success.
+      state.beforeTransition = undefined;
+      expect(
+        (await request(`/users/${USER}/suspend`, 'POST', { reason_code: 'admin_action' })).status
+      ).toBe(200);
+      expect(coreStatus()).toBe('suspended');
+      expect(state.authState.get(USER)).toBe('suspended');
     });
     it('does not reenable authentication when the account activation batch fails', async () => {
       restrict('locked');

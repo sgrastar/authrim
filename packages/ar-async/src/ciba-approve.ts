@@ -141,6 +141,7 @@ export async function cibaApproveHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const authenticatedUser = await getAuthenticatedAsyncUser(c, tenantId);
+    if (authenticatedUser instanceof Response) return authenticatedUser;
     const mockAuthEnabled = await isMockAuthEnabled(c.env);
 
     if (!authenticatedUser && !mockAuthEnabled) {

@@ -277,12 +277,15 @@ export function createAwsSamlTenant(input: CreateAwsSamlTenantInput): AwsTenantR
       ? createAwsStateStores({ backend: 'postgresql', db: input.stateDb })
       : input.authenticationState.stores;
   const state = stores.state;
+  const data = createAwsRuntimeDataPorts([input.inventory]);
   const auth = createAuthRuntimePorts({
     state,
     accountAuthentication: stores.accountAuthentication,
     authorizationCodes: stores.authorizationCodes,
     rateLimit: stores.rateLimit,
     replayGuard: stores.replayGuard,
+    lifecycleCore: (tenantId, accountId) =>
+      data.resolveAccountCoreForLifecycleGate({ tenantId, accountId }),
   });
   const saml = createSAMLRuntimePorts({
     state,
@@ -292,7 +295,6 @@ export function createAwsSamlTenant(input: CreateAwsSamlTenantInput): AwsTenantR
     serviceProviders: [{ tenantId: input.tenantId, entityIds: input.spEntityIds }],
     serviceProviderReleases: input.identityMappings,
   });
-  const data = createAwsRuntimeDataPorts([input.inventory]);
   const login = uiConfig.ui.login;
   const loginOrigin = login.mode === 'external' ? login.baseUrl : input.origin;
   const env = {

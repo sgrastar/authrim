@@ -209,6 +209,7 @@ async function migrate(url: string, family: 'admin' | 'core') {
           authorizationCodes: stores.authorizationCodes,
           rateLimit: { check: allow },
           replayGuard: stores.replayGuard,
+          lifecycleCore: null,
         }),
         audit,
         lookupReadKeys: [{ generation: 1, secret: 'synthetic-lookup-key-with-at-least-32-bytes' }],

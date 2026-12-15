@@ -127,6 +127,8 @@ describe('CanonicalRuntimeUserStore OTP fast path', () => {
       userId: 'user-1',
       accountType: 'end_user',
       lifecycle: 'suspended',
+      lifecycleVersionMs: null,
+      lifecycleOperationId: null,
       sourceVersionMs: 1_700_000_000_000,
     });
     expect(piiQueryOne).not.toHaveBeenCalled();

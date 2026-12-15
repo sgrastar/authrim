@@ -1804,12 +1804,22 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Suspend a user account with a structured reason code and optional token/session revocation
         flags.
         Requires `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other
         callers are refused with 403. 409 `lifecycle_conflict` means the account's state changed
         meanwhile: read the user and try again. Sessions are always ended with the change.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1837,12 +1847,22 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Lock a user account with a structured reason code, optional unlock time, and optional
         token/session revocation flags.
         Requires `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other
         callers are refused with 403. 409 `lifecycle_conflict` means the account's state changed
         meanwhile: read the user and try again. Sessions are always ended with the change.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1870,12 +1890,21 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
       description: >-
         Restore a suspended or locked user account to the active state. Requires
         `admin:users:write` and the `ar_tenant_admin` (or `ar_super_admin`) role; other callers are
-        refused with 403. An account that is already active is refused with 400, a deleted one with
-        400, and 409 `lifecycle_conflict` means the account's state changed meanwhile: read the user
+        refused with 403. A deleted account is refused with 400, and 409 `lifecycle_conflict` means the account's state changed meanwhile: read the user
         and try again.
+        Core decides the change (the account and its subject, in one compare-and-set); the
+        authentication state then follows. 409 `account_lifecycle_terminal`: the account is being
+        deleted or has been deleted. 409 `account_metadata_unrepresentable`: the account's stored
+        metadata cannot be rewritten without changing it (left as it is). 503
+        `account_lifecycle_unavailable`: the account's status could not be read; try again. 503
+        `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
+        try again. The audit record commits with the change. A repeated request for the state the
+        account already has succeeds (200) and brings its sign-in state in line with it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -43322,57 +43351,57 @@ components:
       schema:
         type: boolean
     LogReadRounds:
-      description: "Archive reads this response needed. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Archive reads this response needed. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadRequests:
-      description: "Object-store requests the archive read budget admitted, taken at the end of each archive read and summed. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Object-store requests the archive read budget admitted, taken at the end of each archive read and summed. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadBytes:
-      description: "Bytes the archive reads reserved, counted the same way as Requests. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Bytes the archive reads reserved, counted the same way as Requests. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesTotal:
-      description: "Candidate data files. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Candidate data files. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesRead:
-      description: "Data files read for their rows (files a dictionary check excluded are not counted); summed over the archive reads of the page. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Data files read for their rows (files a dictionary check excluded are not counted); summed over the archive reads of the page. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesSkipped:
-      description: "Data files proven to add nothing. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Data files proven to add nothing. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadFilesDictionarySkipped:
-      description: "Of those, files excluded by a dictionary check. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Of those, files excluded by a dictionary check. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadDictionaryFallbacks:
-      description: "Dictionary checks that failed or timed out without an answer (the file was then read or skipped by another proof). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Dictionary checks that failed or timed out without an answer (the file was then read or skipped by another proof). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadSummaryCacheHits:
-      description: "Cached file summaries used. Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Cached file summaries used. Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadSummaryLaneMs:
-      description: "Milliseconds of the summary allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Milliseconds of the summary allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0
     LogReadDictionaryLaneMs:
-      description: "Milliseconds of the dictionary-check allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer."
+      description: 'Milliseconds of the dictionary-check allowance used (parallel waits add up; a lane that timed out counts its whole allowance). Present only when the page was read newest first from the archive; a non-negative integer.'
       schema:
         type: integer
         minimum: 0

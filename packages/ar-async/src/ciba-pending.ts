@@ -65,6 +65,7 @@ export async function cibaPendingHandler(c: Context<{ Bindings: Env }>) {
     const loginHint = c.req.query('login_hint');
     const userId = c.req.query('user_id');
     const authenticatedUser = await getAuthenticatedAsyncUser(c, tenantId);
+    if (authenticatedUser instanceof Response) return authenticatedUser;
     const mockAuthEnabled = await isMockAuthEnabled(c.env);
     if (!authenticatedUser && !mockAuthEnabled) {
       return createErrorResponse(c, AR_ERROR_CODES.AUTH_LOGIN_REQUIRED);

@@ -161,6 +161,7 @@ export async function deviceVerifyApiHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const authenticatedUser = await getAuthenticatedAsyncUser(c, tenantId);
+    if (authenticatedUser instanceof Response) return authenticatedUser;
     if (!authenticatedUser && !mockAuthEnabled) {
       return c.json(
         {

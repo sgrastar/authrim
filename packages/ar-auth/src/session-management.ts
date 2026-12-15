@@ -37,6 +37,7 @@ import {
   getBrowserStateCookieSameSite,
   generateBrowserState,
   BROWSER_STATE_COOKIE_NAME,
+  isAccountLifecycleUnavailable,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 import { resolveSessionTtl } from './session-ttl';
@@ -55,6 +56,17 @@ function normalizeSessionOrigin(value: string | undefined | null): string | null
   } catch {
     return null;
   }
+}
+
+/** Core cannot say whether the account may keep its session: a temporary failure (503). */
+function lifecycleUnavailable(c: Context<{ Bindings: Env }>) {
+  return c.json(
+    {
+      error: 'temporarily_unavailable',
+      error_description: 'The account state is temporarily unavailable',
+    },
+    503
+  );
 }
 
 /**
@@ -152,6 +164,7 @@ export async function issueSessionTokenHandler(c: Context<{ Bindings: Env }>) {
     });
   } catch (error) {
     log.error('Issue session token error', { action: 'issue_token' }, error as Error);
+    if (isAccountLifecycleUnavailable(error)) return lifecycleUnavailable(c);
     return c.json(
       {
         error: 'server_error',
@@ -301,7 +314,8 @@ export async function verifySessionTokenHandler(c: Context<{ Bindings: Env }>) {
         expires_at: newSession.expiresAt,
         verified: true,
       });
-    } catch {
+    } catch (error) {
+      if (isAccountLifecycleUnavailable(error)) return lifecycleUnavailable(c);
       log.warn('Failed to create RP session', { action: 'create_rp_session' });
       return c.json(
         { error: 'server_error', error_description: 'Failed to create RP session' },
@@ -310,6 +324,7 @@ export async function verifySessionTokenHandler(c: Context<{ Bindings: Env }>) {
     }
   } catch (error) {
     log.error('Verify session token error', { action: 'verify_token' }, error as Error);
+    if (isAccountLifecycleUnavailable(error)) return lifecycleUnavailable(c);
     return c.json(
       {
         error: 'server_error',
@@ -463,6 +478,7 @@ export async function sessionStatusHandler(c: Context<{ Bindings: Env }>) {
     });
   } catch (error) {
     log.error('Session status error', { action: 'status' }, error as Error);
+    if (isAccountLifecycleUnavailable(error)) return lifecycleUnavailable(c);
     return c.json(
       {
         error: 'server_error',
@@ -633,6 +649,7 @@ export async function refreshSessionHandler(c: Context<{ Bindings: Env }>) {
     });
   } catch (error) {
     log.error('Refresh session error', { action: 'refresh' }, error as Error);
+    if (isAccountLifecycleUnavailable(error)) return lifecycleUnavailable(c);
     return c.json(
       {
         error: 'server_error',

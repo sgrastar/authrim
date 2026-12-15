@@ -21,6 +21,16 @@ export interface RuntimeDataPorts {
     accountId: string;
     nowMs?: number;
   }): Promise<AccountCoreDataContext>;
+  /**
+   * The account's Core database for the session lifecycle gate, whatever the account's state (the
+   * gate reads the state itself; this never permits authentication). Absent: the gate fails closed.
+   * `not_found` when the directory routes no such account.
+   */
+  resolveAccountCoreForLifecycleGate?(input: {
+    tenantId: string;
+    accountId: string;
+    nowMs?: number;
+  }): Promise<DatabaseSource | 'not_found'>;
   /** Audit resolution must also work for inactive accounts without permitting authentication. */
   resolveAccountPiiForAudit(input: {
     tenantId: string;

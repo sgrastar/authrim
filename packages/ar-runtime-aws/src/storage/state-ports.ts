@@ -147,6 +147,20 @@ export interface AccountAuthStateStore {
     lifecycle: AccountAuthenticationLifecycle,
     sourceVersionMs: number
   ): Promise<AccountAuthenticationSnapshot>;
+  /** Adopt Core's lifecycle (ar-lib-core account-lifecycle/adopt.ts), one conditional write. */
+  adoptCoreLifecycleRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    lifecycle: AccountAuthenticationLifecycle,
+    coreVersionMs: number,
+    operationId: string | null,
+    nowMs: number
+  ): Promise<{
+    state: AccountAuthenticationSnapshot;
+    endedSessions: never[];
+    changed: boolean;
+  }>;
   advancePasskeyCounterRpc(
     tenantId: string,
     userId: string,

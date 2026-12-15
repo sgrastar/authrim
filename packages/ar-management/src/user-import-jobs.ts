@@ -2,6 +2,7 @@ import {
   AccountCreationOperationRepository,
   hashAccountCreationRequest,
 } from './account-creation-operation';
+import { accountLifecycleAuditFromJob } from './account-lifecycle-audit';
 import { executeDurableInitialAccountDirectoryWrite } from './account-directory-producer';
 import { writeCanonicalAccountAuthoritative } from './account-authoritative-write';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
@@ -20,7 +21,9 @@ import {
   resolveAuthCorePersistenceAdapterFromEnv,
   resolveCustomClaimRuntimeSourcesFromEnv,
   syncUserLifecycleState,
-  transitionAccountAuthenticationState,
+  createEnvAccountAuthStateFollower,
+  type AccountLifecycleAudit,
+  transitionAccountLifecycleOnCore,
   validateCustomClaimWrite,
   DefaultIALUnavailableError,
   InitialAssuranceRecordError,
@@ -271,6 +274,24 @@ interface UserImportRuntime {
     nonPiiDb: DatabaseAdapter;
     piiDb: DatabaseAdapter;
   };
+}
+
+/** The audit an imported row's lifecycle change co-commits (fails closed without DB_ADMIN). */
+function importLifecycleAudit(
+  runtime: { env: Env; jobId: string },
+  target: string
+): AccountLifecycleAudit {
+  const action =
+    target === 'suspended'
+      ? 'user.suspended'
+      : target === 'locked'
+        ? 'user.locked'
+        : target === 'active'
+          ? 'user.activated'
+          : 'user.lifecycle_changed';
+  return accountLifecycleAuditFromJob(runtime.env, action, 'user-import', {
+    job_id: runtime.jobId,
+  });
 }
 
 interface CsvRecordParseResult {
@@ -751,6 +772,11 @@ async function createUserImportRuntime(
   };
 }
 
+/** The job's request time (admin_jobs.created_at); a runtime without one asks now. */
+function importRequestedAtMs(runtime: { importedAt?: number }): number {
+  return runtime.importedAt ?? Date.now();
+}
+
 function isImportedUserActive(input: Pick<ImportedUserRowInput, 'status' | 'lifecycle_state'>) {
   if (input.lifecycle_state) {
     return input.lifecycle_state === 'active';
@@ -876,14 +902,24 @@ async function createImportedUser(
             });
             const lifecycle = importedAccountAuthenticationLifecycle(input) ?? 'active';
             if (lifecycle !== 'active')
-              await transitionAccountAuthenticationState(runtime.env, {
-                tenantId: runtime.tenantId,
-                userId,
-                lifecycle,
-                sourceVersionMs: Date.now(),
-                operationId: context.publication.operationId,
-                revokeSessions: true,
-              });
+              // Core decides the imported restriction; a retry of this creation finds it applied.
+              await transitionAccountLifecycleOnCore(
+                {
+                  core: ensureDatabaseAdapter(context.tenantCoreUsers, 'csv-account-lifecycle'),
+                  authState: createEnvAccountAuthStateFollower(runtime.env),
+                },
+                {
+                  tenantId: runtime.tenantId,
+                  userId,
+                  lifecycleState: lifecycle,
+                  status: lifecycle,
+                  operationId: context.publication.operationId,
+                  // The job's request time: an administrator's change requested after the job
+                  // was submitted wins over the imported state.
+                  requestedVersionMs: importRequestedAtMs(runtime),
+                  audit: importLifecycleAudit(runtime, lifecycle),
+                }
+              );
             else
               await syncUserLifecycleState({
                 db: context.tenantCoreUsers,
@@ -893,6 +929,8 @@ async function createImportedUser(
                 tenantId: runtime.tenantId,
                 userId,
                 accountAuthenticationEnv: runtime.env,
+                requestedAtMs: importRequestedAtMs(runtime),
+                lifecycleAudit: importLifecycleAudit(runtime, 'user.lifecycle_changed'),
               });
           }
         );
@@ -980,65 +1018,72 @@ async function updateImportedUser(
     'csv:user-update',
     async () => {
       const targetLifecycle = importedAccountAuthenticationLifecycle(input);
-      const lifecycleVersionMs = Date.now();
-      if (targetLifecycle && targetLifecycle !== 'active') {
-        await transitionAccountAuthenticationState(runtime.env, {
-          tenantId: runtime.tenantId,
-          userId,
-          lifecycle: targetLifecycle,
-          sourceVersionMs: lifecycleVersionMs,
-          operationId: crypto.randomUUID(),
-          revokeSessions: true,
-        });
-      }
 
-      await runtime.runtimeUsers.syncUser({
-        userId,
-        email: input.email,
-        name: input.name ?? existingUser.name,
-        active:
-          input.status !== undefined || input.lifecycle_state !== undefined
-            ? isImportedUserActive(input)
-            : existingUser.active === 1,
-        emailVerified: input.email_verified ?? Boolean(existingUser.email_verified),
-        phoneNumberVerified:
-          input.phone_number_verified ?? Boolean(existingUser.phone_number_verified),
-        userType,
-        sourceRef: 'management:user-import',
-        piiFields: {
-          email: true,
-          name: input.name !== undefined,
-          phone_number: input.phone_number !== undefined,
-          given_name: input.given_name !== undefined,
-          family_name: input.family_name !== undefined,
-          nickname: input.nickname !== undefined,
-          preferred_username: input.preferred_username !== undefined,
-          picture: input.picture !== undefined,
-        },
-        sensitiveValues: {
-          email: input.email,
-          name: input.name,
-          phone_number: input.phone_number,
-          given_name: input.given_name,
-          family_name: input.family_name,
-          nickname: input.nickname,
-          preferred_username: input.preferred_username,
-          picture: input.picture,
-        },
-        inlineProfileFields: {
-          ...(input.status ? { 'runtime.status': input.status } : {}),
-          ...(input.lifecycle_state ? { 'runtime.lifecycle_state': input.lifecycle_state } : {}),
-        },
-      });
-      if (targetLifecycle === 'active') {
-        await transitionAccountAuthenticationState(runtime.env, {
-          tenantId: runtime.tenantId,
+      await runtime.runtimeUsers.syncUser(
+        {
           userId,
-          lifecycle: 'active',
-          sourceVersionMs: lifecycleVersionMs,
-          operationId: crypto.randomUUID(),
-          revokeSessions: false,
-        });
+          email: input.email,
+          name: input.name ?? existingUser.name,
+          active:
+            input.status !== undefined || input.lifecycle_state !== undefined
+              ? isImportedUserActive(input)
+              : existingUser.active === 1,
+          emailVerified: input.email_verified ?? Boolean(existingUser.email_verified),
+          phoneNumberVerified:
+            input.phone_number_verified ?? Boolean(existingUser.phone_number_verified),
+          userType,
+          sourceRef: 'management:user-import',
+          piiFields: {
+            email: true,
+            name: input.name !== undefined,
+            phone_number: input.phone_number !== undefined,
+            given_name: input.given_name !== undefined,
+            family_name: input.family_name !== undefined,
+            nickname: input.nickname !== undefined,
+            preferred_username: input.preferred_username !== undefined,
+            picture: input.picture !== undefined,
+          },
+          sensitiveValues: {
+            email: input.email,
+            name: input.name,
+            phone_number: input.phone_number,
+            given_name: input.given_name,
+            family_name: input.family_name,
+            nickname: input.nickname,
+            preferred_username: input.preferred_username,
+            picture: input.picture,
+          },
+          inlineProfileFields: {
+            ...(input.status ? { 'runtime.status': input.status } : {}),
+            ...(input.lifecycle_state ? { 'runtime.lifecycle_state': input.lifecycle_state } : {}),
+          },
+        },
+        { keepExistingLifecycle: true }
+      );
+      // The runtime sync above kept the lifecycle: a status the row asks for is a lifecycle
+      // transition of its own, audited (Core decides; the authentication state follows). Core
+      // already there: settled only.
+      let lifecycleKept: string | null = null;
+      if (targetLifecycle) {
+        const transition = await transitionAccountLifecycleOnCore(
+          {
+            core: runtime.coreAdapter,
+            authState: createEnvAccountAuthStateFollower(runtime.env),
+          },
+          {
+            tenantId: runtime.tenantId,
+            userId,
+            lifecycleState: targetLifecycle,
+            status: targetLifecycle,
+            operationId: crypto.randomUUID(),
+            // The job's request time, as every job path orders by: a change an administrator
+            // requested after the job was submitted is never lifted by this row.
+            requestedVersionMs: importRequestedAtMs(runtime),
+            audit: importLifecycleAudit(runtime, targetLifecycle),
+            convergeOnTarget: true,
+          }
+        );
+        if (transition.outcome === 'superseded') lifecycleKept = transition.snapshot.lifecycleState;
       }
 
       const hasCustomFieldChanges =
@@ -1064,6 +1109,8 @@ async function updateImportedUser(
           tenantId: runtime.tenantId,
           userId,
           accountAuthenticationEnv: runtime.env,
+          requestedAtMs: importRequestedAtMs(runtime),
+          lifecycleAudit: importLifecycleAudit(runtime, 'user.lifecycle_changed'),
         });
       }
 
@@ -1088,7 +1135,11 @@ async function updateImportedUser(
       return {
         outcome: 'updated',
         userId,
-        message: `Updated user ${input.email}`,
+        // Not applied: a later request decided the state, and the row says so.
+        message:
+          lifecycleKept === null
+            ? `Updated user ${input.email}`
+            : `Updated user ${input.email}; status kept as ${lifecycleKept} (changed after this import was requested)`,
       };
     }
   );

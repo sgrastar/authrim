@@ -133,6 +133,9 @@ const mockRenameStoredCustomClaimData = vi.fn(
   }
 );
 
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   const selectMockAdapter = (db: unknown) => {

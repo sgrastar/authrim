@@ -9,6 +9,7 @@
  * All endpoints require admin authentication via adminAuthMiddleware()
  */
 
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import {
   mayManageEndUserRole,
   ROLE_TIER_BELOW_WILDCARD,
@@ -189,6 +190,7 @@ function revocationContext(
         stable?.id,
         stable?.at
       ),
+    lifecycleAudit: () => accountLifecycleAuditFromContext(c, 'user.suspended'),
     // The removal is done and answered; caches that cannot be dropped expire on their own.
     onCacheFailure: 'warn',
   };

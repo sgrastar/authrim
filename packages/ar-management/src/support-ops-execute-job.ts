@@ -1,4 +1,5 @@
 /** Bounded Support Ops coordinator. Admin ownership is checked before every remote effect. */
+import { accountLifecycleAuditFromEnv } from '@authrim/ar-lib-core';
 import {
   getSessionRevocationStore,
   getSupportOpsResource,
@@ -375,7 +376,28 @@ async function run(
             current.lifecycle === 'suspended';
           try {
             active.account_result = await effect(6, () =>
-              suspendSupportOpsAccountOnce(store.adapter, mutation, apply, startedMs, deadline)
+              suspendSupportOpsAccountOnce(
+                store.adapter,
+                mutation,
+                apply,
+                startedMs,
+                deadline,
+                accountLifecycleAuditFromEnv(
+                  env,
+                  'user.suspended',
+                  {
+                    admin_user_id: jobConfig.executor,
+                    ip_address: 'internal',
+                    user_agent: 'internal',
+                    inline_metadata: {
+                      admin_actor_type: 'unrecorded',
+                      admin_actor_id: jobConfig.executor,
+                      admin_auth_method: 'deferred',
+                    },
+                  },
+                  { job_id: job.id, support_ops_action_id: jobConfig.action_id }
+                )
+              )
             );
             await save();
           } catch (error) {

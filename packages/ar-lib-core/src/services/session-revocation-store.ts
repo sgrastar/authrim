@@ -5,6 +5,7 @@ import type {
   AccountAuthenticationLifecycle,
   AccountAuthenticationSnapshot,
 } from '../durable-objects/SessionRevocationStore';
+import type { AccountAuthStateFollower } from './account-lifecycle/service';
 
 export const SESSION_REVOCATION_AUTHORITY = 'user-session-do-v1' as const;
 
@@ -33,6 +34,32 @@ export function getSessionRevocationStore(
 export interface AccountAuthenticationHydration {
   lifecycle: AccountAuthenticationLifecycle;
   sourceVersionMs: number;
+  /** The lifecycle version and operation the Core account records, when any. */
+  lifecycleVersionMs?: number | null;
+  lifecycleOperationId?: string | null;
+}
+
+/**
+ * An uninitialized state starts by adopting Core (the same rule as every later change), at the
+ * version and operation Core recorded; without a recorded one, at the account's update time.
+ */
+function adoptHydration(
+  store: DurableObjectStub<SessionRevocationStore>,
+  tenantId: string,
+  userId: string,
+  hydration: AccountAuthenticationHydration
+): Promise<AccountAuthenticationSnapshot> {
+  return store
+    .adoptCoreLifecycleRpc(
+      tenantId,
+      userId,
+      `account:${userId}`,
+      hydration.lifecycle,
+      hydration.lifecycleVersionMs ?? hydration.sourceVersionMs,
+      hydration.lifecycleOperationId ?? null,
+      Date.now()
+    )
+    .then((result) => result.state);
 }
 
 export function isAccountAuthenticationDeniedError(error: unknown): boolean {
@@ -56,13 +83,8 @@ async function initializeAccountAuthenticationState(
 ): Promise<void> {
   const hydration = await loader();
   if (!hydration) throw new Error('account_authentication_not_allowed');
-  await store.initializeAccountStateRpc(
-    tenantId,
-    userId,
-    `account:${userId}`,
-    hydration.lifecycle,
-    hydration.sourceVersionMs
-  );
+  const state = await store.getAccountStateRpc(tenantId, userId, `account:${userId}`);
+  if (state.lifecycle === null) await adoptHydration(store, tenantId, userId, hydration);
 }
 
 export async function ensureAccountAuthenticationState(
@@ -73,17 +95,15 @@ export async function ensureAccountAuthenticationState(
 ): Promise<AccountAuthenticationSnapshot> {
   const accountId = `account:${userId}`;
   const store = getSessionRevocationStore(env, tenantId, userId);
-  let state = await store.getAccountStateRpc(tenantId, userId, accountId);
+  let state: AccountAuthenticationSnapshot = await store.getAccountStateRpc(
+    tenantId,
+    userId,
+    accountId
+  );
   if (state.lifecycle === null) {
     const hydration = await loader();
     if (!hydration) throw new Error('account_authentication_not_allowed');
-    state = await store.initializeAccountStateRpc(
-      tenantId,
-      userId,
-      accountId,
-      hydration.lifecycle,
-      hydration.sourceVersionMs
-    );
+    state = await adoptHydration(store, tenantId, userId, hydration);
   }
   if (state.lifecycle !== 'active') throw new Error('account_authentication_not_allowed');
   return state;
@@ -188,13 +208,10 @@ export async function initializeAccountAuthenticationFromAccount(
   userId: string,
   hydration: AccountAuthenticationHydration
 ): Promise<AccountAuthenticationSnapshot> {
-  return getSessionRevocationStore(env, tenantId, userId).initializeAccountStateRpc(
-    tenantId,
-    userId,
-    `account:${userId}`,
-    hydration.lifecycle,
-    hydration.sourceVersionMs
-  );
+  const store = getSessionRevocationStore(env, tenantId, userId);
+  const state = await store.getAccountStateRpc(tenantId, userId, `account:${userId}`);
+  if (state.lifecycle !== null) return state;
+  return adoptHydration(store, tenantId, userId, hydration);
 }
 
 export async function transitionAccountAuthenticationState(
@@ -243,6 +260,46 @@ export async function transitionAccountAuthenticationStateEndingSessions(
     Date.now()
   );
   return { state, endedSessionIds: endedSessions.map((entry) => entry.sessionId) };
+}
+
+/**
+ * The account's authentication state adopts its Core account's lifecycle (Core decides; see
+ * account-lifecycle/adopt.ts). Returns the sessions it ended when it moved the epoch.
+ */
+export async function adoptCoreAccountLifecycle(
+  env: SessionRevocationEnv,
+  input: {
+    tenantId: string;
+    userId: string;
+    lifecycle: AccountAuthenticationLifecycle;
+    versionMs: number;
+    operationId: string | null;
+  }
+): Promise<{ state: AccountAuthenticationSnapshot; endedSessionIds: string[] }> {
+  const result = await getSessionRevocationStore(
+    env,
+    input.tenantId,
+    input.userId
+  ).adoptCoreLifecycleRpc(
+    input.tenantId,
+    input.userId,
+    `account:${input.userId}`,
+    input.lifecycle,
+    input.versionMs,
+    input.operationId,
+    Date.now()
+  );
+  return {
+    state: result.state,
+    endedSessionIds: result.endedSessions.map((entry) => entry.sessionId),
+  };
+}
+
+/** The authentication-state follower of AccountLifecycleService on this runtime. */
+export function createEnvAccountAuthStateFollower(
+  env: SessionRevocationEnv
+): AccountAuthStateFollower {
+  return { adopt: (input) => adoptCoreAccountLifecycle(env, input) };
 }
 
 /**

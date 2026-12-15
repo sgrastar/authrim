@@ -11,6 +11,7 @@
  * Callers pass the store the row lives in (an account's shard for routed tenants) and how to
  * audit (the request's context, so the entry carries who did it and from where).
  */
+import type { AccountLifecycleAudit } from '@authrim/ar-lib-core';
 import {
   invalidateSubjectRBACCache,
   invalidateUserCache,
@@ -38,6 +39,8 @@ export interface RevocationContext {
   /** The store holding the user's account, role assignments and memberships. */
   adapter: DatabaseAdapter;
   audit: RevocationAudit;
+  /** The audit a suspension's lifecycle change co-commits (account-lifecycle-audit.ts). */
+  lifecycleAudit: () => Promise<AccountLifecycleAudit>;
   log: Logger;
   /**
    * When the caches cannot be dropped: 'throw' fails the removal so it is done again (access
@@ -168,6 +171,7 @@ export async function suspendAccount(
     versionMs: input.versionMs,
     operationId: input.operationId,
     revokeSessions: true,
+    audit: await context.lifecycleAudit(),
   });
   if (transition === 'superseded') {
     // Replaced after it was read: a started one is still finished, one not started is refused.

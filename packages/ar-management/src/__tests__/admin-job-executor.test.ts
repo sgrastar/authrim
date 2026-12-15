@@ -89,6 +89,14 @@ const {
   mockAuditSessionEndLogout: vi.fn(),
 }));
 
+// Each account's transition goes through AccountLifecycleService (tested over the real Core
+// schema in account-lifecycle-service-real-sql.test.ts and account-status.test.ts).
+const bulkLifecycle = vi.hoisted(() => ({ transition: vi.fn() }));
+vi.mock('../account-status', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-status')>()),
+  transitionAccountLifecycle: bulkLifecycle.transition,
+}));
+
 vi.mock('../session-end-logout', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../session-end-logout')>()),
   enqueueSessionEndLogout: mockEnqueueSessionEndLogout,
@@ -257,6 +265,7 @@ describe('generic admin job executor', () => {
     );
     mockTransition.mockReset();
     mockTransition.mockResolvedValue({ lifecycle: 'suspended' });
+    bulkLifecycle.transition.mockReset().mockResolvedValue('taken');
     // A transition that revokes sessions goes through the variant returning the ended sessions.
     mockTransitionEndingSessions.mockReset();
     mockTransitionEndingSessions.mockImplementation(async (env: unknown, input: unknown) => ({
@@ -1070,120 +1079,6 @@ describe('generic admin job executor', () => {
     );
   });
 
-  it('claims and completes a tenant-scoped bulk user update job', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-1',
-        tenant_id: 'tenant-a',
-        job_type: 'users/bulk-update',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          fields: ['status'],
-          values: { status: 'suspended' },
-          filter: { lifecycle_state: 'active' },
-          dry_run: false,
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    expect(mockAdapter.execute).toHaveBeenNthCalledWith(
-      1,
-      expect.stringContaining("SET status = 'processing'"),
-      expect.arrayContaining(['job-1', 'tenant-a'])
-    );
-    // The authentication state first, then the account and its subject, as this job's transition
-    // (its version and an operation per account), taken only while no newer one was.
-    expect(mockTransition).toHaveBeenCalledWith(expect.anything(), {
-      tenantId: 'tenant-a',
-      userId: 'user-1',
-      lifecycle: 'suspended',
-      sourceVersionMs: 1000,
-      operationId: 'bulk-job:job-1:user-1',
-      revokeSessions: true,
-    });
-    const [statements] = mockAdapter.batch.mock.calls[0] as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements[0].sql).toContain('SET lifecycle_state = ?');
-    // An account being deleted, or deleted, is never set otherwise.
-    expect(statements[0].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
-    expect(statements[0].sql).toContain("'$.lifecycle_operation_id', ? || user_id");
-    expect(statements[0].params).toEqual(
-      expect.arrayContaining(['suspended', 1000, 'bulk-job:job-1:', 'tenant-a', 'user-1'])
-    );
-    expect(statements[1].sql).toContain('UPDATE identity_subjects SET lifecycle_state = ?');
-    // A subject being deleted is never set back, and only along with its account's change.
-    expect(statements[1].sql).toContain("lifecycle_state NOT IN ('deleting', 'deleted')");
-    expect(statements[1].params).toEqual(expect.arrayContaining(['suspended']));
-    expect(mockAdapter.execute).toHaveBeenLastCalledWith(
-      expect.stringContaining('SET status = ?, progress = ?, result = ?'),
-      expect.arrayContaining([
-        'completed',
-        expect.any(String),
-        expect.any(String),
-        'job-1',
-        'tenant-a',
-      ])
-    );
-  });
-
-  it('tells the relying parties of the sessions a suspending bulk job ended', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-1',
-        tenant_id: 'tenant-a',
-        job_type: 'users/bulk-update',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          fields: ['status'],
-          values: { status: 'suspended' },
-          filter: { lifecycle_state: 'active' },
-          dry_run: false,
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }, { id: 'user-2' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 2 });
-    mockTransitionEndingSessions.mockImplementation(
-      async (_env: unknown, input: { userId: string }) => ({
-        state: { lifecycle: 'suspended' },
-        endedSessionIds: [`${input.userId}-session`],
-      })
-    );
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    // Kept as admin jobs for the scheduled run (no response to answer first).
-    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledTimes(1);
-    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
-      tenantId: 'tenant-a',
-      sessions: [
-        { userId: 'user-1', sessionId: 'user-1-session' },
-        { userId: 'user-2', sessionId: 'user-2-session' },
-      ],
-      trigger: { action: 'bulk_user_update', operationId: 'job-1' },
-    });
-    expect(mockSendSessionEndLogout).not.toHaveBeenCalled();
-    // The audit names the job that started the logout, for each user.
-    expect(mockAuditSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
-      tenantId: 'tenant-a',
-      sessions: [
-        { userId: 'user-1', sessionId: 'user-1-session' },
-        { userId: 'user-2', sessionId: 'user-2-session' },
-      ],
-      trigger: { action: 'bulk_user_update', operationId: 'job-1' },
-      jobIds: ['logout-job-1'],
-    });
-  });
-
   it('runs logout jobs every minute, apart from the other admin jobs', async () => {
     mockAdapter.query.mockResolvedValue([]);
     await processPendingSessionEndLogoutJobs({ DB_ADMIN: mockAdminDb } as never, logger);
@@ -1226,107 +1121,6 @@ describe('generic admin job executor', () => {
     expect(claimSql).toContain('next_run_at = NULL');
   });
 
-  it('sends the downstream logout at once when it cannot be kept as jobs', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-1',
-        tenant_id: 'tenant-a',
-        job_type: 'users/bulk-update',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          fields: ['status'],
-          values: { status: 'suspended' },
-          filter: { lifecycle_state: 'active' },
-          dry_run: false,
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    mockTransitionEndingSessions.mockResolvedValue({
-      state: { lifecycle: 'suspended' },
-      endedSessionIds: ['session-1'],
-    });
-    mockEnqueueSessionEndLogout.mockRejectedValueOnce(new Error('admin database unavailable'));
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    expect(mockSendSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
-      tenantId: 'tenant-a',
-      sessions: [{ userId: 'user-1', sessionId: 'session-1' }],
-      trigger: { action: 'bulk_user_update', operationId: 'job-1' },
-    });
-  });
-
-  it('still tells the relying parties when a later step of the batch fails', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-1',
-        tenant_id: 'tenant-a',
-        job_type: 'users/bulk-update',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          fields: ['status'],
-          values: { status: 'locked' },
-          filter: { lifecycle_state: 'active' },
-          dry_run: false,
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    mockAdapter.batch.mockRejectedValueOnce(new Error('database unavailable'));
-    mockTransitionEndingSessions.mockResolvedValue({
-      state: { lifecycle: 'locked' },
-      endedSessionIds: ['session-1'],
-    });
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ sessions: [{ userId: 'user-1', sessionId: 'session-1' }] })
-    );
-  });
-
-  it('activating accounts in bulk ends no session and tells no one', async () => {
-    mockAdapter.query.mockResolvedValueOnce([
-      {
-        id: 'job-1',
-        tenant_id: 'tenant-a',
-        job_type: 'users/bulk-update',
-        status: 'pending',
-        progress: null,
-        config: JSON.stringify({
-          fields: ['is_active'],
-          values: { is_active: true },
-          filter: { lifecycle_state: 'deprovisioned' },
-          dry_run: false,
-        }),
-        created_at: 1,
-      },
-    ]);
-    mockAdapter.query.mockResolvedValueOnce([{ id: 'user-1' }]);
-    mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT user_id AS id') ? [{ id: 'user-1', version: 1000 }] : []
-    );
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    mockTransition.mockResolvedValue({ lifecycle: 'active' });
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    expect(mockTransition).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({ userId: 'user-1', lifecycle: 'active', revokeSessions: false })
-    );
-    expect(mockTransitionEndingSessions).not.toHaveBeenCalled();
-    expect(mockEnqueueSessionEndLogout).not.toHaveBeenCalled();
-  });
-
   it('keeps bulk user update jobs processing across chunks', async () => {
     mockAdapter.query
       .mockResolvedValueOnce([
@@ -1362,68 +1156,6 @@ describe('generic admin job executor', () => {
         'tenant-a',
       ])
     );
-  });
-
-  it('activates with a numeric is_active as the job transition of its stored version', async () => {
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: 'job-1',
-          tenant_id: 'tenant-a',
-          job_type: 'users/bulk-update',
-          status: 'pending',
-          progress: null,
-          config: JSON.stringify({
-            fields: ['is_active'],
-            values: { is_active: 1 },
-            lifecycle_version_ms: 1_800_000_000_123,
-          }),
-          created_at: 1,
-        },
-      ])
-      .mockResolvedValueOnce([{ id: 'user-1' }, { id: 'user-2' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 2 });
-    // Both accounts take it; user-2's authentication state holds a newer transition, so its
-    // sign-in stays refused (activating it again settles it) and it counts as failed.
-    mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT user_id AS id')
-        ? [
-            { id: 'user-1', version: 1_800_000_000_123 },
-            { id: 'user-2', version: 1_800_000_000_123 },
-          ]
-        : []
-    );
-    mockTransition.mockImplementation(async (_env: unknown, input: { userId: string }) => {
-      if (input.userId === 'user-2') throw new Error('account_authentication_lifecycle_stale');
-      return { lifecycle: 'active' };
-    });
-    // Its state holds that newer suspension.
-    mockReadState.mockImplementation(async (_env: unknown, _tenant: string, userId: string) => ({
-      lifecycle: userId === 'user-2' ? 'suspended' : 'active',
-    }));
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    // The accounts first, with their subjects, then the authentication state.
-    const [statements] = mockAdapter.batch.mock.calls[0] as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements[0].params.slice(0, 2)).toEqual(['active', 'active']);
-    expect(statements[0].params).toEqual(expect.arrayContaining(['user-1', 'user-2']));
-    expect(statements[1].params[0]).toBe('active');
-    expect(mockAdapter.batch.mock.invocationCallOrder[0]).toBeLessThan(
-      mockTransition.mock.invocationCallOrder[0]
-    );
-    expect(mockTransition).toHaveBeenCalledWith(
-      expect.anything(),
-      expect.objectContaining({
-        lifecycle: 'active',
-        sourceVersionMs: 1_800_000_000_123,
-        revokeSessions: false,
-      })
-    );
-    const completion = mockAdapter.execute.mock.calls.at(-1)!;
-    expect(String((completion[1] as unknown[])[1])).toContain('"failed":1');
   });
 
   it('completes only once the cursor passes the last target, as targets leave the filter', async () => {
@@ -1467,119 +1199,209 @@ describe('generic admin job executor', () => {
     expect(String((finalUpdate[1] as unknown[])[1])).toContain('"processed":3');
   });
 
-  it('finishes accounts an earlier attempt of the job took under another version', async () => {
-    mockAdapter.query
-      .mockResolvedValueOnce([
-        {
-          id: 'job-1',
-          tenant_id: 'tenant-a',
-          job_type: 'users/bulk-update',
-          status: 'pending',
-          progress: null,
-          config: JSON.stringify({ fields: ['status'], values: { status: 'suspended' } }),
-          created_at: 1,
-        },
-      ])
-      .mockResolvedValueOnce([{ id: 'user-1' }])
-      .mockResolvedValue([]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    // The authentication state holds this job's transition from an earlier attempt (version 5000).
-    mockTransition.mockImplementation(async (_env: unknown, input: { sourceVersionMs: number }) => {
-      if (input.sourceVersionMs !== 5000) throw new Error('account_authentication_lifecycle_stale');
-      return {};
-    });
-    mockReadState.mockResolvedValue({
-      lifecycle: 'suspended',
-      lifecycleOperationId: 'bulk-job:job-1:user-1',
-      lifecycleVersionMs: 5000,
-    });
-    mockAdapter.queryOne.mockImplementation(async (sql: string) =>
-      sql.includes('primary_subject_id')
-        ? { id: 'account:user-1', primary_subject_id: 'subject:user-1' }
-        : { count: 1 }
-    );
-
-    await processPendingGenericAdminJobs({} as never, logger);
-
-    // The account is set under the version the authentication state took.
-    const statements = mockAdapter.batch.mock.calls.flatMap(
-      ([batch]) => batch as Array<{ sql: string; params: unknown[] }>
-    );
-    expect(
-      statements.some(
-        (statement) =>
-          statement.sql.includes('UPDATE identity_accounts') && statement.params.includes(5000)
-      )
-    ).toBe(true);
+  const bulkJob = (config: Record<string, unknown>, extra: Record<string, unknown> = {}) => ({
+    id: 'job-1',
+    tenant_id: 'tenant-a',
+    job_type: 'users/bulk-update',
+    status: 'pending',
+    progress: null,
+    config: JSON.stringify(config),
+    created_at: 1,
+    ...extra,
   });
 
-  it('finishes an activation an earlier attempt took, under the version its account recorded', async () => {
+  it('claims and completes a bulk user update, each account through the lifecycle service', async () => {
     mockAdapter.query
       .mockResolvedValueOnce([
-        {
-          id: 'job-1',
-          tenant_id: 'tenant-a',
-          job_type: 'users/bulk-update',
-          status: 'pending',
-          progress: JSON.stringify({ total: 1, processed: 0, succeeded: 0, failed: 0 }),
-          config: JSON.stringify({
-            fields: ['is_active'],
-            values: { is_active: true },
-            filter: { lifecycle_state: 'deprovisioned' },
-          }),
-          created_at: 1,
-        },
+        bulkJob({
+          fields: ['status'],
+          values: { status: 'suspended' },
+          filter: { lifecycle_state: 'active' },
+          dry_run: false,
+        }),
       ])
       .mockResolvedValueOnce([{ id: 'user-1' }]);
     mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    // The account took this job's activation in an earlier attempt, at version 5000 (a job made
-    // before versions were stored), and no longer matches the filter.
-    mockAdapter.query.mockImplementation(async (sql: string) =>
-      sql.includes('SELECT user_id AS id') ? [{ id: 'user-1', version: 5000 }] : []
-    );
-    mockTransition.mockResolvedValue({ lifecycle: 'active' });
 
     await processPendingGenericAdminJobs({} as never, logger);
 
-    // Selected again although it left the filter, as an account this job changed.
-    const [selectSql, selectParams] = mockAdapter.query.mock.calls[1];
-    expect(selectSql).toContain("json_extract(metadata_json, '$.lifecycle_operation_id') = ?");
-    expect(selectParams).toContain('bulk-job:job-1:');
-    expect(mockTransition).toHaveBeenCalledWith(
+    expect(mockAdapter.execute).toHaveBeenNthCalledWith(
+      1,
+      expect.stringContaining("SET status = 'processing'"),
+      expect.arrayContaining(['job-1', 'tenant-a'])
+    );
+    // This job's transition (its version and an operation per account): Core decides, the
+    // authentication state follows.
+    expect(bulkLifecycle.transition).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ userId: 'user-1', lifecycle: 'active', sourceVersionMs: 5000 })
+      mockAdapter,
+      expect.objectContaining({
+        tenantId: 'tenant-a',
+        userId: 'user-1',
+        lifecycle: 'suspended',
+        status: 'suspended',
+        versionMs: 1000,
+        operationId: 'bulk-job:job-1:user-1',
+        metadataPatch: { suspended_at: 1, suspended_until: null },
+      })
+    );
+    // No account SQL of its own (no json_set): the service owns the account row.
+    expect(mockAdapter.batch).not.toHaveBeenCalled();
+    // Selection also finds the accounts this job already changed, by portable text match.
+    const [selectSql, selectParams] = mockAdapter.query.mock.calls[1] as [string, unknown[]];
+    expect(selectSql).not.toContain('json_extract');
+    expect(selectSql).toContain('metadata_json LIKE ?');
+    expect(selectParams).toContain('%"lifecycle_operation_id":"bulk-job:job-1:');
+    expect(mockAdapter.execute).toHaveBeenLastCalledWith(
+      expect.stringContaining('SET status = ?, progress = ?, result = ?'),
+      expect.arrayContaining([
+        'completed',
+        expect.any(String),
+        expect.any(String),
+        'job-1',
+        'tenant-a',
+      ])
     );
   });
 
-  it('initializes authentication states from the accounts before activating them', async () => {
+  it('tells the relying parties of the sessions a suspending bulk job ended', async () => {
     mockAdapter.query
       .mockResolvedValueOnce([
-        {
-          id: 'job-1',
-          tenant_id: 'tenant-a',
-          job_type: 'users/bulk-update',
-          status: 'pending',
-          progress: JSON.stringify({ total: 1 }),
-          config: JSON.stringify({ fields: ['status'], values: { status: 'active' } }),
-          created_at: 1,
-        },
+        bulkJob({ fields: ['status'], values: { status: 'suspended' }, dry_run: false }),
       ])
-      .mockResolvedValueOnce([{ id: 'user-1' }]);
-    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
-    mockReadState.mockResolvedValue({ lifecycle: null });
-    const initialize = vi.mocked(
-      (await import('@authrim/ar-lib-core')).initializeAccountAuthenticationFromAccount
+      .mockResolvedValueOnce([{ id: 'user-1' }, { id: 'user-2' }]);
+    mockAdapter.queryOne.mockResolvedValue({ count: 2 });
+    bulkLifecycle.transition.mockImplementation(
+      async (
+        _env: unknown,
+        _adapter: unknown,
+        input: { userId: string; onSessionsEnded?: (ids: string[]) => void }
+      ) => {
+        input.onSessionsEnded?.([`${input.userId}-session`]);
+        return 'taken';
+      }
     );
 
     await processPendingGenericAdminJobs({} as never, logger);
 
-    expect(initialize).toHaveBeenCalledWith(expect.anything(), 'tenant-a', 'user-1', {
-      lifecycle: 'suspended',
-      sourceVersionMs: 2000,
+    const sessions = [
+      { userId: 'user-1', sessionId: 'user-1-session' },
+      { userId: 'user-2', sessionId: 'user-2-session' },
+    ];
+    const trigger = { action: 'bulk_user_update', operationId: 'job-1' };
+    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledTimes(1);
+    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
+      tenantId: 'tenant-a',
+      sessions,
+      trigger,
     });
-    expect(initialize.mock.invocationCallOrder[0]).toBeLessThan(
-      mockAdapter.batch.mock.invocationCallOrder[0]
+    expect(mockSendSessionEndLogout).not.toHaveBeenCalled();
+    expect(mockAuditSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
+      tenantId: 'tenant-a',
+      sessions,
+      trigger,
+      jobIds: ['logout-job-1'],
+    });
+  });
+
+  it('sends the downstream logout at once when it cannot be kept as jobs', async () => {
+    mockAdapter.query
+      .mockResolvedValueOnce([bulkJob({ fields: ['status'], values: { status: 'suspended' } })])
+      .mockResolvedValueOnce([{ id: 'user-1' }]);
+    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
+    bulkLifecycle.transition.mockImplementation(
+      async (_e: unknown, _a: unknown, input: { onSessionsEnded?: (ids: string[]) => void }) => {
+        input.onSessionsEnded?.(['session-1']);
+        return 'taken';
+      }
     );
+    mockEnqueueSessionEndLogout.mockRejectedValueOnce(new Error('admin database unavailable'));
+
+    await processPendingGenericAdminJobs({} as never, logger);
+
+    expect(mockSendSessionEndLogout).toHaveBeenCalledWith(expect.anything(), {
+      tenantId: 'tenant-a',
+      sessions: [{ userId: 'user-1', sessionId: 'session-1' }],
+      trigger: { action: 'bulk_user_update', operationId: 'job-1' },
+    });
+  });
+
+  it('still tells the relying parties when another account of the batch fails', async () => {
+    mockAdapter.query
+      .mockResolvedValueOnce([bulkJob({ fields: ['status'], values: { status: 'locked' } })])
+      .mockResolvedValueOnce([{ id: 'user-1' }, { id: 'user-2' }]);
+    mockAdapter.queryOne.mockResolvedValue({ count: 2 });
+    bulkLifecycle.transition.mockImplementation(
+      async (
+        _e: unknown,
+        _a: unknown,
+        input: { userId: string; onSessionsEnded?: (ids: string[]) => void }
+      ) => {
+        if (input.userId === 'user-2') throw new Error('database unavailable');
+        input.onSessionsEnded?.(['session-1']);
+        return 'taken';
+      }
+    );
+
+    await processPendingGenericAdminJobs({} as never, logger);
+
+    expect(mockEnqueueSessionEndLogout).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ sessions: [{ userId: 'user-1', sessionId: 'session-1' }] })
+    );
+  });
+
+  it('activates with a numeric is_active at its stored version; refused and superseded count as failed', async () => {
+    mockAdapter.query
+      .mockResolvedValueOnce([
+        bulkJob({
+          fields: ['is_active'],
+          values: { is_active: 1 },
+          lifecycle_version_ms: 1_800_000_000_123,
+        }),
+      ])
+      .mockResolvedValueOnce([{ id: 'user-1' }, { id: 'user-2' }, { id: 'user-3' }]);
+    mockAdapter.queryOne.mockResolvedValue({ count: 3 });
+    const { AccountLifecycleError } = await import('@authrim/ar-lib-core');
+    bulkLifecycle.transition.mockImplementation(
+      async (_e: unknown, _a: unknown, input: { userId: string }) => {
+        if (input.userId === 'user-2') return 'superseded';
+        if (input.userId === 'user-3')
+          throw new AccountLifecycleError('account_lifecycle_terminal');
+        return 'taken';
+      }
+    );
+
+    await processPendingGenericAdminJobs({} as never, logger);
+
+    expect(bulkLifecycle.transition).toHaveBeenCalledWith(
+      expect.anything(),
+      mockAdapter,
+      expect.objectContaining({
+        lifecycle: 'active',
+        status: 'active',
+        versionMs: 1_800_000_000_123,
+        revokeSessions: false,
+      })
+    );
+    expect(mockEnqueueSessionEndLogout).not.toHaveBeenCalled();
+    const completion = mockAdapter.execute.mock.calls.at(-1)!;
+    expect(String((completion[1] as unknown[])[1])).toContain('"failed":2');
+    expect(String((completion[1] as unknown[])[1])).toContain('"succeeded":1');
+  });
+
+  it('leaves the job to retry when an account fails for another reason', async () => {
+    mockAdapter.query
+      .mockResolvedValueOnce([bulkJob({ fields: ['status'], values: { status: 'locked' } })])
+      .mockResolvedValueOnce([{ id: 'user-1' }]);
+    mockAdapter.queryOne.mockResolvedValue({ count: 1 });
+    bulkLifecycle.transition.mockRejectedValue(new Error('account_lifecycle_unavailable'));
+
+    await processPendingGenericAdminJobs({} as never, logger);
+
+    const last = mockAdapter.execute.mock.calls.at(-1)!;
+    expect(String(last[0])).not.toContain("'completed'");
+    expect(last[1]).not.toContain('completed');
   });
 
   it('refuses a bulk update setting more than one status field', () => {

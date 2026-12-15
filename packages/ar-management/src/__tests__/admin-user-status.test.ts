@@ -10,8 +10,19 @@ const mocks = vi.hoisted(() => ({
   transition: vi.fn<(env: unknown, input: unknown) => Promise<unknown>>(async () => ({
     lifecycle: 'active',
   })),
+  // The audited transition itself (AccountLifecycleService) is covered over real SQL in
+  // account-status-audited.test.ts and admin-account-status-sessions-routed-real-sql.test.ts.
+  audited: vi.fn<(...args: unknown[]) => Promise<'taken' | 'superseded'>>(async () => 'taken'),
 }));
 
+vi.mock('../account-status-audited', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-status-audited')>()),
+  transitionAccountLifecycleAudited: mocks.audited,
+}));
+
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
@@ -57,10 +68,7 @@ vi.mock('../admin-shared', async (importOriginal) => {
   };
 });
 
-import {
-  readAccountAuthenticationState,
-  transitionAccountAuthenticationState,
-} from '@authrim/ar-lib-core';
+import { readAccountAuthenticationState } from '@authrim/ar-lib-core';
 import { adminUserActivateHandler, adminUserLockHandler, adminUserSuspendHandler } from '../admin';
 
 // Admin operations are recorded through the forwarding shim (see the helper).
@@ -115,6 +123,7 @@ describe('admin user account status transitions', () => {
     );
     mocks.adapter.query.mockResolvedValue([]);
     mocks.audit.mockResolvedValue(undefined);
+    mocks.audited.mockReset().mockResolvedValue('taken');
     mocks.operationalLog.mockResolvedValue(undefined);
     mocks.retention.mockResolvedValue(90);
   });
@@ -217,25 +226,19 @@ describe('admin user account status transitions', () => {
     }
   );
 
-  it.each(['active', 'deleted'])(
-    'does not activate user already in terminal state %s',
-    async (status) => {
-      mocks.adapter.queryOne.mockResolvedValueOnce({
-        id: 'account-1',
-        lifecycle_state: status,
-        metadata_json: JSON.stringify({ status }),
-      });
-      expect(
-        (
-          await adminUserActivateHandler(
-            context({ body: { reason_code: 'investigation_cleared' } })
-          )
-        ).status
-      ).toBe(400);
-      expect(mocks.adapter.execute).not.toHaveBeenCalled();
-      expect(mocks.adapter.batch).not.toHaveBeenCalled();
-    }
-  );
+  it.each(['deleted'])('does not activate user already in terminal state %s', async (status) => {
+    mocks.adapter.queryOne.mockResolvedValueOnce({
+      id: 'account-1',
+      lifecycle_state: status,
+      metadata_json: JSON.stringify({ status }),
+    });
+    expect(
+      (await adminUserActivateHandler(context({ body: { reason_code: 'investigation_cleared' } })))
+        .status
+    ).toBe(400);
+    expect(mocks.adapter.execute).not.toHaveBeenCalled();
+    expect(mocks.adapter.batch).not.toHaveBeenCalled();
+  });
 
   it('activates a locked user and clears all restriction metadata', async () => {
     queueAccount('locked');
@@ -246,14 +249,21 @@ describe('admin user account status transitions', () => {
       status: 'active',
       previous_status: 'locked',
     });
-    // The account (status, version and cleared restrictions) and its subject, together.
-    expect(mocks.adapter.batch).toHaveBeenCalledTimes(1);
-    const [statements] = mocks.adapter.batch.mock.calls[0] as [
-      Array<{ sql: string; params: unknown[] }>,
-    ];
-    expect(statements).toHaveLength(2);
-    expect(statements[0].params).toEqual(
-      expect.arrayContaining(['active', null, 'account-1', 'tenant-a'])
+    // One audited transition: active, with every restriction cleared.
+    expect(mocks.audited).toHaveBeenCalledWith(
+      expect.anything(),
+      'user.activated',
+      expect.anything(),
+      expect.objectContaining({
+        lifecycle: 'active',
+        status: 'active',
+        metadataPatch: {
+          suspended_at: null,
+          suspended_until: null,
+          locked_at: null,
+          locked_until: null,
+        },
+      })
     );
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),
@@ -268,21 +278,12 @@ describe('admin user account status transitions', () => {
     ['activate', adminUserActivateHandler, 'locked'],
     ['suspend', adminUserSuspendHandler, 'active'],
   ] as const)(
-    'changes nothing when the authentication state took another transition first (%s)',
+    'answers 409 and records nothing when a newer transition got there first (%s)',
     async (_name, handler, current) => {
       queueAccount(current);
-      // Two changes of the same version: the authentication state takes one and refuses the
-      // other, which then never reaches the account (both paths ask it first).
-      vi.mocked(transitionAccountAuthenticationState).mockRejectedValueOnce(
-        new Error('account_authentication_lifecycle_conflict')
-      );
+      mocks.audited.mockResolvedValueOnce('superseded');
       const response = await handler(context({ body: { reason_code: 'admin_action' } }));
       expect(response.status).toBe(409);
-      // A suspension asks the authentication state first and changes nothing else; an activation
-      // changed the account first, and sign-in stays refused until activating again settles it.
-      expect(mocks.adapter.batch).toHaveBeenCalledTimes(
-        handler === adminUserActivateHandler ? 1 : 0
-      );
       expect(mocks.audit).not.toHaveBeenCalled();
     }
   );
@@ -307,24 +308,18 @@ describe('admin user account status transitions', () => {
       context({ body: { reason_code: 'admin_action' } })
     );
     expect(response.status).toBe(400);
-    expect(mocks.adapter.batch).not.toHaveBeenCalled();
-    expect(transitionAccountAuthenticationState).not.toHaveBeenCalled();
+    expect(mocks.audited).not.toHaveBeenCalled();
   });
 
-  it('activates again an account shown active whose sign-in is still refused', async () => {
+  it('activates again an account already active (converges: the service settles it)', async () => {
     queueAccount('active');
-    vi.mocked(readAccountAuthenticationState).mockResolvedValueOnce({
-      lifecycle: 'suspended',
-      lifecycleOperationId: 'other',
-      lifecycleVersionMs: 1,
-      revokedAfterMs: null,
-      lastLoginAtMs: null,
-    });
     const response = await adminUserActivateHandler(
       context({ body: { reason_code: 'admin_action' } })
     );
     expect(response.status).toBe(200);
-    expect(transitionAccountAuthenticationState).toHaveBeenCalledWith(
+    expect(mocks.audited).toHaveBeenCalledWith(
+      expect.anything(),
+      'user.activated',
       expect.anything(),
       expect.objectContaining({ lifecycle: 'active' })
     );
@@ -384,7 +379,17 @@ describe('admin user account status transitions', () => {
     [adminUserActivateHandler, { reason_code: 'admin_action' }],
   ])('returns internal_error for status persistence failure %#', async (handler, body) => {
     queueAccount(handler === adminUserActivateHandler ? 'locked' : 'active');
-    mocks.adapter.batch.mockRejectedValueOnce(new Error('D1 unavailable'));
+    mocks.audited.mockRejectedValueOnce(new Error('D1 unavailable'));
     expect((await handler(context({ body }))).status).toBe(500);
+  });
+
+  it('answers 503 when the change cannot be audited (nothing changed)', async () => {
+    queueAccount('active');
+    mocks.audited.mockRejectedValueOnce(new Error('account_lifecycle_audit_unavailable'));
+    const response = await adminUserSuspendHandler(
+      context({ body: { reason_code: 'admin_action' } })
+    );
+    expect(response.status).toBe(503);
+    expect(mocks.audit).not.toHaveBeenCalled();
   });
 });

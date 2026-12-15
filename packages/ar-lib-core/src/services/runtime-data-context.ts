@@ -740,6 +740,53 @@ export async function resolveAccountRouteForSamlDrSnapshot(
   return structuredClone(memberships[0].routeProjection);
 }
 
+/**
+ * The Core database holding an account, for the session lifecycle gate only: the account is
+ * accepted in any state (the gate reads and judges it; nothing else leaves this function).
+ * `not_found` when the directory routes no such account or the routed shard no longer holds it.
+ */
+export async function resolveAccountCoreForLifecycleGate(
+  env: Env,
+  input: { tenantId: string; accountId: string; nowMs?: number }
+): Promise<DatabaseSource | 'not_found'> {
+  const accountId = normalizeAccountId(input.accountId);
+  if (!SAFE_ID.test(input.tenantId)) throw new Error('account_data_tenant_id_invalid');
+  const ports = env.RUNTIME_DATA_PORTS;
+  if (ports) {
+    if (typeof ports.resolveAccountCoreForLifecycleGate !== 'function')
+      throw new Error('account_lifecycle_gate_unavailable');
+    return ports.resolveAccountCoreForLifecycleGate({ ...input, accountId });
+  }
+  let base: AccountCoreRouteResolutionBase;
+  try {
+    base = await resolveAccountCoreRouteBaseByIdentifier(env, {
+      tenantId: input.tenantId,
+      indexKind: 'account_id',
+      identifier: accountId,
+      expectedAccountId: accountId,
+      nowMs: input.nowMs,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.message === 'account_data_route_not_found')
+      return 'not_found';
+    throw error;
+  }
+  try {
+    const { target } = await resolveCoreAccountDestination(base, input.tenantId, {
+      acceptLifecycle: 'any',
+    });
+    return target.source;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      error.message === 'lookup_destination_revalidation_failed' &&
+      error.cause === 'account_inactive'
+    )
+      return 'not_found';
+    throw error;
+  }
+}
+
 export async function resolveAccountCoreDataContext(
   env: Env,
   input: { tenantId: string; accountId: string; nowMs?: number }

@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CanonicalIdentityRepository, type DatabaseAdapter } from '@authrim/ar-lib-core';
 import { describeScimTestHarness } from './scim-test-harness';
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
 type SqlValue = string | number | null;

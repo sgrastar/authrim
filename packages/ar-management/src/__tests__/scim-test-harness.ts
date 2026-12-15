@@ -15,6 +15,7 @@
 import { describe, beforeEach, afterEach, vi } from 'vitest';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
+import { fakeAdoptCoreLifecycleRpc } from './helpers/fake-adopt-lifecycle';
 import scimApp from '../scim';
 import { installGroupBoundaryFixture } from './helpers/group-boundary-fixture';
 import {
@@ -1353,6 +1354,12 @@ export function describeScimTestHarness(
                 sessionRevocationStates.set(account, { lifecycle, lifecycleVersionMs });
                 return { lifecycle, lifecycleVersionMs };
               }
+            ),
+            // The authentication state following Core (the shared adopt rule).
+            adoptCoreLifecycleRpc: vi.fn(
+              fakeAdoptCoreLifecycleRpc(sessionRevocationStates, () =>
+                endedSessionsOnTransition.splice(0)
+              )
             ),
             // A transition that ends sessions returns those it ended (none were registered here).
             setAccountLifecycleEndingSessionsRpc: vi.fn(

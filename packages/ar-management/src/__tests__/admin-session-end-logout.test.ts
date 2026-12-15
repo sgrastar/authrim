@@ -41,6 +41,45 @@ const mocks = vi.hoisted(() => ({
   sessionStore: { getSessionRpc: vi.fn(), invalidateSessionRpc: vi.fn() },
 }));
 
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
+// The audited transition (AccountLifecycleService over real SQL) has its own tests. Here Core is
+// a statement mock, so a stand-in commits Core first (the adapter's batch) and then lets the real
+// authentication state follow, ending its sessions, as the service does.
+vi.mock('../account-status-audited', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../account-status-audited')>();
+  const core = await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+  return {
+    ...actual,
+    transitionAccountLifecycleAudited: async (
+      c: { env: Parameters<typeof core.createEnvAccountAuthStateFollower>[0] },
+      _action: string,
+      adapter: { batch: (statements: unknown[]) => Promise<unknown> },
+      input: {
+        tenantId: string;
+        userId: string;
+        lifecycle: Parameters<
+          ReturnType<typeof core.createEnvAccountAuthStateFollower>['adopt']
+        >[0]['lifecycle'];
+        versionMs: number;
+        operationId: string;
+        onSessionsEnded?: (ids: string[]) => void;
+      }
+    ) => {
+      await adapter.batch([{ sql: 'core-transition', params: [] }]);
+      const followed = await core.createEnvAccountAuthStateFollower(c.env).adopt({
+        tenantId: input.tenantId,
+        userId: input.userId,
+        lifecycle: input.lifecycle,
+        versionMs: input.versionMs,
+        operationId: input.operationId,
+      });
+      if (followed.endedSessionIds.length > 0) input.onSessionsEnded?.(followed.endedSessionIds);
+      return 'taken' as const;
+    },
+  };
+});
 vi.mock('../admin-step-up-gate', () => ({
   requireAdminStepUp: vi.fn(async () => null),
   refuseAdminFreshAuth: vi.fn(),
@@ -616,7 +655,7 @@ describe('admin actions that end sessions notify downstream relying parties', ()
     ]);
   });
 
-  it('still tells the relying parties when the account update fails after the sessions ended', async () => {
+  it('ends no session and tells no one when the Core update fails (Core decides first)', async () => {
     const env = createEnv();
     await signIn(env, 'session-1', [['client-a', RP_A]]);
     const sent = captureDownstream();
@@ -626,7 +665,7 @@ describe('admin actions that end sessions notify downstream relying parties', ()
     const { c, pending } = context(env);
     expect((await adminUserLockHandler(c)).status).toBe(500);
     await settle(pending);
-    expect(sent.map((s) => s.url)).toEqual([RP_A]);
+    expect(sent).toEqual([]);
   });
 
   it("signs with the tenant's canonical issuer, not the admin request's host", async () => {

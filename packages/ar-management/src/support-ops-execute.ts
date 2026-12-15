@@ -1,3 +1,4 @@
+import { beginAccountLifecycleAudit, type AccountLifecycleAudit } from '@authrim/ar-lib-core';
 import {
   SUBJECT_UPDATED_AT_FORWARD_SQL,
   SUPPORT_OPS_ACCOUNT_METADATA_SQL,
@@ -135,7 +136,9 @@ export async function suspendSupportOpsAccountOnce(
   input: SupportOpsAccountMutation,
   applyAllowed: boolean,
   nowMs: number,
-  permitUntilMs: number
+  permitUntilMs: number,
+  /** The audit the suspension co-commits (its marker in the batch below); fails closed. */
+  audit: AccountLifecycleAudit
 ): Promise<0 | 1> {
   supported(db);
   timestamp(nowMs);
@@ -149,7 +152,10 @@ export async function suspendSupportOpsAccountOnce(
   const metadata = SUPPORT_OPS_ACCOUNT_METADATA_SQL;
   const version = `COALESCE(CAST(json_extract(${metadata}, '$.lifecycle_version_ms') AS INTEGER), 0)`;
   const same = `${version} = ? AND json_extract(${metadata}, '$.lifecycle_operation_id') = ?`;
-  const eligible = `deleted_at IS NULL AND ((lifecycle_state = 'active' AND ${version} < ?)
+  // Request order (when the last transition was asked for; legacy rows: its version), never the
+  // version Core chose when it ran: a resume asked for earlier but run later does not win.
+  const requestedAt = `COALESCE(CAST(json_extract(${metadata}, '$.lifecycle_requested_at_ms') AS INTEGER), ${version})`;
+  const eligible = `deleted_at IS NULL AND ((lifecycle_state = 'active' AND ${requestedAt} < ?)
     OR (lifecycle_state = 'suspended' AND ${same}))`;
   const accountWhere = `tenant_id = ? AND id = ? AND user_id = ? AND ${eligible}`;
   const accountParams = [
@@ -163,73 +169,111 @@ export async function suspendSupportOpsAccountOnce(
   const owned = `EXISTS (SELECT 1 FROM support_operation_actions
     WHERE id = ? AND record_kind = 'account_receipt' AND attempt_token = ? AND succeeded = 1 AND applied = 0)`;
   const own = [key, attempt];
-  const results = await db.batch([
-    {
-      sql: `INSERT INTO support_operation_actions
+  // Only a batch that may suspend records an intent; its marker is selected from the account row
+  // exactly when this attempt suspended it.
+  const run = applyAllowed
+    ? await beginAccountLifecycleAudit({
+        audit,
+        core: db,
+        tenantId: input.tenantId,
+        userId: input.userId,
+        operationId: input.operationId,
+      })
+    : null;
+  const marker = run
+    ? [
+        run.coCommit({
+          table: 'identity_accounts',
+          where: `tenant_id = ? AND id = ? AND user_id = ? AND lifecycle_state = 'suspended' AND ${same} AND ${owned}`,
+          params: [
+            input.tenantId,
+            input.accountId,
+            input.userId,
+            input.sourceVersionMs,
+            input.operationId,
+            ...own,
+          ],
+        }),
+      ]
+    : [];
+  let results: Awaited<ReturnType<typeof db.batch>>;
+  try {
+    results = await db.batch([
+      {
+        sql: `INSERT INTO support_operation_actions
       (id, record_kind, tenant_id, cohort_id, action_id, account_id, user_id, operation_id,
        source_version_ms, actor_id, request_hash, attempt_token, succeeded, applied, created_at, updated_at)
       SELECT ?, 'account_receipt', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 AND EXISTS (
         SELECT 1 FROM identity_accounts WHERE ${accountWhere}
       ) THEN 1 ELSE 0 END, 0, ?, ? WHERE ${DATABASE_NOW_MS} <= ?
       ON CONFLICT(id) DO NOTHING`,
-      params: [
-        key,
-        input.tenantId,
-        input.actionId,
-        input.accountId,
-        input.userId,
-        input.operationId,
-        input.sourceVersionMs,
-        input.actorId,
-        key,
-        attempt,
-        applyAllowed ? 1 : 0,
-        ...accountParams,
-        nowMs,
-        nowMs,
-        permitUntilMs,
-      ],
-    },
-    {
-      sql: `UPDATE identity_accounts SET lifecycle_state = 'suspended',
+        params: [
+          key,
+          input.tenantId,
+          input.actionId,
+          input.accountId,
+          input.userId,
+          input.operationId,
+          input.sourceVersionMs,
+          input.actorId,
+          key,
+          attempt,
+          applyAllowed ? 1 : 0,
+          ...accountParams,
+          nowMs,
+          nowMs,
+          permitUntilMs,
+        ],
+      },
+      {
+        sql: `UPDATE identity_accounts SET lifecycle_state = 'suspended',
       metadata_json = json_set(${metadata}, '$.status', 'suspended', '$.suspended_at', ?,
-        '$.lifecycle_version_ms', ?, '$.lifecycle_operation_id', ?),
+        '$.lifecycle_version_ms', ?, '$.lifecycle_operation_id', ?,
+        '$.lifecycle_requested_at_ms', ?),
       updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
       WHERE ${accountWhere} AND ${owned}`,
-      params: [
-        Math.floor(input.sourceVersionMs / 1000),
-        input.sourceVersionMs,
-        input.operationId,
-        nowMs,
-        nowMs,
-        ...accountParams,
-        ...own,
-      ],
-    },
-    {
-      sql: `UPDATE identity_subjects SET lifecycle_state = 'suspended', ${SUBJECT_UPDATED_AT_FORWARD_SQL}
+        params: [
+          Math.floor(input.sourceVersionMs / 1000),
+          input.sourceVersionMs,
+          input.operationId,
+          input.sourceVersionMs,
+          nowMs,
+          nowMs,
+          ...accountParams,
+          ...own,
+        ],
+      },
+      {
+        sql: `UPDATE identity_subjects SET lifecycle_state = 'suspended', ${SUBJECT_UPDATED_AT_FORWARD_SQL}
       WHERE tenant_id = ? AND id IN (SELECT primary_subject_id FROM identity_accounts
         WHERE tenant_id = ? AND id = ? AND user_id = ? AND ${same}) AND ${owned}`,
-      params: [
-        nowMs,
-        nowMs,
-        input.tenantId,
-        input.tenantId,
-        input.accountId,
-        input.userId,
-        input.sourceVersionMs,
-        input.operationId,
-        ...own,
-      ],
-    },
-    // D1Adapter may retry the exact same batch after its response is lost. Seal this attempt
-    // inside the atomic batch so even that internal retry cannot apply account/subject twice.
-    {
-      sql: `UPDATE support_operation_actions SET applied = 1, updated_at = ?
+        params: [
+          nowMs,
+          nowMs,
+          input.tenantId,
+          input.tenantId,
+          input.accountId,
+          input.userId,
+          input.sourceVersionMs,
+          input.operationId,
+          ...own,
+        ],
+      },
+      ...marker,
+      // D1Adapter may retry the exact same batch after its response is lost. Seal this attempt
+      // inside the atomic batch so even that internal retry cannot apply account/subject twice.
+      {
+        sql: `UPDATE support_operation_actions SET applied = 1, updated_at = ?
       WHERE id = ? AND record_kind = 'account_receipt' AND attempt_token = ? AND applied = 0`,
-      params: [nowMs, ...own],
-    },
-  ]);
+        params: [nowMs, ...own],
+      },
+    ]);
+  } catch (error) {
+    await run?.abandon();
+    throw error;
+  }
+  // The marker decides whether this attempt suspended the account (the fence keeps it final).
+  await run?.finish({ taken: false, metadata: { support_ops_action_id: input.actionId } });
   if (results.some((result) => !result.success))
     throw new Error('support_ops_account_receipt_batch_failed');
   const stored = await readSupportOpsAccountResult(db, input);

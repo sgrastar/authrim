@@ -5,11 +5,15 @@ import {
   isRemovedLifecycleState,
 } from '../../repositories/identity/canonical-identity';
 import type { Env } from '../../types/env';
-import type { AccountAuthenticationLifecycle } from '../../durable-objects/SessionRevocationStore';
+import { createEnvAccountAuthStateFollower } from '../session-revocation-store';
+import { readCoreLifecycleSnapshot } from '../account-lifecycle/core-store';
+import { AccountLifecycleError } from '../account-lifecycle/decide';
+import type { AccountLifecycleAudit } from '../account-lifecycle/audit';
 import {
-  getSessionRevocationStore,
-  transitionAccountAuthenticationState,
-} from '../session-revocation-store';
+  settleAccountLifecycle,
+  transitionAccountLifecycleOnCore,
+  type AccountAuthStateFollower,
+} from '../account-lifecycle/service';
 import {
   getMissingRequiredCustomClaims,
   type GetMissingRequiredCustomClaimsParams,
@@ -53,151 +57,116 @@ export interface SetUserLifecycleStateParams {
   lifecycleState: UserLifecycleState;
   accountAuthenticationEnv?: Pick<Env, 'SESSION_REVOCATION_STORE'>;
   accountAuthenticationOperationId?: string;
+  /**
+   * When the request that led here was received (defaults to this call's entry). A restriction
+   * requested later than this always wins over this stage change.
+   */
+  requestedAtMs?: number;
+  /** The audit the change co-commits (required: every lifecycle write is audited). */
+  lifecycleAudit: AccountLifecycleAudit;
 }
 
 export interface SyncUserLifecycleStateParams extends GetMissingRequiredCustomClaimsParams {
   stateDb?: DatabaseSource;
   accountAuthenticationEnv?: Pick<Env, 'SESSION_REVOCATION_STORE'>;
   accountAuthenticationOperationId?: string;
+  /**
+   * When the request that led here was received (defaults to this call's entry). A restriction
+   * requested later than this always wins over this stage change.
+   */
+  requestedAtMs?: number;
+  lifecycleAudit: AccountLifecycleAudit;
 }
 
-function lifecycleTimestampToMilliseconds(value: number | string): number {
-  const numeric = typeof value === 'number' ? value : Number(value);
-  let milliseconds: number;
-  if (Number.isFinite(numeric)) {
-    const absolute = Math.abs(numeric);
-    milliseconds =
-      absolute < 100_000_000_000
-        ? numeric * 1000
-        : absolute < 100_000_000_000_000
-          ? numeric
-          : absolute < 100_000_000_000_000_000
-            ? numeric / 1000
-            : numeric / 1_000_000;
-  } else {
-    milliseconds = Date.parse(String(value));
-  }
-  milliseconds = Math.trunc(milliseconds);
-  if (!Number.isSafeInteger(milliseconds) || milliseconds < 1) {
-    throw new Error('account_authentication_lifecycle_version_invalid');
-  }
-  return milliseconds;
-}
+/** No authentication state to follow (a caller without one): Core decides alone. */
+const NO_AUTH_STATE_FOLLOWER: AccountAuthStateFollower = {
+  none: true,
+  async adopt() {
+    return {
+      state: {
+        revokedAfterMs: null,
+        lastLoginAtMs: null,
+        lifecycle: null,
+        lifecycleVersionMs: null,
+        lifecycleOperationId: null,
+      },
+      endedSessionIds: [],
+    };
+  },
+};
+
+/**
+ * Moves the account to a provisioning lifecycle stage through AccountLifecycleService (Core
+ * decides; the authentication state follows: active only for `active`). The same stage again
+ * settles the authentication state only. An account being deleted is never moved.
+ */
+const RESTRICTED_LIFECYCLE_STATES: ReadonlySet<string> = new Set([
+  'suspended',
+  'locked',
+  'deprovisioned',
+  'archived',
+]);
 
 export async function setUserLifecycleState(
   params: SetUserLifecycleStateParams
 ): Promise<UserLifecycleState> {
+  const requestedAtMs = params.requestedAtMs ?? Date.now();
   const { db, tenantId, userId, lifecycleState } = params;
   const adapter = ensureDatabaseAdapter(db, 'custom-claims-lifecycle');
-
-  const currentRow = await adapter.queryOne<{
-    id: string;
-    lifecycle_state: string | null;
-    subject_lifecycle_state: string | null;
-    directory_publication_state: string | null;
-    account_updated_at: number | string;
-  }>(
-    `SELECT account.id,
-            account.lifecycle_state,
-            subject.lifecycle_state AS subject_lifecycle_state,
-            account.directory_publication_state,
-            account.updated_at AS account_updated_at
-       FROM identity_accounts account
-       LEFT JOIN identity_subjects subject
-         ON subject.id = account.primary_subject_id
-        AND subject.tenant_id = account.tenant_id
-      WHERE account.user_id = ? AND account.tenant_id = ?`,
-    [userId, tenantId]
-  );
-
-  if (!currentRow) {
-    return lifecycleState;
-  }
+  const deps = {
+    core: adapter,
+    authState: params.accountAuthenticationEnv
+      ? createEnvAccountAuthStateFollower(params.accountAuthenticationEnv)
+      : NO_AUTH_STATE_FOLLOWER,
+  };
+  const snapshot = await readCoreLifecycleSnapshot(adapter, { tenantId, userId });
+  if (!snapshot) return lifecycleState;
   // An account being deleted (or deleted) is not moved back to another state.
-  if (isRemovedLifecycleState(currentRow.lifecycle_state)) {
+  if (isRemovedLifecycleState(snapshot.lifecycleState)) {
     throw new CanonicalAccountRemovedError();
   }
-
-  const restrictiveSubjectLifecycle = (
-    ['suspended', 'locked', 'deleting', 'deleted'] as const
-  ).find((candidate) => candidate === currentRow.subject_lifecycle_state);
-  const subjectAuthenticationLifecycle: AccountAuthenticationLifecycle =
-    currentRow.subject_lifecycle_state === 'active'
-      ? 'active'
-      : (restrictiveSubjectLifecycle ?? 'inactive');
-  const authenticationLifecycle: AccountAuthenticationLifecycle =
-    lifecycleState !== 'active' || currentRow.directory_publication_state !== 'active'
-      ? 'inactive'
-      : subjectAuthenticationLifecycle;
-  const operationId = params.accountAuthenticationOperationId ?? crypto.randomUUID();
-  if (currentRow.lifecycle_state === lifecycleState) {
-    if (params.accountAuthenticationEnv) {
-      const sourceVersionMs = lifecycleTimestampToMilliseconds(currentRow.account_updated_at);
-      const accountId = `account:${userId}`;
-      const store = getSessionRevocationStore(params.accountAuthenticationEnv, tenantId, userId);
-      const state = await store.getAccountStateRpc(tenantId, userId, accountId);
-      if (state.lifecycle === authenticationLifecycle) return lifecycleState;
-      if (state.lifecycleVersionMs !== null && state.lifecycleVersionMs >= sourceVersionMs) {
-        throw new Error('account_authentication_lifecycle_reconciliation_conflict');
-      }
-      await transitionAccountAuthenticationState(params.accountAuthenticationEnv, {
-        tenantId,
-        userId,
-        lifecycle: authenticationLifecycle,
-        sourceVersionMs,
-        operationId,
-        revokeSessions: authenticationLifecycle !== 'active',
-      });
-    }
-    return lifecycleState;
+  // Required custom claims change a provisioning stage only: never lift (or replace) a
+  // restriction set by an administrator or a directory, and never touch the subject's state.
+  if (
+    snapshot.lifecycleState === lifecycleState ||
+    RESTRICTED_LIFECYCLE_STATES.has(snapshot.lifecycleState)
+  ) {
+    if (params.accountAuthenticationEnv) await settleAccountLifecycle(deps, { tenantId, userId });
+    return snapshot.lifecycleState === lifecycleState
+      ? lifecycleState
+      : (snapshot.lifecycleState as UserLifecycleState);
   }
-
-  const sourceVersionMs = Date.now();
-  if (params.accountAuthenticationEnv && authenticationLifecycle !== 'active') {
-    await transitionAccountAuthenticationState(params.accountAuthenticationEnv, {
+  try {
+    const result = await transitionAccountLifecycleOnCore(deps, {
       tenantId,
       userId,
-      lifecycle: authenticationLifecycle,
-      sourceVersionMs,
-      operationId,
-      revokeSessions: true,
+      lifecycleState,
+      operationId: params.accountAuthenticationOperationId ?? crypto.randomUUID(),
+      requestedVersionMs: requestedAtMs,
+      newRequest: true,
+      accountOnly: true,
+      // Checked again on every attempt: a restriction committed after the read above wins.
+      keepLifecycles: [...RESTRICTED_LIFECYCLE_STATES],
+      audit: params.lifecycleAudit,
     });
-  }
-
-  // Not once a deletion began since the read above.
-  const moved = await adapter.execute(
-    `UPDATE identity_accounts SET lifecycle_state = ?, updated_at = ?
-      WHERE id = ? AND tenant_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
-    [lifecycleState, sourceVersionMs, currentRow.id, tenantId]
-  );
-  if (moved.rowsAffected !== 1) {
-    const now = await adapter.queryOne<{ lifecycle_state: string | null }>(
-      'SELECT lifecycle_state FROM identity_accounts WHERE id = ? AND tenant_id = ?',
-      [currentRow.id, tenantId]
-    );
-    // A row gone since the read is no account to move either.
-    if (!now || isRemovedLifecycleState(now.lifecycle_state)) {
+    if (result.outcome === 'superseded')
+      return result.snapshot.lifecycleState as UserLifecycleState;
+  } catch (error) {
+    if (
+      error instanceof AccountLifecycleError &&
+      (error.code === 'account_lifecycle_terminal' || error.code === 'account_not_found')
+    ) {
       throw new CanonicalAccountRemovedError();
     }
+    throw error;
   }
-
-  if (params.accountAuthenticationEnv && authenticationLifecycle === 'active') {
-    await transitionAccountAuthenticationState(params.accountAuthenticationEnv, {
-      tenantId,
-      userId,
-      lifecycle: authenticationLifecycle,
-      sourceVersionMs,
-      operationId,
-      revokeSessions: false,
-    });
-  }
-
   return lifecycleState;
 }
 
 export async function syncUserLifecycleState(
   params: SyncUserLifecycleStateParams
 ): Promise<SyncUserLifecycleStateResult> {
+  const requestedAtMs = params.requestedAtMs ?? Date.now();
   const { db, stateDb = params.schemaDb ?? db, tenantId, userId } = params;
   const missingRequiredFields = await getMissingRequiredCustomClaims(params);
   const lifecycleState: UserLifecycleState =
@@ -210,6 +179,8 @@ export async function syncUserLifecycleState(
     lifecycleState,
     accountAuthenticationEnv: params.accountAuthenticationEnv,
     accountAuthenticationOperationId: params.accountAuthenticationOperationId,
+    requestedAtMs,
+    lifecycleAudit: params.lifecycleAudit,
   });
 
   return {

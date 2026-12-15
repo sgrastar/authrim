@@ -21,6 +21,7 @@ import {
 import { tenantCoreStores } from './compliance/tenant-stores';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
 import { transitionAccountLifecycle } from './account-status';
+import { accountLifecycleAuditFromJob } from './account-lifecycle-audit';
 import { adminActorIdFromContext, startAdminSessionEndLogout } from './admin-session-end';
 import { getAdminActorAuditMetadata, writeAdminAuditLog } from './admin-shared';
 
@@ -573,7 +574,10 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
       account.primary_subject_id !== owner.subjectId ||
       account.lifecycle_state !== 'suspended' ||
       accountStatus !== 'suspended' ||
-      accountVersion !== event.observed_at ||
+      // Core chooses the version (never before the signal's observation): the operation names
+      // the transition, the version only has to be the one its authentication state followed.
+      accountVersion === null ||
+      accountVersion < event.observed_at ||
       accountOperation !== event.id
     )
       return false;
@@ -589,7 +593,7 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
     return (
       state.lifecycle === 'suspended' &&
       state.lifecycleOperationId === event.id &&
-      state.lifecycleVersionMs === event.observed_at
+      state.lifecycleVersionMs === accountVersion
     );
   };
   try {
@@ -607,6 +611,9 @@ export async function recordAccountSuspensionSignal(options: RecordOptions) {
             operationId: event.id,
             revokeSessions: true,
             onSessionsEnded: (ids) => ended.push(...ids),
+            audit: accountLifecycleAuditFromJob(options.env, 'user.suspended', 'identity-signal', {
+              signal_event_id: event.id,
+            }),
           })) !== 'taken'
         )
           conflict();

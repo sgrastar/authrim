@@ -173,6 +173,11 @@ const databaseUrl = (globalThis as { process?: { env?: Record<string, string | u
       expect((await storeB.getSession({ tenantId, sessionId: 'new-aws-session' }))?.userId).toBe(
         'user-a'
       );
+      // The account recorded the bound it issued, so a denial (even from a caller whose clock is
+      // behind) revokes this session.
+      expect(
+        (await accountA.getAccountStateRpc(tenantId, 'user-a', 'account:user-a')).lastLoginAtMs
+      ).toBeGreaterThanOrEqual(newSession.revocationBoundAtMs);
       await first.query(
         'UPDATE authrim_aws_account_auth_state SET revoked_after_ms = $3 WHERE tenant_id = $1 AND user_id = $2',
         [tenantId, 'user-a', newSession.revocationBoundAtMs]

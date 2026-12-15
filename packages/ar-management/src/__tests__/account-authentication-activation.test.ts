@@ -1,17 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  findState: vi.fn(),
-  transition: vi.fn(),
+  row: null as Record<string, unknown> | null,
+  queries: [] as unknown[][],
+  adopt: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
-    ensureDatabaseAdapter: vi.fn((database) => database),
-    findCanonicalAccountAuthenticationState: mocks.findState,
-    transitionAccountAuthenticationState: mocks.transition,
+    // The tenant Core: the account row the lifecycle service reads.
+    ensureDatabaseAdapter: vi.fn(() => ({
+      queryOne: async (_sql: string, params: unknown[]) => {
+        mocks.queries.push(params);
+        return mocks.row;
+      },
+    })),
+    createEnvAccountAuthStateFollower: () => ({ adopt: mocks.adopt }),
   };
 });
 
@@ -33,44 +39,34 @@ const publication = {
   indexes: [],
 } as AccountDirectoryPublication;
 
+const env = { SESSION_REVOCATION_STORE: {} } as Pick<Env, 'SESSION_REVOCATION_STORE'>;
+
+function account(lifecycle: string, metadata: Record<string, unknown> | null = null) {
+  return {
+    id: 'account:user-1',
+    tenant_id: 'default',
+    user_id: 'user-1',
+    lifecycle_state: lifecycle,
+    metadata_json: metadata ? JSON.stringify(metadata) : null,
+    primary_subject_id: 'subject-1',
+    subject_lifecycle_state: lifecycle,
+    directory_publication_state: 'active',
+  };
+}
+
 describe('activatePublishedAccountAuthenticationState', () => {
   beforeEach(() => {
-    mocks.findState.mockReset();
-    mocks.transition.mockReset().mockResolvedValue({ lifecycle: 'active' });
+    mocks.row = null;
+    mocks.queries = [];
+    mocks.adopt.mockReset().mockResolvedValue({ state: {}, endedSessionIds: [] });
   });
 
-  it('activates the user-scoped DO after directory publication becomes authoritative', async () => {
-    mocks.findState.mockResolvedValue({
-      userId: 'user-1',
-      accountType: 'end_user',
-      lifecycle: 'active',
-      sourceVersionMs: 1_700_000_000_000,
-    });
-    const env = { SESSION_REVOCATION_STORE: {} } as Pick<Env, 'SESSION_REVOCATION_STORE'>;
-    const tenantCore = {} as D1Database;
-
-    await activatePublishedAccountAuthenticationState(env, tenantCore, publication, 1_700_000_001);
-
-    expect(mocks.findState).toHaveBeenCalledWith(tenantCore, 'default', 'user-1');
-    expect(mocks.transition).toHaveBeenCalledWith(env, {
-      tenantId: 'default',
-      userId: 'user-1',
-      lifecycle: 'active',
-      sourceVersionMs: 1_700_000_001_000,
-      operationId: 'directory.account-create-operation-1',
-      revokeSessions: false,
-    });
-  });
-
-  it('preserves an inactive Core account after directory publication', async () => {
-    mocks.findState.mockResolvedValue({
-      userId: 'user-1',
-      accountType: 'end_user',
-      lifecycle: 'inactive',
-      sourceVersionMs: 1_700_000_000_000,
+  it('settles the authentication state from the published Core account (Core decides)', async () => {
+    mocks.row = account('active', {
+      lifecycle_version_ms: 1_700_000_000_000,
+      lifecycle_operation_id: 'op-1',
     });
 
-    const env = { SESSION_REVOCATION_STORE: {} } as Pick<Env, 'SESSION_REVOCATION_STORE'>;
     await activatePublishedAccountAuthenticationState(
       env,
       {} as D1Database,
@@ -78,27 +74,49 @@ describe('activatePublishedAccountAuthenticationState', () => {
       1_700_000_001
     );
 
-    expect(mocks.transition).toHaveBeenCalledWith(env, {
+    // Pinned to the published account.
+    expect(mocks.queries[0]).toEqual(
+      expect.arrayContaining(['user-1', 'default', 'account:user-1'])
+    );
+    expect(mocks.adopt).toHaveBeenCalledWith({
       tenantId: 'default',
       userId: 'user-1',
-      lifecycle: 'inactive',
-      sourceVersionMs: 1_700_000_001_000,
-      operationId: 'directory.account-create-operation-1',
-      revokeSessions: true,
+      lifecycle: 'active',
+      versionMs: 1_700_000_000_000,
+      operationId: 'op-1',
     });
   });
 
-  it('fails closed when the canonical authentication state is missing', async () => {
-    mocks.findState.mockResolvedValue(null);
+  it('keeps a restricted Core account refused after publication', async () => {
+    mocks.row = { ...account('deprovisioned'), subject_lifecycle_state: 'active' };
 
+    await activatePublishedAccountAuthenticationState(
+      env,
+      {} as D1Database,
+      publication,
+      1_700_000_001
+    );
+
+    expect(mocks.adopt).toHaveBeenCalledWith(
+      expect.objectContaining({ lifecycle: 'inactive', operationId: null })
+    );
+  });
+
+  it('fails closed when the canonical account is missing', async () => {
+    await expect(
+      activatePublishedAccountAuthenticationState(env, {} as D1Database, publication, 1_700_000_001)
+    ).rejects.toThrow('directory_account_authentication_state_invalid');
+    expect(mocks.adopt).not.toHaveBeenCalled();
+  });
+
+  it('refuses an account ID of another shape', async () => {
     await expect(
       activatePublishedAccountAuthenticationState(
-        { SESSION_REVOCATION_STORE: {} } as Pick<Env, 'SESSION_REVOCATION_STORE'>,
+        env,
         {} as D1Database,
-        publication,
+        { ...publication, accountId: 'other:user-1' },
         1_700_000_001
       )
-    ).rejects.toThrow('directory_account_authentication_state_invalid');
-    expect(mocks.transition).not.toHaveBeenCalled();
+    ).rejects.toThrow('directory_account_authentication_identity_invalid');
   });
 });

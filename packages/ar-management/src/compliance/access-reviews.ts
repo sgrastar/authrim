@@ -14,6 +14,7 @@
  *
  * User names and emails are not copied into the review; items are shown with them as they are now.
  */
+import { accountLifecycleAuditFromContext } from '../account-lifecycle-audit';
 import type { Context } from 'hono';
 import { z } from '../zod';
 import {
@@ -1134,6 +1135,7 @@ export async function completeAccessReview(c: Context<{ Bindings: Env }>) {
                   stable?.id,
                   stable?.at
                 ),
+              lifecycleAudit: () => accountLifecycleAuditFromContext(c, 'user.suspended'),
               // A cache left behind keeps the revoked access in new tokens: apply it again.
               onCacheFailure: 'throw',
             },

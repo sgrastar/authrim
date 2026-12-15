@@ -86,7 +86,7 @@ function chooseTarget(
  */
 export function createAwsRuntimeDataPorts(
   inventories: readonly AwsDataTenantInventory[]
-): RuntimeDataPorts {
+): RuntimeDataPorts & Required<Pick<RuntimeDataPorts, 'resolveAccountCoreForLifecycleGate'>> {
   if (inventories.length === 0) throw new Error('aws_data_inventory_required');
   const tenants = new Map<
     string,
@@ -268,6 +268,28 @@ export function createAwsRuntimeDataPorts(
         coreResidencyPartition: core.target.residencyPartition,
         accountRouteGeneration: membership.accountRouteGeneration,
       };
+    },
+    async resolveAccountCoreForLifecycleGate(input) {
+      let membership: ResolvedLookupMembership;
+      try {
+        ({ membership } = await resolveMembership({
+          tenantId: input.tenantId,
+          indexKind: 'account_id',
+          identifier: input.accountId,
+          expectedAccountId: input.accountId,
+          nowMs: input.nowMs,
+        }));
+      } catch (error) {
+        if (error instanceof Error && error.message === 'account_data_route_not_found')
+          return 'not_found';
+        throw error;
+      }
+      // Any state: the session lifecycle gate reads and judges the account itself.
+      const tenant = requireTenant(input.tenantId);
+      const target = chooseTarget(membership, 'tenant_core/users');
+      const db = tenant.accountCoreByBindingRef[target.bindingRef];
+      if (!db) throw new Error('aws_data_core_route_missing');
+      return db;
     },
     async resolveAccountPiiForAudit(input) {
       const { membership } = await resolveMembership({

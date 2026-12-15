@@ -74,6 +74,7 @@ export async function deviceLookupApiHandler(c: Context<{ Bindings: Env }>) {
   let held: { release(): Promise<unknown> } | undefined;
   try {
     const authenticatedUser = await getAuthenticatedAsyncUser(c, tenantId);
+    if (authenticatedUser instanceof Response) return authenticatedUser;
     const mockAuthEnabled = await isMockAuthEnabled(c.env);
     if (!authenticatedUser && !mockAuthEnabled) {
       return c.json(

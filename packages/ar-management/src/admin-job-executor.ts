@@ -13,6 +13,7 @@ import { samlDrAll } from '@authrim/ar-lib-core/services/tenant-portability/saml
 import { SUPPORT_OPS_LOGOUT_JOB_TYPE } from './support-ops-job-evidence';
 import type {
   AccountAuthenticationLifecycle,
+  AccountLifecycleAuditAction,
   DatabaseAdapter,
   Env,
   ObjectClass,
@@ -30,22 +31,13 @@ import {
   tombstoneObjectCatalogEntryForTenant,
   putTenantExistsCache,
   deleteTenantExistsCache,
-  transitionAccountAuthenticationState,
-  transitionAccountAuthenticationStateEndingSessions,
-  readAccountAuthenticationState,
   getTenantSettingsDocument,
-  SUBJECT_UPDATED_AT_FORWARD_SQL,
   ADMIN_ROLES,
-  chunkForBoundParameters,
-  sqlPlaceholders,
   isTenantCapabilityEnabledAtRuntime,
 } from '@authrim/ar-lib-core';
 import { isBulkJobType } from './admin-job-types';
-import {
-  initializeFromAccount,
-  isLifecycleTransitionRefused,
-  transitionAccountLifecycle,
-} from './account-status';
+import { accountLifecycleAuditFromJob } from './account-lifecycle-audit';
+import { isLifecycleTransitionRefused, transitionAccountLifecycle } from './account-status';
 import { materializeEncryptedObjectArtifact } from './object-artifact-materialization';
 import {
   auditSessionEndLogoutFailed,
@@ -1790,6 +1782,13 @@ async function processTenantDatabasePurgeBackupJob(
  * state, the account's status and lifecycle state (one value, as single-account changes set
  * them), and the status timestamps those changes set (as of the transition).
  */
+function lifecycleAuditActionOf(state: string): AccountLifecycleAuditAction {
+  if (state === 'suspended') return 'user.suspended';
+  if (state === 'locked') return 'user.locked';
+  if (state === 'active') return 'user.activated';
+  return 'user.lifecycle_changed';
+}
+
 function bulkLifecycleTarget(
   config: BulkUserUpdateConfig,
   versionMs: number
@@ -1860,7 +1859,6 @@ async function processBulkUserUpdateJob(
     typeof previous.total === 'number'
       ? previous.total
       : await countBulkUserUpdateTargets(adapter, job.tenant_id, config);
-  const nowMs = Date.now();
 
   if (config.dry_run) {
     return {
@@ -1878,9 +1876,15 @@ async function processBulkUserUpdateJob(
   // The filter's accounts, and those this job already changed: an attempt that stopped after
   // changing an account (which may then no longer match the filter) is finished by the retry.
   const selectionClauses = [
-    `(${filter.whereSql} OR (tenant_id = ? AND json_extract(metadata_json, '$.lifecycle_operation_id') = ? || user_id))`,
+    // Accounts this job already changed (they may no longer match the filter): their metadata
+    // names this job's operation (the text the lifecycle service writes, JSON.stringify).
+    `(${filter.whereSql} OR (tenant_id = ? AND metadata_json LIKE ? || user_id || '"%'))`,
   ];
-  const selectionParams = [...filter.params, job.tenant_id, `bulk-job:${job.id}:`];
+  const selectionParams = [
+    ...filter.params,
+    job.tenant_id,
+    `%"lifecycle_operation_id":"bulk-job:${job.id}:`,
+  ];
   if (cursor) {
     selectionClauses.push('user_id > ?');
     selectionParams.push(cursor);
@@ -1920,187 +1924,45 @@ async function processBulkUserUpdateJob(
   const target = bulkLifecycleTarget(config, versionMs);
   // This job's transition for each account (stable per job and account, with the version fixed
   // when the job was created), so a retry finishes it and a newer status change is never
-  // overwritten. As every status change does it: an activation takes the accounts first and
-  // then their authentication state, anything else the authentication state first, so sign-in
-  // stays refused while the two disagree.
+  // overwritten. Each account goes through AccountLifecycleService (Core decides, the
+  // authentication state follows), the same way as every other status change.
   const operationPrefix = `bulk-job:${job.id}:`;
+  // Built once (fails closed without the Admin database: nothing is changed).
+  const lifecycleAudit = accountLifecycleAuditFromJob(
+    env,
+    lifecycleAuditActionOf(target.state),
+    'bulk-user-update',
+    { job_id: job.id }
+  );
   // Sessions this batch ended, for telling their relying parties.
   const ended: EndedSession[] = [];
-  const revokeSessions = target.authentication !== 'active';
-  /** Each account's authentication state takes it, under the version given (else the job's). */
-  const authentication = (userIds: string[], versions?: Map<string, number>) =>
-    Promise.allSettled(
-      userIds.map(async (userId) => {
-        const transition = {
-          tenantId: job.tenant_id,
-          userId,
-          lifecycle: target.authentication,
-          sourceVersionMs: versions?.get(userId) ?? versionMs,
-          operationId: `${operationPrefix}${userId}`,
-          revokeSessions,
-        };
-        if (!revokeSessions) return transitionAccountAuthenticationState(env, transition);
-        const { state, endedSessionIds } = await transitionAccountAuthenticationStateEndingSessions(
-          env,
-          transition
-        );
-        ended.push(...endedSessionsOf(userId, endedSessionIds));
-        return state;
-      })
-    );
-  /** Accounts whose authentication state refused it: those this very job took before stand. */
-  const takenBefore = async (userIds: string[]) => {
-    const states = await Promise.all(
-      userIds.map(async (userId) => ({
-        userId,
-        state: await readAccountAuthenticationState(env, job.tenant_id, userId),
-      }))
-    );
-    return states.filter(
-      ({ userId, state }) =>
-        state.lifecycleOperationId === `${operationPrefix}${userId}` &&
-        state.lifecycle === target.authentication
-    );
-  };
-  const metadataPaths = [
-    "'$.status', ?",
-    "'$.lifecycle_version_ms', ?",
-    "'$.lifecycle_operation_id', ? || user_id",
-    ...Object.keys(target.metadataPatch).map((key) => `'$.${key}', ?`),
-  ];
-  const versionOf = `COALESCE(CAST(json_extract(metadata_json, '$.lifecycle_version_ms') AS INTEGER), 0)`;
-  const operationOf = `json_extract(metadata_json, '$.lifecycle_operation_id')`;
-  /** The accounts (and their subjects) take it while no newer transition did, or it is this one. */
-  const accounts = async (userIds: string[]) => {
-    // The account UPDATE binds the most besides the ids: chunked by it, both statements fit D1's
-    // bound-parameter limit.
-    const fixedParameters = 9 + Object.keys(target.metadataPatch).length;
-    for (const chunk of chunkForBoundParameters(userIds, fixedParameters)) {
-      await accountsChunk(chunk);
-    }
-  };
-  const accountsChunk = async (userIds: string[]) => {
-    const idPlaceholders = sqlPlaceholders(userIds.length);
-    await adapter.batch([
-      {
-        sql: `UPDATE identity_accounts
-                 SET lifecycle_state = ?,
-                     metadata_json = json_set(COALESCE(metadata_json, '{}'), ${metadataPaths.join(', ')}),
-                     updated_at = ?
-               WHERE tenant_id = ? AND user_id IN (${idPlaceholders})
-                 AND lifecycle_state NOT IN ('deleting', 'deleted')
-                 AND (${versionOf} < ? OR (${versionOf} = ? AND ${operationOf} = ? || user_id))`,
-        params: [
-          target.state,
-          target.state,
-          versionMs,
-          operationPrefix,
-          ...Object.values(target.metadataPatch),
-          nowMs,
-          job.tenant_id,
-          ...userIds,
-          versionMs,
-          versionMs,
-          operationPrefix,
-        ],
-      },
-      {
-        sql: `UPDATE identity_subjects SET lifecycle_state = ?, ${SUBJECT_UPDATED_AT_FORWARD_SQL}
-               WHERE tenant_id = ?
-                 AND lifecycle_state NOT IN ('deleting', 'deleted')
-                 AND id IN (
-                   SELECT primary_subject_id FROM identity_accounts
-                    WHERE tenant_id = ? AND user_id IN (${idPlaceholders})
-                      AND lifecycle_state = ?
-                      AND ${versionOf} = ? AND ${operationOf} = ? || user_id
-                 )`,
-        params: [
-          target.state,
-          nowMs,
-          nowMs,
-          job.tenant_id,
-          job.tenant_id,
-          ...userIds,
-          target.state,
-          versionMs,
-          operationPrefix,
-        ],
-      },
-    ]);
-  };
-  /** The accounts holding this job's transition, with the version each took it under. */
-  const accountsTaken = async (userIds: string[]) => {
-    const rows: { id: string; version: number }[] = [];
-    for (const chunk of chunkForBoundParameters(userIds, 2)) {
-      rows.push(
-        ...(await adapter.query<{ id: string; version: number }>(
-          `SELECT user_id AS id, ${versionOf} AS version FROM identity_accounts
-            WHERE tenant_id = ? AND user_id IN (${sqlPlaceholders(chunk.length)})
-              AND ${operationOf} = ? || user_id`,
-          [job.tenant_id, ...chunk, operationPrefix]
-        ))
-      );
-    }
-    return rows;
-  };
-  const settle = async (
-    userIds: string[],
-    outcomes: PromiseSettledResult<unknown>[]
-  ): Promise<{ accepted: string[]; refused: string[] }> => {
-    const accepted: string[] = [];
-    const refused: string[] = [];
-    for (const [index, outcome] of outcomes.entries()) {
-      if (outcome.status === 'fulfilled') accepted.push(userIds[index]);
-      else if (isLifecycleTransitionRefused(outcome.reason)) refused.push(userIds[index]);
-      else throw outcome.reason;
-    }
-    return { accepted, refused };
-  };
-
   let batchSucceeded = 0;
   try {
-    if (target.authentication === 'active') {
-      // Authentication states not initialized yet start from the accounts as they are now (as a
-      // single activation does), not from the accounts this job is about to activate.
-      await samlDrAll(
-        ids.map((userId) => initializeFromAccount(env, adapter, job.tenant_id, userId))
-      );
-      await accounts(ids);
-      const tookRows = await accountsTaken(ids);
-      const took = tookRows.map((row) => row.id);
-      // Each under the version its account took it (an earlier attempt's, for a job started
-      // before versions were stored).
-      const versions = new Map(tookRows.map((row) => [row.id, Number(row.version)]));
-      const { accepted, refused } = await settle(took, await authentication(took, versions));
-      // An activation crossed by another transition keeps sign-in refused (activating again
-      // settles it). One whose state is active already (this job's earlier attempt, or a state
-      // initialized from the account that attempt activated) is done.
-      const active = await Promise.all(
-        refused.map(
-          async (userId) =>
-            (await readAccountAuthenticationState(env, job.tenant_id, userId)).lifecycle ===
-            'active'
-        )
-      );
-      batchSucceeded = accepted.length + active.filter(Boolean).length;
-    } else {
-      const { accepted, refused } = await settle(ids, await authentication(ids));
-      // Taken by an earlier attempt of this job (under the version it had then): finish those
-      // accounts under that version.
-      for (const { userId, state } of await takenBefore(refused)) {
-        await transitionAccountLifecycle(env, adapter, {
+    const outcomes = await samlDrAll(
+      ids.map((userId) =>
+        transitionAccountLifecycle(env, adapter, {
           tenantId: job.tenant_id,
           userId,
           lifecycle: target.authentication,
           status: target.state,
           metadataPatch: target.metadataPatch,
-          versionMs: state.lifecycleVersionMs ?? versionMs,
+          versionMs,
           operationId: `${operationPrefix}${userId}`,
-          revokeSessions: true,
-        });
+          revokeSessions: target.authentication !== 'active',
+          onSessionsEnded: (sessionIds) => ended.push(...endedSessionsOf(userId, sessionIds)),
+          audit: lifecycleAudit,
+        }).then(
+          (value) => ({ status: 'fulfilled' as const, value }),
+          (reason: unknown) => ({ status: 'rejected' as const, reason })
+        )
+      )
+    );
+    for (const outcome of outcomes) {
+      if (outcome.status === 'fulfilled') {
+        if (outcome.value === 'taken') batchSucceeded += 1;
+      } else if (!isLifecycleTransitionRefused(outcome.reason)) {
+        throw outcome.reason;
       }
-      await accounts(accepted);
-      batchSucceeded = (await accountsTaken(ids)).length;
     }
   } finally {
     // Also when a later step of the batch fails: these sessions ended (a retry of the batch ends

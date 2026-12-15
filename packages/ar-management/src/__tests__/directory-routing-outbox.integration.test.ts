@@ -193,7 +193,7 @@ describe('directory routing outbox processor', () => {
   let privateJwk: JWK;
   let publicJwk: JWK;
   let registry: Map<string, string>;
-  let setAccountLifecycleRpc: ReturnType<typeof vi.fn>;
+  let adoptCoreLifecycleRpc: ReturnType<typeof vi.fn>;
 
   beforeAll(async () => {
     const pair = await generateKeyPair('EdDSA', { extractable: true });
@@ -248,7 +248,18 @@ describe('directory routing outbox processor', () => {
       [buildLookupShardRegistrySnapshotKey('test'), token],
       [buildLookupShardRegistryGenerationKey('test'), '1'],
     ]);
-    setAccountLifecycleRpc = vi.fn(async () => ({ lifecycle: 'active' }));
+    // The authentication state adopts the published Core account (AccountLifecycleService).
+    adoptCoreLifecycleRpc = vi.fn(async () => ({
+      state: {
+        lifecycle: 'active',
+        revokedAfterMs: null,
+        lastLoginAtMs: null,
+        lifecycleVersionMs: 1,
+        lifecycleOperationId: null,
+      },
+      endedSessions: [],
+      changed: true,
+    }));
   });
 
   afterEach(() => {
@@ -342,7 +353,7 @@ describe('directory routing outbox processor', () => {
       TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS: JSON.stringify({ keys: [publicJwk] }),
       SESSION_REVOCATION_STORE: {
         idFromName: vi.fn((name: string) => name),
-        get: vi.fn(() => ({ setAccountLifecycleRpc })),
+        get: vi.fn(() => ({ adoptCoreLifecycleRpc })),
       },
       TDB_USERS_1: tenant.binding,
       ...(options.includeLookup === false ? {} : { LOOKUP_DB_1: lookup.binding }),
@@ -930,14 +941,14 @@ describe('directory routing outbox processor', () => {
         )
         .get()
     ).toEqual({ status: 'succeeded', attempt_count: 1, lease_owner: null });
-    expect(setAccountLifecycleRpc).toHaveBeenCalledWith(
+    expect(adoptCoreLifecycleRpc).toHaveBeenCalledWith(
       'tenant-a',
       'user-a',
       'account:user-a',
       'active',
-      NOW * 1000 + 1,
-      'directory.operation-account-a',
-      false
+      expect.any(Number),
+      null,
+      expect.any(Number)
     );
   });
 

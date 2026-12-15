@@ -14,6 +14,7 @@ import {
   resolveAccountDataContextFromHono,
   resolveAccountReauthTtlSeconds,
   toAccountSession,
+  isAccountLifecycleUnavailable,
 } from '@authrim/ar-lib-core';
 import { recordAccountOperation } from './account-operation-log';
 
@@ -73,6 +74,15 @@ export async function requireAccountSession(
     const log = getLogger(c).module('ACCOUNT-PAGE');
     log.error('Account session validation failed', { action: 'session_validate' }, error as Error);
     setNoStore(c);
+    if (isAccountLifecycleUnavailable(error)) {
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'The account state is temporarily unavailable',
+        },
+        503
+      );
+    }
     return c.json(
       {
         error: 'server_error',

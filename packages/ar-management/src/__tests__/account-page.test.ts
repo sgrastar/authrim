@@ -402,6 +402,18 @@ describe('Account Page API', () => {
     expect(text).not.toContain('storage secret');
   });
 
+  it('answers 503 when Core cannot say whether the account may keep its session', async () => {
+    mockSessionStore.getSessionRpc.mockRejectedValueOnce(
+      new Error('account_lifecycle_unavailable')
+    );
+
+    const response = await getAccountProfileHandler(
+      createMockContext('authrim_session=g1%3Aapac%3A3%3Asession_123')
+    );
+
+    expect(response.status).toBe(503);
+  });
+
   it('returns unauthorized when the session user no longer exists', async () => {
     mockFindById.mockResolvedValueOnce(null);
 

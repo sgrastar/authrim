@@ -6,6 +6,7 @@
  */
 
 import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
+import type { LogArchiveRecord } from '@authrim/ar-lib-logging/iceberg/schema';
 import type { LogIcebergRuntimeEnv } from '../../services/log-iceberg-runtime';
 import {
   emitLogIcebergRow,
@@ -183,6 +184,61 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
       ],
       confirm: () => confirmAdminAuditReceipt(adapter, prepared.record, tenantId),
     };
+  }
+
+  /**
+   * One audit record committed on its own, with its receipt row (the index a reconciler reads by
+   * ID), confirmed before this returns; any failure throws (fail closed). PostgreSQL: one batch
+   * (prepareAuditLog). An engine that checks row counts only after its batch commits (D1): the
+   * record through the log store first, then its receipt, read back. A receipt without a record
+   * cannot happen; a record without its receipt (the receipt insert failed) is reported as a
+   * failure, so the caller never acts on it.
+   */
+  async commitAuditLogWithReceipt(input: AdminAuditLogCreateInput): Promise<string> {
+    if (this.adapter.getType() === 'postgres') {
+      const prepared = await this.prepareAuditLog(input);
+      await this.adapter.batch([...prepared.statements]);
+      await prepared.confirm();
+      return prepared.id;
+    }
+    if (!this.logEnv) throw new Error('log_iceberg_admin_writer_configuration_required');
+    const { entry, write } = this.auditLogWrite(input);
+    // A record stored by an earlier attempt that failed before its receipt: the receipt is
+    // recovered from that record (its own HMAC and time), never written again with new content
+    // (which the log store would refuse as a collision under the same ID).
+    if (input.id !== undefined && (await this.recoverReceipt(entry.id, entry.tenant_id)))
+      return entry.id;
+    const record = await emitLogIcebergRow(this.logEnv, write);
+    const receipt = adminAuditReceiptStatement(record, entry.tenant_id);
+    await this.adapter.execute(receipt.sql, receipt.params);
+    await confirmAdminAuditReceipt(this.adapter, record, entry.tenant_id);
+    return entry.id;
+  }
+
+  /**
+   * Writes the missing receipt of an admin audit record the log store already holds (D1,
+   * scheduled log store in this database). True when the record exists and its receipt now does.
+   */
+  private async recoverReceipt(id: string, tenantId: string): Promise<boolean> {
+    const stored = await this.adapter.queryOne<{ payload_hmac: string; event_at: number | string }>(
+      `SELECT payload_hmac, event_at FROM log_iceberg_records
+        WHERE record_kind = 'record' AND tenant_id = ? AND source_dataset = 'admin.admin_audit_log'
+          AND event_id = ?
+        LIMIT 1`,
+      [tenantId, id],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!stored) return false;
+    const record = {
+      event_id: id,
+      source_dataset: 'admin.admin_audit_log',
+      payload_hmac: stored.payload_hmac,
+      event_at: Number(stored.event_at),
+    } as LogArchiveRecord;
+    const receipt = adminAuditReceiptStatement(record, tenantId);
+    await this.adapter.execute(receipt.sql, receipt.params);
+    await confirmAdminAuditReceipt(this.adapter, record, tenantId);
+    return true;
   }
 
   /** The admin audit row and its log store write, exactly as stored. */

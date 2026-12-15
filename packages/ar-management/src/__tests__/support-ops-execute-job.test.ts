@@ -38,6 +38,14 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   });
   return {
     ...actual,
+    // The suspensions' lifecycle audit is kept in memory here, so the budgets and Admin record
+    // counts below stay those of Support Ops itself; the real Admin-database audit of each
+    // suspension is covered in support-ops-routed-storage.test.ts.
+    accountLifecycleAuditFromEnv: (
+      _env: unknown,
+      action: Parameters<typeof actual.accountLifecycleAuditFromEnv>[1],
+      actor: Parameters<typeof actual.accountLifecycleAuditFromEnv>[2]
+    ) => ({ store: actual.createMemoryAccountLifecycleAuditStore(), action, actor }),
     createAuthContextFromHono: () => ({ coreAdapter: current().core.adapter }),
     getTenantIdFromContext: (c: Context) => c.req.header('X-Tenant-Id') ?? TENANT,
     getTenantMetadataContextFromHono: context,

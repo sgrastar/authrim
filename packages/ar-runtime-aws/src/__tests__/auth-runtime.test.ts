@@ -26,9 +26,46 @@ function stores() {
     getAccountStateRpc: vi.fn().mockResolvedValue({ lifecycle: 'active', revokedAfterMs: null }),
     initializeAccountStateRpc: vi.fn(),
     advancePasskeyCounterRpc: vi.fn(),
+    adoptCoreLifecycleRpc: vi
+      .fn()
+      .mockResolvedValue({ state: {}, endedSessions: [], changed: false }),
   };
   const authorizationCodes = {
     store: vi.fn().mockResolvedValue({ success: true, expiresAt: now + 60_000 }),
+  };
+  // The Core account read by the session lifecycle gate.
+  const core = {
+    row: {
+      lifecycle_state: 'active',
+      directory_publication_state: 'active',
+      subject_lifecycle_state: 'active',
+    } as Record<string, string> | null,
+    fail: false,
+    queries: 0,
+  };
+  const coreAdapter = {
+    query: vi.fn(),
+    queryOne: vi.fn(async (sql: string) => {
+      core.queries += 1;
+      if (core.fail) throw new Error('connection refused');
+      if (sql.includes('metadata_json'))
+        return core.row
+          ? {
+              id: 'account:user-a',
+              user_id: 'user-a',
+              metadata_json: null,
+              primary_subject_id: 'subject-a',
+              ...core.row,
+            }
+          : null;
+      return core.row;
+    }),
+    execute: vi.fn(),
+    transaction: vi.fn(),
+    batch: vi.fn(),
+    isHealthy: vi.fn(),
+    getType: () => 'postgres',
+    close: vi.fn(),
   };
   const ports = createAuthRuntimePorts({
     state: state as unknown as PostgresTransientStateStore,
@@ -36,8 +73,9 @@ function stores() {
     authorizationCodes: authorizationCodes,
     rateLimit: { check: vi.fn() },
     replayGuard: { record: vi.fn(), isRecorded: vi.fn() },
+    lifecycleCore: async () => coreAdapter as never,
   });
-  return { state, accountAuthentication, authorizationCodes, ports };
+  return { state, accountAuthentication, authorizationCodes, ports, core };
 }
 
 function challenge(): TransientChallenge {
@@ -216,10 +254,16 @@ describe('AWS authentication runtime ports', () => {
     expect(ports.sessions.newSessionId({ tenantId: 'tenant-a' })).toMatch(
       /^g1:apac:0:session_[A-Za-z0-9_-]{22}$/u
     );
-    state.createSession.mockResolvedValue(session());
-    accountAuthentication.getAccountStateRpc
-      .mockResolvedValueOnce({ lifecycle: 'active', revokedAfterMs: null })
-      .mockResolvedValueOnce({ lifecycle: 'suspended', revokedAfterMs: null });
+    // Suspended right after the insert (every read before it allows).
+    let inserted = false;
+    state.createSession.mockImplementation(async () => {
+      inserted = true;
+      return session();
+    });
+    accountAuthentication.getAccountStateRpc.mockImplementation(async () => ({
+      lifecycle: inserted ? 'suspended' : 'active',
+      revokedAfterMs: null,
+    }));
     const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
 
     await expect(
@@ -247,5 +291,70 @@ describe('AWS authentication runtime ports', () => {
     await expect(rpc.getSessionRpc('other-session')).rejects.toThrow(
       'auth_runtime_session_identity_mismatch'
     );
+  });
+
+  describe('the session lifecycle gate (Core decides)', () => {
+    it('refuses a session Core denies and keeps it, never settling from the gate', async () => {
+      const { state, accountAuthentication, ports, core } = stores();
+      state.getSession.mockResolvedValue(session());
+      core.row = {
+        lifecycle_state: 'suspended',
+        directory_publication_state: 'active',
+        subject_lifecycle_state: 'suspended',
+      };
+      const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
+      await expect(rpc.getSessionRpc(sessionId)).resolves.toBeNull();
+      expect(state.deleteSession).not.toHaveBeenCalled();
+      // Decision only: the lifecycle service applies the revocation and reports what it ends.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(accountAuthentication.adoptCoreLifecycleRpc).not.toHaveBeenCalled();
+    });
+
+    it('answers account_lifecycle_unavailable when Core cannot be read', async () => {
+      const { state, ports, core } = stores();
+      state.getSession.mockResolvedValue(session());
+      core.fail = true;
+      const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
+      await expect(rpc.getSessionRpc(sessionId)).rejects.toThrow('account_lifecycle_unavailable');
+      expect(state.deleteSession).not.toHaveBeenCalled();
+    });
+
+    it('does not read Core when the authentication state already denies', async () => {
+      const { state, accountAuthentication, ports, core } = stores();
+      state.getSession.mockResolvedValue(session());
+      accountAuthentication.getAccountStateRpc.mockResolvedValue({
+        lifecycle: 'locked',
+        revokedAfterMs: null,
+      });
+      const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
+      await expect(rpc.getSessionRpc(sessionId)).resolves.toBeNull();
+      expect(core.queries).toBe(0);
+    });
+
+    it('refuses to create a session for an account Core denies or does not publish', async () => {
+      const { state, ports, core } = stores();
+      core.row = {
+        lifecycle_state: 'active',
+        directory_publication_state: 'pending',
+        subject_lifecycle_state: 'active',
+      };
+      const rpc = ports.sessions.forSession({ tenantId: 'tenant-a', sessionId });
+      await expect(
+        rpc.createSessionRpc(sessionId, 'user-a', 60, { amr: ['passkey'] }, 'tenant-a')
+      ).rejects.toThrow('account_authentication_not_allowed');
+      expect(state.createSession).not.toHaveBeenCalled();
+    });
+
+    it('requires an explicit lifecycle gate choice', () => {
+      expect(() =>
+        createAuthRuntimePorts({
+          state: {} as never,
+          accountAuthentication: {} as never,
+          authorizationCodes: {} as never,
+          rateLimit: { check: vi.fn() },
+          replayGuard: { record: vi.fn(), isRecorded: vi.fn() },
+        } as never)
+      ).toThrow('auth_runtime_lifecycle_gate_required');
+    });
   });
 });

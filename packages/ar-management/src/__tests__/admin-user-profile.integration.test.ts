@@ -18,6 +18,9 @@ const sources = vi.hoisted(() => ({
   audit: vi.fn(),
   piiAudit: vi.fn(),
 }));
+vi.mock('../account-lifecycle-audit', async () =>
+  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
+);
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@authrim/ar-lib-core')>()),
   getTenantIdFromContext: (c: { get(key: string): { tenantId: string } }) =>
@@ -86,6 +89,12 @@ describe('schema-based end user profile over real canonical and custom SQL stora
           get: () => ({
             getAccountStateRpc: async () => ({ lifecycle: 'active' }),
             setAccountLifecycleRpc: async () => ({ lifecycle: 'active' }),
+            adoptCoreLifecycleRpc: async (...args: unknown[]) => ({
+              // Follows Core at once (a denial revoked through Core's version).
+              state: { lifecycle: args[3], revokedAfterMs: args[3] === 'active' ? null : args[4] },
+              endedSessions: [],
+              changed: false,
+            }),
           }),
         },
       }

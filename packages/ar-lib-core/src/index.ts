@@ -515,7 +515,10 @@ export {
   initializeAccountAuthenticationFromAccount,
   recordUserSessionRevocationEndingSessions,
   transitionAccountAuthenticationStateEndingSessions,
+  adoptCoreAccountLifecycle,
+  createEnvAccountAuthStateFollower,
 } from './services/session-revocation-store';
+export * from './services/account-lifecycle';
 export * from './services/tenant-database-health';
 export * from './services/tenant-backup-policy';
 export * from './services/tenant-database-naming';
