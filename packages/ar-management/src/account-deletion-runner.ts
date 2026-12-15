@@ -149,6 +149,26 @@ export class AccountDeletionInProgressError extends Error {
 
 type Refusal = Exclude<AccountDeletionOutcome, 'completed' | 'accepted'> | 'adopt';
 
+/**
+ * Whether this deletion was taken, so a run adopts it (and a failure after the runner started is
+ * `accepted`, account-deletion.ts): the account holds it, legacy removal rows of it exist, or —
+ * a restored legacy deletion: `deleted` (or `deleting`) under another operation id, its legacy
+ * routing rows lost in the restore — the accept row the restore's reassert rebuilt, validated as
+ * this deletion's. The one rule for both, so they cannot drift.
+ */
+export async function isAccountDeletionTaken(
+  core: DatabaseAdapter,
+  snapshot: CoreLifecycleSnapshot,
+  rows: AccountDeletionRowsInput
+): Promise<boolean> {
+  if (holdsAccountDeletion(snapshot, rows.deletionId) || (await hasLegacyRemovalRows(core, rows)))
+    return true;
+  return (
+    (snapshot.lifecycleState === 'deleting' || snapshot.lifecycleState === 'deleted') &&
+    (await readAcceptRow(core, rows)) !== null
+  );
+}
+
 /** Precondition order (spec §3): adopt, superseded, held, guest deleting, not deletable, in flight. */
 async function acceptancePrecondition(
   core: DatabaseAdapter,
@@ -157,16 +177,7 @@ async function acceptancePrecondition(
   request: AccountDeletionRequest | undefined,
   nowSeconds: number
 ): Promise<Refusal | null> {
-  if (holdsAccountDeletion(snapshot, rows.deletionId) || (await hasLegacyRemovalRows(core, rows)))
-    return 'adopt';
-  // A restored legacy deletion: `deleted` (or `deleting`) under another operation id, its legacy
-  // routing rows lost in the restore, and the accept row the restore's reassert rebuilt (validated
-  // as this deletion's). The reassert defers mark_ready, so the ordinary run must adopt it.
-  if (
-    (snapshot.lifecycleState === 'deleting' || snapshot.lifecycleState === 'deleted') &&
-    (await readAcceptRow(core, rows)) !== null
-  )
-    return 'adopt';
+  if (await isAccountDeletionTaken(core, snapshot, rows)) return 'adopt';
   if (!request) return 'not_deletable';
   if (request.newRequest) {
     const recorded = recordedRequestTimeFor(snapshot.metadata, { newRequest: true });

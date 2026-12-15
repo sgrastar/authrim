@@ -28,9 +28,11 @@ import {
   accountDeletionAcceptRowId,
   accountDeletionId,
 } from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
+import { systemLifecycleAuditActor, type Env } from '@authrim/ar-lib-core';
 import type { SQLInputValue, SQLiteDatabase } from './test-sqlite';
 import { planPhase8InstalledSqliteResources } from '../tenant-backup-phase8-plan-loader';
 import { runAccountDeletion } from '../account-deletion-runner';
+import { deleteAccount } from '../account-deletion';
 import { tenantDisasterRecoveryLookupSourceSql } from '../tenant-disaster-recovery-lookup';
 import {
   reassertAccountDeletionsPage,
@@ -448,6 +450,55 @@ describe('restore-reasserts-deletions', () => {
     expect(recovered).toMatchObject({ outcome: 'accepted', state: 'D' });
     expect(recovered.executed).toContain('mark_ready');
     expect(acceptStatus()).not.toBe('prepared');
+  }, 60_000);
+
+  it('4b. legacy deleted, restored: a step failing after adoption answers accepted (handler 202)', async () => {
+    const source = fixture();
+    await source.seedAccount('user-a');
+    source.seedPersonalData('user-a');
+    source.core.db
+      .prepare(
+        `UPDATE identity_accounts SET lifecycle_state = 'deleted', deleted_at = 100
+          WHERE id = 'account:user-a'`
+      )
+      .run();
+    const planned = await usersPlan(source);
+    for (const resource of ['core-users', 'core-meta', 'pii', 'admin'] as const)
+      startSnapshot(source, planned, resource);
+    const target = restoreAll(source, planned);
+    expect(await reassertAll(target)).toBe(1);
+    const deletionId = await accountDeletionId(TENANT, 'account:user-a');
+    // Adopted through the rebuilt accept row only: the legacy operation id is not `X#deleted`.
+    expect(lifecycle(target.core.db, 'user-a').lifecycle_operation_id).not.toBe(
+      `${deletionId}#deleted`
+    );
+
+    // An administrator's delete of it: the run adopts, then a step fails after adoption.
+    let failed = 0;
+    const result = await deleteAccount({} as Env, {
+      tenantId: TENANT,
+      userId: 'user-a',
+      core: target.core.adapter,
+      pii: target.pii.adapter,
+      kind: 'delete',
+      source: 'admin_user_delete',
+      email: null,
+      tombstone: { deletedBy: 'admin-1', reason: 'user_request', metadata: {} },
+      actor: systemLifecycleAuditActor('test-admin'),
+      requestedAtMs: Date.now(),
+      newRequest: true,
+      ports: target.ports(
+        {
+          eraseIdentifierValues: async () => {
+            failed += 1;
+            throw new Error('admin_target_unavailable');
+          },
+        },
+        'user-a'
+      ),
+    });
+    expect(failed).toBe(1);
+    expect(result).toMatchObject({ outcome: 'accepted', deletionId });
   }, 60_000);
 
   it('6. a pre-acceptance snapshot: the account is alive and the stage does nothing', async () => {

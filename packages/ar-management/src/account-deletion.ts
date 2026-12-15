@@ -12,7 +12,6 @@ import type { KVNamespace } from '@cloudflare/workers-types';
 import {
   accountDeletionId,
   ensureDatabaseAdapter,
-  holdsAccountDeletion,
   invalidateSubjectRBACCache,
   readCoreLifecycleSnapshot,
   requireDedicatedAdminDatabaseAdapter,
@@ -25,6 +24,7 @@ import {
 import { accountDeletionPortsFromEnv } from './account-deletion-recovery';
 import {
   AccountDeletionInProgressError,
+  isAccountDeletionTaken,
   runAccountDeletion,
   type AccountDeletionPorts,
   type AccountDeletionRunResult,
@@ -145,7 +145,16 @@ export async function deleteAccount(
       { tenantId, userId, expectedAccountId: `account:${userId}` },
       { deletion: true }
     ).catch(() => null);
-    if (snapshot && holdsAccountDeletion(snapshot, deletionId)) {
+    // The runner's own adoption rule (a restored legacy deletion adopted through its accept row too).
+    const taken =
+      snapshot !== null &&
+      (await isAccountDeletionTaken(input.core, snapshot, {
+        tenantId,
+        userId,
+        accountId: `account:${userId}`,
+        deletionId,
+      }).catch(() => false));
+    if (taken) {
       return { outcome: 'accepted', deletionId, retentionDays };
     }
     throw error;
