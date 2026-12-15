@@ -191,6 +191,17 @@ class CloudflareApiDeadlineNotSentError extends Error {
   }
 }
 
+/**
+ * The request was refused or cut off by its own deadline (not sent, or its timer fired). Callers
+ * that derive the request's timeout from an operation deadline treat this as that deadline.
+ */
+export function isCloudflareApiDeadlineError(error: unknown): boolean {
+  return (
+    error instanceof CloudflareApiDeadlineNotSentError ||
+    (error instanceof CloudflareApiRequestInterruptedError && error.reason === 'timeout')
+  );
+}
+
 class CloudflareApiRequestInterruptedError extends Error {
   constructor(
     readonly reason: 'timeout' | 'caller_abort',

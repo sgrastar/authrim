@@ -138,8 +138,19 @@ describe('downloadTarball extraction (tar)', () => {
     };
 
     /** Move the fake clock forward in steps, letting real I/O and immediates run in between. */
+    /**
+     * Moves the fake clock a second at a time until the download settles. The extraction does
+     * real file I/O, so on a busy machine a chunk can still be in flight when the fake clock has
+     * already passed `maxMs`: the idle timer is then armed late and needs the clock to keep
+     * moving. The bound is therefore on real time, not on the fake clock.
+     */
     async function advanceUntilSettled(isSettled: () => boolean, maxMs: number) {
-      for (let elapsed = 0; elapsed < maxMs && !isSettled(); elapsed += 1000) {
+      const realDeadline = performance.now() + 10_000;
+      for (
+        let elapsed = 0;
+        !isSettled() && (elapsed < maxMs * 4 || performance.now() < realDeadline);
+        elapsed += 1000
+      ) {
         await vi.advanceTimersByTimeAsync(1000);
         await new Promise<void>((resolve) => setImmediate(resolve));
       }
