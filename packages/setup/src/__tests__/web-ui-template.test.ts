@@ -16,6 +16,48 @@ import { SUPPORTED_LOCALES } from '../i18n/types.js';
 import { SETUP_WEB_FONT_FACE } from '../web/ui-fonts.js';
 import { CONTROL_OPERATION_RESULT_TRANSLATION_KEYS, getHtmlTemplate } from '../web/ui.js';
 import { SETUP_WEB_UI_STYLE } from '../web/ui-style.js';
+import { STAGE_LIST_COPY_BY_LOCALE, STAGE_LIST_SCRIPT } from '../web/stage-list-ui.js';
+
+/** The shared stage list script on a small DOM, translated with a locale's stage copy. */
+function stageListHarness(messages: Record<string, string>) {
+  class Element {
+    className = '';
+    textContent = '';
+    children: Element[] = [];
+    attributes = new Map<string, string>();
+    setAttribute(name: string, value: string) {
+      this.attributes.set(name, value);
+    }
+    append(...nodes: Element[]) {
+      this.children.push(...nodes);
+    }
+    appendChild(node: Element) {
+      this.children.push(node);
+    }
+    replaceChildren() {
+      this.children = [];
+    }
+  }
+  const elements = new Map<string, Element>();
+  const get = (elementId: string) => {
+    if (!elements.has(elementId)) elements.set(elementId, new Element());
+    return elements.get(elementId) as Element;
+  };
+  const copy: Record<string, string> = {
+    ...STAGE_LIST_COPY_BY_LOCALE.en,
+    ...STAGE_LIST_COPY_BY_LOCALE[messages.__locale ?? 'ja'],
+  };
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: () => new Element() },
+    t: (key: string, params: Record<string, unknown> = {}) =>
+      (messages[key] ?? copy[key] ?? key).replace(/\{\{(\w+)\}\}/gu, (_, name: string) =>
+        String(params[name] ?? '')
+      ),
+  });
+  vm.runInContext(`${STAGE_LIST_SCRIPT}\nglobalThis.render = renderServerStageList;`, context);
+  const render = (context as { render: (prefix: string, snapshot: unknown) => void }).render;
+  return { get, render };
+}
 
 function extractInlineScripts(html: string): string[] {
   const scripts: string[] = [];
@@ -589,7 +631,7 @@ describe('getHtmlTemplate', () => {
     expect(html).toContain('CONTROL_OPERATION_RESULT_TRANSLATION_KEYS[result.result?.state]');
     expect(html).toContain("t('web.envDetail.r2OwnershipRecoverySummary'");
     expect(html).toContain("t('web.envDetail.r2IdentityMismatchSummary'");
-    expect(html).toContain("t('web.status.percentComplete', { percent })");
+    expect(html).toContain("t('web.stage.state.' + state)");
     expect(html).toContain("t('web.status.resourceProgress'");
     expect(html).not.toContain("status.textContent = 'Running provisioning operation...'");
     expect(html).not.toContain("result.error || 'Could not create the Cloudflare token link.'");
@@ -700,179 +742,191 @@ describe('getHtmlTemplate', () => {
     expect(ja['web.status.serverUnreachable']).toContain('Setup サーバー');
   });
 
-  it('names the resource being created instead of repeating the task counter', () => {
-    const html = getHtmlTemplate(
-      'session-token',
-      false,
-      'ja',
-      ja as Record<string, string>,
-      SUPPORTED_LOCALES
+  it('renders the Cloudflare stage list from the plan the server sent', () => {
+    const harness = stageListHarness(ja as Record<string, string>);
+    const plan = {
+      operation: 'provision',
+      runId: 3,
+      stages: [
+        { id: 'keys', state: 'done' },
+        { id: 'preflight', state: 'done' },
+        { id: 'd1', state: 'running', count: 6 },
+        { id: 'kv', state: 'todo', count: 9 },
+        { id: 'queues', state: 'skipped' },
+        { id: 'r2', state: 'todo', count: 6 },
+        { id: 'workerConfig', state: 'todo' },
+      ],
+    };
+    harness.render('provision', plan);
+    const list = harness.get('provision-stages');
+    // Exactly the server's rows, numbered, with their names and states.
+    expect(list.children.map((row) => row.attributes.get('data-stage'))).toEqual(
+      plan.stages.map((stage) => stage.id)
     );
-    const start = html.indexOf('function parseProgressMessage');
-    const end = html.indexOf('// Safe DOM element creation helpers', start);
-    expect(start).toBeGreaterThan(-1);
-    expect(end).toBeGreaterThan(start);
+    expect(list.children.map((row) => row.children[0]?.textContent)).toEqual([
+      '01',
+      '02',
+      '03',
+      '04',
+      '05',
+      '06',
+      '07',
+    ]);
+    const row = (id: string) =>
+      list.children.find((item) => item.attributes.get('data-stage') === id);
+    expect(row('d1')?.children[1]?.textContent).toBe('D1データベース（6）');
+    expect(row('queues')?.children[1]?.textContent).toBe('キュー');
+    expect(row('d1')?.className).toBe('stage-row running');
+    expect(row('d1')?.children[2]?.children[1]?.textContent).toBe('実行中');
+    expect(row('queues')?.className).toBe('stage-row skipped');
+    expect(row('queues')?.children[2]?.children[0]?.textContent).toBe('–');
+    expect(row('queues')?.children[2]?.children[1]?.textContent).toBe('スキップ');
+    expect(row('kv')?.children[2]?.children[1]?.textContent).toBe('未実行');
+    expect(harness.get('provision-stage-live').textContent).toBe('');
 
-    const calls: Array<[string, number, number, string | undefined]> = [];
-    const context = vm.createContext({
-      t: (key: string) => key,
-      stopProvisionOraTimer: () => undefined,
-      updateProgressUI: (...args: [string, number, number, string | undefined]) => calls.push(args),
+    // Updated in place; only the stage that changed is announced, a failure included.
+    const firstRow = list.children[0];
+    harness.render('provision', {
+      ...plan,
+      stages: plan.stages.map((stage) =>
+        stage.id === 'd1' ? { ...stage, state: 'failed' } : stage
+      ),
     });
-    vm.runInContext(
-      `${html.slice(start, end)}\nglobalThis.tracker = createProvisionProgressTracker(8);`,
-      context
-    );
-    const tracker = (context as { tracker: { handle: (message: string) => void } }).tracker;
+    expect(list.children[0]).toBe(firstRow);
+    expect(row('d1')?.className).toBe('stage-row failed');
+    expect(row('d1')?.children[2]?.children[0]?.textContent).toBe('✕');
+    expect(harness.get('provision-stage-live').textContent).toBe('D1データベース（6）: 失敗');
 
-    tracker.handle('\n📊 D1 Databases (0/6)');
-    tracker.handle(' ⏳ Creating: test-authrim-core-db...');
-    tracker.handle('Scanning R2 buckets...');
-
-    expect(calls.map((call) => call[3])).toEqual([
-      'D1 Databases 0/6',
-      'Creating test-authrim-core-db... · D1 Databases 0/6',
+    // A deployment list uses the deployment names; a waiting stage shows as waiting.
+    harness.render('deploy', {
+      operation: 'deploy',
+      runId: 4,
+      stages: [
+        { id: 'prepare', state: 'done' },
+        { id: 'build', state: 'done' },
+        { id: 'dns', state: 'waiting' },
+        { id: 'workers', state: 'todo', count: 14 },
+      ],
+    });
+    const deploy = harness.get('deploy-stages');
+    expect(deploy.children.map((item) => item.children[1]?.textContent)).toEqual([
+      'デプロイの準備',
+      'パッケージのビルド',
+      'ワイルドカードDNS',
+      'APIのデプロイ（14）',
     ]);
-    // A line that names no task leaves the previous task text on screen.
-    expect(calls).toHaveLength(2);
-
-    // Count-less headers replace the previous group, so a KV count does not outlive KV.
-    tracker.handle('🗄️ KV Namespaces (9/9) ✓');
-    tracker.handle('📨 Queues');
-    tracker.handle(' ⏳ Creating: test-authrim-queue...');
-    tracker.handle('📁 R2 Buckets');
-    tracker.handle(' ⏳ Creating: test-authrim-migration-releases...');
-    expect(calls.slice(2).map((call) => call[3])).toEqual([
-      'KV Namespaces 9/9',
-      'Queues',
-      'Creating test-authrim-queue... · Queues',
-      'R2 Buckets',
-      'Creating test-authrim-migration-releases... · R2 Buckets',
-    ]);
-
-    // After a failure, a poll that was already in flight must not repaint the panel as running.
-    (context as { tracker: { fail: () => void } }).tracker.fail();
-    const before = calls.length;
-    tracker.handle(' ⏳ Creating: test-authrim-late...');
-    expect(calls).toHaveLength(before);
-    // Never the "Task N / M running" string that the counter line already shows.
-    expect(calls.map((call) => call[3]).join('|')).not.toContain('web.provision.runningTasks');
+    expect(deploy.children[2]?.children[2]?.children[1]?.textContent).toBe('待機中');
   });
 
-  it('shows the deploy-style spinner on the provisioning task line', () => {
+  it('shows only the stage list of the run it started, and redraws it for a new locale', () => {
     const html = getHtmlTemplate(
       'session-token',
       false,
-      'ja',
-      ja as Record<string, string>,
+      'en',
+      en as Record<string, string>,
       SUPPORTED_LOCALES
     );
-
-    // The spinner used to be an `sr-control` element, which is visually hidden.
-    expect(html).toContain('id="provision-spinner" class="ora-frame"');
-    expect(html).not.toContain('sr-control" id="provision-spinner"');
-    expect(SETUP_WEB_UI_STYLE).toContain('.provision-progress-panel .ora-frame');
-  });
-
-  it('runs the provisioning spinner until the success response and stops it on error or reset', () => {
-    const html = getHtmlTemplate(
-      'session-token',
-      false,
-      'ja',
-      ja as Record<string, string>,
-      SUPPORTED_LOCALES
-    );
-    const timerSource = html.match(
-      /let provisionOraTimer = null;[\s\S]*?(?=\n\s{4}function updateProgressBarVisual)/u
+    const glue = html.match(
+      /const cloudflareStageRuns = \{[\s\S]*?(?=\n\s{4}function updateProgressBarVisual)/u
     )?.[0];
-    const trackerSource = html.match(
-      /function createProvisionProgressTracker\(totalResources\) \{[\s\S]*?(?=\n\s{4}\/\/ Safe DOM element creation helpers)/u
-    )?.[0];
-    expect(timerSource).toBeTruthy();
-    expect(trackerSource).toBeTruthy();
-
-    const spinner = { textContent: '' };
-    const line = { className: '' };
-    const intervals = new Set<number>();
-    let nextId = 1;
-    let tick: (() => void) | undefined;
+    expect(glue).toBeTruthy();
+    const rendered: Array<[string, unknown, unknown]> = [];
+    let nextToken = 0;
     const context = vm.createContext({
-      WEB_ORA_FRAMES: ['a', 'b', 'c'],
-      t: (key: string) => key,
-      parseProgressMessage: () => null,
-      updateProgressUI: () => undefined,
-      document: {
-        getElementById: (id: string) =>
-          id === 'provision-spinner'
-            ? spinner
-            : id === 'provision-current-message-line'
-              ? line
-              : null,
-      },
-      window: {
-        matchMedia: () => ({ matches: false }),
-        setInterval: (callback: () => void) => {
-          tick = callback;
-          intervals.add(nextId);
-          return nextId++;
-        },
-        clearInterval: (id: number) => intervals.delete(id),
-      },
+      renderServerStageList: (prefix: string, snapshot: unknown, rebuild?: unknown) =>
+        rendered.push([prefix, snapshot, rebuild]),
+      document: { getElementById: () => null },
+      crypto: { randomUUID: () => `token-${++nextToken}` },
     });
     vm.runInContext(
-      `${timerSource}\n${trackerSource}\nglobalThis.api = { start: startProvisionOraTimer, stop: stopProvisionOraTimer, create: createProvisionProgressTracker };`,
+      `${glue}\nglobalThis.glue = { begin: beginCloudflareStageRun, show: showCloudflareStageList, refresh: refreshCloudflareStageLists, clear: clearCloudflareStageList };`,
       context
     );
-    const api = (
+    const glueApi = (
       context as {
-        api: {
-          start: () => void;
-          stop: (frame?: string, state?: string) => void;
-          create: (total: number) => {
-            handle: (message: string) => void;
-            complete: () => void;
-            fail: () => void;
-          };
+        glue: {
+          begin: (prefix: string) => string;
+          show: (prefix: string, statusResult: unknown) => void;
+          refresh: () => void;
+          clear: (prefix: string) => void;
         };
       }
-    ).api;
+    ).glue;
+    const list = (runId: number, token: string | null, state = 'running') => ({
+      operation: 'provision',
+      runId,
+      token,
+      outcome: state === 'running' ? 'running' : state === 'failed' ? 'failed' : 'done',
+      stages: [{ id: 'd1', state }],
+    });
+    const token = glueApi.begin('provision');
+    expect(token).toBe('token-1');
+    // Before a run starts, no list is shown at all.
+    glueApi.show('deploy', { status: 'deploying', stageProgress: list(1, 'token-1') });
+    // Another run's list (an earlier run, another tab, the run the lock refused this one for)
+    // and another operation's list are ignored, whatever their runId.
+    glueApi.show('provision', { status: 'provisioning', stageProgress: list(9, 'other-tab') });
+    glueApi.show('provision', { status: 'provisioning', stageProgress: list(9, null) });
+    glueApi.show('provision', {
+      status: 'provisioning',
+      stageProgress: { ...list(9, token), operation: 'deploy' },
+    });
+    glueApi.show('provision', { status: 'provisioning', stageProgress: null });
+    glueApi.show('provision', null);
+    expect(rendered).toEqual([]);
 
-    // Starting twice never leaves two timers behind.
-    api.start();
-    api.start();
-    expect(intervals.size).toBe(1);
-    expect(line.className).toBe('deploy-current-message running');
-    tick?.();
-    expect(spinner.textContent).toBe('b');
+    // The shared status may still be the previous run's ('complete'): the run's own outcome
+    // decides, so the run is not ended and later updates still apply.
+    const starting = { ...list(8, token), stages: [{ id: 'preflight', state: 'running' }] };
+    glueApi.show('provision', { status: 'complete', stageProgress: starting });
+    expect(rendered).toEqual([['provision', starting, undefined]]);
+    const running = list(8, token);
+    glueApi.show('provision', { status: 'complete', stageProgress: running });
+    expect(rendered).toEqual([
+      ['provision', starting, undefined],
+      ['provision', running, undefined],
+    ]);
+    rendered.splice(0, 1);
+    // The run ended; a status read sent before that and answered late does not undo it.
+    const failed = list(8, token, 'failed');
+    glueApi.show('provision', { status: 'error', stageProgress: failed });
+    glueApi.show('provision', { status: 'provisioning', stageProgress: running });
+    expect(rendered.at(-1)).toEqual(['provision', failed, undefined]);
+    expect(rendered).toHaveLength(2);
+    // A list older than the one shown is never applied.
+    glueApi.show('provision', { status: 'error', stageProgress: list(7, token, 'done') });
+    expect(rendered).toHaveLength(2);
 
-    // The completion log line is not the end: config and lock writes follow it.
-    const tracker = api.create(8);
-    tracker.handle('✅ Provisioning complete!');
-    expect(intervals.size).toBe(1);
-    expect(line.className).toBe('deploy-current-message running');
+    // A locale change rebuilds the shown list (names are translated on build).
+    glueApi.refresh();
+    expect(rendered.at(-1)).toEqual(['provision', failed, true]);
+    glueApi.clear('provision');
+    glueApi.refresh();
+    expect(rendered).toHaveLength(3);
+    // A new run has a new token: the previous run's list is not shown for it.
+    expect(glueApi.begin('provision')).toBe('token-2');
+    glueApi.show('provision', { status: 'error', stageProgress: failed });
+    expect(rendered).toHaveLength(3);
 
-    // The success response ends the spinner on a green check.
-    tracker.complete();
-    expect(intervals.size).toBe(0);
-    expect(spinner.textContent).toBe('✓');
-    expect(line.className).toBe('deploy-current-message complete');
-
-    // A retry restarts it cleanly, and an error stops it on a cross.
-    api.start();
-    expect(intervals.size).toBe(1);
-    api.stop('✕', 'error');
-    expect(intervals.size).toBe(0);
-    expect(spinner.textContent).toBe('✕');
-    expect(line.className).toBe('deploy-current-message error');
-
-    // Wiring: failure and reset reach the stop helper.
-    expect(html).toContain('provisionProgress.complete();');
-    expect(html).toContain("markProgressBarError('provision');");
-    // updateProgressUI must leave the provisioning spinner to the helpers above.
-    expect(html).toContain("if (spinner && prefix !== 'provision' && prefix !== 'delete') {");
-    expect(html).toContain('provisionProgress.fail();');
-    expect(html).toContain("if (prefix === 'provision') stopProvisionOraTimer('✕', 'error');");
-    expect(html).toContain("if (prefix === 'provision') stopProvisionOraTimer('⠋', 'running');");
+    // Wiring: each run sends its token, polls the server list and reads it once more at the end.
+    expect(
+      html.match(/const stageRunToken = beginCloudflareStageRun\('(provision|deploy)'\);/gu)
+    ).toHaveLength(2);
+    expect(html.match(/^\s+stageRunToken,$/gmu)).toHaveLength(2);
+    expect(html).not.toContain('readStageRunId');
+    expect(html).toContain("showCloudflareStageList('provision', statusResult)");
+    expect(html).toContain("showCloudflareStageList('deploy', statusResult)");
+    expect(html).toContain('showProvisionStages(statusResult);');
+    expect(html).toContain('showDeployStages(statusResult);');
+    expect(html).toContain('showDeployStages(finalStatus);');
+    expect(html.match(/showProvisionStages\(await api\('\/deploy\/status'\)/gu)).toHaveLength(2);
+    expect(html).toContain('refreshCloudflareStageLists();');
+    // The old per-step progress displays are gone.
+    expect(html).not.toContain('id="provision-spinner"');
+    expect(html).not.toContain('id="provision-percent"');
+    expect(html).not.toContain('function createProvisionProgressTracker');
+    expect(html).not.toContain('function renderDeploymentSnapshot');
+    expect(html).not.toContain('id="deploy-phase-rail"');
   });
 
   it('stops the deletion spinner when there was nothing to delete or the deletion failed', () => {
@@ -884,7 +938,7 @@ describe('getHtmlTemplate', () => {
       SUPPORTED_LOCALES
     );
     const source = html.match(
-      /function updateProgressBarVisual[\s\S]*?(?=\n\s{4}function renderDeploymentSnapshot)/u
+      /function updateProgressBarVisual[\s\S]*?(?=\n\s{4}\/\/ Progress UI update helper)/u
     )?.[0];
     expect(source).toBeTruthy();
     const elements = new Map<string, Record<string, unknown>>();
@@ -900,7 +954,6 @@ describe('getHtmlTemplate', () => {
     };
     const context = vm.createContext({
       document: { getElementById: element },
-      stopProvisionOraTimer: () => undefined,
     });
     vm.runInContext(
       `${source}\nglobalThis.api = { finish: finishProgressUI, fail: markProgressBarError };`,
@@ -1172,21 +1225,16 @@ describe('getHtmlTemplate', () => {
       SUPPORTED_LOCALES
     );
 
-    for (const progressBarId of [
-      'provision-progress-bar',
-      'deploy-progress-bar',
-      'delete-progress-bar',
-      'release-update-progress-bar',
-    ]) {
+    // Provisioning and deployment show a stage list instead of a bar.
+    for (const progressBarId of ['delete-progress-bar', 'release-update-progress-bar']) {
       expect(html).toMatch(
         new RegExp(`id="${progressBarId}"[^>]*class="[^"]*setup-progress-fill`, 'u')
       );
     }
-    expect(html.match(/class="[^"]*setup-progress-track[^"]*"/gu)).toHaveLength(4);
+    expect(html.match(/class="[^"]*setup-progress-track[^"]*"/gu)).toHaveLength(2);
     expect(html).toContain('function updateProgressBarVisual(');
     expect(html).toContain("progressBar.classList.toggle('is-complete', status === 'complete')");
     expect(html).toContain("progressBar.classList.toggle('is-error', status === 'error')");
-    expect(html).toContain("markProgressBarError('provision')");
     expect(html).toContain("markProgressBarError('delete')");
 
     expect(SETUP_WEB_UI_STYLE).toContain('--progress-fill: #9a7b36;');
@@ -1642,34 +1690,26 @@ describe('getHtmlTemplate', () => {
     expect(html).toContain('id="deploy-ready-text" class="deploy-ready-card"');
     expect(html).toContain('id="deploy-progress-ui" class="deploy-progress-panel hidden"');
     expect(html).toContain('class="logbox hidden" id="deploy-log"');
-    expect(html).toContain('<span id="deploy-percent">0</span>');
-    expect(html).toContain('id="deploy-phase-rail"');
-    expect(html).toContain('role="progressbar"');
-    expect(html).toContain('aria-valuenow="1"');
-    expect(html.match(/data-deploy-phase="\d+"/gu)).toHaveLength(10);
-    expect(html).toContain('id="deploy-log-ora"');
-    expect(html).toContain("const WEB_ORA_FRAMES = ['⠋', '⠙'");
+    // The stage list starts empty: its rows come from the server's plan of the run.
+    expect(html).toContain(
+      '<div class="stage-list" id="deploy-stages" role="list"></div>\n          <p id="deploy-stage-live" class="stage-list-live" aria-live="polite" aria-atomic="true"></p>'
+    );
+    expect(html).toContain("clearCloudflareStageList('deploy');");
     expect(html).toContain("setLogVisibility('deploy-log-toggle', 'deploy-log', false)");
-    expect(html).toContain('statusResult.deploymentProgress');
-    expect(html).toContain('id="deploy-current-message-line"');
-    expect(html).toContain('id="deploy-current-message"');
-    expect(html).toContain('currentMessage.textContent = oraMessage');
-    expect(html).toContain('oraText.textContent = oraMessage');
     expect(html).toContain('deployedWorkerNames.clear()');
     expect(html).toContain('updateDeployedWorkerCount(progress)');
     expect(html).toContain('deployedWorkerNames.size +');
     expect(html).not.toContain("'<b>0</b> / 14'");
     expect(html).toContain("const finalStatus = await api('/deploy/status')");
-    expect(html).toContain('renderDeploymentSnapshot(finalStatus.deploymentProgress)');
-    expect(html).toContain('if (!renderedServerSnapshot)');
     expect(html).not.toContain("btnCancel.classList.remove('hidden')");
     expect(html).not.toContain("btnGotoComplete.classList.remove('hidden')");
     expect(html).not.toContain('prod-ar-userinfo uploading...');
     expect(html).not.toContain('bindings: D1(3) KV(9) DO(12)');
     expect(SETUP_WEB_UI_STYLE).toContain('.deploy-ready-card');
-    expect(SETUP_WEB_UI_STYLE).toContain('.ora-log-line');
-    expect(SETUP_WEB_UI_STYLE).toContain('.deploy-current-message');
-    expect(SETUP_WEB_UI_STYLE).toContain('.deploy-phase-rail');
+    expect(SETUP_WEB_UI_STYLE).toContain('.stage-list .stage-row.running .st');
+    expect(SETUP_WEB_UI_STYLE).toContain('.stage-list .stage-row.skipped .nm');
+    expect(SETUP_WEB_UI_STYLE).not.toContain('.deploy-phase-rail');
+    expect(SETUP_WEB_UI_STYLE).not.toContain('.ora-log-line');
   });
 
   it('dismisses setup guidance when provisioning or deployment starts', () => {
@@ -1749,34 +1789,7 @@ describe('getHtmlTemplate', () => {
     );
   });
 
-  it('uses monotonic phase-based deployment progress instead of log-count percentages', () => {
-    const html = getHtmlTemplate(
-      'session-token',
-      false,
-      'en',
-      en as Record<string, string>,
-      SUPPORTED_LOCALES
-    );
-
-    expect(html).toContain('function renderDeploymentSnapshot(snapshot)');
-    expect(html).toContain('Math.max(lastRenderedDeployStep');
-    expect(html).toContain("snapshot.status === 'error' ||");
-    expect(html).toContain('snapshot.terminal === true');
-    expect(html).toContain("rail.setAttribute('aria-valuenow', String(step))");
-    expect(html).toContain("rail.setAttribute('aria-valuetext', phaseLabel)");
-    expect(html).toContain('oraText.textContent !== oraMessage');
-    expect(html).toContain('const renderedPhase = DEPLOY_PHASE_IDS[step - 1] || snapshot.phase');
-    expect(html).toContain("t('web.deploy.phase.progress', { current: step, total })");
-    expect(html).toContain("message: t('web.deploy.manualWildcardTitle')");
-    expect(SETUP_WEB_UI_STYLE).toContain('.deploy-phase-rail span.running');
-    expect(SETUP_WEB_UI_STYLE).toContain('.deploy-phase-rail span.waiting');
-    expect(html).not.toContain('const deployProgress = createDeployProgressTracker()');
-    expect(html).not.toContain('function createDeployProgressTracker()');
-    expect(html).not.toContain("Processing... ' + completedCount + ' steps completed");
-    expect(html).not.toContain('totalComponents = Math.max');
-  });
-
-  it('localizes deployment phase labels and accessibility text', () => {
+  it('names every Cloudflare stage and state in every supported locale', () => {
     const html = getHtmlTemplate(
       'session-token',
       false,
@@ -1784,14 +1797,30 @@ describe('getHtmlTemplate', () => {
       ja as Record<string, string>,
       SUPPORTED_LOCALES
     );
-
-    expect(html).toContain("preparation: 'web.deploy.phase.preparation'");
-    expect(html).toContain("t('web.deploy.phase.aria', { current: step, total })");
-    expect(html).toContain("'web.deploy.phase.preparation': 'デプロイを準備しています'");
-    expect(html).toContain("'web.deploy.phase.complete': 'デプロイが完了しました'");
-    expect(html.match(/'web.deploy.phase.preparation'/gu)).toHaveLength(
-      SUPPORTED_LOCALES.length + 1
-    );
+    const stageCopy = extractInlineObject(html, 'stageListCopyByLocale');
+    const english = stageCopy.en as Record<string, string>;
+    expect(Object.keys(english)).toContain('web.provision.stage.d1');
+    expect(Object.keys(english)).toContain('web.deploy.stage.workers');
+    expect(Object.keys(english)).toContain('web.stage.state.skipped');
+    for (const { code } of SUPPORTED_LOCALES) {
+      const localized = stageCopy[code] as Record<string, string>;
+      expect(localized, `${code} stage copy`).toBeTruthy();
+      expect(Object.keys(localized).sort(), `${code} stage keys`).toEqual(
+        Object.keys(english).sort()
+      );
+      for (const value of Object.values(localized)) expect(value.trim()).not.toBe('');
+      expect(localized['web.stage.withCount']).toContain('{{name}}');
+      expect(localized['web.stage.withCount']).toContain('{{count}}');
+    }
+    const japanese = stageCopy.ja as Record<string, string>;
+    expect(japanese['web.provision.stage.d1']).toBe('D1データベース');
+    expect(japanese['web.provision.stage.kv']).toBe('KVネームスペース');
+    expect(japanese['web.deploy.stage.workers']).toBe('APIのデプロイ');
+    expect(japanese['web.stage.state.todo']).toBe('未実行');
+    expect(japanese['web.stage.state.done']).toBe('終了');
+    expect(japanese['web.stage.state.skipped']).toBe('スキップ');
+    expect(html).toContain('...(stageListCopyByLocale[language] || {})');
+    expect(html).not.toContain("'web.deploy.phase.preparation'");
     expect(html.match(/'web.delete.manualR2Summary'/gu)).toHaveLength(SUPPORTED_LOCALES.length + 1);
     expect(html.match(/'web.delete.manualActionRequired'/gu)).toHaveLength(
       SUPPORTED_LOCALES.length + 1
@@ -1842,7 +1871,7 @@ describe('getHtmlTemplate', () => {
     }
 
     const parserSource = html.match(
-      /function getDeleteProgressTask\(message\) \{[\s\S]*?(?=\n\s{4}function createProvisionProgressTracker)/u
+      /function getDeleteProgressTask\(message\) \{[\s\S]*?(?=\n\s{4}\/\/ Safe DOM element creation helpers)/u
     )?.[0];
     expect(parserSource).toBeTruthy();
     const context = vm.createContext({
@@ -1908,62 +1937,6 @@ describe('getHtmlTemplate', () => {
     expect(html).toContain('await Promise.allSettled([runtimeContextPromise, loadEnvironments()])');
     expect(html).toContain('unknownAccountValues.has(recapAccount)');
     expect(html).toContain('initializeManageOnly();');
-  });
-
-  it('keeps provisioning progress complete after trailing log messages and polling races', () => {
-    const html = getHtmlTemplate(
-      'session-token',
-      false,
-      'en',
-      en as Record<string, string>,
-      SUPPORTED_LOCALES
-    );
-    const trackerSource = html.match(
-      /function createProvisionProgressTracker\(totalResources\) \{[\s\S]*?(?=\n\s{4}\/\/ Safe DOM element creation helpers)/u
-    )?.[0];
-    expect(trackerSource).toBeTruthy();
-    const progressUpdates: Array<{ current: number; total: number; task: string }> = [];
-    const context = vm.createContext({
-      updateProgressUI: (_prefix: string, current: number, total: number, task: string) => {
-        progressUpdates.push({ current, total, task });
-      },
-      parseProgressMessage: () => null,
-      stopProvisionOraTimer: () => undefined,
-      t: (key: string) => key,
-    });
-    vm.runInContext(
-      `${trackerSource}
-       const tracker = createProvisionProgressTracker(8);
-       tracker.handle('D1 Databases (6/6) ✓');
-       tracker.handle('Provisioning complete!');
-       tracker.handle('Config saved: /tmp/config.json');
-       tracker.complete();
-       tracker.handle('Log: Progress log saved');`,
-      context
-    );
-
-    expect(progressUpdates.at(-1)).toEqual({
-      current: 8,
-      total: 8,
-      task: 'web.status.complete',
-    });
-    expect(progressUpdates.filter((update) => update.current === 8)).toHaveLength(2);
-    expect(progressUpdates.at(-1)?.current).not.toBe(4);
-  });
-
-  it('labels provisioning milestones as tasks instead of Cloudflare resources', () => {
-    const html = getHtmlTemplate(
-      'session-token',
-      false,
-      'en',
-      en as Record<string, string>,
-      SUPPORTED_LOCALES
-    );
-
-    expect(html).toContain("else if (prefix === 'provision')");
-    expect(html).toContain("progressText.textContent = t('web.provision.runningTasks'");
-    expect(html).toContain('const totalProvisionTasks = 8;');
-    expect(html).not.toContain('current: 0, total: 5');
   });
 
   it('previews every fixed D1 database and the initial tenant shards', () => {
