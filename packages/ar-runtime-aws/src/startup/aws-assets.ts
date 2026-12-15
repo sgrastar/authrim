@@ -15,6 +15,8 @@ import {
   AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
+  AWS_ADMIN_API_PROFILE_WRITES_PII,
+  AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED,
   assertAwsAdminApiDeployment,
   assertAwsAdminAuditComposition,
   assertAwsAdminApiSecrets,
@@ -281,6 +283,9 @@ export async function loadAwsSamlDeployment(input: {
       // Nor the Lookup database of a fresh environment's client writes.
       config.lookupDatabaseOwnerUrl !== undefined ||
       config.adminLookupWriterDatabaseUrl !== undefined ||
+      // Nor the PII writer and tombstone keyring of a fresh environment's user writes.
+      config.adminPiiWriterDatabaseUrl !== undefined ||
+      config.tombstoneHmacKeyring !== undefined ||
       (manifest.adminApi !== undefined && awsAdminApiComposesWrites(manifest.adminApi))
     )
       invalid();
@@ -441,6 +446,21 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     const servedLookupWriter = AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[manifest.adminApi.profile]
       ? adminLookupWriterDatabaseUrl
       : undefined;
+    // The PII writer and the tombstone keyring: stored together beside the Lookup writer, or not
+    // at all; connected (the keyring given) only by a profile that writes the PII database, which
+    // refuses to start without them (named, below).
+    const adminPiiWriterDatabaseUrl = config.adminPiiWriterDatabaseUrl;
+    if (
+      (adminPiiWriterDatabaseUrl === undefined) !== (config.tombstoneHmacKeyring === undefined) ||
+      (adminPiiWriterDatabaseUrl !== undefined && adminLookupWriterDatabaseUrl === undefined)
+    )
+      invalid();
+    const writesPii: boolean = AWS_ADMIN_API_PROFILE_WRITES_PII[manifest.adminApi.profile];
+    if (writesPii && adminPiiWriterDatabaseUrl === undefined)
+      throw new Error(AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED);
+    const servedPiiWriter = writesPii
+      ? { adminPiiWriterDatabaseUrl, tombstoneHmacKeyring: config.tombstoneHmacKeyring }
+      : undefined;
     // The restricted runtime roles are never an owner, and the served connections are all
     // different databases (a reader URL naming the Admin database would be refused here).
     const owners = [
@@ -456,6 +476,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
       ...(controlDatabaseUrl ? [controlDatabaseUrl] : []),
       ...(adminCoreWriterDatabaseUrl ? [adminCoreWriterDatabaseUrl] : []),
       ...(adminLookupWriterDatabaseUrl ? [adminLookupWriterDatabaseUrl] : []),
+      ...(adminPiiWriterDatabaseUrl ? [adminPiiWriterDatabaseUrl] : []),
     ]) {
       const runtimeUser = databaseUser(url);
       if (!runtimeUser || owners.includes(runtimeUser)) invalid();
@@ -487,6 +508,23 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
           databaseTarget(config.lookupDatabaseOwnerUrl as string))
     )
       invalid();
+    // The PII writer is its own role, on the PII reader's database.
+    if (
+      adminPiiWriterDatabaseUrl !== undefined &&
+      ([
+        adminDatabaseUrl,
+        adminCoreDatabaseUrl,
+        adminPiiDatabaseUrl,
+        controlDatabaseUrl,
+        adminCoreWriterDatabaseUrl,
+        adminLookupWriterDatabaseUrl,
+      ]
+        .filter((url): url is string => url !== undefined)
+        .map(databaseUser)
+        .includes(databaseUser(adminPiiWriterDatabaseUrl)) ||
+        databaseTarget(adminPiiWriterDatabaseUrl) !== databaseTarget(adminPiiDatabaseUrl))
+    )
+      invalid();
     if (controlDatabaseUrl && databaseUser(controlDatabaseUrl) === databaseUser(adminDatabaseUrl))
       invalid();
     const targets = [
@@ -510,6 +548,13 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         ...(servedLookupWriter !== undefined
           ? { adminLookupWriterDatabaseUrl: servedLookupWriter }
           : {}),
+        ...(servedPiiWriter?.adminPiiWriterDatabaseUrl !== undefined &&
+        servedPiiWriter.tombstoneHmacKeyring !== undefined
+          ? {
+              adminPiiWriterDatabaseUrl: servedPiiWriter.adminPiiWriterDatabaseUrl,
+              tombstoneHmacKeyring: servedPiiWriter.tombstoneHmacKeyring,
+            }
+          : {}),
         loggingCursorHmacSecret: config.loggingCursorHmacSecret as string,
       },
       state: { connectionString: config.stateDatabaseUrl },
@@ -528,6 +573,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         AWS_ADMIN_API_MODE_PROFILE_MISMATCH,
         AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
         AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
+        AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED,
       ].includes(error.message)
     )
       throw error;

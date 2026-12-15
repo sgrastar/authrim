@@ -7,6 +7,7 @@ import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
   LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  PII_RUNTIME_PERMISSION_MANIFEST,
   adminDirectoryWriterPrivileges,
   runtimeRolePrivileges,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
@@ -15,11 +16,13 @@ import {
   AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED,
   AWS_FRESH_ADMIN_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY,
+  AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE,
   AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES,
   assertAwsFreshAdminGrantsReady,
   assertAwsFreshCoreWriterGrantsReady,
   assertAwsFreshLookupWriterGrantsReady,
+  assertAwsFreshPiiWriterGrantsReady,
   awsFreshAdminWritingGrantProfile,
 } from './admin-fresh-env';
 
@@ -391,7 +394,7 @@ describe('the Core writer grant check of the m3_directory composition', () => {
 describe('the Core writer grant check of the m4_clients composition', () => {
   const CLIENT_GRANTS = () =>
     new Set(
-      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'clients').map((item) =>
         key(item.table, item.privilege, item.column)
       )
     );
@@ -401,7 +404,7 @@ describe('the Core writer grant check of the m4_clients composition', () => {
     expect(held.has(key('oauth_clients', 'INSERT'))).toBe(true);
     expect(held.has(key('oauth_clients', 'DELETE'))).toBe(true);
     await expect(
-      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, 'clients')
     ).resolves.toBeUndefined();
     // The same role is refused at the directory level: it holds more than m3_directory uses.
     await expect(assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
@@ -416,7 +419,7 @@ describe('the Core writer grant check of the m4_clients composition', () => {
     const held = CLIENT_GRANTS();
     held.delete(key(table, privilege));
     await expect(
-      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, 'clients')
     ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
   });
 
@@ -428,7 +431,7 @@ describe('the Core writer grant check of the m4_clients composition', () => {
     const held = CLIENT_GRANTS();
     held.add(key(table, privilege));
     await expect(
-      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, true)
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, 'clients')
     ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
   });
 });
@@ -436,7 +439,7 @@ describe('the Core writer grant check of the m4_clients composition', () => {
 describe('the Lookup writer grant check of the m4_clients composition', () => {
   const LOOKUP_GRANTS = () =>
     new Set(
-      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients').map((item) =>
         key(item.table, item.privilege, item.column)
       )
     );
@@ -448,18 +451,28 @@ describe('the Lookup writer grant check of the m4_clients composition', () => {
     expect(queryOne.mock.calls[0]?.[1]).toEqual(
       expect.arrayContaining(['public.lookup_tenant_aliases', 'public.lookup_bucket_counters'])
     );
-    // It also refuses SELECT anywhere but the two tables; the Core writer's check does not.
+    // It also refuses SELECT anywhere but the two tables; the Core writer's check refuses SELECT
+    // outside the Core manifest's tables and views (so never on migration_metadata).
     const selectElsewhere = "has_any_column_privilege(current_user, c.oid, 'SELECT')";
     expect(queryOne.mock.calls[0]?.[0]).toContain(selectElsewhere);
     const core = catalogue(
       new Set(
-        adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, true).map((item) =>
+        adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'clients').map((item) =>
           key(item.table, item.privilege, item.column)
         )
       )
     );
-    await expect(assertAwsFreshCoreWriterGrantsReady(core.adapter, true)).resolves.toBeUndefined();
-    expect(core.queryOne.mock.calls[0]?.[0]).not.toContain(selectElsewhere);
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(core.adapter, 'clients')
+    ).resolves.toBeUndefined();
+    expect(core.queryOne.mock.calls[0]?.[0]).toContain(selectElsewhere);
+    expect(core.queryOne.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining([
+        ...CORE_RUNTIME_PERMISSION_MANIFEST.tables,
+        ...CORE_RUNTIME_PERMISSION_MANIFEST.views,
+      ])
+    );
+    expect(core.queryOne.mock.calls[0]?.[1]).not.toContain('migration_metadata');
   });
 
   it.each([
@@ -522,4 +535,198 @@ describe('the Lookup writer grant check of the m4_clients composition', () => {
     );
     expect(queryOne).not.toHaveBeenCalled();
   });
+});
+
+const writerGrants = (
+  manifest: Parameters<typeof adminDirectoryWriterPrivileges>[0],
+  level: Parameters<typeof adminDirectoryWriterPrivileges>[1]
+) =>
+  new Set(
+    adminDirectoryWriterPrivileges(manifest, level).map((item) =>
+      key(item.table, item.privilege, item.column)
+    )
+  );
+
+describe('the Core writer grant check at the users level', () => {
+  it('accepts exactly the users grants, and refuses them at clients and a clients role at users', async () => {
+    const users = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(users).adapter, 'users')
+    ).resolves.toBeUndefined();
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(users).adapter, 'clients')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(
+        catalogue(writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'clients')).adapter,
+        'users'
+      )
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['identity_accounts', 'INSERT', undefined],
+    ['identity_accounts', 'UPDATE', 'directory_publication_state'],
+    ['core_event_outbox', 'UPDATE', 'dead_lettered_at'],
+    ['dynamic_group_evaluations', 'DELETE', undefined],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
+    held.delete(key(table, privilege, column));
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, 'users')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['identity_accounts', 'UPDATE', 'password_hash'],
+    ['identity_accounts', 'DELETE', undefined],
+    ['sessions', 'DELETE', undefined],
+    ['core_audit_events', 'INSERT', undefined],
+    ['identity_subjects', 'TRUNCATE', undefined],
+  ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
+    const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
+    held.add(key(table, privilege, column));
+    await expect(
+      assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, 'users')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  });
+});
+
+describe('the Lookup writer grant check at the users level', () => {
+  const USERS = () => writerGrants(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'users');
+
+  it('accepts the users grants, reading the identifier rows and claims too', async () => {
+    const { adapter, queryOne } = catalogue(USERS());
+    await expect(assertAwsFreshLookupWriterGrantsReady(adapter, 'users')).resolves.toBeUndefined();
+    expect(queryOne.mock.calls[0]?.[1]).toEqual(
+      expect.arrayContaining(['public.lookup_identifiers', 'public.lookup_identifier_claims'])
+    );
+    // At clients the same role reads too much.
+    await expect(
+      assertAwsFreshLookupWriterGrantsReady(catalogue(USERS()).adapter, 'clients')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY);
+  });
+
+  it('refuses a clients role that also reads the identifier rows', async () => {
+    const held = writerGrants(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients');
+    held.add(key('lookup_identifiers', 'SELECT'));
+    await expect(
+      assertAwsFreshLookupWriterGrantsReady(catalogue(held).adapter, 'clients')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['lookup_tenant_aliases', 'SELECT', undefined],
+    ['lookup_identifiers', 'SELECT', undefined],
+    ['lookup_identifier_claims', 'INSERT', undefined],
+    ['lookup_identifiers', 'UPDATE', 'runtime_route_status'],
+    ['lookup_bucket_counters', 'UPDATE', 'estimated_active_identifier_count'],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = USERS();
+    held.delete(key(table, privilege, column));
+    await expect(
+      assertAwsFreshLookupWriterGrantsReady(catalogue(held).adapter, 'users')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY);
+  });
+
+  it.each([
+    ['lookup_coordination_state', 'SELECT', undefined],
+    ['lookup_discovery_otp_challenges', 'SELECT', undefined],
+    ['lookup_identifiers', 'DELETE', undefined],
+    ['lookup_identifiers', 'UPDATE', 'identifier_sha256_digest'],
+    ['migration_metadata', 'SELECT', undefined],
+  ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
+    const held = USERS();
+    held.add(key(table, privilege, column));
+    await expect(
+      assertAwsFreshLookupWriterGrantsReady(catalogue(held).adapter, 'users')
+    ).rejects.toThrow(AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY);
+  });
+});
+
+describe('the PII writer grant check', () => {
+  const PII = () => writerGrants(PII_RUNTIME_PERMISSION_MANIFEST, 'users');
+
+  it('accepts exactly the users grants', async () => {
+    await expect(
+      assertAwsFreshPiiWriterGrantsReady(catalogue(PII()).adapter)
+    ).resolves.toBeUndefined();
+  });
+
+  it.each([
+    ['account_pii_records', 'INSERT', undefined],
+    ['account_pii_records', 'UPDATE', 'webhook_snapshot_json'],
+    ['pii_erasure_tombstones', 'DELETE', undefined],
+    ['pii_coordination_state', 'UPDATE', 'epoch_or_version'],
+    ['account_pii_records', 'SELECT', undefined],
+  ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
+    const held = PII();
+    held.delete(key(table, privilege, column));
+    await expect(assertAwsFreshPiiWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it.each([
+    ['account_pii_records', 'DELETE', undefined],
+    ['account_pii_records', 'UPDATE', 'tenant_id'],
+    ['pii_event_outbox', 'INSERT', undefined],
+    ['pii_erasure_tombstones', 'TRUNCATE', undefined],
+    ['unlisted_table', 'INSERT', undefined],
+    ['role', 'member', undefined],
+    ['schema', 'public', 'CREATE'],
+  ] as const)('refuses a role that also holds %s %s %s', async (table, privilege, column) => {
+    const held = PII();
+    held.add(
+      table === 'schema'
+        ? `schema|${privilege}|${column}`
+        : table === 'role'
+          ? `${table}|${privilege}`
+          : key(table, privilege, column)
+    );
+    await expect(assertAwsFreshPiiWriterGrantsReady(catalogue(held).adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY
+    );
+  });
+
+  it('refuses any engine but PostgreSQL without asking it', async () => {
+    const { adapter, queryOne } = catalogue(PII(), 'sqlite');
+    await expect(assertAwsFreshPiiWriterGrantsReady(adapter)).rejects.toThrow(
+      AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED
+    );
+    expect(queryOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('the SELECT rule of the writer families that read every manifest table', () => {
+  it.each([
+    ['Core', 'directory'],
+    ['Core', 'clients'],
+    ['Core', 'users'],
+    ['PII', 'users'],
+  ] as const)(
+    'refuses a %s writer at %s that may also read migration_metadata, table-level or by column',
+    async (family, level) => {
+      const manifest =
+        family === 'Core' ? CORE_RUNTIME_PERMISSION_MANIFEST : PII_RUNTIME_PERMISSION_MANIFEST;
+      const check = (held: Set<string>) =>
+        family === 'Core'
+          ? assertAwsFreshCoreWriterGrantsReady(catalogue(held).adapter, level)
+          : assertAwsFreshPiiWriterGrantsReady(catalogue(held).adapter);
+      const notReady =
+        family === 'Core'
+          ? AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY
+          : AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY;
+      await expect(check(writerGrants(manifest, level))).resolves.toBeUndefined();
+      for (const extra of [
+        key('migration_metadata', 'SELECT'),
+        key('migration_metadata', 'SELECT', 'version'),
+        key('unlisted_table', 'SELECT'),
+      ]) {
+        const held = writerGrants(manifest, level);
+        held.add(extra);
+        await expect(check(held), extra).rejects.toThrow(notReady);
+      }
+    }
+  );
 });

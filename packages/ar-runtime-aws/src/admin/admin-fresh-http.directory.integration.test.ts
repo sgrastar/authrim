@@ -132,7 +132,7 @@ const audit = createPostgresAuditRuntimePorts(
 const store = generateAwsAdminAuditLogStore();
 // SQLite has no privilege catalogue: both grant checks are explicit seams here.
 const grantsReady = vi.fn(async (_admin: unknown, _profile: string) => undefined);
-const writerReady = vi.fn(async (_core: unknown, _clients: boolean) => undefined);
+const writerReady = vi.fn(async (_core: unknown, _level: string) => undefined);
 
 function runtime(
   config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>,
@@ -290,7 +290,7 @@ describe('fresh environment with directory writes: intent, marker and outcome', 
     await expect(writing.admin.assertReady()).resolves.toBeUndefined();
     expect(grantsReady).toHaveBeenCalledWith(adminAdapter, 'directory');
     // The directory writes only (no client create or delete).
-    expect(writerReady).toHaveBeenCalledWith(writerAdapter, false);
+    expect(writerReady).toHaveBeenCalledWith(writerAdapter, 'directory');
     expect(opened).toContain('postgresql://writer@db/core');
     expect(opened).not.toContain('postgresql://reader@db/core');
     expect(writing.admin.env()).toMatchObject({

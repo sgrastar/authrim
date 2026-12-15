@@ -10,6 +10,7 @@ import {
   type ReplicationWriterConfiguration,
 } from '@authrim/ar-lib-core/services/deployment-replication/writer';
 import { assertReplicationSecret } from '@authrim/ar-lib-core/services/deployment-replication/transport';
+import { parseTombstoneHmacKeyring } from '@authrim/ar-lib-core/services/tombstone-hmac-keyring';
 
 export interface AwsS3ObjectPin {
   key: string;
@@ -78,6 +79,15 @@ export interface AwsSamlDeploymentSecrets {
    */
   lookupDatabaseOwnerUrl?: string;
   adminLookupWriterDatabaseUrl?: string;
+  /**
+   * A fresh environment initialised with them only (both or neither, beside the Lookup writer):
+   * the Admin API's PII writer login role (`<pii database>_admin_writer`), whose grants are given
+   * only under the `users` Admin grant profile, and the keyring of deleted accounts' email
+   * fingerprints (TOMBSTONE_HMAC_KEYRING's JSON). An environment initialised before they existed
+   * cannot take the `users` profile.
+   */
+  adminPiiWriterDatabaseUrl?: string;
+  tombstoneHmacKeyring?: string;
   /**
    * The Admin API's opaque cursor HMAC secret (Cloudflare: LOGGING_CURSOR_HMAC_SECRET from setup's
    * generated keys). Required when the manifest sets adminApi; never derived from another secret.
@@ -310,6 +320,8 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')
         ? ['adminLookupWriterDatabaseUrl']
         : []),
+      ...(Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') ? ['adminPiiWriterDatabaseUrl'] : []),
+      ...(Object.hasOwn(value, 'tombstoneHmacKeyring') ? ['tombstoneHmacKeyring'] : []),
       ...(Object.hasOwn(value, 'loggingCursorHmacSecret') ? ['loggingCursorHmacSecret'] : []),
       ...(Object.hasOwn(value, 'adminIngressVerifySecret') ? ['adminIngressVerifySecret'] : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? ['controlDatabaseUrl'] : []),
@@ -336,6 +348,22 @@ export function parseAwsSamlDeploymentSecrets(
       invalid();
     if (Object.hasOwn(value, 'replicationWriterSecret'))
       assertReplicationSecret(value.replicationWriterSecret);
+    // Both or neither, and only beside the Lookup writer they are generated with.
+    if (
+      Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') !==
+        Object.hasOwn(value, 'tombstoneHmacKeyring') ||
+      (Object.hasOwn(value, 'adminPiiWriterDatabaseUrl') &&
+        !Object.hasOwn(value, 'adminLookupWriterDatabaseUrl'))
+    )
+      invalid();
+    if (Object.hasOwn(value, 'tombstoneHmacKeyring')) {
+      if (
+        typeof value.tombstoneHmacKeyring !== 'string' ||
+        value.tombstoneHmacKeyring.length > 32_768
+      )
+        invalid();
+      parseTombstoneHmacKeyring(value.tombstoneHmacKeyring);
+    }
     const isArray = (input: unknown): boolean => Array.isArray(input);
     if (
       value.formatVersion !== 1 ||
@@ -364,6 +392,9 @@ export function parseAwsSamlDeploymentSecrets(
       ...(Object.hasOwn(value, 'lookupDatabaseOwnerUrl') ? [value.lookupDatabaseOwnerUrl] : []),
       ...(Object.hasOwn(value, 'adminLookupWriterDatabaseUrl')
         ? [value.adminLookupWriterDatabaseUrl]
+        : []),
+      ...(Object.hasOwn(value, 'adminPiiWriterDatabaseUrl')
+        ? [value.adminPiiWriterDatabaseUrl]
         : []),
       ...(Object.hasOwn(value, 'controlDatabaseUrl') ? [value.controlDatabaseUrl] : []),
       ...(Object.hasOwn(value, 'controlDatabaseOwnerUrl') ? [value.controlDatabaseOwnerUrl] : []),

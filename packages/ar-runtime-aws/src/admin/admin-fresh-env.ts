@@ -44,8 +44,11 @@ import {
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
   LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  PII_RUNTIME_PERMISSION_MANIFEST,
   adminDirectoryWriterPrivileges,
+  adminWriterReadTablesFor,
   runtimeRolePrivileges,
+  type AdminWriterLevel,
   type RuntimeDatabaseProfile,
   type RuntimeRolePermissionManifest,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
@@ -327,43 +330,79 @@ export const AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY =
   'aws_fresh_admin_core_writer_grants_not_ready';
 export const AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY =
   'aws_fresh_admin_lookup_writer_grants_not_ready';
+export const AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY =
+  'aws_fresh_admin_pii_writer_grants_not_ready';
+
+/**
+ * The writer level each route profile that writes the Core database needs, as the maintenance
+ * grants give it for the matching Admin database profile (maintenance/database.ts).
+ */
+export const AWS_FRESH_ADMIN_WRITER_LEVELS = {
+  m3_directory: 'directory',
+  m4_clients: 'clients',
+} as const satisfies Partial<Record<AwsAdminApiConfig['profile'], AdminWriterLevel>>;
+
+/** The writer level of a route profile that writes the Core database; any other throws. */
+export function awsFreshAdminWriterLevel(config: AwsAdminApiConfig): AdminWriterLevel {
+  const level = (AWS_FRESH_ADMIN_WRITER_LEVELS as Partial<Record<string, AdminWriterLevel>>)[
+    config.profile
+  ];
+  if (level === undefined) throw new Error(AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY);
+  return level;
+}
 
 /**
  * The connected Core writer role (`<core database>_admin_writer`) holds exactly its grant set for
- * the route profile: `clients` (`m4_clients`) adds the client create and delete to the directory
- * writes (assertAwsFreshAdminWriterGrantsReady).
+ * the writer level: `clients` (`m4_clients`) adds the client create and delete to the directory
+ * writes, `users` the user create and delete (assertAwsFreshAdminWriterGrantsReady).
  */
 export async function assertAwsFreshCoreWriterGrantsReady(
   core: DatabaseAdapter,
-  clients = false
+  level: AdminWriterLevel = 'directory'
 ): Promise<void> {
   await assertAwsFreshAdminWriterGrantsReady(core, {
     manifest: CORE_RUNTIME_PERMISSION_MANIFEST,
-    clients,
+    level,
     notReady: AWS_FRESH_ADMIN_CORE_WRITER_GRANTS_NOT_READY,
   });
 }
 
 /**
- * The connected Lookup writer role (`<lookup database>_admin_writer`, `m4_clients` only) holds
- * exactly its grant set: the clients' discovery alias writes, and SELECT on the two tables they
- * read and on nothing else (assertAwsFreshAdminWriterGrantsReady).
+ * The connected Lookup writer role (`<lookup database>_admin_writer`, `clients` and `users` levels
+ * only) holds exactly its grant set: the clients' discovery alias writes and SELECT on the two
+ * tables they read; at `users` also the account directory's writes and SELECT on the identifier
+ * rows and claims; SELECT on nothing else (assertAwsFreshAdminWriterGrantsReady).
  */
 export async function assertAwsFreshLookupWriterGrantsReady(
-  lookup: DatabaseAdapter
+  lookup: DatabaseAdapter,
+  level: Exclude<AdminWriterLevel, 'directory'> = 'clients'
 ): Promise<void> {
   await assertAwsFreshAdminWriterGrantsReady(lookup, {
     manifest: LOOKUP_RUNTIME_PERMISSION_MANIFEST,
-    clients: true,
+    level,
     notReady: AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY,
+  });
+}
+
+/**
+ * The connected PII writer role (`<pii database>_admin_writer`, the `users` level only) holds
+ * exactly its grant set: SELECT as the PII reader has, and the PII writes of creating and deleting
+ * a user (assertAwsFreshAdminWriterGrantsReady).
+ */
+export async function assertAwsFreshPiiWriterGrantsReady(pii: DatabaseAdapter): Promise<void> {
+  await assertAwsFreshAdminWriterGrantsReady(pii, {
+    manifest: PII_RUNTIME_PERMISSION_MANIFEST,
+    level: 'users',
+    notReady: AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY,
   });
 }
 
 /**
  * The connected Admin API writer role of a database family holds exactly its grant set
  * (adminDirectoryWriterPrivileges, read from the same manifest lists as the maintenance grants):
- * SELECT on every manifest table (only on `adminWriterReadTables`, and on no other table or view
- * of `public`, where the family lists them), its listed writes, and on every other table no INSERT
+ * SELECT on every manifest table (only on the level's adminWriterReadTablesFor where the family
+ * lists them), and on no table or view of `public` outside those (or outside the manifest's tables
+ * and views), its listed writes, and on every other table no INSERT
  * (not by column either), UPDATE (of any column), DELETE or TRUNCATE, and no such write right on
  * any other table or view of `public`; no TRUNCATE anywhere; on a table whose UPDATE is
  * granted by column, no UPDATE of an unlisted column. Like the Admin role it must be a member of no
@@ -372,11 +411,11 @@ export async function assertAwsFreshLookupWriterGrantsReady(
  */
 async function assertAwsFreshAdminWriterGrantsReady(
   database: DatabaseAdapter,
-  input: { manifest: RuntimeRolePermissionManifest; clients: boolean; notReady: string }
+  input: { manifest: RuntimeRolePermissionManifest; level: AdminWriterLevel; notReady: string }
 ): Promise<void> {
   if (database.getType() !== 'postgres') throw new Error(AWS_FRESH_ADMIN_GRANTS_ENGINE_UNSUPPORTED);
   const manifest = input.manifest;
-  const granted = adminDirectoryWriterPrivileges(manifest, input.clients);
+  const granted = adminDirectoryWriterPrivileges(manifest, input.level);
   const params: unknown[] = [];
   const columns: string[] = [];
   const held: boolean[] = [];
@@ -447,19 +486,20 @@ async function assertAwsFreshAdminWriterGrantsReady(
     known,
     false
   );
-  // A family whose writer reads only some tables (Lookup): no SELECT (table-level or of any
-  // column) on any other table or view of `public`, the family's other tables included.
-  const readable = manifest.adminWriterReadTables;
-  if (readable !== undefined)
-    add(
-      `EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND c.relname NOT IN (${readable
-        .map(() => 'CAST(? AS TEXT)')
-        .join(
-          ', '
-        )}) AND (has_table_privilege(current_user, c.oid, 'SELECT') OR has_any_column_privilege(current_user, c.oid, 'SELECT')))`,
-      [...readable],
-      false
-    );
+  // No SELECT (table-level or of any column) on any other table or view of `public`: for a family
+  // whose writer reads only some tables (Lookup), the family's other tables included, the same
+  // tables, for the same level, as the grants (adminWriterReadTablesFor); for the others (Core,
+  // PII), the manifest's tables and views, so `migration_metadata` is never readable.
+  const readable = adminWriterReadTablesFor(manifest, input.level) ?? known;
+  add(
+    `EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') AND c.relname NOT IN (${readable
+      .map(() => 'CAST(? AS TEXT)')
+      .join(
+        ', '
+      )}) AND (has_table_privilege(current_user, c.oid, 'SELECT') OR has_any_column_privilege(current_user, c.oid, 'SELECT')))`,
+    [...readable],
+    false
+  );
   add(
     'EXISTS(SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member WHERE r.rolname = current_user)',
     [],
@@ -518,6 +558,18 @@ export interface CreateAwsFreshAdminRuntimeInput {
    */
   adminLookupWriterDatabaseUrl?: string;
   /**
+   * The PII writer role's URL (deployment secret adminPiiWriterDatabaseUrl): connected in place of
+   * the PII reader by a profile that writes the PII database, which refuses to compose without it;
+   * never otherwise.
+   */
+  adminPiiWriterDatabaseUrl?: string;
+  /**
+   * The keyring of deleted accounts' email fingerprints (deployment secret tombstoneHmacKeyring),
+   * given with the PII writer only, for the user deletions of a profile that writes the PII
+   * database.
+   */
+  tombstoneHmacKeyring?: string;
+  /**
    * The Control database's SELECT-only runtime role URL (deployment secret controlDatabaseUrl),
    * where the environment has that family; never its owner URL.
    */
@@ -542,12 +594,15 @@ export interface CreateAwsFreshAdminRuntimeInput {
    * Test seam for the Core writer's grant check under `m3_directory`; production (and the
    * PostgreSQL test) uses assertAwsFreshCoreWriterGrantsReady, which refuses any other engine.
    */
-  assertCoreWriterGrantsReady?: (core: DatabaseAdapter, clients: boolean) => Promise<void>;
+  assertCoreWriterGrantsReady?: (core: DatabaseAdapter, level: AdminWriterLevel) => Promise<void>;
   /**
    * Test seam for the Lookup writer's grant check under `m4_clients`; production (and the
    * PostgreSQL test) uses assertAwsFreshLookupWriterGrantsReady, which refuses any other engine.
    */
-  assertLookupWriterGrantsReady?: (lookup: DatabaseAdapter) => Promise<void>;
+  assertLookupWriterGrantsReady?: (
+    lookup: DatabaseAdapter,
+    level: Exclude<AdminWriterLevel, 'directory'>
+  ) => Promise<void>;
 }
 
 /** The same lazy runtime as a restored tenant's, composed without a tenant. */
@@ -567,6 +622,9 @@ export function createAwsFreshAdminRuntime(
     ...(input.adminLookupWriterDatabaseUrl !== undefined
       ? { adminLookupWriterDatabaseUrl: input.adminLookupWriterDatabaseUrl }
       : {}),
+    ...(input.adminPiiWriterDatabaseUrl !== undefined
+      ? { adminPiiWriterDatabaseUrl: input.adminPiiWriterDatabaseUrl }
+      : {}),
     ...(input.controlDatabaseUrl !== undefined
       ? { controlDatabaseUrl: input.controlDatabaseUrl }
       : {}),
@@ -583,20 +641,24 @@ export function createAwsFreshAdminRuntime(
             awsFreshAdminWritingGrantProfile(input.config)
           )
         );
-      // A profile that writes the Core database also needs the Core writer's grants, exactly.
+      // A profile that writes the Core database also needs the Core writer's grants for its
+      // level, exactly.
       if (AWS_ADMIN_API_PROFILE_WRITES_CORE[input.config.profile])
         ready.push(
           (input.assertCoreWriterGrantsReady ?? assertAwsFreshCoreWriterGrantsReady)(
             databases.core,
-            AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[input.config.profile]
+            awsFreshAdminWriterLevel(input.config)
           )
         );
       // A profile that writes the Lookup database also needs the Lookup writer's grants, exactly.
       if (AWS_ADMIN_API_PROFILE_WRITES_LOOKUP[input.config.profile]) {
         if (!databases.lookup) throw new Error('aws_admin_api_lookup_database_required');
+        const level = awsFreshAdminWriterLevel(input.config);
+        if (level === 'directory') throw new Error(AWS_FRESH_ADMIN_LOOKUP_WRITER_GRANTS_NOT_READY);
         ready.push(
           (input.assertLookupWriterGrantsReady ?? assertAwsFreshLookupWriterGrantsReady)(
-            databases.lookup
+            databases.lookup,
+            level
           )
         );
       }

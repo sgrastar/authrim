@@ -5,7 +5,10 @@ import {
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
   AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
+  AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED,
+  AWS_ADMIN_API_PROFILE_WRITES_PII,
   awsAdminLookupDatabaseUrl,
+  awsAdminPiiDatabaseUrl,
   assertAwsAdminApiSecrets,
   awsAdminCoreDatabaseUrl,
   assertAwsAdminApiDeployment,
@@ -351,5 +354,62 @@ describe('the Admin API Lookup writer URL', () => {
         adminLookupWriterDatabaseUrl: url,
       })
     ).toThrow('aws_admin_api_writer_database_url_invalid');
+  });
+});
+
+describe('the Admin API PII writer URL', () => {
+  const WRITER = 'postgres://p_pii_admin_writer:p@db.example.test/p_pii?sslmode=verify-full';
+  const LOOKUP_OWNER = 'postgres://p_lookup:p@db.example.test/p_lookup?sslmode=verify-full';
+  const LOOKUP_WRITER =
+    'postgres://p_lookup_admin_writer:p@db.example.test/p_lookup?sslmode=verify-full';
+  const CORE_WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
+  const all = {
+    ...secrets,
+    adminCoreWriterDatabaseUrl: CORE_WRITER,
+    lookupDatabaseOwnerUrl: LOOKUP_OWNER,
+    adminLookupWriterDatabaseUrl: LOOKUP_WRITER,
+  };
+
+  it('is used by no profile yet: every profile connects with the reader', () => {
+    expect(Object.values(AWS_ADMIN_API_PROFILE_WRITES_PII).every((writes) => !writes)).toBe(true);
+    for (const profile of Object.keys(AWS_ADMIN_API_PROFILE_WRITES_PII) as Array<
+      keyof typeof AWS_ADMIN_API_PROFILE_WRITES_PII
+    >) {
+      expect(
+        awsAdminPiiDatabaseUrl(
+          { profile },
+          { adminPiiDatabaseUrl: secrets.adminPiiDatabaseUrl, adminPiiWriterDatabaseUrl: WRITER }
+        )
+      ).toBe(secrets.adminPiiDatabaseUrl);
+      expect(
+        awsAdminPiiDatabaseUrl({ profile }, { adminPiiDatabaseUrl: secrets.adminPiiDatabaseUrl })
+      ).toBe(secrets.adminPiiDatabaseUrl);
+    }
+    expect(AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED).toBe(
+      'aws_admin_api_pii_writer_database_url_required'
+    );
+  });
+
+  it('accepts its own role', () => {
+    expect(() =>
+      assertAwsAdminApiSecrets({ ...all, adminPiiWriterDatabaseUrl: WRITER })
+    ).not.toThrow();
+  });
+
+  it.each([
+    ['the PII owner', secrets.piiDatabaseUrl],
+    ['the Core owner', secrets.coreDatabaseUrl],
+    ['the Lookup owner', LOOKUP_OWNER],
+    ['the Core reader', secrets.adminCoreDatabaseUrl],
+    ['the PII reader', secrets.adminPiiDatabaseUrl],
+    ['the Core writer', CORE_WRITER],
+    ['the Lookup writer', LOOKUP_WRITER],
+    ['the Admin runtime role', secrets.adminDatabaseUrl],
+    ['a URL without a user', 'postgres://db.example.test/p_pii'],
+    ['a value that is not a URL', 'not a url'],
+  ])('refuses %s as the writer', (_label, url) => {
+    expect(() => assertAwsAdminApiSecrets({ ...all, adminPiiWriterDatabaseUrl: url })).toThrow(
+      'aws_admin_api_writer_database_url_invalid'
+    );
   });
 });

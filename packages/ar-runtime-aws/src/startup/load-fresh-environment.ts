@@ -98,6 +98,12 @@ export async function loadAwsFreshEnvironment(
       ...(input.adminApi.adminLookupWriterDatabaseUrl !== undefined
         ? { adminLookupWriterDatabaseUrl: input.adminApi.adminLookupWriterDatabaseUrl }
         : {}),
+      ...(input.adminApi.adminPiiWriterDatabaseUrl !== undefined
+        ? { adminPiiWriterDatabaseUrl: input.adminApi.adminPiiWriterDatabaseUrl }
+        : {}),
+      ...(input.adminApi.tombstoneHmacKeyring !== undefined
+        ? { tombstoneHmacKeyring: input.adminApi.tombstoneHmacKeyring }
+        : {}),
       ...(input.control ? { controlDatabaseUrl: input.control.connectionString } : {}),
       loggingCursorHmacSecret: input.adminApi.loggingCursorHmacSecret,
       ...(input.adminAuditLogStore ? { adminAuditLogStore: input.adminAuditLogStore } : {}),

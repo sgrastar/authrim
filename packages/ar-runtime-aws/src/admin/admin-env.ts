@@ -26,6 +26,7 @@ import {
   awsAdminApiComposesWrites,
   awsAdminCoreDatabaseUrl,
   awsAdminLookupDatabaseUrl,
+  awsAdminPiiDatabaseUrl,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
@@ -398,6 +399,11 @@ export interface CreateLazyAwsAdminRuntimeInput {
    * (`m4_clients`, a fresh environment only) and opened by it alone.
    */
   adminLookupWriterDatabaseUrl?: string;
+  /**
+   * The Admin API's PII writer role's URL; required by a profile that writes the PII database (a
+   * fresh environment only) and connected in place of the PII reader, never otherwise.
+   */
+  adminPiiWriterDatabaseUrl?: string;
   /** The Control database's runtime role URL; a fresh environment with that family only. */
   controlDatabaseUrl?: string;
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
@@ -419,6 +425,12 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       ? { adminCoreWriterDatabaseUrl: input.adminCoreWriterDatabaseUrl }
       : {}),
   });
+  const piiUrl = awsAdminPiiDatabaseUrl(config, {
+    adminPiiDatabaseUrl: input.adminPiiDatabaseUrl,
+    ...(input.adminPiiWriterDatabaseUrl !== undefined
+      ? { adminPiiWriterDatabaseUrl: input.adminPiiWriterDatabaseUrl }
+      : {}),
+  });
   const lookupUrl = awsAdminLookupDatabaseUrl(config, {
     ...(input.adminLookupWriterDatabaseUrl !== undefined
       ? { adminLookupWriterDatabaseUrl: input.adminLookupWriterDatabaseUrl }
@@ -438,7 +450,7 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       if (built) return built;
       const admin = createDatabase(input.adminDatabaseUrl);
       const core = createDatabase(coreUrl);
-      const pii = createDatabase(input.adminPiiDatabaseUrl);
+      const pii = createDatabase(piiUrl);
       opened.push(admin, core, pii);
       const databases: AwsAdminDatabases = { admin, core, pii };
       if (input.controlDatabaseUrl !== undefined) {
