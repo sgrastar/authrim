@@ -83,7 +83,7 @@ describe('tenant placement migration inventory', () => {
     );
 
     expect(result).toMatchObject({ state: 'ready', blockedReasons: [] });
-    expect(result.tables).toHaveLength(80);
+    expect(result.tables).toHaveLength(81);
     for (const table of [
       'core_coordination_state',
       'core_event_outbox',
@@ -108,6 +108,7 @@ describe('tenant placement migration inventory', () => {
     expect(ordered).not.toContain('core_event_outbox');
     expect(ordered).not.toContain('core_snapshot_boundaries');
     expect(ordered).toContain('core_audit_events');
+    expect(ordered).toContain('credential_issuance_settings');
     expect(ordered).toContain('config_change_history');
     expect(ordered).toContain('directory_connectors');
     expect(ordered).toContain('external_identity_providers');

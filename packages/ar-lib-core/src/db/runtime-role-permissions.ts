@@ -760,6 +760,7 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     'core_event_outbox',
     'core_snapshot_boundaries',
     'credential_configurations',
+    'credential_issuance_settings',
     'custom_claim_schemas',
     'device_codes',
     'device_installations',

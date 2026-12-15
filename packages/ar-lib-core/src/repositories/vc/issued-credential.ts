@@ -24,6 +24,94 @@ import {
 export type CredentialStatus = 'pending' | 'active' | 'revoked' | 'suspended' | 'deferred';
 
 /**
+ * How a credential was issued. NULL on rows written before core migration 010 (legacy: the path
+ * cannot be told). `end_user_haip` rows always carry the wallet, claims and policy fields below.
+ */
+export type CredentialIssuanceMode = 'pre_authorized' | 'admin_haip' | 'end_user_haip';
+
+/** The issuance description stored with a credential (core migration 010). */
+export interface CredentialIssuanceRecord {
+  credentialConfigurationId: string;
+  issuanceMode: CredentialIssuanceMode;
+  walletClientId?: string | null;
+  walletInstanceKeyThumbprint?: string | null;
+  walletLabel?: string | null;
+  /** Names of the claims the credential carries */
+  includedClaims?: readonly string[] | null;
+  /** Keyed digest of the included claims and the key generation it was made with */
+  claimsDigest?: string | null;
+  claimsDigestKeyGeneration?: number | null;
+  /** Revision of the issuance setting the decision was made under */
+  policyRevision?: number | null;
+  consentId?: string | null;
+  /** Account lifecycle version at issuance (orders the credential against suspensions) */
+  accountLifecycleVersion?: number | null;
+  /** Epoch seconds at which eligibility must be evaluated again (e.g. a role assignment expires) */
+  reevaluateAt?: number | null;
+}
+
+/** The issuance columns of `issued_credentials`, in the order of `credentialIssuanceRecordValues`. */
+export const ISSUANCE_RECORD_COLUMNS = [
+  'credential_configuration_id',
+  'issuance_mode',
+  'wallet_client_id',
+  'wallet_instance_key_thumbprint',
+  'wallet_label',
+  'included_claims',
+  'claims_digest',
+  'claims_digest_key_generation',
+  'policy_revision',
+  'consent_id',
+  'account_lifecycle_version',
+  'reevaluate_at',
+] as const;
+
+/** Fields `end_user_haip` rows must have (mirrors the CHECK of core migration 010). */
+const END_USER_HAIP_REQUIRED: readonly (keyof CredentialIssuanceRecord)[] = [
+  'walletClientId',
+  'walletInstanceKeyThumbprint',
+  'includedClaims',
+  'claimsDigest',
+  'claimsDigestKeyGeneration',
+  'policyRevision',
+  'consentId',
+];
+
+/** Throws when an `end_user_haip` record lacks a field the database would refuse it without. */
+export function assertCredentialIssuanceRecord(record: CredentialIssuanceRecord): void {
+  if (!record.credentialConfigurationId) throw new Error('credential_issuance_record_invalid');
+  if (record.issuanceMode !== 'end_user_haip') return;
+  for (const field of END_USER_HAIP_REQUIRED) {
+    const value = record[field];
+    if (value === undefined || value === null || value === '') {
+      throw new Error('credential_issuance_record_invalid');
+    }
+  }
+}
+
+/** Column values for an issuance record, in `ISSUANCE_RECORD_COLUMNS` order. */
+export function credentialIssuanceRecordValues(
+  record: CredentialIssuanceRecord | undefined
+): (string | number | null)[] {
+  if (!record) return ISSUANCE_RECORD_COLUMNS.map(() => null);
+  assertCredentialIssuanceRecord(record);
+  return [
+    record.credentialConfigurationId,
+    record.issuanceMode,
+    record.walletClientId ?? null,
+    record.walletInstanceKeyThumbprint ?? null,
+    record.walletLabel ?? null,
+    record.includedClaims ? JSON.stringify(record.includedClaims) : null,
+    record.claimsDigest ?? null,
+    record.claimsDigestKeyGeneration ?? null,
+    record.policyRevision ?? null,
+    record.consentId ?? null,
+    record.accountLifecycleVersion ?? null,
+    record.reevaluateAt ?? null,
+  ];
+}
+
+/**
  * Issued Credential entity
  */
 export interface IssuedCredential extends BaseEntity {
@@ -39,6 +127,20 @@ export interface IssuedCredential extends BaseEntity {
   status_list_index: number | null;
   holder_binding: string | null; // JSON - holder public key
   expires_at: number | null;
+  /** Issuance description (core migration 010); NULL on legacy rows */
+  credential_configuration_id?: string | null;
+  issuance_mode?: CredentialIssuanceMode | null;
+  wallet_client_id?: string | null;
+  wallet_instance_key_thumbprint?: string | null;
+  wallet_label?: string | null;
+  /** JSON array of claim names */
+  included_claims?: string | null;
+  claims_digest?: string | null;
+  claims_digest_key_generation?: number | null;
+  policy_revision?: number | null;
+  consent_id?: string | null;
+  account_lifecycle_version?: number | null;
+  reevaluate_at?: number | null;
 }
 
 /**
@@ -107,7 +209,45 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
   private selectColumns(): string {
     return `internal_id, public_id AS id, tenant_id, user_id, credential_type, format, claims,
             status, status_list_id, status_list_internal_id, status_list_index, holder_binding,
-            expires_at, created_at, updated_at`;
+            expires_at, created_at, updated_at, ${ISSUANCE_RECORD_COLUMNS.join(', ')}`;
+  }
+
+  /**
+   * End-user HAIP credentials of one user and configuration, optionally limited to some
+   * statuses. Every condition is in the query: another user's, another configuration's or another
+   * issuance path's credential is never returned.
+   */
+  async findOwnedEndUserCredentials(
+    tenantId: string,
+    userId: string,
+    credentialConfigurationId: string,
+    statuses?: readonly CredentialStatus[]
+  ): Promise<IssuedCredential[]> {
+    const statusSql = statuses?.length
+      ? ` AND status IN (${statuses.map(() => '?').join(', ')})`
+      : '';
+    return this.adapter.query<IssuedCredential>(
+      `SELECT ${this.selectColumns()} FROM issued_credentials
+        WHERE tenant_id = ? AND user_id = ? AND credential_configuration_id = ?
+          AND issuance_mode = 'end_user_haip'${statusSql}
+        ORDER BY created_at DESC`,
+      [tenantId, userId, credentialConfigurationId, ...(statuses ?? [])]
+    );
+  }
+
+  /** One end-user HAIP credential by public id, only if it belongs to the user and configuration. */
+  async findOwnedEndUserCredential(
+    tenantId: string,
+    userId: string,
+    credentialConfigurationId: string,
+    publicId: string
+  ): Promise<IssuedCredential | null> {
+    return this.adapter.queryOne<IssuedCredential>(
+      `SELECT ${this.selectColumns()} FROM issued_credentials
+        WHERE tenant_id = ? AND public_id = ? AND user_id = ? AND credential_configuration_id = ?
+          AND issuance_mode = 'end_user_haip'`,
+      [tenantId, publicId, userId, credentialConfigurationId]
+    );
   }
 
   /**

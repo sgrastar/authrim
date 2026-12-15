@@ -49,6 +49,7 @@ describe('Phase 8 SQL restore target placement', () => {
       // Users data the runtime keeps in the tenant metadata database.
       'core.tenant_invitations': 'tenant_core/default',
       'core.tenant_invitation_redemptions': 'tenant_core/default',
+      'core.issued_credentials': 'tenant_core/default',
       'core.role_assignments': 'tenant_core/users',
       'pii.account_pii_records': 'tenant_pii',
       'admin.admin_roles': 'admin',

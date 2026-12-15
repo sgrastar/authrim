@@ -187,6 +187,7 @@ export const TENANT_TABLES_TO_DELETE = [
   'consent_statements',
   // Credentials (VC)
   'issued_credentials',
+  'credential_issuance_settings',
   'credential_configurations',
   'status_lists',
   'trusted_issuers',

@@ -25,7 +25,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_core_coordination_one_active_capture
 CREATE TABLE IF NOT EXISTS core_event_outbox (
   id TEXT PRIMARY KEY NOT NULL,
   tenant_id TEXT NOT NULL DEFAULT 'default',
-  outbox_kind TEXT NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration')),
+  outbox_kind TEXT NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration', 'credential_revocation')),
   topic TEXT NOT NULL DEFAULT 'core.event',
   event_type TEXT NOT NULL,
   event_version INTEGER NOT NULL DEFAULT 1,

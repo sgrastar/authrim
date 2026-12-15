@@ -42,6 +42,7 @@ const TABLE_GROUPS: Partial<
     settings: `
       application_launchers check_api_keys check_resources
       consent_statement_versions consent_statements credential_configurations
+      credential_issuance_settings
       custom_claim_schemas directory_connectors dynamic_group_rules
       external_identity_providers flow_assignments flow_versions flows
       group_role_assignments groups oauth_clients oidc_scopes
@@ -266,6 +267,10 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
       { value: 'legal_hold_projection', kind: 'rebuild' },
       { value: 'lookup_retention_projection', kind: 'rebuild' },
       { value: 'tenant_placement_migration', kind: 'rebuild' },
+      // End-user credential revocation work is not copied: it lives in the tenant metadata
+      // database beside the issuance settings, and a restored tenant re-evaluates every active
+      // end-user credential from the restored accounts, roles and settings instead.
+      { value: 'credential_revocation', kind: 'rebuild' },
     ],
   },
   {
