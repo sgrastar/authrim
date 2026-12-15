@@ -20,6 +20,7 @@ import {
   preAuthorizedIssuanceAllowed,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../pre-authorized-gate';
+import { settledRefusal } from '../settled-refusal';
 import { isConfiguredShard, ShardConfigUnavailableError } from '../../utils/configured-shard';
 import {
   getCredentialOfferStoreById,
@@ -145,7 +146,7 @@ async function handlePreAuthorizedCodeGrant(
   // reserved.
   const gate = await readPreAuthorizedGate(c.env, getTenantIdFromContext(c));
   if (gate === 'unavailable') {
-    return vciError(c, 503, 'temporarily_unavailable');
+    return settledRefusal(vciError(c, 503, 'temporarily_unavailable'));
   }
   if (gate === 'disabled') {
     return vciError(c, 400, 'invalid_grant');
@@ -172,8 +173,7 @@ async function handlePreAuthorizedCodeGrant(
     return vciError(c, 400, 'invalid_grant');
   }
   const offerInfo = reservation.offer;
-  // An offer for a HAIP-only configuration (identity, administrator) is never exchanged; the
-  // reservation is released, so the offer stays as it was.
+  // The offer store refuses HAIP-only offers before reserving them; this is the second line.
   if (!preAuthorizedIssuanceAllowed(offerInfo.credentialConfigurationId, true)) {
     await releaseOfferReservation(c.env, reservation, log);
     return vciError(c, 400, 'invalid_grant');

@@ -126,25 +126,6 @@ describe('credentialOfferRoute', () => {
     expect(request.url).toBe('https://internal/get?id=offer%2F1%20x&tenant_id=tenant-1');
   });
 
-  it('records the first fetch for the owner and still answers when that fails', async () => {
-    await get();
-    const record = stub.fetch.mock.calls[1][0] as Request;
-    expect(new URL(record.url).pathname).toBe('/offer/fetched');
-    expect(record.method).toBe('POST');
-    expect(record.headers.get('Content-Type')).toBe('application/json');
-    expect(await record.json()).toEqual({ id: 'offer-1', tenantId: 'tenant-1', now: NOW_MS });
-    stub.fetch.mockImplementation(async (request: Request) => {
-      if (new URL(request.url).pathname === '/get') return answer(offer());
-      throw new Error('store down');
-    });
-    expect((await get()).status).toBe(200);
-    expect(h.logger.warn).toHaveBeenCalledWith(
-      'Failed to record credential offer fetch',
-      {},
-      expect.objectContaining({ message: 'store down' })
-    );
-  });
-
   it('hides offers that are unknown, malformed, foreign to the shard config, used or expired', async () => {
     expect(await get('')).toMatchObject(notFound);
     h.parseCode.mockReturnValue(null);

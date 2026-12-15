@@ -4,6 +4,8 @@ import type { DatabaseAdapter } from '../../db/adapter';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   CredentialIssuanceSettingsInvalidError,
+  END_USER_HAIP_ISSUANCE_AVAILABLE,
+  haipIssuanceAvailable,
   HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
   loadPreAuthorizedIssuanceEnabled,
   preAuthorizedIssuanceAllowed,
@@ -56,5 +58,15 @@ describe('loadPreAuthorizedIssuanceEnabled', () => {
     await expect(loadPreAuthorizedIssuanceEnabled(adapter, 't1')).rejects.toBeInstanceOf(
       CredentialIssuanceSettingsInvalidError
     );
+  });
+});
+
+describe('haipIssuanceAvailable', () => {
+  it('keeps the identity credential off HAIP until end-user HAIP issuance ships', () => {
+    expect(haipIssuanceAvailable('AuthrimIdentityCredential')).toBe(
+      END_USER_HAIP_ISSUANCE_AVAILABLE
+    );
+    expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(false);
+    expect(haipIssuanceAvailable('AuthrimAdminCredential')).toBe(true);
   });
 });

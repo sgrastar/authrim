@@ -952,7 +952,7 @@ export const ja = {
 	'keyring.error.generic': '操作を完了できませんでした。しばらくしてからもう一度お試しください。',
 	'keyring.haip.title': 'HAIPウォレットに追加',
 	'keyring.haip.body':
-		'Authrim Keyringの代わりに、この端末のHAIP準拠ウォレットに管理者資格情報を追加します。QRコードや確認コードは不要で、ウォレットを開くだけで進められます。',
+		'Authrim Keyringなど、この端末のHAIP準拠ウォレットに管理者資格情報を追加します。QRコードや確認コードは不要で、ウォレットを開くだけで進められます。',
 	'keyring.haip.button': 'この端末のHAIPウォレットに追加',
 	'keyring.haip.creating': 'ウォレットを開くリンクを準備しています…',
 	'keyring.haip.ready.title': 'ウォレットを開く',
@@ -999,7 +999,7 @@ export const ja = {
 	'keyring.refusals.certificate.ca': '認証局',
 	'keyring.credentials.title': '発行済みの資格情報',
 	'keyring.credentials.desc':
-		'Authrim Keyring用に発行された資格情報です。使わなくなったものや心当たりのないものは取り消してください。',
+		'あなたに発行された管理者資格情報です。使わなくなったものや心当たりのないものは取り消してください。',
 	'keyring.credentials.empty': '発行された資格情報はまだありません。',
 	'keyring.credentials.loadFailed': '資格情報を読み込めませんでした。',
 	'keyring.credentials.noCode': '鍵コードなし',

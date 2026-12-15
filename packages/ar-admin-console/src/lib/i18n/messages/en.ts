@@ -951,7 +951,7 @@ export const en = {
 	'keyring.error.generic': 'The action could not be completed. Try again in a moment.',
 	'keyring.haip.title': 'Add to a HAIP wallet',
 	'keyring.haip.body':
-		'Use a HAIP-compliant wallet on this device instead of Authrim Keyring. Opening the wallet needs no QR code and no transaction code.',
+		'Add your administrator credential to a HAIP-compliant wallet on this device, such as Authrim Keyring. Opening the wallet needs no QR code and no transaction code.',
 	'keyring.haip.button': 'Add to a HAIP wallet on this device',
 	'keyring.haip.creating': 'Preparing the wallet link…',
 	'keyring.haip.ready.title': 'Open your wallet',
@@ -997,7 +997,7 @@ export const en = {
 	'keyring.refusals.certificate.ca': 'certificate authority',
 	'keyring.credentials.title': 'Your credentials',
 	'keyring.credentials.desc':
-		'Credentials issued to you for Authrim Keyring. Revoke a credential you no longer use, or one you do not recognize.',
+		'Administrator credentials issued to you. Revoke a credential you no longer use, or one you do not recognize.',
 	'keyring.credentials.empty': 'No credentials have been issued yet.',
 	'keyring.credentials.loadFailed': 'The credentials could not be loaded.',
 	'keyring.credentials.noCode': 'No key code',

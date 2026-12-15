@@ -45,8 +45,6 @@ const MAX_CLAIMS = 128;
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const SNAPSHOT_HASH = /^[A-Za-z0-9_-]{32,128}$/;
 
-/** Admin offers always require a 6-digit transaction code and live five minutes. */
-
 type CredentialOfferStoreRpcStub = {
   createOfferRpc(input: CreateCredentialOfferInput): Promise<unknown>;
 };
@@ -154,10 +152,20 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
   async createCredentialOffer(
     input: CreateCredentialOfferServiceInput
   ): Promise<CreateCredentialOfferServiceResult> {
+    // Refusals that need no write are decided before the replication permit: an exception inside
+    // it is kept as an unconfirmed write and would block a later switch of the primary.
+    if (!isValidTenantIdentifier(input.tenantId)) {
+      throw new Error('invalid_tenant_id');
+    }
+    // Identity and administrator credentials are issued over HAIP only; Credential Profiles
+    // cannot offer them.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(input.credentialConfigurationId)) {
+      throw new Error('reserved_credential_configuration');
+    }
+    const gate = await readPreAuthorizedGate(this.env, input.tenantId);
+    if (gate === 'unavailable') throw new Error('credential_issuance_settings_unavailable');
+    if (gate === 'disabled') throw new Error('pre_authorized_issuance_disabled');
     return runSamlDrCoveredOperation(this.env, this.ctx, async (env) => {
-      if (!isValidTenantIdentifier(input.tenantId)) {
-        throw new Error('invalid_tenant_id');
-      }
       const userId = requireIdentifier(input.userId, 'user_id');
       const credentialProfileId = requireIdentifier(
         input.credentialProfileId,
@@ -167,14 +175,6 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
         input.credentialConfigurationId,
         'credential_configuration_id'
       );
-      // Identity and administrator credentials are issued over HAIP only; Credential Profiles
-      // cannot offer them.
-      if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(credentialConfigurationId)) {
-        throw new Error('reserved_credential_configuration');
-      }
-      const gate = await readPreAuthorizedGate(env, input.tenantId);
-      if (gate === 'unavailable') throw new Error('credential_issuance_settings_unavailable');
-      if (gate === 'disabled') throw new Error('pre_authorized_issuance_disabled');
       const mappingVersionId = requireIdentifier(input.mappingVersionId, 'mapping_version_id');
       if (
         !Number.isSafeInteger(input.credentialProfileVersion) ||

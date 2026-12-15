@@ -973,6 +973,8 @@ describe('Credential Route', () => {
 describe('Deferred Credential Route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // The deferred → active compare-and-set wins unless a test says otherwise.
+    routeCoreMocks.updateStatusIfCurrent.mockResolvedValue(true);
     routeCoreMocks.resolveTenantMetadataContext.mockImplementation(
       async (env: Env, tenantId: string) => ({
         tenantId,

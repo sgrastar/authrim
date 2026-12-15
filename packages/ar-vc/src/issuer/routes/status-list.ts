@@ -125,7 +125,8 @@ async function generateTokenStatusListJWT(
   env: Env,
   listData: StatusListData,
   issuerUrl: string,
-  iat: number
+  iat: number,
+  requireX5c: boolean
 ): Promise<string> {
   const keyManagerId = env.KEY_MANAGER.idFromName(`${listData.tenant_id}-v3`);
   const keyManager = env.KEY_MANAGER.get(keyManagerId);
@@ -145,12 +146,6 @@ async function generateTokenStatusListJWT(
       options?: { requireX5c: boolean }
     ): Promise<{ token: string }>;
   };
-  // A tenant that issues over HAIP signs its lists with an `x5c` chain or not at all: HAIP
-  // credentials reference these lists (HAIP 1.0 section 6.1).
-  // A list that has held a HAIP credential keeps x5c even after the allowlist changes.
-  const requireX5c =
-    Number(listData.haip_signing_required) === 1 ||
-    (await servesHaipWallets(env, listData.tenant_id));
   // HAIP `x5c` on the Token Status List: give the signing key its issuer certificate first.
   await ensureVcSigningCertificate(
     env,
@@ -167,6 +162,18 @@ async function generateTokenStatusListJWT(
       ? signer.signStatusListCredentialRpc(payload, { requireX5c: true })
       : signer.signStatusListCredentialRpc(payload))
   ).token;
+}
+
+/**
+ * A tenant that issues over HAIP signs its lists with an `x5c` chain or not at all: HAIP
+ * credentials reference these lists (HAIP 1.0 section 6.1). A list that has held a HAIP
+ * credential keeps x5c even after the allowlist changes.
+ */
+async function tokenListRequiresX5c(env: Env, listData: StatusListData): Promise<boolean> {
+  return (
+    Number(listData.haip_signing_required) === 1 ||
+    (await servesHaipWallets(env, listData.tenant_id))
+  );
 }
 
 /** Whether the tenant has a wallet that can obtain HAIP credentials (key attestation roots set). */
@@ -262,26 +269,33 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
   const tokenList = isTokenStatusList(listData);
   const iat = alignedIssuedAt(Math.floor(Date.now() / 1000));
 
-  // Calculate ETag: Token Status Lists key it on the version and the iat window
-  const etag = tokenList
-    ? await calculateETag(listData.id, `v${listData.version}`, String(iat))
-    : await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
-
-  // Check If-None-Match header
-  const ifNoneMatch = c.req.header('If-None-Match');
-  if (ifNoneMatch === etag) {
-    return c.body(null, 304, {
-      ETag: etag,
-      'Cache-Control': 'public, max-age=300',
-    });
-  }
-
   const issuerUrl = getRequestIssuerUrl(c);
 
   try {
+    // Decided before the ETag: a token signed without x5c is never answered 304 once the list
+    // needs x5c (a HAIP credential joined it, or the tenant now serves HAIP wallets).
+    const requireX5c = tokenList ? await tokenListRequiresX5c(c.env, listData) : false;
+    // Calculate ETag: Token Status Lists key it on the version, the iat window and x5c
+    const etag = tokenList
+      ? await calculateETag(
+          listData.id,
+          `v${listData.version}${requireX5c ? '-x5c' : ''}`,
+          String(iat)
+        )
+      : await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
+
+    // Check If-None-Match header
+    const ifNoneMatch = c.req.header('If-None-Match');
+    if (ifNoneMatch === etag) {
+      return c.body(null, 304, {
+        ETag: etag,
+        'Cache-Control': 'public, max-age=300',
+      });
+    }
+
     // Generate JWT credential
     const jwt = tokenList
-      ? await generateTokenStatusListJWT(c.env, listData, issuerUrl, iat)
+      ? await generateTokenStatusListJWT(c.env, listData, issuerUrl, iat, requireX5c)
       : await generateStatusListCredentialJWT(c.env, listData, issuerUrl);
 
     return c.text(jwt, 200, {

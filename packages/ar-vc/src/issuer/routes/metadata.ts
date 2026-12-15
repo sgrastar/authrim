@@ -13,6 +13,7 @@ import type { Env } from '../../types';
 import {
   getTenantIdFromContext,
   loadWalletAllowlist,
+  haipIssuanceAvailable,
   preAuthorizedIssuanceAllowed,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../pre-authorized-gate';
@@ -61,7 +62,9 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
   // with a HAIP key attestation, the pre-authorized server for the others.
   const available = listCredentialConfigurations().filter(
     (configuration) =>
-      (opEnabled && configuration.haipKeyAttestation !== undefined) ||
+      (opEnabled &&
+        configuration.haipKeyAttestation !== undefined &&
+        haipIssuanceAvailable(configuration.id)) ||
       (preAuthorized && preAuthorizedIssuanceAllowed(configuration.id, true))
   );
   const metadata = {

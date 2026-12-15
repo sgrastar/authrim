@@ -509,6 +509,20 @@ describe('Status List Routes', () => {
       expect(decodeJwt(await next.text()).iat).toBe(WINDOW_START + 300);
     });
 
+    it('never answers 304 to a token without x5c once the list needs x5c, within the same window', async () => {
+      const plain = createMockEnv({ ...mockTslListData, haip_signing_required: 0 } as never);
+      const first = await request(plain);
+      const etag = first.headers.get('ETag');
+      if (!etag) throw new Error('Expected ETag');
+      const marked = createMockEnv({ ...mockTslListData, haip_signing_required: 1 } as never);
+      const after = await request(marked, { 'If-None-Match': etag });
+      expect(after.status).toBe(200);
+      expect(after.headers.get('ETag')).not.toBe(etag);
+      // The x5c token itself is still cached within its window.
+      const again = await request(marked, { 'If-None-Match': after.headers.get('ETag') ?? '' });
+      expect(again.status).toBe(304);
+    });
+
     it('changes the ETag when the list version changes', async () => {
       const a = await request(createMockEnv(mockTslListData));
       const b = await request(createMockEnv({ ...mockTslListData, version: 8 }));

@@ -39654,6 +39654,12 @@ paths:
       tags: [Verifiable Credentials]
       operationId: createCredentialOfferFromProfile
       summary: Create a one-time credential offer from canonical user data
+      description: >-
+        Pre-authorized offers only. Refused with 409 for a HAIP-only configuration
+        (`AuthrimIdentityCredential`, `AuthrimAdminCredential`) and while the tenant has
+        pre-authorized issuance off (the default); both are checked before the idempotency key,
+        so a stored answer is not replayed once the offer is no longer allowed. 503 when the
+        setting cannot be read.
       requestBody:
         required: true
         content:
@@ -39669,7 +39675,13 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialOfferResult' }
-        '409': { description: Published profile or pinned mapping could not be applied. }
+        '409':
+          {
+            description: Published profile or pinned mapping could not be applied,
+            HAIP-only configuration,
+            or pre-authorized issuance off.,
+          }
+        '503': { description: Credential issuance settings are temporarily unavailable. }
   /api/admin/service-groups:
     get:
       tags: [Service Groups]

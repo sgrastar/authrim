@@ -26,6 +26,7 @@ import {
   listCredentialConfigurations,
 } from '../credential-configurations';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
+import { settledRefusal } from '../settled-refusal';
 import { invalidTokenError } from '../oauth-errors';
 import { extractBearerToken } from '../../utils/bearer';
 
@@ -109,7 +110,7 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
     const gate = await readPreAuthorizedGateFor(c.env, tokenResult.tenantId, configuration.id);
     if (gate === 'unavailable') {
       c.header('Cache-Control', 'no-store');
-      return c.json({ error: 'temporarily_unavailable' }, 503);
+      return settledRefusal(c.json({ error: 'temporarily_unavailable' }, 503));
     }
     if (gate === 'disabled') {
       return invalidTokenError(c);

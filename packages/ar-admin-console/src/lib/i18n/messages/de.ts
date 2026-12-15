@@ -974,7 +974,7 @@ export const de = {
 		'Die Aktion konnte nicht abgeschlossen werden. Versuchen Sie es gleich noch einmal.',
 	'keyring.haip.title': 'Zu einer HAIP-Wallet hinzufügen',
 	'keyring.haip.body':
-		'Verwenden Sie statt Authrim Keyring eine HAIP-konforme Wallet auf diesem Gerät. Zum Öffnen der Wallet sind weder ein QR-Code noch ein Transaktionscode nötig.',
+		'Fügen Sie Ihre Administratorberechtigung einer HAIP-konformen Wallet auf diesem Gerät hinzu, etwa Authrim Keyring. Zum Öffnen der Wallet sind weder ein QR-Code noch ein Transaktionscode nötig.',
 	'keyring.haip.button': 'Zu einer HAIP-Wallet auf diesem Gerät hinzufügen',
 	'keyring.haip.creating': 'Wallet-Link wird vorbereitet…',
 	'keyring.haip.ready.title': 'Wallet öffnen',
@@ -1022,7 +1022,7 @@ export const de = {
 	'keyring.refusals.certificate.ca': 'Zertifizierungsstelle',
 	'keyring.credentials.title': 'Ihre Berechtigungen',
 	'keyring.credentials.desc':
-		'Für Authrim Keyring an Sie ausgestellte Berechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',
+		'An Sie ausgestellte Administratorberechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',
 	'keyring.credentials.empty': 'Es wurde noch keine Berechtigung ausgestellt.',
 	'keyring.credentials.loadFailed': 'Die Berechtigungen konnten nicht geladen werden.',
 	'keyring.credentials.noCode': 'Kein Schlüsselcode',

@@ -571,6 +571,18 @@ describe('HAIP credential issuance', () => {
     expect(await endUser.json()).toMatchObject({ error: 'invalid_credential_request' });
   });
 
+  it('refuses the identity credential before any nonce, slot or signature', async () => {
+    const { env, harness } = setup();
+    const response = await call(env, {
+      token: await opToken({ scope: 'authrim_identity_credential' }),
+      configuration: 'AuthrimIdentityCredential',
+    });
+    expect(response.status).toBe(400);
+    expect(harness.offerCalls).toEqual([]);
+    expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+    expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+  });
+
   it('refuses a subject that is not an eligible administrator', async () => {
     const { env, harness } = setup();
     harness.eligibility.mockResolvedValue({ eligible: false });
@@ -630,6 +642,39 @@ describe('HAIP credential issuance: the administrator credential', () => {
     harness.eligibility.mockResolvedValue({ eligible: true, ...extra });
     expect((await call(env)).status).toBe(200);
     expect((await claimsOf())[0]).toEqual({ sub: 'admin-1', tenant_id: 'default' });
+  });
+
+  it.each(['disabled', 'unavailable'] as const)(
+    'issues the administrator credential while pre-authorized issuance is %s',
+    async (value) => {
+      preAuthorizedGateState.value = value;
+      try {
+        const { env, harness } = setup();
+        expect((await call(env)).status).toBe(200);
+        expect(harness.signSDJWTIssuerRpc).toHaveBeenCalledWith(expect.anything(), {
+          requireX5c: true,
+        });
+        expect(harness.offerCalls).toEqual(['/nonce/reserve', '/nonce/complete']);
+        expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            issuance: {
+              credentialConfigurationId: 'AuthrimAdminCredential',
+              issuanceMode: 'admin_haip',
+            },
+          })
+        );
+      } finally {
+        preAuthorizedGateState.value = 'enabled';
+      }
+    }
+  );
+
+  it('reads no end-user claim configuration for the administrator credential', async () => {
+    const { env } = setup();
+    expect((await call(env)).status).toBe(200);
+    const { loadFeatureConfig } = await import('@authrim/ar-lib-core');
+    expect(vi.mocked(loadFeatureConfig)).not.toHaveBeenCalled();
   });
 
   it('records the HAIP administrator issuance with the reserved credential (marks the list for x5c)', async () => {

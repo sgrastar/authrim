@@ -275,6 +275,11 @@ describe('credentialRoute: success', () => {
         format: 'dc+sd-jwt',
         holderBinding: HOLDER,
         expiresAt: NOW + 365 * 86400,
+        // A new pre-authorized row is told apart from legacy rows (issuance_mode NULL).
+        issuance: {
+          credentialConfigurationId: 'AuthrimAgeVerification',
+          issuanceMode: 'pre_authorized',
+        },
       }
     );
     expect(h.updateIfCurrent).toHaveBeenCalledWith('tenant-1', 'cred-1', 'pending', 'active');
@@ -596,7 +601,7 @@ describe('credentialRoute: custom claims', () => {
 
   it('adds the names of the PII claims it actually returned to the disclosures once', async () => {
     h.resolveClaims.mockResolvedValue({
-      claims: { nickname: 'Al', phone: '1', email: 'a@b' },
+      claims: { nickname: 'Al', phone: '1', age_over_21: true },
       pii_accessed: true,
     });
     const schemas = [
@@ -609,7 +614,8 @@ describe('credentialRoute: custom claims', () => {
     h.loadSchemas.mockResolvedValue(schemas);
     h.resolveName.mockImplementation(
       (schema: { id: string }) =>
-        ({ a: 'phone', b: 'email', c: 'nickname', d: 'secret', e: 'absent' })[schema.id]
+        // `age_over_21` is also a built-in disclosure of the configuration: listed once.
+        ({ a: 'phone', b: 'age_over_21', c: 'nickname', d: 'secret', e: 'absent' })[schema.id]
     );
     await post();
     expect(h.schemaLoaderArgs).toHaveBeenCalledWith('schema-db', env.AUTHRIM_CONFIG);
@@ -619,7 +625,6 @@ describe('credentialRoute: custom claims', () => {
       'age_over_18',
       'age_over_21',
       'phone',
-      'email',
     ]);
   });
 

@@ -611,6 +611,7 @@ const ROWS: readonly (readonly [ApiMethod, string, string, ApiOperation['spec']]
 	["POST","/api/admin/me/step-up/receipts","Issue a step-up receipt","admin"],
 	["GET","/api/admin/me/step-up/requirements","List the step-up levels of admin operations","admin"],
 	["GET","/api/admin/me/wallet-credentials","List the signed-in admin's own credentials.","admin"],
+	["POST","/api/admin/me/wallet-credentials/haip-offer","Create a HAIP wallet credential offer for the signed-in administrator.","admin"],
 	["POST","/api/admin/me/wallet-credentials/{credentialId}/revoke","Revoke one of the signed-in admin's own credentials.","admin"],
 	["GET","/api/admin/notice-channels","List Slack channels for notices","admin"],
 	["POST","/api/admin/notice-channels","Register a Slack channel for notices","admin"],

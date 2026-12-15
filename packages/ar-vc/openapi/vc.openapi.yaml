@@ -1157,10 +1157,10 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/CredentialConfiguration'
           example:
-            AuthrimIdentityCredential:
+            AuthrimAgeVerification:
               format: dc+sd-jwt
-              scope: authrim_identity_credential
-              vct: https://authrim.com/credentials/identity/v1
+              scope: authrim_age_verification
+              vct: https://authrim.com/credentials/age-verification/v1
               cryptographic_binding_methods_supported:
                 - jwk
               credential_signing_alg_values_supported:
@@ -1171,13 +1171,13 @@ components:
                     - ES256
               credential_metadata:
                 display:
-                  - name: Authrim Identity Credential
+                  - name: Age Verification
                     locale: en
                 claims:
                   - path:
-                      - given_name
+                      - age_over_18
                     display:
-                      - name: Given Name
+                      - name: Over 18
                         locale: en
         display:
           type: array
@@ -1195,10 +1195,10 @@ components:
           example: dc+sd-jwt
         scope:
           type: string
-          example: authrim_identity_credential
+          example: authrim_age_verification
         vct:
           type: string
-          example: https://authrim.com/credentials/identity/v1
+          example: https://authrim.com/credentials/age-verification/v1
         cryptographic_binding_methods_supported:
           type: array
           items:
@@ -1330,7 +1330,7 @@ components:
           items:
             type: string
           example:
-            - AuthrimIdentityCredential
+            - AuthrimAgeVerification
         grants:
           $ref: '#/components/schemas/CredentialOfferGrants'
     CredentialOfferGrants:
@@ -1372,7 +1372,7 @@ components:
       properties:
         credential_configuration_id:
           type: string
-          example: AuthrimIdentityCredential
+          example: AuthrimAgeVerification
         proofs:
           $ref: '#/components/schemas/CredentialProofs'
     CredentialProofs:

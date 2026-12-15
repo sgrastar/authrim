@@ -20,6 +20,17 @@ export const HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS: ReadonlySet<string> = new S
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
 ]);
 
+/**
+ * Whether a configuration may be issued over HAIP (the Authrim OP) at all. The end-user identity
+ * credential stays unavailable until end-user HAIP issuance ships (A3+), whatever its
+ * configuration declares; metadata and the OP credential path both ask this.
+ */
+export function haipIssuanceAvailable(configurationId: string): boolean {
+  return (
+    configurationId !== IDENTITY_CREDENTIAL_CONFIGURATION_ID || END_USER_HAIP_ISSUANCE_AVAILABLE
+  );
+}
+
 /** Whether a configuration may still go through the pre-authorized (`/vci`) flow. */
 export function preAuthorizedIssuanceAllowed(
   configurationId: string,

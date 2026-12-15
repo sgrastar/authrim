@@ -939,7 +939,7 @@ export const ar = {
 	'keyring.error.generic': 'تعذّر إكمال الإجراء. حاول مرة أخرى بعد قليل.',
 	'keyring.haip.title': 'الإضافة إلى محفظة HAIP',
 	'keyring.haip.body':
-		'استخدم محفظة متوافقة مع HAIP على هذا الجهاز بدلًا من Authrim Keyring. فتح المحفظة لا يحتاج إلى رمز QR ولا إلى رمز معاملة.',
+		'أضف بيانات اعتماد المسؤول إلى محفظة متوافقة مع HAIP على هذا الجهاز، مثل Authrim Keyring. فتح المحفظة لا يحتاج إلى رمز QR ولا إلى رمز معاملة.',
 	'keyring.haip.button': 'الإضافة إلى محفظة HAIP على هذا الجهاز',
 	'keyring.haip.creating': 'جارٍ تجهيز رابط المحفظة…',
 	'keyring.haip.ready.title': 'افتح المحفظة',
@@ -984,7 +984,7 @@ export const ar = {
 	'keyring.refusals.certificate.ca': 'جهة تصديق',
 	'keyring.credentials.title': 'بيانات اعتمادك',
 	'keyring.credentials.desc':
-		'بيانات الاعتماد الصادرة لك من أجل Authrim Keyring. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',
+		'بيانات اعتماد المسؤول الصادرة لك. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',
 	'keyring.credentials.empty': 'لم تصدر أي بيانات اعتماد بعد.',
 	'keyring.credentials.loadFailed': 'تعذّر تحميل بيانات الاعتماد.',
 	'keyring.credentials.noCode': 'لا يوجد رمز مفتاح',

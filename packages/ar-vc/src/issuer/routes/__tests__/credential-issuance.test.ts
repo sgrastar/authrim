@@ -163,13 +163,21 @@ async function createHarness(
     preAuthorizedCodeHash: 'code',
     now,
   });
-  if (!reserved.reserved) throw new Error('reserve failed');
-  store.completeOfferRpc({
-    id: OFFER_ID,
-    tenantId: TENANT,
-    reservationId: reserved.reservationId,
-    claimsExpiresAt: now + 120_000,
-  });
+  if (reserved.reserved) {
+    store.completeOfferRpc({
+      id: OFFER_ID,
+      tenantId: TENANT,
+      reservationId: reserved.reservationId,
+      claimsExpiresAt: now + 120_000,
+    });
+  } else if (reserved.reason === 'haip_only') {
+    // An offer exchanged before HAIP-only offers were refused at the token endpoint.
+    sqlite.db
+      .prepare("UPDATE credential_offers SET status = 'consumed' WHERE id = ? AND tenant_id = ?")
+      .run(OFFER_ID, TENANT);
+  } else {
+    throw new Error('reserve failed');
+  }
 
   const eligibility = vi
     .fn()

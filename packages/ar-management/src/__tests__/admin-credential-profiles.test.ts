@@ -42,6 +42,7 @@ vi.mock('../request-issuer', () => ({
 
 import {
   adminCredentialOfferCreateHandler,
+  adminCredentialOfferIssuanceGate,
   adminCredentialProfilePublishHandler,
 } from '../admin-credential-profiles';
 
@@ -59,6 +60,7 @@ function context(
       param: (name: string) => (name === 'id' ? 'profile-1' : 'version-1'),
     },
     get: () => ({ userId: 'admin-1' }),
+    header: () => undefined,
     json: (body: unknown, status = 200) => Response.json(body, { status }),
   } as unknown as Context<{ Bindings: Env }>;
 }
@@ -330,5 +332,37 @@ describe('credential offers from a profile: pre-authorized gate', () => {
     expect(mocks.preAuthorized).toHaveBeenCalledWith('metadata-db', 'tenant-1');
     expect(mocks.resolveMapping).not.toHaveBeenCalled();
     expect(createCredentialOffer).not.toHaveBeenCalled();
+  });
+
+  it('answers a retryable 503, not a refusal, when the switch cannot be read', async () => {
+    published('AgeCredential');
+    mocks.preAuthorized.mockRejectedValue(new Error('corrupt'));
+    const createCredentialOffer = vi.fn();
+    const response = await adminCredentialOfferCreateHandler(
+      context({ VC_ISSUER: { createCredentialOffer } }, { user_id: 'user-1' })
+    );
+    expect(response.status).toBe(503);
+    expect(createCredentialOffer).not.toHaveBeenCalled();
+  });
+
+  it('refuses ahead of the idempotency middleware, and lets an allowed offer through', async () => {
+    const next = vi.fn(async () => undefined);
+    published('AuthrimIdentityCredential');
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    published('AgeCredential');
+    mocks.preAuthorized.mockResolvedValue(false);
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    mocks.preAuthorized.mockRejectedValue(new Error('corrupt'));
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      503
+    );
+    expect(next).not.toHaveBeenCalled();
+    mocks.preAuthorized.mockResolvedValue(true);
+    expect(await adminCredentialOfferIssuanceGate(context(), next)).toBeUndefined();
+    expect(next).toHaveBeenCalledOnce();
   });
 });

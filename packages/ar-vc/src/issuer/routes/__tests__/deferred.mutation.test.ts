@@ -372,6 +372,32 @@ describe('deferredCredentialRoute: configuration and gate', () => {
     expect(h.createSdjwt).not.toHaveBeenCalled();
   });
 
+  it('refuses a recorded HAIP-only row even with a token of that same configuration, ready or not', async () => {
+    for (const configurationId of ['AuthrimIdentityCredential', 'AuthrimAdminCredential']) {
+      h.validateToken.mockResolvedValue({
+        valid: true,
+        userId: 'user-1',
+        tenantId: 'tenant-1',
+        credentialConfigurationId: configurationId,
+      });
+      for (const claims of [undefined, 'pending']) {
+        h.findDeferred.mockResolvedValue(
+          deferred({
+            credential_configuration_id: configurationId,
+            ...(claims ? { claims } : {}),
+          })
+        );
+        h.parseClaims.mockReturnValue({});
+        // The administrator row is not an end-user configuration (400); the identity row is
+        // refused by the HAIP-only rule before "not ready" (401). Never a 202 or a credential.
+        expect((await call()).status).toBe(
+          configurationId === 'AuthrimAdminCredential' ? 400 : 401
+        );
+      }
+    }
+    expect(h.createSdjwt).not.toHaveBeenCalled();
+  });
+
   it('refuses before "not ready" while the tenant has the flow off, and answers 503 when unreadable', async () => {
     h.findDeferred.mockResolvedValue(deferred({ claims: 'pending' }));
     h.parseClaims.mockReturnValue({});
