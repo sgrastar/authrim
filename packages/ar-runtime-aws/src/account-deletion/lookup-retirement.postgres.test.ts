@@ -235,7 +235,7 @@ function d1(client: Client): D1Database & D1DatabaseSession {
     await seedDisabledRouteWithReservation();
     await deletion.query('BEGIN');
     try {
-      await retireAccountIndex(d1(deletion), removal, email, 100).run();
+      await retireAccountIndex(d1(deletion), removal, email, 100, 100).run();
       const revival = reviveRemovedIdentifierStatement(d1(writer), addition('op-2'), email, 110)
         .run()
         .then(
@@ -269,7 +269,7 @@ function d1(client: Client): D1Database & D1DatabaseSession {
         110
       ).run();
       expect(revived.meta.changes).toBe(1);
-      const retirement = retireAccountIndex(d1(deletion), removal, email, 120)
+      const retirement = retireAccountIndex(d1(deletion), removal, email, 120, 120)
         .run()
         .then(
           (value) => ({ value }),
@@ -294,7 +294,7 @@ function d1(client: Client): D1Database & D1DatabaseSession {
   it('a reserve racing an uncommitted T1 wins only the claim; the revival then changes nothing', async () => {
     await deletion.query('BEGIN');
     try {
-      await retireAccountIndex(d1(deletion), removal, email, 100).run();
+      await retireAccountIndex(d1(deletion), removal, email, 100, 100).run();
       // The retired row is not visible to the reserve yet (READ COMMITTED): it wins the claim.
       const reservations = new InitialAccountIdentifierReservationService({
         lookupForBucket: async () => d1(writer),
@@ -326,7 +326,7 @@ function d1(client: Client): D1Database & D1DatabaseSession {
   });
 
   it('after T1 committed, a reserve is refused for the deleted account and open to another', async () => {
-    await retireAccountIndex(d1(deletion), removal, email, 100).run();
+    await retireAccountIndex(d1(deletion), removal, email, 100, 100).run();
     await writer.query(
       `INSERT INTO lookup_identifier_claims (
          claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,

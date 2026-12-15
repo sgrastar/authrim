@@ -27,6 +27,23 @@ function adapter(db: DatabaseSync): DatabaseAdapter {
     async queryOne<T>(sql: string, params: unknown[] = []) {
       return (db.prepare(sql).get(...(params as SQLInputValue[])) ?? null) as T | null;
     },
+    // All the statements or none, as a D1 batch.
+    async batch(statements: Array<{ sql: string; params?: unknown[] }>) {
+      db.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => ({
+          success: true,
+          rowsAffected: Number(
+            db.prepare(statement.sql).run(...((statement.params ?? []) as SQLInputValue[])).changes
+          ),
+        }));
+        db.exec('COMMIT');
+        return results;
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    },
   } as DatabaseAdapter;
 }
 
