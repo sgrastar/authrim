@@ -623,9 +623,21 @@ async function runIndependentCheck(repoRoot, id) {
       'private async admitSession(sessionId: string, session: Session): Promise<boolean>',
       'SessionStore must check a session before using it.'
     );
-    requireText(
+    // The revocation check runs inside the account lifecycle verdict, which also reads Core: a
+    // session the authentication state denies is dropped, one only Core denies is refused.
+    requirePattern(
       admit,
-      'await this.isRevokedByUserEpoch(session)',
+      /const verdict = await this\.lifecycleVerdict\(session\);[\s\S]*verdict === 'deny_auth'[\s\S]*this\.dropRevokedSession\(session\)[\s\S]*return verdict === 'allow';/,
+      "Session lookup must enforce the user's revocation of all sessions."
+    );
+    const verdict = functionBody(
+      sessionStore,
+      "private async lifecycleVerdict(session: Session): Promise<'allow' | 'deny_auth' | 'deny_core'>",
+      'SessionStore must decide a session by the account lifecycle.'
+    );
+    requireText(
+      verdict,
+      'authDenies: () => this.isRevokedByUserEpoch(session)',
       "Session lookup must enforce the user's revocation of all sessions."
     );
     requireText(
