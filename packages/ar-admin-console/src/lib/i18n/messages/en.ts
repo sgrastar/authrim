@@ -999,6 +999,7 @@ export const en = {
 	'keyring.refusals.idle':
 		'Nothing is being recorded. Start recording, then try adding with the wallet again.',
 	'keyring.refusals.capturing': 'Recording until',
+	'keyring.refusals.stale': 'The state of the recording could not be checked. Refresh to see it.',
 	'keyring.refusals.start': 'Start recording (10 minutes)',
 	'keyring.refusals.restart': 'Start over',
 	'keyring.refusals.refresh': 'Refresh',

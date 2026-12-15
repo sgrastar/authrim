@@ -92,6 +92,12 @@ describe('wallet refusal log', () => {
         await attempt({ redirectUri: 'wallet://app/authorized?code=1' })
       );
       expect(custom.redirectUri).toBe('wallet://app/authorized');
+      // Whole: an allowlist entry made from a shortened URI would not match the wallet.
+      const long = `https://wallet.example.com/${'a'.repeat(400)}`;
+      expect(
+        (await describeRefusedWalletAttempt(await attempt({ redirectUri: `${long}?x=1` })))
+          .redirectUri
+      ).toBe(long);
       // As the wallet wrote it: a URI without an authority is not given one.
       for (const [sent, kept] of [
         ['wallet:/callback?x=1', 'wallet:/callback'],
@@ -136,7 +142,7 @@ describe('wallet refusal log', () => {
         })
       );
       expect(described.attestation?.x5cCount).toBe(6);
-      expect(described.attestation?.certificates).toHaveLength(3);
+      expect(described.attestation?.certificates).toHaveLength(4);
       const huge = await describeRefusedWalletAttempt(
         await attempt({ attestation: 'a'.repeat(17 * 1024) })
       );
@@ -223,6 +229,26 @@ describe('wallet refusal log', () => {
       expect(
         await recordRefusedWalletAttempt(fresh.env, 't1', { ...(await attempt()), now: end })
       ).toBe(false);
+    });
+
+    it('keeps attempts apart that differ in the subject or the redirect only', async () => {
+      const { env } = fakeEnv();
+      await startWalletRefusalCapture(env, 't1', NOW_MS);
+      const long = `https://wallet.example.com/${'a'.repeat(400)}`;
+      const first = await attempt({ redirectUri: `${long}/one` });
+      expect(await recordRefusedWalletAttempt(env, 't1', { ...first, now: NOW_MS + 1 })).toBe(true);
+      // Same wallet again: nothing new.
+      expect(await recordRefusedWalletAttempt(env, 't1', { ...first, now: NOW_MS + 2 })).toBe(
+        false
+      );
+      // The redirect differs after the 256th character only.
+      expect(
+        await recordRefusedWalletAttempt(env, 't1', {
+          ...(await attempt({ redirectUri: `${long}/two` })),
+          now: NOW_MS + 3,
+        })
+      ).toBe(true);
+      expect((await loadWalletRefusalLog(env, 't1')).items).toHaveLength(2);
     });
 
     it('keeps only refusals that are about the allowlist', async () => {

@@ -157,6 +157,7 @@ describe('PAR wallet attestation', () => {
       redirectUri: walletBody('authrim_admin_credential').redirect_uri,
       userAgent: 'Wallet/1',
       attestation: walletHeaders['oauth-client-attestation'],
+      now: expect.any(Number),
     });
 
     // An allowlist that cannot be read says nothing about the wallet.
@@ -184,6 +185,21 @@ describe('PAR wallet attestation', () => {
       error_description: 'Client authentication failed',
     });
     expect(waitUntil).toHaveBeenCalledWith(never);
+  });
+
+  it('dates a refusal by when the request came in, not by when it was refused', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+    try {
+      // The allowlist takes a while to read; an administrator may open a window meanwhile.
+      mocks.authenticateWalletClient.mockImplementation(async () => {
+        clock.mockReturnValue(9_000);
+        return { ok: false, error: 'wallet_not_allowed' };
+      });
+      await push(walletBody('authrim_admin_credential'));
+      expect(mocks.recordRefusedWalletAttempt.mock.calls.at(-1)?.[2]).toMatchObject({ now: 1_000 });
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('lets a wallet ask for the credential scope only', async () => {

@@ -29,7 +29,9 @@ export const WALLET_REFUSAL_MAX_ITEMS = 5;
 /** The record outlives its capture window by this long, then the store drops it. */
 const RECORD_TTL_SECONDS = 24 * 3600;
 const MAX_JWT_LENGTH = 16 * 1024;
-const MAX_CERTIFICATES = 4;
+// As many as the verifier reads (wallet-attestation.ts), so the root of a full chain is kept.
+const MAX_CERTIFICATES = 5;
+const MAX_URI = 2048;
 const MAX_CERTIFICATE_BYTES = 4096;
 const MAX_TEXT = 256;
 
@@ -100,25 +102,28 @@ export function walletRefusalItemsKey(tenantId: string, captureId: string): stri
 }
 
 /** Printable text of bounded length, or nothing. */
-function text(value: unknown): string | undefined {
+function text(value: unknown, limit: number = MAX_TEXT): string | undefined {
   if (typeof value !== 'string') return undefined;
   // Control characters, and the characters that reorder or break text on screen: what the
   // administrator reads must be what is stored.
   const clean = value
     // eslint-disable-next-line no-control-regex
     .replace(/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/gu, '')
-    .slice(0, MAX_TEXT);
+    .slice(0, limit);
   return clean.length > 0 ? clean : undefined;
 }
 
 function redirectWithoutQuery(value: string | undefined): string | undefined {
-  if (!value || value.length > 2048) return undefined;
+  if (!value || value.length > MAX_URI) return undefined;
   try {
     const url = new URL(value);
     // Custom schemes included: which scheme the wallet uses is what the administrator needs.
-    if (url.username || url.password) return text(`${url.protocol}//${url.host}${url.pathname}`);
+    // Whole, or the allowlist entry made from it would not match what the wallet sends.
+    if (url.username || url.password) {
+      return text(`${url.protocol}//${url.host}${url.pathname}`, MAX_URI);
+    }
     // As the wallet wrote it (`wallet:/cb` is not `wallet:///cb`), without query and fragment.
-    return text(value.split(/[?#]/u, 1)[0]);
+    return text(value.split(/[?#]/u, 1)[0], MAX_URI);
   } catch {
     return undefined;
   }
@@ -315,6 +320,7 @@ function sameAttempt(a: RefusedWalletAttempt, b: RefusedWalletAttempt): boolean 
     a.redirectUri === b.redirectUri &&
     a.attestation?.iss === b.attestation?.iss &&
     a.attestation?.sub === b.attestation?.sub &&
+    a.attestation?.x5cCount === b.attestation?.x5cCount &&
     chain(a) === chain(b)
   );
 }

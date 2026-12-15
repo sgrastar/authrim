@@ -42,6 +42,12 @@
 	// never depends on that clock, which may be wrong.
 	const END_GRACE_MS = 60_000;
 	let tick = $state(0);
+	// Reading was given up without an answer that the window ended: what is shown may be old.
+	let stale = $state(false);
+	function act(action: () => Promise<void>) {
+		stale = false;
+		void action();
+	}
 	$effect(() => {
 		void tick;
 		if (!open || !record.available || !record.log.capturing) return;
@@ -49,6 +55,7 @@
 		const timer = setTimeout(async () => {
 			if (document.visibilityState !== 'hidden') await record.poll();
 			if (Date.now() < until + END_GRACE_MS) tick += 1;
+			else if (record.log.capturing) stale = true;
 		}, REFRESH_INTERVAL_MS);
 		return () => clearTimeout(timer);
 	});
@@ -77,7 +84,9 @@
 			{#if record.failed}
 				<Callout tone="danger" live>{t('keyring.refusals.failed')}</Callout>
 			{/if}
-			{#if record.log.capturing}
+			{#if stale && record.log.capturing}
+				<p class="refusals__note" role="status">{t('keyring.refusals.stale')}</p>
+			{:else if record.log.capturing}
 				<p class="refusals__note" role="status">
 					{t('keyring.refusals.capturing')}
 					<DateTime value={record.log.captureUntil} style="time" />
@@ -89,16 +98,20 @@
 			{/if}
 			<div class="refusals__actions">
 				{#if record.log.canManage}
-					<Button size="sm" loading={record.working} onclick={() => record.startCapture()}>
+					<Button
+						size="sm"
+						loading={record.working}
+						onclick={() => act(() => record.startCapture())}
+					>
 						{record.log.capturing ? t('keyring.refusals.restart') : t('keyring.refusals.start')}
 					</Button>
 				{/if}
-				<Button size="sm" variant="ghost" onclick={() => record.refresh()}>
+				<Button size="sm" variant="ghost" onclick={() => act(() => record.refresh())}>
 					{t('keyring.refusals.refresh')}
 				</Button>
 				<!-- Also while nothing has been recorded yet: a window opened by mistake can be closed. -->
 				{#if record.log.canManage && (record.log.capturing || record.log.items.length > 0)}
-					<Button size="sm" variant="ghost" onclick={() => record.clear()}>
+					<Button size="sm" variant="ghost" onclick={() => act(() => record.clear())}>
 						{t('keyring.refusals.clear')}
 					</Button>
 				{/if}

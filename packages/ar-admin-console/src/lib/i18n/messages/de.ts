@@ -1026,6 +1026,8 @@ export const de = {
 	'keyring.refusals.idle':
 		'Es wird nichts aufgezeichnet. Starten Sie die Aufzeichnung und versuchen Sie das Hinzufügen mit der Wallet erneut.',
 	'keyring.refusals.capturing': 'Aufzeichnung läuft bis',
+	'keyring.refusals.stale':
+		'Der Status der Aufzeichnung konnte nicht geprüft werden. Aktualisieren Sie, um ihn zu sehen.',
 	'keyring.refusals.start': 'Aufzeichnung starten (10 Minuten)',
 	'keyring.refusals.restart': 'Neu beginnen',
 	'keyring.refusals.refresh': 'Aktualisieren',

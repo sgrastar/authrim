@@ -1003,6 +1003,7 @@ export const ja = {
 	'keyring.refusals.idle':
 		'記録は止まっています。記録を始めてから、ウォレットでもう一度追加を試してください。',
 	'keyring.refusals.capturing': '記録中です。終了時刻:',
+	'keyring.refusals.stale': '記録の状態を確認できませんでした。「更新」を押して確かめてください。',
 	'keyring.refusals.start': '記録を開始（10分間）',
 	'keyring.refusals.restart': '記録をやり直す',
 	'keyring.refusals.refresh': '更新',

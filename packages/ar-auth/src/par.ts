@@ -372,6 +372,8 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     let walletAuthenticated = false;
     let clientData: Awaited<ReturnType<typeof getClientCached>>;
     if (hasWalletAttestationHeaders(requestHeaders)) {
+      // Before the allowlist is read: a capture window opened meanwhile does not take this request.
+      const walletRequestAt = Date.now();
       const wallet = await authenticateWalletClient({
         env: c.env,
         tenantId: getTenantIdFromContext(c),
@@ -391,6 +393,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
             redirectUri: params.redirect_uri,
             userAgent: c.req.header('User-Agent'),
             attestation: c.req.header(CLIENT_ATTESTATION_HEADER),
+            now: walletRequestAt,
           });
           let deferred = false;
           try {

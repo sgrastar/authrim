@@ -985,6 +985,7 @@ export const ar = {
 	'keyring.refusals.idle':
 		'لا يجري تسجيل أي شيء. ابدأ التسجيل ثم حاول الإضافة من المحفظة مرة أخرى.',
 	'keyring.refusals.capturing': 'التسجيل جارٍ حتى',
+	'keyring.refusals.stale': 'تعذّر التحقق من حالة التسجيل. حدِّث لعرضها.',
 	'keyring.refusals.start': 'بدء التسجيل (10 دقائق)',
 	'keyring.refusals.restart': 'البدء من جديد',
 	'keyring.refusals.refresh': 'تحديث',

@@ -34886,7 +34886,6 @@ paths:
         recorded. The store is eventually consistent: a refusal within about a minute of opening
         or closing the window may be missed, and the limit is approximate.
       security:
-        - adminBearer: []
         - adminSessionCookie: []
       responses:
         '200':
@@ -34909,7 +34908,6 @@ paths:
       description: >-
         Requires admin:settings:write. Audited as wallet_allowlist.refusal_log_cleared.
       security:
-        - adminBearer: []
         - adminSessionCookie: []
       responses:
         '200':
@@ -34935,7 +34933,6 @@ paths:
         forgotten. Nothing is recorded outside a window. Audited as
         wallet_allowlist.refusal_capture_started.
       security:
-        - adminBearer: []
         - adminSessionCookie: []
       responses:
         '200':
