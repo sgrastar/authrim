@@ -146,13 +146,14 @@ describe('downloadTarball extraction (tar)', () => {
      */
     async function advanceUntilSettled(isSettled: () => boolean, maxMs: number) {
       const realDeadline = performance.now() + 10_000;
-      for (
-        let elapsed = 0;
-        !isSettled() && (elapsed < maxMs * 4 || performance.now() < realDeadline);
-        elapsed += 1000
-      ) {
+      while (!isSettled() && performance.now() < realDeadline) {
         await vi.advanceTimersByTimeAsync(1000);
         await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      if (!isSettled()) {
+        throw new Error(
+          `download did not settle within 10 s of real time (fake budget ${maxMs} ms)`
+        );
       }
     }
 
