@@ -507,8 +507,12 @@ async function assertRowsRestored(
         row.lifecycle_operation_id !== original.lifecycleOperationId ||
         (row.revoked_after_ms === null ? null : String(row.revoked_after_ms)) !==
           (original.revokedAfterMs === null ? null : String(original.revokedAfterMs)) ||
-        (row.last_login_at_ms === null ? null : String(row.last_login_at_ms)) !==
-          (original.lastLoginAtMs === null ? null : String(original.lastLoginAtMs))
+        !lastLoginCompatible(
+          row.last_login_at_ms,
+          original.lastLoginAtMs,
+          original.revokedAfterMs,
+          mode
+        )
       )
         invalid();
     }
@@ -605,6 +609,36 @@ async function assertRowsRestored(
       if (page.rows.length < BATCH_ROWS) break;
     }
   }
+}
+
+/**
+ * The last sign-in time restored, as the readback accepts it. Staging: exactly as imported. Live:
+ * a session created after activation records its sign-in (atomically with the session, for the
+ * revocation epoch), so it may only move forward from the imported value, never back or away, and
+ * no further than a session creation can write: the clock (with a margin for skew between this
+ * process and the database) or one past the revocation epoch. A value beyond that would later be
+ * folded into the revocation epoch and lock the account out.
+ */
+const LAST_LOGIN_CLOCK_MARGIN_MS = 5 * 60_000;
+
+export function lastLoginCompatible(
+  stored: string | number | null,
+  imported: number | null,
+  revokedAfterMs: number | null,
+  mode: 'staging' | 'live',
+  nowMs: number = Date.now()
+): boolean {
+  if (stored === null) return imported === null;
+  const value = Number(stored);
+  if (!Number.isSafeInteger(value)) return false;
+  if (mode === 'staging') return imported !== null && value === imported;
+  const ceiling = Math.max(
+    nowMs + LAST_LOGIN_CLOCK_MARGIN_MS,
+    imported ?? 0,
+    revokedAfterMs === null ? 0 : revokedAfterMs + 1
+  );
+  if (value > ceiling) return false;
+  return imported === null ? value > 0 : value >= imported;
 }
 
 export interface AwsStateReadbackInput {

@@ -144,9 +144,9 @@ describe('canonical lifecycle guard', () => {
     ).resolves.toBe(true);
     const metadata = JSON.parse(
       (
-        database.prepare('SELECT metadata_json FROM identity_accounts WHERE id = ?').get(
-          'account:live'
-        ) as { metadata_json: string }
+        database
+          .prepare('SELECT metadata_json FROM identity_accounts WHERE id = ?')
+          .get('account:live') as { metadata_json: string }
       ).metadata_json
     ) as Record<string, number>;
     expect(metadata.lifecycle_version_ms).toBe(ahead + 1);
@@ -157,9 +157,9 @@ describe('canonical lifecycle guard', () => {
     await repository.updateAccountRuntimeFields('account:live', { lifecycleState: 'active' });
     const again = JSON.parse(
       (
-        database.prepare('SELECT metadata_json FROM identity_accounts WHERE id = ?').get(
-          'account:live'
-        ) as { metadata_json: string }
+        database
+          .prepare('SELECT metadata_json FROM identity_accounts WHERE id = ?')
+          .get('account:live') as { metadata_json: string }
       ).metadata_json
     ) as Record<string, number>;
     expect(again.lifecycle_requested_at_ms).toBeGreaterThanOrEqual(before);

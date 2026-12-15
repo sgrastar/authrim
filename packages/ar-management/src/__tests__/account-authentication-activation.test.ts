@@ -58,7 +58,21 @@ describe('activatePublishedAccountAuthenticationState', () => {
   beforeEach(() => {
     mocks.row = null;
     mocks.queries = [];
-    mocks.adopt.mockReset().mockResolvedValue({ state: {}, endedSessionIds: [] });
+    // A follower that adopts what it is given (the service verifies the state it returns).
+    mocks.adopt
+      .mockReset()
+      .mockImplementation(
+        async (input: { lifecycle: string; versionMs: number; operationId: string | null }) => ({
+          state: {
+            lifecycle: input.lifecycle,
+            lifecycleVersionMs: input.versionMs,
+            lifecycleOperationId: input.operationId,
+            revokedAfterMs: input.versionMs,
+            lastLoginAtMs: null,
+          },
+          endedSessionIds: [],
+        })
+      );
   });
 
   it('settles the authentication state from the published Core account (Core decides)', async () => {

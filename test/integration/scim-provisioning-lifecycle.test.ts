@@ -1,6 +1,14 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import { describeScimTestHarness } from '../../packages/ar-management/src/__tests__/scim-test-harness';
+
+// The harness has no Admin database: the lifecycle audit (required on every lifecycle change, so
+// SCIM `active` changes are refused without it) is kept in memory, as the package's SCIM tests do.
+vi.mock('../../packages/ar-management/src/account-lifecycle-audit', async () =>
+  (
+    await import('../../packages/ar-management/src/__tests__/helpers/test-lifecycle-audit')
+  ).lifecycleAuditModuleMock()
+);
 
 const USER_SCHEMA = 'urn:ietf:params:scim:schemas:core:2.0:User';
 const PATCH_SCHEMA = 'urn:ietf:params:scim:api:messages:2.0:PatchOp';

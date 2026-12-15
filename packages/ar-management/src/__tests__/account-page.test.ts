@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Context } from 'hono';
 import type { Env } from '@authrim/ar-lib-core';
 
 const {
@@ -408,7 +409,9 @@ describe('Account Page API', () => {
     );
 
     const response = await getAccountProfileHandler(
-      createMockContext('authrim_session=g1%3Aapac%3A3%3Asession_123')
+      createMockContext('authrim_session=g1%3Aapac%3A3%3Asession_123') as Context<{
+        Bindings: Env;
+      }>
     );
 
     expect(response.status).toBe(503);

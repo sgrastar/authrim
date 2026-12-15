@@ -75,10 +75,10 @@ function numberLiterals(text: string): string[] {
       continue;
     }
     if (char === '-' || (char >= '0' && char <= '9')) {
-      const match = /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?/u.exec(text.slice(index));
-      if (match) {
-        literals.push(match[0]);
-        index += match[0].length;
+      const end = scanNumberLiteral(text, index);
+      if (end > index) {
+        literals.push(text.slice(index, end));
+        index = end;
         continue;
       }
     }
@@ -98,19 +98,64 @@ export function isRepresentableJsonNumber(literal: string): boolean {
   return Number(canonical) === Number(literal) && passesNumberLiteralCheck(canonical);
 }
 
+/** Longer than this, a number literal is refused outright (no double needs it). */
+const MAX_NUMBER_LITERAL_LENGTH = 400;
+
+const isDigit = (char: string | undefined) => char !== undefined && char >= '0' && char <= '9';
+
+/**
+ * The end of the JSON number literal starting at `start` (`start` itself when there is none), in
+ * one pass with no backtracking: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+ */
+function scanNumberLiteral(text: string, start: number): number {
+  let index = start;
+  if (text[index] === '-') index += 1;
+  if (text[index] === '0') index += 1;
+  else if (isDigit(text[index])) while (isDigit(text[index])) index += 1;
+  else return start;
+  if (text[index] === '.' && isDigit(text[index + 1])) {
+    index += 1;
+    while (isDigit(text[index])) index += 1;
+  }
+  if (text[index] === 'e' || text[index] === 'E') {
+    let exponent = index + 1;
+    if (text[exponent] === '+' || text[exponent] === '-') exponent += 1;
+    if (isDigit(text[exponent])) {
+      while (isDigit(text[exponent])) exponent += 1;
+      index = exponent;
+    }
+  }
+  return index;
+}
+
 function passesNumberLiteralCheck(literal: string): boolean {
+  if (literal.length === 0 || literal.length > MAX_NUMBER_LITERAL_LENGTH) return false;
+  if (scanNumberLiteral(literal, 0) !== literal.length) return false;
   const value = Number(literal);
   if (!Number.isFinite(value)) return false;
-  if (/^-?\d+$/u.test(literal)) return Number.isSafeInteger(value);
-  const mantissa = literal
-    .replace(/^-/u, '')
-    .replace(/[eE].*$/u, '')
-    .replace('.', '');
-  const significant = mantissa.replace(/^0+/u, '').replace(/0+$/u, '');
-  if (significant.length > SAFE_SIGNIFICANT_DIGITS) return false;
+  // The mantissa's digits (integer and fraction, before any exponent), in one pass.
+  let index = literal[0] === '-' ? 1 : 0;
+  let digits = '';
+  let integerOnly = true;
+  for (; index < literal.length; index += 1) {
+    const char = literal[index];
+    if (char === 'e' || char === 'E') {
+      integerOnly = false;
+      break;
+    }
+    if (char === '.') integerOnly = false;
+    else digits += char;
+  }
+  if (integerOnly) return Number.isSafeInteger(value);
+  let first = 0;
+  while (first < digits.length && digits[first] === '0') first += 1;
+  let last = digits.length;
+  while (last > first && digits[last - 1] === '0') last -= 1;
+  const significant = last - first;
+  if (significant > SAFE_SIGNIFICANT_DIGITS) return false;
   // A non-zero literal that underflows to 0, or into the subnormal range (fewer bits than 15
   // digits need), comes back as another number.
-  if (value === 0) return significant.length === 0;
+  if (value === 0) return significant === 0;
   return Math.abs(value) >= MIN_NORMAL_DOUBLE;
 }
 

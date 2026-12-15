@@ -68,6 +68,17 @@ describe('account metadata parsing', () => {
     expect(isRepresentableJsonNumber('9007199254740993')).toBe(false);
   });
 
+  it('refuses adversarial literals quickly, without backtracking', () => {
+    const started = Date.now();
+    expect(isRepresentableJsonNumber('1E' + 'e'.repeat(100_000))).toBe(false);
+    expect(isRepresentableJsonNumber('0'.repeat(100_000))).toBe(false);
+    expect(isRepresentableJsonNumber('1.' + '0'.repeat(100_000))).toBe(false);
+    expect(() => parseAccountMetadata(`{"n":1${'0'.repeat(100_000)}}`)).toThrow(
+      'account_metadata_unrepresentable'
+    );
+    expect(Date.now() - started).toBeLessThan(500);
+  });
+
   it('judges a number by value, closed under the round trip', () => {
     // 1e20 is written back as 100000000000000000000 (an unsafe integer): refused up front.
     expect(isRepresentableJsonNumber('1e20')).toBe(false);
