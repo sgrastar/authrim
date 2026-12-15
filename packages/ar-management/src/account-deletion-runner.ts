@@ -159,6 +159,14 @@ async function acceptancePrecondition(
 ): Promise<Refusal | null> {
   if (holdsAccountDeletion(snapshot, rows.deletionId) || (await hasLegacyRemovalRows(core, rows)))
     return 'adopt';
+  // A restored legacy deletion: `deleted` (or `deleting`) under another operation id, its legacy
+  // routing rows lost in the restore, and the accept row the restore's reassert rebuilt (validated
+  // as this deletion's). The reassert defers mark_ready, so the ordinary run must adopt it.
+  if (
+    (snapshot.lifecycleState === 'deleting' || snapshot.lifecycleState === 'deleted') &&
+    (await readAcceptRow(core, rows)) !== null
+  )
+    return 'adopt';
   if (!request) return 'not_deletable';
   if (request.newRequest) {
     const recorded = recordedRequestTimeFor(snapshot.metadata, { newRequest: true });

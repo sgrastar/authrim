@@ -103,6 +103,7 @@ import {
 import { deleteAccount, deleteAccountAuthorizationRows } from './account-deletion';
 import {
   accountDeletionAcceptedBody,
+  afterAccountDeletionTaken,
   accountDeletionRefusalResponse,
 } from './account-deletion-http';
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
@@ -2371,24 +2372,37 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
       });
       const refused = accountDeletionRefusalResponse(c, result);
       if (refused) return refused;
-      await invalidateUserCache(c.env, tenantId, userId);
-      await recordAdminOperationAudit(c, {
-        action: 'user.deleted',
-        resourceType: 'user',
-        resourceId: userId,
-        metadata: {
-          registration_state: projection?.registration_state,
-          deletion_id: result.deletionId,
-          deletion_status: result.outcome,
-        },
-        endUser: { userId: userId },
-      });
+      // Taken: from here on nothing turns the answer into a 500 (afterAccountDeletionTaken). The
+      // authoritative record is the `user.deleted` lifecycle audit co-committed with the
+      // acceptance; this operation audit and the cache invalidation are best effort (a failure
+      // of either cannot undo the deletion, so it is logged instead of answered as a 500).
+      await afterAccountDeletionTaken(c, 'delete_user_cache', () =>
+        invalidateUserCache(c.env, tenantId, userId)
+      );
+      await afterAccountDeletionTaken(c, 'delete_admin_audit', () =>
+        recordAdminOperationAudit(c, {
+          action: 'user.deleted',
+          resourceType: 'user',
+          resourceId: userId,
+          metadata: {
+            registration_state: projection?.registration_state,
+            deletion_id: result.deletionId,
+            deletion_status: result.outcome,
+          },
+          endUser: { userId: userId },
+        })
+      );
       if (result.outcome === 'accepted') return c.json(accountDeletionAcceptedBody(result), 202);
       return c.json({
         success: true,
         message: 'User deleted successfully',
       });
     }
+    // A tenant without routed accounts (spec §9): the legacy delete on its default databases. NOT
+    // the shared deletion contract: no permanent identifier ban and no identifier-value erasure
+    // run here, and there is no stored plan or recovery. Those need the account directory and the
+    // identifier stores of a routed tenant, which a single-database tenant does not have; do not
+    // read this branch as equivalent to the routed one.
     const authCtx = createAuthContextFromHono(c, tenantId);
     const projectionRepository = createCanonicalRuntimeUserProjectionRepository(
       c,

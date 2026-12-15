@@ -279,7 +279,10 @@ const RETIRED_EITHER_SIDE =
  * The identifier copy's own merge (spec §4 T). The columns are listed explicitly, not derived
  * from the column list, so a new column cannot slip into the merge unreviewed. A retirement on
  * either side wins: `retired_at` is kept once set, a retired row stays disabled, and a source row
- * retired after the target's copy is merged even when the target row is newer.
+ * retired after the target's copy, or earlier than the target's retirement, is merged even when
+ * the target row is newer. Of two retirement (and disable) times the earlier is kept, as the
+ * removal's own write does (retireAccountIndex), so mirrors that a partial write left apart
+ * converge on one value.
  */
 const IDENTIFIER_MERGE_SQL = `DO UPDATE SET
          route_schema_version = excluded.route_schema_version,
@@ -290,17 +293,25 @@ const IDENTIFIER_MERGE_SQL = `DO UPDATE SET
          tenant_lifecycle_state = excluded.tenant_lifecycle_state,
          created_at = excluded.created_at,
          updated_at = excluded.updated_at,
-         retired_at = COALESCE(lookup_identifiers.retired_at, excluded.retired_at),
+         retired_at = CASE WHEN lookup_identifiers.retired_at IS NULL
+                                 OR lookup_identifiers.retired_at > excluded.retired_at
+                           THEN COALESCE(excluded.retired_at, lookup_identifiers.retired_at)
+                           ELSE lookup_identifiers.retired_at END,
          lifecycle_state = CASE WHEN ${RETIRED_EITHER_SIDE}
                                 THEN 'disabled' ELSE excluded.lifecycle_state END,
          runtime_route_status = CASE WHEN ${RETIRED_EITHER_SIDE}
                                      THEN 'disabled' ELSE excluded.runtime_route_status END,
          disabled_at = CASE WHEN ${RETIRED_EITHER_SIDE}
-                            THEN COALESCE(lookup_identifiers.disabled_at, excluded.disabled_at,
-                                          excluded.updated_at)
+                            THEN CASE WHEN lookup_identifiers.disabled_at IS NULL
+                                      THEN COALESCE(excluded.disabled_at, excluded.updated_at)
+                                      WHEN excluded.disabled_at < lookup_identifiers.disabled_at
+                                      THEN excluded.disabled_at
+                                      ELSE lookup_identifiers.disabled_at END
                             ELSE excluded.disabled_at END
        WHERE lookup_identifiers.updated_at < excluded.updated_at
-          OR (excluded.retired_at IS NOT NULL AND lookup_identifiers.retired_at IS NULL)`;
+          OR (excluded.retired_at IS NOT NULL
+              AND (lookup_identifiers.retired_at IS NULL
+                   OR excluded.retired_at < lookup_identifiers.retired_at))`;
 
 /** The identifier columns the merge above writes; a test keeps it equal to the column list. */
 export const LOOKUP_IDENTIFIER_MERGED_COLUMNS = [

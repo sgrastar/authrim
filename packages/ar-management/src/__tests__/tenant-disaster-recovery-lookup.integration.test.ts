@@ -210,7 +210,8 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
     );
     CREATE TABLE core_event_outbox (
       id TEXT PRIMARY KEY, tenant_id TEXT, outbox_kind TEXT, subject_id TEXT,
-      event_type TEXT, route_generation INTEGER, payload_json TEXT, status TEXT
+      event_type TEXT, route_generation INTEGER, payload_json TEXT, status TEXT,
+      created_at INTEGER NOT NULL
     );
     CREATE TABLE passkeys (
       id TEXT PRIMARY KEY, tenant_id TEXT, user_id TEXT, rp_id TEXT,
@@ -237,7 +238,7 @@ async function seedSources(users: DatabaseSync, pii: DatabaseSync): Promise<void
     .run('account:user-a', 'tenant-a');
   users
     .prepare(
-      `INSERT INTO core_event_outbox VALUES (?, ?, 'account_routing', ?, 'account_created', 1, ?, 'succeeded')`
+      `INSERT INTO core_event_outbox VALUES (?, ?, 'account_routing', ?, 'account_created', 1, ?, 'succeeded', 33)`
     )
     .run('outbox-a', 'tenant-a', 'account:user-a', JSON.stringify(publication));
   users
@@ -503,7 +504,7 @@ describe('tenant disaster recovery Lookup reprojection', () => {
         `INSERT INTO identity_accounts VALUES (?, 'tenant-a', ?, 'disabled', 1, ?)`
       );
       const insertOutbox = users.prepare(
-        `INSERT INTO core_event_outbox VALUES (?, 'tenant-a', 'account_routing', ?, ?, 1, ?, 'succeeded')`
+        `INSERT INTO core_event_outbox VALUES (?, 'tenant-a', 'account_routing', ?, ?, 1, ?, 'succeeded', 33)`
       );
       // Deleted, with its creation and its account-scope removal publication.
       insertAccount.run('account:user-d', 'deleted', 20);
@@ -595,6 +596,16 @@ describe('tenant disaster recovery Lookup reprojection', () => {
           retired: 1,
         },
       ]);
+      // Retired at the deletion's stored time (its removal row's created_at), as the removal's
+      // own write does, so every mirror and every retry write the same value.
+      expect(
+        lookup
+          .prepare(
+            `SELECT DISTINCT retired_at, disabled_at FROM lookup_identifiers
+              WHERE tenant_id = 'tenant-a' AND account_id = 'account:user-d'`
+          )
+          .all()
+      ).toEqual([{ retired_at: 33, disabled_at: 33 }]);
       expect(lookupRows('account:user-e')).toEqual([
         {
           index_kind: 'account_id',

@@ -20,6 +20,10 @@ const state = vi.hoisted(() => ({
   routes: null as null | Array<Record<string, unknown>>,
   deletionInputs: [] as Array<Record<string, unknown>>,
   adminAudits: [] as Array<Record<string, unknown>>,
+  /** The handler's admin operation audit write fails. */
+  auditFails: false,
+  /** The PII database the handler reads through is down. */
+  piiDown: false,
   enqueued: [] as Array<Record<string, unknown>>,
 }));
 const harness: {
@@ -74,6 +78,7 @@ vi.mock('../account-lifecycle-audit', async (importOriginal) => {
 vi.mock('../admin-operation-audit', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../admin-operation-audit')>()),
   recordAdminOperationAudit: async (_c: unknown, entry: Record<string, unknown>) => {
+    if (state.auditFails) throw new Error('admin_audit_unavailable');
     state.adminAudits.push(entry);
   },
 }));
@@ -152,8 +157,26 @@ function app() {
   return hono;
 }
 
+/** The PII adapter the handler reaches through its route: unavailable while `state.piiDown`. */
+function handlerPii() {
+  const down = () => {
+    throw new Error('pii_database_unavailable');
+  };
+  const adapter = fixture.pii.adapter;
+  return Object.assign(Object.create(adapter) as object, {
+    query: (...args: Parameters<typeof adapter.query>) =>
+      state.piiDown ? down() : adapter.query(...args),
+    queryOne: (...args: Parameters<typeof adapter.queryOne>) =>
+      state.piiDown ? down() : adapter.queryOne(...args),
+    execute: (...args: Parameters<typeof adapter.execute>) =>
+      state.piiDown ? down() : adapter.execute(...args),
+    batch: (...args: Parameters<typeof adapter.batch>) =>
+      state.piiDown ? down() : adapter.batch(...args),
+  });
+}
+
 function env(): Env {
-  return { TDB_CORE: fixture.core.adapter, TDB_PII: fixture.pii.adapter } as unknown as Env;
+  return { TDB_CORE: fixture.core.adapter, TDB_PII: handlerPii() } as unknown as Env;
 }
 
 const del = (userId = 'user-a') =>
@@ -190,6 +213,8 @@ beforeEach(async () => {
   state.routes = null;
   state.deletionInputs = [];
   state.adminAudits = [];
+  state.auditFails = false;
+  state.piiDown = false;
   state.enqueued = [];
   fixture = deletionFixture();
   harness.fixture = fixture;
@@ -417,6 +442,64 @@ describe('POST /api/admin/users/:id/anonymize (routed) over the deletion runner'
     expect(response.status).toBe(409);
     await expect(response.json()).resolves.toMatchObject({ error: 'account_not_deletable' });
     expect(account().lifecycle_state).toBe('suspended');
+  });
+});
+
+describe('work after the deletion was taken never answers 500 (it stays 200/202)', () => {
+  /** The run stops after acceptance (the identifier store fails): the deletion is accepted. */
+  const stopAfterAcceptance = (then?: () => void) => {
+    harness.portOverrides = {
+      eraseIdentifierValues: async () => {
+        then?.();
+        throw new Error('identifier_store_down');
+      },
+    };
+  };
+
+  it('anonymize: the PII database down after acceptance still answers 202', async () => {
+    stopAfterAcceptance(() => {
+      state.piiDown = true;
+    });
+    const response = await anonymize();
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toMatchObject({
+      status: 'accepted',
+      user_id_hash: await userIdHash('user-a'),
+    });
+    expect(account().lifecycle_state).toBe('deleting');
+    // The handler's audit still ran, with the dates of now + the retention.
+    expect(state.adminAudits).toEqual([
+      containing({ action: 'user.anonymized', metadata: containing({ tombstone_id: null }) }),
+    ]);
+  });
+
+  it('anonymize: a failed admin audit after a completed deletion still answers 200', async () => {
+    harness.directoryCompletes = true;
+    state.auditFails = true;
+    const response = await anonymize();
+    expect(response.status).toBe(200);
+    expect(account().lifecycle_state).toBe('deleted');
+  });
+
+  it('delete: a failed admin audit after acceptance still answers 202', async () => {
+    state.auditFails = true;
+    const response = await del();
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toMatchObject({ status: 'accepted' });
+    // Finalized; the Lookup removal is the directory worker's.
+    expect(account().lifecycle_state).toBe('deleted');
+  });
+
+  it('delete: a failure BEFORE acceptance still fails closed (500), nothing deleted', async () => {
+    harness.portOverrides = {
+      readKeys: async () => {
+        throw new Error('lookup_keys_unavailable');
+      },
+    };
+    const response = await del();
+    expect(response.status).toBe(500);
+    expect(account().lifecycle_state).toBe('active');
+    expect(state.adminAudits).toEqual([]);
   });
 });
 

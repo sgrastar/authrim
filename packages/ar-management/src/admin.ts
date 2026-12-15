@@ -115,6 +115,7 @@ import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { deleteAccount, deleteAccountAuthorizationRows } from './account-deletion';
 import {
   accountDeletionAcceptedBody,
+  afterAccountDeletionTaken,
   accountDeletionRefusalResponse,
 } from './account-deletion-http';
 import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
@@ -1111,14 +1112,19 @@ async function anonymizeRoutedAccount(
   });
   const refused = accountDeletionRefusalResponse(c, result);
   if (refused) return refused;
-  const tombstone = await pii.queryOne<{
-    record_id: string;
-    deleted_at: number | string | null;
-    retention_until: number | string | null;
-  }>(
-    `SELECT record_id, deleted_at, retention_until FROM pii_erasure_tombstones
-      WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?`,
-    [tenantId, userId]
+  // Taken: from here on nothing turns the answer into a 500 (afterAccountDeletionTaken). The
+  // tombstone may be unreadable (its store down after acceptance): the dates fall back to now +
+  // the retention.
+  const tombstone = await afterAccountDeletionTaken(c, 'anonymize_tombstone_read', () =>
+    pii.queryOne<{
+      record_id: string;
+      deleted_at: number | string | null;
+      retention_until: number | string | null;
+    }>(
+      `SELECT record_id, deleted_at, retention_until FROM pii_erasure_tombstones
+        WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?`,
+      [tenantId, userId]
+    )
   );
   const nowMs = Date.now();
   const deletedAtMs = tombstone?.deleted_at != null ? Number(tombstone.deleted_at) : nowMs;
@@ -1127,19 +1133,23 @@ async function anonymizeRoutedAccount(
       ? Number(tombstone.retention_until)
       : deletedAtMs + result.retentionDays * 24 * 60 * 60 * 1000;
   const tombstoneIdHash = tombstone ? await anonymizedRef(tenantId, tombstone.record_id) : null;
-  // Admin audit record only, by user_id_hash: no user is named any more.
-  await recordAdminOperationAudit(c, {
-    action: 'user.anonymized',
-    resourceType: 'user',
-    resourceId: userIdHash,
-    metadata: {
-      reason_code: reasonCode,
-      tombstone_id: tombstoneIdHash,
-      retention_until: new Date(retentionUntilMs).toISOString(),
-      deletion_id: result.deletionId,
-      deletion_status: result.outcome,
-    },
-  });
+  // Admin audit record only, by user_id_hash: no user is named any more. Best effort after
+  // acceptance: the authoritative record is the `user.anonymized` lifecycle audit co-committed
+  // with the acceptance.
+  await afterAccountDeletionTaken(c, 'anonymize_admin_audit', () =>
+    recordAdminOperationAudit(c, {
+      action: 'user.anonymized',
+      resourceType: 'user',
+      resourceId: userIdHash,
+      metadata: {
+        reason_code: reasonCode,
+        tombstone_id: tombstoneIdHash,
+        retention_until: new Date(retentionUntilMs).toISOString(),
+        deletion_id: result.deletionId,
+        deletion_status: result.outcome,
+      },
+    })
+  );
   getLogger(c).module('ADMIN-USER').info('User anonymized', {
     action: 'user_anonymize',
     userIdHash,
@@ -1222,7 +1232,11 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
       });
     }
     // A tenant without routed accounts (no Lookup directory, no deletion runner): its default
-    // databases, as the administrator's non-routed delete keeps them (spec §9).
+    // databases, as the administrator's non-routed delete keeps them (spec §9). NOT the shared
+    // deletion contract: no permanent identifier ban and no identifier-value erasure run here,
+    // and there is no stored plan or recovery. Those need the account directory and the
+    // identifier stores of a routed tenant, which a single-database tenant does not have; do not
+    // read this branch as equivalent to the routed one.
     const target: AnonymizationTarget = {
       core: createAuthContextFromHono(c, tenantId).coreAdapter,
       pii: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,

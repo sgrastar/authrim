@@ -4,6 +4,7 @@
  * its own code. SCIM maps the same result in scim.ts.
  */
 import type { Context } from 'hono';
+import { getLogger, type Env } from '@authrim/ar-lib-core';
 import type { AccountDeletionOutcome, AccountDeletionRunResult } from './account-deletion-runner';
 
 type Refusal = Exclude<AccountDeletionOutcome, 'completed' | 'accepted'>;
@@ -50,4 +51,31 @@ export function accountDeletionAcceptedBody(
   extra: Record<string, unknown> = {}
 ) {
   return { status: 'accepted', deletion_id: result.deletionId, ...extra };
+}
+
+/**
+ * A handler's own work after the deletion was taken (completed or accepted): its response-shaping
+ * reads and its admin operation audit. Best effort: the deletion is durable and finishes on its
+ * own, and the authoritative security record of it is the lifecycle audit (`user.deleted` /
+ * `user.anonymized`) that the lifecycle service co-committed with the acceptance in Core. So a
+ * failure here (a store down, an audit write lost) is logged and the answer stays 200/202, never
+ * 500; null stands for the result. Work BEFORE acceptance is not wrapped: it still fails closed.
+ */
+export async function afterAccountDeletionTaken<T>(
+  c: Context<{ Bindings: Env }>,
+  step: string,
+  work: () => Promise<T>
+): Promise<T | null> {
+  try {
+    return await work();
+  } catch (error) {
+    getLogger(c)
+      .module('ACCOUNT-DELETION')
+      .warn('Post-acceptance step failed; the deletion stands', {
+        action: 'account_deletion_after_acceptance',
+        step,
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+    return null;
+  }
 }

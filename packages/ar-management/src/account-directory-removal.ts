@@ -87,9 +87,17 @@ function publicationIdentity(value: AccountDirectoryRemovalPublication): string 
 /**
  * T1 (spec §4 T): an account-scope removal retires the index for good. The row is written even
  * when it is absent (a restore or a lost publish), as a disabled/disabled row carrying
- * `retired_at`; an existing row is disabled and keeps the first retirement time. A retired row
- * can never be pending or active again (CHECK on `retired_at`), so no revival, cutover or bucket
- * copy brings the deleted account's index back. Nothing clears `retired_at`.
+ * `retired_at`; an existing row is disabled. A retired row can never be pending or active again
+ * (CHECK on `retired_at`), so no revival, cutover or bucket copy brings the deleted account's
+ * index back. Nothing clears `retired_at`.
+ *
+ * `retiredAt` is the deletion's own stored time (its removal row's `created_at`), not the time
+ * of this run: every retry and every mirror of a bucket under migration writes the same value,
+ * so a write that reached only one mirror is completed to the same row by the retry (the
+ * removal compares the mirrors' `retired_at`, and the bucket copy's digest includes it). Rows
+ * that already differ converge on the earliest time: `disabled_at` and `retired_at` keep the
+ * smaller of the stored and the written value (the bucket copy merges the same way), and the
+ * stored time is never later than any earlier run's clock.
  */
 export function retireAccountIndex(
   lookup: D1DatabaseSession,
@@ -98,6 +106,7 @@ export function retireAccountIndex(
     'tenantId' | 'accountId' | 'routeProjection'
   >,
   index: LookupBlindIndex,
+  retiredAt: number,
   now: number
 ) {
   const projection = publication.routeProjection;
@@ -116,8 +125,8 @@ export function retireAccountIndex(
        ) DO UPDATE SET
          lifecycle_state = 'disabled',
          runtime_route_status = 'disabled',
-         disabled_at = COALESCE(lookup_identifiers.disabled_at, excluded.disabled_at),
-         retired_at = COALESCE(lookup_identifiers.retired_at, excluded.retired_at),
+         disabled_at = ${earliestTime('disabled_at')},
+         retired_at = ${earliestTime('retired_at')},
          updated_at = excluded.updated_at`
     )
     .bind(
@@ -129,11 +138,18 @@ export function retireAccountIndex(
       Math.max(...projection.targets.map((target) => target.requiredBindingRouteGeneration)),
       projection.residencyPolicyId,
       JSON.stringify(projection),
+      retiredAt,
       now,
-      now,
-      now,
-      now
+      retiredAt,
+      retiredAt
     );
+}
+
+/** The earlier of the stored and the written time (portable: no two-argument MIN). */
+function earliestTime(column: 'disabled_at' | 'retired_at'): string {
+  return `CASE WHEN lookup_identifiers.${column} IS NULL
+                  OR lookup_identifiers.${column} > excluded.${column}
+                THEN excluded.${column} ELSE lookup_identifiers.${column} END`;
 }
 
 export class AccountDirectoryRemovalCoordinator {
@@ -297,7 +313,7 @@ export class AccountDirectoryRemovalCoordinator {
             fence
           ),
         publication.scope === 'account'
-          ? retireAccountIndex(lookup, publication, index, now)
+          ? retireAccountIndex(lookup, publication, index, preparedAt, now)
           : lookup
               .prepare(
                 `UPDATE lookup_identifiers

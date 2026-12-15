@@ -304,20 +304,21 @@ describe('AccountDirectoryRemovalCoordinator', () => {
       const input = await removal();
       await seed(input);
       await coordinator().remove(input.publication);
+      // The deletion's stored time (its removal row's created_at, 1), not the run's clock.
       expect(routeRows()).toEqual([
         {
           index_kind: 'account_id',
           lifecycle_state: 'disabled',
           runtime_route_status: 'disabled',
-          disabled_at: 100,
-          retired_at: 100,
+          disabled_at: 1,
+          retired_at: 1,
         },
         {
           index_kind: 'email_exact',
           lifecycle_state: 'disabled',
           runtime_route_status: 'disabled',
-          disabled_at: 100,
-          retired_at: 100,
+          disabled_at: 1,
+          retired_at: 1,
         },
       ]);
       expect(
@@ -353,12 +354,12 @@ describe('AccountDirectoryRemovalCoordinator', () => {
         expect.objectContaining({
           index_kind: 'account_id',
           lifecycle_state: 'disabled',
-          retired_at: 100,
+          retired_at: 1,
         }),
         expect.objectContaining({
           index_kind: 'email_exact',
           lifecycle_state: 'disabled',
-          retired_at: 100,
+          retired_at: 1,
         }),
       ]);
       expect(
@@ -370,7 +371,7 @@ describe('AccountDirectoryRemovalCoordinator', () => {
       ).toEqual({ route_projection_json: JSON.stringify(input.publication.routeProjection) });
     });
 
-    it('a rerun keeps the first retirement time', async () => {
+    it('a rerun writes the same stored retirement time', async () => {
       const input = await removal();
       await seed(input);
       await coordinator(100).remove(input.publication);
@@ -379,7 +380,7 @@ describe('AccountDirectoryRemovalCoordinator', () => {
         lookupDatabase
           .prepare(`SELECT DISTINCT retired_at, disabled_at FROM lookup_identifiers`)
           .all()
-      ).toEqual([{ retired_at: 100, disabled_at: 100 }]);
+      ).toEqual([{ retired_at: 1, disabled_at: 1 }]);
     });
 
     it('a retired row can never be pending or active again (CHECK)', async () => {

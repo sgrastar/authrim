@@ -652,6 +652,7 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       d1(lookup) as unknown as Parameters<typeof retireAccountIndex>[0],
       publication,
       publication.indexes[0],
+      NOW_SECONDS - 5,
       NOW_SECONDS - 5
     ).run();
     const { result, control } = await reindex();

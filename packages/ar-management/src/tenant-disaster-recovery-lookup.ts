@@ -685,14 +685,18 @@ async function retirePage(
     const accountId = id(account.id, 'tenant_dr_lookup_source_row_invalid');
     const removalRows = await session
       .prepare(
-        `SELECT payload_json FROM core_event_outbox
+        `SELECT payload_json, created_at FROM core_event_outbox
           WHERE tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
             AND event_type = 'account_deleted'
           ORDER BY id`
       )
       .bind(work.tenantId, accountId)
-      .all<{ payload_json: string }>();
+      .all<{ payload_json: string; created_at: number | string }>();
     const removals = [];
+    // The retirement time is the deletion's own stored time (its earliest removal row), so a
+    // retry and every mirror write the same value (see retireAccountIndex); without a removal
+    // row, the time of this run.
+    let retiredAt: number | null = null;
     for (const row of removalRows.results) {
       let removal: Awaited<ReturnType<typeof validateAccountDirectoryRemovalPublication>>;
       try {
@@ -712,6 +716,8 @@ async function retirePage(
         throw new Error('tenant_dr_lookup_removal_publication_invalid');
       }
       removals.push(removal);
+      const preparedAt = integer(row.created_at, 0, 'tenant_dr_lookup_removal_publication_invalid');
+      retiredAt = retiredAt === null ? preparedAt : Math.min(retiredAt, preparedAt);
     }
     const route = await retiredRowRoute(session, work.tenantId, accountId, removals);
     if (route) {
@@ -723,7 +729,7 @@ async function retirePage(
       const now = Math.floor(Date.now() / 1000);
       for (const lookupIndex of indexes) {
         const lookup = primary(await lookupForBucket(lookupIndex.virtualBucket));
-        await retireAccountIndex(lookup, retirement, lookupIndex, now).run();
+        await retireAccountIndex(lookup, retirement, lookupIndex, retiredAt ?? now, now).run();
         const retired = await lookup
           .prepare(
             `SELECT retired_at, lifecycle_state FROM lookup_identifiers

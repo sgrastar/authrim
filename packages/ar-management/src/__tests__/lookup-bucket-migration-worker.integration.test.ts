@@ -589,6 +589,35 @@ describe('LookupBucketMigrationWorker', () => {
       });
     });
 
+    it('of two retirement times the earlier is merged, so diverged mirrors converge', async () => {
+      const first = await worker.copyNext(migrationView('backfilling'), '{}');
+      // A partial dual write: the target was retired by a later retry (200), the source first (150).
+      target
+        .prepare(
+          `INSERT INTO lookup_identifiers (
+             virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+             identifier_blind_digest, tenant_id, account_id, route_schema_version,
+             account_route_generation, required_binding_route_generation, residency_policy_id,
+             route_projection_json, tenant_lifecycle_state, runtime_route_status,
+             lifecycle_state, created_at, updated_at, disabled_at, retired_at
+           ) VALUES (?, 'account_id', 1, 1, ?, 'tenant-a', 'account-104', 1, 1, 1,
+                     'default', '{}', 'active', 'disabled', 'disabled', 100, 200, 200, 200)`
+        )
+        .run(BUCKET, DIGEST_104);
+      retire(source, 150);
+
+      await worker.copyNext(migrationView('backfilling'), first.cursor);
+
+      expect(row104(target)).toEqual({
+        route_projection_json: '{}',
+        lifecycle_state: 'disabled',
+        runtime_route_status: 'disabled',
+        disabled_at: 150,
+        retired_at: 150,
+        updated_at: 150,
+      });
+    });
+
     it('a retirement on the source after the copy fails the verification (recopy)', async () => {
       await copyAll();
       retire(source, 150);

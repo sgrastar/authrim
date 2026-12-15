@@ -24,7 +24,10 @@ import {
   sqliteSnapshotTriggers,
 } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-snapshot';
 import { sqliteSnapshotStartStatement } from '@authrim/ar-lib-core/services/tenant-portability/sqlite-capture-plan';
-import { accountDeletionId } from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
+import {
+  accountDeletionAcceptRowId,
+  accountDeletionId,
+} from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
 import type { SQLInputValue, SQLiteDatabase } from './test-sqlite';
 import { planPhase8InstalledSqliteResources } from '../tenant-backup-phase8-plan-loader';
 import { runAccountDeletion } from '../account-deletion-runner';
@@ -426,6 +429,25 @@ describe('restore-reasserts-deletions', () => {
     expect(await reassertAll(target)).toBe(1);
     expect(personalRows(target.pii.db, 'user-a')).toEqual({ linked: 0, screens: 0, claims: 0 });
     expect(lifecycle(target.core.db, 'user-a').lifecycle_state).toBe('deleted');
+
+    // The reassert rebuilt the accept row and deferred mark_ready; the legacy `deleted` keeps its
+    // own operation id and no legacy routing row survived the restore. The ordinary recovery run
+    // (no request) adopts the deletion from the accept row and reaches mark_ready.
+    const deletionId = await accountDeletionId(TENANT, 'account:user-a');
+    const acceptStatus = () =>
+      (
+        target.core.db
+          .prepare(`SELECT status FROM core_event_outbox WHERE id = ?`)
+          .get(accountDeletionAcceptRowId(deletionId)) as { status: string } | undefined
+      )?.status;
+    expect(acceptStatus()).toBe('prepared');
+    const recovered = await runAccountDeletion(target.ports({}, 'user-a'), {
+      tenantId: TENANT,
+      userId: 'user-a',
+    });
+    expect(recovered).toMatchObject({ outcome: 'accepted', state: 'D' });
+    expect(recovered.executed).toContain('mark_ready');
+    expect(acceptStatus()).not.toBe('prepared');
   }, 60_000);
 
   it('6. a pre-acceptance snapshot: the account is alive and the stage does nothing', async () => {
