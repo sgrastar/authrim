@@ -27,6 +27,11 @@ import {
 import { SETUP_WEB_FONT_FACE } from './ui-fonts.js';
 import { SETUP_WEB_UI_STYLE } from './ui-style.js';
 import { AWS_GUIDED_SCRIPT, AWS_GUIDED_SECTIONS, getAwsGuidedMarkup } from './aws-guided-ui.js';
+import {
+  STAGE_LIST_COPY_BY_LOCALE,
+  STAGE_LIST_SCRIPT,
+  getStageListMarkup,
+} from './stage-list-ui.js';
 
 const CLOUDFLARE_DNS_ADD_RECORD_IMAGE_DATA_URI = `data:image/png;base64,${readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), 'cloudflare-dns-add-record-example.png')
@@ -4221,173 +4226,7 @@ ${SETUP_WEB_UI_STYLE}</style>
           'web.delete.progress.verifyingInventory': 'Memverifikasi inventaris Cloudflare...',
         },
       };
-      const deployProgressCopyByLocale = {
-        en: {
-          'web.deploy.phase.preparation': 'Preparing deployment',
-          'web.deploy.phase.schema': 'Applying database schema',
-          'web.deploy.phase.configuration': 'Generating configuration',
-          'web.deploy.phase.workers': 'Deploying API Workers',
-          'web.deploy.phase.verification': 'Verifying Worker readiness',
-          'web.deploy.phase.control': 'Reconciling the Control Plane',
-          'web.deploy.phase.bootstrap': 'Bootstrapping tenant services',
-          'web.deploy.phase.routing': 'Verifying tenant routing',
-          'web.deploy.phase.integrations': 'Configuring optional integrations',
-          'web.deploy.phase.ui': 'Deploying Login and Admin UI',
-          'web.deploy.phase.progress': 'Phase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Deployment phase {{current}} of {{total}}',
-          'web.deploy.phase.complete': 'Deployment complete!',
-        },
-        ja: {
-          'web.deploy.phase.preparation': 'デプロイを準備しています',
-          'web.deploy.phase.schema': 'データベーススキーマを適用しています',
-          'web.deploy.phase.configuration': '設定を生成しています',
-          'web.deploy.phase.workers': 'API Workerをデプロイしています',
-          'web.deploy.phase.verification': 'Workerの準備状態を確認しています',
-          'web.deploy.phase.control': 'コントロールプレーンを整合しています',
-          'web.deploy.phase.bootstrap': 'テナントサービスを初期化しています',
-          'web.deploy.phase.routing': 'テナントルーティングを確認しています',
-          'web.deploy.phase.integrations': '任意の連携機能を設定しています',
-          'web.deploy.phase.ui': 'Login UIとAdmin UIをデプロイしています',
-          'web.deploy.phase.progress': 'フェーズ {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'デプロイフェーズ {{current}} / {{total}}',
-          'web.deploy.phase.complete': 'デプロイが完了しました',
-        },
-        'zh-CN': {
-          'web.deploy.phase.preparation': '正在准备部署',
-          'web.deploy.phase.schema': '正在应用数据库架构',
-          'web.deploy.phase.configuration': '正在生成配置',
-          'web.deploy.phase.workers': '正在部署 API Workers',
-          'web.deploy.phase.verification': '正在验证 Worker 就绪状态',
-          'web.deploy.phase.control': '正在协调控制平面',
-          'web.deploy.phase.bootstrap': '正在初始化租户服务',
-          'web.deploy.phase.routing': '正在验证租户路由',
-          'web.deploy.phase.integrations': '正在配置可选集成',
-          'web.deploy.phase.ui': '正在部署 Login UI 和 Admin UI',
-          'web.deploy.phase.progress': '阶段 {{current}} / {{total}}',
-          'web.deploy.phase.aria': '部署阶段 {{current}}，共 {{total}} 个阶段',
-          'web.deploy.phase.complete': '部署完成！',
-        },
-        'zh-TW': {
-          'web.deploy.phase.preparation': '正在準備部署',
-          'web.deploy.phase.schema': '正在套用資料庫結構',
-          'web.deploy.phase.configuration': '正在產生設定',
-          'web.deploy.phase.workers': '正在部署 API Workers',
-          'web.deploy.phase.verification': '正在驗證 Worker 就緒狀態',
-          'web.deploy.phase.control': '正在協調控制平面',
-          'web.deploy.phase.bootstrap': '正在初始化租戶服務',
-          'web.deploy.phase.routing': '正在驗證租戶路由',
-          'web.deploy.phase.integrations': '正在設定選用整合',
-          'web.deploy.phase.ui': '正在部署 Login UI 和 Admin UI',
-          'web.deploy.phase.progress': '階段 {{current}} / {{total}}',
-          'web.deploy.phase.aria': '部署階段 {{current}}，共 {{total}} 個階段',
-          'web.deploy.phase.complete': '部署完成！',
-        },
-        es: {
-          'web.deploy.phase.preparation': 'Preparando el despliegue',
-          'web.deploy.phase.schema': 'Aplicando el esquema de la base de datos',
-          'web.deploy.phase.configuration': 'Generando la configuración',
-          'web.deploy.phase.workers': 'Desplegando los API Workers',
-          'web.deploy.phase.verification': 'Verificando la disponibilidad de los Workers',
-          'web.deploy.phase.control': 'Reconciliando el plano de control',
-          'web.deploy.phase.bootstrap': 'Inicializando los servicios del tenant',
-          'web.deploy.phase.routing': 'Verificando el enrutamiento del tenant',
-          'web.deploy.phase.integrations': 'Configurando integraciones opcionales',
-          'web.deploy.phase.ui': 'Desplegando Login UI y Admin UI',
-          'web.deploy.phase.progress': 'Fase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Fase de despliegue {{current}} de {{total}}',
-          'web.deploy.phase.complete': '¡Despliegue completado!',
-        },
-        pt: {
-          'web.deploy.phase.preparation': 'Preparando o deploy',
-          'web.deploy.phase.schema': 'Aplicando o schema do banco de dados',
-          'web.deploy.phase.configuration': 'Gerando a configuração',
-          'web.deploy.phase.workers': 'Fazendo deploy dos API Workers',
-          'web.deploy.phase.verification': 'Verificando a disponibilidade dos Workers',
-          'web.deploy.phase.control': 'Reconciliando o plano de controle',
-          'web.deploy.phase.bootstrap': 'Inicializando os serviços do tenant',
-          'web.deploy.phase.routing': 'Verificando o roteamento do tenant',
-          'web.deploy.phase.integrations': 'Configurando integrações opcionais',
-          'web.deploy.phase.ui': 'Fazendo deploy da Login UI e Admin UI',
-          'web.deploy.phase.progress': 'Fase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Fase de deploy {{current}} de {{total}}',
-          'web.deploy.phase.complete': 'Deploy concluído!',
-        },
-        fr: {
-          'web.deploy.phase.preparation': 'Préparation du déploiement',
-          'web.deploy.phase.schema': 'Application du schéma de base de données',
-          'web.deploy.phase.configuration': 'Génération de la configuration',
-          'web.deploy.phase.workers': 'Déploiement des API Workers',
-          'web.deploy.phase.verification': 'Vérification de la disponibilité des Workers',
-          'web.deploy.phase.control': 'Réconciliation du plan de contrôle',
-          'web.deploy.phase.bootstrap': 'Initialisation des services du tenant',
-          'web.deploy.phase.routing': 'Vérification du routage du tenant',
-          'web.deploy.phase.integrations': 'Configuration des intégrations facultatives',
-          'web.deploy.phase.ui': 'Déploiement de Login UI et Admin UI',
-          'web.deploy.phase.progress': 'Phase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Phase de déploiement {{current}} sur {{total}}',
-          'web.deploy.phase.complete': 'Déploiement terminé !',
-        },
-        de: {
-          'web.deploy.phase.preparation': 'Deployment wird vorbereitet',
-          'web.deploy.phase.schema': 'Datenbankschema wird angewendet',
-          'web.deploy.phase.configuration': 'Konfiguration wird erzeugt',
-          'web.deploy.phase.workers': 'API Workers werden bereitgestellt',
-          'web.deploy.phase.verification': 'Worker-Bereitschaft wird geprüft',
-          'web.deploy.phase.control': 'Control Plane wird abgeglichen',
-          'web.deploy.phase.bootstrap': 'Tenant-Dienste werden initialisiert',
-          'web.deploy.phase.routing': 'Tenant-Routing wird geprüft',
-          'web.deploy.phase.integrations': 'Optionale Integrationen werden konfiguriert',
-          'web.deploy.phase.ui': 'Login UI und Admin UI werden bereitgestellt',
-          'web.deploy.phase.progress': 'Phase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Deployment-Phase {{current}} von {{total}}',
-          'web.deploy.phase.complete': 'Deployment abgeschlossen!',
-        },
-        ko: {
-          'web.deploy.phase.preparation': '배포를 준비하는 중',
-          'web.deploy.phase.schema': '데이터베이스 스키마를 적용하는 중',
-          'web.deploy.phase.configuration': '구성을 생성하는 중',
-          'web.deploy.phase.workers': 'API Worker를 배포하는 중',
-          'web.deploy.phase.verification': 'Worker 준비 상태를 확인하는 중',
-          'web.deploy.phase.control': '컨트롤 플레인을 조정하는 중',
-          'web.deploy.phase.bootstrap': '테넌트 서비스를 초기화하는 중',
-          'web.deploy.phase.routing': '테넌트 라우팅을 확인하는 중',
-          'web.deploy.phase.integrations': '선택적 연동을 구성하는 중',
-          'web.deploy.phase.ui': 'Login UI와 Admin UI를 배포하는 중',
-          'web.deploy.phase.progress': '단계 {{current}} / {{total}}',
-          'web.deploy.phase.aria': '배포 단계 {{current}} / {{total}}',
-          'web.deploy.phase.complete': '배포가 완료되었습니다!',
-        },
-        ru: {
-          'web.deploy.phase.preparation': 'Подготовка развертывания',
-          'web.deploy.phase.schema': 'Применение схемы базы данных',
-          'web.deploy.phase.configuration': 'Создание конфигурации',
-          'web.deploy.phase.workers': 'Развертывание API Workers',
-          'web.deploy.phase.verification': 'Проверка готовности Workers',
-          'web.deploy.phase.control': 'Согласование Control Plane',
-          'web.deploy.phase.bootstrap': 'Инициализация сервисов тенанта',
-          'web.deploy.phase.routing': 'Проверка маршрутизации тенанта',
-          'web.deploy.phase.integrations': 'Настройка дополнительных интеграций',
-          'web.deploy.phase.ui': 'Развертывание Login UI и Admin UI',
-          'web.deploy.phase.progress': 'Этап {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Этап развертывания {{current}} из {{total}}',
-          'web.deploy.phase.complete': 'Развертывание завершено!',
-        },
-        id: {
-          'web.deploy.phase.preparation': 'Menyiapkan deployment',
-          'web.deploy.phase.schema': 'Menerapkan skema database',
-          'web.deploy.phase.configuration': 'Membuat konfigurasi',
-          'web.deploy.phase.workers': 'Men-deploy API Workers',
-          'web.deploy.phase.verification': 'Memverifikasi kesiapan Workers',
-          'web.deploy.phase.control': 'Merekonsiliasi Control Plane',
-          'web.deploy.phase.bootstrap': 'Menginisialisasi layanan tenant',
-          'web.deploy.phase.routing': 'Memverifikasi routing tenant',
-          'web.deploy.phase.integrations': 'Mengonfigurasi integrasi opsional',
-          'web.deploy.phase.ui': 'Men-deploy Login UI dan Admin UI',
-          'web.deploy.phase.progress': 'Fase {{current}} / {{total}}',
-          'web.deploy.phase.aria': 'Fase deployment {{current}} dari {{total}}',
-          'web.deploy.phase.complete': 'Deployment selesai!',
-        },
-      };
+      const stageListCopyByLocale = ${JSON.stringify(STAGE_LIST_COPY_BY_LOCALE)};
       const themeCopyByLocale = {
         en: {
           'web.theme.switchLight': 'Switch to light mode',
@@ -4446,8 +4285,8 @@ ${SETUP_WEB_UI_STYLE}</style>
         ...(envManagementSupplementalCopyByLocale[language] || {}),
         ...deleteProgressCopyByLocale.en,
         ...(deleteProgressCopyByLocale[language] || {}),
-        ...deployProgressCopyByLocale.en,
-        ...(deployProgressCopyByLocale[language] || {}),
+        ...stageListCopyByLocale.en,
+        ...(stageListCopyByLocale[language] || {}),
         ...(themeCopyByLocale[language] || themeCopyByLocale.en),
       };
     }
@@ -5112,6 +4951,9 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
       }
       if (typeof refreshAwsGuidedCopy === 'function') {
         refreshAwsGuidedCopy();
+      }
+      if (typeof refreshCloudflareStageLists === 'function') {
+        refreshCloudflareStageLists();
       }
       if (typeof refreshDynamicLocaleContent === 'function') {
         refreshDynamicLocaleContent();
@@ -6026,17 +5868,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
           <div class="provgrid provgrid-progress-only">
             <div class="progress-side provision-progress-wide">
               <div id="provision-progress-ui" class="provision-progress-panel">
-                <div class="percent"><span id="provision-percent">46</span><small>%</small></div>
-                <div class="percentbar setup-progress-track" role="progressbar" aria-labelledby="provision-current-task" aria-valuemin="0" aria-valuemax="100" aria-valuenow="46">
-                  <i id="provision-progress-bar" class="setup-progress-fill" style="width: 46%"></i>
-                </div>
-                <div class="elapsed">
-                  <div id="provision-current-message-line" class="deploy-current-message running" role="status" aria-live="polite" aria-atomic="true">
-                    <span id="provision-spinner" class="ora-frame" aria-hidden="true">⠋</span>
-                    <span id="provision-current-task" data-i18n="web.provision.runningMigrations">Running migrations</span>
-                  </div>
-                  <span id="provision-progress-text" data-i18n="web.provision.elapsedPending">Waiting for progress...</span>
-                </div>
+                ${getStageListMarkup('provision')}
               </div>
 
               <button type="button" class="log-toggle standalone open" id="provision-log-toggle">
@@ -6161,19 +5993,7 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
               </div>
 
               <div id="deploy-progress-ui" class="deploy-progress-panel hidden">
-                <div class="percent"><span id="deploy-percent">0</span><small>%</small></div>
-                <div class="percentbar setup-progress-track" aria-hidden="true"><i id="deploy-progress-bar" class="setup-progress-fill" style="width: 0%"></i></div>
-                <div id="deploy-phase-rail" class="deploy-phase-rail" role="progressbar" aria-valuemin="1" aria-valuemax="10" aria-valuenow="1">
-                  ${Array.from({ length: 10 }, (_, index) => `<span data-deploy-phase="${index + 1}" aria-hidden="true"></span>`).join('')}
-                </div>
-                <div class="elapsed">
-                  <span id="deploy-current-task" data-i18n="web.status.initializing">Initializing...</span>
-                  <span id="deploy-progress-text" data-i18n="web.deploy.elapsedPending">Waiting for progress...</span>
-                  <div id="deploy-current-message-line" class="deploy-current-message running" role="status" aria-live="polite" aria-atomic="true">
-                    <span id="deploy-spinner" class="ora-frame" aria-hidden="true">⠋</span>
-                    <span id="deploy-current-message">Initializing...</span>
-                  </div>
-                </div>
+                ${getStageListMarkup('deploy')}
                 <button type="button" class="log-toggle" id="deploy-log-toggle">
                   <span class="arrow">▶</span>
                   <span data-i18n="web.provision.showLog">Show detailed log</span>
@@ -6184,10 +6004,6 @@ ${DOMAIN_FORM_BROWSER_SCRIPT}
                 <div class="cap">
                   <span data-i18n="web.deploy.wranglerLog">wrangler log</span>
                   <button type="button" id="deploy-log-copy-btn"><span data-copy-label data-i18n="web.envDetail.copyBtn">Copy</span></button>
-                </div>
-                <div id="deploy-log-ora" class="ora-log-line">
-                  <span id="deploy-log-ora-frame" class="ora-frame" aria-hidden="true">⠋</span>
-                  <span id="deploy-log-ora-text">Preparing deployment...</span>
                 </div>
                 <pre id="deploy-output"></pre>
               </div>
@@ -7941,81 +7757,55 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
     setupLogCopyButton('worker-update-log-copy-btn', 'worker-update-log');
     setupLogCopyButton('ui-update-log-copy-btn', 'ui-update-log');
 
-    const WEB_ORA_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-    const DEPLOY_PHASE_LABEL_KEYS = {
-      preparation: 'web.deploy.phase.preparation',
-      schema: 'web.deploy.phase.schema',
-      configuration: 'web.deploy.phase.configuration',
-      workers: 'web.deploy.phase.workers',
-      verification: 'web.deploy.phase.verification',
-      control: 'web.deploy.phase.control',
-      bootstrap: 'web.deploy.phase.bootstrap',
-      routing: 'web.deploy.phase.routing',
-      integrations: 'web.deploy.phase.integrations',
-      ui: 'web.deploy.phase.ui',
-    };
-    const DEPLOY_PHASE_IDS = Object.keys(DEPLOY_PHASE_LABEL_KEYS);
-    let deployOraTimer = null;
-    let deployOraFrameIndex = 0;
-    let lastRenderedDeployStep = 1;
+    // Provisioning and deployment show this run's stage list, as the server planned it
+    // (stageProgress of /deploy/status). Each run sends a token of its own and takes only the
+    // list carrying it, so another run's list (an earlier one, another tab's, or the one that
+    // made the lock refuse this request) is never shown. Once the run has ended, a status read
+    // sent earlier that arrives late cannot turn the list back to running.
+    const cloudflareStageRuns = { provision: null, deploy: null };
 
-    function stopDeployOraTimer() {
-      if (deployOraTimer) window.clearInterval(deployOraTimer);
-      deployOraTimer = null;
-    }
-
-    function paintDeployOraFrame(frame) {
-      const mainFrame = document.getElementById('deploy-spinner');
-      const logFrame = document.getElementById('deploy-log-ora-frame');
-      if (mainFrame) mainFrame.textContent = frame;
-      if (logFrame) logFrame.textContent = frame;
-    }
-
-    function startDeployOraTimer() {
-      stopDeployOraTimer();
-      deployOraFrameIndex = 0;
-      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-        paintDeployOraFrame('•');
-        return;
+    function newStageRunToken() {
+      if (globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+        return globalThis.crypto.randomUUID();
       }
-      paintDeployOraFrame(WEB_ORA_FRAMES[deployOraFrameIndex]);
-      deployOraFrameIndex += 1;
-      deployOraTimer = window.setInterval(() => {
-        paintDeployOraFrame(WEB_ORA_FRAMES[deployOraFrameIndex % WEB_ORA_FRAMES.length]);
-        deployOraFrameIndex += 1;
-      }, 80);
+      return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 14);
     }
 
-    // Provisioning reuses the deploy step's braille frame so both steps read as one family.
-    let provisionOraTimer = null;
-    let provisionOraFrameIndex = 0;
-
-    function paintProvisionOraFrame(frame, state) {
-      const spinner = document.getElementById('provision-spinner');
-      if (spinner) spinner.textContent = frame;
-      const line = document.getElementById('provision-current-message-line');
-      if (line && state) line.className = 'deploy-current-message ' + state;
+    function clearCloudflareStageList(prefix) {
+      cloudflareStageRuns[prefix] = null;
+      document.getElementById(prefix + '-stages')?.replaceChildren();
+      const live = document.getElementById(prefix + '-stage-live');
+      if (live) live.textContent = '';
     }
 
-    function stopProvisionOraTimer(frame, state) {
-      if (provisionOraTimer) window.clearInterval(provisionOraTimer);
-      provisionOraTimer = null;
-      if (frame) paintProvisionOraFrame(frame, state);
+    /** A new run of the step: an empty list and the token the run sends with its request. */
+    function beginCloudflareStageRun(prefix) {
+      clearCloudflareStageList(prefix);
+      const token = newStageRunToken();
+      cloudflareStageRuns[prefix] = { token, runId: 0, ended: false, snapshot: null };
+      return token;
     }
 
-    function startProvisionOraTimer() {
-      stopProvisionOraTimer();
-      provisionOraFrameIndex = 0;
-      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
-        paintProvisionOraFrame('•', 'running');
-        return;
-      }
-      paintProvisionOraFrame(WEB_ORA_FRAMES[provisionOraFrameIndex], 'running');
-      provisionOraFrameIndex += 1;
-      provisionOraTimer = window.setInterval(() => {
-        paintProvisionOraFrame(WEB_ORA_FRAMES[provisionOraFrameIndex % WEB_ORA_FRAMES.length]);
-        provisionOraFrameIndex += 1;
-      }, 80);
+    /** Shows the stage list of a /deploy/status result, when it is this run's and not stale. */
+    function showCloudflareStageList(prefix, statusResult) {
+      const run = cloudflareStageRuns[prefix];
+      const snapshot = statusResult?.stageProgress;
+      if (!run || !snapshot || snapshot.operation !== prefix || snapshot.token !== run.token) return;
+      const runId = Number(snapshot.runId) || 0;
+      if (runId < run.runId) return;
+      // The run's own outcome: the shared status may still be the previous run's.
+      const ended = snapshot.outcome !== 'running';
+      if (runId === run.runId && run.ended && !ended) return;
+      run.runId = runId;
+      run.ended = ended;
+      run.snapshot = snapshot;
+      renderServerStageList(prefix, snapshot);
+    }
+
+    function refreshCloudflareStageLists() {
+      Object.entries(cloudflareStageRuns).forEach(([prefix, run]) => {
+        if (run?.snapshot) renderServerStageList(prefix, run.snapshot, true);
+      });
     }
 
     function updateProgressBarVisual(progressBar, percent, status = 'running', indeterminate = false) {
@@ -8053,82 +7843,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       updateProgressBarVisual(progressBar, currentWidth, 'error');
       const deleteSpinner = document.getElementById(prefix + '-spinner');
       if (deleteSpinner && prefix === 'delete') deleteSpinner.style.display = 'none';
-      if (prefix === 'provision') stopProvisionOraTimer('✕', 'error');
-    }
-
-    function renderDeploymentSnapshot(snapshot) {
-      if (!snapshot || snapshot.operation !== 'deploy') return;
-      const total = Math.max(1, Number(snapshot.totalSteps) || 10);
-      const step = Math.min(
-        total,
-        Math.max(lastRenderedDeployStep, Math.max(1, Number(snapshot.step) || 1))
-      );
-      lastRenderedDeployStep = step;
-      const terminal =
-        snapshot.status === 'complete' ||
-        snapshot.status === 'error' ||
-        snapshot.terminal === true;
-      const percent = snapshot.status === 'complete'
-        ? 100
-        : Math.min(99, Math.round(((step - 0.5) / total) * 100));
-      const progressBar = document.getElementById('deploy-progress-bar');
-      const percentEl = document.getElementById('deploy-percent');
-      const currentTask = document.getElementById('deploy-current-task');
-      const progressText = document.getElementById('deploy-progress-text');
-      const rail = document.getElementById('deploy-phase-rail');
-      const currentMessageLine = document.getElementById('deploy-current-message-line');
-      const currentMessage = document.getElementById('deploy-current-message');
-      const oraLine = document.getElementById('deploy-log-ora');
-      const oraText = document.getElementById('deploy-log-ora-text');
-
-      updateProgressBarVisual(progressBar, percent, snapshot.status);
-      if (percentEl) percentEl.textContent = String(percent);
-      const renderedPhase = DEPLOY_PHASE_IDS[step - 1] || snapshot.phase;
-      const phaseLabelKey = DEPLOY_PHASE_LABEL_KEYS[renderedPhase];
-      const phaseLabel = phaseLabelKey ? t(phaseLabelKey) : renderedPhase;
-      if (currentTask && currentTask.textContent !== phaseLabel) {
-        currentTask.textContent = phaseLabel;
-      }
-      if (progressText) {
-        progressText.textContent = t('web.deploy.phase.progress', { current: step, total });
-      }
-      if (rail) {
-        rail.setAttribute('aria-valuemax', String(total));
-        rail.setAttribute('aria-valuenow', String(step));
-        rail.setAttribute(
-          'aria-label',
-          t('web.deploy.phase.aria', { current: step, total })
-        );
-        rail.setAttribute('aria-valuetext', phaseLabel);
-        rail.querySelectorAll('[data-deploy-phase]').forEach((item) => {
-          const itemStep = Number(item.getAttribute('data-deploy-phase'));
-          item.className = itemStep < step
-            ? 'complete'
-            : itemStep === step
-              ? snapshot.status
-              : '';
-        });
-      }
-      if (oraLine) oraLine.className = 'ora-log-line ' + snapshot.status;
-      if (currentMessageLine) {
-        currentMessageLine.className = 'deploy-current-message ' + snapshot.status;
-      }
-      const oraMessage = snapshot.message || phaseLabel || '';
-      if (currentMessage && currentMessage.textContent !== oraMessage) {
-        currentMessage.textContent = oraMessage;
-      }
-      if (oraText && oraText.textContent !== oraMessage) {
-        oraText.textContent = oraMessage;
-      }
-
-      if (terminal) {
-        stopDeployOraTimer();
-        paintDeployOraFrame(
-          snapshot.status === 'complete' ? '✓' : snapshot.status === 'error' ? '✕' : '!'
-        );
-      } else if (!deployOraTimer) {
-        startDeployOraTimer();
-      }
     }
 
     // Progress UI update helper
@@ -8136,7 +7850,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       const progressBar = document.getElementById(prefix + '-progress-bar');
       const progressText = document.getElementById(prefix + '-progress-text');
       const currentTaskEl = document.getElementById(prefix + '-current-task');
-      const spinner = document.getElementById(prefix + '-spinner');
       const percentEl = document.getElementById(prefix + '-percent');
 
       if (progressBar && total > 0) {
@@ -8151,36 +7864,18 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
         if (!isIndeterminate && percentEl) percentEl.textContent = String(percent);
       }
       if (progressText) {
-        // Deploy is percentage-based, provisioning tracks logical tasks, and deletion tracks
-        // concrete resources. Keep those units explicit so an 8-step provisioning operation is
-        // never presented as though the environment only contained eight Cloudflare resources.
-        if (prefix === 'deploy') {
-          const percent = Math.min(Math.round((current / total) * 100), 100);
-          progressText.textContent = t('web.status.percentComplete', { percent });
-        } else if (prefix === 'provision') {
-          const displayCurrent = Math.min(current, total);
-          progressText.textContent = t('web.provision.runningTasks', {
-            current: displayCurrent,
-            total,
-          });
-        } else {
-          const displayCurrent = Math.min(current, total);
-          progressText.textContent = t('web.status.resourceProgress', {
-            current: displayCurrent,
-            total,
-          });
-        }
+        // Deletion tracks concrete resources.
+        const displayCurrent = Math.min(current, total);
+        progressText.textContent = t('web.status.resourceProgress', {
+          current: displayCurrent,
+          total,
+        });
       }
       if (currentTaskEl && currentTask) {
         currentTaskEl.textContent = currentTask;
       }
-      // Hide spinner when complete
-      // Provisioning paints its own terminal frame (✓ / ✕) instead of hiding the spinner, and a
-      // deletion keeps working after the last resource (verification, lock and local cleanup), so
-      // only finishProgressUI / markProgressBarError may stop it.
-      if (spinner && prefix !== 'provision' && prefix !== 'delete') {
-        spinner.style.display = (current >= total && total > 0) ? 'none' : 'block';
-      }
+      // A deletion keeps working after the last resource (verification, lock and local cleanup),
+      // so only finishProgressUI / markProgressBarError may stop its spinner.
     }
 
     // Parse progress message to extract current task
@@ -8292,81 +7987,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       }
 
       return null;
-    }
-
-    function createProvisionProgressTracker(totalResources) {
-      const completedMilestones = new Set();
-      let completed = false;
-      // Last resource group header seen, e.g. "D1 Databases 2/6". The "Task N / M" line already
-      // shows milestone progress, so the task line shows what is being created right now.
-      let resourceGroup = '';
-      const milestonePatterns = [
-        { key: 'keys', test: (message) => message.includes('Admin secrets generated') },
-        { key: 'd1', test: (message) => /D1 Databases\\s*\\([^)]*\\)\\s*✓/.test(message) },
-        { key: 'kv', test: (message) => /KV Namespaces\\s*\\([^)]*\\)\\s*✓/.test(message) },
-        { key: 'queues', test: (message) => /Queues\\s*\\([^)]*\\)\\s*✓/.test(message) },
-        { key: 'r2', test: (message) => /R2 Buckets\\s*\\([^)]*\\)\\s*✓/.test(message) },
-        { key: 'migrations', test: (message) => /Migrations?\\s*(complete|completed|✓)/i.test(message) },
-        { key: 'config', test: (message) => /Config(?:uration)?\\s*(saved|written|✓)/i.test(message) },
-      ];
-
-      function current() {
-        return Math.min(completedMilestones.size, Math.max(totalResources - 1, 0));
-      }
-
-      function handle(message) {
-        if (completed) return;
-        if (message.includes('Provisioning complete')) {
-          completed = true;
-          // The API keeps writing wrangler config and the lock after this log line, so the spinner
-          // keeps running until the success response calls complete().
-          updateProgressUI('provision', totalResources, totalResources, t('web.status.complete'));
-          return;
-        }
-
-        for (const milestone of milestonePatterns) {
-          if (milestone.test(message)) {
-            completedMilestones.add(milestone.key);
-            // Migrations and configuration come after the resource groups, so drop the stale label.
-            if (milestone.key === 'migrations' || milestone.key === 'config') resourceGroup = '';
-            break;
-          }
-        }
-
-        // Group headers: "📊 D1 Databases (0/6)", "🗄️ KV Namespaces (0/9) ✓" and the count-less
-        // "📨 Queues" / "📁 R2 Buckets". Anchored so "Scanning Queues..." is not a header.
-        const group = message.match(
-          /^\\s*[^\\sA-Za-z0-9]+\\s*(D1 Databases|KV Namespaces|Queues|R2 Buckets)(?:\\s*\\((\\d+\\/\\d+)\\))?(?:\\s*✓)?\\s*$/m
-        );
-        if (group) resourceGroup = group[2] ? group[1] + ' ' + group[2] : group[1];
-
-        const taskInfo = parseProgressMessage(message);
-        if (taskInfo || group || completedMilestones.size > 0) {
-          // Leave the previous task text in place when this line names no task, so the two
-          // progress lines never show the same "Task N / M running" string.
-          const label = taskInfo || (group ? resourceGroup : '');
-          updateProgressUI(
-            'provision',
-            current(),
-            totalResources,
-            label && resourceGroup && label !== resourceGroup ? label + ' · ' + resourceGroup : label
-          );
-        }
-      }
-
-      function complete() {
-        completed = true;
-        updateProgressUI('provision', totalResources, totalResources, t('web.status.complete'));
-        stopProvisionOraTimer('✓', 'complete');
-      }
-
-      // After a failure a poll that was already in flight can still deliver messages; ignoring them
-      // keeps the error state (stopped spinner, red bar) from being repainted as running.
-      function fail() {
-        completed = true;
-      }
-
-      return { handle, complete, fail };
     }
 
     // Safe DOM element creation helpers
@@ -8563,8 +8183,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
 
       updateProgressBarVisual(progressBar, 0);
       if (percentEl) percentEl.textContent = '0';
-      if (spinner && prefix !== 'provision') spinner.style.display = 'block';
-      if (prefix === 'provision') stopProvisionOraTimer('⠋', 'running');
+      if (spinner) spinner.style.display = 'block';
       if (progressDiv) progressDiv.classList.add('hidden');
 
       if (currentTaskEl) {
@@ -8572,10 +8191,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       }
 
       if (progressText) {
-        progressText.textContent =
-          prefix === 'deploy'
-            ? t('web.status.percentComplete', { percent: 0 })
-            : t('web.status.resourceProgress', { current: 0, total: 0 });
+        progressText.textContent = t('web.status.resourceProgress', { current: 0, total: 0 });
       }
     }
 
@@ -8841,6 +8457,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       document.getElementById('provision-output').textContent = '';
       document.getElementById('btn-provision').disabled = false;
       resetProgressContainer('provision');
+      clearCloudflareStageList('provision');
       resetLogToggle('provision-log-toggle', 'provision-log');
       updateProvisionButtons();
     }
@@ -8857,6 +8474,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       document.getElementById('btn-goto-complete').classList.add('hidden');
       document.getElementById('btn-goto-complete').disabled = true;
       resetProgressContainer('deploy');
+      clearCloudflareStageList('deploy');
       resetLogToggle('deploy-log-toggle', 'deploy-log');
     }
 
@@ -11329,11 +10947,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       btnSaveConfig.classList.remove('hidden');
       btnGotoDeploy.classList.remove('hidden');
       btnGotoDeploy.disabled = true;
-      const totalProvisionTasks = 8;
-      status.textContent = t('web.provision.runningTasks', {
-        current: 0,
-        total: totalProvisionTasks,
-      });
+      status.textContent = t('web.status.running');
       status.className = '';
       progressUI.classList.remove('hidden');
       dismissSetupProgressPreludes(['provision-preflight-row']);
@@ -11341,10 +10955,9 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
       resourcePreview.classList.remove('hidden');
       keysSavedInfo.classList.add('hidden');
       output.textContent = '';
-
-      const provisionProgress = createProvisionProgressTracker(totalProvisionTasks);
-      updateProgressUI('provision', 0, totalProvisionTasks, t('web.status.initializing'));
-      startProvisionOraTimer();
+      const stageRunToken = beginCloudflareStageRun('provision');
+      const showProvisionStages = (statusResult) =>
+        showCloudflareStageList('provision', statusResult);
 
       // Start polling for progress
       let lastProgressLength = 0;
@@ -11356,11 +10969,11 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
             const newMessages = statusResult.progress.slice(lastProgressLength);
             newMessages.forEach(msg => {
               output.textContent += formatProgressMessageForDisplay(msg) + '\\n';
-              provisionProgress.handle(msg);
             });
             lastProgressLength = statusResult.progress.length;
             scrollToBottom(log);
           }
+          showProvisionStages(statusResult);
         } catch (e) {
           // Ignore polling errors
         }
@@ -11384,7 +10997,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           output.textContent += '  ✓ Existing environment keys reused\\n';
         }
         output.textContent += '\\n';
-        provisionProgress.handle('Admin secrets generated');
         scrollToBottom(log);
 
         const generatedKeysPath =
@@ -11408,6 +11020,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
             createQueues: config.features?.queue?.enabled === true,
             createR2: true,
             automaticProvisioning: config.controlPlane?.automaticProvisioning === true,
+            stageRunToken,
           },
         });
 
@@ -11417,9 +11030,10 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           provisionPollInterval = null;
         }
 
+        // The run's final stage states (a poll may not have seen them).
+        showProvisionStages(await api('/deploy/status').catch(() => null));
+
         if (result.success) {
-          // Final progress update
-          provisionProgress.complete();
           output.textContent += '\\n' + t('web.status.complete') + '\\n';
           if (result.savedPaths) {
             output.textContent += 'Config: ' + result.savedPaths.config + '\\n';
@@ -11454,9 +11068,8 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           provisionPollInterval = null;
         }
 
-        provisionProgress.fail();
+        showProvisionStages(await api('/deploy/status').catch(() => null));
         output.textContent += '\\nError: ' + error.message + '\\n';
-        markProgressBarError('provision');
         scrollToBottom(log);
         status.textContent = t('web.status.error');
         status.className = '';
@@ -11752,16 +11365,8 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
 
       let pollInterval = null;
       let lastProgressLength = 0;
-      lastRenderedDeployStep = 1;
-      updateProgressUI('deploy', 0, 100, t('web.status.initializing'));
-      renderDeploymentSnapshot({
-        operation: 'deploy',
-        phase: 'preparation',
-        step: 1,
-        totalSteps: 10,
-        status: 'running',
-        message: t('web.status.startingDeploy'),
-      });
+      const stageRunToken = beginCloudflareStageRun('deploy');
+      const showDeployStages = (statusResult) => showCloudflareStageList('deploy', statusResult);
 
       try {
         // Generate wrangler configs first
@@ -11795,9 +11400,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
               scrollToBottom(log);
             }
             updateDeployedWorkerCount(progress);
-            if (statusResult.deploymentProgress) {
-              renderDeploymentSnapshot(statusResult.deploymentProgress);
-            }
+            showDeployStages(statusResult);
           } catch (e) {
             // Ignore transient polling errors while deployment is running.
           }
@@ -11808,6 +11411,7 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           body: {
             env: config.env,
             dryRun: false,
+            stageRunToken,
             ...(resumeWorkerOwnershipRecovery ? { recoverWorkerOwnership: true } : {}),
             ...(automaticProvisioningEnabled() && !resumeControlBootstrapReady
               ? cfBootstrapAvailable
@@ -11825,17 +11429,12 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           pollInterval = null;
         }
 
+        if (result.success || result.manualAction) {
+          // The run's final stage states (a poll may not have seen them).
+          showDeployStages(await api('/deploy/status').catch(() => null));
+        }
         if (result.success) {
           bootstrapTokenInput.value = '';
-          // Final progress update
-          renderDeploymentSnapshot({
-            operation: 'deploy',
-            phase: 'ui',
-            step: 10,
-            totalSteps: 10,
-            status: 'complete',
-            message: t('web.deploy.phase.complete'),
-          });
           output.textContent += '\\n✓ Deployment complete!\\n';
           if (result.logPath) {
             output.textContent += 'Log: ' + result.logPath + '\\n';
@@ -11938,15 +11537,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
           btnBack.classList.remove('hidden');
           btnCancel.classList.add('hidden');
           btnGotoComplete.classList.add('hidden');
-          renderDeploymentSnapshot({
-            operation: 'deploy',
-            phase: 'routing',
-            step: 8,
-            totalSteps: 10,
-            status: 'warning',
-            message: t('web.deploy.manualWildcardTitle'),
-            terminal: true,
-          });
           return;
         } else {
           if (result.logPath) {
@@ -11992,7 +11582,6 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
         }
         status.textContent = t('web.status.error');
         status.className = '';
-        let renderedServerSnapshot = false;
         try {
           const finalStatus = await api('/deploy/status');
           const finalProgress = finalStatus.progress || [];
@@ -12003,22 +11592,10 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
             });
             lastProgressLength = finalProgress.length;
           }
-          if (finalStatus.deploymentProgress) {
-            renderDeploymentSnapshot(finalStatus.deploymentProgress);
-            renderedServerSnapshot = true;
-          }
+          // The stage the run failed at shows as failed.
+          showDeployStages(finalStatus);
         } catch {
-          // Fall back to a preparation-phase error when final server state is unavailable.
-        }
-        if (!renderedServerSnapshot) {
-          renderDeploymentSnapshot({
-            operation: 'deploy',
-            phase: 'preparation',
-            step: 1,
-            totalSteps: 10,
-            status: 'error',
-            message: error.message,
-          });
+          // The error and the log above still say what happened.
         }
         btn.disabled = false;
         let recoveryStatus = null;
@@ -16083,6 +15660,8 @@ ${AWS_GUIDED_SECTIONS.map(([key, id]) => `      ${key}: document.getElementById(
         });
       await Promise.allSettled([runtimeContextPromise, loadEnvironments()]);
     }
+
+    ${STAGE_LIST_SCRIPT}
 
     ${AWS_GUIDED_SCRIPT}
 

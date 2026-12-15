@@ -531,6 +531,8 @@ export interface ProvisionOptions {
   createQueues?: boolean;
   createR2?: boolean;
   onProgress?: (message: string) => void;
+  /** Called as each resource kind starts; display only (the web wizard's stage list). */
+  onStage?: (stage: 'd1' | 'kv' | 'queues' | 'r2' | 'logArchive') => void;
   onResourceProvisioned: (resource: ProvisioningResourceCheckpoint) => Promise<void>;
   /** Persist the immutable provider identity before visibility polling or later setup work. */
   onResourceIdentified: (resource: ProvisioningResourceCheckpoint) => Promise<void>;
@@ -9926,6 +9928,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
 
   // Provision D1 databases
   if (options.createD1 !== false) {
+    options.onStage?.('d1');
     onProgress(`📊 D1 Databases (0/${d1Count})`);
     for (const db of D1_DATABASES) {
       const dbName = getD1DatabaseName(env, db.dbType);
@@ -9976,6 +9979,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
 
   // Provision KV namespaces
   if (options.createKV !== false) {
+    options.onStage?.('kv');
     onProgress(`🗄️ KV Namespaces (0/${kvCount})`);
     for (const kvName of KV_NAMESPACES) {
       const nsName = getKVNamespaceName(env, kvName);
@@ -10020,6 +10024,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
 
   // Provision Queues (optional)
   if (options.createQueues) {
+    options.onStage?.('queues');
     onProgress('📨 Queues');
     for (const definition of QUEUE_PROVISIONING_DEFINITIONS) {
       const queueName = getQueueName(env, definition.nameSuffix);
@@ -10057,6 +10062,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
 
   // The migration release bucket is baseline infrastructure. A normal setup provisions every
   // product bucket; only an explicit R2 opt-out limits provisioning to the baseline bucket.
+  options.onStage?.('r2');
   onProgress('📁 R2 Buckets');
   try {
     resources.r2.push(
@@ -10080,6 +10086,7 @@ export async function provisionResources(options: ProvisionOptions): Promise<Pro
   onProgress('');
 
   if (options.logArchive && logArchiveApi) {
+    options.onStage?.('logArchive');
     const bucket = resources.r2.find((resource) => resource.binding === 'LOG_ARCHIVE');
     if (!bucket) throw new Error('log_archive_owned_bucket_missing');
     resources.logArchive = await provisionLogArchive({

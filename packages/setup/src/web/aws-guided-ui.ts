@@ -16,6 +16,7 @@ import {
   GUIDED_REGION,
   GUIDED_RUN_STAGES,
 } from '../core/aws-guided-steps.js';
+import { getStageListMarkup } from './stage-list-ui.js';
 
 /** The section keys, in step order (the browser's `sections` map). */
 export const AWS_GUIDED_SECTIONS = [
@@ -215,8 +216,7 @@ export function getAwsGuidedMarkup(): string {
         <div class="rowlabel"><h2 ${i18n('awsWeb.run.heading')}</h2></div>
         <div class="rowbody">
           <div id="aws-run-status" role="status" aria-live="polite"></div>
-          <div class="aws-stages" id="aws-run-stages" role="list"></div>
-          <p id="aws-run-stage-live" class="aws-sr-only" aria-live="polite" aria-atomic="true"></p>
+          ${getStageListMarkup('aws-run')}
           <div id="aws-run-records" class="topo hidden"></div>
           ${notices('aws-run')}
           <button type="button" class="log-toggle standalone" id="aws-run-log-toggle" aria-controls="aws-run-log">
@@ -293,7 +293,6 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     const AWS_GUIDED_SECTIONS = ${JSON.stringify(AWS_GUIDED_SECTIONS.map(([key]) => key))};
     // The engine's run stages in order (core/aws-guided-steps.ts, checked against the engine).
     const AWS_RUN_STAGES = ${JSON.stringify(GUIDED_RUN_STAGES)};
-    const AWS_STAGE_MARKS = { todo: '○', running: '▶', waiting: '⏸', done: '✓', failed: '✕', stopped: '■' };
     const AWS_LOG_LINES = 2000;
     const AWS_PHASE_TEXT = {
       status: 'awsGuided.status.checking', ca: 'awsWeb.phase.ca',
@@ -311,8 +310,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       timer: null, epoch: 0, linkShown: false, reissuing: false, notices: new Map(),
       // The profile a saved environment runs with (from status / the snapshot), when resuming.
       savedProfile: '',
-      // The build's stage states last shown (for announcing changes only) and the log shown.
-      stageStates: null, logJob: null, logSeen: 0, logLines: [],
+      // The build's log shown.
+      logJob: null, logSeen: 0, logLines: [],
       // A setup link waits for the console host to resolve on this computer.
       dnsTimer: null, dnsPending: false, dnsHost: '',
     };
@@ -745,43 +744,16 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       const key = 'awsWeb.stage.' + stage;
       return _translations[key] ? t(key) : stage;
     }
-    /** The stage list: built once, then only the states change; a change is announced alone. */
+    /** The stage list (the shared renderStageList): built once, then only the states change. */
     function awsRenderStages(snapshot, rebuild) {
-      const container = awsEl('aws-run-stages');
-      if (!container) return;
       const states = awsStageStates(snapshot);
-      if (rebuild || container.children.length !== AWS_RUN_STAGES.length) {
-        container.replaceChildren();
-        AWS_RUN_STAGES.forEach((stage, index) => {
-          const line = document.createElement('div');
-          line.setAttribute('role', 'listitem');
-          line.setAttribute('data-stage', stage);
-          const ix = document.createElement('span'); ix.className = 'ix'; ix.textContent = String(index + 1).padStart(2, '0');
-          const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = awsStageName(stage);
-          const st = document.createElement('span'); st.className = 'st';
-          const mark = document.createElement('span'); mark.className = 'mk'; mark.setAttribute('aria-hidden', 'true');
-          const text = document.createElement('span'); text.className = 'tx';
-          st.append(mark, text);
-          line.append(ix, nm, st);
-          container.appendChild(line);
-        });
-        awsGuided.stageStates = null;
-      }
-      const previous = awsGuided.stageStates;
-      let announce = '';
-      AWS_RUN_STAGES.forEach((stage, index) => {
-        const state = states[index];
-        const line = container.children[index];
-        line.className = 'aws-stage ' + state;
-        const st = line.children[2];
-        st.children[0].textContent = AWS_STAGE_MARKS[state];
-        st.children[1].textContent = t('awsWeb.stageState.' + state);
-        if (previous && previous[index] !== state && state !== 'todo')
-          announce = awsStageName(stage) + ': ' + t('awsWeb.stageState.' + state);
-      });
-      awsGuided.stageStates = states;
-      const live = awsEl('aws-run-stage-live');
-      if (live && announce) live.textContent = announce;
+      renderStageList(
+        awsEl('aws-run-stages'),
+        awsEl('aws-run-stage-live'),
+        AWS_RUN_STAGES.map((stage, index) => ({ id: stage, name: awsStageName(stage), state: states[index] })),
+        (state) => t('awsWeb.stageState.' + state),
+        rebuild
+      );
     }
     /** The detailed log: the new lines of this job appended, the latest AWS_LOG_LINES kept. */
     function awsRenderLog(snapshot) {

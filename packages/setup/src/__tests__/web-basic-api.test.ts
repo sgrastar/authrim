@@ -408,6 +408,63 @@ describe('setup web basic API contracts', () => {
     });
   });
 
+  it('shows a failure before the stage plan on the first stage of this run only', async () => {
+    const token = generateSessionToken();
+    const app = createApiRoutes();
+    const status = async () =>
+      (await (await app.request('/deploy/status')).json()) as {
+        stageProgress: {
+          operation: string;
+          runId: number;
+          token: string | null;
+          stages: Array<{ id: string; state: string }>;
+        } | null;
+      };
+
+    const provision = await app.request(
+      '/provision',
+      post('/provision', { env: 'missing', stageRunToken: 'provision-run' }, token)
+    );
+    expect(provision.ok).toBe(false);
+    const provisionList = (await status()).stageProgress;
+    expect(provisionList).toMatchObject({
+      operation: 'provision',
+      token: 'provision-run',
+      // The run's own outcome, not the shared status left by an earlier operation.
+      outcome: 'failed',
+      stages: [{ id: 'preflight', state: 'failed' }],
+    });
+
+    const deploy = await app.request(
+      '/deploy',
+      post('/deploy', { env: 'missing', stageRunToken: 'deploy-run' }, token)
+    );
+    expect(deploy.ok).toBe(false);
+    const deployList = (await status()).stageProgress;
+    // This run's own list: the previous run's list is gone, not shown as this one's.
+    expect(deployList).toMatchObject({
+      operation: 'deploy',
+      token: 'deploy-run',
+      // The run's own outcome, not the shared status left by an earlier operation.
+      outcome: 'failed',
+      stages: [{ id: 'prepare', state: 'failed' }],
+    });
+    expect(deployList?.runId).toBeGreaterThan(provisionList?.runId ?? Infinity);
+
+    // A request without a token (an older page) still runs; one with a bad token is refused.
+    const untokened = await app.request('/deploy', post('/deploy', { env: 'missing' }, token));
+    expect(((await untokened.json()) as { error: string }).error).not.toBe(
+      'Invalid deployment request'
+    );
+    expect((await status()).stageProgress).toMatchObject({ token: null });
+    const tooLong = await app.request(
+      '/deploy',
+      post('/deploy', { env: 'missing', stageRunToken: 'x'.repeat(65) }, token)
+    );
+    expect(tooLong.status).toBe(400);
+    await expect(tooLong.json()).resolves.toMatchObject({ error: 'Invalid deployment request' });
+  });
+
   it('rejects deletion when the environment has no lock file', async () => {
     cloudflareMocks.confirmEnvironmentObservedForDeletion.mockResolvedValueOnce(false);
     const token = generateSessionToken();
