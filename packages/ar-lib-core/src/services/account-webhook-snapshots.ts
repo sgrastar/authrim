@@ -316,11 +316,39 @@ export async function redactAccountWebhookEmailSnapshots(
   throw new Error('account_webhook_snapshot_redact_cas_conflict');
 }
 
+/** How many anchors one prune run reads. */
+export const ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE = 100;
+
+/** Where the prune of one PII store resumes (the last `account_id` of the previous page). */
+export interface AccountWebhookSnapshotPruneCursor {
+  kv: {
+    get(key: string): Promise<string | null>;
+    put(key: string, value: string): Promise<void>;
+  };
+  bindingRef: string;
+}
+
+export function accountWebhookSnapshotPruneCursorKey(tenantId: string, bindingRef: string): string {
+  return `account_webhook_snapshot_prune:${tenantId}:${bindingRef}`;
+}
+
+/**
+ * Nulls the e-mail values of expired snapshot entries, one page of anchors per run. Only anchors
+ * with a field still holding a value are selected (`serializeAccountWebhookSnapshots` writes no
+ * whitespace, so a value reads `"email_before_json":"` and a pruned field `"email_before_json":null`),
+ * in `account_id` order past the cursor; the cursor moves past every selected row, changed or not,
+ * and wraps to the start after a short page. Every matching anchor is therefore visited once per
+ * pass. Without a cursor each run starts from the beginning.
+ */
 export async function pruneExpiredAccountWebhookSnapshots(
   pii: DatabaseAdapter,
   tenantId: string,
-  nowMs: number
+  nowMs: number,
+  cursor?: AccountWebhookSnapshotPruneCursor
 ): Promise<void> {
+  const cursorKey = cursor ? accountWebhookSnapshotPruneCursorKey(tenantId, cursor.bindingRef) : '';
+  // A lost or unreadable cursor restarts the pass: that only delays.
+  const after = cursor ? ((await cursor.kv.get(cursorKey).catch(() => null)) ?? '') : '';
   const rows = await pii.query<{
     account_id: string;
     webhook_snapshot_json: string | null;
@@ -329,8 +357,12 @@ export async function pruneExpiredAccountWebhookSnapshots(
     `SELECT account_id, webhook_snapshot_json, version
        FROM account_pii_records
       WHERE tenant_id = ? AND webhook_snapshot_json IS NOT NULL
-      LIMIT 100`,
-    [tenantId]
+        AND (webhook_snapshot_json LIKE '%"email_before_json":"%'
+          OR webhook_snapshot_json LIKE '%"email_after_json":"%')
+        AND account_id > ?
+      ORDER BY account_id
+      LIMIT ${ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE}`,
+    [tenantId, after]
   );
   for (const row of rows) {
     if (!row.webhook_snapshot_json) continue;
@@ -362,6 +394,12 @@ export async function pruneExpiredAccountWebhookSnapshots(
         row.account_id,
         currentVersion,
       ]
+    );
+  }
+  if (cursor) {
+    await cursor.kv.put(
+      cursorKey,
+      rows.length < ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE ? '' : rows[rows.length - 1].account_id
     );
   }
 }

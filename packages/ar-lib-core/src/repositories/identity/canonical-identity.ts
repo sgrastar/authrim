@@ -1300,10 +1300,9 @@ export class CanonicalIdentityRepository {
     if (!existing) return 'absent';
     const writesLifecycle = input.lifecycleState !== undefined;
     const lifecycleState = input.lifecycleState ?? existing.lifecycle_state;
-    if (
-      !isRemovedLifecycleState(lifecycleState) &&
-      isRemovedLifecycleState(existing.lifecycle_state)
-    ) {
+    // An account being deleted (or deleted) belongs to the deletion runner: a runtime write never
+    // changes it again, whatever it asks for.
+    if (isRemovedLifecycleState(existing.lifecycle_state)) {
       return 'absent';
     }
     const now = getCurrentTimestamp();

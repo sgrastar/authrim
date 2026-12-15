@@ -17,6 +17,7 @@ const {
   mockProcessPendingGenericAdminJobs,
   mockProcessRetiredAdminJobs,
   mockProcessPendingIdentityMappingHistory,
+  mockProcessAccountDeletionRecovery,
 } = vi.hoisted(() => ({
   mockProcessPendingTenantDeletionJobs: vi.fn(),
   mockProcessPendingUserImportJobs: vi.fn(),
@@ -34,6 +35,11 @@ const {
   mockProcessPendingGenericAdminJobs: vi.fn(),
   mockProcessRetiredAdminJobs: vi.fn(),
   mockProcessPendingIdentityMappingHistory: vi.fn(),
+  mockProcessAccountDeletionRecovery: vi.fn(async () => ({ attempted: 0, failed: 0 })),
+}));
+
+vi.mock('../account-deletion-recovery', () => ({
+  processAccountDeletionRecovery: mockProcessAccountDeletionRecovery,
 }));
 
 vi.mock('../identity-mapping-history-maintenance', () => ({
@@ -194,6 +200,24 @@ describe('scheduled admin job queues', () => {
     expect(mockRefreshTenantDatabaseHealth).not.toHaveBeenCalled();
     expect(mockRefreshTenantDatabaseReconciliation).not.toHaveBeenCalled();
     expect(mockProcessLoggingStorageMaintenanceJobs).not.toHaveBeenCalled();
+  });
+
+  it('runs the account deletion recovery in the interactive schedule only, isolating its failure', async () => {
+    mockProcessAccountDeletionRecovery.mockRejectedValueOnce(new Error('core_unavailable'));
+
+    await processInteractiveAdminJobQueues(env as never, log);
+
+    expect(mockProcessAccountDeletionRecovery).toHaveBeenCalledWith(env, log);
+    expect(log.error).toHaveBeenCalledWith(
+      'Account deletion recovery failed',
+      {},
+      expect.any(Error)
+    );
+    expect(mockProcessPendingGenericAdminJobs).toHaveBeenCalledWith(env, log);
+
+    mockProcessAccountDeletionRecovery.mockClear();
+    await processScheduledAdminJobQueues(env as never, log);
+    expect(mockProcessAccountDeletionRecovery).not.toHaveBeenCalled();
   });
 
   it('continues interactive queues when one processor fails', async () => {

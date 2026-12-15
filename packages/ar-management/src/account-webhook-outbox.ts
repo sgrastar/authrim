@@ -639,7 +639,10 @@ export async function processScheduledAccountWebhookOutbox(
           await pruneExpiredAccountWebhookSnapshots(
             store.adapter,
             target.tenantId,
-            (options.now ?? Date.now)()
+            (options.now ?? Date.now)(),
+            env.AUTHRIM_CONFIG
+              ? { kv: env.AUTHRIM_CONFIG, bindingRef: store.bindingRef }
+              : undefined
           );
         } catch {
           // Payload materialization independently enforces expiry. A cleanup failure must not

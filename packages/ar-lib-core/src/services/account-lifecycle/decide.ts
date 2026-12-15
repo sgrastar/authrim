@@ -13,7 +13,8 @@ export type AccountLifecycleErrorCode =
   | 'account_lifecycle_conflict'
   | 'account_lifecycle_terminal'
   | 'account_status_metadata_key_invalid'
-  | 'lifecycle_divergence_terminal';
+  | 'lifecycle_divergence_terminal'
+  | 'account_deletion_plan_invalid';
 
 export class AccountLifecycleError extends Error {
   constructor(readonly code: AccountLifecycleErrorCode) {
@@ -40,6 +41,22 @@ export interface CoreLifecycleSnapshot {
   metadata: Record<string, unknown>;
   versionMs: number | null;
   operationId: string | null;
+  /** Read only for a deletion's acceptance or adoption (readCoreLifecycleSnapshot `deletion`). */
+  deletion?: CoreDeletionColumns;
+}
+
+/** The Core columns a deletion's preconditions read, with the snapshot (same read). */
+export interface CoreDeletionColumns {
+  accountType: string;
+  accountRouteGeneration: number;
+  deletedAt: number | null;
+  /**
+   * A legal hold stands: the hold authority columns are not inactive, or an active hold row
+   * exists for the account (the same reading as the hold guards).
+   */
+  held: boolean;
+  /** The account's guest lifecycle is being deleted by the guest saga (K8). */
+  guestDeleting: boolean;
 }
 
 const METADATA_KEY = /^[a-z][a-z0-9_]{0,63}$/u;
@@ -49,11 +66,18 @@ const METADATA_KEY = /^[a-z][a-z0-9_]{0,63}$/u;
  * the CAS follow). "Superseded" compares request-order times only.
  */
 export const LIFECYCLE_REQUESTED_AT_KEY = 'lifecycle_requested_at_ms';
+/**
+ * The account deletion's persisted plan (what the deletion was asked to do, for resume and
+ * recovery). Written only through a request's `deletionPlan` with lifecycle `deleting`; every
+ * later transition carries it (decide keeps the metadata it does not own).
+ */
+export const LIFECYCLE_DELETION_PLAN_KEY = 'lifecycle_deletion_plan';
 const RESERVED_KEYS = new Set([
   'status',
   'lifecycle_version_ms',
   'lifecycle_operation_id',
   LIFECYCLE_REQUESTED_AT_KEY,
+  LIFECYCLE_DELETION_PLAN_KEY,
 ]);
 /** Significant decimal digits a double carries through parse and stringify. */
 const SAFE_SIGNIFICANT_DIGITS = 15;
@@ -295,6 +319,11 @@ export interface LifecycleTransitionRequest {
    * set meanwhile by another operation wins): the request is then superseded.
    */
   keepLifecycles?: readonly string[];
+  /**
+   * The account deletion's plan (LIFECYCLE_DELETION_PLAN_KEY), written with the move to
+   * `deleting` only. The same operation repeated with another plan is a conflict.
+   */
+  deletionPlan?: Record<string, unknown>;
 }
 
 export type LifecycleDecision =
@@ -323,6 +352,8 @@ export function decideLifecycleTransition(
   versionMs: number
 ): LifecycleDecision {
   validateMetadataPatch(request.metadataPatch);
+  if (request.deletionPlan !== undefined && request.lifecycleState !== 'deleting')
+    throw new AccountLifecycleError('account_deletion_plan_invalid');
   const terminal = request.lifecycleState === 'deleting' || request.lifecycleState === 'deleted';
   const sameOperation = snapshot.operationId === request.operationId;
   if (sameOperation) {
@@ -331,7 +362,9 @@ export function decideLifecycleTransition(
       (request.status === undefined || snapshot.metadata.status === request.status) &&
       Object.entries(request.metadataPatch ?? {}).every(([key, value]) =>
         sameJson(snapshot.metadata[key], value)
-      );
+      ) &&
+      (request.deletionPlan === undefined ||
+        sameJson(snapshot.metadata[LIFECYCLE_DELETION_PLAN_KEY], request.deletionPlan));
     if (!sameContent) throw new AccountLifecycleError('account_lifecycle_conflict');
     return { kind: 'already_applied', versionMs: snapshot.versionMs };
   }
@@ -354,6 +387,9 @@ export function decideLifecycleTransition(
     ...snapshot.metadata,
     ...(request.metadataPatch ?? {}),
     ...(request.status !== undefined ? { status: request.status } : {}),
+    ...(request.deletionPlan !== undefined
+      ? { [LIFECYCLE_DELETION_PLAN_KEY]: request.deletionPlan }
+      : {}),
     lifecycle_version_ms: versionMs,
     lifecycle_operation_id: request.operationId,
     // A new request was asked for now: its own version is its request time.

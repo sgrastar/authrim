@@ -13,6 +13,7 @@ import {
   parseAccountMetadata,
   recordedLifecycleOperation,
   recordedLifecycleVersion,
+  type CoreDeletionColumns,
   type CoreLifecycleSnapshot,
 } from './decide';
 
@@ -27,16 +28,44 @@ interface SnapshotRow {
   registration_state: string | null;
 }
 
+interface DeletionColumnsRow {
+  account_type: string;
+  account_route_generation: number | string;
+  deleted_at: number | string | null;
+  held: number | string;
+  guest_deleting: number | string;
+}
+
+/**
+ * The deletion's extra columns (hold, guest phase, route generation), selected in the same read
+ * as the snapshot. Only a deletion asks for them: every other transition keeps its SQL as it is.
+ */
+const DELETION_COLUMNS_SQL = `,
+            a.account_type AS account_type,
+            a.account_route_generation AS account_route_generation,
+            a.deleted_at AS deleted_at,
+            CASE WHEN a.legal_hold_state = 'inactive' AND a.legal_hold_active = 0
+                       AND a.active_legal_hold_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM legal_holds h
+                         WHERE h.tenant_id = a.tenant_id AND h.subject_id = a.id
+                           AND h.subject_type = 'account' AND h.state = 'active')
+                 THEN 0 ELSE 1 END AS held,
+            CASE WHEN EXISTS (SELECT 1 FROM guest_accounts g
+                   WHERE g.tenant_id = a.tenant_id AND g.user_id = a.user_id
+                     AND g.phase = 'deleting')
+                 THEN 1 ELSE 0 END AS guest_deleting`;
+
 export async function readCoreLifecycleSnapshot(
   adapter: DatabaseAdapter,
-  input: { tenantId: string; userId: string; expectedAccountId?: string }
+  input: { tenantId: string; userId: string; expectedAccountId?: string },
+  options: { deletion?: boolean } = {}
 ): Promise<CoreLifecycleSnapshot | null> {
-  const row = await adapter.queryOne<SnapshotRow>(
+  const row = await adapter.queryOne<SnapshotRow & Partial<DeletionColumnsRow>>(
     `SELECT a.id AS id, a.user_id AS user_id, a.lifecycle_state AS lifecycle_state,
             a.metadata_json AS metadata_json, a.primary_subject_id AS primary_subject_id,
             a.directory_publication_state AS directory_publication_state,
             a.registration_state AS registration_state,
-            s.lifecycle_state AS subject_lifecycle_state
+            s.lifecycle_state AS subject_lifecycle_state${options.deletion ? DELETION_COLUMNS_SQL : ''}
        FROM identity_accounts a
        LEFT JOIN identity_subjects s ON s.id = a.primary_subject_id AND s.tenant_id = a.tenant_id
       WHERE a.user_id = ? AND a.tenant_id = ?${input.expectedAccountId === undefined ? '' : ' AND a.id = ?'}
@@ -63,7 +92,30 @@ export async function readCoreLifecycleSnapshot(
     metadata,
     versionMs: recordedLifecycleVersion(metadata),
     operationId: recordedLifecycleOperation(metadata),
+    ...(options.deletion ? { deletion: deletionColumns(row) } : {}),
   };
+}
+
+function deletionColumns(row: Partial<DeletionColumnsRow>): CoreDeletionColumns {
+  const generation = Number(row.account_route_generation);
+  if (typeof row.account_type !== 'string' || !Number.isSafeInteger(generation))
+    throw new Error('account_deletion_snapshot_invalid');
+  const deletedAt =
+    row.deleted_at === null || row.deleted_at === undefined ? null : Number(row.deleted_at);
+  return {
+    accountType: row.account_type,
+    accountRouteGeneration: generation,
+    deletedAt: deletedAt !== null && Number.isSafeInteger(deletedAt) ? deletedAt : null,
+    held: Number(row.held) !== 0,
+    guestDeleting: Number(row.guest_deleting) !== 0,
+  };
+}
+
+/** An extra condition on the CAS statement (a deletion's acceptance predicate). */
+export interface LifecycleCasPredicate {
+  /** SQL over `identity_accounts` (unqualified columns), joined to the CAS WHERE with AND. */
+  sql: string;
+  params: readonly unknown[];
 }
 
 /**
@@ -109,7 +161,7 @@ export function buildLifecycleCasStatements(
   snapshot: CoreLifecycleSnapshot,
   next: { lifecycleState: string; metadataJson: string; versionMs: number },
   coCommitted: readonly PreparedStatement[] = [],
-  options: { accountOnly?: boolean } = {}
+  options: { accountOnly?: boolean; casPredicate?: LifecycleCasPredicate } = {}
 ): PreparedStatement[] {
   const metadataMatch =
     snapshot.metadataJson === null ? 'metadata_json IS NULL' : 'metadata_json = ?';
@@ -122,7 +174,7 @@ export function buildLifecycleCasStatements(
                    updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
              WHERE id = ? AND tenant_id = ? AND user_id = ?
                AND lifecycle_state = ? AND ${metadataMatch}
-               AND lifecycle_state <> 'deleted'`,
+               AND lifecycle_state <> 'deleted'${options.casPredicate ? `\n               AND (${options.casPredicate.sql})` : ''}`,
       params: [
         next.lifecycleState,
         next.metadataJson,
@@ -133,6 +185,7 @@ export function buildLifecycleCasStatements(
         snapshot.userId,
         snapshot.lifecycleState,
         ...(snapshot.metadataJson === null ? [] : [snapshot.metadataJson]),
+        ...(options.casPredicate?.params ?? []),
       ],
       expectedRowsAffected: 1,
     },

@@ -520,6 +520,7 @@ export {
   createEnvAccountAuthStateFollower,
 } from './services/session-revocation-store';
 export * from './services/account-lifecycle';
+export * from './services/pii-operation-neutralisation';
 export * from './services/tenant-database-health';
 export * from './services/tenant-backup-policy';
 export * from './services/tenant-database-naming';
@@ -896,6 +897,9 @@ export {
   captureAccountDeletionSnapshot,
   persistAccountEmailMutation,
   pruneExpiredAccountWebhookSnapshots,
+  ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE,
+  accountWebhookSnapshotPruneCursorKey,
+  type AccountWebhookSnapshotPruneCursor,
   readAccountWebhookSnapshot,
   redactAccountWebhookEmailSnapshots,
   type AccountWebhookSnapshotOwner,
