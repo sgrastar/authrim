@@ -29015,7 +29015,9 @@ paths:
         tier are rejected. `expires_at` is in Unix seconds, as for group memberships and group role
         assignments (milliseconds are refused with 400); responses give it in seconds too. A role
         whose stored `grant_tier` is below what its wildcards need (`*` / `*:*`: 3, `resource:*`:
-        2) is not assigned: 409 `role_grant_tier_below_wildcard`.
+        2) is not assigned: 409 `role_grant_tier_below_wildcard`. A user that does not exist, or
+        is being deleted or deleted (also when the deletion is accepted while the request runs), gets
+        404 (`user_not_found` when the deletion won the race).
       responses:
         '201':
           $ref: '#/components/responses/UserRoleAssign'
@@ -29024,6 +29026,8 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
+          $ref: '#/components/responses/Error'
+        '404':
           $ref: '#/components/responses/Error'
         '409':
           $ref: '#/components/responses/Error'
@@ -74466,7 +74470,8 @@ components:
       properties:
         stage:
           type: string
-          enum: [cleanup, account_id, email_exact, external_core, external_pii, verify]
+          enum:
+            [cleanup, retire_deleted, account_id, email_exact, external_core, external_pii, verify]
         targetIndex: { type: integer, minimum: 0, maximum: 4096 }
         afterCreatedAt: { type: integer, minimum: 0, format: int64 }
         afterId: { type: string }

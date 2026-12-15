@@ -140,6 +140,7 @@ export async function advanceToSmoke(
   });
   const stages = [
     'cleanup',
+    'retire_deleted',
     'account_id',
     'email_exact',
     'external_core',

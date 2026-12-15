@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
+import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -234,13 +235,21 @@ describe('AccountDirectoryRemovalCoordinator', () => {
     }
   }
 
-  function coordinator() {
+  function coordinator(now = 100) {
     return new AccountDirectoryRemovalCoordinator({
       tenantCore: tenant.binding,
       lookupForBucket: async () => lookup.binding,
-      now: () => 100,
+      now: () => now,
     });
   }
+
+  const routeRows = () =>
+    lookupDatabase
+      .prepare(
+        `SELECT index_kind, lifecycle_state, runtime_route_status, disabled_at, retired_at
+           FROM lookup_identifiers ORDER BY index_kind`
+      )
+      .all();
 
   it('disables every account index, releases reservations, and completes the outbox', async () => {
     const input = await removal();
@@ -288,5 +297,143 @@ describe('AccountDirectoryRemovalCoordinator', () => {
     expect(
       lookupDatabase.prepare(`SELECT DISTINCT lifecycle_state FROM lookup_identifiers`).all()
     ).toEqual([{ lifecycle_state: 'active' }]);
+  });
+
+  describe('account-scope retirement (spec §4 T)', () => {
+    it('T1 retires every account index, T2 releases the reservation; an unlink does not retire', async () => {
+      const input = await removal();
+      await seed(input);
+      await coordinator().remove(input.publication);
+      expect(routeRows()).toEqual([
+        {
+          index_kind: 'account_id',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          disabled_at: 100,
+          retired_at: 100,
+        },
+        {
+          index_kind: 'email_exact',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          disabled_at: 100,
+          retired_at: 100,
+        },
+      ]);
+      expect(
+        lookupDatabase
+          .prepare(
+            `SELECT SUM(estimated_active_identifier_count) AS count FROM lookup_bucket_counters`
+          )
+          .get()
+      ).toEqual({ count: 0 });
+    });
+
+    it('an identifier unlink disables without retiring', async () => {
+      const input = await removal('identifier');
+      await seed(input);
+      await coordinator().remove(input.publication);
+      expect(routeRows()).toEqual([
+        {
+          index_kind: 'email_exact',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          disabled_at: 100,
+          retired_at: null,
+        },
+      ]);
+    });
+
+    it('writes a retired row for an index whose route row is absent (lost publish, restore)', async () => {
+      const input = await removal();
+      await seed(input);
+      lookupDatabase.exec(`DELETE FROM lookup_identifiers WHERE index_kind = 'account_id'`);
+      await coordinator().remove(input.publication);
+      expect(routeRows()).toEqual([
+        expect.objectContaining({
+          index_kind: 'account_id',
+          lifecycle_state: 'disabled',
+          retired_at: 100,
+        }),
+        expect.objectContaining({
+          index_kind: 'email_exact',
+          lifecycle_state: 'disabled',
+          retired_at: 100,
+        }),
+      ]);
+      expect(
+        lookupDatabase
+          .prepare(
+            `SELECT route_projection_json FROM lookup_identifiers WHERE index_kind = 'account_id'`
+          )
+          .get()
+      ).toEqual({ route_projection_json: JSON.stringify(input.publication.routeProjection) });
+    });
+
+    it('a rerun keeps the first retirement time', async () => {
+      const input = await removal();
+      await seed(input);
+      await coordinator(100).remove(input.publication);
+      await coordinator(200).remove(input.publication);
+      expect(
+        lookupDatabase
+          .prepare(`SELECT DISTINCT retired_at, disabled_at FROM lookup_identifiers`)
+          .all()
+      ).toEqual([{ retired_at: 100, disabled_at: 100 }]);
+    });
+
+    it('a retired row can never be pending or active again (CHECK)', async () => {
+      const input = await removal();
+      await seed(input);
+      await coordinator().remove(input.publication);
+      for (const state of ['pending', 'active']) {
+        expect(() =>
+          lookupDatabase
+            .prepare(
+              `UPDATE lookup_identifiers SET lifecycle_state = ? WHERE index_kind = 'email_exact'`
+            )
+            .run(state)
+        ).toThrow(/CHECK constraint failed/u);
+      }
+    });
+
+    it('refuses a reservation of a retired identifier for the deleted account; another account may reserve it', async () => {
+      const input = await removal();
+      await seed(input);
+      await coordinator().remove(input.publication);
+      const reservations = new InitialAccountIdentifierReservationService({
+        lookupForBucket: async () => lookup.binding,
+        now: () => 300,
+      });
+      const replay = {
+        operationId: 'create-a-replay',
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        idempotencyKey: 'create-a-replay',
+        routeProjection: input.publication.routeProjection,
+        indexes: [input.accountIndex, input.emailIndex],
+      };
+      await expect(reservations.reserve(replay)).rejects.toThrow(
+        'directory_identifier_reservation_conflict'
+      );
+      expect(
+        lookupDatabase
+          .prepare(
+            `SELECT account_id, operation_id, claim_state FROM lookup_identifier_claims
+              WHERE claim_kind = 'reservation'`
+          )
+          .get()
+      ).toEqual({ account_id: 'account-a', operation_id: 'create-a', claim_state: 'released' });
+
+      await expect(
+        reservations.reserve({
+          ...replay,
+          operationId: 'create-b',
+          idempotencyKey: 'create-b',
+          accountId: 'account-b',
+          indexes: [await createLookupBlindIndex('account_id', 'account-b', KEY), input.emailIndex],
+        })
+      ).resolves.toEqual({ reservedCount: 1 });
+    });
   });
 });

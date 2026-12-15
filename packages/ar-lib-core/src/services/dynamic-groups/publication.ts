@@ -52,6 +52,12 @@ import {
   GROUPS_SETTINGS_CATEGORY,
 } from '../../types/settings/groups';
 import { syncDynamicGroupCatalog } from './canonical';
+import {
+  LIVE_SUBJECT_EXISTS_SQL,
+  liveSubjectGuard,
+  liveSubjectGuards,
+  SubjectRemovedError,
+} from '../account-lifecycle/live-subject-guard';
 import { selfWritableRoleGroups } from './role-guard';
 import { loadGroupFields, type SavedGroupInputReader } from './inputs';
 import type { DynamicGroupStore, GroupInputReader, GroupSnapshot } from './store';
@@ -227,6 +233,9 @@ function replaceStatements(
     AND account.user_id = ? AND account.lifecycle_state = 'active')`;
   const fenceParams = [tenantId, subjectId, ref, tenantId, subjectId];
   return [
+    // K3: the subject's S0 first (before the advisory lock, the order of every K3 writer). The
+    // fence above already refuses a subject that is not active; S0 serialises with an acceptance.
+    liveSubjectGuard(tenantId, subjectId).lockStatement,
     ...(account.getType() === 'postgres'
       ? [
           {
@@ -287,15 +296,17 @@ function replaceStatements(
  * generation (`''`): its rows were not written by a publication on record (see below).
  */
 function pendingStatement(tenantId: string, subjectId: string, now: number): PreparedStatement {
+  // K3: created only for a live subject (the batch puts its S0 first); a removed subject's rows
+  // are deleted by the deletion, and its cache entry with them.
   return {
     sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
         input_revision, publication_generation, published_at, invalidation_pending)
-      VALUES (?, 'user_evaluation', ?, ?, 0, '', CAST(? AS BIGINT), 1)
+      SELECT ?, 'user_evaluation', ?, ?, 0, '', CAST(? AS BIGINT), 1 WHERE ${LIVE_SUBJECT_EXISTS_SQL}
       ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
         user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
         publication_generation = COALESCE(dynamic_group_evaluations.publication_generation, ''),
         invalidation_pending = 1`,
-    params: [tenantId, subjectId, subjectId, now],
+    params: [tenantId, subjectId, subjectId, now, tenantId, subjectId],
   };
 }
 
@@ -309,7 +320,10 @@ async function markStale(
   const condition =
     bound === null ? '' : 'ref' in bound ? ' AND source_ref = ?' : ' AND source_ref < ?';
   const value = bound === null ? [] : ['ref' in bound ? bound.ref : refsUpTo(bound.upTo)];
-  const [result] = await account.batch([
+  const [, result] = await account.batch([
+    // K3: S0 first, for the gated pending mark. A removed subject is not an error: the expiry
+    // only reduces.
+    liveSubjectGuard(tenantId, subjectId).lockStatement,
     {
       sql: `UPDATE group_memberships SET stale_after = ?, updated_at = ?
         WHERE tenant_id = ? AND subject_id = ? AND assignment_source = 'dynamic'${condition}
@@ -453,9 +467,11 @@ export async function publishDynamicMemberships(
       [...new Set(active.map((row) => row.group_id))].sort().join('\n') === groupIds.join('\n');
     if (current) return { status: 'current', generation, groupIds };
     await requireCanonicalGroups(store, groupIds);
-    await account.batch(
+    const [locked] = await account.batch(
       replaceStatements(account, tenantId, subjectId, ref, groupIds, expiry, now, undecided)
     );
+    // An absent, deleting or deleted subject: nothing was published (the fence refused it).
+    if (locked.rowsAffected < 1) throw new SubjectRemovedError();
     written = ref;
     // Two databases: read the committed result again first, whatever the invalidation does.
     let after: GroupSnapshot | null = null;
@@ -556,41 +572,68 @@ export async function expireDynamicGroupMemberships(
   groupId: string,
   options: DynamicPublicationOptions = {}
 ): Promise<string[]> {
-  const now = nowSeconds();
-  const subjects = (
-    await account.query<{ subject_id: string }>(
-      `SELECT DISTINCT subject_id FROM group_memberships WHERE tenant_id = ? AND group_id = ?
-        AND assignment_source = 'dynamic' AND (stale_after IS NULL OR stale_after > ?)`,
-      [tenantId, groupId, now],
-      primary
+  // K3 (H7 bulk rule): a batch touches only the subjects it locked. The subjects are listed, then
+  // expired in sorted chunks, each batch with one S0 per subject of the chunk and its statements
+  // restricted to the chunk; the listing is run again (without the subjects done) until no new
+  // subject appears, at most EXPIRE_ROUNDS times. A subject added after the last round is handled
+  // by its own next publication.
+  const done = new Set<string>();
+  for (let round = 0; round < EXPIRE_ROUNDS; round++) {
+    const now = nowSeconds();
+    const listed = (
+      await account.query<{ subject_id: string }>(
+        `SELECT DISTINCT subject_id FROM group_memberships WHERE tenant_id = ? AND group_id = ?
+          AND assignment_source = 'dynamic' AND (stale_after IS NULL OR stale_after > ?)`,
+        [tenantId, groupId, now],
+        primary
+      )
     )
-  ).map((row) => row.subject_id);
-  if (!subjects.length) return [];
-  // The pending marks first (they name the rows still granting), then the expiry: one batch.
-  await account.batch([
-    {
-      sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
-          input_revision, publication_generation, published_at, invalidation_pending)
-        SELECT DISTINCT tenant_id, 'user_evaluation', subject_id, subject_id, 0, '',
-          CAST(? AS BIGINT), 1 FROM group_memberships
-          WHERE tenant_id = ? AND group_id = ? AND assignment_source = 'dynamic'
-            AND (stale_after IS NULL OR stale_after > ?)
-        ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
-          user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
-          publication_generation = COALESCE(dynamic_group_evaluations.publication_generation, ''),
-          invalidation_pending = 1`,
-      params: [now, tenantId, groupId, now],
-    },
-    {
-      sql: `UPDATE group_memberships SET stale_after = ?, updated_at = ?
-        WHERE tenant_id = ? AND group_id = ? AND assignment_source = 'dynamic'
-          AND (stale_after IS NULL OR stale_after > ?)`,
-      params: [now, now, tenantId, groupId, now],
-    },
-  ]);
+      .map((row) => row.subject_id)
+      .filter((subjectId) => !done.has(subjectId))
+      .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    if (!listed.length) break;
+    for (let start = 0; start < listed.length; start += EXPIRE_CHUNK) {
+      const chunk = listed.slice(start, start + EXPIRE_CHUNK);
+      const inChunk = `subject_id IN (${chunk.map(() => '?').join(', ')})`;
+      // The pending marks first (they name the rows still granting), then the expiry: one batch.
+      await account.batch([
+        ...liveSubjectGuards(tenantId, chunk).map((guard) => guard.lockStatement),
+        {
+          sql: `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+              input_revision, publication_generation, published_at, invalidation_pending)
+            SELECT DISTINCT tenant_id, 'user_evaluation', subject_id, subject_id, 0, '',
+              CAST(? AS BIGINT), 1 FROM group_memberships
+              WHERE tenant_id = ? AND group_id = ? AND assignment_source = 'dynamic'
+                AND (stale_after IS NULL OR stale_after > ?) AND ${inChunk}
+                AND EXISTS (SELECT 1 FROM identity_accounts a
+                  WHERE a.tenant_id = group_memberships.tenant_id
+                    AND a.user_id = group_memberships.subject_id
+                    AND a.lifecycle_state NOT IN ('deleting', 'deleted'))
+            ON CONFLICT (tenant_id, eval_kind, eval_key) DO UPDATE SET
+              user_id = COALESCE(dynamic_group_evaluations.user_id, excluded.user_id),
+              publication_generation = COALESCE(dynamic_group_evaluations.publication_generation, ''),
+              invalidation_pending = 1`,
+          params: [now, tenantId, groupId, now, ...chunk],
+        },
+        {
+          sql: `UPDATE group_memberships SET stale_after = ?, updated_at = ?
+            WHERE tenant_id = ? AND group_id = ? AND assignment_source = 'dynamic'
+              AND (stale_after IS NULL OR stale_after > ?) AND ${inChunk}`,
+          params: [now, now, tenantId, groupId, now, ...chunk],
+        },
+      ]);
+      for (const subjectId of chunk) done.add(subjectId);
+    }
+  }
+  const subjects = [...done];
   for (const subjectId of subjects) await invalidate(account, options, tenantId, subjectId, null);
   return subjects;
 }
+
+/** The H7 bulk rule: subjects per batch (one S0 each, within the bound-parameter limits). */
+const EXPIRE_CHUNK = 90;
+/** The H7 bulk rule: listings of the group's subjects per call. */
+const EXPIRE_ROUNDS = 5;
 
 export type DynamicEvaluationPublication =
   | DynamicPublicationResult
@@ -598,7 +641,11 @@ export type DynamicEvaluationPublication =
   | { status: 'expiry_pending'; error: string };
 
 const errorCode = (error: unknown, fallback: string) =>
-  error instanceof Error && /^group_[a-z_]+$/.test(error.message) ? error.message : fallback;
+  error instanceof SubjectRemovedError
+    ? 'subject_removed'
+    : error instanceof Error && /^group_[a-z_]+$/.test(error.message)
+      ? error.message
+      : fallback;
 
 /**
  * Evaluates the subject, then publishes the committed result into its account database. An

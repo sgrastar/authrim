@@ -2,8 +2,15 @@ import { withGroupInputWrite } from '../dynamic-groups/write-boundary';
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
-import { mutateAccountPiiRecord } from '../../repositories/pii/account-pii-record';
-import { buildPiiAccountWebhookOutboxInsert } from '../account-webhook-snapshots';
+import {
+  mutateAccountPiiRecord,
+  serializeAccountWebhookSnapshots,
+} from '../../repositories/pii/account-pii-record';
+import {
+  ACCOUNT_UPDATED_SNAPSHOT_SLOT,
+  ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
+  buildPiiAccountWebhookOutboxInsert,
+} from '../account-webhook-snapshots';
 import type { CustomClaimSchema } from './resolver';
 import { SchemaLoader } from './schema-loader';
 import { UserCustomDataFetcher } from './data-fetcher';
@@ -548,20 +555,44 @@ async function persistCustomClaimWriteInternal(
     setCustomAttributes: validation.piiValues,
     removeCustomAttributeKeys: validation.piiKeysToDelete,
     now,
-    extraBatchStatements: ({ now: commitNow }) => ({
-      statements: account
-        ? [
-            buildPiiAccountWebhookOutboxInsert({
-              id: `evt_${crypto.randomUUID().replace(/-/g, '')}`,
-              tenantId,
-              userId,
-              eventType: 'account.updated',
-              registrationState: account.registration_state,
-              changedField: 'custom_profile',
-              occurredAt: commitNow,
-            }),
-          ]
-        : [],
-    }),
+    extraBatchStatements: ({ now: commitNow, nextWebhookSnapshots, rowAccountId }) => {
+      if (!account) return { statements: [] };
+      const eventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
+      // One replaceable slot per account for this event class, overwritten by every write, so the
+      // document does not grow. It carries no e-mail: prune and delivery never select it. The
+      // outbox row is gated on the exact snapshot text this attempt's CAS writes (it holds this
+      // attempt's random event id), so a lost CAS leaves no event behind.
+      const webhookSnapshots = {
+        ...nextWebhookSnapshots,
+        [ACCOUNT_UPDATED_SNAPSHOT_SLOT]: {
+          account_id: rowAccountId,
+          event_type: 'account.updated',
+          registration_state: account.registration_state,
+          email_before_json: null,
+          email_after_json: null,
+          created_at: commitNow,
+          expires_at: commitNow + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
+          event_id: eventId,
+        },
+      };
+      return {
+        webhookSnapshots,
+        statements: [
+          buildPiiAccountWebhookOutboxInsert({
+            id: eventId,
+            tenantId,
+            userId,
+            eventType: 'account.updated',
+            registrationState: account.registration_state,
+            changedField: 'custom_profile',
+            occurredAt: commitNow,
+            attemptSnapshot: {
+              accountId: rowAccountId,
+              webhookSnapshotJson: serializeAccountWebhookSnapshots(webhookSnapshots) ?? '',
+            },
+          }),
+        ],
+      };
+    },
   });
 }

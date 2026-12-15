@@ -327,6 +327,7 @@ const TENANT_DR_LOOKUP_PROGRESS_KEYS = new Set([
 ]);
 const TENANT_DR_LOOKUP_STAGES = new Set([
   'cleanup',
+  'retire_deleted',
   'account_id',
   'email_exact',
   'external_core',

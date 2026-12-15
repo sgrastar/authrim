@@ -6,3 +6,4 @@ export * from './write-boundary';
 export * from './canonical';
 export * from './publication';
 export * from './role-guard';
+export * from './evaluation-tombstone';

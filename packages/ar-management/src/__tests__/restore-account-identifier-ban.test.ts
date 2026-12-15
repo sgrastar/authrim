@@ -5,7 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync, type SQLiteDatabase, type SQLInputValue } from './test-sqlite';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
-import { accountIdentifierWriteBanStatement } from '@authrim/ar-lib-core/services/account-identifier-write-ban';
+import {
+  accountIdentifierWriteBanStatement,
+  accountIdentifierWriteGuard,
+  writeIdentifierImportBatch,
+} from '@authrim/ar-lib-core/services/account-identifier-write-ban';
+import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import {
   resolveInstalledSqliteDatasets,
   selectInstalledSqliteDatasets,
@@ -69,6 +74,25 @@ function readAdapter(database: SQLiteDatabase) {
 
 function run(database: SQLiteDatabase, statement: { sql: string; params?: unknown[] }) {
   return database.prepare(statement.sql).run(...((statement.params ?? []) as SQLInputValue[]));
+}
+
+/** The Admin store as an import writes it: a batch is one transaction. */
+function importAdapter(database: SQLiteDatabase): DatabaseAdapter {
+  return {
+    query: async (sql: string, params: unknown[] = []) =>
+      database.prepare(sql).all(...(params as SQLInputValue[])),
+    batch: async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+      database.exec('BEGIN');
+      try {
+        const results = statements.map((statement) => run(database, statement));
+        database.exec('COMMIT');
+        return results.map((result) => ({ success: true, rowsAffected: Number(result.changes) }));
+      } catch (error) {
+        database.exec('ROLLBACK');
+        throw error;
+      }
+    },
+  } as unknown as DatabaseAdapter;
 }
 
 async function phase8Plan(): Promise<PlannedInstalledSqliteDataset[]> {
@@ -257,6 +281,43 @@ describe('restore of the account identifier write ban', () => {
           epoch_or_version: 1,
         },
       ]);
+
+      // 4. An import batch naming that account: its B_w on the restored ban is a CHECK error.
+      const counts = () =>
+        target
+          .prepare(
+            `SELECT (SELECT COUNT(*) FROM mapped_identifiers) AS identifiers,
+                    (SELECT COUNT(*) FROM admin_coordination_state) AS coordination`
+          )
+          .get();
+      const before = counts();
+      const row = (accountId: string) => ({ accountId, value: `value-of-${accountId}` });
+      const statementsFor = (rows: ReadonlyArray<{ accountId: string; value: string }>) =>
+        rows.map(({ accountId, value }) => ({
+          sql: `INSERT INTO mapped_identifiers (id, tenant_id, record_kind, scope_name, account_id, identifier_value, created_at, updated_at)
+                VALUES (?, 'tenant-a', 'source_value', 'staff', ?, ?, 20, 20)`,
+          params: [`source:tenant-a:staff:${accountId}`, accountId, value],
+        }));
+      await expect(
+        importAdapter(target).batch([
+          ...accountIdentifierWriteGuard({ tenantId: 'tenant-a', accountIds: ['user-a'], now: 20 })
+            .openStatements,
+          ...statementsFor([row('user-a')]),
+        ])
+      ).rejects.toThrow(/CHECK constraint failed/);
+
+      // 5. The import left nothing; the refusal split rejects the banned account's row.
+      expect(counts()).toEqual(before);
+      const outcome = await writeIdentifierImportBatch({
+        db: importAdapter(target),
+        tenantId: 'tenant-a',
+        rows: [row('user-a')],
+        accountIdOf: ({ accountId }) => accountId,
+        statementsFor,
+        now: () => 20,
+      });
+      expect(outcome).toEqual({ written: [], refused: [row('user-a')] });
+      expect(counts()).toEqual(before);
     } finally {
       source.close();
       target.close();

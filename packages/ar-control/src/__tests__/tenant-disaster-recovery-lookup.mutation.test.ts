@@ -129,6 +129,11 @@ describe('lookup reprojection checkpoints', () => {
       'control_tenant_dr_lookup_stage_transition_invalid',
     ],
     [
+      'cleanup skipping the retirement of deleted accounts',
+      { nextStage: 'account_id' },
+      'control_tenant_dr_lookup_stage_transition_invalid',
+    ],
+    [
       'a backward stage',
       { stage: 'account_id', nextStage: 'cleanup' },
       'control_tenant_dr_lookup_stage_transition_invalid',
@@ -192,11 +197,11 @@ describe('lookup reprojection checkpoints', () => {
       { afterId: 'row' },
       { afterRowId: 1 },
     ]) {
-      await expect(checkpoint({ nextStage: 'account_id', ...patch })).rejects.toThrow(
+      await expect(checkpoint({ nextStage: 'retire_deleted', ...patch })).rejects.toThrow(
         'control_tenant_dr_lookup_cursor_invalid'
       );
     }
-    await expect(checkpoint({ nextStage: 'account_id' })).resolves.toMatchObject({
+    await expect(checkpoint({ nextStage: 'retire_deleted' })).resolves.toMatchObject({
       state: 'reprojecting_lookup',
     });
   });
@@ -292,6 +297,7 @@ describe('lookup reprojection checkpoints', () => {
 describe('lookup reprojection completion', () => {
   const STAGES = [
     'cleanup',
+    'retire_deleted',
     'account_id',
     'email_exact',
     'external_core',

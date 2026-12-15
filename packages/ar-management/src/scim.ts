@@ -35,6 +35,7 @@ import {
   resolveAccountDataContext,
   resolveAccountDataContextFromHono,
   hasMalformedPercentEscape,
+  isSubjectRemovedError,
 } from '@authrim/ar-lib-core';
 import {
   type DatabaseAdapter,
@@ -3539,6 +3540,11 @@ app.post('/Groups', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM create group error', { action: 'create_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3647,6 +3653,11 @@ app.put('/Groups/:id', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM replace group error', { action: 'replace_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3771,6 +3782,11 @@ app.patch('/Groups/:id', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM patch group error', { action: 'patch_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -4194,6 +4210,7 @@ async function processOperation(
       error as Error
     );
     if (isRoleTierBelowWildcardError(error)) return memberTierRefusalBulkResponse(method, bulkId);
+    if (isSubjectRemovedError(error)) return invalidGroupMemberBulkResponse(method, bulkId);
     if (error instanceof ScimIalCeilingError || error instanceof ScimMaxIALUnavailableError) {
       const refused = error instanceof ScimIalCeilingError;
       const status = refused ? '400' : '503';

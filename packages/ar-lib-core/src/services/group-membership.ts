@@ -6,6 +6,12 @@ import {
   type PreparedStatement,
 } from '../db';
 import { bumpGroupInputRevisionStatement } from '../db/group-input-mutations';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  liveSubjectGuard,
+  SubjectRemovedError,
+} from './account-lifecycle/live-subject-guard';
 import { invalidateSubjectRBACCache } from '../utils/rbac-cache';
 import { ROLE_TIER_BELOW_WILDCARD, roleTierCoversWildcards } from '../utils/permission-grammar';
 import type { TenantRBACDatabases } from './tenant-rbac';
@@ -410,10 +416,12 @@ function membershipStatement(
   input: MembershipKey & MembershipTimes,
   now: number = Math.floor(Date.now() / 1000)
 ): PreparedStatement {
+  // K3: written only for a live subject; the batch it is in puts the subject's S0 first.
   return {
     sql: `INSERT INTO group_memberships (id, tenant_id, group_id, subject_id, assignment_source,
           source_ref, starts_at, expires_at, stale_after, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT),
+          CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL}
           ON CONFLICT (tenant_id, group_id, subject_id, assignment_source, source_ref) DO UPDATE SET
           lifecycle_state = 'active', starts_at = excluded.starts_at, expires_at = excluded.expires_at,
           stale_after = excluded.stale_after, updated_at = excluded.updated_at`,
@@ -429,6 +437,8 @@ function membershipStatement(
       input.staleAfter ?? null,
       now,
       now,
+      tenantId,
+      subjectId,
     ],
   };
 }
@@ -436,21 +446,26 @@ function membershipStatement(
 const isDynamicGroupInputSource = (source: MembershipSource): boolean =>
   source === 'manual' || source === 'scim';
 
-async function executeWithOptionalInputRevisionBump(
+/**
+ * K3 for a revocation. A removed subject (absent, deleting or deleted) is a no-op by design, not
+ * an error: the revocation only marks existing rows of that subject revoked (it creates no row
+ * and moves none to another subject), and the deletion removes those rows anyway. The only
+ * row-creating statement is the input-revision bump, which is gated on a live subject and runs
+ * after the subject's S0 in the same batch, so it writes nothing for a removed subject.
+ */
+async function executeRevocationWithInputRevisionBump(
   account: DatabaseAdapter,
+  tenantId: string,
+  subjectId: string,
   statement: PreparedStatement,
   bump: PreparedStatement | null
 ) {
   if (!bump) {
-    await account.execute(statement.sql, statement.params);
+    // Reduction only (no row is created): no lock needed.
+    await account.execute(statement.sql, statement.params ?? []);
     return;
   }
-  if (typeof account.batch === 'function') {
-    await account.batch([statement, bump]);
-    return;
-  }
-  await account.execute(statement.sql, statement.params);
-  await account.execute(bump.sql, bump.params);
+  await batchForLiveSubjects(account, tenantId, [subjectId], [statement, bump]);
 }
 
 export async function upsertGroupMembership(
@@ -468,7 +483,17 @@ export async function upsertGroupMembership(
   const bump = isDynamicGroupInputSource(input.source)
     ? bumpGroupInputRevisionStatement(tenantId, subjectId)
     : null;
-  await executeWithOptionalInputRevisionBump(account, statement, bump);
+  // K3: S0 first, then the gated membership (and revision); a removed subject gets
+  // `SubjectRemovedError` and nothing is written.
+  await batchForLiveSubjects(
+    account,
+    tenantId,
+    [subjectId],
+    bump ? [statement, bump] : [statement],
+    {
+      requireLive: true,
+    }
+  );
   if (cache) await invalidateSubjectRBACCache(cache, tenantId, subjectId);
 }
 
@@ -497,24 +522,42 @@ export async function writeGroupMembership(
     'tenant_id=? AND group_id=? AND subject_id=? AND assignment_source=? AND source_ref=?';
   const returned = (rows: { id: string; updated_at: number | string }[]) =>
     rows[0] ? { id: rows[0].id, updatedAt: Number(rows[0].updated_at) } : null;
-  const inserted = returned(
-    await account.query<{ id: string; updated_at: number | string }>(
-      `INSERT INTO group_memberships (id, tenant_id, group_id, subject_id, assignment_source,
+  // K3: S0 first, then the insert gated on a live subject; a removed subject gets
+  // `SubjectRemovedError` and nothing is written.
+  const guard = liveSubjectGuard(tenantId, subjectId);
+  const insert: PreparedStatement = {
+    sql: `INSERT INTO group_memberships (id, tenant_id, group_id, subject_id, assignment_source,
           source_ref, starts_at, expires_at, stale_after, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT),
+          CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${guard.existsSql}
         ON CONFLICT (tenant_id, group_id, subject_id, assignment_source, source_ref) DO NOTHING
         RETURNING id, updated_at`,
-      [
-        crypto.randomUUID(),
-        ...key,
-        input.startsAt ?? null,
-        input.expiresAt ?? null,
-        input.staleAfter ?? null,
-        now,
-        now,
-      ]
-    )
-  );
+    params: [
+      crypto.randomUUID(),
+      ...key,
+      input.startsAt ?? null,
+      input.expiresAt ?? null,
+      input.staleAfter ?? null,
+      now,
+      now,
+      ...guard.existsParams,
+    ],
+  };
+  type Written = { id: string; updated_at: number | string };
+  let insertedRows: Written[];
+  if (typeof account.batchWithResults === 'function') {
+    const [locked, written] = await account.batchWithResults<Written>([
+      guard.lockStatement,
+      insert,
+    ]);
+    if (locked.rowsAffected < 1) throw new SubjectRemovedError();
+    insertedRows = written.rows;
+  } else {
+    const [locked] = await account.batch([guard.lockStatement]);
+    if (locked.rowsAffected < 1) throw new SubjectRemovedError();
+    insertedRows = await account.query<Written>(insert.sql, insert.params);
+  }
+  const inserted = returned(insertedRows);
   if (inserted) {
     if (isDynamicGroupInputSource(input.source)) {
       const bump = bumpGroupInputRevisionStatement(tenantId, subjectId);
@@ -569,7 +612,7 @@ export async function revokeGroupMembership(
   const bump = isDynamicGroupInputSource(input.source)
     ? bumpGroupInputRevisionStatement(tenantId, subjectId)
     : null;
-  await executeWithOptionalInputRevisionBump(account, statement, bump);
+  await executeRevocationWithInputRevisionBump(account, tenantId, subjectId, statement, bump);
   if (input.source === 'manual') {
     await expireDerivedDynamicMemberships(dbs, tenantId, subjectId, cache);
     return;
@@ -603,8 +646,10 @@ export async function revokeManualGroupMemberships(
   cache?: KVNamespace
 ) {
   const account = ensureDatabaseAdapter(dbs.account);
-  await executeWithOptionalInputRevisionBump(
+  await executeRevocationWithInputRevisionBump(
     account,
+    tenantId,
+    subjectId,
     {
       sql: `UPDATE group_memberships SET lifecycle_state='revoked', updated_at=?
      WHERE tenant_id=? AND subject_id=? AND group_id=? AND assignment_source='manual'`,
@@ -631,7 +676,12 @@ export async function replaceSourceMemberships(
   const sourceWhere = 'tenant_id=? AND subject_id=? AND assignment_source=? AND source_ref=?';
   const params = [tenantId, subjectId, source, sourceRef];
   // Keep stable membership IDs where the new set overlaps the old set (ownership records name them).
-  await account.batch([
+  // K3: the subject's S0 first (before the advisory lock, the order every K3 writer uses); the
+  // inserts are gated on a live subject, and a removed subject gets `SubjectRemovedError` (the
+  // revocations of the batch only reduce).
+  const guard = liveSubjectGuard(tenantId, subjectId);
+  const [locked] = await account.batch([
+    guard.lockStatement,
     ...(account.getType() === 'postgres'
       ? [
           {
@@ -652,5 +702,6 @@ export async function replaceSourceMemberships(
       ? [bumpGroupInputRevisionStatement(tenantId, subjectId)]
       : []),
   ]);
+  if (locked.rowsAffected < 1) throw new SubjectRemovedError();
   if (cache) await invalidateSubjectRBACCache(cache, tenantId, subjectId);
 }

@@ -66,6 +66,9 @@ const SPECS: readonly TableSpec[] = [
       'created_at',
       'updated_at',
       'disabled_at',
+      // A retirement (account deletion) is part of the row's state: it feeds the verification
+      // digest, so a retirement on the source after the copy read forces a recopy.
+      'retired_at',
     ],
     keyColumns: [
       'index_kind',
@@ -268,19 +271,74 @@ function rowKey(value: TableSpec, row: Record<string, SqlValue>): SqlValue[] {
   return value.keyColumns.map((column) => primitive(row[column]));
 }
 
+/** Retired on either side: a retirement is never undone by a copy. */
+const RETIRED_EITHER_SIDE =
+  'COALESCE(lookup_identifiers.retired_at, excluded.retired_at) IS NOT NULL';
+
+/**
+ * The identifier copy's own merge (spec §4 T). The columns are listed explicitly, not derived
+ * from the column list, so a new column cannot slip into the merge unreviewed. A retirement on
+ * either side wins: `retired_at` is kept once set, a retired row stays disabled, and a source row
+ * retired after the target's copy is merged even when the target row is newer.
+ */
+const IDENTIFIER_MERGE_SQL = `DO UPDATE SET
+         route_schema_version = excluded.route_schema_version,
+         account_route_generation = excluded.account_route_generation,
+         required_binding_route_generation = excluded.required_binding_route_generation,
+         residency_policy_id = excluded.residency_policy_id,
+         route_projection_json = excluded.route_projection_json,
+         tenant_lifecycle_state = excluded.tenant_lifecycle_state,
+         created_at = excluded.created_at,
+         updated_at = excluded.updated_at,
+         retired_at = COALESCE(lookup_identifiers.retired_at, excluded.retired_at),
+         lifecycle_state = CASE WHEN ${RETIRED_EITHER_SIDE}
+                                THEN 'disabled' ELSE excluded.lifecycle_state END,
+         runtime_route_status = CASE WHEN ${RETIRED_EITHER_SIDE}
+                                     THEN 'disabled' ELSE excluded.runtime_route_status END,
+         disabled_at = CASE WHEN ${RETIRED_EITHER_SIDE}
+                            THEN COALESCE(lookup_identifiers.disabled_at, excluded.disabled_at,
+                                          excluded.updated_at)
+                            ELSE excluded.disabled_at END
+       WHERE lookup_identifiers.updated_at < excluded.updated_at
+          OR (excluded.retired_at IS NOT NULL AND lookup_identifiers.retired_at IS NULL)`;
+
+/** The identifier columns the merge above writes; a test keeps it equal to the column list. */
+export const LOOKUP_IDENTIFIER_MERGED_COLUMNS = [
+  'route_schema_version',
+  'account_route_generation',
+  'required_binding_route_generation',
+  'residency_policy_id',
+  'route_projection_json',
+  'tenant_lifecycle_state',
+  'created_at',
+  'updated_at',
+  'retired_at',
+  'lifecycle_state',
+  'runtime_route_status',
+  'disabled_at',
+] as const;
+
+/** The columns of the identifier copy (and its verification digest), and its key. */
+export const LOOKUP_IDENTIFIER_COPY_COLUMNS: readonly string[] = SPECS[0].columns;
+export const LOOKUP_IDENTIFIER_CONFLICT_COLUMNS: readonly string[] = SPECS[0].conflictColumns;
+
 function insertStatement(
   database: D1Database,
   value: TableSpec,
   row: Record<string, SqlValue>
 ): D1PreparedStatement {
   const mutableColumns = value.columns.filter((column) => !value.conflictColumns.includes(column));
+  const merge =
+    value.name === 'identifiers'
+      ? IDENTIFIER_MERGE_SQL
+      : `DO UPDATE SET
+         ${mutableColumns.map((column) => `${column} = excluded.${column}`).join(', ')}
+       WHERE ${value.table}.updated_at < excluded.updated_at`;
   return database
     .prepare(
       `INSERT INTO ${value.table} (${value.columns.join(', ')})
        VALUES (${value.columns.map(() => '?').join(', ')})
-       ON CONFLICT (${value.conflictColumns.join(', ')}) DO UPDATE SET
-         ${mutableColumns.map((column) => `${column} = excluded.${column}`).join(', ')}
-       WHERE ${value.table}.updated_at < excluded.updated_at`
+       ON CONFLICT (${value.conflictColumns.join(', ')}) ${merge}`
     )
     .bind(...value.columns.map((column) => primitive(row[column])));
 }

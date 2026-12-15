@@ -1,4 +1,5 @@
 import {
+  accountIdentifierWriteBanStatement,
   createAuditLog,
   requireDedicatedAdminDatabaseAdapter,
   type Env,
@@ -29,12 +30,23 @@ import {
  */
 const MAX_ROUNDS = 5;
 
+/**
+ * Ban mode (`ban: true`, the full deletion; K6): first the account's identifier writes are banned
+ * for good (`B_d`, committed on its own). An import that held the account's key commits before the
+ * ban, so the reads below see its rows; any later import is refused. One empty read after the ban
+ * is therefore final. Without `ban` (the PII-only erasure) the account stays and may be imported
+ * again.
+ */
 export async function eraseAccountIdentifierValues(
   env: Env,
-  input: { tenantId: string; userId: string }
+  input: { tenantId: string; userId: string; ban?: boolean }
 ): Promise<void> {
   const admin = requireDedicatedAdminDatabaseAdapter(env, 'account-identifier-erasure');
   const { tenantId, userId } = input;
+  if (input.ban) {
+    const ban = accountIdentifierWriteBanStatement({ tenantId, userId, now: Date.now() });
+    await admin.execute(ban.sql, ban.params);
+  }
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const stored = await admin.query<{
       store_name: string;

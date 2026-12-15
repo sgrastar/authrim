@@ -84,6 +84,58 @@ function publicationIdentity(value: AccountDirectoryRemovalPublication): string 
   });
 }
 
+/**
+ * T1 (spec §4 T): an account-scope removal retires the index for good. The row is written even
+ * when it is absent (a restore or a lost publish), as a disabled/disabled row carrying
+ * `retired_at`; an existing row is disabled and keeps the first retirement time. A retired row
+ * can never be pending or active again (CHECK on `retired_at`), so no revival, cutover or bucket
+ * copy brings the deleted account's index back. Nothing clears `retired_at`.
+ */
+export function retireAccountIndex(
+  lookup: D1DatabaseSession,
+  publication: Pick<
+    AccountDirectoryRemovalPublication,
+    'tenantId' | 'accountId' | 'routeProjection'
+  >,
+  index: LookupBlindIndex,
+  now: number
+) {
+  const projection = publication.routeProjection;
+  return lookup
+    .prepare(
+      `INSERT INTO lookup_identifiers (
+         virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+         identifier_blind_digest, tenant_id, account_id, route_schema_version,
+         account_route_generation, required_binding_route_generation, residency_policy_id,
+         route_projection_json, tenant_lifecycle_state, runtime_route_status,
+         lifecycle_state, created_at, updated_at, disabled_at, retired_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'disabled', 'disabled', ?, ?, ?, ?)
+       ON CONFLICT (
+         virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+         identifier_blind_digest, tenant_id, account_id
+       ) DO UPDATE SET
+         lifecycle_state = 'disabled',
+         runtime_route_status = 'disabled',
+         disabled_at = COALESCE(lookup_identifiers.disabled_at, excluded.disabled_at),
+         retired_at = COALESCE(lookup_identifiers.retired_at, excluded.retired_at),
+         updated_at = excluded.updated_at`
+    )
+    .bind(
+      ...indexParams(index),
+      publication.tenantId,
+      publication.accountId,
+      projection.schemaVersion,
+      projection.accountRouteGeneration,
+      Math.max(...projection.targets.map((target) => target.requiredBindingRouteGeneration)),
+      projection.residencyPolicyId,
+      JSON.stringify(projection),
+      now,
+      now,
+      now,
+      now
+    );
+}
+
 export class AccountDirectoryRemovalCoordinator {
   constructor(private readonly dependencies: AccountDirectoryRemovalCoordinatorDependencies) {}
 
@@ -244,36 +296,38 @@ export class AccountDirectoryRemovalCoordinator {
             publication.accountId,
             fence
           ),
-        lookup
-          .prepare(
-            `UPDATE lookup_identifiers
-                SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
-                    disabled_at = COALESCE(disabled_at, ?), updated_at = ?
-              WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
-                AND hmac_key_generation = ? AND identifier_blind_digest = ?
-                AND tenant_id = ? AND account_id = ? AND lifecycle_state <> 'disabled'
-                AND NOT EXISTS (
-                  SELECT 1 FROM lookup_identifier_claims reservation
-                   WHERE reservation.claim_kind = 'reservation'
-                     AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
-                     AND reservation.tenant_id = lookup_identifiers.tenant_id
-                     AND reservation.index_kind = lookup_identifiers.index_kind
-                     AND reservation.normalization_version = lookup_identifiers.normalization_version
-                     AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
-                     AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
-                     AND reservation.claim_id = ''
-                     AND reservation.account_id = lookup_identifiers.account_id
-                     AND reservation.created_at > ?
-                )`
-          )
-          .bind(
-            now,
-            now,
-            ...indexParams(index),
-            publication.tenantId,
-            publication.accountId,
-            fence
-          ),
+        publication.scope === 'account'
+          ? retireAccountIndex(lookup, publication, index, now)
+          : lookup
+              .prepare(
+                `UPDATE lookup_identifiers
+                    SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
+                        disabled_at = COALESCE(disabled_at, ?), updated_at = ?
+                  WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                    AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                    AND tenant_id = ? AND account_id = ? AND lifecycle_state <> 'disabled'
+                    AND NOT EXISTS (
+                      SELECT 1 FROM lookup_identifier_claims reservation
+                       WHERE reservation.claim_kind = 'reservation'
+                         AND reservation.virtual_bucket = lookup_identifiers.virtual_bucket
+                         AND reservation.tenant_id = lookup_identifiers.tenant_id
+                         AND reservation.index_kind = lookup_identifiers.index_kind
+                         AND reservation.normalization_version = lookup_identifiers.normalization_version
+                         AND reservation.hmac_key_generation = lookup_identifiers.hmac_key_generation
+                         AND reservation.identifier_blind_digest = lookup_identifiers.identifier_blind_digest
+                         AND reservation.claim_id = ''
+                         AND reservation.account_id = lookup_identifiers.account_id
+                         AND reservation.created_at > ?
+                    )`
+              )
+              .bind(
+                now,
+                now,
+                ...indexParams(index),
+                publication.tenantId,
+                publication.accountId,
+                fence
+              ),
       ]);
       const active = await first<{ count: number | string }>(
         lookup,
@@ -285,6 +339,21 @@ export class AccountDirectoryRemovalCoordinator {
       );
       if (Number(active?.count ?? 0) !== 0 && !newerAdd) {
         throw new Error('directory_removal_lookup_reflection_failed');
+      }
+      if (publication.scope === 'account') {
+        // T3: the routed shard holds the retired row (a T1 that lost its write would leave the
+        // index revivable).
+        const retired = await first<{ retired_at: number | string | null }>(
+          lookup,
+          `SELECT retired_at FROM lookup_identifiers
+            WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+              AND hmac_key_generation = ? AND identifier_blind_digest = ?
+              AND tenant_id = ? AND account_id = ?`,
+          [...indexParams(index), publication.tenantId, publication.accountId]
+        );
+        if (retired?.retired_at === null || retired?.retired_at === undefined) {
+          throw new Error('directory_removal_lookup_retirement_failed');
+        }
       }
 
       if (index.indexKind !== 'account_id' && !newerAdd && !foreignReservation) {

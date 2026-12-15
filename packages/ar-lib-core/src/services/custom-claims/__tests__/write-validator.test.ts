@@ -466,11 +466,20 @@ describe('write-validator', () => {
             expect.stringContaining('"event_type":"account.updated"'),
             expect.any(Number),
             expect.any(Number),
+            // Gated on the snapshot text this attempt's CAS writes (its replaceable slot).
+            'default',
+            expect.any(String),
+            expect.stringContaining('"slot:account.updated"'),
           ],
         }),
       ]),
       { retry: false }
     );
+    const outbox = (piiDb.batch.mock.calls[0][0] as Array<{ sql: string; params: unknown[] }>).find(
+      ({ sql }) => sql.includes('INSERT INTO pii_event_outbox')
+    );
+    // The gate text holds this attempt's own event id.
+    expect(String(outbox?.params[8])).toContain(String(outbox?.params[0]));
     expect(coreDb.execute).not.toHaveBeenCalledWith(
       expect.stringContaining('INSERT INTO account_webhook_outbox'),
       expect.anything()

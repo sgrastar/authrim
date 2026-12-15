@@ -677,6 +677,41 @@ describe('adding an identifier again after it was removed', () => {
       expect(routeRows()).toEqual([]);
     });
 
+    it('never revives a retired route, even for an operation that won the reservation (spec §4 T)', async () => {
+      await add('account-a', 'op-1');
+      await remove('account-a', 'rm-1');
+      // The account's deletion retired the route while a reserve of a new add raced it: the
+      // reserve can win only the claim (written here directly), never the route.
+      lookupDatabase
+        .prepare(
+          `UPDATE lookup_identifiers SET retired_at = ? WHERE index_kind = 'external_subject'`
+        )
+        .run(clock);
+      clock += 10;
+      lookupDatabase
+        .prepare(
+          `UPDATE lookup_identifier_claims
+              SET operation_id = 'op-2', claim_state = 'reserved', lease_expires_at = ?,
+                  released_at = NULL, created_at = ?, updated_at = ?
+            WHERE claim_kind = 'reservation'`
+        )
+        .run(clock + 3600, clock, clock);
+      const routesBefore = routeRows();
+
+      await expect(coordinator().publish(await addition('account-a', 'op-2'))).rejects.toThrow(
+        'directory_lookup_pending_reflection_failed'
+      );
+      expect(routeRows()).toEqual(routesBefore);
+      expect(
+        lookupDatabase
+          .prepare(
+            `SELECT lifecycle_state, retired_at FROM lookup_identifiers WHERE index_kind = 'external_subject'`
+          )
+          .get()
+      ).toEqual({ lifecycle_state: 'disabled', retired_at: clock - 10 });
+      expect(await resolveAccounts()).toEqual([]);
+    });
+
     it('does not revive a disabled route for an operation that does not own the reservation', async () => {
       await add('account-a', 'op-1');
       await remove('account-a', 'rm-1');

@@ -105,9 +105,18 @@ describe('unsettled cross-database user writes in backup', () => {
         .find((stream) => stream.id === 'pii-d1')
         ?.tables.find((table) => table.name === piiAnchorSchema.table);
       expect(piiAnchorTable).toBeDefined();
+      // K3: the boundary is written only for a subject with a live Core row.
+      const coreTable = (name: string) =>
+        inventory.inspectedStreams
+          .find((stream) => stream.id === 'core-d1')
+          ?.tables.find((table) => table.name === name);
+      const coreSubjectTable = coreTable('identity_subjects');
+      const coreAccountTable = coreTable('identity_accounts');
+      expect(coreSubjectTable).toBeDefined();
+      expect(coreAccountTable).toBeDefined();
 
       for (const db of [core, restoredCore]) {
-        db.exec(`${coreBoundaryTable?.sql}; CREATE TABLE fixture_values (
+        db.exec(`${coreBoundaryTable?.sql}; ${coreSubjectTable?.sql}; ${coreAccountTable?.sql}; CREATE TABLE fixture_values (
           tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, value TEXT NOT NULL,
           PRIMARY KEY (tenant_id, user_id));`);
       }
@@ -118,6 +127,9 @@ describe('unsettled cross-database user writes in backup', () => {
       }
 
       core.exec("INSERT INTO fixture_values VALUES ('a','u','before')");
+      core.exec(
+        "INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state, registration_state, directory_publication_state, created_at, updated_at) VALUES ('account:u','a','u','user','active','registered','active',1,1)"
+      );
       pii.exec("INSERT INTO fixture_values VALUES ('a','u','before')");
       pii.exec(
         "INSERT INTO account_pii_records(tenant_id, account_id, user_id, subject_id, lifecycle_state, claims_json, custom_attributes_json, version, created_at, updated_at) VALUES ('a','account:u','u','subject:u','active','{}','{}',1,1,1)"

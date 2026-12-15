@@ -2,6 +2,7 @@ import {
   DynamicGroupStore,
   SavedGroupInputReader,
   ensureDatabaseAdapter,
+  isSubjectRemovedError,
   publishDynamicMemberships,
   removeDynamicGroup,
   syncDynamicGroupCatalog,
@@ -105,8 +106,9 @@ export async function processServiceGroupShard(
     for (const user of users) {
       try {
         await evaluate(user.user_id);
-      } catch {
-        failures++;
+      } catch (error) {
+        // K3: a subject deleted (or being deleted) is skipped, not a failure.
+        if (!isSubjectRemovedError(error)) failures++;
       }
     }
     const complete = users.length < pageSize;
@@ -168,7 +170,7 @@ export async function refreshExpiringDynamicMemberships(
   source: DatabaseAdapter,
   refresh: (userId: string) => Promise<void>,
   options: { renewBeforeSeconds: number; budget?: number }
-): Promise<{ visited: string[]; failures: number }> {
+): Promise<{ visited: string[]; failures: number; subjectRemoved: number }> {
   const now = Math.floor(Date.now() / 1000);
   const rows = await source.query<{ subject_id: string }>(
     `SELECT subject_id, MIN(stale_after) AS soonest FROM group_memberships
@@ -179,14 +181,17 @@ export async function refreshExpiringDynamicMemberships(
     { consistencyClass: 'primary_required' }
   );
   let failures = 0;
+  let subjectRemoved = 0;
   for (const row of rows) {
     try {
       await refresh(row.subject_id);
-    } catch {
-      failures++;
+    } catch (error) {
+      // K3: a subject deleted (or being deleted) is skipped and counted apart.
+      if (isSubjectRemovedError(error)) subjectRemoved++;
+      else failures++;
     }
   }
-  return { visited: rows.map((row) => row.subject_id), failures };
+  return { visited: rows.map((row) => row.subject_id), failures, subjectRemoved };
 }
 /**
  * Once per catalog revision: the groups whose result depends on a field the person writes

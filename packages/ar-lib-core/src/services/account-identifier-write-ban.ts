@@ -1,4 +1,4 @@
-import type { PreparedStatement } from '../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 
 /**
  * K6: the account deletion's ban on further `mapped_identifiers` writes for an account, held in
@@ -78,4 +78,68 @@ export function accountIdentifierWriteBanStatement(input: {
             updated_at = excluded.updated_at`,
     params: [input.tenantId, input.userId, input.now],
   };
+}
+
+/** The accounts among `accountIds` whose identifier writes are banned. */
+export async function readBannedAccountIds(
+  db: DatabaseAdapter,
+  tenantId: string,
+  accountIds: readonly string[]
+): Promise<Set<string>> {
+  const banned = new Set<string>();
+  const ids = [...new Set(accountIds)].filter((accountId) => accountId !== UNBOUND_ACCOUNT_ID);
+  for (let start = 0; start < ids.length; start += 90) {
+    const chunk = ids.slice(start, start + 90);
+    const rows = await db.query<{ state_key: string }>(
+      `SELECT state_key FROM admin_coordination_state
+        WHERE scope_id = ? AND namespace = '${ACCOUNT_IDENTIFIER_WRITE_NAMESPACE}'
+          AND status = 'banned' AND state_key IN (${chunk.map(() => '?').join(', ')})`,
+      [tenantId, ...chunk]
+    );
+    for (const row of rows) banned.add(row.state_key);
+  }
+  return banned;
+}
+
+/** How many times an import batch is retried without the rows of accounts found banned. */
+const BANNED_RETRIES = 3;
+
+/**
+ * K6 for an identifier import batch: `B_w` for every account the rows write, the rows' statements,
+ * then `B_x`, in one batch. When the batch fails and some of its accounts are banned (deleted or
+ * being deleted), their rows are dropped and the batch is retried without them, at most three
+ * times. Any other failure (or one that persists) is thrown as before.
+ */
+export async function writeIdentifierImportBatch<Row>(input: {
+  db: DatabaseAdapter;
+  tenantId: string;
+  rows: readonly Row[];
+  accountIdOf(row: Row): string;
+  /** The statements that write `rows` (a subset of the input on a retry). */
+  statementsFor(rows: readonly Row[]): PreparedStatement[];
+  /** Statements that run regardless of the rows (for example, a list's clearing DELETE). */
+  leading?: PreparedStatement[];
+  now: () => number;
+}): Promise<{ written: Row[]; refused: Row[] }> {
+  let remaining = [...input.rows];
+  const refused: Row[] = [];
+  for (let attempt = 0; ; attempt += 1) {
+    const guard = accountIdentifierWriteGuard({
+      tenantId: input.tenantId,
+      accountIds: remaining.map((row) => input.accountIdOf(row)),
+      now: input.now(),
+    });
+    const writes = [...(input.leading ?? []), ...input.statementsFor(remaining)];
+    if (writes.length === 0) return { written: remaining, refused };
+    try {
+      await input.db.batch([...guard.openStatements, ...writes, ...guard.closeStatements]);
+      return { written: remaining, refused };
+    } catch (error) {
+      if (attempt >= BANNED_RETRIES) throw error;
+      const banned = await readBannedAccountIds(input.db, input.tenantId, guard.accountIds);
+      if (banned.size === 0) throw error;
+      refused.push(...remaining.filter((row) => banned.has(input.accountIdOf(row))));
+      remaining = remaining.filter((row) => !banned.has(input.accountIdOf(row)));
+    }
+  }
 }

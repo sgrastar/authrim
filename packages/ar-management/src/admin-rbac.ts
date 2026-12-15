@@ -56,6 +56,9 @@ import {
   isReservedAdminRoleName,
   isValidPermission,
   minimumGrantTierForPermissions,
+  batchForLiveSubjects,
+  isSubjectRemovedError,
+  LIVE_SUBJECT_EXISTS_SQL,
 } from '@authrim/ar-lib-core';
 import {
   accountStoreHolding,
@@ -677,22 +680,42 @@ export async function adminUserRoleAssignHandler(c: AdminContext) {
       );
     }
 
-    await coreAdapter.execute(
-      `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, assigned_by, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        assignmentId,
+    // K3: only for a live subject (S0 lock, then the insert gated on the subject's row). A user
+    // deleted (or being deleted) since the check above gets 404 `user_not_found`.
+    let inserted: { rowsAffected: number } | undefined;
+    try {
+      [inserted] = await batchForLiveSubjects(
+        coreAdapter,
         tenantId,
-        userId,
-        role.id,
-        assignmentScope,
-        assignmentScopeTarget,
-        adminAuth?.userId || 'system',
-        expiresAtSeconds,
-        now,
-        now,
-      ]
-    );
+        [userId],
+        [
+          {
+            sql: `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, assigned_by, expires_at, created_at, updated_at)
+           SELECT ?, ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT), CAST(? AS BIGINT)
+           WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+            params: [
+              assignmentId,
+              tenantId,
+              userId,
+              role.id,
+              assignmentScope,
+              assignmentScopeTarget,
+              adminAuth?.userId || 'system',
+              expiresAtSeconds,
+              now,
+              now,
+              tenantId,
+              userId,
+            ],
+          },
+        ]
+      );
+    } catch (error) {
+      if (!isSubjectRemovedError(error)) throw error;
+    }
+    if ((inserted?.rowsAffected ?? 0) !== 1) {
+      return c.json({ error: 'user_not_found', error_description: 'The user was not found' }, 404);
+    }
     if (c.env.REBAC_CACHE) await invalidateSubjectRBACCache(c.env.REBAC_CACHE, tenantId, userId);
 
     return c.json(

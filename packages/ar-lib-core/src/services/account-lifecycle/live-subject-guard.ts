@@ -1,4 +1,21 @@
-import type { PreparedStatement } from '../../db/adapter';
+import type { DatabaseAdapter, ExecuteResult, PreparedStatement } from '../../db/adapter';
+import { CanonicalAccountRemovedError } from '../../repositories/identity/account-removed-error';
+
+/**
+ * A K3 write found its subject absent, deleting or deleted (the guard's lock or its gated insert
+ * changed no row). Nothing was written for the subject: the lock changes no column. Its message
+ * is the parent's (`canonical_account_removed`), so a caller fails as the account-removed path does.
+ */
+export class SubjectRemovedError extends CanonicalAccountRemovedError {
+  constructor() {
+    super();
+    this.name = 'SubjectRemovedError';
+  }
+}
+
+export function isSubjectRemovedError(error: unknown): error is SubjectRemovedError {
+  return error instanceof SubjectRemovedError;
+}
 
 /**
  * K3: serialises a row-creating write for a subject with the account deletion, on the database
@@ -40,4 +57,24 @@ export function liveSubjectGuards(
   return [...new Set(userIds)]
     .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0))
     .map((userId) => liveSubjectGuard(tenantId, userId));
+}
+
+/**
+ * Runs `statements` after one S0 per subject (sorted), in one batch, and returns the results of
+ * `statements` only. With `requireLive`, a subject whose S0 matched no row (absent, deleting or
+ * deleted) makes it throw `SubjectRemovedError`; its gated inserts wrote nothing.
+ */
+export async function batchForLiveSubjects(
+  db: Pick<DatabaseAdapter, 'batch'>,
+  tenantId: string,
+  userIds: readonly string[],
+  statements: readonly PreparedStatement[],
+  options: { requireLive?: boolean } = {}
+): Promise<ExecuteResult[]> {
+  const guards = liveSubjectGuards(tenantId, userIds);
+  const results = await db.batch([...guards.map((guard) => guard.lockStatement), ...statements]);
+  if (options.requireLive && results.slice(0, guards.length).some((r) => r.rowsAffected < 1)) {
+    throw new SubjectRemovedError();
+  }
+  return results.slice(guards.length);
 }

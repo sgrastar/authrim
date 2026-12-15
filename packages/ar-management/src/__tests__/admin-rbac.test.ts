@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import type { DatabaseAdapter, Env, PreparedStatement } from '@authrim/ar-lib-core';
 
 const mocked = vi.hoisted(() => ({
   getTenantIdFromContext: vi.fn(),
@@ -56,6 +56,34 @@ import {
 // Admin operations are recorded through the forwarding shim (see the helper).
 vi.mock('../admin-operation-audit', () => import('./helpers/legacy-admin-audit-shim'));
 
+/** No role assignment was written: neither a plain statement nor a (K3) batch. */
+function expectNoRoleAssignmentWrite(adapter: DatabaseAdapter) {
+  expect(adapter.execute).not.toHaveBeenCalled();
+  expect(adapter.batch).not.toHaveBeenCalled();
+}
+
+/**
+ * The role assignment insert of the one K3 batch the handler sent: the subject's lock (S0) first,
+ * then the insert gated on a live subject.
+ */
+function roleAssignmentInsert(adapter: DatabaseAdapter): PreparedStatement {
+  expect(adapter.execute).not.toHaveBeenCalledWith(
+    expect.stringContaining('INSERT INTO role_assignments'),
+    expect.anything()
+  );
+  expect(adapter.batch).toHaveBeenCalledTimes(1);
+  const [statements] = vi.mocked(adapter.batch).mock.calls[0];
+  expect(statements).toHaveLength(2);
+  expect(statements[0]).toEqual({
+    sql: expect.stringContaining('UPDATE identity_accounts SET updated_at = updated_at'),
+    params: ['default', 'user-1'],
+  });
+  expect(statements[1].sql).toMatch(
+    /INSERT INTO role_assignments[\s\S]*SELECT[\s\S]*WHERE EXISTS \(SELECT 1 FROM identity_accounts/
+  );
+  return statements[1];
+}
+
 function createMockAdapter(
   options: {
     queryOne?: (sql: string, params: unknown[]) => unknown | Promise<unknown>;
@@ -81,7 +109,10 @@ function createMockAdapter(
     queryOne: vi.fn(queryOneImpl) as unknown as DatabaseAdapter['queryOne'],
     execute: vi.fn().mockResolvedValue({ rowsAffected: 1, insertId: undefined }),
     transaction: vi.fn(transactionImpl) as unknown as DatabaseAdapter['transaction'],
-    batch: vi.fn().mockResolvedValue([]),
+    // Every statement of a batch changes one row (the K3 lock finds a live subject).
+    batch: vi.fn(async (statements: PreparedStatement[]) =>
+      statements.map(() => ({ success: true, rowsAffected: 1 }))
+    ),
     isHealthy: vi.fn().mockResolvedValue(true),
     getType: vi.fn().mockReturnValue('mock'),
     close: vi.fn().mockResolvedValue(undefined),
@@ -350,7 +381,7 @@ describe('admin-rbac schema alignment', () => {
     const res = await adminUserRoleAssignHandler(c);
 
     expect(res.status).toBe(403);
-    expect(coreAdapter.execute).not.toHaveBeenCalled();
+    expectNoRoleAssignmentWrite(coreAdapter);
   });
 
   it.each([0, false])('rejects assigning a role that is not assignable (%s)', async (flag) => {
@@ -381,7 +412,7 @@ describe('admin-rbac schema alignment', () => {
     const res = await adminUserRoleAssignHandler(c);
 
     expect(res.status).toBe(403);
-    expect(coreAdapter.execute).not.toHaveBeenCalled();
+    expectNoRoleAssignmentWrite(coreAdapter);
   });
 
   it.each([
@@ -428,13 +459,44 @@ describe('admin-rbac schema alignment', () => {
 
     expect(res.status).toBe(status);
     if (status === 403) {
-      expect(coreAdapter.execute).not.toHaveBeenCalled();
+      expectNoRoleAssignmentWrite(coreAdapter);
       return;
     }
-    expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO role_assignments'),
+    expect(roleAssignmentInsert(coreAdapter).params).toEqual(
       expect.arrayContaining(['default', 'user-1', 'role-lower'])
     );
+  });
+
+  it('answers 404 user_not_found when the user was deleted while the request ran (K3)', async () => {
+    const coreAdapter = createMockAdapter({
+      queryOne: (sql) =>
+        sql.includes('FROM roles WHERE tenant_id = ? AND id = ?')
+          ? { id: 'role-lower', grant_tier: 1, name: 'lower', is_assignable: 1 }
+          : null,
+    });
+    // The K3 lock and the gated insert find no live subject: nothing is written.
+    vi.mocked(coreAdapter.batch).mockImplementationOnce(async (statements) =>
+      statements.map(() => ({ success: true, rowsAffected: 0 }))
+    );
+    mocked.createAuthContextFromHono.mockReturnValue({ coreAdapter });
+    mocked.hasPIIDatabase.mockReturnValue(true);
+    mocked.createPIIContextFromHono.mockReturnValue({ defaultPiiAdapter: createMockAdapter() });
+    const c = createMockContext({
+      params: { id: 'user-1' },
+      body: { role_id: 'role-lower' },
+    }) as unknown as Parameters<typeof adminUserRoleAssignHandler>[0];
+    c.set('adminAuth', {
+      userId: 'admin-1',
+      authMethod: 'session',
+      roles: ['admin'],
+      permissions: ['admin:roles:write'],
+      maxGrantTier: 2,
+    });
+    const res = await adminUserRoleAssignHandler(c);
+    expect(res.status).toBe(404);
+    await expect(res.json()).resolves.toMatchObject({ error: 'user_not_found' });
+    roleAssignmentInsert(coreAdapter);
+    expect(mocked.invalidateSubjectRBACCache).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -470,7 +532,7 @@ describe('admin-rbac schema alignment', () => {
     });
     const res = await adminUserRoleAssignHandler(c);
     expect(res.status).toBe(status);
-    if (status === 400) expect(coreAdapter.execute).not.toHaveBeenCalled();
+    if (status === 400) expectNoRoleAssignmentWrite(coreAdapter);
   });
 
   it.each([
@@ -504,14 +566,11 @@ describe('admin-rbac schema alignment', () => {
     const res = await adminUserRoleAssignHandler(c);
     expect(res.status).toBe(status);
     if (status === 400) {
-      expect(coreAdapter.execute).not.toHaveBeenCalled();
+      expectNoRoleAssignmentWrite(coreAdapter);
       return;
     }
     // Stored and answered as sent: seconds.
-    expect(coreAdapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO role_assignments'),
-      expect.arrayContaining([expiresAt])
-    );
+    expect(roleAssignmentInsert(coreAdapter).params).toEqual(expect.arrayContaining([expiresAt]));
     const body = (await res.json()) as { assignment: { expires_at: number } };
     expect(body.assignment.expires_at).toBe(expiresAt);
   });
@@ -588,7 +647,7 @@ describe('admin-rbac schema alignment', () => {
         await expect(res.json()).resolves.toMatchObject({
           error: 'role_grant_tier_below_wildcard',
         });
-        expect(coreAdapter.execute).not.toHaveBeenCalled();
+        expectNoRoleAssignmentWrite(coreAdapter);
       }
     }
   );

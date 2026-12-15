@@ -11,6 +11,13 @@ import {
 
 export const ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS = 7 * 86400_000;
 
+/**
+ * The fixed key of the replaceable slot for `account.updated` (custom profile) attempts: one per
+ * account, overwritten by each write. It is never a delivery snapshot id (those are event ids or
+ * `account-deletion:…`) and holds no e-mail.
+ */
+export const ACCOUNT_UPDATED_SNAPSHOT_SLOT = 'slot:account.updated';
+
 export interface AccountWebhookSnapshotOwner {
   id: string;
   tenant_id: string;

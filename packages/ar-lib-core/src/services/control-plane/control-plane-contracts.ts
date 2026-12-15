@@ -667,6 +667,9 @@ export interface ControlTenantDisasterRecoveryTarget {
 
 export type ControlTenantDisasterRecoveryLookupStage =
   | 'cleanup'
+  // Retires the lookup indexes of the restored deleting/deleted accounts, before any active
+  // account is projected (account deletion, spec §4 T).
+  | 'retire_deleted'
   | 'account_id'
   | 'email_exact'
   | 'external_core'

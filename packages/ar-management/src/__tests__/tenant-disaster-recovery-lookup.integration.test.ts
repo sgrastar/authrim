@@ -9,7 +9,11 @@ import type {
   ControlTenantDisasterRecoveryTarget,
   Env,
 } from '@authrim/ar-lib-core';
-import { createLookupBlindIndexes } from '@authrim/ar-lib-core';
+import type {
+  ControlTenantDisasterRecoveryLookupCheckpointRequest,
+  ControlTenantDisasterRecoveryLookupClaimNextRequest,
+} from '@authrim/ar-lib-core/control-plane';
+import { createLookupBlindIndex, createLookupBlindIndexes } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
@@ -431,5 +435,221 @@ describe('tenant disaster recovery Lookup reprojection', () => {
     await expect(processTenantDisasterRecoveryLookupReprojection(env)).rejects.toThrow(
       'tenant_dr_lookup_route_mismatch'
     );
+  });
+
+  describe('stage retire_deleted (spec §4 T)', () => {
+    const KEY = { generation: 1, secret: 'x'.repeat(32) };
+
+    function controlEnv(
+      state: ControlTenantDisasterRecoveryLookupProgress,
+      done: { value: boolean }
+    ) {
+      let fencingToken = 0;
+      const stages: string[] = [];
+      const env = {
+        AUTHRIM_ENVIRONMENT_NAME: 'env-test',
+        TENANT_RUNTIME_REGISTRY: { get: vi.fn() },
+        TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS: '{"keys":[]}',
+        LOOKUP_A: mocks.lookup,
+        USERS_A: d1(users),
+        PII_A: d1(pii),
+        CONTROL: {
+          claimNextTenantDisasterRecoveryLookupReprojection: vi.fn(
+            async (input: ControlTenantDisasterRecoveryLookupClaimNextRequest) => {
+              if (done.value) return null;
+              fencingToken += 1;
+              return {
+                operationId: 'tenant-dr-a',
+                environmentId: 'env-test',
+                tenantId: 'tenant-a',
+                pinnedRouteGeneration: 1,
+                registryDigest: input.registryDigest,
+                lookupShardCount: 1,
+                ownerId: input.ownerId,
+                fencingToken,
+                leaseExpiresAt: Math.floor(Date.now() / 1000) + 120,
+                progress: { ...state, leaseActive: undefined },
+                targets,
+              } as unknown as ControlTenantDisasterRecoveryLookupWork;
+            }
+          ),
+          checkpointTenantDisasterRecoveryLookupReprojection: vi.fn(
+            async (input: ControlTenantDisasterRecoveryLookupCheckpointRequest) => {
+              expect(input.stage).toBe(state.stage);
+              if (stages[stages.length - 1] !== input.nextStage) stages.push(input.nextStage);
+              state.stage = input.nextStage;
+              state.targetIndex = input.targetIndex;
+              state.afterCreatedAt = input.afterCreatedAt;
+              state.afterId = input.afterId;
+              state.afterRowId = input.afterRowId;
+              state.projectedRows += input.projectedRowsDelta;
+              state.verifiedRows += input.verifiedRowsDelta;
+              return {} as never;
+            }
+          ),
+          completeTenantDisasterRecoveryLookupReprojection: vi.fn(async () => {
+            done.value = true;
+            return {} as never;
+          }),
+        },
+      } as unknown as Env;
+      return { env, stages };
+    }
+
+    async function seedDeleted() {
+      const deletedAccount = await createLookupBlindIndex('account_id', 'account:user-d', KEY);
+      const deletedEmail = await createLookupBlindIndex('email_exact', 'gone@example.com', KEY);
+      const insertAccount = users.prepare(
+        `INSERT INTO identity_accounts VALUES (?, 'tenant-a', ?, 'disabled', 1, ?)`
+      );
+      const insertOutbox = users.prepare(
+        `INSERT INTO core_event_outbox VALUES (?, 'tenant-a', 'account_routing', ?, ?, 1, ?, 'succeeded')`
+      );
+      // Deleted, with its creation and its account-scope removal publication.
+      insertAccount.run('account:user-d', 'deleted', 20);
+      insertOutbox.run(
+        'outbox-d-created',
+        'account:user-d',
+        'account_created',
+        JSON.stringify({
+          operationId: 'account-create-d',
+          tenantId: 'tenant-a',
+          accountId: 'account:user-d',
+          idempotencyKey: 'account-create-d',
+          routeProjection: route(),
+          indexes: [deletedAccount],
+        })
+      );
+      insertOutbox.run(
+        'outbox-d-removed',
+        'account:user-d',
+        'account_deleted',
+        JSON.stringify({
+          operationId: 'account-delete-d',
+          tenantId: 'tenant-a',
+          accountId: 'account:user-d',
+          idempotencyKey: 'account-delete-d',
+          routeProjection: route(),
+          scope: 'account',
+          indexes: [deletedAccount, deletedEmail],
+        })
+      );
+      // Being deleted, before any removal row: its current-key account_id index only.
+      insertAccount.run('account:user-e', 'deleting', 21);
+      insertOutbox.run(
+        'outbox-e-created',
+        'account:user-e',
+        'account_created',
+        JSON.stringify({
+          operationId: 'account-create-e',
+          tenantId: 'tenant-a',
+          accountId: 'account:user-e',
+          idempotencyKey: 'account-create-e',
+          routeProjection: route(),
+          indexes: [await createLookupBlindIndex('account_id', 'account:user-e', KEY)],
+        })
+      );
+      // Deleted without ever being published: no publication exists to bring back.
+      insertAccount.run('account:user-n', 'deleted', 22);
+    }
+
+    const lookupRows = (accountId: string) =>
+      lookup
+        .prepare(
+          `SELECT index_kind, lifecycle_state, runtime_route_status, retired_at IS NOT NULL AS retired
+             FROM lookup_identifiers WHERE tenant_id = 'tenant-a' AND account_id = ?
+            ORDER BY index_kind`
+        )
+        .all(accountId);
+
+    it('retires the deleted accounts before projecting, and the projection and verification skip them', async () => {
+      await seedDeleted();
+      const state = progress();
+      const done = { value: false };
+      const { env, stages } = controlEnv(state, done);
+      for (let attempt = 0; attempt < 60 && !done.value; attempt += 1) {
+        await processTenantDisasterRecoveryLookupReprojection(env);
+      }
+      expect(done.value).toBe(true);
+      expect(stages.slice(0, 3)).toEqual(['cleanup', 'retire_deleted', 'account_id']);
+      // The active account's four routes, unchanged by the retirement.
+      expect(state.projectedRows).toBe(4);
+      expect(state.verifiedRows).toBe(4);
+      expect(lookupRows('account:user-d')).toEqual([
+        {
+          index_kind: 'account_id',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          retired: 1,
+        },
+        {
+          index_kind: 'email_exact',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          retired: 1,
+        },
+      ]);
+      expect(lookupRows('account:user-e')).toEqual([
+        {
+          index_kind: 'account_id',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          retired: 1,
+        },
+      ]);
+      expect(lookupRows('account:user-n')).toEqual([]);
+      expect(
+        lookup
+          .prepare(
+            `SELECT COUNT(*) AS count FROM lookup_identifiers
+              WHERE tenant_id = 'tenant-a' AND lifecycle_state = 'active'`
+          )
+          .get()
+      ).toEqual({ count: 4 });
+    });
+
+    it('pages the source by (created_at, id) and resumes after the cursor', async () => {
+      await seedDeleted();
+      const state = {
+        ...progress(),
+        stage: 'retire_deleted' as const,
+        afterCreatedAt: 20,
+        afterId: 'account:user-d',
+      };
+      const done = { value: false };
+      const { env } = controlEnv(state, done);
+      await processTenantDisasterRecoveryLookupReprojection(env);
+      expect(lookupRows('account:user-d')).toEqual([]);
+      expect(lookupRows('account:user-e')).toEqual([
+        {
+          index_kind: 'account_id',
+          lifecycle_state: 'disabled',
+          runtime_route_status: 'disabled',
+          retired: 1,
+        },
+      ]);
+      expect(state).toMatchObject({
+        stage: 'retire_deleted',
+        afterCreatedAt: 22,
+        afterId: 'account:user-n',
+      });
+    });
+
+    it('refuses a removal publication of another account', async () => {
+      await seedDeleted();
+      const row = users
+        .prepare(`SELECT payload_json FROM core_event_outbox WHERE id = 'outbox-d-removed'`)
+        .get() as { payload_json: string };
+      const payload = JSON.parse(row.payload_json) as { accountId: string };
+      payload.accountId = 'account:user-a';
+      users
+        .prepare(`UPDATE core_event_outbox SET payload_json = ? WHERE id = 'outbox-d-removed'`)
+        .run(JSON.stringify(payload));
+      const state = { ...progress(), stage: 'retire_deleted' as const };
+      const { env } = controlEnv(state, { value: false });
+      await expect(processTenantDisasterRecoveryLookupReprojection(env)).rejects.toThrow(
+        'tenant_dr_lookup_removal_publication_invalid'
+      );
+    });
   });
 });

@@ -1,7 +1,11 @@
-import type { DatabaseSource } from '../../db';
+import type { DatabaseAdapter, DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter } from '../../db';
 import { parsePiiJsonObject } from '../../repositories/pii/account-pii-record';
-import { parseStoredCustomFieldsJson, serializeStoredCustomFieldsJson } from './non-pii-storage';
+import {
+  parseStoredCustomFieldsJson,
+  serializeStoredCustomFieldsJson,
+  type StoredCustomFieldEntry,
+} from './non-pii-storage';
 
 const DEFAULT_PII_BATCH_SIZE = 500;
 
@@ -288,17 +292,12 @@ export async function deleteStoredCustomClaimData(
       if (batch.length === 0) break;
       for (const row of batch) {
         try {
-          const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
-          if (Object.prototype.hasOwnProperty.call(entries, fieldKey)) {
+          const changed = await rewriteCustomFieldsCas(adapter, tenantId, row, (entries) => {
+            if (!Object.prototype.hasOwnProperty.call(entries, fieldKey)) return false;
             delete entries[fieldKey];
-            await adapter.execute(
-              `UPDATE identity_accounts
-                  SET custom_fields_json = ?
-                WHERE tenant_id = ? AND id = ?`,
-              [serializeStoredCustomFieldsJson(entries), tenantId, row.id]
-            );
-            affectedUsers += 1;
-          }
+            return true;
+          });
+          if (changed) affectedUsers += 1;
         } catch {
           failedUsers += 1;
         }
@@ -422,21 +421,17 @@ export async function renameStoredCustomClaimData(
       if (batch.length === 0) break;
       for (const row of batch) {
         try {
-          const entries = parseStoredCustomFieldsJson(row.custom_fields_json);
-          if (
-            Object.prototype.hasOwnProperty.call(entries, oldKey) &&
-            !Object.prototype.hasOwnProperty.call(entries, newKey)
-          ) {
+          const changed = await rewriteCustomFieldsCas(adapter, tenantId, row, (entries) => {
+            if (
+              !Object.prototype.hasOwnProperty.call(entries, oldKey) ||
+              Object.prototype.hasOwnProperty.call(entries, newKey)
+            )
+              return false;
             entries[newKey] = entries[oldKey];
             delete entries[oldKey];
-            await adapter.execute(
-              `UPDATE identity_accounts
-                  SET custom_fields_json = ?
-                WHERE tenant_id = ? AND id = ?`,
-              [serializeStoredCustomFieldsJson(entries), tenantId, row.id]
-            );
-            affectedUsers += 1;
-          }
+            return true;
+          });
+          if (changed) affectedUsers += 1;
         } catch {
           failedUsers += 1;
         }
@@ -519,4 +514,41 @@ export async function renameStoredCustomClaimData(
     processedUsers,
     failedUsers,
   };
+}
+
+/** Rewrites of a row whose value changed in between before the bulk rewrite gives up on it. */
+const CUSTOM_FIELDS_CAS_ATTEMPTS = 3;
+
+/**
+ * One account's bulk custom-fields rewrite, as a CAS on the value read (K2/K3): it applies only
+ * while `custom_fields_json` is still that value and the account is not being deleted or deleted.
+ * A value changed in between is read again and rewritten (up to CUSTOM_FIELDS_CAS_ATTEMPTS); a
+ * removed account is left as it is. Returns whether this call changed the row.
+ */
+async function rewriteCustomFieldsCas(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  row: { id: string; custom_fields_json: string },
+  rewrite: (entries: Record<string, StoredCustomFieldEntry>) => boolean
+): Promise<boolean> {
+  let current: string | null = row.custom_fields_json;
+  for (let attempt = 0; attempt < CUSTOM_FIELDS_CAS_ATTEMPTS && current !== null; attempt++) {
+    const entries = parseStoredCustomFieldsJson(current);
+    if (!rewrite(entries)) return false;
+    const result = await adapter.execute(
+      `UPDATE identity_accounts
+          SET custom_fields_json = ?
+        WHERE tenant_id = ? AND id = ? AND custom_fields_json = ?
+          AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+      [serializeStoredCustomFieldsJson(entries), tenantId, row.id, current]
+    );
+    if (result.rowsAffected === 1) return true;
+    const reread = await adapter.queryOne<{ custom_fields_json: string | null }>(
+      `SELECT custom_fields_json FROM identity_accounts
+        WHERE tenant_id = ? AND id = ? AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+      [tenantId, row.id]
+    );
+    current = reread?.custom_fields_json ?? null;
+  }
+  return false;
 }

@@ -27,6 +27,7 @@ const DRAIN_SECONDS = 1800;
 const LOOKUP_LEASE_SECONDS = 120;
 const LOOKUP_STAGES: readonly ControlTenantDisasterRecoveryLookupStage[] = [
   'cleanup',
+  'retire_deleted',
   'account_id',
   'email_exact',
   'external_core',
@@ -256,7 +257,10 @@ function physicalLookupStage(
   logical: ControlTenantDisasterRecoveryLookupStage
 ): PhysicalLookupReprojectionStage {
   switch (logical) {
+    // Retirement writes only disabled rows; a lost cursor resumes at cleanup, which is
+    // idempotent and is followed by the retirement again.
     case 'cleanup':
+    case 'retire_deleted':
       return 'purging_existing';
     case 'account_id':
     case 'email_exact':

@@ -250,7 +250,7 @@ describe('tenant disaster recovery', () => {
       registryDigest,
       lookupShardCount: 1,
       stage: 'cleanup',
-      nextStage: 'account_id',
+      nextStage: 'retire_deleted',
       targetIndex: 0,
       afterCreatedAt: 0,
       afterId: '',
@@ -259,6 +259,7 @@ describe('tenant disaster recovery', () => {
       verifiedRowsDelta: 0,
     });
     for (const [stage, nextStage, projectedRowsDelta] of [
+      ['retire_deleted', 'account_id', 0],
       ['account_id', 'email_exact', 2],
       ['email_exact', 'external_core', 0],
       ['external_core', 'external_pii', 0],

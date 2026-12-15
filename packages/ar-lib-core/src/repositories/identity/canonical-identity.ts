@@ -761,12 +761,7 @@ export interface AccountRuntimeFieldsUpdate {
   requestedAtMs?: number;
 }
 
-export class CanonicalAccountRemovedError extends Error {
-  constructor() {
-    super('canonical_account_removed');
-    this.name = 'CanonicalAccountRemovedError';
-  }
-}
+export { CanonicalAccountRemovedError } from './account-removed-error';
 
 /** Whether a lifecycle state is one only a deletion moves to (and never away from). */
 export function isRemovedLifecycleState(state: string | null | undefined): boolean {

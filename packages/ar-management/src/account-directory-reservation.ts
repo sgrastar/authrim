@@ -36,6 +36,43 @@ const DEFAULT_RESERVATION_LEASE_SECONDS = 2 * 60 * 60;
  * narrow these. Closing the gaps needs a persisted per-link generation, which is a schema change.
  */
 
+/**
+ * No retired route of THIS account exists for the identifier (spec §4 T): a deleted account's
+ * identifier is never reserved for it again, so no replayed add or zombie revival can bring the
+ * index back. Another account may still reserve the identifier. Used both in the insert and in the
+ * takeover (`DO UPDATE … WHERE`); a reserve racing an uncommitted retirement can win only the
+ * claim, and the revival it would need is refused by the retired row's CHECK and guards.
+ */
+export const NOT_RETIRED_FOR_ACCOUNT_SQL = `NOT EXISTS (
+  SELECT 1 FROM lookup_identifiers retired
+   WHERE retired.virtual_bucket = ? AND retired.index_kind = ?
+     AND retired.normalization_version = ? AND retired.hmac_key_generation = ?
+     AND retired.identifier_blind_digest = ? AND retired.tenant_id = ?
+     AND retired.account_id = ? AND retired.retired_at IS NOT NULL
+)`;
+
+export function notRetiredForAccountParams(
+  tenantId: string,
+  accountId: string,
+  index: {
+    virtualBucket: number;
+    indexKind: string;
+    normalizationVersion: number;
+    hmacKeyGeneration: number;
+    digest: string;
+  }
+): unknown[] {
+  return [
+    index.virtualBucket,
+    index.indexKind,
+    index.normalizationVersion,
+    index.hmacKeyGeneration,
+    index.digest,
+    tenantId,
+    accountId,
+  ];
+}
+
 interface ReservationRow {
   tenant_id: string;
   account_id: string;
@@ -92,7 +129,10 @@ export class InitialAccountIdentifierReservationService {
              claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
              hmac_key_generation, identifier_blind_digest, claim_id, account_id,
              claim_state, operation_id, lease_expires_at, created_at, updated_at
-           ) VALUES ('reservation', ?, ?, ?, ?, ?, ?, '', ?, 'reserved', ?, ?, ?, ?)
+           ) SELECT 'reservation', CAST(? AS BIGINT), ?, ?, CAST(? AS BIGINT),
+                    CAST(? AS BIGINT), ?, '', ?, 'reserved', ?, CAST(? AS BIGINT),
+                    CAST(? AS BIGINT), CAST(? AS BIGINT)
+              WHERE ${NOT_RETIRED_FOR_ACCOUNT_SQL}
            ON CONFLICT (
              claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
              hmac_key_generation, identifier_blind_digest, claim_id
@@ -105,10 +145,11 @@ export class InitialAccountIdentifierReservationService {
              released_at = NULL,
              created_at = excluded.created_at,
              updated_at = excluded.updated_at
-           WHERE (lookup_identifier_claims.claim_state = 'released'
-                  AND lookup_identifier_claims.operation_id <> excluded.operation_id)
+           WHERE ((lookup_identifier_claims.claim_state = 'released'
+                   AND lookup_identifier_claims.operation_id <> excluded.operation_id)
               OR (lookup_identifier_claims.claim_state = 'reserved'
-                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at)`
+                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at))
+             AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}`
         )
         .bind(
           index.virtualBucket,
@@ -121,7 +162,9 @@ export class InitialAccountIdentifierReservationService {
           publication.operationId,
           leaseExpiresAt,
           now,
-          now
+          now,
+          ...notRetiredForAccountParams(publication.tenantId, publication.accountId, index),
+          ...notRetiredForAccountParams(publication.tenantId, publication.accountId, index)
         )
         .run();
       await lookup

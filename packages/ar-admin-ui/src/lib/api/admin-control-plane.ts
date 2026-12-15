@@ -323,7 +323,14 @@ export type TenantDisasterRecoveryState =
 	| 'canceled';
 
 export interface TenantDisasterRecoveryLookupProgress {
-	stage: 'cleanup' | 'account_id' | 'email_exact' | 'external_core' | 'external_pii' | 'verify';
+	stage:
+		| 'cleanup'
+		| 'retire_deleted'
+		| 'account_id'
+		| 'email_exact'
+		| 'external_core'
+		| 'external_pii'
+		| 'verify';
 	targetIndex: number;
 	afterCreatedAt: number;
 	afterId: string;
@@ -556,6 +563,7 @@ const TENANT_DR_STATES = new Set([
 ]);
 const TENANT_DR_LOOKUP_STAGES = new Set([
 	'cleanup',
+	'retire_deleted',
 	'account_id',
 	'email_exact',
 	'external_core',

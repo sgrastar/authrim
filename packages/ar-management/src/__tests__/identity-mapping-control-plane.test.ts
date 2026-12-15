@@ -4493,15 +4493,19 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
       targetType: 'group',
       targetId: 'group-1',
     });
-    // The membership write (account database, RETURNING), then the guarded ownership batch.
+    // The subject's K3 lock (S0), the membership write (account database, RETURNING), then the
+    // guarded ownership batch.
+    const lock = expect.stringContaining('UPDATE identity_accounts SET updated_at = updated_at');
     expect(adapter.queries.map((item) => item.sql)).toContainEqual(
       expect.stringContaining('INSERT INTO group_memberships')
     );
     expect(adapter.executes.map((item) => item.sql)).toEqual([
+      lock,
       expect.stringContaining('INSERT INTO role_assignments'),
     ]);
-    expect(adapter.batches).toHaveLength(1);
-    expect(adapter.batches[0]?.map((item) => item.sql)).toEqual([
+    expect(adapter.batches).toHaveLength(2);
+    expect(adapter.batches[0]?.map((item) => item.sql)).toEqual([lock]);
+    expect(adapter.batches[1]?.map((item) => item.sql)).toEqual([
       expect.stringContaining('INSERT INTO role_assignments'),
     ]);
   });

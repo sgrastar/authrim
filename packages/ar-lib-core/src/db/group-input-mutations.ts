@@ -1,4 +1,9 @@
 import type { DatabaseAdapter, PreparedStatement } from './adapter';
+import {
+  LIVE_SUBJECT_EXISTS_SQL,
+  liveSubjectGuard,
+  SubjectRemovedError,
+} from '../services/account-lifecycle/live-subject-guard';
 
 export interface GroupInputBoundaryScope {
   tenantId: string;
@@ -35,9 +40,10 @@ export function bumpGroupInputRevisionStatement(
   userId: string,
   updatedAt = Date.now()
 ): PreparedStatement {
+  // K3: creates (or bumps) the row only for a live subject; the batch it is in takes the S0 lock.
   return {
-    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) VALUES (?,'user_evaluation',?,?,1,?) ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
-    params: [tenantId, userId, userId, updatedAt],
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL} ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
+    params: [tenantId, userId, userId, updatedAt, tenantId, userId],
   };
 }
 export function bumpDynamicGroupEpochStatement(
@@ -93,7 +99,7 @@ export function conditionalBumpForBoundarySettleStatement(
 ): PreparedStatement {
   const expectedStatus = outcome === 'accepted' ? 'failed' : 'writing';
   return {
-    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE EXISTS (SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND user_id=? AND status=?) ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE EXISTS (SELECT 1 FROM dynamic_group_evaluations WHERE tenant_id=? AND eval_kind='user_evaluation' AND eval_key=? AND user_id=? AND status=?) AND ${LIVE_SUBJECT_EXISTS_SQL} ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
     params: [
       input.tenantId,
       input.userId,
@@ -103,25 +109,45 @@ export function conditionalBumpForBoundarySettleStatement(
       boundaryKey(input.id),
       input.userId,
       expectedStatus,
+      input.tenantId,
+      input.userId,
     ],
+  };
+}
+
+/**
+ * The boundary insert of the SQL runtimes, K3-gated: written only for a live subject (the batch
+ * puts the subject's S0 first). The plain statement above stays for the DSQL capability, whose
+ * schema holds no `identity_accounts`.
+ */
+function beginGroupBoundaryLiveStatement(input: BeginGroupInputBoundary): PreparedStatement {
+  const plain = beginGroupBoundaryStatement(input);
+  return {
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,binding_ref,cursor_id,status,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,?,?,'writing',0,CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+    params: [...(plain.params ?? []), input.tenantId, input.userId],
   };
 }
 export async function beginGroupInputBoundary(
   db: DatabaseAdapter,
   input: BeginGroupInputBoundary
 ): Promise<void> {
-  const statement = beginGroupBoundaryStatement(input);
   if (db.groupInputMutations) return db.groupInputMutations.begin(input);
   if (db.getType() === 'aurora-dsql') throw new Error('group_boundary_capability_required');
+  // K3: S0 first, then the gated boundary and revision; an absent, deleting or deleted subject
+  // gets `SubjectRemovedError` and nothing is written.
+  const lock = liveSubjectGuard(input.tenantId, input.userId).lockStatement;
+  const statement = beginGroupBoundaryLiveStatement(input);
   const bump = bumpGroupInputRevisionStatement(input.tenantId, input.userId, input.createdAt);
-  const result =
+  const [locked, result] =
     typeof db.batch === 'function'
-      ? (await db.batch([statement, bump]))[0]
+      ? await db.batch([lock, statement, bump])
       : await (async () => {
+          const lockResult = await db.execute(lock.sql, lock.params);
           const insertedBoundary = await db.execute(statement.sql, statement.params);
           await db.execute(bump.sql, bump.params);
-          return insertedBoundary;
+          return [lockResult, insertedBoundary];
         })();
+  if (locked.success && locked.rowsAffected === 0) throw new SubjectRemovedError();
   const inserted = db.getType() === 'd1' ? result.rowsAffected > 0 : result.rowsAffected === 1;
   if (!result.success || !Number.isSafeInteger(result.rowsAffected) || !inserted)
     throw new Error('group_boundary_write_failed');
@@ -140,7 +166,9 @@ export async function settleGroupInputBoundary(
     return;
   }
   if (typeof db.batch === 'function') {
-    const [, result] = await db.batch([
+    // S0 first (K3): the re-insert of the revision is gated on a live subject.
+    const [, , result] = await db.batch([
+      liveSubjectGuard(input.tenantId, input.userId).lockStatement,
       conditionalBumpForBoundarySettleStatement(input, outcome),
       statement,
     ]);

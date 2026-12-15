@@ -4,6 +4,11 @@
 
 import type { DatabaseSource } from '../db';
 import { ensureDatabaseAdapter } from '../db';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  SubjectRemovedError,
+} from './account-lifecycle/live-subject-guard';
 import { createLogger } from '../utils/logger';
 import { findTenantRole, type TenantRBACDatabases } from './tenant-rbac';
 import { ROLE_TIER_BELOW_WILDCARD, roleTierCoversWildcards } from '../utils/permission-grammar';
@@ -92,18 +97,40 @@ export async function assignScopedRoleToUser(
       };
     }
 
-    // Create assignment
-    await adapter.execute(
-      `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-      [assignmentId, tenantId, userId, roleId, scopeType, scopeTarget, now, now]
+    // Create assignment. K3: only for a live subject (S0 lock, then the insert gated on the
+    // subject's row); an absent, deleting or deleted subject gets `SubjectRemovedError`.
+    const [inserted] = await batchForLiveSubjects(
+      adapter,
+      tenantId,
+      [userId],
+      [
+        {
+          sql: `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, created_at, updated_at)
+         SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+          params: [
+            assignmentId,
+            tenantId,
+            userId,
+            roleId,
+            scopeType,
+            scopeTarget,
+            now,
+            now,
+            tenantId,
+            userId,
+          ],
+        },
+      ]
     );
+    if ((inserted?.rowsAffected ?? 0) !== 1) throw new SubjectRemovedError();
 
     return {
       success: true,
       assignment_id: assignmentId,
     };
   } catch (error) {
+    // The sign-in fails as the account-removed path does.
+    if (error instanceof SubjectRemovedError) throw error;
     log.error('Database error in assignScopedRoleToUser', { roleId, userId }, error as Error);
     return {
       success: false,
