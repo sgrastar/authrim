@@ -106,6 +106,10 @@
             {
               "path": "009_log_iceberg_outbox_neighbours_index.sql",
               "checksum": "c4d758ac538c4ac6026018814e06df136253fcff1359e8e4bd9129b0b74dd65e"
+            },
+            {
+              "path": "010_admin_coordination_identifier_write_ban.sql",
+              "checksum": "358585faba97012d991aecab16d225adde7dccbb3013684146b6a0ef04b810a7"
             }
           ]
         },
@@ -144,6 +148,10 @@
             {
               "path": "003_consolidate_lookup_schema.sql",
               "checksum": "05fac85c549105bd7a78afde09a23fb30774deb1b60fdd4f4ee52ddd5b5cd869"
+            },
+            {
+              "path": "004_lookup_identifier_retired_at.sql",
+              "checksum": "635d83c8e742d9bfbd0b661a3de26e4ce09ad216a06ae9332f2e1c0563033dc6"
             }
           ]
         },
@@ -281,6 +289,10 @@
             {
               "path": "006_log_iceberg_outbox_neighbours_index.sql",
               "checksum": "402d65103085dd104105f0d8061e5ad94d3c30d96b25acf46d8d8d2e51f5ce28"
+            },
+            {
+              "path": "007_admin_coordination_identifier_write_ban.sql",
+              "checksum": "b71bf91cd3f4929e353f2d9b43165bd76d06914650bc09b58778924fb57e3340"
             }
           ]
         },
@@ -300,6 +312,10 @@
             {
               "path": "002_consolidate_lookup_schema.sql",
               "checksum": "f309ee2b9a2315f76bca8ebd5aa1dce36c1e6004666f541978ccc397190f98eb"
+            },
+            {
+              "path": "003_lookup_identifier_retired_at.sql",
+              "checksum": "19eee16d58e5fb1981ee92d084014cfd5e82d3a5546838e693a2a5af14d7047d"
             }
           ]
         },
@@ -704,6 +720,10 @@
         {
           "path": "009_log_iceberg_outbox_neighbours_index.sql",
           "checksum": "c4d758ac538c4ac6026018814e06df136253fcff1359e8e4bd9129b0b74dd65e"
+        },
+        {
+          "path": "010_admin_coordination_identifier_write_ban.sql",
+          "checksum": "358585faba97012d991aecab16d225adde7dccbb3013684146b6a0ef04b810a7"
         }
       ]
     },
@@ -773,6 +793,10 @@
         {
           "path": "003_consolidate_lookup_schema.sql",
           "checksum": "05fac85c549105bd7a78afde09a23fb30774deb1b60fdd4f4ee52ddd5b5cd869"
+        },
+        {
+          "path": "004_lookup_identifier_retired_at.sql",
+          "checksum": "635d83c8e742d9bfbd0b661a3de26e4ce09ad216a06ae9332f2e1c0563033dc6"
         }
       ]
     },
@@ -1028,6 +1052,10 @@
         {
           "path": "006_log_iceberg_outbox_neighbours_index.sql",
           "checksum": "402d65103085dd104105f0d8061e5ad94d3c30d96b25acf46d8d8d2e51f5ce28"
+        },
+        {
+          "path": "007_admin_coordination_identifier_write_ban.sql",
+          "checksum": "b71bf91cd3f4929e353f2d9b43165bd76d06914650bc09b58778924fb57e3340"
         }
       ]
     },
@@ -1047,6 +1075,10 @@
         {
           "path": "002_consolidate_lookup_schema.sql",
           "checksum": "f309ee2b9a2315f76bca8ebd5aa1dce36c1e6004666f541978ccc397190f98eb"
+        },
+        {
+          "path": "003_lookup_identifier_retired_at.sql",
+          "checksum": "19eee16d58e5fb1981ee92d084014cfd5e82d3a5546838e693a2a5af14d7047d"
         }
       ]
     },

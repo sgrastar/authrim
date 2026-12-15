@@ -189,9 +189,11 @@ describe('CSV account publication and grouping input boundary', () => {
       dbPii: accountPii,
       schemaDb: metadata,
     });
+    // The Core account first (unpublished, outside any boundary), then the boundary around the
+    // saved inputs, as admin create does; publication only after all of it.
     expect(state.events).toEqual([
-      'boundary-open',
       'canonical',
+      'boundary-open',
       'custom',
       'lifecycle',
       'boundary-close',

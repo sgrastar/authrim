@@ -248,17 +248,25 @@ function createMockAdapter(
     execute?: (sql: string, params: unknown[]) => unknown | Promise<unknown>;
   } = {}
 ) {
+  const execute = vi.fn(
+    async (sql: string, params: unknown[]) =>
+      options.execute?.(sql, params) ?? { rowsAffected: 1, insertId: undefined }
+  );
   return {
     query: vi.fn().mockResolvedValue([]),
     queryOne: vi.fn(
       async (sql: string, params: unknown[]) => options.queryOne?.(sql, params) ?? null
     ),
-    execute: vi.fn(
-      async (sql: string, params: unknown[]) =>
-        options.execute?.(sql, params) ?? { rowsAffected: 1, insertId: undefined }
-    ),
+    execute,
     transaction: vi.fn(async (fn: any) => fn()),
-    batch: vi.fn().mockResolvedValue([]),
+    // A batch runs its statements in order (the linked-identity write is a K1 batch: the PII
+    // anchor, then the insert); each is observed through `execute`.
+    batch: vi.fn(async (statements: { sql: string; params?: unknown[] }[]) => {
+      const results: unknown[] = [];
+      for (const statement of statements)
+        results.push(await execute(statement.sql, statement.params ?? []));
+      return results;
+    }),
     isHealthy: vi.fn().mockResolvedValue(true),
     getType: vi.fn().mockReturnValue('mock'),
     close: vi.fn().mockResolvedValue(undefined),
@@ -778,6 +786,10 @@ describe('SAML Integration', () => {
         })),
       } as any,
       TDB_TEST_PII: {
+        // A D1 batch runs its bound statements (the linked-identity write is a K1 batch).
+        batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) =>
+          Promise.all(statements.map((statement) => statement.run()))
+        ),
         prepare: vi.fn().mockImplementation((sql: string) => ({
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockImplementation(async () => {
@@ -1392,6 +1404,10 @@ describe('SAML Integration', () => {
       });
 
       mockEnv.TDB_TEST_PII = {
+        // A D1 batch runs its bound statements (the linked-identity write is a K1 batch).
+        batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) =>
+          Promise.all(statements.map((statement) => statement.run()))
+        ),
         prepare: vi.fn().mockImplementation((sql: string) => ({
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockImplementation(async () => {
@@ -1445,6 +1461,10 @@ describe('SAML Integration', () => {
       });
 
       mockEnv.TDB_TEST_PII = {
+        // A D1 batch runs its bound statements (the linked-identity write is a K1 batch).
+        batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) =>
+          Promise.all(statements.map((statement) => statement.run()))
+        ),
         prepare: vi.fn().mockImplementation((sql: string) => ({
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockImplementation(async () => {
@@ -1478,6 +1498,10 @@ describe('SAML Integration', () => {
 
     it('should reject JIT provisioning without email unless synthetic email fallback is enabled', async () => {
       mockEnv.TDB_TEST_PII = {
+        // A D1 batch runs its bound statements (the linked-identity write is a K1 batch).
+        batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) =>
+          Promise.all(statements.map((statement) => statement.run()))
+        ),
         prepare: vi.fn().mockImplementation((sql: string) => ({
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockImplementation(async () => {
@@ -1522,6 +1546,10 @@ describe('SAML Integration', () => {
         createTestSAMLInboundNoEmailMappingBinding()
       );
       mockEnv.TDB_TEST_PII = {
+        // A D1 batch runs its bound statements (the linked-identity write is a K1 batch).
+        batch: vi.fn(async (statements: Array<{ run: () => Promise<unknown> }>) =>
+          Promise.all(statements.map((statement) => statement.run()))
+        ),
         prepare: vi.fn().mockImplementation((sql: string) => ({
           bind: vi.fn().mockReturnThis(),
           first: vi.fn().mockImplementation(async () => {

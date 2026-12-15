@@ -2,6 +2,10 @@ import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import {
   assertLoginMethodRemovalLeaseHeld,
+  CanonicalAccountRemovedError,
+  ensureActiveAccountPiiAnchorStatement,
+  executeWithActiveAccountPiiAnchor,
+  toCanonicalAccountId,
   guestResumeCredentialLookupSubject,
   GuestLifecycleRepository,
   directoryIdentityLookupSubject,
@@ -918,38 +922,64 @@ async function writeGuestResumeCredentialAuthority(input: {
   }
 }
 
-async function writeExternalIdentityAuthority(input: {
+/** Exported for the provisioning-external-identity tests only. */
+export async function writeExternalIdentityAuthority(input: {
   tenantPii: ReturnType<typeof ensureDatabaseAdapter>;
   tenantId: string;
   userId: string;
   identity: AuthExternalIdpIdentityProvisioningInput;
 }): Promise<void> {
   const now = Date.now();
-  await input.tenantPii.execute(
-    `INSERT OR IGNORE INTO linked_identities (
-       id, tenant_id, user_id, provider_id, provider_user_id,
-       provider_email, email_verified, access_token_encrypted,
-       refresh_token_encrypted, token_expires_at, raw_claims,
-       profile_data, linked_at, last_login_at, updated_at, provisioning_state
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
-    [
-      input.identity.id,
-      input.tenantId,
-      input.userId,
-      input.identity.providerId,
-      input.identity.providerUserId,
-      input.identity.providerEmail,
-      input.identity.emailVerified ? 1 : 0,
-      input.identity.accessTokenEncrypted,
-      input.identity.refreshTokenEncrypted,
-      input.identity.tokenExpiresAt,
-      input.identity.rawClaimsJson,
-      input.identity.profileDataEncrypted,
-      now,
-      now,
-      now,
-    ]
-  );
+  // K1: the anchor upsert and the link commit together, so the link is never written once the
+  // account's PII is frozen for deletion. `account_id` is NOT NULL and keyed like every other
+  // link (linked-identity.ts). A link that already exists under this id is kept (replay); one
+  // that holds the provider subject under another id fails the batch, and the read below reports
+  // the conflict.
+  try {
+    await executeWithActiveAccountPiiAnchor(
+      input.tenantPii,
+      { tenantId: input.tenantId, userId: input.userId, now },
+      [
+        {
+          sql: `INSERT INTO linked_identities (
+             id, tenant_id, account_id, user_id, provider_id, provider_user_id,
+             provider_email, email_verified, access_token_encrypted,
+             refresh_token_encrypted, token_expires_at, raw_claims,
+             profile_data, linked_at, last_login_at, updated_at, provisioning_state
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+           ON CONFLICT (id) DO NOTHING`,
+          params: [
+            input.identity.id,
+            input.tenantId,
+            toCanonicalAccountId(input.userId),
+            input.userId,
+            input.identity.providerId,
+            input.identity.providerUserId,
+            input.identity.providerEmail,
+            input.identity.emailVerified ? 1 : 0,
+            input.identity.accessTokenEncrypted,
+            input.identity.refreshTokenEncrypted,
+            input.identity.tokenExpiresAt,
+            input.identity.rawClaimsJson,
+            input.identity.profileDataEncrypted,
+            now,
+            now,
+            now,
+          ],
+        },
+      ]
+    );
+  } catch (error) {
+    if (error instanceof Error && error.message === 'account_pii_erasure_mutation_blocked')
+      throw new CanonicalAccountRemovedError();
+    const holder = await input.tenantPii.queryOne<{ id: string }>(
+      `SELECT id FROM linked_identities WHERE tenant_id = ? AND provider_id = ? AND provider_user_id = ?`,
+      [input.tenantId, input.identity.providerId, input.identity.providerUserId],
+      { consistencyClass: 'primary_required' }
+    );
+    if (!holder || holder.id === input.identity.id) throw error;
+    throw new Error('external_idp_identity_authority_conflict');
+  }
   const reflected = await input.tenantPii.queryOne<{
     id: string;
     user_id: string;
@@ -1262,6 +1292,12 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
           }
           const now = Math.floor(Date.now() / 1000);
           const results = await tenantPii.batch([
+            // K1: the unlink operation is created only while the account's PII anchor is
+            // active; once the account is frozen for deletion the batch rolls back.
+            ensureActiveAccountPiiAnchorStatement({
+              tenantId: validated.tenantId,
+              userId: validated.userId,
+            }),
             {
               sql: `INSERT INTO pii_identity_operations (
                operation_id, tenant_id, operation_kind, account_id, user_id, state,
@@ -1307,7 +1343,7 @@ export class AuthAccountProvisioningEntrypoint extends WorkerEntrypoint<
               ],
             },
           ]);
-          if (results[0]?.rowsAffected !== 1 || results[1]?.rowsAffected !== 1) {
+          if (results[1]?.rowsAffected !== 1 || results[2]?.rowsAffected !== 1) {
             throw new Error('external_idp_route_removal_write_conflict');
           }
         }

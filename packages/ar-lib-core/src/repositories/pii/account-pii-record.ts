@@ -256,6 +256,8 @@ export interface MutateAccountPiiRecordInput {
     nextEmail: string | null;
     nextWebhookSnapshots: AccountWebhookSnapshotMap;
     now: number;
+    /** `account_id` of the row this attempt's CAS writes (gate extras on its snapshot text). */
+    rowAccountId: string;
   }) => {
     webhookSnapshots?: AccountWebhookSnapshotMap;
     statements?: PreparedStatement[];
@@ -354,6 +356,7 @@ export async function mutateAccountPiiRecord(
         nextEmail: email,
         nextWebhookSnapshots: webhookSnapshots,
         now,
+        rowAccountId: current?.account_id ?? accountId,
       });
       if (extra.skipFieldWrite && current) {
         return current;

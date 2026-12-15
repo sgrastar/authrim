@@ -849,49 +849,53 @@ async function createImportedUser(
       operationRepository: new AccountCreationOperationRepository(runtime.metadata),
       async writeAuthoritative(context) {
         const userId = context.publication.accountId.slice('account:'.length);
+        // The Core account (unpublished) and its PII records first, outside any boundary; then the
+        // group-input boundary around the custom fields and the lifecycle, as admin create does.
+        // A crash in between leaves an unpublished account that the replay of this creation (the
+        // same operation id) finds and completes: the boundary is begun and settled then.
+        await writeCanonicalAccountAuthoritative({
+          ...context,
+          runtimeUser: {
+            active: isImportedUserActive(input),
+            emailVerified: input.email_verified ?? false,
+            phoneNumberVerified: input.phone_number_verified ?? false,
+            userType: input.user_type ?? 'end_user',
+            sourceRef: 'management:user-import',
+            piiFields: {
+              email: true,
+              name: true,
+              phone_number: true,
+              given_name: true,
+              family_name: true,
+              nickname: true,
+              preferred_username: true,
+              picture: true,
+            },
+            sensitiveValues: {
+              email: input.email,
+              name: input.name ?? null,
+              phone_number: input.phone_number ?? null,
+              given_name: input.given_name ?? null,
+              family_name: input.family_name ?? null,
+              nickname: input.nickname ?? null,
+              preferred_username: input.preferred_username ?? null,
+              picture: input.picture ?? null,
+            },
+            inlineProfileFields: {
+              ...(input.status ? { 'runtime.status': input.status } : {}),
+              ...(input.lifecycle_state
+                ? { 'runtime.lifecycle_state': input.lifecycle_state }
+                : {}),
+            },
+          },
+          initialAssurance,
+        });
         await withGroupInputWrite(
           context.tenantCoreUsers,
           runtime.tenantId,
           userId,
           'csv:user-create',
           async () => {
-            await writeCanonicalAccountAuthoritative({
-              ...context,
-              runtimeUser: {
-                active: isImportedUserActive(input),
-                emailVerified: input.email_verified ?? false,
-                phoneNumberVerified: input.phone_number_verified ?? false,
-                userType: input.user_type ?? 'end_user',
-                sourceRef: 'management:user-import',
-                piiFields: {
-                  email: true,
-                  name: true,
-                  phone_number: true,
-                  given_name: true,
-                  family_name: true,
-                  nickname: true,
-                  preferred_username: true,
-                  picture: true,
-                },
-                sensitiveValues: {
-                  email: input.email,
-                  name: input.name ?? null,
-                  phone_number: input.phone_number ?? null,
-                  given_name: input.given_name ?? null,
-                  family_name: input.family_name ?? null,
-                  nickname: input.nickname ?? null,
-                  preferred_username: input.preferred_username ?? null,
-                  picture: input.picture ?? null,
-                },
-                inlineProfileFields: {
-                  ...(input.status ? { 'runtime.status': input.status } : {}),
-                  ...(input.lifecycle_state
-                    ? { 'runtime.lifecycle_state': input.lifecycle_state }
-                    : {}),
-                },
-              },
-              initialAssurance,
-            });
             await persistCustomClaimWrite({
               db: context.tenantCoreUsers,
               dbPii: context.tenantPii,

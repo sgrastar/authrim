@@ -22,6 +22,18 @@ export interface AccountWebhookSnapshotOwner {
   lifecycle_state: string;
 }
 
+/**
+ * The anchor row's snapshot text that one attempt's CAS writes. An outbox row gated on it commits
+ * only when that CAS committed: the text holds the attempt's own random event id, so a lost CAS
+ * (which D1 does not roll back on a count mismatch) leaves no event behind.
+ */
+export interface AccountWebhookAttemptSnapshot {
+  /** `account_pii_records.account_id` of the row the CAS writes. */
+  accountId: string;
+  /** The exact `webhook_snapshot_json` the CAS writes. */
+  webhookSnapshotJson: string;
+}
+
 export function buildPiiAccountWebhookOutboxInsert(input: {
   id: string;
   tenantId: string;
@@ -31,7 +43,43 @@ export function buildPiiAccountWebhookOutboxInsert(input: {
   previousRegistrationState?: 'guest' | 'registered' | null;
   changedField?: string | null;
   occurredAt: number;
+  /** Gate the row on this attempt's snapshot text (the extras of a PII CAS batch). */
+  attemptSnapshot?: AccountWebhookAttemptSnapshot;
 }): PreparedStatement {
+  const payloadJson = JSON.stringify({
+    user_id: input.userId,
+    event_type: input.eventType,
+    registration_state: input.registrationState,
+    previous_registration_state: input.previousRegistrationState ?? null,
+    changed_field: input.changedField ?? null,
+    occurred_at: input.occurredAt,
+  });
+  if (input.attemptSnapshot) {
+    return {
+      sql: `INSERT INTO pii_event_outbox (
+              id, tenant_id, topic, partition_key, payload_json,
+              status, attempt_count, next_attempt_at, created_at, updated_at
+            )
+            SELECT ?, ?, 'account.webhook', ?, ?, 'pending', 0, 0, CAST(? AS BIGINT), CAST(? AS BIGINT)
+            FROM (SELECT 1) AS attempt
+            WHERE EXISTS (
+              SELECT 1 FROM account_pii_records
+               WHERE tenant_id = ? AND account_id = ? AND webhook_snapshot_json = ?
+            )
+            ON CONFLICT (id) DO NOTHING`,
+      params: [
+        input.id,
+        input.tenantId,
+        input.userId,
+        payloadJson,
+        input.occurredAt,
+        input.occurredAt,
+        input.tenantId,
+        input.attemptSnapshot.accountId,
+        input.attemptSnapshot.webhookSnapshotJson,
+      ],
+    };
+  }
   return {
     sql: `INSERT INTO pii_event_outbox (
             id, tenant_id, topic, partition_key, payload_json,
@@ -42,14 +90,7 @@ export function buildPiiAccountWebhookOutboxInsert(input: {
       input.id,
       input.tenantId,
       input.userId,
-      JSON.stringify({
-        user_id: input.userId,
-        event_type: input.eventType,
-        registration_state: input.registrationState,
-        previous_registration_state: input.previousRegistrationState ?? null,
-        changed_field: input.changedField ?? null,
-        occurred_at: input.occurredAt,
-      }),
+      payloadJson,
       input.occurredAt,
       input.occurredAt,
     ],
@@ -90,7 +131,7 @@ export async function persistAccountEmailMutation(
     subjectId: account!.primary_subject_id,
     setFields: { email: afterEmail },
     now: options?.now,
-    extraBatchStatements: ({ previous, nextWebhookSnapshots, now }) => {
+    extraBatchStatements: ({ previous, nextWebhookSnapshots, now, rowAccountId }) => {
       const previousEmail =
         previous && previous.lifecycle_state === 'active' ? previous.email : null;
       const hasExistingNonEmpty =
@@ -131,6 +172,10 @@ export async function persistAccountEmailMutation(
             registrationState: account.registration_state,
             changedField: 'email',
             occurredAt: now,
+            attemptSnapshot: {
+              accountId: rowAccountId,
+              webhookSnapshotJson: serializeAccountWebhookSnapshots(updatedSnapshots) ?? '',
+            },
           }),
         ],
       };
@@ -159,7 +204,10 @@ export async function captureAccountDeletionSnapshot(
     const snapshots = parseAccountWebhookSnapshots(current?.webhook_snapshot_json);
     if (snapshots[snapshotId]) return;
 
-    const currentEmail = current && current.lifecycle_state === 'active' ? current.email : null;
+    // The capture runs after the PII freeze, which turns the anchor to 'erasing' and keeps its
+    // values until the erasure: read the email from an active or erasing anchor.
+    const currentEmail =
+      current && ['active', 'erasing'].includes(current.lifecycle_state) ? current.email : null;
     snapshots[snapshotId] = {
       account_id: account.id || accountId,
       event_type: 'account.deleted',

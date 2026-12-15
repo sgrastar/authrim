@@ -82,6 +82,9 @@ export async function replacementWebhookStatements(input: {
 
   const snapshots = parseAccountWebhookSnapshots(current?.webhook_snapshot_json);
   const statements: PreparedStatement[] = [];
+  // The snapshot text this attempt's CAS writes (or, on a retry whose entry is already stored,
+  // the text it read). The outbox row is gated on it, so it commits only with that CAS.
+  let attemptSnapshotJson = current?.webhook_snapshot_json ?? null;
 
   if (!snapshots[id]) {
     snapshots[id] = {
@@ -94,6 +97,7 @@ export async function replacementWebhookStatements(input: {
       expires_at: input.now + ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
     };
     const serialized = serializeAccountWebhookSnapshots(snapshots);
+    attemptSnapshotJson = serialized;
     if (current) {
       const currentVersion = Number(current.version ?? 1);
       statements.push({
@@ -176,7 +180,7 @@ export async function replacementWebhookStatements(input: {
             id, tenant_id, topic, partition_key, payload_json,
             status, attempt_count, next_attempt_at, created_at, updated_at
           )
-          SELECT ?, ?, 'account.webhook', ?, ?, 'pending', 0, 0, ?, ?
+          SELECT ?, ?, 'account.webhook', ?, ?, 'pending', 0, 0, CAST(? AS BIGINT), CAST(? AS BIGINT)
           FROM (SELECT 1) AS anchor
           WHERE EXISTS (
             SELECT 1 FROM pii_identity_operations
@@ -189,9 +193,9 @@ export async function replacementWebhookStatements(input: {
             AND EXISTS (
               SELECT 1 FROM account_pii_records
                WHERE tenant_id = ?
-                 AND user_id = ?
+                 AND account_id = ?
                  AND lifecycle_state = 'active'
-                 AND webhook_snapshot_json IS NOT NULL
+                 AND webhook_snapshot_json = ?
             )
           ON CONFLICT (id) DO NOTHING`,
     params: [
@@ -213,7 +217,8 @@ export async function replacementWebhookStatements(input: {
       normalizedUser,
       canonicalAccountId,
       input.tenantId,
-      normalizedUser,
+      current?.account_id ?? canonicalAccountId,
+      attemptSnapshotJson,
     ],
   });
 

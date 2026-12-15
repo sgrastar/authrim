@@ -59,7 +59,7 @@ import {
   resolveProfiledSessionTtl,
   checkEmailRegistration,
   readLiteModeAuthoritative,
-  ensureActiveAccountPiiAnchorStatement,
+  executeWithActiveAccountPiiAnchor,
   toCanonicalAccountId,
 } from '@authrim/ar-lib-core';
 import {
@@ -2498,62 +2498,52 @@ async function createSAMLLinkedIdentity(params: {
 
   const accountId = toCanonicalAccountId(params.userId);
   try {
-    const anchor = ensureActiveAccountPiiAnchorStatement({
-      tenantId: params.tenantId,
-      userId: params.userId,
-      accountId,
-      now,
-    });
-    const anchorResult = await params.adapter.execute(anchor.sql, anchor.params);
-    if (
-      anchorResult &&
-      typeof anchorResult.rowsAffected === 'number' &&
-      anchorResult.rowsAffected === 0
-    ) {
-      throw new Error('account_pii_erasure_mutation_blocked');
-    }
-    if (params.piiShape) {
-      await params.adapter.execute(
-        `INSERT INTO linked_identities (
+    // K1: the anchor upsert and the insert commit together, so a link cannot be written once
+    // the account's PII is frozen for deletion (the anchor refuses and the batch rolls back).
+    const insert = params.piiShape
+      ? {
+          sql: `INSERT INTO linked_identities (
           id, tenant_id, user_id, provider_id, provider_user_id,
           provider_email, provider_name, raw_attributes, linked_at, last_used_at, account_id
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [
-          id,
-          params.tenantId,
-          params.userId,
-          params.providerId,
-          params.providerUserKey,
-          normalizeEmail(params.userInfo.email) ?? null,
-          params.userInfo.name ?? null,
-          rawAttributes,
-          now,
-          now,
-          accountId,
-        ]
-      );
-      return id;
-    }
-
-    await params.adapter.execute(
-      `INSERT INTO linked_identities (
+          params: [
+            id,
+            params.tenantId,
+            params.userId,
+            params.providerId,
+            params.providerUserKey,
+            normalizeEmail(params.userInfo.email) ?? null,
+            params.userInfo.name ?? null,
+            rawAttributes,
+            now,
+            now,
+            accountId,
+          ],
+        }
+      : {
+          sql: `INSERT INTO linked_identities (
         id, tenant_id, user_id, provider_id, provider_user_id,
         provider_email, email_verified, access_token_encrypted, refresh_token_encrypted,
         token_expires_at, raw_claims, profile_data, linked_at, last_login_at, updated_at, account_id
       ) VALUES (?, ?, ?, ?, ?, ?, 1, NULL, NULL, NULL, ?, NULL, ?, ?, ?, ?)`,
-      [
-        id,
-        params.tenantId,
-        params.userId,
-        params.providerId,
-        params.providerUserKey,
-        normalizeEmail(params.userInfo.email) ?? null,
-        rawAttributes,
-        now,
-        now,
-        now,
-        accountId,
-      ]
+          params: [
+            id,
+            params.tenantId,
+            params.userId,
+            params.providerId,
+            params.providerUserKey,
+            normalizeEmail(params.userInfo.email) ?? null,
+            rawAttributes,
+            now,
+            now,
+            now,
+            accountId,
+          ],
+        };
+    await executeWithActiveAccountPiiAnchor(
+      params.adapter,
+      { tenantId: params.tenantId, userId: params.userId, accountId, now },
+      [insert]
     );
     return id;
   } catch (error) {

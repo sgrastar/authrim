@@ -6,7 +6,7 @@
 import type { Env } from '@authrim/ar-lib-core';
 import {
   ensureDatabaseAdapter,
-  ensureActiveAccountPiiAnchorStatement,
+  executeWithActiveAccountPiiAnchor,
   toCanonicalAccountId,
   type DatabaseAdapter,
   type DatabaseSource,
@@ -304,45 +304,39 @@ export async function createLinkedIdentity(
     piiSource
   );
   const accountId = toCanonicalAccountId(params.userId);
-  const anchor = ensureActiveAccountPiiAnchorStatement({
-    tenantId,
-    userId: params.userId,
-    accountId,
-    now,
-  });
-  const anchorResult = await adapter.execute(anchor.sql, anchor.params);
-  if (
-    anchorResult &&
-    typeof anchorResult.rowsAffected === 'number' &&
-    anchorResult.rowsAffected === 0
-  ) {
-    throw new Error('account_pii_erasure_mutation_blocked');
-  }
-  await adapter.execute(
-    `INSERT INTO linked_identities (
+  // K1: the anchor upsert and the insert commit together, so a link cannot be written once the
+  // account's PII is frozen for deletion (the anchor refuses and the batch rolls back).
+  await executeWithActiveAccountPiiAnchor(
+    adapter,
+    { tenantId, userId: params.userId, accountId, now },
+    [
+      {
+        sql: `INSERT INTO linked_identities (
       id, tenant_id, user_id, provider_id, provider_user_id,
       provider_email, email_verified,
       access_token_encrypted, refresh_token_encrypted, token_expires_at,
       raw_claims, profile_data,
       linked_at, last_login_at, updated_at, account_id
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      tenantId,
-      params.userId,
-      params.providerId,
-      params.providerUserId,
-      params.providerEmail || null,
-      params.emailVerified ? 1 : 0,
-      accessTokenEncrypted,
-      refreshTokenEncrypted,
-      tokenExpiresAt || null,
-      JSON.stringify(params.rawClaims || {}),
-      null, // profile_data - normalize later
-      now,
-      now,
-      now,
-      accountId,
+        params: [
+          id,
+          tenantId,
+          params.userId,
+          params.providerId,
+          params.providerUserId,
+          params.providerEmail || null,
+          params.emailVerified ? 1 : 0,
+          accessTokenEncrypted,
+          refreshTokenEncrypted,
+          tokenExpiresAt || null,
+          JSON.stringify(params.rawClaims || {}),
+          null, // profile_data - normalize later
+          now,
+          now,
+          now,
+          accountId,
+        ],
+      },
     ]
   );
 
