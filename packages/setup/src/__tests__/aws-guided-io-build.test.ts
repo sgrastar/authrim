@@ -72,4 +72,22 @@ describe('the controlled guided build', () => {
     );
     expect(outcome).toEqual({ ok: true, output: 'built\n' });
   });
+
+  it('hands each output line to onOutput as it arrives, the last one without a newline too', async () => {
+    const lines: string[] = [];
+    const outcome = await createGuidedIo().build(
+      {
+        command: process.execPath,
+        args: [
+          '-e',
+          "process.stdout.write('one\\ntw'); setTimeout(() => { process.stdout.write('o\\n'); process.stderr.write('warn\\n\\nlast'); }, 50)",
+        ],
+      },
+      process.cwd(),
+      new AbortController().signal,
+      { stopGraceMs: 300, onOutput: (line) => lines.push(line) }
+    );
+    expect(outcome.ok).toBe(true);
+    expect(lines).toEqual(['one', 'two', 'warn', 'last']);
+  });
 });

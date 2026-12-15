@@ -1,6 +1,11 @@
+import { readdirSync, readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
+import en from '../i18n/locales/en.js';
+import ja from '../i18n/locales/ja.js';
 import {
+  AWS_GUIDED_WRITES,
   buildGuidedAnswers,
+  DEFAULT_GUIDED_WRITES,
   certificatesIssued,
   GUIDED_ENVIRONMENT_NAME,
   GUIDED_PROFILE,
@@ -8,6 +13,9 @@ import {
   guidedDnsFacts,
   guidedRemainingSteps,
   guidedSummaryItems,
+  guidedSummaryTable,
+  guidedWebBlockedGroup,
+  GUIDED_RUN_STAGES,
   hostRecordRows,
   readAdminState,
   readGuidedProgress,
@@ -68,8 +76,13 @@ describe('guided AWS setup: shared steps', () => {
         progress({ run: 'complete', signingKeys: true, closed: true, finalized: 'complete' })
       )
     ).toEqual([]);
-    expect(resolveFinalizeWrites(progress())).toBe('administration');
+    expect(resolveFinalizeWrites(progress())).toBe('clients');
+    expect(resolveFinalizeWrites(progress(), 'directory')).toBe('directory');
     expect(resolveFinalizeWrites(progress({ writes: 'none' }), 'settings')).toBe('none');
+    // An environment finalized before the default changed keeps its write set.
+    expect(resolveFinalizeWrites(progress({ writes: 'administration' }))).toBe('administration');
+    expect(readGuidedProgress({ writes: 'clients' }).writes).toBe('clients');
+    expect(readGuidedProgress({ writes: 'directory' }).writes).toBe('directory');
   });
 
   it('builds the derive arguments, the answers and the DNS facts', () => {
@@ -172,5 +185,143 @@ describe('guided AWS setup: shared steps', () => {
     expect(lines).toContain('awsGuided.summary.dnsAutomatic{"zone":"example.com"}');
     expect(lines).toContain('awsGuided.summary.stacksGeneric');
     expect(lines.some((line) => line.startsWith('awsGuided.summary.email'))).toBe(false);
+  });
+
+  it('describes the summary as label / value rows for the web, the CA digest in its own row', () => {
+    const table = guidedSummaryTable(
+      {
+        account: '123456789012',
+        region: 'ap-northeast-1',
+        host: 'console.example.com',
+        database: 'postgresql',
+        layer: 30,
+        caPath: '/x/rds-ca.pem',
+        caDigest: 'abc',
+        dns: 'route53',
+        zone: 'example.com',
+        email: 'admin@example.com',
+        stacks: [],
+      },
+      'prod'
+    );
+    expect(table.note).toBe('awsGuided.summary.identities');
+    expect(table.rows.slice(0, 2)).toEqual([
+      { label: 'awsWeb.summary.account', value: '123456789012', code: true },
+      { label: 'awsWeb.summary.region', value: 'ap-northeast-1', code: true },
+    ]);
+    expect(table.rows).toContainEqual({
+      label: 'awsWeb.summary.dns',
+      valueKey: 'awsWeb.summary.dns.automatic',
+      valueParams: { zone: 'example.com' },
+    });
+    // The management features the console will have once setup finishes, in plain words.
+    expect(table.rows).toContainEqual({
+      label: 'awsWeb.summary.writes',
+      valueKey: 'awsGuided.final.writes.clients',
+    });
+    expect(table.rows).toContainEqual({
+      label: 'awsWeb.summary.caDigest',
+      value: 'abc',
+      code: true,
+    });
+    // Every label and value key has its text in English and Japanese.
+    for (const row of table.rows)
+      for (const key of [row.label, row.valueKey].filter((item): item is string => !!item)) {
+        expect(en, key).toHaveProperty([key]);
+        expect(ja, key).toHaveProperty([key]);
+      }
+  });
+});
+
+describe('guided AWS setup: the engine contract', () => {
+  const scripts = new URL('../../../ar-runtime-aws/scripts/', import.meta.url);
+  const maintenance = new URL('../../../ar-runtime-aws/src/maintenance/', import.meta.url);
+
+  it("offers the engine's finalize write sets with the same default", async () => {
+    const engine = (await import(
+      // @ts-expect-error plain script of another package, no types
+      '../../../ar-runtime-aws/scripts/setup-guided-phase-two.mjs'
+    )) as { FINALIZE_WRITES: string[]; DEFAULT_FINALIZE_WRITES: string };
+    expect([...AWS_GUIDED_WRITES]).toEqual(engine.FINALIZE_WRITES);
+    expect(DEFAULT_GUIDED_WRITES).toBe(engine.DEFAULT_FINALIZE_WRITES);
+    for (const writes of AWS_GUIDED_WRITES)
+      for (const messages of [en, ja])
+        expect(messages).toHaveProperty([`awsGuided.final.writes.${writes}`]);
+  });
+
+  it("lists the run stages exactly as the engine's guidedRunStages", async () => {
+    const engine = (await import(
+      // @ts-expect-error plain script of another package, no types
+      '../../../ar-runtime-aws/scripts/setup-guided.mjs'
+    )) as { guidedRunStages: (config: unknown) => string[] };
+    expect(engine.guidedRunStages({ freshEnvironment: { console: {} } })).toEqual([
+      ...GUIDED_RUN_STAGES,
+    ]);
+    for (const stage of GUIDED_RUN_STAGES)
+      for (const messages of [en, ja]) expect(messages).toHaveProperty([`awsWeb.stage.${stage}`]);
+  });
+
+  /**
+   * Every `aws_setup_guided_*` and `aws_admin_setup_*` code in the engine's source: the literal
+   * codes, the guided scripts' `fail('<code>')` (prefixed `aws_setup_guided_`) and the
+   * maintenance's `refuse('<code>')` (prefixed `aws_admin_setup_`). A code built from a variable
+   * (`fail(\`x_${y}\`)`) is returned as its fixed beginning plus `*`.
+   */
+  function engineCodes(): string[] {
+    const codes = new Set<string>();
+    const sources = (directory: URL) =>
+      readdirSync(directory)
+        .filter((file) => /\.(mjs|ts)$/u.test(file) && !/\.test(-fake)?\.(mjs|ts)$/u.test(file))
+        .map((file) => readFileSync(new URL(file, directory), 'utf8'));
+    for (const source of [...sources(scripts), ...sources(maintenance)]) {
+      // Codes written out anywhere in the engine (thrown by name, or exported constants).
+      for (const match of source.matchAll(/\b(aws_(?:setup_guided|admin_setup)_[a-z0-9_]+)\b/gu))
+        if (!match[1]?.endsWith('_')) codes.add(match[1] as string);
+      // `fail('<code>')` of a module whose fail prefixes aws_setup_guided_, and the maintenance's
+      // `refuse('<code>')` (prefixed aws_admin_setup_).
+      const calls: [RegExp, RegExp, string][] = [
+        [
+          /aws_setup_guided_\$\{code\}/u,
+          /\bfail\(['`]([a-z0-9_${}]+)['`]\)/gu,
+          'aws_setup_guided_',
+        ],
+        [/aws_admin_setup_\$\{code\}/u, /\brefuse\('([a-z0-9_]+)'\)/gu, 'aws_admin_setup_'],
+      ];
+      for (const [owner, call, prefix] of calls) {
+        if (!owner.test(source)) continue;
+        for (const match of source.matchAll(call)) {
+          const body = match[1] as string;
+          codes.add(
+            body.includes('${')
+              ? `${prefix}${body.slice(0, body.indexOf('${'))}*`
+              : `${prefix}${body}`
+          );
+        }
+      }
+    }
+    return [...codes].sort();
+  }
+
+  it('words every code the engine can return in the wizard', () => {
+    const codes = engineCodes();
+    expect(codes.length).toBeGreaterThan(50);
+    expect(codes).toContain('aws_admin_setup_pending_admin_conflict');
+    expect(codes).toContain('aws_setup_guided_console_output_missing_*');
+    expect(codes).toContain('aws_setup_guided_region_mismatch');
+    expect(codes).toContain('aws_admin_setup_profile_not_setup');
+    expect(codes).toContain('aws_setup_guided_interrupted_forced');
+    const unworded = codes.filter((code) => {
+      const group = guidedWebBlockedGroup(code.replace(/\*$/u, 'example'));
+      if (!group) return true;
+      return ![en, ja].every(
+        (messages) =>
+          `awsWeb.blocked.${group}` in messages || `awsGuided.blocked.${group}` in messages
+      );
+    });
+    expect(unworded).toEqual([]);
+    expect(guidedWebBlockedGroup('aws_admin_setup_pending_admin_conflict')).toBe(
+      'adminPendingConflict'
+    );
+    expect(guidedWebBlockedGroup('aws_setup_guided_something_new')).toBeUndefined();
   });
 });

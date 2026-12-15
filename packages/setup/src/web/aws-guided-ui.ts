@@ -14,6 +14,7 @@ import {
   GUIDED_HOST,
   GUIDED_PROFILE,
   GUIDED_REGION,
+  GUIDED_RUN_STAGES,
 } from '../core/aws-guided-steps.js';
 
 /** The section keys, in step order (the browser's `sections` map). */
@@ -197,7 +198,7 @@ export function getAwsGuidedMarkup(): string {
       `<section class="row wide">
         <div class="rowlabel"><h2 ${i18n('awsGuided.summary.title')}</h2></div>
         <div class="rowbody">
-          <ul id="aws-review-summary" class="aws-guided-summary"></ul>
+          <div id="aws-review-summary" class="aws-guided-summary"></div>
           <div id="aws-review-status" role="status" aria-live="polite"></div>
           <div id="aws-review-records" class="topo hidden"></div>
           ${notices('aws-review')}
@@ -211,12 +212,24 @@ export function getAwsGuidedMarkup(): string {
       'section-aws-run',
       8,
       `<section class="row wide">
-        <div class="rowlabel"><h2 ${i18n('awsGuided.run.start')}</h2></div>
+        <div class="rowlabel"><h2 ${i18n('awsWeb.run.heading')}</h2></div>
         <div class="rowbody">
           <div id="aws-run-status" role="status" aria-live="polite"></div>
-          <div class="checks" id="aws-run-stages"></div>
+          <div class="aws-stages" id="aws-run-stages" role="list"></div>
+          <p id="aws-run-stage-live" class="aws-sr-only" aria-live="polite" aria-atomic="true"></p>
           <div id="aws-run-records" class="topo hidden"></div>
           ${notices('aws-run')}
+          <button type="button" class="log-toggle standalone" id="aws-run-log-toggle" aria-controls="aws-run-log">
+            <span class="arrow" aria-hidden="true">▶</span>
+            <span data-i18n="web.provision.showLog">Show detailed log</span>
+          </button>
+          <div class="logbox hidden" id="aws-run-log">
+            <div class="cap">
+              <span ${i18n('awsWeb.log.title')}</span>
+              <button type="button" id="aws-run-log-copy-btn"><span data-copy-label data-i18n="web.envDetail.copyBtn">Copy</span></button>
+            </div>
+            <pre id="aws-run-log-output"></pre>
+          </div>
         </div>
       </section>`,
       retryAndStop('aws-run')
@@ -234,7 +247,16 @@ export function getAwsGuidedMarkup(): string {
           </div>
           <div id="aws-admin-form" class="hidden">
             ${field('aws-admin-email', 'awsGuided.admin.email', { type: 'email', error: 'awsGuided.invalid.email' })}
+            <p id="aws-admin-email-fixed" class="f-help hidden" ${i18n('awsWeb.admin.emailFixed')}</p>
             <button type="button" class="btn btn-next" id="btn-aws-issue" ${i18n('awsWeb.admin.issue')}</button>
+          </div>
+          <div id="aws-admin-dns" class="alert info hidden" role="status" aria-live="polite">
+            <p id="aws-admin-dns-text"></p>
+            <button type="button" class="btn btn-ghost sm" id="btn-aws-issue-anyway" ${i18n('awsWeb.admin.issueAnyway')}</button>
+          </div>
+          <div id="aws-admin-finishing" class="alert info hidden">
+            <div class="a-head" ${i18n('awsWeb.admin.finishingTitle')}</div>
+            <p ${i18n('awsWeb.admin.finishing')}</p>
           </div>
           <div id="aws-admin-link" class="alert ok hidden">
             <div class="a-head" ${i18n('awsWeb.admin.linkLabel')}</div>
@@ -269,6 +291,10 @@ const RULES = {
 export const AWS_GUIDED_SCRIPT = String.raw`
     const AWS_GUIDED_RULES = ${JSON.stringify(RULES)};
     const AWS_GUIDED_SECTIONS = ${JSON.stringify(AWS_GUIDED_SECTIONS.map(([key]) => key))};
+    // The engine's run stages in order (core/aws-guided-steps.ts, checked against the engine).
+    const AWS_RUN_STAGES = ${JSON.stringify(GUIDED_RUN_STAGES)};
+    const AWS_STAGE_MARKS = { todo: '○', running: '▶', waiting: '⏸', done: '✓', failed: '✕', stopped: '■' };
+    const AWS_LOG_LINES = 2000;
     const AWS_PHASE_TEXT = {
       status: 'awsGuided.status.checking', ca: 'awsWeb.phase.ca',
       'build-runtime': 'awsGuided.build.runtime', 'build-console': 'awsGuided.build.console',
@@ -285,6 +311,10 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       timer: null, epoch: 0, linkShown: false, reissuing: false, notices: new Map(),
       // The profile a saved environment runs with (from status / the snapshot), when resuming.
       savedProfile: '',
+      // The build's stage states last shown (for announcing changes only) and the log shown.
+      stageStates: null, logJob: null, logSeen: 0, logLines: [],
+      // A setup link waits for the console host to resolve on this computer.
+      dnsTimer: null, dnsPending: false, dnsHost: '',
     };
     function awsEl(id) { return document.getElementById(id); }
     function awsShow(id, visible) { awsEl(id)?.classList.toggle('hidden', !visible); }
@@ -471,7 +501,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       const saved = awsGuided.resume;
       if (!saved) return;
       awsGuided.inputs = null;
-      if (saved.progress.run === 'absent' && Array.isArray(saved.summary)) {
+      if (saved.progress.run === 'absent' && awsSummaryIsTable(saved.summary)) {
         awsGuided.confirmed = false;
         awsGoTo(7);
         awsRenderSummary(saved.summary);
@@ -542,25 +572,51 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     }
 
     // ---- step 7: review, then the build until the console host is ready ---------------------------
-    function awsTranslateItem(item) {
-      const params = { ...(item.params || {}) };
-      Object.entries(item.paramKeys || {}).forEach(([name, key]) => { params[name] = t(key); });
-      return t(item.key, params);
+    /** A summary as the server sends it: { rows: [{ label, value | valueKey, code }], note }. */
+    function awsSummaryIsTable(summary) {
+      return Boolean(summary) && typeof summary === 'object' && Array.isArray(summary.rows);
     }
-    function awsRenderSummary(items) {
-      awsGuided.summary = items;
-      const list = awsEl('aws-review-summary');
-      list.replaceChildren();
-      (Array.isArray(items) ? items : []).forEach((item) => {
-        if (typeof item?.key !== 'string' || !item.key.startsWith('awsGuided.summary.')) return;
-        const line = document.createElement('li');
-        line.textContent = awsTranslateItem(item);
-        list.appendChild(line);
+    function awsSummaryValue(row) {
+      if (typeof row.valueKey === 'string' && /^(awsWeb\.summary\.|awsGuided\.database\.|awsGuided\.final\.writes\.)[A-Za-z0-9.]+$/.test(row.valueKey))
+        return t(row.valueKey, row.valueParams || {});
+      return typeof row.value === 'string' || typeof row.value === 'number' ? String(row.value) : '';
+    }
+    function awsRenderSummary(summary) {
+      awsGuided.summary = awsSummaryIsTable(summary) ? summary : null;
+      const container = awsEl('aws-review-summary');
+      container.replaceChildren();
+      if (!awsGuided.summary) return;
+      const table = document.createElement('table');
+      const body = document.createElement('tbody');
+      summary.rows.forEach((row) => {
+        if (typeof row?.label !== 'string' || !/^awsWeb\.summary\.[A-Za-z0-9.]+$/.test(row.label)) return;
+        const line = document.createElement('tr');
+        const head = document.createElement('th');
+        head.setAttribute('scope', 'row');
+        head.textContent = t(row.label);
+        const cell = document.createElement('td');
+        const value = awsSummaryValue(row);
+        if (row.code === true) {
+          const code = document.createElement('code');
+          code.className = 'inline';
+          code.textContent = value;
+          cell.appendChild(code);
+        } else cell.textContent = value;
+        line.append(head, cell);
+        body.appendChild(line);
       });
+      table.appendChild(body);
+      container.appendChild(table);
+      if (summary.note === 'awsGuided.summary.identities') {
+        const note = document.createElement('p');
+        note.className = 'aws-guided-summary-note';
+        note.textContent = t(summary.note);
+        container.appendChild(note);
+      }
     }
     async function awsReview() {
       awsEl('btn-aws-confirm').disabled = true;
-      awsRenderSummary([]);
+      awsRenderSummary(null);
       awsRenderSignIn('aws-review', false);
       awsNotice('aws-review', 'info', () => t('awsWeb.review.loading'));
       try {
@@ -660,21 +716,91 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       if (snapshot.phase === 'domain' && snapshot.dnsMode && snapshot.dnsMode !== 'manual' && snapshot.host) return t('awsGuided.domain.auto', { host: snapshot.host });
       return AWS_PHASE_TEXT[snapshot.phase] ? t(AWS_PHASE_TEXT[snapshot.phase]) : '';
     }
-    function awsRenderStages(snapshot) {
-      const container = awsEl('aws-run-stages');
-      container.replaceChildren();
-      const finished = snapshot.phase !== 'run';
-      snapshot.stages.forEach((item, index) => {
-        const current = !finished && index === snapshot.stages.length - 1;
-        const line = document.createElement('div');
-        line.className = 'checkline ' + (current ? 'loading' : 'pass');
-        const ix = document.createElement('span'); ix.className = 'ix'; ix.textContent = String(index + 1).padStart(2, '0');
-        const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = awsPhaseName(item.stage);
-        const st = document.createElement('span'); st.className = 'st';
-        st.textContent = current ? (item.status === 'waiting' ? t('awsGuided.run.waiting', { phase: '' }).trim() : t('awsGuided.state.running')) : t('awsGuided.state.done');
-        line.append(ix, nm, st);
-        container.appendChild(line);
+    /**
+     * The state of every run stage for a snapshot: todo, running, waiting, done, failed or stopped.
+     * The engine runs the stages in order, so every stage before the latest one is done, also the
+     * ones a resumed run skipped (runStart: where the saved run stood).
+     */
+    function awsStageStates(snapshot) {
+      const after = ['signing-keys', 'awaiting-admin', 'enrolment', 'link-ended', 'close-admin', 'finalize', 'complete'];
+      if (!snapshot || snapshot.job === 'admin' || after.includes(snapshot.phase)) return AWS_RUN_STAGES.map(() => 'done');
+      const events = (Array.isArray(snapshot.stages) ? snapshot.stages : []).filter((item) => AWS_RUN_STAGES.includes(item?.stage));
+      const last = events[events.length - 1];
+      let current = last ? AWS_RUN_STAGES.indexOf(last.stage) : -1;
+      current = Math.max(current, AWS_RUN_STAGES.indexOf(snapshot.runStart));
+      const inRun = snapshot.phase === 'run';
+      const ended = ['blocked', 'failed', 'cancelled'].includes(snapshot.state);
+      if (current < 0 && inRun && !ended) current = 0;
+      return AWS_RUN_STAGES.map((stage, index) => {
+        if (index < current) return 'done';
+        if (index > current) return 'todo';
+        const latest = last && last.stage === stage ? last.status : '';
+        if (latest === 'complete') return 'done';
+        if (ended) return inRun || latest ? (snapshot.state === 'cancelled' ? 'stopped' : 'failed') : 'todo';
+        if (!inRun) return 'todo';
+        return latest === 'waiting' ? 'waiting' : 'running';
       });
+    }
+    function awsStageName(stage) {
+      const key = 'awsWeb.stage.' + stage;
+      return _translations[key] ? t(key) : stage;
+    }
+    /** The stage list: built once, then only the states change; a change is announced alone. */
+    function awsRenderStages(snapshot, rebuild) {
+      const container = awsEl('aws-run-stages');
+      if (!container) return;
+      const states = awsStageStates(snapshot);
+      if (rebuild || container.children.length !== AWS_RUN_STAGES.length) {
+        container.replaceChildren();
+        AWS_RUN_STAGES.forEach((stage, index) => {
+          const line = document.createElement('div');
+          line.setAttribute('role', 'listitem');
+          line.setAttribute('data-stage', stage);
+          const ix = document.createElement('span'); ix.className = 'ix'; ix.textContent = String(index + 1).padStart(2, '0');
+          const nm = document.createElement('span'); nm.className = 'nm'; nm.textContent = awsStageName(stage);
+          const st = document.createElement('span'); st.className = 'st';
+          const mark = document.createElement('span'); mark.className = 'mk'; mark.setAttribute('aria-hidden', 'true');
+          const text = document.createElement('span'); text.className = 'tx';
+          st.append(mark, text);
+          line.append(ix, nm, st);
+          container.appendChild(line);
+        });
+        awsGuided.stageStates = null;
+      }
+      const previous = awsGuided.stageStates;
+      let announce = '';
+      AWS_RUN_STAGES.forEach((stage, index) => {
+        const state = states[index];
+        const line = container.children[index];
+        line.className = 'aws-stage ' + state;
+        const st = line.children[2];
+        st.children[0].textContent = AWS_STAGE_MARKS[state];
+        st.children[1].textContent = t('awsWeb.stageState.' + state);
+        if (previous && previous[index] !== state && state !== 'todo')
+          announce = awsStageName(stage) + ': ' + t('awsWeb.stageState.' + state);
+      });
+      awsGuided.stageStates = states;
+      const live = awsEl('aws-run-stage-live');
+      if (live && announce) live.textContent = announce;
+    }
+    /** The detailed log: the new lines of this job appended, the latest AWS_LOG_LINES kept. */
+    function awsRenderLog(snapshot) {
+      const output = awsEl('aws-run-log-output');
+      if (!output || !snapshot) return;
+      const lines = Array.isArray(snapshot.log) ? snapshot.log.filter((line) => typeof line === 'string') : [];
+      const total = Number.isSafeInteger(snapshot.logTotal) ? snapshot.logTotal : lines.length;
+      if (snapshot.jobId !== awsGuided.logJob || total < awsGuided.logSeen) {
+        awsGuided.logJob = snapshot.jobId;
+        awsGuided.logSeen = 0;
+        awsGuided.logLines = [];
+      }
+      const fresh = Math.min(total - awsGuided.logSeen, lines.length);
+      if (fresh <= 0) return;
+      awsGuided.logLines.push(...lines.slice(lines.length - fresh));
+      if (awsGuided.logLines.length > AWS_LOG_LINES) awsGuided.logLines.splice(0, awsGuided.logLines.length - AWS_LOG_LINES);
+      awsGuided.logSeen = total;
+      output.textContent = awsGuided.logLines.join('\n');
+      output.scrollTop = output.scrollHeight;
     }
     function awsFinalLines(snapshot) {
       const list = awsEl('aws-final-lines');
@@ -721,6 +847,9 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       const awaiting = done && snapshot.phase === 'awaiting-admin';
       const linkEnded = done && snapshot.phase === 'link-ended';
       const enrolling = snapshot.phase === 'enrolment';
+      // The passkey is registered: the link is closed and administrator access is enabled. The
+      // console answers with errors until that ends, so the page says so.
+      const finishing = snapshot.job === 'admin' && running && ['close-admin', 'finalize'].includes(snapshot.phase);
       // After a reload the address is gone: say so, and offer waiting or a new link.
       const earlier = (awaiting && snapshot.linkIssuedEarlier === true) || (enrolling && !ui.linkShown);
       // The operator chose "new link": the form stays open while the old link is still awaited.
@@ -731,12 +860,27 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         waitExisting: awaiting && snapshot.linkIssuedEarlier === true && !reissuing,
         form: reissuing || (awaiting && snapshot.linkIssuedEarlier !== true) || linkEnded,
         newLink: !reissuing && ((awaiting && snapshot.linkIssuedEarlier === true) || (enrolling && running)),
-        clearLink: complete || linkEnded,
+        clearLink: complete || linkEnded || finishing,
+        finishing,
       };
     }
-    /** Whether a new link must first stop the job that waits for the current one. */
+    /**
+     * Whether a new link must first stop the job that waits for the current one. Only that wait:
+     * a build that is ending is never stopped for it (the server waits for it to unwind).
+     */
     function awsAdminNeedsStop(snapshot) {
-      return Boolean(snapshot) && (snapshot.state === 'running' || snapshot.state === 'stopping');
+      return Boolean(snapshot) && snapshot.job === 'admin' && (snapshot.state === 'running' || snapshot.state === 'stopping');
+    }
+    /** The address a link was issued for is the only one the engine accepts: shown, not editable. */
+    function awsFixAdminEmail(email) {
+      const input = awsEl('aws-admin-email');
+      if (!input) return;
+      const fixed = typeof email === 'string' && email.length <= 254 && awsRule('email', email);
+      if (fixed) input.value = email;
+      input.readOnly = fixed;
+      if (fixed) input.setAttribute('aria-describedby', 'aws-admin-email-fixed');
+      else input.removeAttribute('aria-describedby');
+      awsShow('aws-admin-email-fixed', fixed);
     }
     function awsRender(snapshot) {
       awsGuided.snapshot = snapshot;
@@ -759,6 +903,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsRecordsTable('aws-review-records', 'awsGuided.domain.manualIntro', snapshot.dnsMode === 'manual' ? snapshot.records : []);
       }
       if (step === 8 || snapshot.stages.length) awsRenderStages(snapshot);
+      awsRenderLog(snapshot);
       if (step === 8) awsRecordsTable('aws-run-records', 'awsGuided.domain.hostRecord', snapshot.hostRecords);
       if (step === 9) {
         const view = awsAdminView(snapshot, { linkShown: awsGuided.linkShown, reissuing: awsGuided.reissuing });
@@ -767,6 +912,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         awsShow('btn-aws-wait-existing', view.waitExisting);
         awsShow('aws-admin-form', view.form);
         awsShow('btn-aws-new-link', view.newLink);
+        awsShow('aws-admin-finishing', view.finishing);
+        awsFixAdminEmail(snapshot.adminEmail);
         if (view.clearLink) awsClearLink();
         awsShow('aws-final', view.complete);
         if (view.complete) awsFinalLines(snapshot);
@@ -784,7 +931,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       try {
         const result = await awsCall('status', { name: awsGuided.name });
         if (result.status === 'blocked') { awsShowReason('aws-review', result); return; }
-        if (!result.configured || !Array.isArray(result.summary)) return;
+        if (!result.configured || !awsSummaryIsTable(result.summary)) return;
         awsRememberSavedProfile(result.profile);
         awsGuided.inputs = null;
         awsGuided.confirmed = false;
@@ -890,13 +1037,33 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       }
       throw new Error('aws_web_operation_running');
     }
-    async function awsIssueLink() {
+    function awsClearDnsWait() {
+      if (awsGuided.dnsTimer) clearTimeout(awsGuided.dnsTimer);
+      awsGuided.dnsTimer = null;
+      awsGuided.dnsPending = false;
+      awsShow('aws-admin-dns', false);
+    }
+    /** The console host does not resolve here yet: say so, and check again in a while. */
+    function awsShowDnsWait(host) {
+      awsGuided.dnsPending = true;
+      awsGuided.dnsHost = typeof host === 'string' && awsRule('host', host) ? host : '';
+      awsEl('aws-admin-dns-text').textContent = t('awsWeb.admin.dnsPending', { host: awsGuided.dnsHost });
+      awsShow('aws-admin-dns', true);
+      awsGuided.dnsTimer = setTimeout(() => {
+        awsGuided.dnsTimer = null;
+        if (awsGuided.dnsPending && selectedSetupPlatform === 'aws') void awsIssueLink(false);
+      }, 15000);
+    }
+    async function awsIssueLink(skipDnsCheck) {
       const email = awsEl('aws-admin-email').value.trim();
       if (!awsFieldError('aws-admin-email', !(awsRule('email', email) && email.length <= 254))) return;
-      awsBusy(['btn-aws-issue', 'btn-aws-new-link'], true);
+      if (awsGuided.dnsTimer) clearTimeout(awsGuided.dnsTimer);
+      awsGuided.dnsTimer = null;
+      awsBusy(['btn-aws-issue', 'btn-aws-new-link', 'btn-aws-issue-anyway'], true);
       awsRenderSignIn('aws-admin', false);
       awsNotice('aws-admin', 'info', () => t('awsGuided.admin.issuing'));
       let issued = false;
+      let waitingForDns = false;
       let failure = null;
       try {
         stopAwsGuidedPolling();
@@ -906,18 +1073,30 @@ export const AWS_GUIDED_SCRIPT = String.raw`
           await awsCall('cancel', {});
           awsGuided.snapshot = await awsWaitStopped();
         }
-        const result = await awsCall('issue-admin', { name: awsGuided.name, email });
+        const result = await awsCall('issue-admin', skipDnsCheck === true ? { name: awsGuided.name, email, skipDnsCheck: true } : { name: awsGuided.name, email });
+        if (result.status === 'dns-pending') {
+          waitingForDns = true;
+          awsNotice('aws-admin', '', null);
+          awsShowDnsWait(result.host);
+          return;
+        }
         if (result.status === 'blocked') { failure = result; awsShowReason('aws-admin', result); return; }
         issued = true;
+        awsClearDnsWait();
         awsGuided.reissuing = false;
         awsNotice('aws-admin', '', null);
         awsShow('aws-admin-form', false);
         awsShowLink(result.setupUrl, result.expiresAt);
-        awsStartPolling();
+        // The link is valid even when the wait for the passkey did not start: start it again.
+        if (result.waitStarted === false) void awsLaunch('wait-admin', { name: awsGuided.name }, 'aws-admin');
+        else awsStartPolling();
       } catch (error) { failure = error?.awsReason || null; awsShowError('aws-admin', error); }
       finally {
-        awsBusy(['btn-aws-issue', 'btn-aws-new-link'], false);
-        if (!issued) void awsRestoreAfterIssue(failure);
+        awsBusy(['btn-aws-issue', 'btn-aws-new-link', 'btn-aws-issue-anyway'], false);
+        if (!issued && !waitingForDns) {
+          awsClearDnsWait();
+          void awsRestoreAfterIssue(failure);
+        }
       }
     }
     /** After a re-issue that did not happen: the current state, its actions and polling again. */
@@ -946,6 +1125,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
     function refreshAwsGuidedCopy() {
       awsGuided.notices.forEach((notice, prefix) => awsNotice(prefix, notice.kind, notice.producer));
       if (awsGuided.summary) awsRenderSummary(awsGuided.summary);
+      if (awsGuided.dnsPending) awsEl('aws-admin-dns-text').textContent = t('awsWeb.admin.dnsPending', { host: awsGuided.dnsHost });
+      if (awsEl('aws-run-stages')?.children.length) awsRenderStages(awsGuided.snapshot, true);
       if (awsGuided.resume?.progress && !awsEl('aws-resume-progress').classList.contains('hidden')) awsProgressRows(awsGuided.resume.progress);
       const snapshot = awsGuided.snapshot;
       if (snapshot && snapshot.state !== 'idle' && selectedSetupPlatform === 'aws') awsRender(snapshot);
@@ -985,7 +1166,10 @@ export const AWS_GUIDED_SCRIPT = String.raw`
           on('btn-' + prefix + '-stop', awsStop);
           on('btn-' + prefix + '-retry', awsRetry);
         });
-        on('btn-aws-issue', awsIssueLink);
+        on('btn-aws-issue', () => awsIssueLink(false));
+        on('btn-aws-issue-anyway', () => awsIssueLink(true));
+        setupLogToggle('aws-run-log-toggle', 'aws-run-log');
+        setupLogCopyButton('aws-run-log-copy-btn', 'aws-run-log-output');
         on('btn-aws-new-link', awsNewLink);
         on('btn-aws-wait-existing', () => awsLaunch('wait-admin', { name: awsGuided.name }, 'aws-admin'));
         awsEl('aws-host')?.addEventListener('input', () => { awsGuided.checkedHost = ''; });

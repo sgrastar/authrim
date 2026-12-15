@@ -8,7 +8,12 @@ import type {
   GuidedEngineResult,
 } from '../cli/commands/aws-guided-engine.js';
 import { createAwsGuidedApi, isAwsSetupPath } from '../web/aws-guided-api.js';
-import { AwsGuidedWebRunner, type AwsGuidedSnapshot } from '../web/aws-guided-runner.js';
+import {
+  AwsGuidedWebRunner,
+  LOG_LINES,
+  redactLogLine,
+  type AwsGuidedSnapshot,
+} from '../web/aws-guided-runner.js';
 
 const TOKEN = 'a'.repeat(64);
 const ORIGIN = 'http://localhost:3456';
@@ -52,6 +57,8 @@ function fakeEngine(
     >;
     enrolmentChecksBefore?: number;
     pendingChecks?: number;
+    /** More fields of the `status` answer (`stage`, `adminEmail`). */
+    status?: Record<string, unknown>;
   } = {}
 ) {
   const steps: Steps = {
@@ -116,6 +123,7 @@ function fakeEngine(
           ? ok({
               status: 'status',
               ...(writes ? { writes } : {}),
+              ...setup.status,
               steps: { ...steps, domain: dns },
             })
           : blocked('aws_setup_guided_not_configured');
@@ -214,15 +222,25 @@ function fakeEngine(
 function setupRunner(
   root: string,
   fake: ReturnType<typeof fakeEngine>,
-  saved: { answers?: Record<string, unknown>; profile?: string } = {}
+  saved: {
+    answers?: Record<string, unknown>;
+    profile?: string;
+    resolveHost?: (host: string) => Promise<boolean>;
+    buildLines?: string[];
+  } = {}
 ) {
   return new AwsGuidedWebRunner({
     root,
     engine: fake.engine,
     fetchCaBundle: async () => ({ status: 200, body: Buffer.from(PEM) }),
     pollMs: { dns: 1, enrolment: 1, records: 1 },
+    // The console host resolves on this computer unless a test says otherwise.
+    resolveHost: saved.resolveHost ?? (async () => true),
     io: {
-      build: vi.fn(async () => ({ ok: true, output: `build output ${SETUP_SECRET}` })),
+      build: vi.fn(async (_step, _root, _signal, control) => {
+        for (const line of saved.buildLines ?? []) control?.onOutput?.(line);
+        return { ok: true, output: `build output ${SETUP_SECRET}` };
+      }),
       async writeAnswers(answers) {
         const path = join(root, 'answers-tmp.json');
         await writeFile(path, JSON.stringify(answers), { mode: 0o600 });
@@ -261,8 +279,11 @@ function setupRunner(
   });
 }
 
-function client(runner: AwsGuidedWebRunner | Parameters<typeof createAwsGuidedApi>[0]['runner']) {
-  const api = createAwsGuidedApi({ getToken: () => TOKEN, runner });
+function client(
+  runner: AwsGuidedWebRunner | Parameters<typeof createAwsGuidedApi>[0]['runner'],
+  logFailure?: (line: string) => void
+) {
+  const api = createAwsGuidedApi({ getToken: () => TOKEN, runner, logFailure });
   const bodies: string[] = [];
   const request = async (
     path: string,
@@ -434,8 +455,10 @@ describe('AWS web runner with a fake engine', () => {
       await json('/derive', { profile: 'admin', region: 'ap-northeast-1', host: NEW.host })
     ).toMatchObject({ dns: 'route53', zone: 'example.com' });
     const review = await json('/review', NEW);
-    expect(JSON.stringify(review)).toContain('awsGuided.summary.dnsAutomatic');
-    expect(JSON.stringify(review)).toMatch(/"digest":"[0-9a-f]{64}"/u);
+    expect(JSON.stringify(review)).toContain('awsWeb.summary.dns.automatic');
+    expect(JSON.stringify(review)).toMatch(
+      /"label":"awsWeb\.summary\.caDigest","value":"[0-9a-f]{64}"/u
+    );
     // Nothing in AWS is created before the confirmation.
     expect(fake.subs().filter((sub) => !['derive', 'status'].includes(sub))).toEqual([]);
 
@@ -468,7 +491,7 @@ describe('AWS web runner with a fake engine', () => {
     expect(done).toMatchObject({
       state: 'done',
       phase: 'complete',
-      writes: 'administration',
+      writes: 'clients',
       consoleUrl: 'https://console.example.com',
       statePath: join(root, '.authrim', 'aws', 'prod'),
     });
@@ -495,7 +518,7 @@ describe('AWS web runner with a fake engine', () => {
       '--name',
       'prod',
       '--writes',
-      'administration',
+      'clients',
     ]);
 
     // The setup URL: in the one /issue-admin response, nowhere else.
@@ -601,7 +624,7 @@ describe('AWS web runner with a fake engine', () => {
     });
     expect(fake.subs()).toEqual(['status']);
     const status = await json('/status', { name: 'prod' });
-    expect(JSON.stringify(status.summary)).toContain('awsGuided.summary.account');
+    expect(JSON.stringify(status.summary)).toContain('awsWeb.summary.account');
     await request('/continue', { name: 'prod', confirmed: true });
     expect(await settle()).toMatchObject({ state: 'done', phase: 'awaiting-admin' });
   });
@@ -1017,5 +1040,216 @@ describe('AWS web runner with a fake engine', () => {
     const done = await settle();
     expect(done).toMatchObject({ state: 'done', configured: true });
     expect(done).not.toHaveProperty('inputs');
+  });
+});
+
+describe('AWS web runner: the detailed log, the link and the first administrator', () => {
+  let root: string;
+  let logs: ReturnType<typeof vi.spyOn>[];
+  beforeEach(async () => {
+    root = await mkdtemp(join(tmpdir(), 'authrim-aws-web-'));
+    logs = (['log', 'info', 'warn', 'error', 'debug'] as const).map((name) =>
+      vi.spyOn(console, name).mockImplementation(() => undefined)
+    );
+  });
+  afterEach(async () => {
+    for (const spy of logs) spy.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  });
+  const ready = { configured: true, run: 'complete', console: 'complete', signingKeys: true };
+
+  it('logs phases, engine steps, stages and the build, never a setup link', async () => {
+    const fake = fakeEngine(root);
+    const { start, settle, bodies } = client(
+      setupRunner(root, fake, {
+        buildLines: [
+          'turbo: 12 tasks done',
+          `opened ${SETUP_URL}`,
+          `the token is ${SETUP_SECRET}`,
+          'secret: s3cr3t-value',
+        ],
+      })
+    );
+    expect((await start()).status).toBe(202);
+    const built = await settle();
+    const log = built.log.join('\n');
+    expect(log).toContain('phase: build-runtime');
+    expect(log).toContain('build runtime: turbo: 12 tasks done');
+    expect(log).toContain('engine run: started');
+    expect(log).toContain('stage workload: running');
+    expect(log).toContain('stage console-dns: waiting');
+    expect(log).toContain('job ended: done');
+    expect(built.logTotal).toBe(built.log.length);
+    expect(built.jobId).toBe(1);
+    // The setup link and anything token-shaped never reach the log (or any answer).
+    expect(log).not.toContain('/setup/complete');
+    expect(log).not.toContain(SETUP_SECRET);
+    expect(log).not.toContain('s3cr3t-value');
+    expect(log).not.toContain('PRIVATE_SENTINEL');
+    expect(JSON.stringify(bodies)).not.toContain(SETUP_SECRET);
+  });
+
+  it('keeps only the latest lines of the log', async () => {
+    const fake = fakeEngine(root);
+    const lines = Array.from({ length: LOG_LINES + 150 }, (_, index) => `line ${index}`);
+    const { start, settle } = client(setupRunner(root, fake, { buildLines: lines }));
+    await start();
+    const built = await settle();
+    expect(built.log).toHaveLength(LOG_LINES);
+    expect(built.logTotal).toBeGreaterThan(LOG_LINES + 150 * 2);
+    expect(built.log.at(-1)).toContain('job ended: done');
+    expect(built.log.join('\n')).not.toContain('line 0\n');
+  });
+
+  it('redacts a log line shaped like a setup link or a secret', () => {
+    expect(redactLogLine(`open ${SETUP_URL}`)).toBeUndefined();
+    expect(redactLogLine('see https://x.example/a?token=abc')).toBeUndefined();
+    expect(redactLogLine(`value ${'A1b2'.repeat(11)} end`)).toBe('value [redacted] end');
+    expect(redactLogLine('password=hunter2 ok')).toBe('password=[redacted]');
+    expect(redactLogLine('password: "two words" then more')).toBe('password:[redacted]');
+    expect(
+      redactLogLine('export AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY x')
+    ).toBe('export AWS_SECRET_ACCESS_KEY=[redacted]');
+    expect(redactLogLine('key wJalrXUtnFEMI/K7MDENG/bPxRfiCY+EXAMPLEKEY end')).toBe(
+      'key [redacted] end'
+    );
+    expect(redactLogLine('id AKIAIOSFODNN7EXAMPLE end')).toBe('id [redacted] end');
+    expect(redactLogLine('Authorization: Basic dXNlcjpwYXNz')).toBe('Authorization: [redacted]');
+    expect(redactLogLine('DATABASE_URL=postgresql://admin:short.secret@db.example/db')).toBe(
+      'DATABASE_URL=postgresql://[redacted]@db.example/db'
+    );
+    expect(redactLogLine('npm --password hunter2 publish')).toBe(
+      'npm --password [redacted] publish'
+    );
+    expect(redactLogLine('"sessionToken": "abc def"')).toBe('"sessionToken":[redacted]');
+    expect(redactLogLine('"token": "abc"')).toBe('"token":[redacted]');
+    expect(redactLogLine('\u001b[32mgreen\u001b[0m')).toBe('green');
+    expect(redactLogLine('   ')).toBeUndefined();
+    expect(redactLogLine('x'.repeat(10) + ' ' + 'y '.repeat(400))?.length).toBeLessThanOrEqual(501);
+  });
+
+  it('a link asked for while the build hands over waits for it, instead of failing', async () => {
+    const fake = fakeEngine(root, { scripted: { 'signing-keys': ['gate'] } });
+    const { start, request, settle } = client(setupRunner(root, fake));
+    await start();
+    await vi.waitFor(() => expect(fake.subs()).toContain('signing-keys'));
+    // The browser asks right as the build reaches its end (the job is still registered).
+    const issuing = request('/issue-admin', { name: 'prod', email: NEW.email });
+    await new Promise((done) => setTimeout(done, 5));
+    fake.release();
+    const issued = await issuing;
+    expect(issued.status).toBe(200);
+    expect(await issued.json()).toEqual({ setupUrl: SETUP_URL, expiresAt: expect.any(Number) });
+    expect(fake.subs().indexOf('issue-admin')).toBeGreaterThan(fake.subs().indexOf('signing-keys'));
+    expect(await settle((snapshot) => snapshot.phase === 'complete')).toMatchObject({
+      state: 'done',
+      job: 'admin',
+    });
+  });
+
+  it('answers with the link even when the wait for the passkey cannot start', async () => {
+    const fake = fakeEngine(root, { steps: ready });
+    const runner = setupRunner(root, fake);
+    const noted: string[] = [];
+    const { json } = client(runner, (line) => noted.push(line));
+    const normalIssue = fake.engine.run.bind(fake.engine);
+    fake.engine.run = async (sub, args, call) => {
+      const result = await normalIssue(sub, args, call);
+      // The server starts shutting down while the engine issues: no new job may start.
+      if (sub === 'issue-admin') runner.shutdown();
+      return result;
+    };
+    const issued = await json('/issue-admin', { name: 'prod', email: NEW.email });
+    expect(issued).toEqual({
+      setupUrl: SETUP_URL,
+      expiresAt: expect.any(Number),
+      waitStarted: false,
+      waitCode: 'aws_web_shutting_down',
+    });
+    expect(fake.subs()).toEqual(['issue-admin']);
+    // The server notes the code (never the link).
+    expect(noted).toEqual([
+      'AWS setup: /issue-admin link issued, wait not started: aws_web_shutting_down',
+    ]);
+    expect(JSON.stringify(logs.map((spy) => spy.mock.calls))).not.toContain(SETUP_SECRET);
+  });
+
+  it('notes every refused request by its route and code only', async () => {
+    const fake = fakeEngine(root, {
+      steps: ready,
+      scripted: { 'issue-admin': [{ ok: false, code: 'aws_admin_setup_pending_admin_conflict' }] },
+    });
+    const noted: string[] = [];
+    const { json, request } = client(setupRunner(root, fake), (line) => noted.push(line));
+    expect(await json('/issue-admin', { name: 'prod', email: NEW.email })).toMatchObject({
+      status: 'blocked',
+      code: 'aws_admin_setup_pending_admin_conflict',
+      group: 'adminPendingConflict',
+    });
+    await request('/cancel', {});
+    await request('/start', { ...NEW, email: 'nobody' });
+    expect(noted).toEqual([
+      'AWS setup: /issue-admin refused: aws_admin_setup_pending_admin_conflict',
+      'AWS setup: /cancel refused: aws_web_no_operation',
+      'AWS setup: /start refused: aws_web_input_invalid',
+    ]);
+    expect(noted.join('\n')).not.toContain('nobody');
+  });
+
+  it('waits for the console host to resolve here before issuing, unless told to go ahead', async () => {
+    const fake = fakeEngine(root, { steps: ready });
+    let resolves = false;
+    const looked: string[] = [];
+    const { json, request } = client(
+      setupRunner(root, fake, {
+        resolveHost: async (host) => {
+          looked.push(host);
+          return resolves;
+        },
+      })
+    );
+    expect(await json('/issue-admin', { name: 'prod', email: NEW.email })).toEqual({
+      status: 'dns-pending',
+      host: 'console.example.com',
+    });
+    expect(fake.subs()).not.toContain('issue-admin');
+    expect(looked).toEqual(['console.example.com']);
+    // Only a boolean may say "issue anyway".
+    expect(
+      (await request('/issue-admin', { name: 'prod', email: NEW.email, skipDnsCheck: 'yes' }))
+        .status
+    ).toBe(400);
+    const anyway = await json('/issue-admin', {
+      name: 'prod',
+      email: NEW.email,
+      skipDnsCheck: true,
+    });
+    expect(anyway.setupUrl).toBe(SETUP_URL);
+    expect(looked).toHaveLength(1);
+    resolves = true;
+    await request('/cancel', {});
+  });
+
+  it('exposes the address a link was issued for, and where a saved run stopped', async () => {
+    const fake = fakeEngine(root, {
+      steps: { configured: true, run: 'inProgress', console: 'absent' },
+      status: { stage: 'database', adminEmail: 'first@example.com' },
+      scripted: { run: ['gate'] },
+    });
+    const { request, json, settle } = client(setupRunner(root, fake));
+    await request('/continue', { name: 'prod' });
+    await vi.waitFor(() => expect(fake.subs()).toContain('run'));
+    const running = (await json('/snapshot')) as unknown as AwsGuidedSnapshot;
+    expect(running).toMatchObject({ runStart: 'database', adminEmail: 'first@example.com' });
+    fake.release();
+    await settle();
+    // A link issued now names the address the engine answered with.
+    const fresh = fakeEngine(root, { steps: ready });
+    const second = client(setupRunner(root, fresh));
+    await second.json('/issue-admin', { name: 'prod', email: 'Second@Example.com' });
+    expect(((await second.json('/snapshot')) as unknown as AwsGuidedSnapshot).adminEmail).toBe(
+      'Second@Example.com'
+    );
+    await second.request('/cancel', {});
   });
 });

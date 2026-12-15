@@ -11,6 +11,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { canonicalSetupJson, readSetupJson, setupDigest } from './setup-execution-state.mjs';
+import { freshLookup } from './setup-guided-domain.mjs';
 import { EXECUTION_STAGES } from './setup-execution-plan.mjs';
 import { runGuidedCommand } from './setup-guided.mjs';
 import { writeGuidedFile } from './setup-guided-layout.mjs';
@@ -171,6 +172,14 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     pendingToken: true,
     pendingExpiresAt: issued.expiresAt,
   });
+  // The local record keeps the address (public) beside the user id and the expiry, never the token.
+  const record = await readSetupJson(join(directory, 'guided.json'), { privateFile: true });
+  assert.deepEqual(record.issueAdmin, {
+    adminUserId: 'admin-1',
+    email: 'first@example.test',
+    expiresAt: issued.expiresAt,
+  });
+  assert.equal((await command(['status', '--name', NAME])).adminEmail, 'first@example.test');
   await refused(['close-admin', '--name', NAME], 'aws_admin_setup_not_enrolled');
   // The passkey enrolment happens in the browser.
   fake.world.admin.enrolled = true;
@@ -193,10 +202,11 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
   );
   const before = fake.world.changes.size;
   const finalized = await command(['finalize', '--name', NAME]);
+  // Without --writes, finalize enables the widest write set: clients.
   assert.deepEqual(finalized, {
     status: 'finalized',
-    writes: 'administration',
-    adminApi: { profile: 'm2_admin', mode: 'read_write', origin: CONSOLE },
+    writes: 'clients',
+    adminApi: { profile: 'm4_clients', mode: 'read_write', origin: CONSOLE },
     origin: CONSOLE,
   });
   const phaseTwoChanges = [...fake.world.changes.values()].slice(before);
@@ -212,17 +222,17 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
     stackIds
   );
   const db = fake.parameters(`${NAME}-db`);
-  assert.equal(db.AdminDatabaseProfile, 'administration');
+  assert.equal(db.AdminDatabaseProfile, 'clients');
   const state1 = await readSetupJson(join(directory, 'state.json'), { privateFile: true });
   const state2 = await readSetupJson(join(directory, 'state-2.json'), { privateFile: true });
   assert.equal(db.InitializationId, state1.initializationId);
   assert.equal(state2.initializationId, state1.initializationId);
-  assert.equal(fake.world.admin.grant, 'administration');
+  assert.equal(fake.world.admin.grant, 'clients');
   const manifest = await readFile(
     join(directory, 'state-2.json.assets/runtime-manifest.json'),
     'utf8'
   );
-  assert.equal(JSON.parse(manifest).adminApi.profile, 'm2_admin');
+  assert.equal(JSON.parse(manifest).adminApi.profile, 'm4_clients');
   assert.equal(fake.parameters(`${NAME}-workload`).ManifestSha256, setupDigest(manifest));
   // Phase one's state is left as it was.
   assert.equal(state1.status, 'complete');
@@ -248,7 +258,9 @@ test('the whole guided sequence, phase two on the same stacks, and nothing secre
       finalized: 'complete',
     },
     // From the saved phase-two plan, not from any argument of this command.
-    writes: 'administration',
+    writes: 'clients',
+    // The address the link was issued for (as the job function stored it), for the front ends.
+    adminEmail: 'first@example.test',
     remote: { available: true, enrolled: true, pendingToken: false, pendingExpiresAt: null },
   });
 
@@ -339,6 +351,9 @@ test('finalize resumes after an interruption at each of its steps', async (t) =>
   await refused(['close-admin', '--name', NAME], 'aws_setup_guided_finalize_started');
   const finalized = await command(['finalize', '--name', NAME, '--writes', 'settings']);
   assert.equal(finalized.adminApi.profile, 'm1_settings');
+  // Repeated without --writes, the saved choice stands (not the default, which is wider).
+  const repeated = await command(['finalize', '--name', NAME]);
+  assert.deepEqual([repeated.writes, repeated.adminApi.profile], ['settings', 'm1_settings']);
 });
 
 test('an IAM-user bootstrap principal needs a one-time MFA code for the operator session', async (t) => {
@@ -464,4 +479,57 @@ test('commands refuse unknown arguments and an unconfigured environment', async 
   );
   // The canonical layout digest helper is the same one the plan uses.
   assert.equal(setupDigest(canonicalSetupJson({ a: 1 })).length, 64);
+});
+
+test('the readiness lookup never asks the system resolver for a name the DNS servers deny', async () => {
+  const lookup = (resolver, options = {}) => {
+    const fallback = [];
+    return new Promise((done) => {
+      freshLookup(
+        'console.example.test',
+        options,
+        (error, address, family) => done({ error, address, family, fallback }),
+        {
+          resolver,
+          fallback: (hostname, _options, callback) => {
+            fallback.push(hostname);
+            callback(null, '192.0.2.9', 4);
+          },
+        }
+      );
+    });
+  };
+  const denied = (code) => () => Promise.reject(Object.assign(new Error(code), { code }));
+  // Not there yet: the answer is "not found", and the system's cache is never asked (it would
+  // keep that answer for the browser long after the record exists).
+  const missing = await lookup({ resolve4: denied('ENOTFOUND'), resolve6: denied('ENODATA') });
+  assert.equal(missing.error?.code, 'ENOTFOUND');
+  assert.deepEqual(missing.fallback, []);
+  // Found by the DNS servers: their address.
+  const found = await lookup({
+    resolve4: () => Promise.resolve(['192.0.2.1']),
+    resolve6: denied('ENODATA'),
+  });
+  assert.deepEqual([found.address, found.family, found.fallback], ['192.0.2.1', 4, []]);
+  // The DNS servers cannot be reached at all (a VPN's own resolver, say): the system lookup.
+  const unreachable = await lookup({
+    resolve4: denied('ECONNREFUSED'),
+    resolve6: denied('ETIMEOUT'),
+  });
+  assert.deepEqual(unreachable.fallback, ['console.example.test']);
+  assert.equal(unreachable.address, '192.0.2.9');
+  // One family got no answer (a timeout) while the other has no record: still the system lookup,
+  // since "no AAAA" says nothing about the A record that could not be asked for.
+  // Asked for explicitly (a domain the system resolves through its own resolver): the system only.
+  const forced = await new Promise((done) => {
+    freshLookup('console.example.test', {}, (error, address) => done({ error, address }), {
+      resolver: { resolve4: denied('ENOTFOUND'), resolve6: denied('ENOTFOUND') },
+      fallback: (_hostname, _options, callback) => callback(null, '192.0.2.7', 4),
+      systemOnly: true,
+    });
+  });
+  assert.equal(forced.address, '192.0.2.7');
+  const mixed = await lookup({ resolve4: denied('ETIMEOUT'), resolve6: denied('ENODATA') });
+  assert.deepEqual(mixed.fallback, ['console.example.test']);
+  assert.equal(mixed.address, '192.0.2.9');
 });

@@ -362,6 +362,14 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
           world.zone.records.push(change.ResourceRecordSet);
         return okay({ ChangeInfo: { Id: '/change/C1', Status: 'PENDING' } });
       }
+      // In sync at once unless a test asks for some PENDING answers first.
+      if (operation === 'route53/get-change') {
+        if ((world.changePending ?? 0) > 0) {
+          world.changePending -= 1;
+          return okay({ ChangeInfo: { Id: input.Id, Status: 'PENDING' } });
+        }
+        return okay({ ChangeInfo: { Id: input.Id, Status: 'INSYNC' } });
+      }
       if (operation === 'acm/request-certificate') {
         const existing = [...world.certificates.values()].find(
           (c) => c.token === input.IdempotencyToken && c.region === region

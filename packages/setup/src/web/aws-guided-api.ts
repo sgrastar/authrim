@@ -3,7 +3,8 @@
  * included, needs the setup session token, a same-origin loopback request and POST with an exact
  * JSON body. The browser sends names, a Region, a host, a database engine and an e-mail address:
  * never a secret. Every response is `Cache-Control: no-store`; the one-time setup URL appears only
- * in the single response of /issue-admin.
+ * in the single response of /issue-admin. A refusal is written to the server's own output as its
+ * route and code only (never a value), so a later error does not erase the trace of an earlier one.
  */
 import { timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
@@ -39,7 +40,11 @@ type Runner = Pick<
 export interface AwsGuidedApiOptions extends Partial<AwsGuidedRunnerOptions> {
   getToken: () => string | undefined;
   runner?: Runner;
+  /** Where a refused or failed request is noted (route and code only); the server's console. */
+  logFailure?: (line: string) => void;
 }
+
+const SAFE_CODE = /^[a-z0-9_]{1,100}$/u;
 
 const LIMIT = 16 * 1024;
 
@@ -153,6 +158,27 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
   const api = new Hono();
   const runner: Runner =
     options.runner ?? new AwsGuidedWebRunner({ ...options, root: options.root ?? process.cwd() });
+  const logFailure = options.logFailure ?? ((line: string) => console.warn(line));
+  /** Notes a refusal: the route and a code of the fixed shape, nothing else. */
+  const note = (path: string, code: unknown, detail?: string) => {
+    const route = /^\/[a-z-]{1,32}$/u.test(path) ? path : '/?';
+    const shown = typeof code === 'string' && SAFE_CODE.test(code) ? code : 'unknown';
+    logFailure(`AWS setup: ${route} ${detail ?? 'refused'}: ${shown}`);
+  };
+  /** The route below /api/aws, for the notes. */
+  const routeOf = (c: Context) => c.req.path.replace(/^.*\/aws(?=\/|$)/u, '') || '/';
+  api.use('*', async (c, next) => {
+    await next();
+    // A refusal in a 200 answer (a blocked result, a wait that did not start); an error status
+    // was noted where it was answered. The snapshot (polled every second) never holds either.
+    if (c.res.status >= 400 || routeOf(c) === '/snapshot') return;
+    if (c.res.headers.get('Content-Type')?.includes('application/json')) {
+      const value = (await c.res.clone().json()) as Record<string, unknown> | null;
+      if (value?.status === 'blocked') note(routeOf(c), value.code);
+      if (value?.waitStarted === false)
+        note(routeOf(c), value.waitCode, 'link issued, wait not started');
+    }
+  });
   api.use('*', async (c, next) => {
     const expected = options.getToken();
     const supplied = c.req.header('X-Session-Token');
@@ -163,12 +189,18 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
       !supplied ||
       suppliedBytes.length !== expectedBytes.length ||
       !timingSafeEqual(suppliedBytes, expectedBytes)
-    )
+    ) {
+      note(routeOf(c), 'aws_web_unauthorized');
       return c.json({ success: false, code: 'aws_web_unauthorized' }, 401);
-    if (!sameOrigin(c.req.url, c.req.header('Origin')))
+    }
+    if (!sameOrigin(c.req.url, c.req.header('Origin'))) {
+      note(routeOf(c), 'aws_web_origin_invalid');
       return c.json({ success: false, code: 'aws_web_origin_invalid' }, 403);
-    if (c.req.method !== 'POST')
+    }
+    if (c.req.method !== 'POST') {
+      note(routeOf(c), 'aws_web_method_invalid');
       return c.json({ success: false, code: 'aws_web_method_invalid' }, 405);
+    }
     c.header('Cache-Control', 'no-store');
     await next();
   });
@@ -187,6 +219,7 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
             : known
               ? 400
               : 500;
+    note(routeOf(c), code, known ? 'refused' : 'failed');
     c.header('Cache-Control', 'no-store');
     return c.json(
       { success: false, code, ...(known && error.field ? { field: error.field } : {}) },
@@ -227,9 +260,15 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
     return c.json(runner.continueExisting(name(input), input.confirmed === true), 202);
   });
   api.post('/issue-admin', async (c) => {
-    const input = await body(c, ['name', 'email']);
+    const input = await body(c, ['name', 'email', 'skipDnsCheck'], ['name', 'email']);
+    if (input.skipDnsCheck !== undefined && typeof input.skipDnsCheck !== 'boolean')
+      fail('aws_web_body_invalid');
     // The setup URL is in this one response body and nowhere else (no-store is set above).
-    return c.json(await runner.issueAdmin(name(input), email(input)));
+    return c.json(
+      await runner.issueAdmin(name(input), email(input), {
+        skipDnsCheck: input.skipDnsCheck === true,
+      })
+    );
   });
   api.post('/wait-admin', async (c) => {
     const input = await body(c, ['name']);
