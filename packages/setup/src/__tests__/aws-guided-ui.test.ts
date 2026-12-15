@@ -18,6 +18,7 @@ import {
   getAwsGuidedMarkup,
 } from '../web/aws-guided-ui.js';
 import { getHtmlTemplate } from '../web/ui.js';
+import { STAGE_LIST_SCRIPT } from '../web/stage-list-ui.js';
 import { GUIDED_RUN_STAGES, GUIDED_WEB_BLOCKED_GROUPS } from '../core/aws-guided-steps.js';
 
 const LOCALES = { de, en, es, fr, id, ja, ko, pt, ru, 'zh-CN': zhCN, 'zh-TW': zhTW };
@@ -183,6 +184,8 @@ function scriptHarness() {
     setTimeout,
     clearTimeout,
   });
+  // The page loads the shared stage list script before the AWS one.
+  vm.runInContext(STAGE_LIST_SCRIPT, context);
   vm.runInContext(AWS_GUIDED_SCRIPT, context);
   return { context, get, api };
 }
@@ -569,7 +572,14 @@ describe('web wizard AWS path: build stages, log, summary and the first administ
     const row = (stage: string) => list.children[GUIDED_RUN_STAGES.indexOf(stage)];
     expect(row('foundation')?.text).toContain(en['awsWeb.stage.foundation']);
     expect(row('bootstrap')?.text).toContain(en['awsWeb.stageState.running']);
-    expect(row('bootstrap')?.className).toBe('aws-stage running');
+    expect(row('bootstrap')?.className).toBe('stage-row running');
+    // The same markers as before the list was shared.
+    expect(row('bootstrap')?.children[2]?.children[0]?.textContent).toBe('▶');
+    expect(row('domain')?.children[2]?.children[0]?.textContent).toBe('✓');
+    expect(row('foundation')?.children[2]?.children[0]?.textContent).toBe('○');
+    expect(row('bootstrap')?.children[0]?.textContent).toBe(
+      String(GUIDED_RUN_STAGES.indexOf('bootstrap') + 1).padStart(2, '0')
+    );
     expect(row('domain')?.text).toContain(en['awsWeb.stageState.done']);
     expect(row('foundation')?.text).toContain(en['awsWeb.stageState.todo']);
     // First render: nothing announced.

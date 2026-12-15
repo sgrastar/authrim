@@ -187,6 +187,7 @@ import {
   recordProvisioningResourceIdentified,
   recordProvisioningKeyId,
   type ProvisioningIntent,
+  type ProvisioningResourceCheckpoint,
   type ProvisioningResourceSpec,
 } from '../core/provisioning-intent.js';
 import {
@@ -226,6 +227,20 @@ import {
   updateDeploymentProgress,
   type DeploymentProgressSnapshot,
 } from '../core/deployment-progress.js';
+import {
+  buildDeployStagePlan,
+  buildProvisionStagePlan,
+  createStageProgress,
+  endStageRun,
+  enterStage,
+  finishStages,
+  markStageRunWaiting,
+  projectStageProgress,
+  replaceStages,
+  setStageState,
+  type StageItem,
+  type StageProgressSnapshot,
+} from './stage-progress.js';
 import {
   buildInitialAdminSetupUrl,
   buildUrlsConfig,
@@ -695,6 +710,8 @@ interface SetupState {
     total: number;
   } | null;
   deploymentProgress: DeploymentProgressSnapshot | null;
+  /** The stage list of the running (or last) provisioning or initial deployment. */
+  stageProgress: StageProgressSnapshot | null;
 }
 
 interface ProgressLogState {
@@ -713,6 +730,7 @@ const state: SetupState = {
   logPath: null,
   operationProgress: null,
   deploymentProgress: null,
+  stageProgress: null,
 };
 
 let progressLogState: ProgressLogState | null = null;
@@ -930,6 +948,42 @@ export function buildWebProvisioningResourceSpec(config: AuthrimConfig): Provisi
       },
     })
   ) as ProvisioningResourceSpec;
+}
+
+/**
+ * The provisioning stages of this run, from the same config the resource spec is built from. A
+ * resumed attempt shows the resource kinds whose every resource it already created as done.
+ */
+function buildWebProvisionStages(
+  config: AuthrimConfig,
+  intentResources: Readonly<Record<string, ProvisioningResourceCheckpoint>> = {}
+): StageItem[] {
+  const environment = config.environment.prefix;
+  const queueCount =
+    config.features.queue?.enabled === true ? getRequiredQueues(environment).length : undefined;
+  const r2Count = getRequiredR2Buckets(environment, {
+    includeFeatureBuckets: config.features.r2?.enabled === true,
+    logArchiveBucketName: config.logging?.archive.bucketName,
+    logArchiveColdBucketName: logArchiveColdBucketNameOf(config.logging),
+  }).length;
+  const created = (kind: ProvisioningResourceCheckpoint['kind']) =>
+    Object.values(intentResources).filter(
+      (resource) => resource.kind === kind && resource.state === 'created'
+    ).length;
+  const alreadyCreated = new Set<'d1' | 'kv' | 'queues' | 'r2'>();
+  if (created('d1') >= D1_DATABASES.length) alreadyCreated.add('d1');
+  if (created('kv') >= KV_NAMESPACES.length) alreadyCreated.add('kv');
+  if (queueCount !== undefined && created('queue') >= queueCount) alreadyCreated.add('queues');
+  if (created('r2') >= r2Count) alreadyCreated.add('r2');
+  const archive = config.logging?.archive;
+  return buildProvisionStagePlan({
+    d1Count: D1_DATABASES.length,
+    kvCount: KV_NAMESPACES.length,
+    queueCount,
+    r2Count,
+    logArchive: Boolean(archive),
+    alreadyCreated,
+  });
 }
 
 async function assertLockedCloudflareResourcesForWebMutation(input: {
@@ -1513,6 +1567,7 @@ function clearProgress(): void {
   state.progress = [];
   state.operationProgress = null;
   state.deploymentProgress = null;
+  state.stageProgress = null;
   deploymentProgressTracking = false;
 }
 
@@ -4315,6 +4370,8 @@ export function createApiRoutes(): Hono {
   });
 
   // Provision request schema (with database config validation)
+  /** The browser's token for a run's stage list: it shows only the list carrying it. */
+  const StageRunTokenSchema = z.string().min(1).max(64);
   const ProvisionRequestSchema = z
     .object({
       env: EnvNameSchema,
@@ -4337,6 +4394,8 @@ export function createApiRoutes(): Hono {
       createQueues: z.boolean().optional(),
       createR2: z.boolean().optional(),
       automaticProvisioning: z.boolean().optional(),
+      /** The browser's token for this run's stage list (display only). */
+      stageRunToken: StageRunTokenSchema.optional(),
     })
     .strict();
 
@@ -4347,6 +4406,8 @@ export function createApiRoutes(): Hono {
         | Awaited<ReturnType<typeof acquireEnvironmentOperationForEnvironment>>
         | undefined;
       let deployConfigLock: Awaited<ReturnType<typeof acquireDeployConfigLock>> | undefined;
+      let stageRun: StageProgressSnapshot | null = null;
+      let provisionEndedInError = false;
       try {
         const body = await c.req.json();
 
@@ -4365,6 +4426,14 @@ export function createApiRoutes(): Hono {
 
         const { env, databaseConfig, createQueues, createR2, automaticProvisioning } =
           parseResult.data;
+        // This run's stage list from the start: whatever fails before the plan is known shows
+        // on this run's first stage, never on the previous run's list.
+        stageRun = createStageProgress(
+          'provision',
+          [{ id: 'preflight', state: 'running' }],
+          parseResult.data.stageRunToken
+        );
+        state.stageProgress = stageRun;
         const rootDir = findAuthrimBaseDir(process.cwd());
         const envPaths = getEnvironmentPaths({ baseDir: rootDir, env });
         operationLock = await acquireEnvironmentOperationForEnvironment({
@@ -4519,6 +4588,14 @@ export function createApiRoutes(): Hono {
             }
             state.status = 'complete';
             state.config = config;
+            // Nothing is left to do: every stage this configuration has shows as done.
+            replaceStages(
+              stageRun,
+              buildWebProvisionStages(config).map((stage) => ({
+                ...stage,
+                state: stage.state === 'skipped' ? 'skipped' : 'done',
+              }))
+            );
             return c.json({
               success: true,
               alreadyCompleted: true,
@@ -4561,6 +4638,11 @@ export function createApiRoutes(): Hono {
         state.error = null;
         state.logPath = await beginProgressLog(env, 'provision');
         clearProgress();
+        replaceStages(
+          stageRun,
+          buildWebProvisionStages(config, provisioningAttempt?.intent.resources)
+        );
+        state.stageProgress = stageRun;
         state.config = config;
         addProgress('Checking local disk space before provisioning...');
         await assertLocalDeploymentCapacity({
@@ -4646,6 +4728,7 @@ export function createApiRoutes(): Hono {
           })),
           provisioningIntentResources: provisioningAttempt.intent.resources,
           onProgress: addProgress,
+          onStage: (stage) => enterStage(state.stageProgress, stage),
           databaseConfig: config.database,
           onResourceCreateIssued: (resource) =>
             recordProvisioningResourceCreateIssued({
@@ -4677,6 +4760,7 @@ export function createApiRoutes(): Hono {
             }),
         });
 
+        enterStage(state.stageProgress, 'workerConfig');
         addProgress('Creating lock file...');
         const provisionedLock = createLockFile(env, resources);
         const lock = operationLock.lock
@@ -4731,6 +4815,7 @@ export function createApiRoutes(): Hono {
         });
 
         state.status = 'complete';
+        finishStages(state.stageProgress);
         addProgress('Provisioning complete!');
         addProgress(`📁 Config saved: ${envPaths.config}`);
         addProgress(`📁 Lock saved:   ${envPaths.lock}`);
@@ -4750,6 +4835,7 @@ export function createApiRoutes(): Hono {
           },
         });
       } catch (error) {
+        provisionEndedInError = true;
         state.status = 'error';
         state.error = sanitizeError(error);
         addProgress(`❌ Provisioning failed: ${state.error}`);
@@ -4768,6 +4854,10 @@ export function createApiRoutes(): Hono {
         }
         return c.json({ success: false, error: sanitizeError(error), logPath: state.logPath }, 500);
       } finally {
+        // This run's list ends with the request: a refused or failed run leaves no stage running.
+        if (stageRun && state.stageProgress === stageRun) {
+          endStageRun(stageRun, provisionEndedInError);
+        }
         try {
           await deployConfigLock?.release();
         } finally {
@@ -4936,6 +5026,8 @@ export function createApiRoutes(): Hono {
         | Awaited<ReturnType<typeof acquireEnvironmentOperationForEnvironment>>
         | undefined;
       let deployConfigLock: Awaited<ReturnType<typeof acquireDeployConfigLock>> | undefined;
+      let stageRun: StageProgressSnapshot | null = null;
+      let deployEndedInError = false;
       try {
         const bodyResult = z
           .object({
@@ -4949,6 +5041,7 @@ export function createApiRoutes(): Hono {
             tokenOwnership: z.enum(['account', 'user']).optional(),
             bootstrapSource: z.literal('cf').optional(),
             recoverWorkerOwnership: z.boolean().optional(),
+            stageRunToken: StageRunTokenSchema.optional(),
           })
           .strict()
           .safeParse(await c.req.json());
@@ -4965,6 +5058,14 @@ export function createApiRoutes(): Hono {
           );
         }
         const body = bodyResult.data;
+        // This run's stage list from the start: whatever fails before the plan is known shows
+        // on this run's first stage, never on the previous run's list.
+        stageRun = createStageProgress(
+          'deploy',
+          [{ id: 'prepare', state: 'running' }],
+          body.stageRunToken
+        );
+        state.stageProgress = stageRun;
         const cfBootstrapRequested = body.bootstrapSource === 'cf';
         if (
           body.bootstrapToken !== undefined ||
@@ -5232,6 +5333,34 @@ export function createApiRoutes(): Hono {
         state.error = null;
         state.logPath = await beginProgressLog(env, 'deploy');
         startInitialDeploymentProgress();
+        {
+          const plannedComponents = getEnabledComponents({
+            saml: releaseConfig.components.saml,
+            async: releaseConfig.components.async,
+            vc: releaseConfig.components.vc,
+            bridge: releaseConfig.components.bridge,
+            policy: releaseConfig.components.policy,
+          });
+          const ui = releaseConfig.components;
+          state.stageProgress = stageRun;
+          replaceStages(
+            stageRun,
+            buildDeployStagePlan({
+              dryRun,
+              skipBuild,
+              wildcardDns:
+                releaseConfig.tenant?.multiTenant === true &&
+                Boolean(releaseConfig.tenant.baseDomain?.trim()),
+              workerCount: plannedComponents.size,
+              controlCredentials: releaseConfig.controlPlane?.automaticProvisioning === true,
+              integrations: plannedComponents.has('ar-userinfo'),
+              uiCount:
+                ui?.loginUi || ui?.adminUi
+                  ? Number(Boolean(ui.loginUi)) + Number((ui.adminUi ?? true) !== false)
+                  : 0,
+            })
+          );
+        }
 
         // Debug: Log the resolved rootDir for migrations
         addProgress(`📂 Working directory: ${resolvedRootDir}`);
@@ -5522,8 +5651,14 @@ export function createApiRoutes(): Hono {
           : null;
         const cfg = releaseConfig;
 
+        if (initialHandoffResumeSummary) {
+          // The interrupted run built the packages and applied the schema before its Workers.
+          setStageState(state.stageProgress, 'build', 'done');
+          setStageState(state.stageProgress, 'schema', 'done');
+        }
         // Validate the locked environment and complete component set before doing build work.
         if (!dryRun && !skipBuild && !initialHandoffResumeSummary) {
+          enterStage(state.stageProgress, 'build');
           const buildResult = await buildApiPackages({
             rootDir: resolvedRootDir,
             onProgress: addProgress,
@@ -5553,6 +5688,7 @@ export function createApiRoutes(): Hono {
         }
 
         if (!dryRun) {
+          enterStage(state.stageProgress, 'secrets');
           addProgress('Checking local disk space before release deployment...');
           await assertLocalDeploymentCapacity({
             rootDir: resolvedRootDir,
@@ -5641,6 +5777,7 @@ export function createApiRoutes(): Hono {
         let migrationsResult: Awaited<ReturnType<typeof applyReleaseSchemaUpdatePlan>> | null =
           initialHandoffResumeSummary ? { success: true, results: [] } : null;
         if (!dryRun && !initialHandoffResumeSummary) {
+          enterStage(state.stageProgress, 'schema');
           // The existing checkpoint is the proof that an interrupted initial deployment may
           // append to a draft manifest. Do not overwrite that proof until every appended migration
           // succeeds, otherwise a transient failure leaves the next retry permanently ineligible.
@@ -5730,6 +5867,7 @@ export function createApiRoutes(): Hono {
         // Regenerate wrangler.toml files from the current config/lock before deploying.
         // This keeps bindings such as send_email aligned even when setup logic evolves.
         if (!dryRun) {
+          enterStage(state.stageProgress, 'configuration');
           const { loadLockFileAuto } = await import('../core/lock.js');
           let { lock, path: lockPath } = await loadLockFileAuto(rootDir, env);
 
@@ -5976,6 +6114,7 @@ export function createApiRoutes(): Hono {
         addProgress('Deploying workers...');
 
         if (!dryRun) {
+          enterStage(state.stageProgress, 'dns');
           try {
             const dnsLockState = await loadLockFileAuto(rootDir, env);
             let dnsLock = dnsLockState.lock;
@@ -5996,6 +6135,7 @@ export function createApiRoutes(): Hono {
               addProgress('⚠️ Waiting for the user to configure wildcard DNS.');
               addProgress('⚠️ Create the wildcard DNS record, then re-check DNS to continue.');
               markInitialDeploymentManualAction();
+              markStageRunWaiting(stageRun);
               await flushProgressLog();
               return c.json(
                 {
@@ -6011,6 +6151,7 @@ export function createApiRoutes(): Hono {
           }
         }
 
+        enterStage(state.stageProgress, 'workers');
         const existingComponents = remotelyVerifiedExistingComponents;
         const enabledUiBindingTargets = {
           loginUi: cfg?.components?.loginUi ?? true,
@@ -6186,6 +6327,7 @@ export function createApiRoutes(): Hono {
           (component) => !successfulWorkerComponents.has(component)
         );
         const workersSuccess = summary.failedCount === 0 && missingWorkerComponents.length === 0;
+        if (!workersSuccess) setStageState(state.stageProgress, 'workers', 'failed');
         if (missingWorkerComponents.length > 0) {
           addProgress(
             `✗ Initial deployment did not complete required Workers: ${missingWorkerComponents.join(', ')}`
@@ -6273,6 +6415,13 @@ export function createApiRoutes(): Hono {
             }
           }
 
+          if (
+            (cfBootstrapNeeded && !bootstrapToken) ||
+            (bootstrapToken && bootstrapOwnership) ||
+            recoveringControlTokenBootstrapOwnership
+          ) {
+            enterStage(state.stageProgress, 'controlCredentials');
+          }
           if (cfBootstrapNeeded && !bootstrapToken) {
             const accountId = releaseConfig.cloudflare?.accountId ?? (await getAccountId());
             if (!accountId) throw new Error('control_token_bootstrap_target_missing');
@@ -6332,6 +6481,7 @@ export function createApiRoutes(): Hono {
             );
           }
 
+          enterStage(state.stageProgress, 'verification');
           deploymentWorkersSubdomain = await getWorkersSubdomain();
           apiBaseUrl = resolveOperationalApiBaseUrl(cfg, {
             env,
@@ -6376,6 +6526,7 @@ export function createApiRoutes(): Hono {
           await saveLockFile(verifiedWorkerLock, checkpointPath);
           addProgress('Saved initial Worker identity and health checkpoint');
 
+          enterStage(state.stageProgress, 'control');
           const { lock: handoffLock } = await loadLockFileAuto(rootDir, env);
           const controlDatabaseId = handoffLock?.d1.CONTROL_DB?.id;
           if (!controlDatabaseId) {
@@ -6410,6 +6561,8 @@ export function createApiRoutes(): Hono {
                 ? `Control is verifying ${deployedWorkerCount} Worker deployment(s)...`
                 : `Setup operator is reconciling ${deployedWorkerCount} Worker deployment(s) with Wrangler OAuth...`
             );
+            // Control verifies the Workers on its own schedule: Setup waits for it.
+            setStageState(state.stageProgress, 'control', 'waiting');
             await waitForInitialBootstrapHandoff({
               environmentId: env,
               controlDatabaseName: controlDatabaseId,
@@ -6474,6 +6627,7 @@ export function createApiRoutes(): Hono {
                   executeWorkerBindings: false,
                 }),
             });
+            setStageState(state.stageProgress, 'control', 'running');
             addProgress('✓ Initial D1 topology accepted by Control');
           }
         }
@@ -6488,6 +6642,7 @@ export function createApiRoutes(): Hono {
         let defaultCanonicalCatalogSeedResult = null;
         let runtimeProfileSeedResult = null;
         if (migrationsResult?.success && !dryRun && workersSuccess) {
+          enterStage(state.stageProgress, 'bootstrap');
           const bootstrapConfig = cfg ? AuthrimConfigSchema.parse(cfg) : createDefaultConfig(env);
           if (migrationsResult.success) {
             addProgress(`🔧 Ensuring initial tenant exists (${bootstrapConfig.tenant.name})...`);
@@ -6689,8 +6844,10 @@ export function createApiRoutes(): Hono {
           adminUiBffMachineAccessSuccess &&
           defaultCanonicalCatalogSeedSuccess &&
           runtimeProfileSeedSuccess;
+        if (!bootstrapSuccess) setStageState(state.stageProgress, 'bootstrap', 'failed');
 
         if (workersSuccess && bootstrapSuccess) {
+          enterStage(state.stageProgress, 'integrations');
           await maybeConfigureDownstreamIntrospectionForWebDeploy({
             env,
             rootDir: resolve(rootDir),
@@ -6709,6 +6866,7 @@ export function createApiRoutes(): Hono {
           bootstrapSuccess &&
           (cfg?.components?.loginUi || cfg?.components?.adminUi)
         ) {
+          enterStage(state.stageProgress, 'ui');
           addProgress('Deploying Login/Admin UI to Cloudflare Workers...');
 
           let loginUiClientId: string | undefined;
@@ -6964,6 +7122,7 @@ export function createApiRoutes(): Hono {
         const uiWorkersSuccess = uiWorkersSummary
           ? uiWorkersSummary.failedCount === 0 && uiWorkersHealthReady
           : true;
+        if (!uiWorkersSuccess) setStageState(state.stageProgress, 'ui', 'failed');
         const deploymentSucceeded =
           workersSuccess &&
           uiWorkersSuccess &&
@@ -6978,6 +7137,7 @@ export function createApiRoutes(): Hono {
           runtimeProfileSeedSuccess;
 
         if (!dryRun && deploymentSucceeded) {
+          enterStage(state.stageProgress, 'logArchive');
           const archiveConfig = cfg ? AuthrimConfigSchema.parse(cfg).logging?.archive : undefined;
           const { lock: archiveLock, path: archiveLockPath } = await loadLockFileAuto(rootDir, env);
           let owned = archiveLock?.logArchive;
@@ -7036,6 +7196,7 @@ export function createApiRoutes(): Hono {
 
         if (deploymentSucceeded) {
           if (!dryRun) {
+            enterStage(state.stageProgress, 'finalize');
             const { lock: finalLock, path: finalLockPath } = await loadLockFileAuto(rootDir, env);
             if (!finalLock) throw new Error('Deployment lock disappeared before verification.');
             const finalTargets = resolveReleaseMigrationTargets({
@@ -7053,6 +7214,7 @@ export function createApiRoutes(): Hono {
             addProgress(`Release state verified at ${productVersion}.`);
           }
           state.status = 'complete';
+          finishStages(state.stageProgress);
           addProgress('Deployment complete!');
         } else {
           state.status = 'error';
@@ -7107,6 +7269,7 @@ export function createApiRoutes(): Hono {
           logPath: state.logPath,
         });
       } catch (error) {
+        deployEndedInError = true;
         let cleanupFailure: string | null = null;
         try {
           if (setupMachineAccessAttempted && cleanupEnv && cleanupKeysDir) {
@@ -7175,6 +7338,10 @@ export function createApiRoutes(): Hono {
         );
       } finally {
         bootstrapToken = '';
+        // This run's list ends with the request (a run waiting for the operator keeps waiting).
+        if (stageRun && state.stageProgress === stageRun) {
+          endStageRun(stageRun, deployEndedInError);
+        }
         try {
           await deployConfigLock?.release();
         } finally {
@@ -7194,6 +7361,7 @@ export function createApiRoutes(): Hono {
       logPath: state.logPath,
       operationProgress: state.operationProgress,
       deploymentProgress: state.deploymentProgress,
+      stageProgress: projectStageProgress(state.stageProgress),
     });
   });
 
@@ -7210,6 +7378,7 @@ export function createApiRoutes(): Hono {
       state.logPath = null;
       state.operationProgress = null;
       state.deploymentProgress = null;
+      state.stageProgress = null;
       deploymentProgressTracking = false;
 
       return c.json({ success: true });
