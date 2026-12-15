@@ -44,14 +44,24 @@ export async function writeCanonicalAccountAuthoritative(
     userId,
     tenantId: input.publication.tenantId,
   };
-  const existing = await repository.findAccountByLegacyUserId(userId, {
+  let existing = await repository.findAccountByLegacyUserId(userId, {
     includeInactive: true,
   });
   let subjectId: string | null | undefined;
   if (!existing) {
-    const created = await writer.createFromRuntimeUser(runtimeUser, input.publication);
-    subjectId = created.graph?.subject.id;
-  } else {
+    try {
+      const created = await writer.createFromRuntimeUser(runtimeUser, input.publication);
+      subjectId = created.graph?.subject.id;
+    } catch (error) {
+      // Two runs of one operation (the same key, sent twice at once) can both read "no account";
+      // the later graph batch then fails on a unique key and rolls back whole. The account the
+      // other run wrote is adopted as a resume adopts it (checked below); anything else is the
+      // failure it was.
+      existing = await repository.findAccountByLegacyUserId(userId, { includeInactive: true });
+      if (!existing) throw error;
+    }
+  }
+  if (existing) {
     const reflected = await input.tenantCoreUsers.queryOne<{ payload_json: string }>(
       `SELECT payload_json FROM core_event_outbox
         WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?`,

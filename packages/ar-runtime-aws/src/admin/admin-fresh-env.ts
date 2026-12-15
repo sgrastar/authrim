@@ -34,6 +34,13 @@
  * - The admin audit log store (composed by composeAwsAdminEnv, admin-audit-store.ts): with the
  *   deployment secret's `adminAuditLogStore`, the hot-only log store's keys and configuration and
  *   `ADMIN_SETTINGS_AUDIT_CO_COMMIT=enabled`; absent otherwise. The `m1_settings` profile needs it.
+ *
+ * A profile that writes users (`m5_users`) adds AWS_FRESH_ADMIN_USERS_KEYS: the single-store
+ * account resolver over the Core, PII and Lookup writer connections (`ACCOUNT_STORES`), the one
+ * Lookup key from the deployment secret (`LOOKUP_HMAC_KEYS`), no lifecycle event targets
+ * (`ACCOUNT_EVENT_TARGETS`) and the deleted-email keyring (`TOMBSTONE_HMAC_KEYRING`); `CONTROL`
+ * then also offers the stateless account route allocation, and the directory reads its live
+ * Lookup membership. The in-process account directory runs with createAwsFreshAccountDirectoryEnv.
  */
 import type { Env } from '@authrim/ar-lib-core';
 import type { AuditRuntimePorts } from '@authrim/ar-lib-core/types/audit-runtime-ports';
@@ -53,21 +60,34 @@ import {
   type RuntimeRolePermissionManifest,
 } from '@authrim/ar-lib-core/db/runtime-role-permissions';
 import { createLocalControlReadPort } from '../control/local-control-port';
-import { createAwsRuntimeDataPorts } from '../data-runtime';
+import { createAwsSingleStoreAccountAllocation } from '../control/local-account-allocation';
+import {
+  createAwsLiveLookupMembershipReader,
+  createAwsRuntimeDataPorts,
+  type AwsDataTenantInventory,
+} from '../data-runtime';
 import { CONTROL_ROLLOUT_READER_TABLES } from '../control/control-rollout-tables';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
+  AWS_ADMIN_API_PROFILE_WRITES_PII,
   awsAdminApiComposesWrites,
   type AwsAdminApiConfig,
 } from './admin-api-config';
-import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from './admin-account-stores';
+import {
+  AWS_ACCOUNT_CORE_STORE,
+  AWS_ACCOUNT_PII_STORE,
+  createAwsAccountEventTargets,
+  createAwsSingleStoreAccountResolver,
+} from './admin-account-stores';
+import { createAwsLookupHmacKeyProvider } from './admin-lookup-keys';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
   composeAwsAdminEnv,
   createLazyAwsAdminRuntime,
+  type AwsAdminDatabaseFactory,
   type AwsAdminDatabases,
   type AwsAdminRuntime,
 } from './admin-env';
@@ -87,6 +107,17 @@ export const AWS_FRESH_ADMIN_BASE_KEYS = [
   'AUDIT_RUNTIME_PORTS',
 ] as const;
 
+/** What a profile that writes users adds to the base (and nothing else does). */
+export const AWS_FRESH_ADMIN_USERS_KEYS = [
+  'ACCOUNT_STORES',
+  'LOOKUP_HMAC_KEYS',
+  'ACCOUNT_EVENT_TARGETS',
+  'TOMBSTONE_HMAC_KEYRING',
+] as const;
+
+export const AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID =
+  'aws_fresh_admin_users_composition_invalid';
+
 /** No snapshot of the older configuration store exists in a fresh environment. */
 const NO_KEYS = Object.freeze({
   get: async (_key: string): Promise<string | null> => null,
@@ -104,6 +135,43 @@ export interface CreateAwsFreshAdminEnvInput {
   loggingCursorHmacSecret: string;
   /** The deployment secret's admin audit log store, where the environment has one. */
   auditStore?: AwsAdminAuditLogStore;
+  /**
+   * The deployment secret's deleted-email keyring; required by a profile that writes users, and
+   * given by no other.
+   */
+  tombstoneHmacKeyring?: string;
+}
+
+/**
+ * The account routing inventory of the platform tenant over the given Core connection. Under a
+ * profile that writes users the directory reads its live Lookup membership (createAwsLiveLookupMembershipReader).
+ */
+function platformInventory(
+  input: CreateAwsFreshAdminEnvInput,
+  core: DatabaseAdapter,
+  writesUsers: boolean
+): AwsDataTenantInventory {
+  return {
+    tenantId: PLATFORM_TENANT_ID,
+    // The isolation policy the Core baseline seeds for the platform tenant.
+    allocationScope: 'tenant_exclusive',
+    metadataCoreDb: core,
+    // One name per store: the names an account's route names (admin-account-stores.ts). Without
+    // live membership no Lookup row names them; the directory lists then answer empty.
+    accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: core },
+    accountPiiByBindingRef: { [AWS_ACCOUNT_PII_STORE.bindingRef]: input.databases.pii },
+    lookupRows: [],
+    coreAccountRouteGenerations: {},
+    lookupReadKeys: input.lookupReadKeys,
+    ...(writesUsers && input.databases.lookup
+      ? {
+          lookupMembershipReader: createAwsLiveLookupMembershipReader({
+            lookup: input.databases.lookup,
+            core,
+          }),
+        }
+      : {}),
+  };
 }
 
 /** Pure, like createAwsAdminEnv: it opens nothing. */
@@ -117,7 +185,36 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
         environmentId: input.environmentName,
       })
     : undefined;
+  const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[input.config.profile];
+  // The users composition and its inputs come together or not at all.
+  if (
+    writesUsers
+      ? !input.databases.corePublication ||
+        !input.databases.lookup ||
+        !control ||
+        typeof input.tombstoneHmacKeyring !== 'string' ||
+        input.tombstoneHmacKeyring.length === 0
+      : input.databases.corePublication !== undefined || input.tombstoneHmacKeyring !== undefined
+  )
+    throw new Error(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
+  const users =
+    writesUsers && input.databases.lookup
+      ? ({
+          ACCOUNT_STORES: createAwsSingleStoreAccountResolver({
+            core: input.databases.core,
+            pii: input.databases.pii,
+            lookup: input.databases.lookup,
+          }),
+          LOOKUP_HMAC_KEYS: createAwsLookupHmacKeyProvider({
+            environmentId: input.environmentName,
+            lookupReadKeys: input.lookupReadKeys,
+          }),
+          ACCOUNT_EVENT_TARGETS: createAwsAccountEventTargets(),
+          TOMBSTONE_HMAC_KEYRING: input.tombstoneHmacKeyring,
+        } satisfies Record<(typeof AWS_FRESH_ADMIN_USERS_KEYS)[number], unknown>)
+      : {};
   const base = {
+    ...users,
     DEFAULT_TENANT_ID: PLATFORM_TENANT_ID,
     ENVIRONMENT: 'production',
     AUTHRIM_ENVIRONMENT_NAME: input.environmentName,
@@ -133,26 +230,48 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
     config: input.config,
     databases: input.databases,
     dataPorts: createAwsRuntimeDataPorts([
-      {
-        tenantId: PLATFORM_TENANT_ID,
-        // The isolation policy the Core baseline seeds for the platform tenant.
-        allocationScope: 'tenant_exclusive',
-        metadataCoreDb: input.databases.core,
-        // One name per store: the names an account's route names (admin-account-stores.ts). No
-        // Lookup row names them yet (there are no accounts); the directory lists answer empty.
-        accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: input.databases.core },
-        accountPiiByBindingRef: { [AWS_ACCOUNT_PII_STORE.bindingRef]: input.databases.pii },
-        lookupRows: [],
-        coreAccountRouteGenerations: {},
-        lookupReadKeys: input.lookupReadKeys,
-      },
+      platformInventory(input, input.databases.core, writesUsers),
     ]),
     state: input.state,
     loggingCursorHmacSecret: input.loggingCursorHmacSecret,
     audit: input.audit,
-    ...(control ? { control } : {}),
+    // Under `m5_users` Control also allocates account routes (stateless: the creation operation's
+    // saved publication is the durable record).
+    ...(control
+      ? {
+          control: writesUsers
+            ? {
+                ...control,
+                ...createAwsSingleStoreAccountAllocation({ tenantId: PLATFORM_TENANT_ID }),
+              }
+            : control,
+        }
+      : {}),
     ...(input.auditStore ? { auditStore: input.auditStore } : {}),
   });
+}
+
+/**
+ * The Env the in-process account directory of a profile that writes users runs with: the admin
+ * Env with every Core reach (`DB`, the data ports, the account stores) over the separate Core
+ * publication connection, so the publication or removal a request stopped waiting for runs on its
+ * own connection to the end.
+ */
+export function createAwsFreshAccountDirectoryEnv(
+  input: CreateAwsFreshAdminEnvInput,
+  env: Env
+): Env {
+  const { corePublication, lookup, pii } = input.databases;
+  if (!AWS_ADMIN_API_PROFILE_WRITES_PII[input.config.profile] || !corePublication || !lookup)
+    throw new Error(AWS_FRESH_ADMIN_USERS_COMPOSITION_INVALID);
+  return {
+    ...env,
+    DB: corePublication,
+    RUNTIME_DATA_PORTS: createAwsRuntimeDataPorts([
+      platformInventory(input, corePublication, true),
+    ]),
+    ACCOUNT_STORES: createAwsSingleStoreAccountResolver({ core: corePublication, pii, lookup }),
+  } as unknown as Env;
 }
 
 /**
@@ -200,6 +319,7 @@ export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES = {
   m2_admin: 'administration',
   m3_directory: 'directory',
   m4_clients: 'clients',
+  m5_users: 'users',
 } as const satisfies Partial<Record<AwsAdminApiConfig['profile'], RuntimeDatabaseProfile>>;
 /** The grant profile of `m1_settings`, the default of assertAwsFreshAdminGrantsReady. */
 export const AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE =
@@ -340,6 +460,7 @@ export const AWS_FRESH_ADMIN_PII_WRITER_GRANTS_NOT_READY =
 export const AWS_FRESH_ADMIN_WRITER_LEVELS = {
   m3_directory: 'directory',
   m4_clients: 'clients',
+  m5_users: 'users',
 } as const satisfies Partial<Record<AwsAdminApiConfig['profile'], AdminWriterLevel>>;
 
 /** The writer level of a route profile that writes the Core database; any other throws. */
@@ -580,7 +701,7 @@ export interface CreateAwsFreshAdminRuntimeInput {
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
   /** Test seam; production uses the bounded int8-as-number adapter. */
-  createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  createDatabase?: AwsAdminDatabaseFactory;
   /**
    * Test seam for the grant check of a writing composition; production (and the PostgreSQL test)
    * uses assertAwsFreshAdminGrantsReady. A test over SQLite, which has no privilege catalogue,
@@ -603,6 +724,11 @@ export interface CreateAwsFreshAdminRuntimeInput {
     lookup: DatabaseAdapter,
     level: Exclude<AdminWriterLevel, 'directory'>
   ) => Promise<void>;
+  /**
+   * Test seam for the PII writer's grant check under a profile that writes the PII database;
+   * production (and the PostgreSQL test) uses assertAwsFreshPiiWriterGrantsReady.
+   */
+  assertPiiWriterGrantsReady?: (pii: DatabaseAdapter) => Promise<void>;
 }
 
 /** The same lazy runtime as a restored tenant's, composed without a tenant. */
@@ -662,23 +788,40 @@ export function createAwsFreshAdminRuntime(
           )
         );
       }
+      // A profile that writes the PII database also needs the PII writer's grants, exactly.
+      if (AWS_ADMIN_API_PROFILE_WRITES_PII[input.config.profile])
+        ready.push(
+          (input.assertPiiWriterGrantsReady ?? assertAwsFreshPiiWriterGrantsReady)(databases.pii)
+        );
       await Promise.all(ready);
     },
     compose(config, opened) {
-      const env = createAwsFreshAdminEnv({
-        config,
-        environmentName: input.environmentName,
-        databases: opened,
-        state: input.state,
-        auth: input.auth,
-        audit: input.audit,
-        lookupReadKeys: input.lookupReadKeys,
-        loggingCursorHmacSecret: input.loggingCursorHmacSecret,
-        ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
-      });
+      const env = createAwsFreshAdminEnv(envInput(config, opened));
       databases = opened;
       return env;
     },
+    composeAccountDirectory: (config, opened, env) =>
+      createAwsFreshAccountDirectoryEnv(envInput(config, opened), env),
   });
+  function envInput(
+    config: AwsAdminApiConfig,
+    opened: AwsAdminDatabases
+  ): CreateAwsFreshAdminEnvInput {
+    return {
+      config,
+      environmentName: input.environmentName,
+      databases: opened,
+      state: input.state,
+      auth: input.auth,
+      audit: input.audit,
+      lookupReadKeys: input.lookupReadKeys,
+      loggingCursorHmacSecret: input.loggingCursorHmacSecret,
+      ...(input.adminAuditLogStore ? { auditStore: input.adminAuditLogStore } : {}),
+      // Given to the profile that writes users only (its composition refuses it otherwise).
+      ...(AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile] && input.tombstoneHmacKeyring
+        ? { tombstoneHmacKeyring: input.tombstoneHmacKeyring }
+        : {}),
+    };
+  }
   return runtime;
 }

@@ -24,7 +24,9 @@ const MAX_SEARCH_LENGTH = 320;
 const MAX_CONTACT_IDS = 500;
 /** Ids per statement of a contacts read. */
 const CONTACT_ID_BATCH = 100;
-const ACCOUNT_ID = /^account:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u;
+// `account:` and a persisted user id (isValidPersistedUserId), the 21-character generated form
+// included: it may begin with `-` or `_`.
+const ACCOUNT_ID = /^account:(?:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}|[A-Za-z0-9_-]{21})$/u;
 const POSITION_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 
 const ACCOUNT_COLUMNS = `id, user_id, tenant_id, account_type, lifecycle_state, display_label,

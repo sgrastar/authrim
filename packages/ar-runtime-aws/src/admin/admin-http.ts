@@ -19,6 +19,7 @@
 import { timingSafeEqual } from 'node:crypto';
 import { isIP } from 'node:net';
 import type { AwsTenantRuntime } from '../http-runtime';
+import type { Env } from '@authrim/ar-lib-core';
 import type { AwsAdminRuntime } from './admin-env';
 import { sharesAwsAdminHost } from './admin-api-config';
 import { PLATFORM_TENANT_ID } from './admin-setup-state';
@@ -132,7 +133,14 @@ const API_PROFILES = {
   m2_admin: 'm2_admin',
   m3_directory: 'm3_directory',
   m4_clients: 'm4_clients',
+  m5_users: 'm5_users',
 } as const;
+
+/** The in-process account directory's Env of a profile that writes users; none otherwise. */
+function accountDirectoryOption(admin: AwsAdminHost['admin']): { accountDirectoryEnv?: Env } {
+  const directoryEnv = admin.accountDirectoryEnv?.();
+  return directoryEnv ? { accountDirectoryEnv: directoryEnv } : {};
+}
 
 type FailureStage =
   | 'load'
@@ -301,6 +309,8 @@ export async function fetchAwsAdminRequest(
   tenant: AwsAdminHost,
   sourceIp: string | undefined
 ): Promise<Response> {
+  // The start of the request, for the in-process account directory's deadline (`m5_users`).
+  const startedAtMs = Date.now();
   const admin = tenant.admin;
   const url = new URL(raw.url);
   // Behind the CloudFront hop, the origin-verify check comes before anything else.
@@ -395,7 +405,10 @@ export async function fetchAwsAdminRequest(
       ? entries.setup.fetchAwsAdminSetup(request, env, execution)
       : isSignIn
         ? entries.signIn.fetchAwsAdminSignIn(request, env, execution)
-        : entries.api.fetchAwsAdminApi(request, env, execution, profile));
+        : entries.api.fetchAwsAdminApi(request, env, execution, profile, {
+            startedAtMs,
+            ...accountDirectoryOption(admin),
+          }));
     stage = 'background';
     for (let index = 0; index < pending.length; index += 1) {
       const result = await pending[index];

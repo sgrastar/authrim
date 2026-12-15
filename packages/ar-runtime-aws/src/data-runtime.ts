@@ -18,7 +18,9 @@ import { isValidPersistedUserId } from '@authrim/ar-lib-core/utils/id';
 import { createAwsAccountDirectoryReadPort } from './account-directory-runtime';
 
 const TENANT_ID = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/u;
-const ACCOUNT_ID = /^account:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}$/u;
+// `account:` and a persisted user id (isValidPersistedUserId), the 21-character generated form
+// included: it may begin with `-` or `_`.
+const ACCOUNT_ID = /^account:(?:[a-zA-Z0-9][a-zA-Z0-9._:-]{0,247}|[A-Za-z0-9_-]{21})$/u;
 
 export interface AwsDataTenantInventory {
   tenantId: string;

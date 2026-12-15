@@ -187,4 +187,25 @@ describe('the AWS Admin API profiles against every registered route', () => {
     ]);
     expect(reachable(reads, 'm4_clients')).toEqual(expect.arrayContaining([...before]));
   });
+
+  // `m5_users` is `m4_clients` plus the user create and delete and a creation's state, nothing else.
+  it('reaches under m5_users the writes of m4_clients plus exactly the user create and delete', () => {
+    expect(
+      reachable(writes, 'm5_users').filter(
+        (entry) => !reachable(writes, 'm4_clients').includes(entry)
+      )
+    ).toEqual(['DELETE /api/admin/users/id-1', 'POST /api/admin/users']);
+    expect(reachable(writes, 'm5_users')).toEqual(
+      expect.arrayContaining(reachable(writes, 'm4_clients'))
+    );
+  });
+
+  it('reaches under m5_users the reads of m4_clients plus exactly a creation operation', () => {
+    const reads = registered(READS);
+    const before = new Set(reachable(reads, 'm4_clients'));
+    expect(reachable(reads, 'm5_users').filter((entry) => !before.has(entry))).toEqual([
+      'GET /api/admin/users/operations/operationId-1',
+    ]);
+    expect(reachable(reads, 'm5_users')).toEqual(expect.arrayContaining([...before]));
+  });
 });

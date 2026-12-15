@@ -24,6 +24,7 @@ import {
   awsAdminApiComposesWrites,
 } from '../admin/admin-api-config';
 import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
+import { AWS_ADMIN_API_USERS_LOOKUP_KEY_ROTATION_UNSUPPORTED } from '../admin/admin-lookup-keys';
 import {
   loadActivatedAwsSamlTenant,
   type LoadActivatedAwsSamlTenantInput,
@@ -458,6 +459,10 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
     const writesPii: boolean = AWS_ADMIN_API_PROFILE_WRITES_PII[manifest.adminApi.profile];
     if (writesPii && adminPiiWriterDatabaseUrl === undefined)
       throw new Error(AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED);
+    // Account writes take exactly one Lookup key (no rotation on AWS yet): refused at start-up,
+    // by name, rather than on the first user write.
+    if (writesPii && config.lookupReadKeys.length !== 1)
+      throw new Error(AWS_ADMIN_API_USERS_LOOKUP_KEY_ROTATION_UNSUPPORTED);
     const servedPiiWriter = writesPii
       ? { adminPiiWriterDatabaseUrl, tombstoneHmacKeyring: config.tombstoneHmacKeyring }
       : undefined;
@@ -574,6 +579,7 @@ export async function loadAwsFreshEnvironmentDeployment(input: {
         AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED,
         AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED,
         AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED,
+        AWS_ADMIN_API_USERS_LOOKUP_KEY_ROTATION_UNSUPPORTED,
       ].includes(error.message)
     )
       throw error;

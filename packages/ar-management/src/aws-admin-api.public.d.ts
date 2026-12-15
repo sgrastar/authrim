@@ -14,7 +14,8 @@ export type AwsAdminApiProfileName =
   | 'm1_settings'
   | 'm2_admin'
   | 'm3_directory'
-  | 'm4_clients';
+  | 'm4_clients'
+  | 'm5_users';
 
 export declare const DEFAULT_AWS_ADMIN_API_PROFILE: AwsAdminApiProfileName;
 
@@ -24,9 +25,18 @@ export declare function isAwsAdminApiRoute(
   profileName?: AwsAdminApiProfileName
 ): boolean;
 
+export declare const AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS: number;
+
+export interface AwsAdminApiRequestOptions {
+  accountDirectoryEnv?: Env;
+  startedAtMs?: number;
+  nowMs?: () => number;
+}
+
 export declare function fetchAwsAdminApi(
   request: Request,
   env: Env,
   context: ExecutionContext,
-  profileName?: AwsAdminApiProfileName
+  profileName?: AwsAdminApiProfileName,
+  options?: AwsAdminApiRequestOptions
 ): Response | Promise<Response>;

@@ -7,6 +7,7 @@ import {
   type AccountDirectoryPublication,
   type AccountDirectoryPublishResult,
   type AccountDirectoryRemovalPublication,
+  type AccountDirectoryServiceBinding,
   type AccountStoreResolver,
   type DatabaseSource,
   type Env,
@@ -18,6 +19,7 @@ import { AccountDirectoryRemovalCoordinator } from './account-directory-removal'
 import { AccountCreationOperationRepository } from './account-creation-operation';
 import { processAccountLifecycleEventForOperation } from './directory-scheduled';
 import { accountStoreByBindingRef, lookupWriteRouteFromEnv } from './account-store-resolver';
+import { ACCOUNT_DIRECTORY_PUBLISH_DEADLINE } from './account-directory-errors';
 
 /**
  * The account directory's publish and remove, one implementation for every runtime: the Workers
@@ -166,4 +168,64 @@ export async function runAccountDirectoryRemoval(
     }
     throw new Error('account_directory_internal_error');
   }
+}
+
+/** Less than this left before the deadline: a publication or removal is not started at all. */
+export const IN_PROCESS_DIRECTORY_MIN_REMAINING_MS = 4_000;
+
+export interface InProcessAccountDirectoryOptions {
+  /** Epoch milliseconds after which the request may no longer wait for the directory. */
+  deadlineMs: number;
+  /** Test seam; `Date.now` otherwise. */
+  nowMs?: () => number;
+}
+
+/**
+ * Runs one directory call within the deadline (createInProcessAccountDirectory): not started with
+ * less than IN_PROCESS_DIRECTORY_MIN_REMAINING_MS left; otherwise raced against the deadline.
+ */
+export async function runWithinAccountDirectoryDeadline(
+  work: () => Promise<AccountDirectoryPublishResult>,
+  options: InProcessAccountDirectoryOptions
+): Promise<AccountDirectoryPublishResult> {
+  const remaining = options.deadlineMs - (options.nowMs ?? Date.now)();
+  if (remaining < IN_PROCESS_DIRECTORY_MIN_REMAINING_MS) {
+    throw new Error(ACCOUNT_DIRECTORY_PUBLISH_DEADLINE);
+  }
+  const running = work();
+  // An abandoned run's own failure is logged by the service; nothing waits for it here.
+  running.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      running,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(ACCOUNT_DIRECTORY_PUBLISH_DEADLINE)), remaining);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * The account directory binding of a runtime without service bindings (the AWS Admin API), built
+ * per request: the same publish and remove as the Workers entrypoint, run in process and bounded
+ * by the request's deadline (runWithinAccountDirectoryDeadline). When the deadline wins, the call
+ * throws ACCOUNT_DIRECTORY_PUBLISH_DEADLINE while the work goes on, on its own connections, until
+ * it ends; its routing outbox row is the durable retry either way.
+ */
+export function createInProcessAccountDirectory(
+  deps: AccountDirectoryServiceDeps,
+  options: InProcessAccountDirectoryOptions
+): AccountDirectoryServiceBinding {
+  if (!Number.isSafeInteger(options.deadlineMs)) {
+    throw new Error('account_directory_deadline_invalid');
+  }
+  return {
+    publishAccountDirectory: (input) =>
+      runWithinAccountDirectoryDeadline(() => runAccountDirectoryPublication(deps, input), options),
+    removeAccountDirectory: (input) =>
+      runWithinAccountDirectoryDeadline(() => runAccountDirectoryRemoval(deps, input), options),
+  };
 }

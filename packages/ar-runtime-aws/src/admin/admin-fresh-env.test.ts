@@ -237,12 +237,13 @@ describe('the Admin role grant check of a writing fresh composition', () => {
 });
 
 describe('the grant profile each writing route profile needs', () => {
-  it('pairs m1_settings with settings, m2_admin with administration, m3_directory with directory and m4_clients with clients, and nothing else', () => {
+  it('pairs m1_settings with settings, m2_admin with administration, m3_directory with directory, m4_clients with clients and m5_users with users, and nothing else', () => {
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILES).toEqual({
       m1_settings: 'settings',
       m2_admin: 'administration',
       m3_directory: 'directory',
       m4_clients: 'clients',
+      m5_users: 'users',
     });
     expect(AWS_FRESH_ADMIN_WRITING_GRANT_PROFILE).toBe('settings');
     const origin = 'https://admin.example.test';

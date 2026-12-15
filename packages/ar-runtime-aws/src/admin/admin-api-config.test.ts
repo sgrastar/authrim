@@ -202,7 +202,7 @@ describe('sharesAwsAdminHost parity with the setup tooling', () => {
 });
 
 describe('the Control rule (writes need the Control database)', () => {
-  it('finds four writing compositions: m1_settings, m2_admin, m3_directory and m4_clients, each with read_write', () => {
+  it('finds five writing compositions: m1_settings, m2_admin, m3_directory, m4_clients and m5_users, each with read_write', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES).toEqual({
       m0: false,
       m0_setup: false,
@@ -210,10 +210,17 @@ describe('the Control rule (writes need the Control database)', () => {
       m2_admin: true,
       m3_directory: true,
       m4_clients: true,
+      m5_users: true,
     });
     for (const profile of ['m0', 'm0_setup'] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_only' })).toBe(false);
-    for (const profile of ['m1_settings', 'm2_admin', 'm3_directory', 'm4_clients'] as const)
+    for (const profile of [
+      'm1_settings',
+      'm2_admin',
+      'm3_directory',
+      'm4_clients',
+      'm5_users',
+    ] as const)
       expect(awsAdminApiComposesWrites({ ...valid, profile, mode: 'read_write' })).toBe(true);
     // Any mode other than read_only counts as writing, whatever the profile.
     expect(awsAdminApiComposesWrites({ ...valid, mode: 'read_write' } as never)).toBe(true);
@@ -254,7 +261,7 @@ describe('the audit rule (writes need the admin audit log store)', () => {
 describe('the Admin API Core writer URL', () => {
   const WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
 
-  it('is used by m3_directory and m4_clients alone, which refuse to compose without it', () => {
+  it('is used by m3_directory, m4_clients and m5_users alone, which refuse to compose without it', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES_CORE).toEqual({
       m0: false,
       m0_setup: false,
@@ -262,6 +269,7 @@ describe('the Admin API Core writer URL', () => {
       m2_admin: false,
       m3_directory: true,
       m4_clients: true,
+      m5_users: true,
     });
     const urls = {
       adminCoreDatabaseUrl: secrets.adminCoreDatabaseUrl,
@@ -303,7 +311,7 @@ describe('the Admin API Lookup writer URL', () => {
   const LOOKUP_OWNER = 'postgres://p_lookup:p@db.example.test/p_lookup?sslmode=verify-full';
   const CORE_WRITER = 'postgres://p_core_admin_writer:p@db.example.test/p_core?sslmode=verify-full';
 
-  it('is used by m4_clients alone, which refuses to compose without it', () => {
+  it('is used by m4_clients and m5_users alone, which refuse to compose without it', () => {
     expect(AWS_ADMIN_API_PROFILE_WRITES_LOOKUP).toEqual({
       m0: false,
       m0_setup: false,
@@ -311,6 +319,7 @@ describe('the Admin API Lookup writer URL', () => {
       m2_admin: false,
       m3_directory: false,
       m4_clients: true,
+      m5_users: true,
     });
     expect(
       awsAdminLookupDatabaseUrl({ profile: 'm4_clients' }, { adminLookupWriterDatabaseUrl: WRITER })
@@ -370,11 +379,33 @@ describe('the Admin API PII writer URL', () => {
     adminLookupWriterDatabaseUrl: LOOKUP_WRITER,
   };
 
-  it('is used by no profile yet: every profile connects with the reader', () => {
-    expect(Object.values(AWS_ADMIN_API_PROFILE_WRITES_PII).every((writes) => !writes)).toBe(true);
-    for (const profile of Object.keys(AWS_ADMIN_API_PROFILE_WRITES_PII) as Array<
-      keyof typeof AWS_ADMIN_API_PROFILE_WRITES_PII
-    >) {
+  it('is used by m5_users alone: every other profile connects with the reader', () => {
+    expect(AWS_ADMIN_API_PROFILE_WRITES_PII).toEqual({
+      m0: false,
+      m0_setup: false,
+      m1_settings: false,
+      m2_admin: false,
+      m3_directory: false,
+      m4_clients: false,
+      m5_users: true,
+    });
+    expect(
+      awsAdminPiiDatabaseUrl(
+        { profile: 'm5_users' },
+        { adminPiiDatabaseUrl: secrets.adminPiiDatabaseUrl, adminPiiWriterDatabaseUrl: WRITER }
+      )
+    ).toBe(WRITER);
+    expect(() =>
+      awsAdminPiiDatabaseUrl(
+        { profile: 'm5_users' },
+        { adminPiiDatabaseUrl: secrets.adminPiiDatabaseUrl }
+      )
+    ).toThrow(AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED);
+    for (const profile of (
+      Object.keys(AWS_ADMIN_API_PROFILE_WRITES_PII) as Array<
+        keyof typeof AWS_ADMIN_API_PROFILE_WRITES_PII
+      >
+    ).filter((name) => name !== 'm5_users')) {
       expect(
         awsAdminPiiDatabaseUrl(
           { profile },

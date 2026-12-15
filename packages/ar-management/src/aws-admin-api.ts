@@ -1,5 +1,7 @@
 import type { Env } from '@authrim/ar-lib-core';
 import worker from './index';
+import { ADMIN_USER_CREATE_RESERVED_FIELDS } from './admin-shared';
+import { createInProcessAccountDirectory } from './account-directory-service';
 
 /**
  * Which Admin API routes the AWS ingress may expose, as named profiles.
@@ -265,12 +267,36 @@ const M4_CLIENTS: AwsAdminApiProfile = {
   ],
 };
 
+/**
+ * M5 (users): M4 plus creating and deleting an end user, through the shared handlers (the durable
+ * creation operation and the shared deletion runner), and reading a creation that answered 202:
+ *
+ * - `POST /api/admin/users`: create, with an `Idempotency-Key` (201, or 202 while the account's
+ *   directory publication is still pending).
+ * - `DELETE /api/admin/users/:id`: delete (200 when it completed, 202 when accepted).
+ * - `GET /api/admin/users/operations/:operationId`: a pending creation's state.
+ *
+ * The create is narrower than on Cloudflare, refused before the handler (awsUsersRequestRefusal):
+ * no custom claim field (the deployment grants none of their writes) and no `user_type` other than
+ * `end_user` (the delete and the list cover end users only). Not here: profile update, suspend,
+ * resume, anonymize, PII-only erasure and every other user route.
+ */
+const M5_USERS: AwsAdminApiProfile = {
+  exact: new Set([...M4_CLIENTS.exact, 'POST /api/admin/users']),
+  patterns: [
+    ...M4_CLIENTS.patterns,
+    shape('DELETE', '/api/admin/users/:id'),
+    shape('GET', '/api/admin/users/operations/:operation'),
+  ],
+};
+
 export const AWS_ADMIN_API_PROFILES = {
   m0: M0,
   m1_settings: M1_SETTINGS,
   m2_admin: M2_ADMIN,
   m3_directory: M3_DIRECTORY,
   m4_clients: M4_CLIENTS,
+  m5_users: M5_USERS,
 } as const satisfies Record<string, AwsAdminApiProfile>;
 
 export type AwsAdminApiProfileName = keyof typeof AWS_ADMIN_API_PROFILES;
@@ -302,6 +328,61 @@ export function isAwsAdminApiRoute(
   return allows(profile, verb, pathname);
 }
 
+/** The profiles that create and delete end users (and need the in-process account directory). */
+const USER_WRITE_PROFILES: ReadonlySet<AwsAdminApiProfileName> = new Set(['m5_users']);
+
+/** How long a request may wait for the in-process account directory (publish or remove). */
+export const AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS = 20_000;
+
+export interface AwsAdminApiRequestOptions {
+  /**
+   * A profile that writes users (`m5_users`): the Env the in-process account directory publishes
+   * and removes with, over its own Core connection (so a publication the request stopped waiting
+   * for cannot hold the connection the handler goes on with). Required there; ignored otherwise.
+   */
+  accountDirectoryEnv?: Env;
+  /**
+   * When the request arrived (epoch milliseconds), for the directory's deadline; the time of this
+   * call otherwise.
+   */
+  startedAtMs?: number;
+  /** Test seam: the clock of the directory's deadline; `Date.now` otherwise. */
+  nowMs?: () => number;
+}
+
+function invalidRequest(description: string): Response {
+  return Response.json(
+    { error: 'invalid_request', error_description: description },
+    { status: 400 }
+  );
+}
+
+/**
+ * The user create's AWS-only refusals, decided on the body before the handler runs: any key the
+ * create does not reserve is a custom claim field, refused by its presence (an empty string or
+ * null still names a field, which the handler would write or delete); `user_type` other than
+ * `end_user` is refused. A body that is not a JSON object is left to the handler, which refuses it
+ * before any write as it does on Cloudflare.
+ */
+async function awsUsersRequestRefusal(request: Request): Promise<Response | null> {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.clone().text());
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  const keys = Object.keys(body);
+  if (keys.some((key) => !ADMIN_USER_CREATE_RESERVED_FIELDS.has(key)))
+    return invalidRequest('aws_admin_user_custom_fields_unsupported');
+  if (
+    Object.hasOwn(body, 'user_type') &&
+    (body as { user_type?: unknown }).user_type !== 'end_user'
+  )
+    return invalidRequest('aws_admin_user_type_unsupported');
+  return null;
+}
+
 /**
  * The caller supplies an Env backed by durable AWS services and a waitUntil context. Ingress
  * must pass the original HTTPS URL and trusted tenant host. Anything outside the profile is
@@ -311,11 +392,42 @@ export function fetchAwsAdminApi(
   request: Request,
   env: Env,
   context: ExecutionContext,
-  profileName: AwsAdminApiProfileName = DEFAULT_AWS_ADMIN_API_PROFILE
+  profileName: AwsAdminApiProfileName = DEFAULT_AWS_ADMIN_API_PROFILE,
+  options: AwsAdminApiRequestOptions = {}
 ): Response | Promise<Response> {
+  const startedAt = options.startedAtMs ?? (options.nowMs ?? Date.now)();
   const pathname = new URL(request.url).pathname;
   if (!isAwsAdminApiRoute(request.method, pathname, profileName)) {
     return Response.json({ error: 'not_found' }, { status: 404 });
   }
-  return worker.fetch(request, env, context);
+  if (!USER_WRITE_PROFILES.has(profileName)) return worker.fetch(request, env, context);
+  return fetchWithAccountDirectory(request, env, context, pathname, startedAt, options);
+}
+
+async function fetchWithAccountDirectory(
+  request: Request,
+  env: Env,
+  context: ExecutionContext,
+  pathname: string,
+  startedAt: number,
+  options: AwsAdminApiRequestOptions
+): Promise<Response> {
+  if (request.method.toUpperCase() === 'POST' && pathname === '/api/admin/users') {
+    const refusal = await awsUsersRequestRefusal(request);
+    if (refusal) return refusal;
+  }
+  const directoryEnv = options.accountDirectoryEnv;
+  if (!directoryEnv?.ACCOUNT_STORES) throw new Error('aws_admin_api_account_directory_unavailable');
+  // Per request: the directory's deadline is this request's.
+  const requestEnv: Env = {
+    ...env,
+    ACCOUNT_DIRECTORY: createInProcessAccountDirectory(
+      { resolver: directoryEnv.ACCOUNT_STORES, env: directoryEnv },
+      {
+        deadlineMs: startedAt + AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS,
+        ...(options.nowMs ? { nowMs: options.nowMs } : {}),
+      }
+    ),
+  };
+  return worker.fetch(request, requestEnv, context);
 }

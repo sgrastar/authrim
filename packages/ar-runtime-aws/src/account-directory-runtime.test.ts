@@ -267,6 +267,25 @@ describe('AWS account directory read port', () => {
     expect(params).toEqual(['alpha', 'user', 2_000, 2_000, 'account:user-4', 3]);
   });
 
+  it('lists a user whose generated id begins with - or _ (the 21-character form)', async () => {
+    const generated = ['-8T_hO-lFBorBQbAmFMhJ', '_8T_hO-lFBorBQbAmFMhJ'];
+    const { directory } = await setup({
+      rows: generated.map((id, index) => account(id, 1_000 + index)),
+    });
+    const page = await directory.listAdminUsers({ tenantId: 'alpha', limit: 10, after: null });
+    expect(page.entries.map((entry) => entry.legacyUserId)).toEqual([...generated].reverse());
+  });
+
+  it('still refuses an account id outside the persisted user id forms', async () => {
+    const { directory, core } = await setup();
+    for (const userId of ['-short', `-${'a'.repeat(21)}`, 'a b']) {
+      core.query.mockResolvedValueOnce([account(userId, 1_000)]);
+      await expect(
+        directory.listAdminUsers({ tenantId: 'alpha', limit: 10, after: null })
+      ).rejects.toThrow('aws_data_account_directory_row_invalid');
+    }
+  });
+
   it('never returns a row of another tenant, even from a store that sends one', async () => {
     const { directory, core } = await setup();
     await expect(

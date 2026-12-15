@@ -87,6 +87,8 @@ import {
 } from './account-directory-producer';
 import { accountStoreResolverFromEnv } from './account-store-resolver';
 import {
+  ACCOUNT_CREATION_REREGISTRATION_BLOCKED,
+  ACCOUNT_REGISTRATION_CHECK_UNAVAILABLE,
   isAccountDirectoryWriteBindingUnavailable,
   isLookupRegistryGenerationPropagating,
 } from './account-directory-errors';
@@ -1616,12 +1618,35 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
-    // An address of an account deleted within the retention period, where the tenant blocks
-    // re-registration: refused as an address already in use is, without saying it was deleted.
-    const registration = await checkEmailRegistration(c.env, {
-      tenantId,
+    const requestHash = await hashAccountCreationRequest({
+      ...body,
       email: normalizedEmail,
     });
+    const operationRepository = new AccountCreationOperationRepository(authCtx.coreAdapter);
+    // A re-send of a creation that was refused with a conflict (the address reserved, or found
+    // deleted after the reservation) goes straight to the producer, which repeats its rollback
+    // and answers the same 409. Every other request is checked first, as before.
+    const [previous] = await operationRepository.findByIdempotencyKeys({
+      tenantId,
+      actorId,
+      idempotencyKeys: [idempotencyKey],
+    });
+    const resendsConflict =
+      previous !== undefined &&
+      previous.status === 'blocked' &&
+      previous.requestHash === requestHash &&
+      previous.publication !== null &&
+      (previous.lastErrorCode === ACCOUNT_CREATION_REREGISTRATION_BLOCKED ||
+        previous.lastErrorCode === 'directory_identifier_reservation_conflict');
+
+    // An address of an account deleted within the retention period, where the tenant blocks
+    // re-registration: refused as an address already in use is, without saying it was deleted.
+    const registration = resendsConflict
+      ? 'allowed'
+      : await checkEmailRegistration(c.env, {
+          tenantId,
+          email: normalizedEmail,
+        });
     if (registration === 'unavailable') {
       c.header('Retry-After', '5');
       return c.json(
@@ -1643,10 +1668,6 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
     }
 
     const candidateUserId = await generateUserIdFromSettings(c.env, tenantId, c.env);
-    const requestHash = await hashAccountCreationRequest({
-      ...body,
-      email: normalizedEmail,
-    });
     const result = await executeDurableInitialAccountDirectoryWrite(
       c.env,
       {
@@ -1661,7 +1682,11 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
         residencyPartition: 'default',
       },
       {
-        operationRepository: new AccountCreationOperationRepository(authCtx.coreAdapter),
+        operationRepository,
+        // The address again, once this operation holds its claims (a deletion may have released
+        // it since the check above).
+        recheckRegistrationAfterReservation: () =>
+          checkEmailRegistration(c.env, { tenantId, email: normalizedEmail }),
         async writeAuthoritative(context) {
           const { userId } = await writeCanonicalAccountAuthoritative({
             publication: context.publication,
@@ -1783,6 +1808,16 @@ export async function adminUserCreateHandler(c: Context<{ Bindings: Env }>) {
           error_description: 'Unable to create user with the provided information',
         },
         409
+      );
+    }
+    if (error instanceof Error && error.message === ACCOUNT_REGISTRATION_CHECK_UNAVAILABLE) {
+      c.header('Retry-After', '5');
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'Account creation is temporarily unavailable; try again',
+        },
+        503
       );
     }
     if (
