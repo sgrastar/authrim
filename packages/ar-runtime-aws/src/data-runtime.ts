@@ -1,6 +1,7 @@
 /**
- * Trusted, read-only AWS account routing from a restored Lookup snapshot and PostgreSQL stores.
- * This is intentionally a small DR composition; it does not emulate D1 or the Control plane.
+ * Trusted, read-only AWS account routing from a Lookup snapshot (a restored tenant) or the live
+ * Lookup database (a fresh environment that writes accounts) and PostgreSQL stores. This is
+ * intentionally a small composition; it does not emulate D1 or the Control plane.
  */
 
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
@@ -34,6 +35,75 @@ export interface AwsDataTenantInventory {
   coreAccountRouteGenerations: Readonly<Record<string, number>>;
   /** Existing Lookup HMAC read keys for the same snapshot, including a rotation overlap key. */
   lookupReadKeys: readonly LookupBlindIndexKey[];
+  /**
+   * A fresh environment that writes accounts: memberships are read live through this reader
+   * instead of `lookupRows` / `coreAccountRouteGenerations`, which must then be empty.
+   */
+  lookupMembershipReader?: LookupMembershipReader;
+}
+
+/** Where the memberships of a tenant without a restored snapshot are read. */
+export interface LookupMembershipReader {
+  /** The tenant's live rows of one blind index (at most one more than the decoder accepts). */
+  activeRows(tenantId: string, index: LookupBlindIndex): Promise<LookupIdentifierRow[]>;
+  /** The account's route generation in Core, or null when Core has no such account. */
+  coreRouteGeneration(tenantId: string, accountId: string): Promise<number | null>;
+}
+
+/** The decoder's limit of one index's memberships (lookup-directory repository), plus one. */
+const LIVE_MEMBERSHIP_ROWS = 101;
+const LIVE_MEMBERSHIP_COLUMNS = `virtual_bucket, index_kind, normalization_version,
+       hmac_key_generation, identifier_blind_digest, tenant_id, account_id, route_schema_version,
+       account_route_generation, required_binding_route_generation, residency_policy_id,
+       route_projection_json, tenant_lifecycle_state, runtime_route_status, lifecycle_state`;
+
+/**
+ * The live Lookup membership reader of a fresh environment: the Lookup database's live rows of the
+ * index (`lifecycle_state = 'active'` and `runtime_route_status = 'active'`, the only live values;
+ * a retired index is disabled and never read), and the account's route generation from Core, which
+ * the row must carry, as the snapshot path requires. Read-only.
+ */
+export function createAwsLiveLookupMembershipReader(databases: {
+  lookup: DatabaseAdapter;
+  core: DatabaseAdapter;
+}): LookupMembershipReader {
+  requirePostgres(databases.lookup);
+  requirePostgres(databases.core);
+  return {
+    async activeRows(tenantId, index) {
+      return databases.lookup.query<LookupIdentifierRow>(
+        `SELECT ${LIVE_MEMBERSHIP_COLUMNS}
+           FROM lookup_identifiers
+          WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+            AND hmac_key_generation = ? AND identifier_blind_digest = ? AND tenant_id = ?
+            AND lifecycle_state = 'active' AND runtime_route_status = 'active'
+          ORDER BY tenant_id, account_id
+          LIMIT ${LIVE_MEMBERSHIP_ROWS}`,
+        [
+          index.virtualBucket,
+          index.indexKind,
+          index.normalizationVersion,
+          index.hmacKeyGeneration,
+          index.digest,
+          tenantId,
+        ]
+      );
+    },
+    async coreRouteGeneration(tenantId, accountId) {
+      const row = await databases.core.queryOne<{
+        account_route_generation: number | string | bigint | null;
+      }>(
+        `SELECT account_route_generation FROM identity_accounts
+          WHERE tenant_id = ? AND id = ? LIMIT 1`,
+        [tenantId, accountId]
+      );
+      if (!row) return null;
+      const generation = Number(row.account_route_generation);
+      if (!Number.isSafeInteger(generation) || generation < 1)
+        throw new Error('aws_data_core_route_generation_invalid');
+      return generation;
+    },
+  };
 }
 
 interface ActiveCoreAccountRow {
@@ -107,6 +177,13 @@ export function createAwsRuntimeDataPorts(
         throw new Error('aws_data_core_route_generation_invalid');
       }
     }
+    if (
+      inventory.lookupMembershipReader !== undefined &&
+      (inventory.lookupRows.length > 0 ||
+        Object.keys(inventory.coreAccountRouteGenerations).length > 0)
+    ) {
+      throw new Error('aws_data_lookup_source_conflict');
+    }
     const rowsByIndex = new Map<string, LookupIdentifierRow[]>();
     for (const row of inventory.lookupRows) {
       if (row.tenant_id !== inventory.tenantId) throw new Error('aws_data_lookup_tenant_mismatch');
@@ -144,17 +221,22 @@ export function createAwsRuntimeDataPorts(
       input.identifier,
       tenant.lookupReadKeys
     );
-    const matches = indexes.flatMap((index) =>
-      decodeActiveLookupMembershipRows(tenant.rowsByIndex.get(lookupKey(index)) ?? [], index)
-    );
+    const reader = tenant.lookupMembershipReader;
+    const matches: ResolvedLookupMembership[] = [];
+    for (const index of indexes) {
+      const rows = reader
+        ? await reader.activeRows(input.tenantId, index)
+        : (tenant.rowsByIndex.get(lookupKey(index)) ?? []);
+      matches.push(...decodeActiveLookupMembershipRows(rows, index));
+    }
     const unique = new Map<string, ResolvedLookupMembership>();
     for (const membership of matches) {
       if (membership.tenantId !== input.tenantId)
         throw new Error('aws_data_lookup_tenant_mismatch');
-      if (
-        tenant.coreAccountRouteGenerations[membership.accountId] !==
-        membership.accountRouteGeneration
-      ) {
+      const coreGeneration = reader
+        ? await reader.coreRouteGeneration(input.tenantId, membership.accountId)
+        : tenant.coreAccountRouteGenerations[membership.accountId];
+      if (coreGeneration !== membership.accountRouteGeneration) {
         throw new Error('aws_data_core_route_generation_mismatch');
       }
       if (

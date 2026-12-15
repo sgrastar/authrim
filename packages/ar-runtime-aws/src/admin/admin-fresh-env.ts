@@ -20,9 +20,10 @@
  *   platform tenant. `EVENT_RUNTIME_PORTS` (events recorded through it, two-segment types such as
  *   admin sign-out's `user.logout` accepted) is composed by composeAwsAdminEnv, as for a restored
  *   tenant's admin Env.
- * - `RUNTIME_DATA_PORTS`: account routing over the admin readers (bound as `DB` / `DB_PII`, the
- *   platform tenant's Cloudflare binding names) with no Lookup rows: a fresh environment has no
- *   accounts, so directory lists are empty and every single-account route answers "not found".
+ * - `RUNTIME_DATA_PORTS`: account routing over the admin Core and PII connections, named by the
+ *   account store names (`PLATFORM_TDB_DEFAULT` / `PLATFORM_TDB_PII_DEFAULT`, admin-account-stores.ts),
+ *   with no Lookup rows: a fresh environment has no accounts, so directory lists are empty and
+ *   every single-account route answers "not found".
  * - `LOGIN_UI_ENABLED`, `ENABLE_LOGIN_RUNTIME_FLOW`: `false`.
  * - `SAML_RUNTIME_PORTS`, `STATE_STORE`, `KV`, `FLOW_RUNTIME_HMAC_SECRET`, the SAML and replication
  *   bindings: absent. No admin route of the `m0`/`m0_setup` profiles reads them.
@@ -58,6 +59,7 @@ import {
   awsAdminApiComposesWrites,
   type AwsAdminApiConfig,
 } from './admin-api-config';
+import { AWS_ACCOUNT_CORE_STORE, AWS_ACCOUNT_PII_STORE } from './admin-account-stores';
 import type { AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminSettingsStore } from './admin-settings-store';
 import {
@@ -133,10 +135,10 @@ export function createAwsFreshAdminEnv(input: CreateAwsFreshAdminEnvInput): Env 
         // The isolation policy the Core baseline seeds for the platform tenant.
         allocationScope: 'tenant_exclusive',
         metadataCoreDb: input.databases.core,
-        // The binding names Cloudflare gives the platform tenant's Core and PII stores. No Lookup
-        // row names them yet (there are no accounts); the directory lists answer empty.
-        accountCoreByBindingRef: { DB: input.databases.core },
-        accountPiiByBindingRef: { DB_PII: input.databases.pii },
+        // One name per store: the names an account's route names (admin-account-stores.ts). No
+        // Lookup row names them yet (there are no accounts); the directory lists answer empty.
+        accountCoreByBindingRef: { [AWS_ACCOUNT_CORE_STORE.bindingRef]: input.databases.core },
+        accountPiiByBindingRef: { [AWS_ACCOUNT_PII_STORE.bindingRef]: input.databases.pii },
         lookupRows: [],
         coreAccountRouteGenerations: {},
         lookupReadKeys: input.lookupReadKeys,
