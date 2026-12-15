@@ -4,6 +4,10 @@ import type { Env } from '../../../types';
 import { resolveAccessTokenTtlSeconds, vciTokenRoute } from '../token';
 import { isConfiguredShard, ShardConfigUnavailableError } from '../../../utils/configured-shard';
 
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
+
 // Shard configuration lives in KV; these tests use IDs of configured shards.
 vi.mock('../../../utils/configured-shard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/configured-shard')>()),

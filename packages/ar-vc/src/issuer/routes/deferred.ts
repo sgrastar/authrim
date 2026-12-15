@@ -15,12 +15,17 @@ import {
   getLogger,
   getTenantIdFromContext,
   resolveTenantMetadataContext,
+  HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
   type Env as CoreEnv,
 } from '@authrim/ar-lib-core';
 import { validateVCIAccessToken } from '../services/token-validation';
 import type { JWTPayload } from 'jose';
 import { getRequestIssuerUrl } from '../../request-identifiers';
-import { listCredentialConfigurations } from '../credential-configurations';
+import {
+  getCredentialConfiguration,
+  listCredentialConfigurations,
+} from '../credential-configurations';
+import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
 import { invalidTokenError } from '../oauth-errors';
 import { extractBearerToken } from '../../utils/bearer';
 
@@ -83,6 +88,33 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       return deferredError(c, 'invalid_transaction_id');
     }
 
+    // The configuration of the row: by id for rows that record it; a legacy row (no id) maps by
+    // vct, and only to a configuration that may still be issued pre-authorized (never identity or
+    // administrator). The token must be for that same configuration.
+    const configuration = result.credential_configuration_id
+      ? getCredentialConfiguration(result.credential_configuration_id)
+      : listCredentialConfigurations().find(
+          (candidate) =>
+            candidate.vct === result.credential_type &&
+            !HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(candidate.id)
+        );
+    if (
+      !configuration ||
+      configuration.subjectKind !== 'end_user' ||
+      configuration.id !== tokenResult.credentialConfigurationId
+    ) {
+      return deferredError(c, 'invalid_transaction_id');
+    }
+    // Decided before "not ready": a refused configuration never polls.
+    const gate = await readPreAuthorizedGateFor(c.env, tokenResult.tenantId, configuration.id);
+    if (gate === 'unavailable') {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'temporarily_unavailable' }, 503);
+    }
+    if (gate === 'disabled') {
+      return invalidTokenError(c);
+    }
+
     // Check if credential is ready (has claims populated)
     const claims = issuedCredentialRepo.parseClaims(result);
     const isReady =
@@ -95,13 +127,6 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       // Final §9.2: still pending is a 202 that repeats the transaction_id with a poll interval.
       c.header('Cache-Control', 'no-store');
       return c.json({ transaction_id: body.transaction_id, interval: 5 }, 202);
-    }
-
-    const configuration = listCredentialConfigurations().find(
-      (candidate) => candidate.vct === result.credential_type
-    );
-    if (!configuration || configuration.subjectKind !== 'end_user') {
-      return deferredError(c, 'invalid_transaction_id');
     }
 
     // Parse holder binding
@@ -124,8 +149,18 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       options
     );
 
-    // Update status to 'active' using repository
-    await issuedCredentialRepo.updateStatus(tokenResult.tenantId, body.transaction_id, 'active');
+    // deferred -> active only while still deferred: a revocation meanwhile is never overwritten,
+    // and a credential that is no longer deferred is not handed out.
+    if (
+      !(await issuedCredentialRepo.updateStatusIfCurrent(
+        tokenResult.tenantId,
+        body.transaction_id,
+        'deferred',
+        'active'
+      ))
+    ) {
+      return deferredError(c, 'invalid_transaction_id');
+    }
 
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');

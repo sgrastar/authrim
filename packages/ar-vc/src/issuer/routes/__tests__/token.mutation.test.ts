@@ -52,6 +52,11 @@ vi.mock('../../../request-identifiers', () => ({
 
 import { ShardConfigUnavailableError } from '../../../utils/configured-shard';
 import { generateVCIAccessToken, resolveAccessTokenTtlSeconds, vciTokenRoute } from '../token';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 const NOW_MS = 1_800_000_000_000;
 const GRANT = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
@@ -78,7 +83,7 @@ function routes(overrides: Record<string, () => Response> = {}) {
         offer: {
           userId: 'user-1',
           tenantId: 'tenant-1',
-          credentialConfigurationId: 'AuthrimIdentityCredential',
+          credentialConfigurationId: 'AuthrimAgeVerification',
           claims: {},
           expiresAt: offerExpiresAt,
         },
@@ -438,7 +443,7 @@ describe('vciTokenRoute: the token', () => {
       tenantId: 'tenant-1',
       userId: 'user-1',
       offerId: 'offer-1',
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       issuer: 'https://issuer.example.com/vci',
       audience: 'https://issuer.example.com',
       expiresInSeconds: 300,
@@ -595,4 +600,55 @@ describe('resolveAccessTokenTtlSeconds and generateVCIAccessToken', () => {
       expiresInSeconds: 120,
     });
   });
+});
+
+describe('vciTokenRoute: pre-authorized issuance gate', () => {
+  const grant = { grant_type: GRANT, 'pre-authorized_code': 'code-1' };
+
+  it('answers invalid_grant without touching the offer while the tenant has the flow off', async () => {
+    preAuthorizedGateState.value = 'disabled';
+    try {
+      expect(await post(grant)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      expect(stub.fetch).not.toHaveBeenCalled();
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it('answers 503 without touching the offer when the setting cannot be read', async () => {
+    preAuthorizedGateState.value = 'unavailable';
+    try {
+      expect(await post(grant)).toMatchObject({
+        status: 503,
+        body: { error: 'temporarily_unavailable' },
+      });
+      expect(stub.fetch).not.toHaveBeenCalled();
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
+    'releases an existing %s offer and issues no token',
+    async (credentialConfigurationId) => {
+      routes({
+        '/reserve': () =>
+          answer({
+            reserved: true,
+            reservationId: 'res-1',
+            offer: {
+              userId: 'user-1',
+              tenantId: 'tenant-1',
+              credentialConfigurationId,
+              claims: {},
+              expiresAt: offerExpiresAt,
+            },
+          }),
+      });
+      expect(await post(grant)).toMatchObject({ status: 400, body: { error: 'invalid_grant' } });
+      expect(calls('/release')).toHaveLength(1);
+      expect(calls('/complete')).toHaveLength(0);
+      expect(sign).not.toHaveBeenCalled();
+    }
+  );
 });

@@ -4,7 +4,7 @@
  *   idle → creating → ready
  *   creating → error | notConfigured
  *
- * Unlike the Keyring offer there is nothing to poll or expire: the `haip-vci://` URI holds no
+ * There is nothing to poll or expire: the `haip-vci://` URI holds no
  * secret and is not stored, so there is no countdown. The wallet starts a normal authorization
  * and the issuer decides then. `notConfigured` means the tenant has no wallet that can pass the
  * key attestation, so the page explains it instead of offering the action again.

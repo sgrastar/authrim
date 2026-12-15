@@ -66,6 +66,8 @@ interface StatusListData {
   format: string;
   bits: number;
   version: number;
+  /** 1 once a HAIP credential has referenced the list (core migration 010) */
+  haip_signing_required?: number | string | null;
 }
 
 /** Token Status List refresh hint and the window `iat` is aligned to, seconds */
@@ -108,7 +110,8 @@ async function getStatusList(
   const tenantMetadata = await resolveTenantMetadataContext(env as unknown as CoreEnv, tenantId);
   const adapter = ensureDatabaseAdapter(tenantMetadata.coreDb, 'vc-status-list');
   return adapter.queryOne<StatusListData>(
-    `SELECT public_id AS id, tenant_id, purpose, encoded_list, updated_at, format, bits, version
+    `SELECT public_id AS id, tenant_id, purpose, encoded_list, updated_at, format, bits, version,
+            haip_signing_required
      FROM status_lists
      WHERE tenant_id = ? AND public_id = ?`,
     [tenantId, listId]
@@ -144,7 +147,10 @@ async function generateTokenStatusListJWT(
   };
   // A tenant that issues over HAIP signs its lists with an `x5c` chain or not at all: HAIP
   // credentials reference these lists (HAIP 1.0 section 6.1).
-  const requireX5c = await servesHaipWallets(env, listData.tenant_id);
+  // A list that has held a HAIP credential keeps x5c even after the allowlist changes.
+  const requireX5c =
+    Number(listData.haip_signing_required) === 1 ||
+    (await servesHaipWallets(env, listData.tenant_id));
   // HAIP `x5c` on the Token Status List: give the signing key its issuer certificate first.
   await ensureVcSigningCertificate(
     env,

@@ -10,7 +10,12 @@
 
 import type { Context } from 'hono';
 import type { Env } from '../../types';
-import { getTenantIdFromContext, loadWalletAllowlist } from '@authrim/ar-lib-core';
+import {
+  getTenantIdFromContext,
+  loadWalletAllowlist,
+  preAuthorizedIssuanceAllowed,
+} from '@authrim/ar-lib-core';
+import { readPreAuthorizedGate } from '../pre-authorized-gate';
 import type { Env as CoreEnv } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 import {
@@ -43,17 +48,31 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
     // An unreadable allowlist accepts no wallet, so the OP is not advertised.
   }
 
+  // The pre-authorized authorization server exists only while the tenant has the `/vci` flow on.
+  // An unreadable setting is treated as off.
+  const preAuthorized =
+    (await readPreAuthorizedGate(c.env, getTenantIdFromContext(c as never))) === 'enabled';
+
+  const authorizationServers = [
+    ...(preAuthorized ? [getVciAuthorizationServer(baseUrl)] : []),
+    ...(opEnabled ? [baseUrl] : []),
+  ];
+  // Each configuration is listed only where some flow can issue it: the OP for configurations
+  // with a HAIP key attestation, the pre-authorized server for the others.
+  const available = listCredentialConfigurations().filter(
+    (configuration) =>
+      (opEnabled && configuration.haipKeyAttestation !== undefined) ||
+      (preAuthorized && preAuthorizedIssuanceAllowed(configuration.id, true))
+  );
   const metadata = {
     credential_issuer: baseUrl,
-    authorization_servers: opEnabled
-      ? [getVciAuthorizationServer(baseUrl), baseUrl]
-      : [getVciAuthorizationServer(baseUrl)],
+    ...(authorizationServers.length ? { authorization_servers: authorizationServers } : {}),
     credential_endpoint: `${baseUrl}/vci/credential`,
     nonce_endpoint: `${baseUrl}/vci/nonce`,
-    deferred_credential_endpoint: `${baseUrl}/vci/deferred`,
+    ...(preAuthorized ? { deferred_credential_endpoint: `${baseUrl}/vci/deferred` } : {}),
     display: [{ name: 'Authrim', locale: 'en' }],
     credential_configurations_supported: Object.fromEntries(
-      listCredentialConfigurations().map((configuration) => [
+      available.map((configuration) => [
         configuration.id,
         toCredentialConfigurationMetadata(configuration, { haip: opEnabled }),
       ])
@@ -73,6 +92,10 @@ export async function vciAuthorizationServerMetadataRoute(
   c: Context<{ Bindings: Env }>
 ): Promise<Response> {
   const baseUrl = getRequestIssuerUrl(c);
+  // Not published while the tenant has pre-authorized issuance off (or it cannot be read).
+  if ((await readPreAuthorizedGate(c.env, getTenantIdFromContext(c as never))) !== 'enabled') {
+    return c.json({ error: 'not_found' }, 404);
+  }
   return c.json({
     issuer: getVciAuthorizationServer(baseUrl),
     token_endpoint: `${baseUrl}/vci/token`,

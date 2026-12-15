@@ -11,8 +11,12 @@ import { CredentialOfferStore } from '../../durable-objects/CredentialOfferStore
 import { createSqliteState } from '../../durable-objects/__tests__/sqlite-storage';
 import { getCredentialOfferStoreByProofNonce } from '../../../utils/credential-offer-sharding';
 import { sha256Base64url } from '../../../utils/crypto';
-import { calculateJwkThumbprint } from '../../../utils/jwk-thumbprint';
 import { isConfiguredShard } from '../../../utils/configured-shard';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 // Shard configuration lives in KV; these tests use IDs of configured shards.
 vi.mock('../../../utils/configured-shard', async (importOriginal) => ({
@@ -140,15 +144,15 @@ async function createHarness(
     id: OFFER_ID,
     tenantId: TENANT,
     userId: ADMIN,
-    subjectKind: options.subjectKind ?? 'admin',
-    credentialProfileId: 'admin',
+    subjectKind: options.subjectKind ?? 'end_user',
+    credentialProfileId: 'profile-1',
     credentialProfileVersion: 1,
     credentialProfileSnapshotHash: 'snapshot',
-    credentialConfigurationId: options.configurationId ?? 'AuthrimAdminCredential',
-    mappingVersionId: 'admin',
+    credentialConfigurationId: options.configurationId ?? AGE,
+    mappingVersionId: 'mapping-1',
     mappingSnapshotHash: 'mapping',
     claimManifestHash: 'manifest',
-    claims: options.subjectKind === 'end_user' ? { given_name: 'Alice' } : {},
+    claims: (options.subjectKind ?? 'end_user') === 'end_user' ? { age_over_18: true } : {},
     preAuthorizedCodeHash: 'code',
     createdAt: now,
     expiresAt: now + 300_000,
@@ -241,7 +245,7 @@ function contextFor(env: Env, body: unknown): Context<{ Bindings: Env }> {
 async function requestCredential(
   harness: Harness,
   nonce: string,
-  configurationId = 'AuthrimAdminCredential'
+  configurationId = AGE
 ): Promise<{ status: number; body: Record<string, unknown> }> {
   mocks.decodeNonce.mockReturnValue(nonce);
   const response = await credentialRoute(
@@ -253,13 +257,7 @@ async function requestCredential(
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
-const progress = (harness: Harness) =>
-  harness.store.getAdminOfferProgressRpc({
-    id: OFFER_ID,
-    tenantId: TENANT,
-    userId: ADMIN,
-    now: Date.now(),
-  });
+const AGE = 'AuthrimAgeVerification';
 
 describe('credential issuance state machine', () => {
   beforeEach(() => {
@@ -269,19 +267,25 @@ describe('credential issuance state machine', () => {
     mocks.sequence = 0;
     mocks.onSign = undefined;
     mocks.signFails = false;
-    mocks.featureConfig.mockReset().mockResolvedValue({ enabled: true });
-    mocks.validateToken.mockReset().mockResolvedValue({
-      valid: true,
-      userId: ADMIN,
-      tenantId: TENANT,
-      credentialConfigurationId: 'AuthrimAdminCredential',
-      jti: 'jti-1',
-      offerId: OFFER_ID,
-    });
+    mocks.featureConfig.mockReset().mockResolvedValue({ enabled: false });
+    mocks.validateToken.mockReset().mockResolvedValue(token(AGE));
     mocks.validateProof.mockReset().mockResolvedValue({ valid: true, holderPublicKey: HOLDER_KEY });
   });
 
-  it('issues an admin credential with only the fixed claims and activates the pending row', async () => {
+  function token(credentialConfigurationId: string) {
+    return {
+      valid: true,
+      userId: ADMIN,
+      tenantId: TENANT,
+      credentialConfigurationId,
+      jti: 'jti-1',
+      offerId: OFFER_ID,
+    };
+  }
+  const issuances = (harness: Harness) =>
+    harness.db.prepare('SELECT COUNT(*) AS n FROM credential_offer_issuances').get();
+
+  it('issues an end-user credential from the offer claims and activates the pending row', async () => {
     const harness = await createHarness();
     const result = await requestCredential(harness, await createNonce(harness, '01'));
 
@@ -289,28 +293,16 @@ describe('credential issuance state machine', () => {
     expect(result.body).toEqual({
       credentials: [{ credential: 'header.payload.signature~d1~d2~' }],
     });
-    expect(harness.eligibility).toHaveBeenCalledWith({ tenantId: TENANT, adminUserId: ADMIN });
     const [call] = mocks.sdjwtCalls;
-    expect(Object.keys(call.claims).sort()).toEqual(['email', 'name', 'sub', 'tenant_id']);
-    expect(call.claims).toMatchObject({
-      sub: ADMIN,
-      tenant_id: TENANT,
-      email: 'ada@example.com',
-      name: 'Ada',
-    });
-    expect(call.options.selectiveDisclosureClaims).toEqual(['email', 'name']);
+    expect(call.claims).toMatchObject({ age_over_18: true });
+    expect(call.options.selectiveDisclosureClaims).toEqual(['age_over_18', 'age_over_21']);
     // The status reference is the Token Status List claim, and the signed exp is recorded.
     const status = call.options.status as { status_list: { idx: number; uri: string } };
     expect(status.status_list.idx).toBe(7);
     expect(status.status_list.uri).toMatch(/\/vci\/status-lists\/status-list-1$/);
     expect(call.options.expiresAt).toBe(mocks.reservations[0].expiresAt);
-    // End-user custom claims are never resolved for an admin credential.
-    expect(mocks.featureConfig).not.toHaveBeenCalled();
     expect([...mocks.credentials.values()][0]?.history).toEqual(['pending', 'active']);
-    expect(progress(harness)).toMatchObject({
-      state: 'issued',
-      holderKeyThumbprint: await calculateJwkThumbprint(HOLDER_KEY),
-    });
+    expect(harness.eligibility).not.toHaveBeenCalled();
   });
 
   it('refuses a token whose offer shard is no longer configured (a jurisdiction change)', async () => {
@@ -324,34 +316,7 @@ describe('credential issuance state machine', () => {
     expect(result.status).toBe(401);
     expect(result.body).toEqual({ error: 'invalid_token' });
     expect(mocks.sdjwtCalls).toHaveLength(0);
-    expect(progress(harness)).toMatchObject({ state: 'token_issued' });
   });
-
-  it('omits email and name the eligibility result does not carry', async () => {
-    const harness = await createHarness({
-      eligibility: { eligible: true, email: 'a@example.com', name: null },
-    });
-    await requestCredential(harness, await createNonce(harness, '01'));
-    expect(Object.keys(mocks.sdjwtCalls[0].claims).sort()).toEqual(['email', 'sub', 'tenant_id']);
-  });
-
-  it.each([
-    ['an ineligible administrator', { eligible: false }, true],
-    ['a missing eligibility binding', undefined, false],
-  ])(
-    'issues nothing for %s and revokes the recorded row',
-    async (_label, eligibility, withBinding) => {
-      const harness = await createHarness({ eligibility, withBinding });
-      const result = await requestCredential(harness, await createNonce(harness, '01'));
-
-      expect(result.status).toBe(400);
-      expect(result.body.error).toBe('invalid_credential_request');
-      expect(result.body).not.toHaveProperty('credentials');
-      expect(mocks.sdjwtCalls).toHaveLength(0);
-      expect([...mocks.credentials.values()][0]?.history).toEqual(['pending', 'revoked']);
-      expect(progress(harness)?.state).toBe('failed');
-    }
-  );
 
   it('returns no credential when it was revoked between signing and activation', async () => {
     const harness = await createHarness();
@@ -364,7 +329,6 @@ describe('credential issuance state machine', () => {
     expect(result.status).toBe(400);
     expect(result.body).not.toHaveProperty('credentials');
     expect([...mocks.credentials.values()][0]?.status).toBe('revoked');
-    expect(progress(harness)?.state).toBe('failed');
   });
 
   it('fails the issuance and revokes the row when signing throws', async () => {
@@ -374,7 +338,6 @@ describe('credential issuance state machine', () => {
 
     expect(result.status).toBe(500);
     expect([...mocks.credentials.values()][0]?.history).toEqual(['pending', 'revoked']);
-    expect(progress(harness)?.state).toBe('failed');
     // The offer cannot be retried with a fresh nonce.
     const retry = await requestCredential(harness, await createNonce(harness, '02'));
     expect(retry.status).toBe(400);
@@ -406,79 +369,54 @@ describe('credential issuance state machine', () => {
   });
 
   it('does not let an end-user offer yield the admin configuration', async () => {
-    const harness = await createHarness({ subjectKind: 'end_user' });
-    const result = await requestCredential(harness, await createNonce(harness, '01'));
-
-    expect(result.status).toBe(400);
-    expect(result.body.error).toBe('invalid_credential_request');
-    expect(mocks.sdjwtCalls).toHaveLength(0);
-    expect(harness.eligibility).not.toHaveBeenCalled();
-    expect(
-      harness.db.prepare('SELECT COUNT(*) AS n FROM credential_offer_issuances').get()
-    ).toEqual({
-      n: 0,
-    });
-  });
-
-  it('does not let an admin offer yield an end-user configuration', async () => {
-    const harness = await createHarness({ configurationId: 'AuthrimIdentityCredential' });
-    mocks.validateToken.mockResolvedValue({
-      valid: true,
-      userId: ADMIN,
-      tenantId: TENANT,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
-      jti: 'jti-1',
-      offerId: OFFER_ID,
-    });
-    const result = await requestCredential(
-      harness,
-      await createNonce(harness, '01'),
-      'AuthrimIdentityCredential'
-    );
-
-    expect(result.status).toBe(400);
-    expect(result.body.error).toBe('invalid_credential_request');
-    expect(mocks.sdjwtCalls).toHaveLength(0);
-    expect(
-      harness.db.prepare('SELECT COUNT(*) AS n FROM credential_offer_issuances').get()
-    ).toEqual({
-      n: 0,
-    });
-  });
-
-  it('requires a holder key for the admin credential even when the tenant does not', async () => {
     const harness = await createHarness();
-    mocks.validateProof.mockResolvedValue({ valid: true });
-    const result = await requestCredential(harness, await createNonce(harness, '01'));
-
-    expect(result.status).toBe(400);
-    expect(result.body.error).toBe('invalid_proof');
-    expect(mocks.sdjwtCalls).toHaveLength(0);
-  });
-
-  it('still issues an end-user credential from the offer claims', async () => {
-    const harness = await createHarness({
-      subjectKind: 'end_user',
-      configurationId: 'AuthrimIdentityCredential',
-    });
-    mocks.featureConfig.mockResolvedValue({ enabled: false });
-    mocks.validateToken.mockResolvedValue({
-      valid: true,
-      userId: ADMIN,
-      tenantId: TENANT,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
-      jti: 'jti-1',
-      offerId: OFFER_ID,
-    });
     const result = await requestCredential(
       harness,
       await createNonce(harness, '01'),
-      'AuthrimIdentityCredential'
+      'AuthrimAdminCredential'
     );
 
-    expect(result.status).toBe(200);
-    expect(mocks.sdjwtCalls[0].claims).toMatchObject({ given_name: 'Alice' });
-    expect([...mocks.credentials.values()][0]?.history).toEqual(['pending', 'active']);
+    expect(result.status).toBe(400);
+    expect(result.body.error).toBe('invalid_credential_request');
+    expect(mocks.sdjwtCalls).toHaveLength(0);
     expect(harness.eligibility).not.toHaveBeenCalled();
+    expect(issuances(harness)).toEqual({ n: 0 });
+  });
+
+  // Identity and administrator credentials are HAIP-only: a token from an offer made before
+  // (identity offers, administrator offers) is refused before the issuance is claimed.
+  it.each([
+    ['identity', 'AuthrimIdentityCredential', 'end_user'],
+    ['administrator', 'AuthrimAdminCredential', 'admin'],
+  ] as const)(
+    'refuses an existing %s offer token on the pre-authorized path',
+    async (_label, configurationId, subjectKind) => {
+      const harness = await createHarness({ subjectKind, configurationId });
+      mocks.validateToken.mockResolvedValue(token(configurationId));
+      const result = await requestCredential(
+        harness,
+        await createNonce(harness, '01'),
+        configurationId
+      );
+
+      expect(result.status).toBe(401);
+      expect(result.body).toEqual({ error: 'invalid_token' });
+      expect(mocks.sdjwtCalls).toHaveLength(0);
+      expect(harness.eligibility).not.toHaveBeenCalled();
+      expect(issuances(harness)).toEqual({ n: 0 });
+    }
+  );
+
+  it('refuses every token while the tenant has pre-authorized issuance off', async () => {
+    const harness = await createHarness();
+    preAuthorizedGateState.value = 'disabled';
+    try {
+      const result = await requestCredential(harness, await createNonce(harness, '01'));
+      expect(result.status).toBe(401);
+      expect(mocks.sdjwtCalls).toHaveLength(0);
+      expect(issuances(harness)).toEqual({ n: 0 });
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
   });
 });

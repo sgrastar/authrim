@@ -5,8 +5,8 @@
  * (admin credential design D4/D5). The subject is always the caller.
  *
  * Endpoints:
- * - POST /api/admin/me/wallet-credentials/offers          - Create an offer (fresh authentication)
- * - GET  /api/admin/me/wallet-credentials/offers/:offerId - Offer progress for the console
+ * - POST /api/admin/me/wallet-credentials/haip-offer      - An issuer-initiated HAIP offer (fresh
+ *   authentication). The pre-authorized administrator offer was removed: HAIP is the only path.
  * - GET  /api/admin/me/wallet-credentials                 - The caller's own admin credentials
  * - POST /api/admin/me/wallet-credentials/:credentialId/revoke - Revoke one (fresh authentication,
  *   then an L2 step-up: admin_credential.revoke)
@@ -68,7 +68,6 @@ interface SessionRow {
 }
 
 const CREDENTIAL_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
-const OFFER_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/;
 
 export const myWalletCredentialsRouter = new Hono<{
   Bindings: Env;
@@ -98,17 +97,6 @@ async function activeKeyringFactorThumbprints(
   const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-wallet-credential');
   const active = await new AdminSecondFactorRepository(adapter).listActiveByUser(adminUserId);
   return new Set(active.flatMap((factor) => (factor.holder_jkt ? [factor.holder_jkt] : [])));
-}
-
-/** Query parameter of the offer link naming the holder keys Keyring should keep when it renews. */
-export const RENEW_HOLDER_JKT_PARAM = 'authrim_renew_holder_jkt';
-
-/** The offer link with the renewal hint appended (comma-separated thumbprints), if any. */
-export function withRenewalHint(credentialOffer: string, jkts: string[]): string {
-  const usable = jkts.filter((jkt) => /^[A-Za-z0-9_-]{43}$/.test(jkt));
-  if (usable.length === 0) return credentialOffer;
-  const separator = credentialOffer.includes('?') ? '&' : '?';
-  return `${credentialOffer}${separator}${RENEW_HOLDER_JKT_PARAM}=${usable.join(',')}`;
 }
 
 function refuse(c: WalletContext, error: string, status: 403 | 404 | 409 | 503) {
@@ -169,87 +157,6 @@ async function homeTenantData(c: WalletContext, next: Next) {
   c.set('tenantMetadataContext', metadata);
   return next();
 }
-
-myWalletCredentialsRouter.post(
-  '/offers',
-  async (c, next) => {
-    const profile = await getRateLimitProfileAsync(c.env, 'strict');
-    return rateLimitMiddleware({
-      ...profile,
-      endpoints: ['/api/admin/me/wallet-credentials/offers'],
-      endpointClass: 'mgmt_admin_wallet_credential_offer',
-    })(c as unknown as Context<{ Bindings: Env }>, next);
-  },
-  // Before the idempotency reservation, so a refusal is never replayed after re-authentication.
-  async (c, next) => {
-    const auth = c.get('adminAuth');
-    if (!auth || !isFreshAdminHuman(auth, Date.now())) {
-      return refuse(c, 'wallet_credential_fresh_auth_required', 403);
-    }
-    return next();
-  },
-  // Only the identifiers are replayed; the offer URI and the transaction code never are.
-  homeTenantData,
-  requiredIdempotencyMiddleware({
-    ttlSeconds: 900,
-    failClosedOnStorageError: true,
-    reserveBeforeExecution: true,
-    redactFields: ['credentialOffer', 'transactionCode'],
-  }) as never,
-  async (c) => {
-    const home = await resolveHome(c);
-    if (home instanceof Response) return home;
-
-    const adapter = requireDedicatedAdminDatabaseAdapter(c.env, 'admin-wallet-credential');
-    const eligibility = await evaluateAdminCredentialEligibility(adapter, {
-      tenantId: home.tenantId,
-      adminUserId: home.adminUserId,
-      now: Date.now(),
-    });
-    if (!eligibility.eligible) {
-      return refuse(c, 'wallet_credential_not_eligible', 403);
-    }
-    if (!c.env.VC_ISSUER) {
-      return refuse(c, 'wallet_credential_unavailable', 503);
-    }
-    const canonicalIssuer = new URL(await getCanonicalTenantBaseUrlAsync(c.env, home.tenantId));
-    if (canonicalIssuer.protocol !== 'https:') {
-      return refuse(c, 'wallet_credential_unavailable', 503);
-    }
-
-    const offer = await c.env.VC_ISSUER.createAdminCredentialOffer({
-      tenantId: home.tenantId,
-      adminUserId: home.adminUserId,
-      credentialIssuer: canonicalIssuer.origin,
-    });
-
-    // The offer id only: neither the offer URI nor the transaction code is ever logged.
-    await writeAdminAuditLog(c, {
-      action: 'admin_wallet_credential.offer_created',
-      resourceType: 'admin_wallet_credential_offer',
-      resourceId: offer.offerId,
-      result: 'success',
-      metadata: { offer_id: offer.offerId },
-    });
-
-    // Keyring renews with the holder key that is already a second factor, so the factor carries
-    // over to the new credential. The thumbprints are public-key digests: the wallet only uses a
-    // key it already holds for a credential of this issuer, and other wallets ignore the parameter.
-    const renewJkts = [...(await activeKeyringFactorThumbprints(c, home.adminUserId))];
-    const credentialOffer = withRenewalHint(offer.credentialOffer, renewJkts);
-
-    c.header('Cache-Control', 'no-store');
-    return c.json(
-      {
-        offerId: offer.offerId,
-        credentialOffer,
-        transactionCode: offer.transactionCode,
-        expiresAt: offer.expiresAt,
-      },
-      201
-    );
-  }
-);
 
 /**
  * An issuer-initiated offer for a HAIP wallet: the authorization code grant at this tenant's OP,
@@ -318,28 +225,6 @@ myWalletCredentialsRouter.post(
     return c.json({ credentialOffer: uri, credentialOfferObject: offer }, 201);
   }
 );
-
-myWalletCredentialsRouter.get('/offers/:offerId', async (c) => {
-  const home = await resolveHome(c);
-  if (home instanceof Response) return home;
-  const offerId = c.req.param('offerId');
-  if (!OFFER_ID_PATTERN.test(offerId)) {
-    return refuse(c, 'not_found', 404);
-  }
-  if (!c.env.VC_ISSUER) {
-    return refuse(c, 'wallet_credential_unavailable', 503);
-  }
-  const status = await c.env.VC_ISSUER.getAdminCredentialOfferStatus({
-    tenantId: home.tenantId,
-    adminUserId: home.adminUserId,
-    offerId,
-  });
-  if (!status) {
-    return refuse(c, 'not_found', 404);
-  }
-  c.header('Cache-Control', 'no-store');
-  return c.json(status);
-});
 
 /**
  * The record of wallets the home tenant refused (a diagnostic for its allowlist). The route gate

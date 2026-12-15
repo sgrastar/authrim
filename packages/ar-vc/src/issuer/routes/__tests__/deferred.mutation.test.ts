@@ -46,16 +46,21 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       findDeferredByIdAndUser = h.findDeferred;
       parseClaims = h.parseClaims;
       parseHolderBinding = h.parseHolder;
-      updateStatus = h.updateStatus;
+      updateStatusIfCurrent = h.updateStatus;
     },
   };
 });
 
 import { deferredCredentialRoute } from '../deferred';
 import { vciNonceRoute } from '../nonce';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 const NOW_MS = 1_800_000_000_000;
-const IDENTITY_VCT = 'https://authrim.com/credentials/identity/v1';
+const AGE_VCT = 'https://authrim.com/credentials/age-verification/v1';
 const ADMIN_VCT = 'https://authrim.com/credentials/admin/v1';
 let env: Env;
 let sign: ReturnType<typeof vi.fn>;
@@ -65,7 +70,7 @@ let idFromName: ReturnType<typeof vi.fn<(name: string) => string>>;
 const deferred = (overrides: Record<string, unknown> = {}) => ({
   tenant_id: 'tenant-1',
   claims: '{"given_name":"A"}',
-  credential_type: IDENTITY_VCT,
+  credential_type: AGE_VCT,
   ...overrides,
 });
 
@@ -74,11 +79,16 @@ beforeEach(() => {
   vi.setSystemTime(NOW_MS);
   vi.resetAllMocks();
   h.logger.module.mockReturnValue(h.logger);
-  h.validateToken.mockResolvedValue({ valid: true, userId: 'user-1', tenantId: 'tenant-1' });
+  h.validateToken.mockResolvedValue({
+    valid: true,
+    userId: 'user-1',
+    tenantId: 'tenant-1',
+    credentialConfigurationId: 'AuthrimAgeVerification',
+  });
   h.findDeferred.mockResolvedValue(deferred());
   h.parseClaims.mockReturnValue({ given_name: 'A' });
   h.parseHolder.mockReturnValue({ kty: 'EC', crv: 'P-256', x: 'x', y: 'y' });
-  h.updateStatus.mockResolvedValue(undefined);
+  h.updateStatus.mockResolvedValue(true);
   h.ensureCertificate.mockResolvedValue('current');
   h.createSdjwt.mockImplementation(async (_claims, issuer, signer) => ({
     combined: `${await signer({ iss: issuer, exp: 1000 })}~d~`,
@@ -211,13 +221,13 @@ describe('deferredCredentialRoute: issuance', () => {
       'https://issuer.example.com',
       expect.any(Function),
       {
-        vct: IDENTITY_VCT,
-        selectiveDisclosureClaims: ['given_name', 'family_name', 'email', 'birthdate'],
+        vct: AGE_VCT,
+        selectiveDisclosureClaims: ['age_over_18', 'age_over_21'],
         holderBinding: { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' },
         expiresAt: NOW_MS / 1000 + 365 * 86400,
       }
     );
-    expect(h.updateStatus).toHaveBeenCalledWith('tenant-1', 'tx-1', 'active');
+    expect(h.updateStatus).toHaveBeenCalledWith('tenant-1', 'tx-1', 'deferred', 'active');
   });
 
   it('signs with the key manager of the credential row and prepares its certificate', async () => {
@@ -328,5 +338,59 @@ describe('vciNonceRoute', () => {
     );
     expect(response.status).toBe(500);
     expect(await response.text()).toBe('vci_nonce_create_failed');
+  });
+});
+
+describe('deferredCredentialRoute: configuration and gate', () => {
+  const IDENTITY_VCT = 'https://authrim.com/credentials/identity/v1';
+  const refused = { status: 400, body: { error: 'invalid_transaction_id' } };
+
+  it('looks a row that records its configuration up by that id, and requires the token to match', async () => {
+    h.findDeferred.mockResolvedValue(
+      deferred({ credential_configuration_id: 'AuthrimAgeVerification' })
+    );
+    expect((await call()).status).toBe(200);
+    h.validateToken.mockResolvedValue({
+      valid: true,
+      userId: 'user-1',
+      tenantId: 'tenant-1',
+      credentialConfigurationId: 'AuthrimIdentityCredential',
+    });
+    expect(await call()).toMatchObject(refused);
+  });
+
+  it('never maps an identity or administrator row, legacy or recorded', async () => {
+    for (const row of [
+      deferred({ credential_type: IDENTITY_VCT }),
+      deferred({ credential_type: ADMIN_VCT }),
+      deferred({ credential_configuration_id: 'AuthrimIdentityCredential' }),
+      deferred({ credential_configuration_id: 'AuthrimAdminCredential' }),
+    ]) {
+      h.findDeferred.mockResolvedValue(row);
+      expect(await call()).toMatchObject(refused);
+    }
+    expect(h.createSdjwt).not.toHaveBeenCalled();
+  });
+
+  it('refuses before "not ready" while the tenant has the flow off, and answers 503 when unreadable', async () => {
+    h.findDeferred.mockResolvedValue(deferred({ claims: 'pending' }));
+    h.parseClaims.mockReturnValue({});
+    try {
+      preAuthorizedGateState.value = 'disabled';
+      expect(await call()).toMatchObject({ status: 401, body: { error: 'invalid_token' } });
+      preAuthorizedGateState.value = 'unavailable';
+      expect(await call()).toMatchObject({
+        status: 503,
+        body: { error: 'temporarily_unavailable' },
+      });
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+    expect(h.updateStatus).not.toHaveBeenCalled();
+  });
+
+  it('hands out nothing when the row stopped being deferred meanwhile', async () => {
+    h.updateStatus.mockResolvedValue(false);
+    expect(await call()).toMatchObject(refused);
   });
 });

@@ -20,6 +20,10 @@ import {
   resolveRuntimeIdentityMappingBinding,
   executeServerFlow,
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
+  HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
+  ensureDatabaseAdapter,
+  loadPreAuthorizedIssuanceEnabled,
+  resolveTenantMetadataContext,
 } from '@authrim/ar-lib-core';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
 import { getCanonicalTenantBaseUrlAsync } from './request-issuer';
@@ -91,6 +95,15 @@ function adminDb(c: AdminContext): DatabaseAdapter {
 
 function coreDb(c: AdminContext, tenantId: string): DatabaseAdapter {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
+}
+
+/** The tenant's pre-authorized (`/vci`) issuance switch, read where the issuer reads it. */
+async function preAuthorizedIssuanceEnabled(c: AdminContext, tenantId: string): Promise<boolean> {
+  const metadata = await resolveTenantMetadataContext(c.env, tenantId);
+  return loadPreAuthorizedIssuanceEnabled(
+    ensureDatabaseAdapter(metadata.coreDb, 'credential-issuance-settings'),
+    tenantId
+  );
 }
 
 function actorId(c: AdminContext): string | null {
@@ -301,6 +314,8 @@ export async function adminCredentialProfileVersionCreateHandler(c: AdminContext
     );
     if (configurationId === ADMIN_CREDENTIAL_CONFIGURATION_ID)
       return invalid(c, 'This credential configuration is issued only to administrators', 400);
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(configurationId))
+      return invalid(c, 'This credential configuration is issued over HAIP only', 400);
     const issuanceFlowId = requireKey(body.issuance_flow_id, 'issuance_flow_id');
     const issuanceMappingSetId = requireKey(
       body.issuance_mapping_set_id,
@@ -443,7 +458,7 @@ export async function adminCredentialProfilePublishHandler(c: AdminContext) {
     if (
       !configuration ||
       configuration.is_active !== 1 ||
-      version.credential_configuration_id === ADMIN_CREDENTIAL_CONFIGURATION_ID
+      HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(version.credential_configuration_id)
     )
       throw new Error('credential_configuration_not_active');
     const issuanceFlowVersionId = await requirePublishedFlow(
@@ -667,6 +682,12 @@ export async function adminCredentialOfferCreateHandler(c: AdminContext) {
       !version.issuance_mapping_snapshot_hash
     )
       throw new Error('published_profile_corrupt');
+    // Refused before any claim is read: a HAIP-only configuration (identity, administrator) has
+    // no pre-authorized offer, and the tenant may have the pre-authorized flow off.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(version.credential_configuration_id))
+      return invalid(c, 'This credential configuration is issued over HAIP only', 409);
+    if (!(await preAuthorizedIssuanceEnabled(c, profile.tenant_id)))
+      return invalid(c, 'Pre-authorized credential issuance is disabled for this tenant', 409);
     const body = await c.req.json<{ user_id?: string }>();
     const userId = requireKey(body.user_id, 'user_id');
     const tenantId = profile.tenant_id;

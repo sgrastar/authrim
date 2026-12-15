@@ -86,10 +86,14 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 import { ShardConfigUnavailableError } from '../../../utils/configured-shard';
 import { credentialRoute } from '../credential';
 
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
+
 const NOW_MS = 1_800_000_000_000;
 const NOW = NOW_MS / 1000;
 const ISSUER = 'https://issuer.example.com';
-const IDENTITY = 'AuthrimIdentityCredential';
+const IDENTITY = 'AuthrimAgeVerification';
 const HOLDER = { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' };
 
 interface Stub {
@@ -111,7 +115,7 @@ const bodyOf = async (call: unknown[]) => (await (call[0] as Request).clone().js
 const offerBody = (overrides: Record<string, unknown> = {}) => ({
   userId: 'user-1',
   credentialConfigurationId: IDENTITY,
-  claims: { given_name: 'Alice' },
+  claims: { age_over_18: true },
   subjectKind: 'end_user',
   status: 'consumed',
   expiresAt: NOW_MS + 1000,
@@ -267,7 +271,7 @@ describe('credentialRoute: success', () => {
       {
         tenantId: 'tenant-1',
         userId: 'user-1',
-        credentialType: 'https://authrim.com/credentials/identity/v1',
+        credentialType: 'https://authrim.com/credentials/age-verification/v1',
         format: 'dc+sd-jwt',
         holderBinding: HOLDER,
         expiresAt: NOW + 365 * 86400,
@@ -281,11 +285,11 @@ describe('credentialRoute: success', () => {
   it('hands the claims, status reference and options to the SD-JWT builder', async () => {
     await post();
     const [claims, issuer, , options] = h.createSdjwt.mock.calls[0];
-    expect(claims).toEqual({ given_name: 'Alice' });
+    expect(claims).toEqual({ age_over_18: true });
     expect(issuer).toBe(ISSUER);
     expect(options).toEqual({
-      vct: 'https://authrim.com/credentials/identity/v1',
-      selectiveDisclosureClaims: ['given_name', 'family_name', 'email', 'birthdate'],
+      vct: 'https://authrim.com/credentials/age-verification/v1',
+      selectiveDisclosureClaims: ['age_over_18', 'age_over_21'],
       holderBinding: HOLDER,
       expiresAt: NOW + 365 * 86400,
       status: { status_list: { idx: 7, uri: `${ISSUER}/vci/status-lists/list-1` } },
@@ -389,7 +393,7 @@ describe('credentialRoute: the grant behind the issuance', () => {
       { expiresAt: NOW_MS },
       { expiresAt: NOW_MS - 1 },
       { userId: 'other' },
-      { credentialConfigurationId: 'AuthrimAgeVerification' },
+      { credentialConfigurationId: 'AuthrimIdentityCredential' },
     ];
     for (const overrides of cases) {
       h.logger.error.mockClear();
@@ -571,16 +575,14 @@ describe('credentialRoute: custom claims', () => {
     });
     expect(h.resolveClaims).toHaveBeenCalledWith('tenant-1', 'user-1', [], 'vc');
     expect(h.createSdjwt.mock.calls[0][0]).toEqual({
-      given_name: 'Alice',
+      age_over_18: true,
       nickname: 'Al',
       secret: 'x',
     });
     expect(h.schemaLoaderArgs).not.toHaveBeenCalled();
     expect(h.createSdjwt.mock.calls[0][3].selectiveDisclosureClaims).toEqual([
-      'given_name',
-      'family_name',
-      'email',
-      'birthdate',
+      'age_over_18',
+      'age_over_21',
     ]);
   });
 
@@ -614,18 +616,17 @@ describe('credentialRoute: custom claims', () => {
     expect(h.loadSchemas).toHaveBeenCalledWith('tenant-1');
     expect(h.resolveName).toHaveBeenCalledTimes(3);
     expect(h.createSdjwt.mock.calls[0][3].selectiveDisclosureClaims).toEqual([
-      'given_name',
-      'family_name',
-      'email',
-      'birthdate',
+      'age_over_18',
+      'age_over_21',
       'phone',
+      'email',
     ]);
   });
 
   it('keeps issuing with the offer claims when the resolution fails', async () => {
     h.resolveClaims.mockRejectedValue(new Error('schema db down'));
     expect((await post()).status).toBe(200);
-    expect(h.createSdjwt.mock.calls[0][0]).toEqual({ given_name: 'Alice' });
+    expect(h.createSdjwt.mock.calls[0][0]).toEqual({ age_over_18: true });
     expect(loggedErrors()).toContain('schema db down');
   });
 

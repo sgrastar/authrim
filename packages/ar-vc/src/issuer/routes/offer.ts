@@ -17,6 +17,7 @@ import {
   parsePreAuthorizedCode,
 } from '../../utils/credential-offer-sharding';
 import { getLogger, getTenantIdFromContext } from '@authrim/ar-lib-core';
+import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 
 interface CredentialOffer {
@@ -84,6 +85,16 @@ export async function credentialOfferRoute(c: Context<{ Bindings: Env }>): Promi
 
     // Expired or already used offers are indistinguishable from unknown ones
     if (Date.now() >= offer.expiresAt || offer.status !== 'pending') {
+      return offerNotFound(c);
+    }
+    // Pre-authorized issuance off for the tenant, or a HAIP-only configuration: the offer is
+    // gone as far as a wallet can tell.
+    const gate = await readPreAuthorizedGateFor(c.env, tenantId, offer.credentialConfigurationId);
+    if (gate === 'unavailable') {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'temporarily_unavailable' }, 503);
+    }
+    if (gate === 'disabled') {
       return offerNotFound(c);
     }
 

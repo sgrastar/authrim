@@ -450,6 +450,7 @@ export * from './vc/wallet-allowlist';
 export * from './vc/wallet-refusal-log';
 export * from './vc/key-attestation';
 export * from './vc/haip-offer';
+export * from './vc/credential-issuance-settings';
 export * from './vc/status-list';
 export * from './vc/status-list-manager';
 export * from './vc/status-list-codec';

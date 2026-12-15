@@ -6,8 +6,6 @@ const mocks = vi.hoisted(() => ({
   queryOne: vi.fn(),
   evaluate: vi.fn(),
   writeAdminAuditLog: vi.fn(),
-  createOffer: vi.fn(),
-  getStatus: vi.fn(),
   issuer: vi.fn(),
   getAuth: vi.fn(),
   coreQuery: vi.fn(),
@@ -68,14 +66,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { myWalletCredentialsRouter } from '../routes/admin-management/my-wallet-credentials';
 
-const OFFER = {
-  offerId: 'offer-1',
-  credentialOfferUri: 'https://idp.example.test/vci/offers/ref',
-  credentialOffer: 'openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fx',
-  expiresAt: 1_900_000_000_000,
-  transactionCode: '123456',
-};
-
 function freshAuth(overrides: Record<string, unknown> = {}) {
   return {
     userId: 'admin-1',
@@ -93,10 +83,7 @@ function createApp(env: Partial<Env> = {}) {
   app.route('/api/admin/me/wallet-credentials', myWalletCredentialsRouter);
   const fullEnv = {
     DB_ADMIN: {},
-    VC_ISSUER: {
-      createAdminCredentialOffer: mocks.createOffer,
-      getAdminCredentialOfferStatus: mocks.getStatus,
-    },
+    VC_ISSUER: {},
     ...env,
   } as unknown as Env;
   return {
@@ -124,8 +111,6 @@ describe('my wallet credential offers', () => {
     );
     mocks.evaluate.mockResolvedValue({ eligible: true, email: 'a@example.com', name: 'A' });
     mocks.issuer.mockResolvedValue('https://idp.example.test/some/path');
-    mocks.createOffer.mockResolvedValue(OFFER);
-    mocks.getStatus.mockResolvedValue({ offerId: 'offer-1', state: 'pending', expiresAt: 5 });
   });
 
   describe('refused wallets (/refusals)', () => {
@@ -213,7 +198,6 @@ describe('my wallet credential offers', () => {
           authorization_code: { authorization_server: 'https://idp.example.test' },
         },
       });
-      expect(mocks.createOffer).not.toHaveBeenCalled();
       const audit = JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0][1]);
       expect(audit).toContain('admin_wallet_credential.haip_offer_created');
       expect(audit).not.toContain('haip-vci');
@@ -235,42 +219,23 @@ describe('my wallet credential offers', () => {
     });
   });
 
-  describe('POST /offers', () => {
-    it('creates an offer for the caller with no-store and an audit without secrets', async () => {
-      const response = await createApp().post();
-
-      expect(response.status).toBe(201);
-      expect(response.headers.get('Cache-Control')).toBe('no-store');
-      expect(await response.json()).toEqual({
-        offerId: 'offer-1',
-        credentialOffer: OFFER.credentialOffer,
-        transactionCode: '123456',
-        expiresAt: OFFER.expiresAt,
+  describe('POST /haip-offer: who may ask', () => {
+    beforeEach(() => {
+      mocks.allowlist.mockResolvedValue({
+        version: 1,
+        updatedAt: 1,
+        revision: 1,
+        entries: [
+          {
+            clientId: 'keyring-wallet',
+            label: 'Keyring',
+            enabled: true,
+            attestationRoots: [],
+            keyAttestationRoots: [{ certificate: 'x', sha256: 'a'.repeat(64) }],
+            redirectUris: ['https://wallet.example.com/cb'],
+          },
+        ],
       });
-      expect(mocks.createOffer).toHaveBeenCalledWith({
-        tenantId: 'tenant-1',
-        adminUserId: 'admin-1',
-        credentialIssuer: 'https://idp.example.test',
-      });
-      expect(mocks.writeAdminAuditLog).toHaveBeenCalledTimes(1);
-      const audit = JSON.stringify(mocks.writeAdminAuditLog.mock.calls[0][1]);
-      expect(audit).toContain('admin_wallet_credential.offer_created');
-      expect(audit).toContain('offer-1');
-      expect(audit).not.toContain('123456');
-      expect(audit).not.toContain('credential_offer_uri');
-    });
-
-    it('names the active Keyring factors in the offer link so Keyring renews with that key', async () => {
-      const JKT = 'NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs';
-      mocks.listActive.mockResolvedValueOnce([
-        { id: 'kf-1', kind: 'keyring_holder_key', holder_jkt: JKT },
-        { id: 'sf-1', kind: 'webauthn_credential', holder_jkt: null },
-      ]);
-      const response = await createApp().post();
-      const body = await response.json<{ credentialOffer: string }>();
-      expect(body.credentialOffer).toBe(`${OFFER.credentialOffer}&authrim_renew_holder_jkt=${JKT}`);
-      // The hint is not logged either.
-      expect(JSON.stringify(mocks.writeAdminAuditLog.mock.calls)).not.toContain(JKT);
     });
 
     it.each([
@@ -280,12 +245,12 @@ describe('my wallet credential offers', () => {
       ['a bearer principal', { authMethod: 'bearer' }],
     ])('requires fresh authentication when %s', async (_name, overrides) => {
       mocks.getAuth.mockReturnValue(freshAuth(overrides));
-      const response = await createApp().post();
+      const response = await createApp().haip();
 
       expect(response.status).toBe(403);
       expect(response.headers.get('Cache-Control')).toBe('no-store');
       expect(await response.json()).toEqual({ error: 'wallet_credential_fresh_auth_required' });
-      expect(mocks.createOffer).not.toHaveBeenCalled();
+      expect(mocks.writeAdminAuditLog).not.toHaveBeenCalled();
     });
 
     it('refuses a session switched to another tenant', async () => {
@@ -294,11 +259,10 @@ describe('my wallet credential offers', () => {
           ? { tenant_id: 'tenant-1', derived_target_tenant_id: 'tenant-2' }
           : { tenant_id: 'tenant-1' }
       );
-      const response = await createApp().post();
+      const response = await createApp().haip();
 
       expect(response.status).toBe(403);
       expect(await response.json()).toEqual({ error: 'wallet_credential_home_session_required' });
-      expect(mocks.createOffer).not.toHaveBeenCalled();
     });
 
     it.each([
@@ -310,92 +274,25 @@ describe('my wallet credential offers', () => {
           ? { tenant_id: sessionTenant, derived_target_tenant_id: null }
           : { tenant_id: homeTenant }
       );
-      const response = await createApp().post();
-
-      expect(response.status).toBe(403);
-      expect(mocks.createOffer).not.toHaveBeenCalled();
+      expect((await createApp().haip()).status).toBe(403);
     });
 
     it('refuses an expired or missing session row', async () => {
       mocks.queryOne.mockResolvedValue(null);
-      const response = await createApp().post();
-
-      expect(response.status).toBe(403);
-      expect(mocks.createOffer).not.toHaveBeenCalled();
-    });
-
-    it('refuses an ineligible admin', async () => {
-      mocks.evaluate.mockResolvedValue({ eligible: false });
-      const response = await createApp().post();
-
-      expect(response.status).toBe(403);
-      expect(await response.json()).toEqual({ error: 'wallet_credential_not_eligible' });
-      expect(mocks.createOffer).not.toHaveBeenCalled();
-    });
-
-    it('answers 503 without the credential issuer binding', async () => {
-      const response = await createApp({ VC_ISSUER: undefined }).post();
-
-      expect(response.status).toBe(503);
+      expect((await createApp().haip()).status).toBe(403);
     });
 
     it('answers 503 for a non-https issuer', async () => {
       mocks.issuer.mockResolvedValue('http://idp.example.test');
-      const response = await createApp().post();
-
-      expect(response.status).toBe(503);
-      expect(mocks.createOffer).not.toHaveBeenCalled();
+      expect((await createApp().haip()).status).toBe(503);
     });
   });
 
-  describe('GET /offers/:offerId', () => {
-    it('returns the progress of the caller offer without requiring fresh authentication', async () => {
-      mocks.getAuth.mockReturnValue(freshAuth({ mfaVerified: false, authenticationTimeMs: 1 }));
-      const response = await createApp().get();
-
-      expect(response.status).toBe(200);
-      expect(response.headers.get('Cache-Control')).toBe('no-store');
-      expect(await response.json()).toEqual({ offerId: 'offer-1', state: 'pending', expiresAt: 5 });
-      expect(mocks.getStatus).toHaveBeenCalledWith({
-        tenantId: 'tenant-1',
-        adminUserId: 'admin-1',
-        offerId: 'offer-1',
-      });
-    });
-
-    it('answers 404 for an offer of another admin', async () => {
-      mocks.getStatus.mockResolvedValue(null);
-      const response = await createApp().get('offer-of-someone-else');
-
-      expect(response.status).toBe(404);
-      expect(response.headers.get('Cache-Control')).toBe('no-store');
-    });
-
-    it('answers 404 for a malformed offer id without calling ar-vc', async () => {
-      const response = await createApp().get('bad%20id');
-
-      expect(response.status).toBe(404);
-      expect(mocks.getStatus).not.toHaveBeenCalled();
-    });
-
-    it('refuses a derived session', async () => {
-      mocks.queryOne.mockImplementation(async (sql: string) =>
-        sql.includes('FROM admin_sessions')
-          ? { tenant_id: 'tenant-1', derived_target_tenant_id: 'tenant-2' }
-          : { tenant_id: 'tenant-1' }
-      );
-      const response = await createApp().get();
-
-      expect(response.status).toBe(403);
-      expect(mocks.getStatus).not.toHaveBeenCalled();
-    });
-
-    it('refuses a non-session principal', async () => {
-      mocks.getAuth.mockReturnValue(freshAuth({ authMethod: 'bearer' }));
-      const response = await createApp().get();
-
-      expect(response.status).toBe(403);
-      expect(await response.json()).toEqual({ error: 'wallet_credential_session_required' });
+  describe('the removed pre-authorized administrator offer', () => {
+    it('has no route any more: HAIP is the only issuance path', async () => {
+      const app = createApp();
+      expect((await app.post()).status).toBe(404);
+      expect((await app.get()).status).toBe(404);
     });
   });
 

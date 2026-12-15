@@ -381,6 +381,23 @@ describe('Status List Routes', () => {
       expect(await response.json()).toEqual({ error: 'temporarily_unavailable' });
     });
 
+    it('keeps x5c for a list that has held a HAIP credential, also without a HAIP wallet now', async () => {
+      const signRpc = (env: Env) =>
+        (
+          env.KEY_MANAGER as unknown as {
+            get: () => { signStatusListCredentialRpc: ReturnType<typeof vi.fn> };
+          }
+        ).get().signStatusListCredentialRpc;
+      for (const flag of [1, '1']) {
+        const env = createMockEnv({ ...mockTslListData, haip_signing_required: flag } as never);
+        expect((await request(env)).status).toBe(200);
+        expect(signRpc(env).mock.calls[0][1]).toEqual({ requireX5c: true });
+      }
+      const unmarked = createMockEnv({ ...mockTslListData, haip_signing_required: 0 } as never);
+      expect((await request(unmarked)).status).toBe(200);
+      expect(signRpc(unmarked).mock.calls[0]).toHaveLength(1);
+    });
+
     it('serves HAIP wallets when ANY enabled entry has key attestation roots, and an enabled flag is needed', async () => {
       const { privateKey, publicKey } = await generateKeyPair('ES256', { extractable: true });
       const jwk = await exportJWK(publicKey);

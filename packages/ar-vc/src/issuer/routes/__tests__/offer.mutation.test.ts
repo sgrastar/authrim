@@ -31,6 +31,11 @@ vi.mock('../../../request-identifiers', () => ({
 
 import { ShardConfigUnavailableError } from '../../../utils/configured-shard';
 import { credentialOfferRoute } from '../offer';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 const NOW_MS = 1_800_000_000_000;
 const GRANT = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
@@ -38,7 +43,7 @@ let stub: { fetch: ReturnType<typeof vi.fn<(request: Request) => Promise<unknown
 
 const offer = (overrides: Record<string, unknown> = {}) => ({
   id: 'offer-1',
-  credentialConfigurationId: 'AuthrimIdentityCredential',
+  credentialConfigurationId: 'AuthrimAgeVerification',
   txCodeRequired: false,
   status: 'pending',
   expiresAt: NOW_MS + 1000,
@@ -88,7 +93,7 @@ describe('credentialOfferRoute', () => {
     expect(result.status).toBe(200);
     expect(result.body).toEqual({
       credential_issuer: 'https://issuer.example.com',
-      credential_configuration_ids: ['AuthrimIdentityCredential'],
+      credential_configuration_ids: ['AuthrimAgeVerification'],
       grants: { [GRANT]: { 'pre-authorized_code': 'code-1' } },
     });
     expect(result.headers.get('Cache-Control')).toBe('no-store');
@@ -210,4 +215,44 @@ describe('credentialOfferRoute', () => {
       expect.objectContaining({ message: 'boom' })
     );
   });
+});
+
+describe('credentialOfferRoute: pre-authorized issuance gate', () => {
+  it('hides the offer while the tenant has pre-authorized issuance off', async () => {
+    preAuthorizedGateState.value = 'disabled';
+    try {
+      expect(await get('code-1')).toMatchObject(notFound);
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it('answers 503 when the setting cannot be read', async () => {
+    preAuthorizedGateState.value = 'unavailable';
+    try {
+      expect(await get('code-1')).toMatchObject({
+        status: 503,
+        body: { error: 'temporarily_unavailable' },
+      });
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
+    'hides an existing offer of the HAIP-only configuration %s, and records no fetch',
+    async (credentialConfigurationId) => {
+      stub.fetch.mockImplementation(async (request: Request) =>
+        new URL(request.url).pathname === '/get'
+          ? answer(offer({ credentialConfigurationId }))
+          : answer({ marked: true })
+      );
+      expect(await get('code-1')).toMatchObject(notFound);
+      expect(
+        stub.fetch.mock.calls.filter(
+          (call) => new URL((call[0] as Request).url).pathname === '/offer/fetched'
+        )
+      ).toHaveLength(0);
+    }
+  );
 });

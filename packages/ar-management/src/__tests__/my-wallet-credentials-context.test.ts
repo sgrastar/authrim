@@ -14,7 +14,6 @@ const state = vi.hoisted(() => ({
   auth: {} as AdminAuthContext,
   core: null as DatabaseAdapter | null,
   resolveMetadata: vi.fn(),
-  createOffer: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -69,12 +68,6 @@ function fixture(derived = false) {
     if (tenantId !== TENANT) throw new Error('Wrong home tenant');
     return { tenantId, coreDb: state.core };
   });
-  state.createOffer.mockResolvedValue({
-    offerId: 'offer-1',
-    credentialOffer: 'openid-credential-offer://test',
-    transactionCode: '123456',
-    expiresAt: Date.now() + 60_000,
-  });
   const app = new Hono<{ Bindings: Env }>();
   // Own-admin requests deliberately have no tenant metadata context from the global middleware.
   app.use('*', async (c, next) => {
@@ -84,7 +77,6 @@ function fixture(derived = false) {
   app.route('/api/admin/me/wallet-credentials', myWalletCredentialsRouter);
   const env = {
     DB_ADMIN: sqliteAdapter(admin),
-    VC_ISSUER: { createAdminCredentialOffer: state.createOffer },
   } as unknown as Env;
   const call = (method: string, suffix = '', key = 'wallet-offer-key') =>
     app.request(
@@ -107,25 +99,11 @@ describe('wallet credentials on platform routes with real SQL and idempotency', 
     expect(state.resolveMetadata).toHaveBeenCalledWith(expect.anything(), TENANT);
   });
 
-  it('resolves the verified home before reserving and replaying an offer', async () => {
-    const f = fixture();
-    const first = await f.call('POST', '/offers');
-    expect(first.status).toBe(201);
-    const second = await f.call('POST', '/offers');
-    expect(second.status).toBe(201);
-    expect(state.createOffer).toHaveBeenCalledOnce();
-    expect(state.createOffer).toHaveBeenCalledWith(expect.objectContaining({ tenantId: TENANT }));
-    expect(f.core.prepare('SELECT tenant_id FROM idempotency_records').all()).toEqual([
-      { tenant_id: TENANT },
-    ]);
-  });
-
-  it('rejects a derived session before resolving storage or issuing an offer', async () => {
+  it('rejects a derived session before resolving storage or reserving a revocation', async () => {
     const f = fixture(true);
-    const response = await f.call('POST', '/offers');
+    const response = await f.call('POST', '/cred-1/revoke');
     expect(response.status).toBe(403);
     expect(state.resolveMetadata).not.toHaveBeenCalled();
-    expect(state.createOffer).not.toHaveBeenCalled();
     expect(f.core.prepare('SELECT COUNT(*) AS n FROM idempotency_records').get()).toEqual({ n: 0 });
   });
 });
