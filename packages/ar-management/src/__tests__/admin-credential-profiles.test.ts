@@ -393,6 +393,24 @@ describe('credential offers from a profile: pre-authorized gate', () => {
     expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
       409
     );
+    // A published version without its issuance flow version is not usable either.
+    mocks.adminDb = {
+      queryOne: vi.fn(async (sql: string) =>
+        sql.includes('FROM mapping_profiles WHERE')
+          ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
+          : {
+              ...version,
+              lifecycle_state: 'published',
+              snapshot_hash: 'profile-snapshot',
+              issuance_flow_version_id: null,
+              issuance_mapping_version_id: 'mapping-version-issue',
+              issuance_mapping_snapshot_hash: 'mapping-snapshot-issue',
+            }
+      ),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
     expect(next).not.toHaveBeenCalled();
   });
 });

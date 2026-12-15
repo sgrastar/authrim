@@ -1,0 +1,67 @@
+/**
+ * Narrow compatibility for backups taken before core migration 010 (end-user credential issuance).
+ *
+ * Everything else stays an exact match against the installed schema and dataset registry. Only the
+ * columns and the dataset listed here may be absent from an older backup, and each gets a fixed
+ * legacy value. This mirrors COLUMNS_ADDED_LATER in the AWS PostgreSQL restore.
+ */
+
+/** Datasets an older backup may lack; they restore as empty (a table the migration created). */
+export const LEGACY_ABSENT_DATASET_IDS: readonly string[] = ['core.credential_issuance_settings'];
+
+type TaggedValue = readonly [string, string | null];
+
+interface AddedColumnGroup {
+  datasetId: string;
+  /** Present together or absent together: a partial set is a schema mismatch, not a legacy row. */
+  columns: readonly { column: string; legacy: TaggedValue }[];
+}
+
+const NULL_VALUE: TaggedValue = ['null', null];
+
+export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
+  {
+    // Core migration 010: how an issued credential was issued (legacy rows say nothing).
+    datasetId: 'core.issued_credentials',
+    columns: [
+      'credential_configuration_id',
+      'wallet_client_id',
+      'wallet_instance_key_thumbprint',
+      'wallet_label',
+      'included_claims',
+      'claims_digest',
+      'claims_digest_key_generation',
+      'policy_revision',
+      'consent_id',
+      'account_lifecycle_version',
+      'reevaluate_at',
+      'issuance_mode',
+    ].map((column) => ({ column, legacy: NULL_VALUE })),
+  },
+  {
+    // Core migration 010: a list from an older backup may hold HAIP credentials, so keep x5c (1).
+    datasetId: 'core.status_lists',
+    columns: [{ column: 'haip_signing_required', legacy: ['integer', '1'] }],
+  },
+];
+
+/**
+ * Give a source row from before the migration its legacy values. A row that carries any of the
+ * listed columns is returned unchanged (and still has to match the installed columns exactly), so
+ * a backup can never use this to supply or alter a value; it only fills in what it lacks.
+ */
+export function upgradeLegacySqliteRowJson(datasetId: string, rowJson: string): string {
+  const group = SQLITE_COLUMNS_ADDED_LATER.find((entry) => entry.datasetId === datasetId);
+  if (!group) return rowJson;
+  let row: unknown;
+  try {
+    row = JSON.parse(rowJson);
+  } catch {
+    return rowJson;
+  }
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return rowJson;
+  if (group.columns.some(({ column }) => Object.hasOwn(row, column))) return rowJson;
+  const upgraded: Record<string, unknown> = { ...(row as Record<string, unknown>) };
+  for (const { column, legacy } of group.columns) upgraded[column] = [...legacy];
+  return JSON.stringify(upgraded);
+}

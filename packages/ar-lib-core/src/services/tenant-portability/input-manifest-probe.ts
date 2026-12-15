@@ -1,5 +1,6 @@
 import type { TenantBundleKeyEnvelope } from './bundle-key-envelope';
 import type { TenantBundleReadLimits } from './bundle-framing';
+import { LEGACY_ABSENT_DATASET_IDS } from './legacy-sqlite-compat';
 import {
   decodeTenantBundleManifest,
   decodeTenantBundleImportManifest,
@@ -80,11 +81,16 @@ export async function probeTenantBackupInputManifest(input: {
       input.selectionMode === 'subset'
         ? decodeTenantBundleImportManifest(encoded, expected)
         : decodeTenantBundleManifest(encoded, expected);
+    // A backup from before a migration added a dataset lacks it in the container; the manifest
+    // gained it at the end, empty.
+    const stored = manifest.datasets.filter(
+      ({ id }) =>
+        !LEGACY_ABSENT_DATASET_IDS.includes(id) ||
+        decoded.manifest.datasets.some((dataset) => dataset.id === id)
+    );
     if (
-      decoded.manifest.datasets.length !== manifest.datasets.length ||
-      decoded.manifest.datasets.some(
-        (dataset, index) => dataset.id !== manifest.datasets[index]?.id
-      )
+      decoded.manifest.datasets.length !== stored.length ||
+      decoded.manifest.datasets.some((dataset, index) => dataset.id !== stored[index]?.id)
     )
       fail();
     return {

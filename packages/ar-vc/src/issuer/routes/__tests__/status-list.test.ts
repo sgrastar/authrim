@@ -292,7 +292,7 @@ describe('Status List Routes', () => {
 
       expect(res.status).toBe(200);
       expect(res.headers.get('Content-Type')).toBe('application/statuslist+jwt');
-      expect(res.headers.get('Cache-Control')).toBe('public, max-age=300');
+      expect(res.headers.get('Cache-Control')).toBe('no-cache');
       const jwt = await res.text();
       expect(decodeProtectedHeader(jwt)).toMatchObject({ typ: 'statuslist+jwt', alg: 'ES256' });
       expect(decodeJwt(jwt)).toEqual({
@@ -500,7 +500,7 @@ describe('Status List Routes', () => {
       vi.setSystemTime(T0 + 60_000); // same window
       const same = await request(createMockEnv(mockTslListData), { 'If-None-Match': etag });
       expect(same.status).toBe(304);
-      expect(same.headers.get('Cache-Control')).toBe('public, max-age=300');
+      expect(same.headers.get('Cache-Control')).toBe('no-cache');
 
       vi.setSystemTime(WINDOW_START * 1000 + 300_000 + 1000); // next window
       const next = await request(createMockEnv(mockTslListData), { 'If-None-Match': etag });
@@ -515,7 +515,10 @@ describe('Status List Routes', () => {
       const etag = first.headers.get('ETag');
       if (!etag) throw new Error('Expected ETag');
       const marked = createMockEnv({ ...mockTslListData, haip_signing_required: 1 } as never);
+      // The plain token is never served from a cache without asking again.
+      expect(first.headers.get('Cache-Control')).toBe('no-cache');
       const after = await request(marked, { 'If-None-Match': etag });
+      expect(after.headers.get('Cache-Control')).toBe('public, max-age=300');
       expect(after.status).toBe(200);
       expect(after.headers.get('ETag')).not.toBe(etag);
       // The x5c token itself is still cached within its window.

@@ -4,6 +4,7 @@ import type { TenantBackupStepContext } from './operation-executor';
 import type { TenantPortableDependency, TenantPortableRecordIdentity } from './reference-contract';
 import type { CaptureSchema } from './sqlite-snapshot';
 import { sqliteSnapshotRowInsert } from './sqlite-row-codec';
+import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { assertEnvironmentTenantKey } from './portable-tenant-key.js';
 
 export type PortableSqliteRow = Readonly<Record<string, readonly [string, string | null]>>;
@@ -421,7 +422,8 @@ export function createSqliteDatasetInspectorFactory(
             start = offset + 1;
             if (offset === bytes.length) break;
             appendFragment(decoder.decode());
-            const json = fragments.join('');
+            // Rows from before a column-adding migration get that column's legacy value first.
+            const json = upgradeLegacySqliteRowJson(dataset.id, fragments.join(''));
             fragments = [];
             rowBytes = 0;
             // Validate every typed field against the installed column list before using values.

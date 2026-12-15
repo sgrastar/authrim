@@ -194,7 +194,7 @@ describe('statusListRoute: Token Status List', () => {
     const response = await get('/lists/sl_tsl');
     const etag = await etagFor(`sl_tsl:v7:${ALIGNED}`);
     expect(response.headers.get('Content-Type')).toContain('application/statuslist+jwt');
-    expect(response.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(response.headers.get('Cache-Control')).toBe('no-cache');
     expect(response.headers.get('ETag')).toBe(etag);
   });
 
@@ -214,7 +214,7 @@ describe('statusListRoute: Token Status List', () => {
     expect(response.status).toBe(304);
     expect(await response.text()).toBe('');
     expect(response.headers.get('ETag')).toBe(etag);
-    expect(response.headers.get('Cache-Control')).toBe('public, max-age=300');
+    expect(response.headers.get('Cache-Control')).toBe('no-cache');
     expect(sign).not.toHaveBeenCalled();
     expect((await get('/lists/sl_tsl', { 'If-None-Match': '"other"' })).status).toBe(200);
   });

@@ -284,12 +284,17 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
         )
       : await calculateETag(listData.id, listData.encoded_list, listData.updated_at);
 
+    // A token without x5c is revalidated on every use: the list may be marked for HAIP at any time
+    // (a HAIP credential joins it), and its new ETag must then reach the verifier at once. A token
+    // with x5c never loses it, so it may be cached for its window.
+    const cacheControl = tokenList && !requireX5c ? 'no-cache' : 'public, max-age=300';
+
     // Check If-None-Match header
     const ifNoneMatch = c.req.header('If-None-Match');
     if (ifNoneMatch === etag) {
       return c.body(null, 304, {
         ETag: etag,
-        'Cache-Control': 'public, max-age=300',
+        'Cache-Control': cacheControl,
       });
     }
 
@@ -300,7 +305,7 @@ export async function statusListRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
     return c.text(jwt, 200, {
       'Content-Type': 'application/statuslist+jwt',
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': cacheControl,
       ETag: etag,
     });
   } catch (err) {

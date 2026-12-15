@@ -22,7 +22,7 @@ export const HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS: ReadonlySet<string> = new S
 
 /**
  * Whether a configuration may be issued over HAIP (the Authrim OP) at all. The end-user identity
- * credential stays unavailable until end-user HAIP issuance ships (A3+), whatever its
+ * credential stays unavailable until end-user HAIP issuance is turned on (phase 1C), whatever its
  * configuration declares; metadata and the OP credential path both ask this.
  */
 export function haipIssuanceAvailable(configurationId: string): boolean {

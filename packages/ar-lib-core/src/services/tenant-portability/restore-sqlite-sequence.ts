@@ -1,3 +1,4 @@
+import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { samlDrAll } from './saml-dr-writer';
 import { openPlannedSqliteRestoreTarget } from './sqlite-restore-plan';
 import { encodeTenantBundleManifest } from './bundle-manifest';
@@ -107,10 +108,11 @@ async function readCompleteDataset(
     });
     if (next === null) return { rows, bytes };
     if (!next.nextCursor || next.nextCursor === sourceCursor) throw fail();
-    assertTenantBackupSqliteRowFits(next.rowJson);
-    const rowBytes = new TextEncoder().encode(next.rowJson).length;
+    const rowJson = upgradeLegacySqliteRowJson(job.datasetId, next.rowJson);
+    assertTenantBackupSqliteRowFits(rowJson);
+    const rowBytes = new TextEncoder().encode(rowJson).length;
     if (rows.length >= remainingRows || bytes + rowBytes > remainingBytes) return null;
-    rows.push(next.rowJson);
+    rows.push(rowJson);
     bytes += rowBytes;
     sourceCursor = next.nextCursor;
   }

@@ -159,6 +159,7 @@ async function offerIssuanceRefusal(
 
 type PublishedOfferVersion = VersionRow & {
   snapshot_hash: string;
+  issuance_flow_version_id: string;
   issuance_mapping_version_id: string;
   issuance_mapping_snapshot_hash: string;
 };
@@ -190,6 +191,7 @@ async function loadPublishedOfferProfile(
     !version ||
     version.lifecycle_state !== 'published' ||
     !version.snapshot_hash ||
+    !version.issuance_flow_version_id ||
     !version.issuance_mapping_version_id ||
     !version.issuance_mapping_snapshot_hash
   )

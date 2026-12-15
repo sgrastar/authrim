@@ -1,0 +1,253 @@
+import { DatabaseSync } from 'node:sqlite';
+import { describe, expect, it } from 'vitest';
+import {
+  decodeTenantBundleManifest,
+  encodeTenantBundleManifest,
+  type TenantBundleManifest,
+  type TenantBundleManifestExpectation,
+} from '../bundle-manifest';
+import type { TenantBackupContainerManifestV2 } from '../backup-container-v2';
+import { completeLegacyContainerManifest } from '../legacy-container-manifest';
+import { SQLITE_COLUMNS_ADDED_LATER, upgradeLegacySqliteRowJson } from '../legacy-sqlite-compat';
+import { createSqliteDatasetInspectorFactory } from '../sqlite-dataset-inspector';
+import { sqliteSnapshotRowInsert } from '../sqlite-row-codec';
+import type { CaptureSchema } from '../sqlite-snapshot';
+import type { TenantPortableDataset } from '../module-contract';
+
+const ISSUED = SQLITE_COLUMNS_ADDED_LATER[0].columns.map(({ column }) => column);
+const OLD_ISSUED = ['id', 'tenant_id', 'credential_type'];
+const issuedColumns = [...OLD_ISSUED, ...ISSUED];
+const oldIssuedRow = {
+  id: ['text', 'c1'],
+  tenant_id: ['text', 'a'],
+  credential_type: ['text', 'https://authrim.com/credentials/admin/v1'],
+};
+const oldListRow = { id: ['text', 'l1'], tenant_id: ['text', 'a'] };
+const json = (value: unknown) => JSON.stringify(value);
+
+describe('pre-migration-010 row compatibility', () => {
+  it('fills the migration columns of an older issued_credentials row with NULL', () => {
+    const upgraded = upgradeLegacySqliteRowJson('core.issued_credentials', json(oldIssuedRow));
+    const row = JSON.parse(upgraded) as Record<string, unknown>;
+    expect(Object.keys(row).sort()).toEqual([...issuedColumns].sort());
+    for (const column of ISSUED) expect(row[column]).toEqual(['null', null]);
+    const db = new DatabaseSync(':memory:');
+    db.exec(
+      `CREATE TABLE issued_credentials (id TEXT, tenant_id TEXT, credential_type TEXT, ${ISSUED.map((c) => `${c} TEXT`).join(', ')})`
+    );
+    const insert = sqliteSnapshotRowInsert('issued_credentials', issuedColumns, upgraded);
+    db.prepare(insert.sql).run(...(insert.params as never[]));
+    expect(db.prepare('SELECT issuance_mode, consent_id FROM issued_credentials').get()).toEqual({
+      issuance_mode: null,
+      consent_id: null,
+    });
+  });
+
+  it('gives an older status list the conservative haip_signing_required = 1', () => {
+    const upgraded = upgradeLegacySqliteRowJson('core.status_lists', json(oldListRow));
+    expect((JSON.parse(upgraded) as Record<string, unknown>).haip_signing_required).toEqual([
+      'integer',
+      '1',
+    ]);
+    const db = new DatabaseSync(':memory:');
+    db.exec('CREATE TABLE status_lists (id TEXT, tenant_id TEXT, haip_signing_required INTEGER)');
+    const insert = sqliteSnapshotRowInsert(
+      'status_lists',
+      ['id', 'tenant_id', 'haip_signing_required'],
+      upgraded
+    );
+    db.prepare(insert.sql).run(...(insert.params as never[]));
+    expect(db.prepare('SELECT haip_signing_required AS v FROM status_lists').get()).toEqual({
+      v: 1,
+    });
+  });
+
+  it('never rewrites a row that carries the column, so a backup cannot change a value', () => {
+    const row = json({ ...oldListRow, haip_signing_required: ['integer', '0'] });
+    expect(upgradeLegacySqliteRowJson('core.status_lists', row)).toBe(row);
+    const partial = json({ ...oldIssuedRow, issuance_mode: ['text', 'x'] });
+    expect(upgradeLegacySqliteRowJson('core.issued_credentials', partial)).toBe(partial);
+    // A partial column set is still a schema mismatch.
+    expect(() => sqliteSnapshotRowInsert('issued_credentials', issuedColumns, partial)).toThrow(
+      'snapshot_row_schema_mismatch'
+    );
+  });
+
+  it('leaves every other dataset exact: a missing or extra column still fails', () => {
+    const other = json({ id: ['text', 'r'] });
+    expect(upgradeLegacySqliteRowJson('core.roles', other)).toBe(other);
+    expect(() => sqliteSnapshotRowInsert('roles', ['id', 'tenant_id'], other)).toThrow(
+      'snapshot_row_schema_mismatch'
+    );
+    const extra = upgradeLegacySqliteRowJson(
+      'core.status_lists',
+      json({ ...oldListRow, surprise: ['text', 'x'] })
+    );
+    expect(() =>
+      sqliteSnapshotRowInsert('status_lists', ['id', 'tenant_id', 'haip_signing_required'], extra)
+    ).toThrow('snapshot_row_schema_mismatch');
+    // A listed table missing a non-listed column also fails after the upgrade.
+    const missing = upgradeLegacySqliteRowJson('core.status_lists', json({ id: ['text', 'l1'] }));
+    expect(() =>
+      sqliteSnapshotRowInsert('status_lists', ['id', 'tenant_id', 'haip_signing_required'], missing)
+    ).toThrow('snapshot_row_schema_mismatch');
+  });
+
+  it('lets the input inspector accept an older row and still reject an unknown column', async () => {
+    const dataset: TenantPortableDataset = {
+      id: 'core.status_lists',
+      module: 'credentials',
+      kind: 'settings',
+      store: 'database',
+      schemaVersion: 1,
+      disposition: 'include',
+    };
+    const schema: CaptureSchema = {
+      table: 'status_lists',
+      columns: ['id', 'tenant_id', 'haip_signing_required'],
+      primaryKey: ['id'],
+      uniqueKeys: [],
+      tenantColumn: 'tenant_id',
+    };
+    const manifest = {
+      formatVersion: 1,
+      bundleId: 'a'.repeat(32),
+      source: { tenantId: 'a', issuer: 'https://issuer.example', productVersion: '0.4.2' },
+      selection: {
+        settings: true,
+        users: false,
+        admin: false,
+        artifacts: false,
+        logs: { audit: false, other: false, sensitive: false, period: 'all' },
+      },
+      snapshotId: 's',
+      boundaryUnixMs: 100,
+      inventoryDigestSha256: 'b'.repeat(64),
+      datasets: [dataset],
+    } as TenantBundleManifest;
+    const factory = createSqliteDatasetInspectorFactory({
+      dataset,
+      schema,
+      async inspectRow() {
+        return [];
+      },
+    });
+    const encode = (value: unknown) => new TextEncoder().encode(json(value) + '\n');
+    const ok = await factory(dataset, manifest);
+    expect((await ok.chunk(encode(oldListRow), 0)).records).toHaveLength(1);
+    const bad = await factory(dataset, manifest);
+    await expect(
+      bad.chunk(encode({ ...oldListRow, surprise: ['text', 'x'] }), 0)
+    ).rejects.toThrow();
+  });
+});
+
+describe('pre-migration-010 manifest compatibility', () => {
+  const dataset = (id: string, module = 'credentials'): TenantPortableDataset => ({
+    id,
+    module: module as TenantPortableDataset['module'],
+    kind: 'settings',
+    store: 'database',
+    schemaVersion: 1,
+    disposition: 'include',
+  });
+  const expected: TenantBundleManifestExpectation = {
+    bundleId: 'ab'.repeat(16),
+    source: { tenantId: 'tenant-a', issuer: 'https://issuer.example', productVersion: '0.4.2' },
+    selection: {
+      settings: true,
+      users: false,
+      admin: false,
+      logs: { audit: false, other: false, sensitive: false, period: 'all' },
+      artifacts: false,
+    },
+    datasets: [
+      dataset('core.oauth_clients', 'applications'),
+      dataset('core.credential_issuance_settings'),
+      dataset('core.roles', 'authorization'),
+    ],
+  };
+  const full = (): TenantBundleManifest => ({
+    formatVersion: 1,
+    bundleId: expected.bundleId,
+    source: expected.source,
+    snapshotId: 'snapshot-1',
+    boundaryUnixMs: 123,
+    inventoryDigestSha256: '12'.repeat(32),
+    selection: expected.selection,
+    datasets: [...expected.datasets],
+  });
+  // Written the way an older export wrote it: canonical, without the new dataset.
+  const older = (): TenantBundleManifest => {
+    const canonical = JSON.parse(
+      new TextDecoder().decode(encodeTenantBundleManifest(full(), expected))
+    ) as TenantBundleManifest;
+    canonical.datasets = canonical.datasets.filter(
+      ({ id }) => id !== 'core.credential_issuance_settings'
+    );
+    return canonical;
+  };
+  const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value));
+
+  it('accepts a backup lacking only the settings dataset and appends it as empty', () => {
+    const decoded = decodeTenantBundleManifest(bytes(older()), expected);
+    expect(decoded.datasets.map(({ id }) => id)).toEqual([
+      'core.oauth_clients',
+      'core.roles',
+      'core.credential_issuance_settings',
+    ]);
+    // The completed manifest is what later stages re-encode and decode; it roundtrips.
+    expect(
+      decodeTenantBundleManifest(encodeTenantBundleManifest(older(), expected), expected)
+    ).toEqual(decoded);
+  });
+
+  it('still rejects a backup missing any other dataset, or that dataset plus another', () => {
+    const noRoles = older();
+    noRoles.datasets = noRoles.datasets.filter(({ id }) => id !== 'core.roles');
+    expect(() => decodeTenantBundleManifest(bytes(noRoles), expected)).toThrow(
+      'invalid_tenant_bundle_manifest'
+    );
+    const noOther = older();
+    noOther.datasets = noOther.datasets.filter(({ id }) => id !== 'core.oauth_clients');
+    noOther.datasets.push(dataset('core.roles', 'authorization'));
+    expect(() => decodeTenantBundleManifest(bytes(noOther), expected)).toThrow(
+      'invalid_tenant_bundle_manifest'
+    );
+    const onlyOther: TenantBundleManifest = { ...older(), datasets: [older().datasets[0]] };
+    expect(() => decodeTenantBundleManifest(bytes(onlyOther), expected)).toThrow(
+      'invalid_tenant_bundle_manifest'
+    );
+  });
+
+  it('adds a zero-length container entry for the absent dataset and nothing else', () => {
+    const container: TenantBackupContainerManifestV2 = {
+      formatVersion: 2,
+      backup: older(),
+      datasets: [
+        { id: 'core.oauth_clients', rows: 1, bytes: 10, sha256: 'a'.repeat(64), offset: 0 },
+        { id: 'core.roles', rows: 1, bytes: 5, sha256: 'b'.repeat(64), offset: 10 },
+      ],
+      totalRows: 2,
+      totalBytes: 15,
+      dataSha256: 'c'.repeat(64),
+    };
+    const completed = completeLegacyContainerManifest(container, expected);
+    expect(completed.datasets.at(-1)).toMatchObject({
+      id: 'core.credential_issuance_settings',
+      rows: 0,
+      bytes: 0,
+      offset: 15,
+    });
+    expect(completed.backup.datasets.map(({ id }) => id)).toContain(
+      'core.credential_issuance_settings'
+    );
+    const noRoles = {
+      ...container,
+      backup: { ...older(), datasets: [older().datasets[0]] },
+      datasets: [container.datasets[0]],
+      totalBytes: 10,
+    };
+    expect(() => completeLegacyContainerManifest(noRoles, expected)).toThrow();
+  });
+});

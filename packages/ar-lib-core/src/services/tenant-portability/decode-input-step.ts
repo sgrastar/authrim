@@ -1,6 +1,7 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { TenantBackupStepContext, TenantBackupStepResult } from './operation-executor';
 import type { TenantBackupContainerManifestV2 } from './backup-container-v2';
+import { completeLegacyContainerManifest } from './legacy-container-manifest';
 import { TenantBackupContainerInputStore } from './container-input-store';
 import {
   initialTenantBackupContainerVerificationProgress,
@@ -56,15 +57,18 @@ function assertExpectedManifest(
   manifest: TenantBackupContainerManifestV2,
   expected: TenantBundleManifestExpectation
 ): void {
-  const expectedManifest = encodeTenantBundleManifest(manifest.backup, expected);
+  // A backup from before a migration added a dataset lacks it; validation completes the list.
+  const expectedBytes = encodeTenantBundleManifest(manifest.backup, expected);
+  const completed = JSON.parse(new TextDecoder().decode(expectedBytes)) as typeof manifest.backup;
+  const expectedManifest = expectedBytes;
   if (
     new TextDecoder().decode(expectedManifest) !==
       new TextDecoder().decode(
-        encodeTenantBundleManifest(manifest.backup, {
-          bundleId: manifest.backup.bundleId,
-          source: manifest.backup.source,
-          selection: manifest.backup.selection,
-          datasets: manifest.backup.datasets,
+        encodeTenantBundleManifest(completed, {
+          bundleId: completed.bundleId,
+          source: completed.source,
+          selection: completed.selection,
+          datasets: completed.datasets,
         })
       ) ||
     manifest.datasets.some((dataset, index) => dataset.id !== manifest.backup.datasets[index]?.id)
@@ -133,7 +137,11 @@ export async function runTenantBackupInputDecodeStep(
       disposition: 'continue',
     };
   const store = new TenantBackupContainerInputStore(input.database, lease, input.now);
-  await store.save(bundleId, input.identity, slice.manifest);
+  await store.save(
+    bundleId,
+    input.identity,
+    completeLegacyContainerManifest(slice.manifest, input.expected)
+  );
   await authorize();
   return {
     phase: 'validate_input_modules',

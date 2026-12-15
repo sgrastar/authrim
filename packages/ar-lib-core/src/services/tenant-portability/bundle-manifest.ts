@@ -6,6 +6,7 @@ import {
   type TenantPortableSourceIdentity,
 } from './selection-contract';
 import { TENANT_PORTABILITY_MODULES, type TenantPortableDataset } from './module-contract';
+import { LEGACY_ABSENT_DATASET_IDS } from './legacy-sqlite-compat';
 
 export const TENANT_BUNDLE_MANIFEST_MAX_BYTES = 262_144;
 const MAX_DATASETS = 4096;
@@ -64,11 +65,34 @@ function logicalId(value: unknown): string {
   return id;
 }
 
+interface ValidatedManifest {
+  manifest: TenantBundleManifest;
+  /** Installed datasets a pre-migration backup lacks; appended to `manifest.datasets` (empty). */
+  legacyAbsent: readonly string[];
+}
+
+/** The manifest as it was written: without the datasets validate added for an older backup. */
+function written(result: ValidatedManifest): TenantBundleManifest {
+  if (!result.legacyAbsent.length) return result.manifest;
+  return {
+    ...result.manifest,
+    datasets: result.manifest.datasets.filter(({ id }) => !result.legacyAbsent.includes(id)),
+  };
+}
+
 function validate(
   value: unknown,
   expected: TenantBundleManifestExpectation,
   selectionMode: 'exact' | 'subset' = 'exact'
 ): TenantBundleManifest {
+  return validateLegacy(value, expected, selectionMode).manifest;
+}
+
+function validateLegacy(
+  value: unknown,
+  expected: TenantBundleManifestExpectation,
+  selectionMode: 'exact' | 'subset' = 'exact'
+): ValidatedManifest {
   const root = object(value, [
     'formatVersion',
     'bundleId',
@@ -111,19 +135,6 @@ function validate(
   } catch {
     invalid();
   }
-  if (
-    !Array.isArray(root.datasets) ||
-    root.datasets.length === 0 ||
-    root.datasets.length > MAX_DATASETS ||
-    root.datasets.length !==
-      (selectionMode === 'exact'
-        ? expected.datasets.length
-        : expected.datasets.filter(({ kind }) => {
-            const rule = tenantDatasetSelectionRule(kind, selection);
-            return rule.action === 'selected' || rule.action === 'resolve_references';
-          }).length)
-  )
-    invalid();
   const expectedDatasets =
     selectionMode === 'exact'
       ? expected.datasets
@@ -131,6 +142,22 @@ function validate(
           const rule = tenantDatasetSelectionRule(kind, selection);
           return rule.action === 'selected' || rule.action === 'resolve_references';
         });
+  if (!Array.isArray(root.datasets) || root.datasets.length === 0) invalid();
+  const writtenIds = new Set(
+    (root.datasets as unknown[]).map((entry) =>
+      entry && typeof entry === 'object' ? (entry as { id?: unknown }).id : undefined
+    )
+  );
+  // A backup from before a migration that added a dataset lacks exactly that dataset (and nothing
+  // else): the dataset restores as empty. Any other missing dataset still fails the count below.
+  const legacyAbsent = expectedDatasets
+    .filter(({ id }) => LEGACY_ABSENT_DATASET_IDS.includes(id) && !writtenIds.has(id))
+    .map(({ id }) => id);
+  if (
+    root.datasets.length > MAX_DATASETS ||
+    root.datasets.length !== expectedDatasets.length - legacyAbsent.length
+  )
+    invalid();
   if (new Set(expected.datasets.map(({ id }) => id)).size !== expected.datasets.length) invalid();
   const installed = new Map(expectedDatasets.map((dataset) => [dataset.id, dataset]));
   if (installed.size !== expectedDatasets.length) invalid();
@@ -162,7 +189,25 @@ function validate(
       disposition: supported.disposition,
     };
   });
-  return {
+  for (const id of legacyAbsent) {
+    const supported = installed.get(id);
+    if (
+      !supported ||
+      supported.disposition === 'unsupported' ||
+      !(TENANT_PORTABILITY_MODULES as readonly string[]).includes(supported.module) ||
+      tenantDatasetSelectionRule(supported.kind, selection).action === 'excluded'
+    )
+      invalid();
+    datasets.push({
+      id,
+      module: supported.module,
+      kind: supported.kind,
+      store: supported.store,
+      schemaVersion: supported.schemaVersion,
+      disposition: supported.disposition,
+    });
+  }
+  const manifest: TenantBundleManifest = {
     formatVersion: 1,
     bundleId,
     source: identity,
@@ -172,6 +217,7 @@ function validate(
     selection,
     datasets,
   };
+  return { manifest, legacyAbsent };
 }
 
 /** Decode one input contributing a strict subset of a combined import request. */
@@ -182,9 +228,9 @@ export function decodeTenantBundleImportManifest(
   if (!(bytes instanceof Uint8Array) || bytes.length > TENANT_BUNDLE_MANIFEST_MAX_BYTES) invalid();
   try {
     const encoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    const manifest = validate(JSON.parse(encoded), expected, 'subset');
-    if (JSON.stringify(manifest) !== encoded) invalid();
-    return manifest;
+    const result = validateLegacy(JSON.parse(encoded), expected, 'subset');
+    if (JSON.stringify(written(result)) !== encoded) invalid();
+    return result.manifest;
   } catch {
     invalid();
   }
@@ -208,9 +254,9 @@ export function decodeTenantBundleManifest(
   if (!(bytes instanceof Uint8Array) || bytes.length > TENANT_BUNDLE_MANIFEST_MAX_BYTES) invalid();
   try {
     const encoded = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
-    const manifest = validate(JSON.parse(encoded), expected);
-    if (JSON.stringify(manifest) !== encoded) invalid();
-    return manifest;
+    const result = validateLegacy(JSON.parse(encoded), expected);
+    if (JSON.stringify(written(result)) !== encoded) invalid();
+    return result.manifest;
   } catch {
     invalid();
   }
