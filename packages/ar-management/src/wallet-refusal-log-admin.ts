@@ -11,7 +11,7 @@
  * Opening a window is audited: it makes the tenant keep such data for a while.
  */
 import type { Context } from 'hono';
-import type { WalletRefusalLog } from '@authrim/ar-lib-core';
+import type { Env, WalletRefusalLog } from '@authrim/ar-lib-core';
 import {
   clearWalletRefusalLog,
   getLogger,
@@ -20,8 +20,13 @@ import {
 } from '@authrim/ar-lib-core';
 import { writeAdminAuditLog } from './admin-shared';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyContext = Context<any, any, any>;
+// Any route context of this Worker: the wallet credential router adds its own variables.
+type WorkerEnv = { Bindings: Env };
+
+/** The logger reads only the bindings; the router's own variables do not matter to it. */
+function logOf<E extends WorkerEnv>(c: Context<E>) {
+  return getLogger(c as unknown as Context<WorkerEnv>).module('WALLET_ALLOWLIST');
+}
 
 export interface WalletRefusalScope {
   tenantId: string;
@@ -64,18 +69,23 @@ function view(log: WalletRefusalLog, scope: WalletRefusalScope, now: number) {
   };
 }
 
-function answer(c: AnyContext, log: WalletRefusalLog, scope: WalletRefusalScope) {
+function answer<E extends WorkerEnv>(
+  c: Context<E>,
+  log: WalletRefusalLog,
+  scope: WalletRefusalScope
+) {
   c.header('Cache-Control', 'no-store');
   return c.json(view(log, scope, Date.now()));
 }
 
-export async function walletRefusalLogGet(c: AnyContext, scope: WalletRefusalScope) {
+export async function walletRefusalLogGet<E extends WorkerEnv>(
+  c: Context<E>,
+  scope: WalletRefusalScope
+) {
   try {
     return answer(c, await loadWalletRefusalLog(c.env, scope.tenantId), scope);
   } catch (error) {
-    getLogger(c)
-      .module('WALLET_ALLOWLIST')
-      .error('Failed to read the refusal record', { action: 'read' }, error as Error);
+    logOf(c).error('Failed to read the refusal record', { action: 'read' }, error as Error);
     // Not "nothing recorded": the console keeps what it shows and reads again.
     return c.json(
       { error: 'temporarily_unavailable', error_description: 'The record cannot be read' },
@@ -84,8 +94,11 @@ export async function walletRefusalLogGet(c: AnyContext, scope: WalletRefusalSco
   }
 }
 
-export async function walletRefusalCaptureStart(c: AnyContext, scope: WalletRefusalScope) {
-  const log = getLogger(c).module('WALLET_ALLOWLIST');
+export async function walletRefusalCaptureStart<E extends WorkerEnv>(
+  c: Context<E>,
+  scope: WalletRefusalScope
+) {
+  const log = logOf(c);
   try {
     const started = await startWalletRefusalCapture(c.env, scope.tenantId);
     await writeAdminAuditLog(c, {
@@ -105,8 +118,11 @@ export async function walletRefusalCaptureStart(c: AnyContext, scope: WalletRefu
   }
 }
 
-export async function walletRefusalLogClear(c: AnyContext, scope: WalletRefusalScope) {
-  const log = getLogger(c).module('WALLET_ALLOWLIST');
+export async function walletRefusalLogClear<E extends WorkerEnv>(
+  c: Context<E>,
+  scope: WalletRefusalScope
+) {
+  const log = logOf(c);
   try {
     await clearWalletRefusalLog(c.env, scope.tenantId);
     await writeAdminAuditLog(c, {

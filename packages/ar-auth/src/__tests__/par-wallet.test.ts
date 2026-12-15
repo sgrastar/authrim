@@ -161,7 +161,7 @@ describe('PAR wallet attestation', () => {
       redirectUri: walletBody('authrim_admin_credential').redirect_uri,
       userAgent: 'Wallet/1',
       attestation: walletHeaders['oauth-client-attestation'],
-      now: expect.any(Number),
+      now: expect.any(Number) as number,
     });
 
     // An allowlist that cannot be read says nothing about the wallet.

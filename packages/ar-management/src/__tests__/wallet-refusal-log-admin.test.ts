@@ -114,13 +114,15 @@ describe('GET', () => {
       captureUntil: Date.now() - 1,
       items: [{ at: 1, endpoint: 'par', reason: 'attestation_malformed', clientId: 'x' }],
     });
-    const body = (await (await app().request('/r')).json()) as {
+    const body = await (
+      await app().request('/r')
+    ).json<{
       capturing: boolean;
       items: Record<string, unknown>[];
-    };
+    }>();
     expect(body.capturing).toBe(false);
     expect(
-      ((await (await app(false).request('/r')).json()) as { can_manage: boolean }).can_manage
+      (await (await app(false).request('/r')).json<{ can_manage: boolean }>()).can_manage
     ).toBe(false);
     expect(Object.keys(body.items[0]).sort()).toEqual(['at', 'client_id', 'endpoint', 'reason']);
   });
