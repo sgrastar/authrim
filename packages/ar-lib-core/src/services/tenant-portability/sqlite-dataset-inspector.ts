@@ -4,7 +4,7 @@ import type { TenantBackupStepContext } from './operation-executor';
 import type { TenantPortableDependency, TenantPortableRecordIdentity } from './reference-contract';
 import type { CaptureSchema } from './sqlite-snapshot';
 import { sqliteSnapshotRowInsert } from './sqlite-row-codec';
-import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
+import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { assertEnvironmentTenantKey } from './portable-tenant-key.js';
 
 export type PortableSqliteRow = Readonly<Record<string, readonly [string, string | null]>>;
@@ -397,6 +397,7 @@ export function createSqliteDatasetInspectorFactory(
       nextOrdinal = 0,
       closed = false,
       failed = false;
+    let datasetEra: 'legacy' | 'current' | undefined;
     // Merge similarly sized fragments: even one-byte frames use logarithmic fragment storage.
     function appendFragment(text: string) {
       if (!text) return;
@@ -423,7 +424,13 @@ export function createSqliteDatasetInspectorFactory(
             if (offset === bytes.length) break;
             appendFragment(decoder.decode());
             // Rows from before a column-adding migration get that column's legacy value first.
-            const json = upgradeLegacySqliteRowJson(dataset.id, fragments.join(''));
+            const sourceJson = fragments.join('');
+            // Old or current schema is decided once per dataset: a mix, or a partial set of the
+            // added columns, is not a legacy backup.
+            const rowEra = legacySchemaEra(dataset.id, sourceJson);
+            if (rowEra === 'partial' || (rowEra && datasetEra && rowEra !== datasetEra)) invalid();
+            datasetEra ??= rowEra;
+            const json = upgradeLegacySqliteRowJson(dataset.id, sourceJson);
             fragments = [];
             rowBytes = 0;
             // Validate every typed field against the installed column list before using values.

@@ -540,7 +540,8 @@ run(
         targetId,
         connectionString,
       });
-      // A list from an older backup is restored as HAIP (x5c kept).
+      // A list from an older backup is marked as migration 010 does: HAIP only for the list an
+      // administrator credential references.
       expect(
         (
           await client.query<{ public_id: string; haip_signing_required: string }>(
@@ -549,7 +550,7 @@ run(
         ).rows.map((entry) => [entry.public_id, Number(entry.haip_signing_required)])
       ).toEqual([
         ['admin-list', 1],
-        ['other-list', 1],
+        ['other-list', 0],
       ]);
 
       // The receipt stored before migration 010, then the migration's own values on that database.

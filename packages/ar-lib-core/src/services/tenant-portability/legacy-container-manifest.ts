@@ -9,6 +9,22 @@ import {
 } from './bundle-manifest';
 import { LEGACY_ABSENT_DATASET_IDS } from './legacy-sqlite-compat';
 
+/**
+ * The container and the bundle manifest must list the same datasets in the same order. Only then
+ * may a dataset missing from both be completed; a manifest naming a dataset the container lacks
+ * (or the reverse) is never completed.
+ */
+export function assertContainerDatasetsMatchBackup(
+  backup: Pick<TenantBundleManifest, 'datasets'>,
+  container: readonly { id: string }[]
+): void {
+  if (
+    backup.datasets.length !== container.length ||
+    backup.datasets.some((dataset, index) => dataset.id !== container[index]?.id)
+  )
+    throw new Error('invalid_tenant_backup_container_v2');
+}
+
 const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
 /**
@@ -21,6 +37,7 @@ export function completeLegacyContainerManifest(
   manifest: TenantBackupContainerManifestV2,
   expected: TenantBundleManifestExpectation
 ): TenantBackupContainerManifestV2 {
+  assertContainerDatasetsMatchBackup(manifest.backup, manifest.datasets);
   const backup = JSON.parse(
     new TextDecoder().decode(encodeTenantBundleManifest(manifest.backup, expected))
   ) as TenantBundleManifest;

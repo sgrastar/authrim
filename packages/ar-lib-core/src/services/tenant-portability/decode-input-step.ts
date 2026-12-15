@@ -1,7 +1,10 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { TenantBackupStepContext, TenantBackupStepResult } from './operation-executor';
 import type { TenantBackupContainerManifestV2 } from './backup-container-v2';
-import { completeLegacyContainerManifest } from './legacy-container-manifest';
+import {
+  assertContainerDatasetsMatchBackup,
+  completeLegacyContainerManifest,
+} from './legacy-container-manifest';
 import { TenantBackupContainerInputStore } from './container-input-store';
 import {
   initialTenantBackupContainerVerificationProgress,
@@ -71,9 +74,18 @@ function assertExpectedManifest(
           datasets: completed.datasets,
         })
       ) ||
-    manifest.datasets.some((dataset, index) => dataset.id !== manifest.backup.datasets[index]?.id)
+    !sameDatasets(manifest)
   )
     fail();
+}
+
+function sameDatasets(manifest: TenantBackupContainerManifestV2): boolean {
+  try {
+    assertContainerDatasetsMatchBackup(manifest.backup, manifest.datasets);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

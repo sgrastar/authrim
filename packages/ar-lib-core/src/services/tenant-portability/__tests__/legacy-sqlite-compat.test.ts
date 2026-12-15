@@ -135,6 +135,16 @@ describe('pre-migration-010 row compatibility', () => {
     const encode = (value: unknown) => new TextEncoder().encode(json(value) + '\n');
     const ok = await factory(dataset, manifest);
     expect((await ok.chunk(encode(oldListRow), 0)).records).toHaveLength(1);
+    // One dataset is either all old schema or all current: a mix is rejected in either order.
+    const current = { ...oldListRow, haip_signing_required: ['integer', '0'] };
+    for (const mixed of [
+      [oldListRow, { ...current, id: ['text', 'l2'] }],
+      [current, { ...oldListRow, id: ['text', 'l2'] }],
+    ]) {
+      const inspector = await factory(dataset, manifest);
+      await inspector.chunk(encode(mixed[0]), 0);
+      await expect(inspector.chunk(encode(mixed[1]), 1)).rejects.toThrow();
+    }
     const bad = await factory(dataset, manifest);
     await expect(
       bad.chunk(encode({ ...oldListRow, surprise: ['text', 'x'] }), 0)
@@ -242,6 +252,26 @@ describe('pre-migration-010 manifest compatibility', () => {
     expect(completed.backup.datasets.map(({ id }) => id)).toContain(
       'core.credential_issuance_settings'
     );
+    // The container lists the dataset but the bundle manifest does not, and the reverse.
+    const containerOnly = {
+      ...container,
+      datasets: [
+        ...container.datasets,
+        {
+          id: 'core.credential_issuance_settings',
+          rows: 0,
+          bytes: 0,
+          sha256: 'e'.repeat(64),
+          offset: 15,
+        },
+      ],
+    };
+    expect(() => completeLegacyContainerManifest(containerOnly, expected)).toThrow();
+    const backupOnly = {
+      ...container,
+      backup: JSON.parse(JSON.stringify(full())) as TenantBundleManifest,
+    };
+    expect(() => completeLegacyContainerManifest(backupOnly, expected)).toThrow();
     const noRoles = {
       ...container,
       backup: { ...older(), datasets: [older().datasets[0]] },

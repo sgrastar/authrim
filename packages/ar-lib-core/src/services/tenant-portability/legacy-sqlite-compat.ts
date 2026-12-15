@@ -45,6 +45,30 @@ export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
   },
 ];
 
+/** Administrator credentials are what migrations 010 and 011 mark a status list for. */
+export const ADMIN_CREDENTIAL_TYPE = 'https://authrim.com/credentials/admin/v1';
+
+export type LegacySchemaEra = 'legacy' | 'current' | 'partial';
+
+/**
+ * Which schema a source row was written under, for datasets with added columns (undefined for any
+ * other dataset). The decision is made once per dataset by the caller: a dataset mixing both is
+ * rejected, and a row with only some of a group's columns is never a legacy row.
+ */
+export function legacySchemaEra(datasetId: string, rowJson: string): LegacySchemaEra | undefined {
+  const group = SQLITE_COLUMNS_ADDED_LATER.find((entry) => entry.datasetId === datasetId);
+  if (!group) return undefined;
+  let row: unknown;
+  try {
+    row = JSON.parse(rowJson);
+  } catch {
+    return undefined;
+  }
+  if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
+  const present = group.columns.filter(({ column }) => Object.hasOwn(row, column)).length;
+  return present === 0 ? 'legacy' : present === group.columns.length ? 'current' : 'partial';
+}
+
 /**
  * Give a source row from before the migration its legacy values. A row that carries any of the
  * listed columns is returned unchanged (and still has to match the installed columns exactly), so

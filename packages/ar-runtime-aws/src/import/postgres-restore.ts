@@ -360,6 +360,8 @@ const COLUMNS_ADDED_LATER: ReadonlyArray<{
   { table: 'status_lists', column: 'haip_signing_required', legacy: '1', migrated: ['0'] },
 ];
 
+const ADMIN_CREDENTIAL_TYPE = 'https://authrim.com/credentials/admin/v1';
+
 function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId: string) {
   let row: PortableSqliteRow;
   try {
@@ -370,18 +372,23 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // Backups from before grant tiers use the same default as an in-place upgrade.
   if (spec.table === 'roles' && row && typeof row === 'object' && !('grant_tier' in row))
     row = { ...row, grant_tier: ['integer', '1'] };
-  // A backup from before a column was added gets the legacy value for it.
-  for (const added of COLUMNS_ADDED_LATER) {
-    if (
-      spec.table === added.table &&
-      row &&
-      typeof row === 'object' &&
-      !Array.isArray(row) &&
-      !(added.column in row)
-    )
+  // A backup from before a migration added columns gets their legacy values. The columns of one
+  // table are one group: all present (current schema) or all absent (old schema), never some.
+  let schema: 'legacy' | 'current' | undefined;
+  const added = COLUMNS_ADDED_LATER.filter((entry) => entry.table === spec.table);
+  if (added.length && row && typeof row === 'object' && !Array.isArray(row)) {
+    const present = added.filter((entry) => entry.column in row).length;
+    if (present !== 0 && present !== added.length) invalid();
+    schema = present === 0 ? 'legacy' : 'current';
+    if (present === 0)
       row = {
         ...row,
-        [added.column]: added.legacy === null ? ['null', null] : ['integer', added.legacy],
+        ...Object.fromEntries(
+          added.map((entry) => [
+            entry.column,
+            entry.legacy === null ? ['null', null] : ['integer', entry.legacy],
+          ])
+        ),
       };
   }
   if (
@@ -449,7 +456,7 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
     if (!value || value[1] === null) invalid();
     return value[1];
   });
-  return { values, normalized, key: JSON.stringify(key) };
+  return { values, normalized, key: JSON.stringify(key), schema };
 }
 
 function returnedRow(
@@ -595,6 +602,14 @@ export async function restoreVerifiedPostgresFamily(
       if (prior.rowCount !== 0) invalid();
     }
     const tableReceipts = new Map<string, PostgresRestoreTableReceipt>();
+    let legacyLists:
+      | {
+          spec: PostgresRestoreTableContract;
+          expected: Map<string, NormalizedValue[]>;
+          sourceSha256: string;
+          returnedNames: string[];
+        }
+      | undefined;
     for (const spec of insertionOrder(specs)) {
       const dataset = inManifest.get(spec.datasetId);
       const source = dataset ? backup.dataset(spec.datasetId) : null;
@@ -636,6 +651,8 @@ export async function restoreVerifiedPostgresFamily(
         if (rowBytes > 1024 * 1024 || sourceBytes > MAX_DATASET_BYTES) invalid();
         sourceHash.update(String(rowBytes)).update(':').update(rowJson);
       };
+      // Old or current schema is decided once per dataset: a mix is not a legacy backup.
+      let datasetSchema: 'legacy' | 'current' | undefined;
       const insertRow = async (rowJson: string, supplement: boolean, alreadyHashed = false) => {
         if (supplement) {
           const row = JSON.parse(rowJson) as PortableSqliteRow;
@@ -645,6 +662,10 @@ export async function restoreVerifiedPostgresFamily(
         }
         if (!alreadyHashed) recordSourceRow(rowJson);
         const decoded = sourceRow(rowJson, spec, tenantId);
+        if (!supplement && decoded.schema) {
+          if (datasetSchema && datasetSchema !== decoded.schema) invalid();
+          datasetSchema = decoded.schema;
+        }
         if (expected.has(decoded.key)) invalid();
         const inserted = await client.query<Record<string, unknown>>(insertSql, decoded.values);
         if (inserted.rowCount !== 1 || inserted.rows.length !== 1) invalid();
@@ -702,11 +723,63 @@ export async function restoreVerifiedPostgresFamily(
       const expectedDigest = rowsDigest(expected);
       const targetDigest = rowsDigest(observed);
       if (targetDigest !== expectedDigest) invalid();
+      if (
+        spec.table === 'status_lists' &&
+        datasetSchema === 'legacy' &&
+        specs.some((other) => other.table === 'issued_credentials')
+      ) {
+        // The receipt for these lists is written once their HAIP flag has been set (below).
+        legacyLists = { spec, expected, sourceSha256: sourceHash.digest('hex'), returnedNames };
+        continue;
+      }
       tableReceipts.set(spec.datasetId, {
         datasetId: spec.datasetId,
         rowCount: expected.size,
         sourceSha256: sourceHash.digest('hex'),
         targetSha256: targetDigest,
+      });
+    }
+    if (legacyLists) {
+      // Lists restored from a backup that predates the HAIP flag were all written as HAIP (1, the
+      // conservative value). Mark them the way migrations 010 and 011 do: 1 only for a list that
+      // an administrator credential references, so a tenant without HAIP certificates keeps
+      // signing its other lists without x5c.
+      const { spec, expected, sourceSha256, returnedNames } = legacyLists;
+      await client.query(
+        `UPDATE status_lists s SET haip_signing_required = 0
+          WHERE s.tenant_id = $1 AND s.haip_signing_required = 1
+            AND NOT EXISTS (
+              SELECT 1 FROM issued_credentials c
+               WHERE c.tenant_id = s.tenant_id AND c.status_list_internal_id = s.internal_id
+                 AND c.credential_type = $2)`,
+        [tenantId, ADMIN_CREDENTIAL_TYPE]
+      );
+      const selected = await client.query<Record<string, unknown>>(
+        `SELECT ${returnedNames.join(',')} FROM ${identifier(spec.table)} WHERE ${identifier(spec.tenantColumn)} = $1`,
+        [tenantId]
+      );
+      if (selected.rowCount !== expected.size) invalid();
+      const flag = spec.columns.indexOf('haip_signing_required');
+      const observed = new Map<string, NormalizedValue[]>();
+      for (const row of selected.rows) {
+        const key = JSON.stringify(spec.primaryKey.map((column) => String(row[column])));
+        if (observed.has(key)) invalid();
+        const values = returnedRow(row, spec, extended);
+        const before = expected.get(key);
+        // Only the flag may differ from the restored row, and only to 0 or 1.
+        if (
+          !before ||
+          before.some((value, index) => index !== flag && value !== values[index]) ||
+          (values[flag] !== '0' && values[flag] !== '1')
+        )
+          invalid();
+        observed.set(key, values);
+      }
+      tableReceipts.set(spec.datasetId, {
+        datasetId: spec.datasetId,
+        rowCount: expected.size,
+        sourceSha256,
+        targetSha256: rowsDigest(observed),
       });
     }
     if (family === 'core' && specs.some((spec) => spec.datasetId === 'core.legal_holds')) {
@@ -963,6 +1036,18 @@ export async function verifyPostgresFamilyStagingRows(
           if (changed.rowCount !== 0) invalid();
         }
       }
+    }
+    if (
+      receipt.family === 'core' &&
+      !receipt.tables.some((table) => table.datasetId === 'core.credential_issuance_settings')
+    ) {
+      // A receipt written before core migration 010 does not cover credential_issuance_settings.
+      // Nothing restored from that backup can be in it, so any row there is not covered.
+      const settings = await client.query(
+        `SELECT 1 FROM ${identifier('credential_issuance_settings')} WHERE tenant_id=$1 LIMIT 1`,
+        [receipt.tenantId]
+      );
+      if (settings.rowCount !== 0) invalid();
     }
     await client.query('COMMIT');
     return receipt;

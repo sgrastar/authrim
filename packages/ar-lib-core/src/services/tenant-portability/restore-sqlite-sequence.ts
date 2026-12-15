@@ -1,4 +1,4 @@
-import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
+import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { samlDrAll } from './saml-dr-writer';
 import { openPlannedSqliteRestoreTarget } from './sqlite-restore-plan';
 import { encodeTenantBundleManifest } from './bundle-manifest';
@@ -272,6 +272,46 @@ async function reconcileGeneratedRestoreRows(
       ordinal: job.targetOrdinal,
     });
     await target.reconcileGeneratedRows(loaded.policy, loaded.manifest, materialized);
+  }
+}
+
+/**
+ * A backup from before migration 010 restores its status lists as HAIP (1). With its
+ * issued_credentials restored alongside, lower the lists no administrator credential references,
+ * as the migration does. Without issued_credentials the conservative 1 stays.
+ */
+async function remarkLegacyStatusLists(
+  context: TenantBackupStepContext,
+  input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
+  jobs: readonly Job[],
+  planDigest: string
+): Promise<void> {
+  for (const job of jobs) {
+    if (job.datasetId !== 'core.status_lists' || job.recordCount === 0) continue;
+    if (
+      !jobs.some(
+        (other) =>
+          other.datasetId === 'core.issued_credentials' &&
+          other.bundleId === job.bundleId &&
+          other.targetId === job.targetId
+      )
+    )
+      continue;
+    const loaded = await input.loadValidatedDataset(structuredClone(job));
+    // The inspector rejected a dataset mixing schemas, so the first row decides for all of them.
+    const first = await loaded.readNextValidatedRow({
+      datasetId: job.datasetId,
+      sourceCursor: null,
+      planDigest,
+    });
+    if (!first || legacySchemaEra(job.datasetId, first.rowJson) !== 'legacy') continue;
+    const target = await openPlannedSqliteRestoreTarget({
+      ...input,
+      context,
+      targetId: job.targetId,
+      ordinal: job.targetOrdinal,
+    });
+    await target.remarkLegacyStatusListHaip(loaded.policy);
   }
 }
 
@@ -689,6 +729,7 @@ export async function runSqliteRestoreSequenceStep(
   if (index === jobs.length) {
     if (!starting && context.operation.phase !== 'advance_restore_dataset') throw fail();
     await reconcileGeneratedRestoreRows(context, input, registeredJobs, head.chain_digest);
+    await remarkLegacyStatusLists(context, input, registeredJobs, head.chain_digest);
     return { phase: 'restore_other_stores', cursor: envelope(null), disposition: 'continue' };
   }
   let job = jobs[index];

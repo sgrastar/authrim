@@ -23,6 +23,7 @@ import {
   type SqliteDatasetInspectionPolicy,
 } from './sqlite-dataset-inspector';
 import { sqliteSnapshotRowInsert } from './sqlite-row-codec';
+import { ADMIN_CREDENTIAL_TYPE } from './legacy-sqlite-compat';
 import {
   loadGuestRestoreHoldGuards,
   type GuestRestoreHoldGuard,
@@ -861,6 +862,34 @@ export class SqliteRestoreTarget {
     if (rowJsons.length) await this.verifyRows(pinned, manifest, rowJsons);
     await this.verifyDataset(pinned, rowJsons.length);
   }
+  /**
+   * After a backup from before migration 010 restored its status lists as HAIP (1, the conservative
+   * value for a list that may hold HAIP credentials), mark them the way migrations 010 and 011 do:
+   * 1 only for a list that an administrator credential references, else 0. Only called when both
+   * datasets came from that older backup and issued_credentials was restored with it.
+   */
+  async remarkLegacyStatusListHaip(policy: SqliteDatasetInspectionPolicy): Promise<void> {
+    if (
+      this.mode !== 'write' ||
+      policy.dataset.id !== 'core.status_lists' ||
+      policy.schema.table !== 'status_lists' ||
+      'parent' in policy.schema
+    )
+      throw error();
+    const owner = restoreOwnershipPredicate(policy, this.identity.tenantId, 'status_lists');
+    await this.assertLive();
+    await this.authorize();
+    const result = await this.database.execute(
+      `UPDATE "status_lists" SET "haip_signing_required" = 0
+        WHERE ${this.guardSql()} AND ${owner.sql} AND "haip_signing_required" = 1
+          AND NOT EXISTS (
+            SELECT 1 FROM "issued_credentials" AS "legacy_credential"
+             WHERE "legacy_credential"."status_list_internal_id" = "status_lists"."internal_id"
+               AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')`,
+      [...this.guard(), ...owner.params]
+    );
+    if (!result.success) throw error();
+  }
   /** Readback only: missing or changed rows fail without repairing them during verification. */
   async verifyRow(
     policy: SqliteDatasetInspectionPolicy,
@@ -1419,6 +1448,23 @@ export class SqliteRestoreTarget {
       const type = row[column][0];
       const inlineType = SQLITE_STORAGE_CLASSES.has(type);
       const params: unknown[] = inlineType ? [] : [type];
+      if (
+        policy.dataset.id === 'core.status_lists' &&
+        column === 'haip_signing_required' &&
+        row[column][0] === 'integer' &&
+        row[column][1] === '1'
+      ) {
+        // A backup from before migration 010 restores every list as 1 and then lowers the lists
+        // that hold no administrator credential, as the migration does. A stored 0 is accepted
+        // only for such a list; any other value must still equal the source.
+        return {
+          sql: `typeof("${column}")='integer' AND ("${column}" = 1 OR ("${column}" = 0 AND NOT EXISTS (
+            SELECT 1 FROM "issued_credentials" AS "legacy_credential"
+             WHERE "legacy_credential"."status_list_internal_id" = "${policy.schema.table}"."internal_id"
+               AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')))`,
+          params: [],
+        };
+      }
       if (parameterByColumn.has(column)) params.push(parameterByColumn.get(column));
       return {
         sql: `typeof("${column}")=${inlineType ? `'${type}'` : '?'} AND "${column}" COLLATE BINARY IS ${values[index]}`,
