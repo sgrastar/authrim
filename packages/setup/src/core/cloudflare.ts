@@ -192,14 +192,22 @@ class CloudflareApiDeadlineNotSentError extends Error {
 }
 
 /**
- * The request was refused or cut off by its own deadline (not sent, or its timer fired). Callers
- * that derive the request's timeout from an operation deadline treat this as that deadline.
+ * The request was refused or cut off by its own deadline (not sent, or its timer fired), possibly
+ * wrapped on the way out (a retry summary ending in "(request timeout)", or a Workers API
+ * "outcome unknown" error carrying it as its cause). Callers that derive the request's timeout
+ * from an operation deadline treat this as that deadline. A caller abort or a network failure
+ * is not a deadline.
  */
 export function isCloudflareApiDeadlineError(error: unknown): boolean {
-  return (
-    error instanceof CloudflareApiDeadlineNotSentError ||
-    (error instanceof CloudflareApiRequestInterruptedError && error.reason === 'timeout')
-  );
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth++) {
+    if (current instanceof CloudflareApiDeadlineNotSentError) return true;
+    if (current instanceof CloudflareApiRequestInterruptedError)
+      return current.reason === 'timeout';
+    if (/\(request timeout\)$/u.test(current.message)) return true;
+    current = current.cause;
+  }
+  return false;
 }
 
 class CloudflareApiRequestInterruptedError extends Error {
