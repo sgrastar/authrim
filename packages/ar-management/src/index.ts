@@ -936,6 +936,7 @@ import {
 import { schedulerErrorMeta } from './scheduler-error-meta';
 import { processStatementConsentProjectionJobs } from './statement-consent-projection-jobs';
 import { processTenantDisasterRecoveryLookupReprojection } from './tenant-disaster-recovery-lookup';
+import { processTenantDisasterRecoveryDeletionReassert } from './tenant-disaster-recovery-reassert';
 import {
   getNativeSSOSettingsConfig,
   updateNativeSSOConfig,
@@ -4478,6 +4479,20 @@ async function handleCoveredScheduled(
     });
   }
   {
+    try {
+      // Before the Lookup reprojection: a recovery reaches it only after this stage completed.
+      const reassert = await processTenantDisasterRecoveryDeletionReassert(env);
+      if (reassert.processed) {
+        log.info('Tenant disaster recovery deletion reassert advanced', {
+          operationId: reassert.operationId,
+          done: reassert.done,
+        });
+      }
+    } catch (error) {
+      log.warn('Tenant disaster recovery deletion reassert failed', {
+        ...schedulerErrorMeta(error),
+      });
+    }
     try {
       const recovery = await processTenantDisasterRecoveryLookupReprojection(env);
       if (recovery.processed) {

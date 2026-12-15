@@ -9,7 +9,7 @@
  *   verified email, a passkey, an active authenticator, a sign-in, a linked provider), or that is
  *   no longer a registered person's, keeps its account and loses only its mark (the sign-up's own
  *   clear may have failed).
- * - It is then deleted by the shared saga (account-deletion.ts): its tombstone keeps no keyed
+ * - It is then deleted by the shared deletion runner (account-deletion.ts): its tombstone keeps no keyed
  *   fingerprint of the address (the person may sign up again), and the audit records the system
  *   with the reason, never the address.
  * - An account whose route was never published (its creation stopped before the directory
@@ -32,6 +32,7 @@ import {
   ensureDatabaseAdapter,
   isDatabaseSource,
   resolveEffectiveSettings,
+  systemLifecycleAuditActor,
   type DatabaseAdapter,
   type Env,
   type Logger,
@@ -43,15 +44,10 @@ import {
 } from '@authrim/ar-lib-core';
 import { AccountCreationOperationRepository } from './account-creation-operation';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
-import { deleteAccount, type AccountDeletionSessionEnd } from './account-deletion';
+import { deleteAccount } from './account-deletion';
+import type { AccountDeletionRunResult } from './account-deletion-runner';
 import { releaseAbandonedAccountRouteAllocation } from './account-directory-producer';
-import {
-  AccountDeletionHeldError,
-  hasUnfinishedAccountDeletion,
-  prepareUnpublishedAccountDirectoryRemoval,
-} from './account-directory-removal-producer';
 import { CrossShardAccountExactSearchService } from './cross-shard-account-list';
-import { auditSessionEndLogoutStarted, enqueueSessionEndLogout } from './session-end-logout';
 
 const SETTINGS_ENABLED = 'account-lifecycle.registration.cleanup_enabled';
 const SETTINGS_MAX = 'account-lifecycle.registration.cleanup_max_per_run';
@@ -82,6 +78,12 @@ export type RegistrationCleanupOutcome =
   | 'held'
   | 'route_unpublished'
   | 'route_unavailable'
+  /** Accepted by the deletion runner, finishing in the background: the mark stays (this run's). */
+  | 'deletion_accepted'
+  /** Refused for now (a later request recorded, a creation in flight): moved later. */
+  | 'deletion_postponed'
+  /** Refused for good (another kind of deletion under way, not deletable): the mark goes. */
+  | 'deletion_skipped'
   | 'failed';
 
 export interface RegistrationCleanupTarget {
@@ -227,42 +229,6 @@ async function postpone(
   );
 }
 
-/** Ends the deleted account's sessions downstream (an unfinished sign-up normally has none). */
-function systemSessionEnd(env: Env, tenantId: string, log: Logger): AccountDeletionSessionEnd {
-  return async (operationId, work) => {
-    const ended: Parameters<Parameters<AccountDeletionSessionEnd>[1]>[0] = [];
-    try {
-      return await work(ended);
-    } finally {
-      if (ended.length > 0) {
-        const trigger = {
-          action: 'user.deleted' as const,
-          operationId,
-          actorId: 'system:registration_cleanup',
-        };
-        try {
-          const jobIds = await enqueueSessionEndLogout(env, {
-            tenantId,
-            sessions: ended,
-            trigger,
-          });
-          await auditSessionEndLogoutStarted(env, {
-            tenantId,
-            sessions: ended,
-            trigger,
-            jobIds,
-            log,
-          });
-        } catch (error) {
-          log.error('Downstream logout of a cleaned-up sign-up not started', {
-            error: errorCode(error),
-          });
-        }
-      }
-    }
-  };
-}
-
 function routeAdapter(env: Env, bindingRef: string, partition: 'core' | 'pii'): DatabaseAdapter {
   const source = (env as unknown as Record<string, unknown>)[bindingRef];
   if (!isDatabaseSource(source)) throw new Error('registration_cleanup_route_binding_unavailable');
@@ -375,21 +341,9 @@ async function cleanUpOne(
     await dropMark(core, tenantId, row);
     return 'already_deleted';
   }
-  const unfinished =
-    account.lifecycle_state === 'deleting' ||
-    (account.lifecycle_state === 'deleted' &&
-      (await hasUnfinishedAccountDeletion(core, { tenantId, userId: row.user_id })));
-  if (ours && account.lifecycle_state === 'deleted' && !unfinished) {
-    // This clean-up's, finished before its audit was written (or its mark dropped): both now,
-    // with an unpublished one's allocation.
-    const creation = await unpublishedCreation(core, tenantId, account);
-    if (creation) await releaseDeletedCreationAllocation(env, creation.publication, stats);
-    await auditDeletion(env, tenantId, row, row.expires_at);
-    await dropMark(core, tenantId, row);
-    return 'deleted';
-  }
-  // This clean-up's deletion begun before is resumed as it was (nothing checked again).
-  const resuming = ours && unfinished;
+  // This clean-up's deletion begun before is resumed as it was (nothing checked again): the
+  // runner adopts it from its stored plan, finished or not, and its audit and mark follow.
+  const resuming = ours && removed;
   if (!resuming && account.registration_state !== 'registered') {
     await dropMark(core, tenantId, row);
     return 'not_registered';
@@ -419,7 +373,7 @@ async function cleanUpOne(
   const routes = await new CrossShardAccountExactSearchService(env).find({
     tenantId,
     identifier: row.user_id,
-    purpose: 'account_delete_retry',
+    purpose: 'account_delete',
   });
   const route = routes.length === 1 && routes[0].legacyUserId === row.user_id ? routes[0] : null;
   if (!route || route.coreBindingRef !== shard.bindingRef) {
@@ -440,36 +394,95 @@ async function cleanUpOne(
   // The deletion is this clean-up's from here (its time decided now, kept for its audit).
   const decidedAt = ours ? row.expires_at : nowSeconds;
   if (!ours && !(await beginDeletion(core, tenantId, row, nowSeconds))) return 'route_unavailable';
-  let deleted: Awaited<ReturnType<typeof deleteAccount>>;
-  try {
-    deleted = await deleteAccount(env, {
-      tenantId,
-      userId: row.user_id,
-      core,
-      pii,
-      // No keyed fingerprint of the address: the person may sign up again with it.
-      email: null,
-      tombstone: {
-        deletedBy: 'system',
-        reason: 'registration_abandoned',
-        metadata: { source: 'registration_cleanup', flow: row.flow },
-      },
-      endSessions: systemSessionEnd(env, tenantId, log),
-    });
-  } catch (error) {
-    // A hold placed after the first check: refused by the prepared move, the account as it was.
-    if (error instanceof AccountDeletionHeldError) deleted = { status: 'held', holdId: '' };
-    else throw error;
+  const result = await deleteAccount(env, {
+    tenantId,
+    userId: row.user_id,
+    core,
+    pii,
+    ...cleanupDeletionRequest(row, nowSeconds, {}),
+  });
+  return settleCleanupDeletion(env, {
+    tenantId,
+    core,
+    row,
+    account,
+    nowSeconds,
+    decidedAt,
+    result,
+    deleted: 'deleted',
+  });
+}
+
+/** The clean-up's deletion request (the runner's plan, decided at acceptance). */
+function cleanupDeletionRequest(
+  row: PendingRow,
+  nowSeconds: number,
+  metadata: Record<string, unknown>
+) {
+  return {
+    kind: 'delete' as const,
+    source: 'registration_cleanup',
+    // No keyed fingerprint of the address: the person may sign up again with it.
+    email: null,
+    tombstone: {
+      deletedBy: 'system',
+      reason: 'registration_abandoned',
+      metadata: { source: 'registration_cleanup', flow: row.flow, ...metadata },
+    },
+    actor: systemLifecycleAuditActor('registration_cleanup'),
+    requestedAtMs: nowSeconds * 1000,
+  };
+}
+
+/**
+ * The runner's result, as the clean-up takes it (spec S6 PR 2a §7): completed → audit and mark
+ * dropped; accepted → the mark stays (this clean-up's: the next run resumes it and writes the
+ * audit once it completes); superseded or a creation in flight → moved later; held → moved
+ * later (24 h); another deletion under way or not deletable → the mark goes. An account this
+ * clean-up already deleted that the runner no longer finds deletable (an earlier saga finished
+ * it) counts as completed.
+ */
+async function settleCleanupDeletion(
+  env: Env,
+  input: {
+    tenantId: string;
+    core: DatabaseAdapter;
+    row: PendingRow;
+    account: AccountRow;
+    nowSeconds: number;
+    decidedAt: number;
+    result: AccountDeletionRunResult;
+    deleted: 'deleted' | 'deleted_unpublished';
+    onCompleted?: () => Promise<void>;
   }
-  if (deleted.status === 'held') {
-    await abandonDeletion(core, tenantId, row, nowSeconds, RETRY_HELD_SECONDS);
-    return 'held';
+): Promise<RegistrationCleanupOutcome> {
+  const { tenantId, core, row, nowSeconds, decidedAt, result } = input;
+  const owned = { ...row, created_at: 0, expires_at: decidedAt };
+  const finishedBefore =
+    result.outcome === 'not_deletable' &&
+    row.created_at === 0 &&
+    input.account.lifecycle_state === 'deleted';
+  switch (finishedBefore ? 'completed' : result.outcome) {
+    case 'completed':
+      await input.onCompleted?.();
+      // The audit before the mark goes: a failure keeps the mark (this clean-up's), and the next
+      // run writes the same audit.
+      await auditDeletion(env, tenantId, row, decidedAt);
+      await dropMark(core, tenantId, owned);
+      return input.deleted;
+    case 'accepted':
+      return 'deletion_accepted';
+    case 'held':
+      await abandonDeletion(core, tenantId, row, nowSeconds, RETRY_HELD_SECONDS);
+      return 'held';
+    case 'superseded':
+    case 'creation_in_flight':
+      await abandonDeletion(core, tenantId, row, nowSeconds, RETRY_UNPUBLISHED_SECONDS);
+      return 'deletion_postponed';
+    default:
+      await dropMark(core, tenantId, owned);
+      return 'deletion_skipped';
   }
-  // The audit before the mark goes: a failure keeps the mark (this clean-up's), and the next run
-  // writes the same audit.
-  await auditDeletion(env, tenantId, row, decidedAt);
-  await dropMark(core, tenantId, { ...row, created_at: 0, expires_at: decidedAt });
-  return 'deleted';
 }
 
 /**
@@ -606,37 +619,27 @@ async function cleanUpUnpublished(
     return 'limit';
   }
   const decidedAt = ours ? row.expires_at : nowSeconds;
-  let deleted: Awaited<ReturnType<typeof deleteAccount>>;
-  try {
-    deleted = await deleteAccount(env, {
-      tenantId,
-      userId: row.user_id,
-      core,
-      pii,
-      email: null,
-      tombstone: {
-        deletedBy: 'system',
-        reason: 'registration_abandoned',
-        metadata: { source: 'registration_cleanup', flow: row.flow, route: 'unpublished' },
-      },
-      endSessions: systemSessionEnd(env, tenantId, input.log),
-      prepareRemoval: (removal) =>
-        prepareUnpublishedAccountDirectoryRemoval(env, { ...removal, creation }, nowSeconds),
-    });
-  } catch (error) {
-    if (error instanceof AccountDeletionHeldError) deleted = { status: 'held', holdId: '' };
-    else throw error;
-  }
-  if (deleted.status === 'held') {
-    // A hold placed since the check: the account stays, as the hold requires; its creation stays
-    // given up (a creation under a hold is not resumed).
-    await abandonDeletion(core, tenantId, row, nowSeconds, RETRY_HELD_SECONDS);
-    return 'held';
-  }
-  await releaseDeletedCreationAllocation(env, creation, input.stats);
-  await auditDeletion(env, tenantId, row, decidedAt);
-  await dropMark(core, tenantId, { ...row, created_at: 0, expires_at: decidedAt });
-  return 'deleted_unpublished';
+  // The runner deletes it on its creation's route (the plan records it unpublished: the creation
+  // blocked at acceptance, its reservations released). A hold placed since the check keeps the
+  // account, its creation given up (a creation under a hold is not resumed).
+  const result = await deleteAccount(env, {
+    tenantId,
+    userId: row.user_id,
+    core,
+    pii,
+    ...cleanupDeletionRequest(row, nowSeconds, { route: 'unpublished' }),
+  });
+  return settleCleanupDeletion(env, {
+    tenantId,
+    core,
+    row,
+    account,
+    nowSeconds,
+    decidedAt,
+    result,
+    deleted: 'deleted_unpublished',
+    onCompleted: () => releaseDeletedCreationAllocation(env, creation, input.stats),
+  });
 }
 
 /**
@@ -702,6 +705,9 @@ export async function processRegistrationPendingCleanup(
     held: 0,
     route_unpublished: 0,
     route_unavailable: 0,
+    deletion_accepted: 0,
+    deletion_postponed: 0,
+    deletion_skipped: 0,
     failed: 0,
     skippedTenants: 0,
   };

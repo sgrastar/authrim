@@ -162,6 +162,7 @@ function follower(): AccountAuthStateFollower {
         auditStore: createMemoryAccountLifecycleAuditStore(),
         readKeys: async () => KEYS,
         endSessions: async () => undefined,
+        sessionsEnded: async () => undefined,
         eraseIdentifierValues: async () => undefined,
         attemptImmediate: async () => undefined,
         tenantRetentionDays: async () => 30,

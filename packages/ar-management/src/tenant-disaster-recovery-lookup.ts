@@ -443,6 +443,13 @@ function nextStage(
   return transitions[stage];
 }
 
+/** Exported for the restore ordering test (reassert before the reprojection's source reads). */
+export function tenantDisasterRecoveryLookupSourceSql(
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
+) {
+  return sourceSql(stage);
+}
+
 function sourceSql(
   stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
 ) {
@@ -471,6 +478,8 @@ function sourceSql(
              ORDER BY created_at, account_id LIMIT ?`;
   }
   if (stage === 'external_core') {
+    // A deletion keeps the account's passkeys while its route is retired (retire_deleted): such
+    // a row has no route to project and is no Lookup identifier any more, so it is not read.
     return `SELECT id, tenant_id, user_id, provider_id, provider_user_id, created_at
               FROM (
                 SELECT 'passkey:' || id AS id, tenant_id, user_id,
@@ -487,6 +496,12 @@ function sourceSql(
                    AND phase IN ('active', 'upgrading')
               ) authority
              WHERE tenant_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM identity_accounts account
+                  WHERE account.tenant_id = authority.tenant_id
+                    AND account.id = 'account:' || authority.user_id
+                    AND account.lifecycle_state IN ('deleting', 'deleted')
+               )
                AND (created_at > ? OR (created_at = ? AND id > ?))
              ORDER BY created_at, id LIMIT ?`;
   }

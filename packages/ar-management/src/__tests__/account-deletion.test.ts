@@ -1,161 +1,167 @@
 /**
- * The shared account deletion saga (account-deletion.ts): a legal hold refuses it before anything
- * changes; otherwise its steps run in the deletion-race rules' order, inside the caller's
- * session-end wrapper, with the tombstone the caller asks for.
+ * The callers' entry to the account deletion runner (account-deletion.ts; spec S6 PR 2a §7): the
+ * request is mapped onto the runner's plan (with the tombstone decided first), a refusal is
+ * returned as the runner decides it, a deletion of another kind under way is
+ * `deletion_in_progress`, and a failure after acceptance converges to `accepted` (the primary
+ * holds the deletion; recovery finishes it). Over the real schemas (account-deletion-fixture).
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DatabaseAdapter, Env } from '@authrim/ar-lib-core';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { systemLifecycleAuditActor, type Env } from '@authrim/ar-lib-core';
 
-const calls: string[] = [];
-const mocks = vi.hoisted(() => ({
-  hold: vi.fn(),
-  prepareTombstone: vi.fn(),
-  writeTombstone: vi.fn(),
-  prepareRemoval: vi.fn(),
-  fence: vi.fn(),
-  erase: vi.fn(),
-  ready: vi.fn(),
-  attempt: vi.fn(),
-  transition: vi.fn(),
-  deleteRuntimeUser: vi.fn(),
-  eraseIdentifiers: vi.fn(),
-}));
-
-vi.mock('../account-legal-hold-guard', () => ({ findActiveAccountLegalHold: mocks.hold }));
-vi.mock('../account-tombstone-write', () => ({
+const mocks = vi.hoisted(() => ({ prepareTombstone: vi.fn() }));
+vi.mock('../account-tombstone-write', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-tombstone-write')>()),
   prepareAccountTombstone: mocks.prepareTombstone,
-  writeAccountTombstone: mocks.writeTombstone,
 }));
-vi.mock('../account-directory-removal-producer', () => ({
-  prepareAccountDirectoryRemoval: mocks.prepareRemoval,
-  fenceAccountDeletion: mocks.fence,
-  eraseAccountPiiAfterDirectoryRemovalPrepared: mocks.erase,
-  markAccountDirectoryRemovalsReady: mocks.ready,
-  attemptImmediateAccountDirectoryRemovals: mocks.attempt,
-}));
-vi.mock('../session-end-logout', () => ({ transitionEndingSessions: mocks.transition }));
-vi.mock('../account-identifier-erasure', () => ({
-  eraseAccountIdentifierValues: mocks.eraseIdentifiers,
-}));
-vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
-  return {
-    ...actual,
-    CanonicalIdentityRepository: class {},
-    CanonicalRuntimeUserWriter: class {
-      deleteRuntimeUser = mocks.deleteRuntimeUser;
-    },
-  };
-});
 
 const { deleteAccount, deleteAccountAuthorizationRows } = await import('../account-deletion');
 const { coreSchemaDatabase } = await import('./core-schema-sqlite');
+const { deletionFixture, rowSnapshot, TENANT } = await import('./helpers/account-deletion-fixture');
 
-const coreBatch = vi.fn(async (statements: Array<{ sql: string; params: unknown[] }>) => {
-  calls.push('authorization_rows_delete');
-  return statements.map(() => ({ success: true, rowsAffected: 0 }));
+const env = {} as Env;
+let fixture: ReturnType<typeof deletionFixture> | null = null;
+
+afterEach(() => {
+  fixture?.close();
+  fixture = null;
+  vi.clearAllMocks();
 });
-const core = { name: 'core', batch: coreBatch } as unknown as DatabaseAdapter;
-const pii = { name: 'pii' } as unknown as DatabaseAdapter;
-const env = { ACCOUNT_DIRECTORY: {} } as unknown as Env;
+
+async function seeded(userId = 'user-a') {
+  fixture = deletionFixture();
+  await fixture.seedAccount(userId);
+  fixture.seedPersonalData(userId);
+  mocks.prepareTombstone.mockResolvedValue({ emailBlindIndex: 'email-index-a', retentionDays: 45 });
+  return fixture;
+}
 
 function input(
-  endSessions = vi.fn(async (_operationId: string, work: (ended: never[]) => Promise<unknown>) => {
-    calls.push('sessions_start');
-    const result = await work([]);
-    calls.push('sessions_end');
-    return result;
-  })
-) {
+  f: ReturnType<typeof deletionFixture>,
+  overrides: Partial<Parameters<typeof deleteAccount>[1]> = {}
+): Parameters<typeof deleteAccount>[1] {
   return {
-    tenantId: 't1',
-    userId: 'u1',
-    core,
-    pii,
-    email: null,
-    tombstone: { deletedBy: 'system', reason: 'registration_abandoned', metadata: { source: 'x' } },
-    endSessions: endSessions as never,
+    tenantId: TENANT,
+    userId: 'user-a',
+    core: f.core.adapter,
+    pii: f.pii.adapter,
+    kind: 'delete',
+    source: 'admin_user_delete',
+    email: 'a@example.com',
+    tombstone: { deletedBy: 'admin', reason: 'admin_action', metadata: { source: 'admin_api' } },
+    actor: systemLifecycleAuditActor('test-admin'),
+    requestedAtMs: f.now.ms,
+    newRequest: true,
+    ports: f.ports(),
+    ...overrides,
   };
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  calls.length = 0;
-  mocks.hold.mockResolvedValue(null);
-  mocks.prepareTombstone.mockImplementation(async () => {
-    calls.push('tombstone_prepare');
-    return { emailBlindIndex: null, retentionDays: 90 };
-  });
-  for (const [name, mock] of [
-    ['removal_prepare', mocks.prepareRemoval],
-    ['fence', mocks.fence],
-    ['tombstone_write', mocks.writeTombstone],
-    ['erase', mocks.erase],
-    ['erase_identifiers', mocks.eraseIdentifiers],
-    ['runtime_user_delete', mocks.deleteRuntimeUser],
-    ['removal_ready', mocks.ready],
-    ['removal_attempt', mocks.attempt],
-  ] as const) {
-    mock.mockImplementation(async () => {
-      calls.push(name);
-      return name === 'removal_prepare' ? ['removal'] : undefined;
-    });
-  }
-  mocks.transition.mockImplementation(
-    async (_env: Env, _ended: unknown, input: { lifecycle: string }) => {
-      calls.push(`auth_${input.lifecycle}`);
-    }
-  );
-});
+function lifecycle(f: ReturnType<typeof deletionFixture>, userId = 'user-a') {
+  return (
+    f.core.db
+      .prepare('SELECT lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND user_id = ?')
+      .get(TENANT, userId) as { lifecycle_state: string }
+  ).lifecycle_state;
+}
 
 describe('the shared account deletion', () => {
-  it('runs its steps in the deletion-race order inside the session-end wrapper', async () => {
-    await expect(deleteAccount(env, input())).resolves.toEqual({ status: 'deleted' });
-    expect(calls).toEqual([
-      'tombstone_prepare',
-      'sessions_start',
-      'auth_deleting',
-      'removal_prepare',
-      'fence',
-      'tombstone_write',
-      'erase',
-      // The stored identifiers and identifier-source values imported for the account.
-      'erase_identifiers',
-      'runtime_user_delete',
-      // Its direct role assignments and group memberships, after the account is deleted.
-      'authorization_rows_delete',
-      'auth_deleted',
-      'removal_ready',
-      'removal_attempt',
-      'sessions_end',
-    ]);
-    expect(mocks.prepareTombstone).toHaveBeenCalledWith(env, { tenantId: 't1', email: null });
-    expect(mocks.writeTombstone).toHaveBeenCalledWith(
-      pii,
+  it('runs the runner with the request: plan, tombstone decided first, result returned', async () => {
+    const f = await seeded();
+    const result = await deleteAccount(env, input(f));
+    // The directory is not applied in the fixture: the removal stays pending (accepted).
+    expect(result).toEqual(
       expect.objectContaining({
-        tenantId: 't1',
-        userId: 'u1',
-        deletedBy: 'system',
-        reason: 'registration_abandoned',
+        outcome: 'accepted',
+        deletionId: expect.stringMatching(/^account-delete:[0-9a-f]{32}$/) as unknown,
+        retentionDays: 45,
       })
     );
-    // No erasure time given: the producer's own (two arguments, as the administrator's delete).
-    expect(mocks.erase).toHaveBeenCalledWith(pii, { tenantId: 't1', userId: 'u1', core });
-    expect(mocks.eraseIdentifiers).toHaveBeenCalledWith(env, { tenantId: 't1', userId: 'u1' });
-    expect(coreBatch.mock.calls[0][0]).toEqual([
-      {
-        sql: 'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?',
-        params: ['t1', 'u1'],
+    expect(mocks.prepareTombstone).toHaveBeenCalledWith(env, {
+      tenantId: TENANT,
+      email: 'a@example.com',
+    });
+    expect(lifecycle(f)).toBe('deleted');
+    const tombstone = f.pii.db
+      .prepare(
+        `SELECT email_blind_index, deleted_by, deletion_reason, deletion_metadata_json
+           FROM pii_erasure_tombstones
+          WHERE tenant_id = ? AND user_id = ? AND erasure_kind = 'tombstone'`
+      )
+      .get(TENANT, 'user-a') as Record<string, string>;
+    expect(tombstone).toEqual(
+      expect.objectContaining({
+        email_blind_index: 'email-index-a',
+        deleted_by: 'admin',
+        deletion_reason: 'admin_action',
+      })
+    );
+    expect(JSON.parse(tombstone.deletion_metadata_json)).toEqual(
+      expect.objectContaining({ source: 'admin_api' })
+    );
+  });
+
+  it('returns a refusal as the runner decides it, nothing changed (a legal hold)', async () => {
+    const f = await seeded();
+    f.core.db
+      .prepare(
+        `UPDATE identity_accounts SET legal_hold_state = 'active', legal_hold_active = 1,
+            active_legal_hold_id = 'hold-1' WHERE tenant_id = ? AND user_id = ?`
+      )
+      .run(TENANT, 'user-a');
+    const before = [rowSnapshot(f.core.db), rowSnapshot(f.pii.db), rowSnapshot(f.admin.db)];
+    await expect(deleteAccount(env, input(f))).resolves.toEqual(
+      expect.objectContaining({ outcome: 'held' })
+    );
+    expect([rowSnapshot(f.core.db), rowSnapshot(f.pii.db), rowSnapshot(f.admin.db)]).toEqual(
+      before
+    );
+  });
+
+  it('converges a failure after acceptance to accepted (the primary holds the deletion)', async () => {
+    const f = await seeded();
+    const ports = f.ports({
+      eraseIdentifierValues: async () => {
+        throw new Error('identifier_store_down');
       },
-      {
-        sql: 'DELETE FROM group_memberships WHERE tenant_id = ? AND subject_id = ?',
-        params: ['t1', 'u1'],
+    });
+    await expect(deleteAccount(env, input(f, { ports }))).resolves.toEqual(
+      expect.objectContaining({ outcome: 'accepted' })
+    );
+    expect(lifecycle(f)).toBe('deleting');
+  });
+
+  it('rethrows a failure before acceptance (nothing held)', async () => {
+    const f = await seeded();
+    const ports = f.ports({
+      tenantRetentionDays: async () => {
+        throw new Error('settings_down');
       },
-      {
-        sql: 'DELETE FROM dynamic_group_evaluations WHERE tenant_id = ? AND user_id = ?',
-        params: ['t1', 'u1'],
+      readKeys: async () => {
+        throw new Error('keys_down');
       },
-    ]);
+    });
+    const before = rowSnapshot(f.core.db);
+    await expect(deleteAccount(env, input(f, { ports }))).rejects.toThrow();
+    expect(lifecycle(f)).toBe('active');
+    expect(rowSnapshot(f.core.db)).toEqual(before);
+  });
+
+  it('answers deletion_in_progress for a request of another kind while one is under way', async () => {
+    const f = await seeded();
+    const failing = f.ports({
+      eraseIdentifierValues: async () => {
+        throw new Error('identifier_store_down');
+      },
+    });
+    await expect(
+      deleteAccount(
+        env,
+        input(f, { kind: 'anonymize', source: 'admin_user_anonymize', ports: failing })
+      )
+    ).resolves.toEqual(expect.objectContaining({ outcome: 'accepted' }));
+    await expect(deleteAccount(env, input(f))).resolves.toEqual(
+      expect.objectContaining({ outcome: 'deletion_in_progress' })
+    );
   });
 
   it('removes the subject authorization rows on its own shard only (two account shards)', async () => {
@@ -196,16 +202,5 @@ describe('the shared account deletion', () => {
     await deleteAccountAuthorizationRows(shardA.adapter, { tenantId: 't1', userId: 'u1' });
     shardA.db.close();
     shardB.db.close();
-  });
-
-  it('refuses a held account before anything changes', async () => {
-    mocks.hold.mockResolvedValue({ holdId: 'hold-1' });
-    const endSessions = vi.fn();
-    await expect(deleteAccount(env, input(endSessions as never))).resolves.toEqual({
-      status: 'held',
-      holdId: 'hold-1',
-    });
-    expect(endSessions).not.toHaveBeenCalled();
-    expect(calls).toEqual([]);
   });
 });

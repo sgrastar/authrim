@@ -5,6 +5,9 @@
 //   (xii)  the custom-fields bulk rewrite (CAS on the value read and on a live account);
 //   (xiv)  role assignment (JIT) and group membership vs acceptance, both orders, plus an absent
 //          subject;
+//   (xiv-b) the manual add (lock, revision bump, insert and reactivation in one batch): an
+//          acceptance committed after its first round trip finds nothing written after it, and
+//          an acceptance that deletes the evaluation row while the writer runs is not undone;
 //   (xvii) the H7 bulk expiry: a membership added after the listing whose subject is accepted
 //          while the batch runs gets no evaluation row.
 // Runs only with AUTHRIM_AWS_TEST_DATABASE_URL.
@@ -20,6 +23,7 @@ import {
   PostgresAdapter,
   SubjectRemovedError,
   upsertGroupMembership,
+  writeGroupMembership,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
@@ -278,6 +282,129 @@ const ACCEPT_SQL = `UPDATE identity_accounts SET lifecycle_state = 'deleting', u
     await expect(createPasskey('user-absent')).rejects.toBeInstanceOf(SubjectRemovedError);
     expect(await rowsOf('role_assignments', 'subject_id', 'user-absent')).toBe(0);
     expect(await rowsOf('passkeys', 'user_id', 'user-absent')).toBe(0);
+  });
+
+  /** The writer's adapter, `afterFirst` run once right after its first call returns. */
+  function hookedWriter(afterFirst: () => Promise<void>): DatabaseAdapter {
+    let fired = false;
+    const after = async <T>(result: T): Promise<T> => {
+      if (!fired) {
+        fired = true;
+        await afterFirst();
+      }
+      return result;
+    };
+    // The writer's own methods (a spread would drop the prototype's, and the adapter check with
+    // them), these overridden.
+    return Object.assign(Object.create(writer) as object, {
+      query: async (sql: string, params?: unknown[], options?: never) =>
+        after(await writer.query(sql, params, options)),
+      queryOne: async (sql: string, params?: unknown[], options?: never) =>
+        after(await writer.queryOne(sql, params, options)),
+      execute: async (sql: string, params?: unknown[]) => after(await writer.execute(sql, params)),
+      batch: async (statements: Parameters<PostgresAdapter['batch']>[0]) =>
+        after(await writer.batch(statements)),
+      batchWithResults: async (statements: Parameters<PostgresAdapter['batch']>[0]) =>
+        after(await writer.batchWithResults(statements)),
+    }) as unknown as DatabaseAdapter;
+  }
+  const membershipRows = async (userId: string) => ({
+    memberships: (
+      await holder.query(
+        `SELECT id, lifecycle_state FROM group_memberships WHERE tenant_id = $1 AND subject_id = $2
+          ORDER BY id`,
+        [TENANT, userId]
+      )
+    ).rows,
+    evaluations: (
+      await holder.query(
+        `SELECT eval_key, CAST(input_revision AS TEXT) AS revision FROM dynamic_group_evaluations
+          WHERE tenant_id = $1 AND eval_kind = 'user_evaluation' AND user_id = $2`,
+        [TENANT, userId]
+      )
+    ).rows,
+  });
+
+  it('(xiv-b) a revoked row is not reactivated after an acceptance that commits meanwhile', async () => {
+    await seedAccount('user-xiv-d');
+    await holder.query(
+      `INSERT INTO group_memberships (id, tenant_id, group_id, subject_id, assignment_source,
+         source_ref, lifecycle_state, created_at, updated_at)
+       VALUES ('m-xiv-d', $1, 'team', 'user-xiv-d', 'manual', '', 'revoked', 1, 1)`,
+      [TENANT]
+    );
+    let atAcceptance: Awaited<ReturnType<typeof membershipRows>> | null = null;
+    const account = hookedWriter(async () => {
+      await holder.query(ACCEPT_SQL, [TENANT, 'user-xiv-d', 2]);
+      atAcceptance = await membershipRows('user-xiv-d');
+    });
+    const outcome = await writeGroupMembership(
+      { metadata: writer, account },
+      TENANT,
+      'user-xiv-d',
+      { groupId: 'team', source: 'manual' }
+    ).then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error })
+    );
+    expect(atAcceptance).not.toBeNull();
+    expect(await membershipRows('user-xiv-d')).toEqual(atAcceptance);
+    if ('error' in outcome) expect(outcome.error).toBeInstanceOf(SubjectRemovedError);
+    expect(await lifecycle('user-xiv-d')).toBe('deleting');
+  });
+
+  it('(xiv-b) the revision bump does not re-insert the row a concurrent deletion deleted', async () => {
+    await seedAccount('user-xiv-e');
+    await holder.query(
+      `INSERT INTO dynamic_group_evaluations (tenant_id, eval_kind, eval_key, user_id,
+         input_revision, updated_at) VALUES ($1, 'user_evaluation', 'user-xiv-e', 'user-xiv-e', 1, 1)`,
+      [TENANT]
+    );
+    // After the writer's first round trip: acceptance and the deletion's DELETE of the
+    // evaluation row, uncommitted while the writer goes on, committed once the writer waits on
+    // it (or has finished).
+    let stop = false;
+    const waiting = async () => {
+      while (!stop) {
+        const { rows } = await admin.query<{ n: string }>(
+          `SELECT CAST(COUNT(*) AS TEXT) AS n FROM pg_stat_activity
+            WHERE datname = $1 AND wait_event_type = 'Lock'`,
+          [name]
+        );
+        if (Number(rows[0].n) > 0) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+    };
+    let opened!: () => void;
+    const deletionOpen = new Promise<void>((resolve) => {
+      opened = resolve;
+    });
+    const account = hookedWriter(async () => {
+      await holder.query('BEGIN');
+      await holder.query(ACCEPT_SQL, [TENANT, 'user-xiv-e', 2]);
+      await holder.query(
+        `DELETE FROM dynamic_group_evaluations WHERE tenant_id = $1 AND user_id = $2`,
+        [TENANT, 'user-xiv-e']
+      );
+      opened();
+    });
+    const call = writeGroupMembership({ metadata: writer, account }, TENANT, 'user-xiv-e', {
+      groupId: 'team',
+      source: 'manual',
+    }).then(
+      (value) => ({ value }),
+      (error: unknown) => ({ error })
+    );
+    try {
+      await deletionOpen;
+      await Promise.race([waiting(), call]);
+    } finally {
+      stop = true;
+      await holder.query('COMMIT');
+    }
+    await call;
+    expect((await membershipRows('user-xiv-e')).evaluations).toEqual([]);
+    expect(await lifecycle('user-xiv-e')).toBe('deleting');
   });
 
   it('(xvii) a subject added after the listing and accepted meanwhile gets no evaluation row', async () => {

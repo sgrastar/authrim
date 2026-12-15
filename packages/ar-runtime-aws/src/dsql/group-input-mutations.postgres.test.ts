@@ -65,7 +65,11 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
       epoch_or_version BIGINT,created_at BIGINT,updated_at BIGINT,PRIMARY KEY(scope_id,namespace,state_key));
       CREATE TABLE account_pii_records(tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,version BIGINT NOT NULL DEFAULT 0,
       PRIMARY KEY(tenant_id,user_id));
-      CREATE TABLE synthetic_profile(id TEXT PRIMARY KEY,value TEXT)`);
+      CREATE TABLE synthetic_profile(id TEXT PRIMARY KEY,value TEXT);
+      CREATE TABLE identity_accounts(tenant_id TEXT NOT NULL,user_id TEXT NOT NULL,
+      lifecycle_state TEXT NOT NULL,updated_at BIGINT,PRIMARY KEY(tenant_id,user_id));
+      INSERT INTO identity_accounts VALUES ('tenant-a','user-a','active',1)`);
+      // The boundary takes the live-subject lock (K3) on the subject's account row.
       adapter = db;
       if (mode === 'native-postgres') {
         native = new PostgresAdapter({

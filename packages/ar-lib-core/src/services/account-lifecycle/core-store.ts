@@ -55,6 +55,10 @@ const DELETION_COLUMNS_SQL = `,
                      AND g.phase = 'deleting')
                  THEN 1 ELSE 0 END AS guest_deleting`;
 
+/**
+ * The account's lifecycle snapshot. The deletion's hold and route columns are read only with
+ * `deletion: true`, so the read every other caller makes is the same statement as before.
+ */
 export async function readCoreLifecycleSnapshot(
   adapter: DatabaseAdapter,
   input: { tenantId: string; userId: string; expectedAccountId?: string },

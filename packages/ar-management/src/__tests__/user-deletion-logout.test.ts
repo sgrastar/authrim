@@ -514,16 +514,13 @@ async function storedClients(env: TestEnv, sessionId: string) {
 // Tests
 // ---------------------------------------------------------------------------
 
+// The non-routed paths only: a routed account's delete and anonymize run the deletion runner
+// (spec S6 PR 2a §7), whose relying-party logout of the sessions it ends is covered over the real
+// schemas by account-deletion-session-logout.test.ts (acceptance, settle, finalize, failure and
+// recovery) and its HTTP contract by account-deletion-handlers.test.ts.
 const DELETIONS = [
   ['deleting a user', adminUserDeleteHandler, 'user.deleted', false],
-  ['deleting a user in routed account storage', adminUserDeleteHandler, 'user.deleted', true],
   ['anonymizing a user', adminUserAnonymizeHandler, 'user.anonymized', false],
-  [
-    'anonymizing a user in routed account storage',
-    adminUserAnonymizeHandler,
-    'user.anonymized',
-    true,
-  ],
 ] as const;
 
 describe('deleting or anonymizing a user notifies downstream relying parties', () => {
@@ -789,48 +786,5 @@ describe('deleting or anonymizing a user notifies downstream relying parties', (
     expect(statements).toContain(
       'DELETE FROM group_memberships WHERE tenant_id = ? AND subject_id = ?'
     );
-  });
-  it("anonymizing a routed user removes its roles and memberships in the account's database", async () => {
-    mocks.routed = true;
-    const env = createEnv();
-    const { c } = context(env);
-    expect((await adminUserAnonymizeHandler(c)).status).toBe(200);
-    const statements = coreStatements();
-    expect(statements).toContain(
-      'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?'
-    );
-    // Every group membership row of the subject too.
-    expect(statements).toContain(
-      'DELETE FROM group_memberships WHERE tenant_id = ? AND subject_id = ?'
-    );
-    // Organisations and the SCIM user_roles are gone: nothing is deleted from them.
-    expect(statements.some((sql) => /subject_org_membership|user_roles/.test(sql))).toBe(false);
-    expect(mocks.metadataRoleRemoval).not.toHaveBeenCalled();
-  });
-
-  it('finishes anonymizing a routed account a failed anonymization left deleting', async () => {
-    mocks.routed = true;
-    mocks.accountInactive = true;
-    mocks.leftDeleting = true;
-    const env = createEnv();
-    const { c } = context(env);
-    expect((await adminUserAnonymizeHandler(c)).status).toBe(200);
-    expect(mocks.users.has('user-1')).toBe(false);
-    const statements = coreStatements();
-    expect(statements).toContain(
-      'DELETE FROM role_assignments WHERE tenant_id = ? AND subject_id = ?'
-    );
-  });
-
-  it('refuses to anonymize a routed account that is not active, changing nothing', async () => {
-    mocks.routed = true;
-    mocks.accountInactive = true;
-    const env = createEnv();
-    const { c } = context(env);
-    const response = await adminUserAnonymizeHandler(c);
-    expect(response.status).toBe(409);
-    await expect(response.json()).resolves.toMatchObject({ error: 'account_not_active' });
-    expect(mocks.users.has('user-1')).toBe(true);
-    expect(mocks.coreAdapter.execute).not.toHaveBeenCalled();
   });
 });

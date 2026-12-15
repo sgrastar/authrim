@@ -101,6 +101,41 @@ export const OPERATION_ROWS: readonly WiringRow[] = [
     args: ['env-1', { operationId: OP, ownerId: 'owner-1', fencingToken: 5, registryDigest: 'd' }],
   },
   {
+    rpc: 'claimNextTenantDisasterRecoveryDeletionReassert',
+    input: { ownerId: 'owner-1' },
+    ...dr('claimNextDeletionReassert'),
+    args: ['env-1', { ownerId: 'owner-1' }],
+  },
+  {
+    rpc: 'checkpointTenantDisasterRecoveryDeletionReassert',
+    input: {
+      operationId: OP,
+      ownerId: 'owner-1',
+      fencingToken: 5,
+      afterCreatedAt: 1,
+      afterId: 'x',
+      reassertedDelta: 3,
+    },
+    ...dr('checkpointDeletionReassert'),
+    args: [
+      'env-1',
+      {
+        operationId: OP,
+        ownerId: 'owner-1',
+        fencingToken: 5,
+        afterCreatedAt: 1,
+        afterId: 'x',
+        reassertedDelta: 3,
+      },
+    ],
+  },
+  {
+    rpc: 'completeTenantDisasterRecoveryDeletionReassert',
+    input: { operationId: OP, ownerId: 'owner-1', fencingToken: 5 },
+    ...dr('completeDeletionReassert'),
+    args: ['env-1', { operationId: OP, ownerId: 'owner-1', fencingToken: 5 }],
+  },
+  {
     rpc: 'requestTenantDisasterRecoveryReactivation',
     input: { operationId: OP, ...STAMP, reasonCode: 'operator_reactivate_recovered_tenant' },
     ...dr('requestReactivation'),

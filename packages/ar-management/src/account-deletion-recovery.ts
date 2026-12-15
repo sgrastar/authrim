@@ -24,8 +24,10 @@ import { runAccountDeletion, type AccountDeletionPorts } from './account-deletio
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 import {
   auditSessionEndLogoutStarted,
+  endedSessionsOf,
   enqueueSessionEndLogout,
   transitionEndingSessions,
+  type AdminSessionEndTrigger,
 } from './session-end-logout';
 
 export const ACCOUNT_DELETION_RECOVERY_ACTOR = 'account-deletion-recovery';
@@ -35,6 +37,10 @@ export const ACCOUNT_DELETION_RECOVERY_MIN_AGE_SECONDS = 300;
 const PAGE = 5;
 const DEFAULT_BUDGET_MS = 20_000;
 
+/**
+ * The spec's cursor is {bindingRef, tenantId, subjectId}; `shardId` is kept as well because the
+ * shard listing pages by shard id (`listAccountDirectorySourceShards({afterShardId})`).
+ */
 interface RecoveryCursor {
   shardId: string | null;
   bindingRef: string | null;
@@ -203,10 +209,21 @@ export function accountDeletionPortsFromEnv(
     userId: string;
     stores: AccountDeletionPorts['stores'];
     source: string;
+    /**
+     * Who the relying-party logout of the ended sessions names (an administrator, a SCIM client;
+     * the anonymized user by its hash): `system:<source>` and `user.deleted` when absent.
+     */
+    logoutTrigger?: Omit<AdminSessionEndTrigger, 'operationId'>;
   }
 ): AccountDeletionPorts {
   const { tenantId, userId } = input;
   const actor = systemLifecycleAuditActor(input.source);
+  const logoutTrigger = (operationId: string): AdminSessionEndTrigger => ({
+    action: 'user.deleted',
+    actorId: `system:${input.source}`,
+    ...input.logoutTrigger,
+    operationId,
+  });
   return {
     stores: input.stores,
     authState: createEnvAccountAuthStateFollower(env),
@@ -216,17 +233,19 @@ export function accountDeletionPortsFromEnv(
       const ended: Parameters<typeof transitionEndingSessions>[1] = [];
       await transitionEndingSessions(env, ended, { tenantId, userId, ...transition });
       if (ended.length === 0) return;
-      const trigger = {
-        action: 'user.deleted' as const,
-        operationId: transition.operationId,
-        actorId: `system:${input.source}`,
-      };
+      const trigger = logoutTrigger(transition.operationId);
       try {
         const jobIds = await enqueueSessionEndLogout(env, { tenantId, sessions: ended, trigger });
         await auditSessionEndLogoutStarted(env, { tenantId, sessions: ended, trigger, jobIds });
       } catch {
         // The sessions are ended; their downstream logout is best effort, as on the other paths.
       }
+    },
+    async sessionsEnded({ sessionIds, operationId }) {
+      const ended = endedSessionsOf(userId, sessionIds);
+      const trigger = logoutTrigger(operationId);
+      const jobIds = await enqueueSessionEndLogout(env, { tenantId, sessions: ended, trigger });
+      await auditSessionEndLogoutStarted(env, { tenantId, sessions: ended, trigger, jobIds });
     },
     eraseIdentifierValues: () => eraseAccountIdentifierValues(env, { tenantId, userId, ban: true }),
     async attemptImmediate(publications) {

@@ -640,6 +640,9 @@ export type ControlTenantDisasterRecoveryState =
   | 'draining'
   | 'operator_restore_required'
   | 'verifying_restore'
+  // Re-runs the deletion of every restored deleting/deleted account before the Lookup is rebuilt
+  // (account deletion spec §4 "Restore").
+  | 'reasserting_deletions'
   | 'reprojecting_lookup'
   | 'smoke_verifying'
   | 'ready_for_reactivation'
@@ -688,6 +691,14 @@ export interface ControlTenantDisasterRecoveryLookupProgress {
   leaseActive: boolean;
 }
 
+/** The deletion reassert of a recovery (state `reasserting_deletions`). */
+export interface ControlTenantDisasterRecoveryDeletionReassertProgress {
+  reassertCursor: { afterCreatedAt: number; afterId: string };
+  reassertedAccounts: number;
+  deletionsReassertedAt: number | null;
+  leaseActive: boolean;
+}
+
 export interface ControlTenantDisasterRecoveryView {
   operationId: string;
   environmentId: string;
@@ -703,6 +714,7 @@ export interface ControlTenantDisasterRecoveryView {
   migrationVerifiedAt: number | null;
   lookupReprojectedAt: number | null;
   lookupReprojection: ControlTenantDisasterRecoveryLookupProgress;
+  deletionReassert: ControlTenantDisasterRecoveryDeletionReassertProgress;
   bindingSmokeVerifiedAt: number | null;
   reactivatedRuntimeGeneration: number | null;
   reactivatedAt: number | null;
@@ -791,6 +803,40 @@ export interface ControlTenantDisasterRecoveryLookupWork {
   leaseExpiresAt: number;
   progress: Omit<ControlTenantDisasterRecoveryLookupProgress, 'leaseActive'>;
   targets: ControlTenantDisasterRecoveryTarget[];
+}
+
+/** A leased page of the deletion reassert (pipeline A of the restore, spec §4). */
+export interface ControlTenantDisasterRecoveryDeletionReassertWork {
+  operationId: string;
+  environmentId: string;
+  tenantId: string;
+  /** The residency policy of the recovered shards: the route the reassert rebuilds names it. */
+  residencyPolicyId: string;
+  ownerId: string;
+  fencingToken: number;
+  leaseExpiresAt: number;
+  cursor: { afterCreatedAt: number; afterId: string };
+  reassertedAccounts: number;
+  targets: ControlTenantDisasterRecoveryTarget[];
+}
+
+export interface ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest {
+  ownerId: string;
+}
+
+export interface ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest {
+  operationId: string;
+  ownerId: string;
+  fencingToken: number;
+  afterCreatedAt: number;
+  afterId: string;
+  reassertedDelta: number;
+}
+
+export interface ControlTenantDisasterRecoveryDeletionReassertCompleteRequest {
+  operationId: string;
+  ownerId: string;
+  fencingToken: number;
 }
 
 export interface ControlTenantDisasterRecoveryLookupCompleteRequest {
@@ -1626,6 +1672,15 @@ export interface ControlServiceBinding {
   ): Promise<ControlTenantDisasterRecoveryView>;
   completeTenantDisasterRecoveryLookupReprojection?(
     request: ControlTenantDisasterRecoveryLookupCompleteRequest
+  ): Promise<ControlTenantDisasterRecoveryView>;
+  claimNextTenantDisasterRecoveryDeletionReassert?(
+    request: ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest
+  ): Promise<ControlTenantDisasterRecoveryDeletionReassertWork | null>;
+  checkpointTenantDisasterRecoveryDeletionReassert?(
+    request: ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest
+  ): Promise<ControlTenantDisasterRecoveryView>;
+  completeTenantDisasterRecoveryDeletionReassert?(
+    request: ControlTenantDisasterRecoveryDeletionReassertCompleteRequest
   ): Promise<ControlTenantDisasterRecoveryView>;
   requestTenantDisasterRecoveryReactivation?(
     request: ControlTenantDisasterRecoveryReactivationRequest

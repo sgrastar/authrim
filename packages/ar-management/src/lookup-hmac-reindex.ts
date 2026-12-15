@@ -1514,6 +1514,39 @@ export function createLookupHmacReindexProcessor(env: Env): DirectoryJobProcesso
     for (const row of rows) {
       if (processedRows >= input.rowLimit || input.nowMs() >= input.deadlineMs) break;
       const raw = rawIdentifier(source.sourceKind, row);
+      const [sourceIndex, currentIndex, ...accountIndexes] = await Promise.all([
+        createLookupBlindIndex(source.sourceKind, raw.value, keys.source),
+        createLookupBlindIndex(source.sourceKind, raw.value, keys.current),
+        createLookupBlindIndex('account_id', raw.accountId, keys.source),
+        createLookupBlindIndex('account_id', raw.accountId, keys.current),
+      ]);
+      // Decided before the route is resolved: a deleted account's route is retired, so its
+      // leftover source rows (a passkey a deletion keeps, say) have no route to resolve. The
+      // row's own current index, or the account's `account_id` index under either key, retired:
+      // done, nothing is reserved or projected. It counts as processed (the cursor moves past
+      // it) but not as a successful reindex.
+      let retired = false;
+      for (const index of [currentIndex, ...accountIndexes]) {
+        if (
+          await currentIndexRetired({
+            lookupForBucket,
+            currentIndex: index,
+            tenantId: raw.tenantId,
+            accountId: raw.accountId,
+          })
+        ) {
+          retired = true;
+          break;
+        }
+      }
+      if (retired) {
+        nextCursor = {
+          afterCreatedAt: sourceTimestamp(row, source.sourceKind),
+          afterId: sourceId(row),
+        };
+        processedRows += 1;
+        continue;
+      }
       const publication = await publicationForRow({
         env,
         source,
@@ -1523,26 +1556,6 @@ export function createLookupHmacReindexProcessor(env: Env): DirectoryJobProcesso
       });
       if (publication.tenantId !== raw.tenantId || publication.accountId !== raw.accountId) {
         throw new Error('lookup_hmac_reindex_publication_mismatch');
-      }
-      const [sourceIndex, currentIndex] = await Promise.all([
-        createLookupBlindIndex(source.sourceKind, raw.value, keys.source),
-        createLookupBlindIndex(source.sourceKind, raw.value, keys.current),
-      ]);
-      if (
-        await currentIndexRetired({
-          lookupForBucket,
-          currentIndex,
-          tenantId: raw.tenantId,
-          accountId: raw.accountId,
-        })
-      ) {
-        // Done: the account's deletion retired this route; nothing is reserved or projected.
-        nextCursor = {
-          afterCreatedAt: sourceTimestamp(row, source.sourceKind),
-          afterId: sourceId(row),
-        };
-        processedRows += 1;
-        continue;
       }
       let projected: 'projected' | 'reservation_not_committed' = 'reservation_not_committed';
       try {

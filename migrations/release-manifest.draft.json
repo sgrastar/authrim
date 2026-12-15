@@ -133,6 +133,10 @@
             {
               "path": "005_consolidate_control_schema.sql",
               "checksum": "f3b80e577dd0f49e6e770010be365f269fd33c0f72a8e6c101d055cfd1b32d1f"
+            },
+            {
+              "path": "006_control_dr_reassert_deletions.sql",
+              "checksum": "20e52f8cf917997f18060e199e7b7aa43d5bebf522d659c2884ba25f1de56609"
             }
           ]
         },
@@ -254,6 +258,10 @@
             {
               "path": "003_consolidate_control_schema.sql",
               "checksum": "6fad2725cbdcff1fe0b935abe6ff0f99964ad4479a041f0cac511f68b70b60e9"
+            },
+            {
+              "path": "004_control_dr_reassert_deletions.sql",
+              "checksum": "28cf32649a6b231dcf6e3be46b8fb8811e9271eacf694f2632492fd72118889f"
             }
           ]
         },
@@ -774,6 +782,10 @@
         {
           "path": "005_consolidate_control_schema.sql",
           "checksum": "f3b80e577dd0f49e6e770010be365f269fd33c0f72a8e6c101d055cfd1b32d1f"
+        },
+        {
+          "path": "006_control_dr_reassert_deletions.sql",
+          "checksum": "20e52f8cf917997f18060e199e7b7aa43d5bebf522d659c2884ba25f1de56609"
         }
       ]
     },
@@ -1017,6 +1029,10 @@
         {
           "path": "003_consolidate_control_schema.sql",
           "checksum": "6fad2725cbdcff1fe0b935abe6ff0f99964ad4479a041f0cac511f68b70b60e9"
+        },
+        {
+          "path": "004_control_dr_reassert_deletions.sql",
+          "checksum": "28cf32649a6b231dcf6e3be46b8fb8811e9271eacf694f2632492fd72118889f"
         }
       ]
     },

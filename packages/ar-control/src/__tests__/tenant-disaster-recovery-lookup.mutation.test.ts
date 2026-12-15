@@ -4,7 +4,13 @@ import {
   TenantDisasterRecoveryService,
   type DisasterRecoveryCursorEnvelope,
 } from '../tenant-disaster-recovery';
-import { REGISTRY_DIGEST, START, evidence, seedTenantDr } from './support/tenant-dr-fixtures';
+import {
+  REGISTRY_DIGEST,
+  START,
+  completeDeletionReassert,
+  evidence,
+  seedTenantDr,
+} from './support/tenant-dr-fixtures';
 import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 type ControlTenantDisasterRecoveryLookupWork = Awaited<
@@ -44,6 +50,7 @@ beforeEach(async () => {
     pinnedRouteGeneration: 7,
     targets: evidence(recovery),
   });
+  recovery = await completeDeletionReassert(service, E);
   work = await service.claimLookupReprojection(E, {
     operationId: recovery.operationId,
     ownerId: 'owner-a',

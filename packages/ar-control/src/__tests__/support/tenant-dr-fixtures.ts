@@ -112,6 +112,22 @@ export const START = {
 
 export const REGISTRY_DIGEST = 'c'.repeat(64);
 
+/** Runs the (empty) deletion reassert stage that follows the migration verification. */
+export async function completeDeletionReassert(
+  service: TenantDisasterRecoveryService,
+  environmentId = 'env-test'
+): Promise<Recovery> {
+  const work = await service.claimNextDeletionReassert(environmentId, {
+    ownerId: 'reassert-owner',
+  });
+  if (!work) throw new Error('test_reassert_not_claimable');
+  return service.completeDeletionReassert(environmentId, {
+    operationId: work.operationId,
+    ownerId: work.ownerId,
+    fencingToken: work.fencingToken,
+  });
+}
+
 /** Walks a started recovery through restore, migration and lookup reprojection to the smoke stage. */
 export async function advanceToSmoke(
   service: TenantDisasterRecoveryService,
@@ -138,6 +154,7 @@ export async function advanceToSmoke(
     pinnedRouteGeneration: 7,
     targets: evidence(recovery),
   });
+  recovery = await completeDeletionReassert(service);
   const stages = [
     'cleanup',
     'retire_deleted',

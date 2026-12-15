@@ -543,44 +543,65 @@ export async function writeGroupMembership(
       ...guard.existsParams,
     ],
   };
+  // The reactivation of a row that is not active, gated on a live subject like the insert.
+  const reactivate: PreparedStatement = {
+    sql: `UPDATE group_memberships SET lifecycle_state='active', starts_at=?, expires_at=?,
+          stale_after=?, updated_at=?
+        WHERE ${keyWhere} AND lifecycle_state<>'active' AND ${guard.existsSql}
+        RETURNING id, updated_at`,
+    params: [
+      input.startsAt ?? null,
+      input.expiresAt ?? null,
+      input.staleAfter ?? null,
+      now,
+      ...key,
+      ...guard.existsParams,
+    ],
+  };
+  // The input revision moves only when this write makes or reactivates the row: it runs before
+  // them, when no active row exists. S0 serialises the subject's writers, so the insert or the
+  // reactivation that follows in the same transaction is the change it counts.
+  const bump = isDynamicGroupInputSource(input.source)
+    ? bumpGroupInputRevisionStatement(tenantId, subjectId, Date.now(), {
+        sql: `NOT EXISTS (SELECT 1 FROM group_memberships WHERE ${keyWhere}
+                 AND lifecycle_state='active')`,
+        params: key,
+      })
+    : null;
+  // K3: S0, the revision bump, the insert and the reactivation in ONE batch, so a deletion
+  // accepted meanwhile either waits for all of them or makes every one of them write nothing.
+  const statements = [guard.lockStatement, ...(bump ? [bump] : []), insert, reactivate];
+  const at = bump ? 2 : 1;
   type Written = { id: string; updated_at: number | string };
+  const fail = (): never => {
+    throw new Error('group_membership_write_lost');
+  };
   let insertedRows: Written[];
+  let reactivatedRows: Written[];
   if (typeof account.batchWithResults === 'function') {
-    const [locked, written] = await account.batchWithResults<Written>([
-      guard.lockStatement,
-      insert,
-    ]);
+    const results = await account.batchWithResults<Written>(statements);
+    const [locked, written, revived] = [results[0], results[at], results[at + 1]];
+    if (!locked || !written || !revived) fail();
     if (locked.rowsAffected < 1) throw new SubjectRemovedError();
     insertedRows = written.rows;
+    reactivatedRows = revived.rows;
   } else {
-    const [locked] = await account.batch([guard.lockStatement]);
+    const results = await account.batch(statements);
+    const [locked, written, revived] = [results[0], results[at], results[at + 1]];
+    if (!locked || !written || !revived) fail();
     if (locked.rowsAffected < 1) throw new SubjectRemovedError();
-    insertedRows = await account.query<Written>(insert.sql, insert.params);
+    const row = async () =>
+      (await account.queryOne<Written>(
+        `SELECT id, updated_at FROM group_memberships WHERE ${keyWhere}`,
+        key
+      )) ?? null;
+    insertedRows = written.rowsAffected > 0 ? [(await row()) ?? fail()] : [];
+    reactivatedRows = revived.rowsAffected > 0 ? [(await row()) ?? fail()] : [];
   }
   const inserted = returned(insertedRows);
-  if (inserted) {
-    if (isDynamicGroupInputSource(input.source)) {
-      const bump = bumpGroupInputRevisionStatement(tenantId, subjectId);
-      await account.execute(bump.sql, bump.params);
-    }
-    return { ...inserted, changed: true };
-  }
-  const reactivated = returned(
-    await account.query<{ id: string; updated_at: number | string }>(
-      `UPDATE group_memberships SET lifecycle_state='active', starts_at=?, expires_at=?,
-          stale_after=?, updated_at=?
-        WHERE ${keyWhere} AND lifecycle_state<>'active'
-        RETURNING id, updated_at`,
-      [input.startsAt ?? null, input.expiresAt ?? null, input.staleAfter ?? null, now, ...key]
-    )
-  );
-  if (reactivated) {
-    if (isDynamicGroupInputSource(input.source)) {
-      const bump = bumpGroupInputRevisionStatement(tenantId, subjectId);
-      await account.execute(bump.sql, bump.params);
-    }
-    return { ...reactivated, changed: true };
-  }
+  if (inserted) return { ...inserted, changed: true };
+  const reactivated = returned(reactivatedRows);
+  if (reactivated) return { ...reactivated, changed: true };
   const existing = await account.queryOne<{ id: string; updated_at: number | string }>(
     `SELECT id, updated_at FROM group_memberships WHERE ${keyWhere}`,
     key

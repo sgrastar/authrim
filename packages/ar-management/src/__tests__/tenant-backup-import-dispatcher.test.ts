@@ -437,12 +437,100 @@ it('verifies a bounded store batch before activation preparation', async () => {
     adapter as never,
     () => 100
   );
+  // The restored deletions are reasserted before activation preparation.
   expect(page).toEqual({
+    phase: 'reassert_deletions',
+    cursor: JSON.stringify({
+      version: 1,
+      planDigest: 'ab'.repeat(32),
+      afterCreatedAt: 0,
+      afterId: '',
+    }),
+    disposition: 'continue',
+  });
+  expect(adapter.verifyOtherStores).toHaveBeenCalledTimes(2);
+});
+
+const reassertCursor = (afterCreatedAt: number, afterId: string, planDigest = 'ab'.repeat(32)) =>
+  JSON.stringify({ version: 1, planDigest, afterCreatedAt, afterId });
+const reassertStep = (cursor: string, withAdapter: Record<string, unknown> = adapter) =>
+  runTenantBackupImportOperationStep(
+    env,
+    {
+      ...context,
+      operation: { ...context.operation, phase: 'reassert_deletions', cursor_json: cursor },
+    },
+    withAdapter as never,
+    () => 100
+  );
+
+it('reasserts the restored deletions page by page, then prepares activation', async () => {
+  const reassertDeletions = vi
+    .fn()
+    .mockResolvedValueOnce({
+      cursor: { afterCreatedAt: 5, afterId: 'account:user-a' },
+      done: false,
+    })
+    .mockResolvedValueOnce({
+      cursor: { afterCreatedAt: 5, afterId: 'account:user-a' },
+      done: true,
+    });
+  const withReassert = { ...adapter, reassertDeletions };
+  const first = await reassertStep(reassertCursor(0, ''), withReassert);
+  expect(first).toEqual({
+    phase: 'reassert_deletions',
+    cursor: reassertCursor(5, 'account:user-a'),
+    disposition: 'continue',
+  });
+  const second = await reassertStep(first.cursor ?? '', withReassert);
+  expect(second).toEqual({
     phase: 'prepare_restore_activation',
     cursor: JSON.stringify({ version: 1, planDigest: 'ab'.repeat(32) }),
     disposition: 'continue',
   });
-  expect(adapter.verifyOtherStores).toHaveBeenCalledTimes(2);
+  expect(reassertDeletions.mock.calls.map((call): unknown[] => [call[1], call[2]])).toEqual([
+    ['ab'.repeat(32), { afterCreatedAt: 0, afterId: '' }],
+    ['ab'.repeat(32), { afterCreatedAt: 5, afterId: 'account:user-a' }],
+  ]);
+  expect(adapter.assertSources).toHaveBeenCalledTimes(4);
+});
+
+it('fails a reassert page that does not move its cursor, or a cursor of another plan', async () => {
+  const stalled = {
+    ...adapter,
+    reassertDeletions: vi.fn(async () => ({
+      cursor: { afterCreatedAt: 5, afterId: 'account:user-a' },
+      done: false,
+    })),
+  };
+  await expect(reassertStep(reassertCursor(5, 'account:user-a'), stalled)).rejects.toThrow(
+    'dispatch_invalid'
+  );
+  await expect(reassertStep(reassertCursor(0, '', 'cd'.repeat(32)), stalled)).rejects.toThrow(
+    'dispatch_invalid'
+  );
+  await expect(
+    reassertStep(JSON.stringify({ version: 1, planDigest: 'ab'.repeat(32) }), stalled)
+  ).rejects.toThrow('dispatch_invalid');
+  // A failing page keeps the phase: the error propagates and nothing advances.
+  const failing = {
+    ...adapter,
+    reassertDeletions: vi.fn(async () => {
+      throw new Error('admin_target_unavailable');
+    }),
+  };
+  await expect(reassertStep(reassertCursor(0, ''), failing)).rejects.toThrow(
+    'admin_target_unavailable'
+  );
+  expect(adapter.prepareActivation).not.toHaveBeenCalled();
+});
+
+it('passes the phase for an adapter that restores no users', async () => {
+  expect(await reassertStep(reassertCursor(0, ''))).toEqual({
+    phase: 'prepare_restore_activation',
+    cursor: JSON.stringify({ version: 1, planDigest: 'ab'.repeat(32) }),
+    disposition: 'continue',
+  });
 });
 
 it('rejects unknown phases, environment-only records, or duplicate installed datasets', async () => {

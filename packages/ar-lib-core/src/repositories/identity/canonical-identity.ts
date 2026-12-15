@@ -1305,21 +1305,14 @@ export class CanonicalIdentityRepository {
     if (isRemovedLifecycleState(existing.lifecycle_state)) {
       return 'absent';
     }
+    // A deletion is the deletion runner's (account-deletion-runner.ts, spec S6 PR 2a §2): a
+    // runtime write never moves an account to deleting or deleted.
+    if (isRemovedLifecycleState(lifecycleState)) {
+      throw new Error('canonical_account_removal_not_a_runtime_write');
+    }
     const now = getCurrentTimestamp();
-    const removing = isRemovedLifecycleState(lifecycleState);
-    const deletedAt = removing ? (existing.deleted_at ?? now) : null;
-    const holdGuard = removing
-      ? `AND legal_hold_state = 'inactive'
-         AND legal_hold_active = 0
-         AND active_legal_hold_id IS NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM legal_holds h
-            WHERE h.tenant_id = identity_accounts.tenant_id
-              AND h.subject_id = identity_accounts.id
-              AND h.subject_type = 'account'
-              AND h.state = 'active'
-         )`
-      : NOT_REMOVED_SQL;
+    const deletedAt = null;
+    const holdGuard = NOT_REMOVED_SQL;
     const nextDisplayLabel = input.displayLabel ?? null;
     const assignments = writesLifecycle
       ? ['lifecycle_state = ?', 'display_label = ?']
@@ -1332,7 +1325,7 @@ export class CanonicalIdentityRepository {
     // The lifecycle keys belong to AccountLifecycleService (Core decides): a runtime profile write
     // keeps them, and a lifecycle change it makes is stamped with a new version and operation,
     // compared against the row read (so it never overwrites a transition committed meanwhile).
-    const lifecycleChanges = !removing && existing.lifecycle_state !== lifecycleState;
+    const lifecycleChanges = existing.lifecycle_state !== lifecycleState;
     if (Object.prototype.hasOwnProperty.call(input, 'metadata') || lifecycleChanges) {
       const current = parseAccountMetadata(existingMetadataJson);
       const base: Record<string, unknown> = Object.prototype.hasOwnProperty.call(input, 'metadata')
@@ -1388,15 +1381,12 @@ export class CanonicalIdentityRepository {
     params.push(now, deletedAt);
     const whereParams: unknown[] = [accountId, this.tenantId];
     // Not over a lifecycle transition committed since the read (see above).
-    const casGuard = removing
-      ? ''
-      : existingMetadataJson === null
+    const casGuard =
+      existingMetadataJson === null
         ? 'AND lifecycle_state = ? AND metadata_json IS NULL'
         : 'AND lifecycle_state = ? AND metadata_json = ?';
-    if (!removing) {
-      whereParams.push(existing.lifecycle_state);
-      if (existingMetadataJson !== null) whereParams.push(existingMetadataJson);
-    }
+    whereParams.push(existing.lifecycle_state);
+    if (existingMetadataJson !== null) whereParams.push(existingMetadataJson);
     const where = `id = ? AND tenant_id = ? ${holdGuard} ${casGuard}`;
 
     const updateStmt: PreparedStatement = {
@@ -1408,17 +1398,7 @@ export class CanonicalIdentityRepository {
 
     const webhookStmts: PreparedStatement[] = [];
     if (existing.account_type === 'user' && existing.user_id) {
-      if (lifecycleState === 'deleted' && existing.lifecycle_state !== 'deleted') {
-        webhookStmts.push(
-          buildCoreAccountWebhookOutboxInsert({
-            tenantId: this.tenantId,
-            userId: existing.user_id,
-            eventType: 'account.deleted',
-            registrationState: existing.registration_state,
-          })
-        );
-      } else if (
-        !removing &&
+      if (
         existing.directory_publication_state === 'active' &&
         (existing.lifecycle_state !== lifecycleState ||
           (existing.display_label ?? null) !== nextDisplayLabel ||
@@ -1448,21 +1428,16 @@ export class CanonicalIdentityRepository {
           ),
           { ...updateStmt, expectedRowsAffected: 1 },
         ]);
-        return this.runtimeWriteOutcome(results.at(-1)?.rowsAffected ?? 0, removing);
+        return (results.at(-1)?.rowsAffected ?? 0) > 0 ? 'ok' : 'missed';
       } catch (error) {
         if (error instanceof Error && error.message === 'database_batch_rows_affected_mismatch')
-          return this.runtimeWriteOutcome(0, removing);
+          return 'missed';
         throw error;
       }
     }
     const result = await this.adapter.execute(updateStmt.sql, updateStmt.params);
-    return this.runtimeWriteOutcome(result.rowsAffected, removing);
-  }
-
-  /** A removal refused by its hold guard is final; any other miss lost the swap (retry). */
-  private runtimeWriteOutcome(rowsAffected: number, removing: boolean): 'ok' | 'absent' | 'missed' {
-    if (rowsAffected > 0) return 'ok';
-    return removing ? 'absent' : 'missed';
+    // A miss lost the swap to a concurrent write: retried over a fresh read.
+    return result.rowsAffected > 0 ? 'ok' : 'missed';
   }
 
   async writeSubjectProfileDocument(

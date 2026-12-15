@@ -38,12 +38,14 @@ const boundaryKey = (id: string) => `boundary:${id}`;
 export function bumpGroupInputRevisionStatement(
   tenantId: string,
   userId: string,
-  updatedAt = Date.now()
+  updatedAt = Date.now(),
+  /** A further condition the bump needs (ANDed with the live-subject one), e.g. "a row changed". */
+  andWhere?: { sql: string; params: readonly unknown[] }
 ): PreparedStatement {
   // K3: creates (or bumps) the row only for a live subject; the batch it is in takes the S0 lock.
   return {
-    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL} ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
-    params: [tenantId, userId, userId, updatedAt, tenantId, userId],
+    sql: `INSERT INTO dynamic_group_evaluations(tenant_id,eval_kind,eval_key,user_id,input_revision,updated_at) SELECT ?,'user_evaluation',?,?,1,CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL}${andWhere ? ` AND ${andWhere.sql}` : ''} ON CONFLICT(tenant_id,eval_kind,eval_key) DO UPDATE SET user_id=COALESCE(dynamic_group_evaluations.user_id,excluded.user_id),input_revision=dynamic_group_evaluations.input_revision+1,updated_at=excluded.updated_at`,
+    params: [tenantId, userId, userId, updatedAt, tenantId, userId, ...(andWhere?.params ?? [])],
   };
 }
 export function bumpDynamicGroupEpochStatement(
@@ -138,15 +140,10 @@ export async function beginGroupInputBoundary(
   const lock = liveSubjectGuard(input.tenantId, input.userId).lockStatement;
   const statement = beginGroupBoundaryLiveStatement(input);
   const bump = bumpGroupInputRevisionStatement(input.tenantId, input.userId, input.createdAt);
-  const [locked, result] =
-    typeof db.batch === 'function'
-      ? await db.batch([lock, statement, bump])
-      : await (async () => {
-          const lockResult = await db.execute(lock.sql, lock.params);
-          const insertedBoundary = await db.execute(statement.sql, statement.params);
-          await db.execute(bump.sql, bump.params);
-          return [lockResult, insertedBoundary];
-        })();
+  // One batch: separate statements would leave the boundary and the bump outside S0's lock, so
+  // an adapter without a batch is refused (fail closed).
+  if (typeof db.batch !== 'function') throw new Error('group_boundary_batch_unavailable');
+  const [locked, result] = await db.batch([lock, statement, bump]);
   if (locked.success && locked.rowsAffected === 0) throw new SubjectRemovedError();
   const inserted = db.getType() === 'd1' ? result.rowsAffected > 0 : result.rowsAffected === 1;
   if (!result.success || !Number.isSafeInteger(result.rowsAffected) || !inserted)
@@ -175,10 +172,6 @@ export async function settleGroupInputBoundary(
     if (!result.success) throw new Error('group_boundary_write_failed');
     return;
   }
-  const result = await db.execute(statement.sql, statement.params);
-  if (!result.success) throw new Error('group_boundary_write_failed');
-  if (result.rowsAffected > 0) {
-    const bump = bumpGroupInputRevisionStatement(input.tenantId, input.userId);
-    await db.execute(bump.sql, bump.params);
-  }
+  // The bump of an accepted boundary needs S0 in the same batch (see above): no batch, refused.
+  throw new Error('group_boundary_batch_unavailable');
 }

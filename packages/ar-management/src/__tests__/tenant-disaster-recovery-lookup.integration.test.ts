@@ -551,6 +551,12 @@ describe('tenant disaster recovery Lookup reprojection', () => {
       );
       // Deleted without ever being published: no publication exists to bring back.
       insertAccount.run('account:user-n', 'deleted', 22);
+      // A deletion keeps the account's passkey: it has no route to project (external_core).
+      users
+        .prepare(
+          `INSERT INTO passkeys VALUES ('passkey-d', 'tenant-a', 'user-d', 'example.com', 'cred-d', 12)`
+        )
+        .run();
     }
 
     const lookupRows = (accountId: string) =>

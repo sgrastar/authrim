@@ -112,7 +112,12 @@ import {
 } from './account-directory-removal-producer';
 import { timeManagementRequestDiagnosticOperation } from './request-diagnostics';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
-import { deleteAccountAuthorizationRows } from './account-deletion';
+import { deleteAccount, deleteAccountAuthorizationRows } from './account-deletion';
+import {
+  accountDeletionAcceptedBody,
+  accountDeletionRefusalResponse,
+} from './account-deletion-http';
+import { accountLifecycleAuditFromContext } from './account-lifecycle-audit';
 import { prepareAccountTombstone, writeAccountTombstone } from './account-tombstone-write';
 import { usesRoutedAccountStorage } from './tenant-routed-storage';
 import { isInactiveAccountRouteError } from './account-route-errors';
@@ -1025,62 +1030,135 @@ const ANONYMIZE_REASON_CODES = new Set([
   'consent_withdrawn', // Consent withdrawn
 ]);
 
-/** The databases an anonymization erases a user from. */
+/** The databases an anonymization erases a user from (a tenant without routed accounts). */
 interface AnonymizationTarget {
   core: DatabaseAdapter;
   pii: DatabaseAdapter;
-  /** Whether accounts are routed to their own databases (the core is then the account's). */
-  routed: boolean;
+}
+
+/** The user's id hash the anonymization's audits and response name it by (not reversible). */
+async function anonymizedRef(tenantId: string, id: string): Promise<string> {
+  const hashBuffer = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(id + tenantId));
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function anonymizeRouteAdapter(env: Env, bindingRef: string, partition: 'core' | 'pii') {
+  const source = (env as unknown as Record<string, unknown>)[bindingRef];
+  if (!isDatabaseSource(source)) throw new Error('admin_anonymize_account_binding_unavailable');
+  return ensureDatabaseAdapter(source, `admin-anonymize-${partition}`);
 }
 
 /**
- * The databases of the user to anonymize. A routed tenant keeps the user in its account
- * databases: an active account is found through its route; one an anonymization already moved
- * to `deleting` (which account routes refuse: they resolve active accounts only) through the
- * deletion lookup of the tenant's stores, so a failed anonymization can be finished. A suspended
- * or locked account is `not_active`.
+ * A routed account's anonymization: the shared deletion runner with kind `anonymize`
+ * (account-deletion.ts; spec S6 PR 2a §7). The account is found in any lifecycle (a deletion
+ * under way, or one a restore brought back, is adopted); eligibility is the runner's. Completed →
+ * 200, accepted → 202 `{status, deletion_id, user_id_hash}`, refusals → 409.
  */
-async function anonymizationTarget(
+async function anonymizeRoutedAccount(
   c: Context<{ Bindings: Env }>,
-  tenantId: string,
-  userId: string
-): Promise<AnonymizationTarget | 'not_found' | 'not_active'> {
-  if (!usesRoutedAccountStorage(getTenantMetadataContextFromHono(c))) {
-    return {
-      core: createAuthContextFromHono(c, tenantId).coreAdapter,
-      pii: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,
-      routed: false,
-    };
-  }
-  try {
-    if (!(await resolveAdminTargetAccount(c, userId))) return 'not_found';
-    return {
-      core: createAccountAuthContextFromHono(c, tenantId).coreAdapter,
-      pii: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,
-      routed: true,
-    };
-  } catch (error) {
-    if (!isInactiveAccountRouteError(error)) throw error;
-  }
+  input: { tenantId: string; userId: string; reasonCode: string; requestedAtMs: number }
+) {
+  const { tenantId, userId, reasonCode } = input;
   const routes = await new CrossShardAccountExactSearchService(c.env).find({
     tenantId,
     identifier: userId,
-    purpose: 'account_delete_retry',
+    purpose: 'account_delete',
   });
-  if (routes.length === 0) return 'not_active';
+  if (routes.length === 0) return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
   if (routes.length !== 1 || routes[0].legacyUserId !== userId) {
     throw new Error('admin_anonymize_account_route_invalid');
   }
-  const binding = (bindingRef: string) => {
-    const source = (c.env as unknown as Record<string, unknown>)[bindingRef];
-    if (!isDatabaseSource(source)) throw new Error('admin_anonymize_account_binding_unavailable');
-    return source;
-  };
-  return {
-    core: ensureDatabaseAdapter(binding(routes[0].coreBindingRef), 'admin-anonymize-core'),
-    pii: ensureDatabaseAdapter(binding(routes[0].piiBindingRef), 'admin-anonymize-pii'),
-    routed: true,
-  };
+  const core = anonymizeRouteAdapter(c.env, routes[0].coreBindingRef, 'core');
+  const pii = anonymizeRouteAdapter(c.env, routes[0].piiBindingRef, 'pii');
+  // The address is read while it is still there (none once a deletion erased it).
+  const user = await new CanonicalRuntimeUserStore({
+    coreAdapter: core,
+    piiAdapter: pii,
+    tenantId,
+  }).findById(userId, { includeInactive: true });
+  const userIdHash = await anonymizedRef(tenantId, userId);
+  const adminAuth = (c as unknown as { get(key: string): unknown }).get('adminAuth') as
+    | { adminId?: string; userId?: string }
+    | undefined;
+  const result = await deleteAccount(c.env, {
+    tenantId,
+    userId,
+    core,
+    pii,
+    kind: 'anonymize',
+    source: 'admin_user_anonymize',
+    email: user?.email,
+    tombstone: {
+      deletedBy: adminAuth?.adminId ?? adminAuth?.userId ?? 'unknown',
+      reason: reasonCode,
+      metadata: {
+        source: 'admin_user_anonymize',
+        request_confirmed: true,
+        user_id_hash: userIdHash,
+      },
+    },
+    actor: (await accountLifecycleAuditFromContext(c, 'user.anonymized')).actor,
+    requestedAtMs: input.requestedAtMs,
+    newRequest: true,
+    // Each logout names the user by the hash only, as the anonymization's own audit does.
+    logoutTrigger: {
+      action: 'user.anonymized',
+      actorId: adminActorIdFromContext(c),
+      auditUserId: userIdHash,
+    },
+  });
+  const refused = accountDeletionRefusalResponse(c, result);
+  if (refused) return refused;
+  const tombstone = await pii.queryOne<{
+    record_id: string;
+    deleted_at: number | string | null;
+    retention_until: number | string | null;
+  }>(
+    `SELECT record_id, deleted_at, retention_until FROM pii_erasure_tombstones
+      WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?`,
+    [tenantId, userId]
+  );
+  const nowMs = Date.now();
+  const deletedAtMs = tombstone?.deleted_at != null ? Number(tombstone.deleted_at) : nowMs;
+  const retentionUntilMs =
+    tombstone?.retention_until != null
+      ? Number(tombstone.retention_until)
+      : deletedAtMs + result.retentionDays * 24 * 60 * 60 * 1000;
+  const tombstoneIdHash = tombstone ? await anonymizedRef(tenantId, tombstone.record_id) : null;
+  // Admin audit record only, by user_id_hash: no user is named any more.
+  await recordAdminOperationAudit(c, {
+    action: 'user.anonymized',
+    resourceType: 'user',
+    resourceId: userIdHash,
+    metadata: {
+      reason_code: reasonCode,
+      tombstone_id: tombstoneIdHash,
+      retention_until: new Date(retentionUntilMs).toISOString(),
+      deletion_id: result.deletionId,
+      deletion_status: result.outcome,
+    },
+  });
+  getLogger(c).module('ADMIN-USER').info('User anonymized', {
+    action: 'user_anonymize',
+    userIdHash,
+    reasonCode,
+    tombstoneIdHash,
+    deletionStatus: result.outcome,
+  });
+  if (result.outcome === 'accepted') {
+    return c.json(accountDeletionAcceptedBody(result, { user_id_hash: userIdHash }), 202);
+  }
+  return c.json({
+    success: true,
+    user_id_hash: userIdHash,
+    ...(tombstone ? { tombstone_id: tombstone.record_id } : {}),
+    reason_code: reasonCode,
+    deleted_at: new Date(deletedAtMs).toISOString(),
+    retention_until: new Date(retentionUntilMs).toISOString(),
+    message: 'User data has been permanently deleted',
+  });
 }
 
 /**
@@ -1100,6 +1178,8 @@ async function anonymizationTarget(
  * - Tenant isolation enforced
  */
 export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
+  // The request time, before anything else (request order; spec S6 PR 2a §7).
+  const requestedAtMs = Date.now();
   const log = getLogger(c).module('ADMIN-USER');
   const tenantId = getTenantIdFromContext(c);
   const userId = c.req.param('id')!;
@@ -1133,19 +1213,20 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
       });
     }
 
-    const target = await anonymizationTarget(c, tenantId, userId);
-    if (target === 'not_found')
-      return createErrorResponse(c, AR_ERROR_CODES.ADMIN_RESOURCE_NOT_FOUND);
-    if (target === 'not_active') {
-      return c.json(
-        {
-          error: 'account_not_active',
-          error_description:
-            'The account is not active; it cannot be anonymized while suspended or locked',
-        },
-        409
-      );
+    if (usesRoutedAccountStorage(getTenantMetadataContextFromHono(c))) {
+      return await anonymizeRoutedAccount(c, {
+        tenantId,
+        userId,
+        reasonCode: body.reason_code,
+        requestedAtMs,
+      });
     }
+    // A tenant without routed accounts (no Lookup directory, no deletion runner): its default
+    // databases, as the administrator's non-routed delete keeps them (spec §9).
+    const target: AnonymizationTarget = {
+      core: createAuthContextFromHono(c, tenantId).coreAdapter,
+      pii: createPIIContextFromHono(c, tenantId).defaultPiiAdapter,
+    };
     const nowTs = Math.floor(Date.now() / 1000);
 
     const runtimeUsers = new CanonicalRuntimeUserStore({
@@ -1182,16 +1263,7 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
     }
 
     // Generate user ID hash for audit trail (no way to recover original ID)
-    const anonymizedRef = async (id: string) => {
-      const hashBuffer = await crypto.subtle.digest(
-        'SHA-256',
-        new TextEncoder().encode(id + tenantId)
-      );
-      return Array.from(new Uint8Array(hashBuffer))
-        .map((b) => b.toString(16).padStart(2, '0'))
-        .join('');
-    };
-    const userIdHash = await anonymizedRef(userId);
+    const userIdHash = await anonymizedRef(tenantId, userId);
 
     // Get admin actor ID
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1309,7 +1381,8 @@ export async function adminUserAnonymizeHandler(c: Context<{ Bindings: Env }>) {
     );
 
     // The tombstone is keyed by the user id: the audits and the log name it by the same hash.
-    const tombstoneIdHash = tombstoneId === null ? null : await anonymizedRef(tombstoneId);
+    const tombstoneIdHash =
+      tombstoneId === null ? null : await anonymizedRef(tenantId, tombstoneId);
 
     // Step 6: Admin audit record only, by user_id_hash: no user is named any more.
     await recordAdminOperationAudit(c, {

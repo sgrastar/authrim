@@ -390,6 +390,12 @@ const tenantRecovery: ControlTenantDisasterRecoveryView = {
     registryDigestPinned: true,
     leaseActive: true,
   },
+  deletionReassert: {
+    reassertCursor: { afterCreatedAt: 1_800_000_050, afterId: 'account:user-9' },
+    reassertedAccounts: 3,
+    deletionsReassertedAt: 1_800_001_920,
+    leaseActive: false,
+  },
   bindingSmokeVerifiedAt: null,
   reactivatedRuntimeGeneration: null,
   reactivatedAt: null,

@@ -96,6 +96,7 @@ export interface DeletionFixture {
   metadata: Store;
   now: { ms: number };
   endSessions: ReturnType<typeof vi.fn>;
+  sessionsEnded: ReturnType<typeof vi.fn>;
   attemptImmediate: ReturnType<typeof vi.fn>;
   ports(overrides?: Partial<AccountDeletionPorts>, userId?: string): AccountDeletionPorts;
   request(
@@ -128,6 +129,7 @@ export function deletionFixture(options: { sameMetadataDb?: boolean } = {}): Del
   const now = { ms: 1_800_000_000_000 };
   const auditStore = createMemoryAccountLifecycleAuditStore();
   const endSessions = vi.fn(async () => undefined);
+  const sessionsEnded = vi.fn(async () => undefined);
   const attemptImmediate = vi.fn(async () => undefined);
   const currentUser = { id: 'user-a' };
   let closed = false;
@@ -139,6 +141,7 @@ export function deletionFixture(options: { sameMetadataDb?: boolean } = {}): Del
     metadata,
     now,
     endSessions,
+    sessionsEnded,
     attemptImmediate,
     ports(overrides = {}, userId = currentUser.id) {
       return {
@@ -152,6 +155,7 @@ export function deletionFixture(options: { sameMetadataDb?: boolean } = {}): Del
         auditStore,
         readKeys: async () => KEYS,
         endSessions,
+        sessionsEnded,
         // AIE's ban mode as far as the Admin rows go (the HMAC retirement needs the key manager,
         // covered by account-identifier-ban.test.ts): the ban, then the account's values erased.
         eraseIdentifierValues: async () => {

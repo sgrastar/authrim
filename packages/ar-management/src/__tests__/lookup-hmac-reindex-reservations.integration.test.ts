@@ -22,7 +22,10 @@ import {
 } from '@authrim/ar-lib-core';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
+import {
+  AccountDirectoryRemovalCoordinator,
+  retireAccountIndex,
+} from '../account-directory-removal';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
 import { IdentifierReplacementCoordinator } from '../identifier-replacement-coordinator';
 import { IdentifierReplacementOperationRepository } from '../identifier-replacement-operation';
@@ -637,6 +640,27 @@ describe('HMAC reindex and the reservations of the new generation', () => {
       disabled_at: NOW_SECONDS - 5,
     });
     expect(bucketCount()).toEqual(counters);
+  });
+
+  it('finishes a leftover passkey of a deleted account (Core deleted, route retired) without resolving its route', async () => {
+    // A normal deletion keeps the passkey row; it retired the account's route (its account_id
+    // index under the key of the time) and finalized Core.
+    core
+      .prepare(`UPDATE identity_accounts SET lifecycle_state = 'deleted' WHERE id = ?`)
+      .run(ACCOUNT);
+    await retireAccountIndex(
+      d1(lookup) as unknown as Parameters<typeof retireAccountIndex>[0],
+      publication,
+      publication.indexes[0],
+      NOW_SECONDS - 5
+    ).run();
+    const { result, control } = await reindex();
+    expect(result.processedRows).toBe(1);
+    expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceRowCount: 0, complete: true })
+    );
+    expect(currentReservation()).toBeUndefined();
+    expect(currentRoute()).toBeUndefined();
   });
 
   it('never reserves or revives a route retired between its check and its writes', async () => {

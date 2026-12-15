@@ -233,6 +233,10 @@ async function identifierValuesHold(ctx: AccountDeletionContext): Promise<boolea
   return ban === 1 && values === 0;
 }
 
+/**
+ * Anonymize: no passkey and no session left. The spec also names `session_clients`; the current
+ * Core schema has no such table (only a legacy admin path mentions it), so it is not checked.
+ */
 async function kindExtrasHold(ctx: AccountDeletionContext): Promise<boolean> {
   const passkeys = await count(
     ctx.stores.core,
@@ -247,6 +251,11 @@ async function kindExtrasHold(ctx: AccountDeletionContext): Promise<boolean> {
   return passkeys === 0 && sessions === 0;
 }
 
+/**
+ * The account is `deleted`. The spec also asks for the Core audit marker; that marker is an
+ * `idempotency_records` row with a 24 h TTL that the idempotency clean-up purges, so it is no
+ * durable postcondition and is not checked.
+ */
 async function finalizeHolds(ctx: AccountDeletionContext): Promise<boolean> {
   return (
     (await count(
@@ -457,7 +466,11 @@ export async function accountDeletionContract(
   }
 }
 
-/** Runs the given subset of the table, in table order, recording what ran in `ctx.executed`. */
+/**
+ * Runs the given subset of the table, in table order, recording what ran in `ctx.executed`. Every
+ * step of the subset runs whatever the plan's kind (`kind_extras` does nothing for `delete`);
+ * `appliesTo` decides only which postconditions the contract evaluates.
+ */
 export async function executeAccountDeletionSteps(
   ctx: AccountDeletionContext,
   subset: readonly AccountDeletionStepId[]

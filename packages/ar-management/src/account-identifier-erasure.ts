@@ -2,6 +2,7 @@ import {
   accountIdentifierWriteBanStatement,
   createAuditLog,
   requireDedicatedAdminDatabaseAdapter,
+  type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
 import {
@@ -39,9 +40,16 @@ const MAX_ROUNDS = 5;
  */
 export async function eraseAccountIdentifierValues(
   env: Env,
-  input: { tenantId: string; userId: string; ban?: boolean }
+  input: {
+    tenantId: string;
+    userId: string;
+    ban?: boolean;
+    /** An explicit Admin store (a restore target), instead of the env's. */
+    admin?: DatabaseAdapter;
+  }
 ): Promise<void> {
-  const admin = requireDedicatedAdminDatabaseAdapter(env, 'account-identifier-erasure');
+  const admin =
+    input.admin ?? requireDedicatedAdminDatabaseAdapter(env, 'account-identifier-erasure');
   const { tenantId, userId } = input;
   if (input.ban) {
     const ban = accountIdentifierWriteBanStatement({ tenantId, userId, now: Date.now() });

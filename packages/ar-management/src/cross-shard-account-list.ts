@@ -9,13 +9,20 @@ import {
   parseShardMetadataCoordinationRow,
   resolveTenantAssignedDatabaseSourcesFromRegistry,
   validateAccountDirectoryPublication,
+  validateAccountDirectoryRemovalPublication,
   validateCrossShardAccountCursor,
   type AccountDirectoryPublication,
+  type AccountDirectoryRemovalPublication,
   type CrossShardAccountCursor,
   type Env,
   type LookupIdentifierKind,
   type ResolvedTenantDatabaseSource,
 } from '@authrim/ar-lib-core';
+import {
+  accountDeletionAcceptOperationId,
+  accountDeletionAcceptRowId,
+  accountDeletionId,
+} from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 import { AdminContactReadBatch } from './admin-contact-read-batch';
 
@@ -326,6 +333,11 @@ async function validatedAccountRoute(input: {
   tenantId: string;
   coreShard: ActiveAccountShard;
   piiShards: ReadonlyMap<string, ActiveAccountShard>;
+  /**
+   * The payload is a deletion's accept row (the `account_delete` fallback for a restored
+   * deletion), not the account's creation row: a removal publication with this operation id.
+   */
+  acceptOperationId?: string;
 }): Promise<{ coreBindingRef: string; piiBindingRef: string }> {
   let raw: unknown;
   try {
@@ -333,9 +345,19 @@ async function validatedAccountRoute(input: {
   } catch {
     throw new Error('cross_shard_account_route_invalid');
   }
-  let publication: AccountDirectoryPublication;
+  let publication: AccountDirectoryPublication | AccountDirectoryRemovalPublication;
   try {
-    publication = await validateAccountDirectoryPublication(raw as AccountDirectoryPublication);
+    if (input.acceptOperationId === undefined) {
+      publication = await validateAccountDirectoryPublication(raw as AccountDirectoryPublication);
+    } else {
+      const removal = await validateAccountDirectoryRemovalPublication(
+        raw as AccountDirectoryRemovalPublication
+      );
+      if (removal.scope !== 'account' || removal.operationId !== input.acceptOperationId) {
+        throw new Error('cross_shard_account_route_invalid');
+      }
+      publication = removal;
+    }
   } catch {
     throw new Error('cross_shard_account_route_invalid');
   }
@@ -776,22 +798,20 @@ interface BoundShardMetadataRow {
 }
 
 /**
- * active_search: active accounts; account_lifecycle: active or deprovisioned; account_delete_retry:
- * those plus ones being deleted; admin_view: any account not deleted (suspended and locked too),
+ * active_search: active accounts; account_lifecycle: active or deprovisioned; account_delete: any
+ * account in any lifecycle and publication state (the deletion runner's precondition decides
+ * eligibility; spec S6 PR 2a §7); admin_view: any account not deleted (suspended and locked too),
  * to show who it is.
  */
 type ExactAccountSearchPurpose =
   | 'active_search'
   | 'account_lifecycle'
-  | 'account_delete_retry'
+  | 'account_delete'
   | 'admin_view';
 
 function exactAccountStateClause(purpose: ExactAccountSearchPurpose): string {
-  return purpose === 'account_delete_retry'
-    ? `AND (
-         (account.lifecycle_state IN ('active', 'deprovisioned') AND account.directory_publication_state = 'active') OR
-         (account.lifecycle_state IN ('deleting', 'deleted') AND account.directory_publication_state = 'disabled')
-       )`
+  return purpose === 'account_delete'
+    ? ''
     : purpose === 'account_lifecycle'
       ? "AND account.lifecycle_state IN ('active', 'deprovisioned') AND account.directory_publication_state = 'active'"
       : purpose === 'admin_view'
@@ -801,23 +821,43 @@ function exactAccountStateClause(purpose: ExactAccountSearchPurpose): string {
 
 /**
  * The PII owner row an account must have for each purpose. One place, so the Lookup path and the
- * fan-out paths cannot treat a purpose differently. Only account_delete_retry takes two bind
- * pairs (the live row, then the tombstone).
+ * fan-out paths cannot treat a purpose differently. `account_delete` requires none: the deletion
+ * creates the erasing anchor when there is no PII row (spec §7), so only the route's PII shard is
+ * checked.
  */
-function exactAccountPiiOwnerSql(purpose: ExactAccountSearchPurpose): string {
-  return purpose === 'account_delete_retry'
+function exactAccountPiiOwnerSql(
+  purpose: Exclude<ExactAccountSearchPurpose, 'account_delete'>
+): string {
+  return purpose === 'account_lifecycle' || purpose === 'admin_view'
     ? `SELECT user_id AS owner_id FROM account_pii_records
-         WHERE tenant_id = ? AND user_id = ?
-       UNION ALL
-       SELECT user_id AS owner_id FROM pii_erasure_tombstones
-         WHERE tenant_id = ? AND erasure_kind = 'tombstone' AND record_id = ?
-       LIMIT 1`
-    : purpose === 'account_lifecycle' || purpose === 'admin_view'
-      ? `SELECT user_id AS owner_id FROM account_pii_records
            WHERE tenant_id = ? AND user_id = ? LIMIT 1`
-      : `SELECT user_id AS owner_id FROM account_pii_records
+    : `SELECT user_id AS owner_id FROM account_pii_records
            WHERE tenant_id = ? AND user_id = ?
              AND lifecycle_state = 'active' LIMIT 1`;
+}
+
+/**
+ * The creation row an account resolves through. `account_delete` takes it in any status
+ * (`prepared`, `leased`, `blocked` after a deletion of an unpublished account, `succeeded`).
+ */
+function creationOutboxStatusClause(purpose: ExactAccountSearchPurpose): string {
+  return purpose === 'account_delete' ? '' : "AND outbox.status = 'succeeded'";
+}
+
+/** The PII owner check of a resolved account (none for `account_delete`). */
+async function verifyPiiOwner(
+  source: D1Database,
+  purpose: ExactAccountSearchPurpose,
+  tenantId: string,
+  userId: string
+): Promise<boolean> {
+  if (purpose === 'account_delete') return true;
+  const row = await source
+    .withSession('first-primary')
+    .prepare(exactAccountPiiOwnerSql(purpose))
+    .bind(tenantId, userId)
+    .first<{ owner_id: string }>();
+  return row?.owner_id === userId;
 }
 
 async function primaryAccountRow(
@@ -864,7 +904,7 @@ async function findAccountLifecycleByFanout(input: {
               AND outbox.subject_id = account.id
               AND outbox.event_type = 'account_created'
               AND outbox.route_generation = account.account_route_generation
-              AND outbox.status = 'succeeded'
+              ${creationOutboxStatusClause(input.purpose)}
             WHERE account.tenant_id = ?
               AND (account.id = ? OR account.user_id = ?)
               ${exactAccountStateClause(input.purpose)}
@@ -877,7 +917,11 @@ async function findAccountLifecycleByFanout(input: {
   ).filter(
     (candidate): candidate is { row: ExactAccountRow; shard: ActiveAccountShard } => !!candidate
   );
-  if (candidates.length === 0) return findAccountLifecycleAcrossBoundShards(input);
+  if (candidates.length === 0) {
+    const bound = await findAccountLifecycleAcrossBoundShards(input);
+    if (bound.length > 0 || input.purpose !== 'account_delete') return bound;
+    return findRestoredDeletionByAcceptRow({ ...input, sources });
+  }
   if (candidates.length !== 1) throw new Error('cross_shard_account_search_ambiguous');
 
   const { row, shard } = candidates[0];
@@ -898,18 +942,89 @@ async function findAccountLifecycleByFanout(input: {
     (candidate) => candidate.bindingRef === route.piiBindingRef
   );
   if (!pii) throw new Error('cross_shard_account_route_invalid');
-  const piiOwner = await pii.source
-    .withSession('first-primary')
-    .prepare(exactAccountPiiOwnerSql(input.purpose))
-    .bind(
-      input.tenantId,
-      row.user_id,
-      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.user_id] : [])
-    )
-    .first<{ owner_id: string }>();
-  if (piiOwner?.owner_id !== row.user_id) {
+  if (!(await verifyPiiOwner(pii.source, input.purpose, input.tenantId, row.user_id))) {
     throw new Error('cross_shard_account_pii_owner_invalid');
   }
+  return [
+    {
+      id: row.id,
+      legacyUserId: row.user_id,
+      tenantId: row.tenant_id,
+      accountType: row.account_type,
+      lifecycleState: row.lifecycle_state,
+      displayLabel: row.display_label,
+      createdAt: row.created_at,
+      coreBindingRef: route.coreBindingRef,
+      piiBindingRef: route.piiBindingRef,
+    },
+  ];
+}
+
+/**
+ * The `account_delete` accept-row fallback (spec §7): a deletion restored into a target without
+ * its routing rows (rebuilt, not restored) has no creation row, but the restore's reassert stage
+ * rebuilt its accept row. Live accounts never match (the lifecycle condition); they stay
+ * unresolved until routing is rebuilt (limit G-R).
+ */
+async function findRestoredDeletionByAcceptRow(input: {
+  tenantId: string;
+  accountId: string;
+  legacyUserId: string;
+  sources: Awaited<ReturnType<typeof activeRouteSources>>;
+}): Promise<CrossShardAccountListItem[]> {
+  const deletionId = await accountDeletionId(input.tenantId, input.accountId);
+  const candidates = (
+    await mapConcurrent([...input.sources.core.values()], FANOUT_CONCURRENCY, async (shard) => {
+      const row = await shard.source
+        .withSession('first-primary')
+        .prepare(
+          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
+                  account.lifecycle_state, account.display_label, account.created_at,
+                  account.account_route_generation, account.directory_publication_state,
+                  outbox.payload_json
+             FROM identity_accounts account
+             JOIN core_event_outbox outbox
+               ON outbox.tenant_id = account.tenant_id
+              AND outbox.outbox_kind = 'account_routing'
+              AND outbox.subject_id = account.id
+              AND outbox.event_type = 'account_deleted'
+              AND outbox.id = ?
+              AND outbox.route_generation = account.account_route_generation
+            WHERE account.tenant_id = ?
+              AND (account.id = ? OR account.user_id = ?)
+              AND account.lifecycle_state IN ('deleting', 'deleted')
+            LIMIT 1`
+        )
+        .bind(
+          accountDeletionAcceptRowId(deletionId),
+          input.tenantId,
+          input.accountId,
+          input.legacyUserId
+        )
+        .first<ExactAccountRow>();
+      return row ? { row, shard } : null;
+    })
+  ).filter(
+    (candidate): candidate is { row: ExactAccountRow; shard: ActiveAccountShard } => !!candidate
+  );
+  if (candidates.length === 0) return [];
+  if (candidates.length !== 1) throw new Error('cross_shard_account_search_ambiguous');
+  const { row, shard } = candidates[0];
+  if (
+    row.account_type !== 'user' ||
+    row.id !== input.accountId ||
+    row.user_id !== input.legacyUserId ||
+    !isValidPersistedUserId(row.user_id)
+  ) {
+    return [];
+  }
+  const route = await validatedAccountRoute({
+    row,
+    tenantId: input.tenantId,
+    coreShard: shard,
+    piiShards: input.sources.pii,
+    acceptOperationId: accountDeletionAcceptOperationId(deletionId),
+  });
   return [
     {
       id: row.id,
@@ -966,7 +1081,7 @@ async function findAccountLifecycleAcrossBoundShards(input: {
                 AND outbox.subject_id = account.id
                 AND outbox.event_type = 'account_created'
                 AND outbox.route_generation = account.account_route_generation
-                AND outbox.status = 'succeeded'
+                ${creationOutboxStatusClause(input.purpose)}
               WHERE account.tenant_id = ?
                 AND (account.id = ? OR account.user_id = ?)
                 ${exactAccountStateClause(input.purpose)}
@@ -1044,16 +1159,7 @@ async function findAccountLifecycleAcrossBoundShards(input: {
   ) {
     throw new Error('cross_shard_account_route_invalid');
   }
-  const piiOwner = await piiSource
-    .withSession('first-primary')
-    .prepare(exactAccountPiiOwnerSql(input.purpose))
-    .bind(
-      input.tenantId,
-      row.user_id,
-      ...(input.purpose === 'account_delete_retry' ? [input.tenantId, row.user_id] : [])
-    )
-    .first<{ owner_id: string }>();
-  if (piiOwner?.owner_id !== row.user_id) {
+  if (!(await verifyPiiOwner(piiSource, input.purpose, input.tenantId, row.user_id))) {
     throw new Error('cross_shard_account_pii_owner_invalid');
   }
   return [
@@ -1331,18 +1437,8 @@ export class CrossShardAccountExactSearchService {
         dataRole: 'tenant_pii',
         residencyPartition: piiResidency,
         observedBindingRouteGenerations,
-        verifyAtDestination: async (target) => {
-          const row = await target.source
-            .withSession('first-primary')
-            .prepare(exactAccountPiiOwnerSql(purpose))
-            .bind(
-              input.tenantId,
-              account.user_id,
-              ...(purpose === 'account_delete_retry' ? [input.tenantId, account.user_id] : [])
-            )
-            .first<{ owner_id: string }>();
-          return row?.owner_id === account.user_id;
-        },
+        verifyAtDestination: (target) =>
+          verifyPiiOwner(target.source, purpose, input.tenantId, account.user_id),
       });
       return [
         {
@@ -1368,7 +1464,7 @@ export class CrossShardAccountExactSearchService {
         // external subject has nothing else to match, so the account is not found. A delete retry
         // still reports the failure rather than treat the account as gone.
         if (indexKind !== 'account_id') {
-          if (purpose === 'account_delete_retry') throw error;
+          if (purpose === 'account_delete') throw error;
           return [];
         }
         const fallback = await findAccountLifecycleByFanout({
@@ -1378,7 +1474,7 @@ export class CrossShardAccountExactSearchService {
           legacyUserId: identifier,
           purpose,
         });
-        if (fallback.length === 0 && purpose === 'account_delete_retry') throw error;
+        if (fallback.length === 0 && purpose === 'account_delete') throw error;
         return fallback;
       }
       throw error;

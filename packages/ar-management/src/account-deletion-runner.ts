@@ -103,6 +103,13 @@ export interface AccountDeletionPorts {
     sourceVersionMs: number;
     operationId: string;
   }): Promise<void>;
+  /**
+   * Starts the relying-party logout of sessions the authentication state ended while it followed
+   * a lifecycle transition of this deletion (acceptance, settle, finalize). Called as soon as the
+   * follower returns, before the run goes on, so a later crash does not lose them: the follower
+   * reports a session only once (on the epoch move that ended it).
+   */
+  sessionsEnded(input: { sessionIds: string[]; operationId: string }): Promise<void>;
   /** The Admin DB erasure of the account's mapped identifiers, under the write ban (K6). */
   eraseIdentifierValues(): Promise<void>;
   /** The immediate directory attempt of the rows just made ready (the outbox owns retry). */
@@ -365,10 +372,62 @@ export async function runAccountDeletion(
     routeProjection?: AccountDirectoryRemovalPublication['routeProjection'];
   }
 ): Promise<AccountDeletionRunResult> {
-  const now = ports.now ?? Date.now;
-  const mode = input.mode ?? 'normal';
   const accountId = `account:${input.userId}`;
   const deletionId = await accountDeletionId(input.tenantId, accountId);
+  const notifier = endedSessionsNotifier(ports, deletionId);
+  try {
+    return await runWithPorts(notifier.ports, input, accountId, deletionId);
+  } finally {
+    await notifier.flush();
+  }
+}
+
+/**
+ * The follower of every lifecycle transition the run makes, reporting the sessions each step
+ * ended to `sessionsEnded` before the run continues. A report that fails is retried once when the
+ * run ends (also when it throws); the logout of ended sessions is best effort beyond that, as on
+ * the other session-ending paths.
+ */
+function endedSessionsNotifier(ports: AccountDeletionPorts, operationId: string) {
+  const pending: string[] = [];
+  const report = async (sessionIds: string[]) => {
+    try {
+      await ports.sessionsEnded({ sessionIds, operationId });
+    } catch {
+      pending.push(...sessionIds);
+    }
+  };
+  const inner = ports.authState;
+  const authState: AccountAuthStateFollower = {
+    ...(inner.none ? { none: true as const } : {}),
+    async adopt(request) {
+      const result = await inner.adopt(request);
+      if (result.endedSessionIds.length > 0) await report([...result.endedSessionIds]);
+      return result;
+    },
+  };
+  return {
+    ports: { ...ports, authState },
+    async flush() {
+      if (pending.length === 0) return;
+      const sessionIds = pending.splice(0);
+      try {
+        await ports.sessionsEnded({ sessionIds, operationId });
+      } catch {
+        // Best effort, as the logout started by the other session-ending paths.
+      }
+    },
+  };
+}
+
+async function runWithPorts(
+  ports: AccountDeletionPorts,
+  input: Parameters<typeof runAccountDeletion>[1],
+  accountId: string,
+  deletionId: string
+): Promise<AccountDeletionRunResult> {
+  const now = ports.now ?? Date.now;
+  const mode = input.mode ?? 'normal';
   const rows: AccountDeletionRowsInput = {
     tenantId: input.tenantId,
     userId: input.userId,
@@ -401,11 +460,12 @@ export async function runAccountDeletion(
   if (!current) throw new Error('account_deletion_state_corrupt');
   const state = detectState(current, deletionId, mode);
   const stored = storedAccountDeletionPlan(current);
-  // A new deletion always stores its plan at acceptance. Only a legacy deletion the runner adopted
-  // and finalized (state C, then B on a later run) holds `X#deleted` without one: it keeps the
-  // derived plan, as in C and D.
-  if (!stored && (state === 'A' || (state === 'B' && !(await hasLegacyRemovalRows(core, rows)))))
-    throw new Error('account_deletion_plan_missing');
+  // A new deletion always stores its plan at acceptance, so state A without one is corruption.
+  // A legacy deletion the runner adopted and finalized (state C, or a restore's reassert, then B
+  // on a later run) holds `X#deleted` without one and keeps the derived plan, as in C and D. A
+  // logically restored legacy deletion has no legacy routing rows left to tell it apart (routing
+  // is rebuilt, not restored), so B without a plan takes the derived plan too.
+  if (!stored && state === 'A') throw new Error('account_deletion_plan_missing');
   const plan = stored ?? (await derivedPlan(ports, rows));
   if (input.request && input.request.kind !== plan.kind) throw new AccountDeletionInProgressError();
 
@@ -703,6 +763,9 @@ async function buildContext(
       const finalizeOp = accountDeletionFinalizeOperationId(rows.deletionId);
       if (value.lifecycleState === 'deleted') {
         if (value.operationId === finalizeOp) return;
+        // A legacy `deleted` (another op): skip the CAS (spec §5 step 12). Only a restore's
+        // reassert runs finalize on one; the normal states route it to D, which has no finalize.
+        if (mode === 'reassert') return;
         throw new Error('account_deletion_finalize_state_invalid');
       }
       const recordedRaw = value.metadata[LIFECYCLE_REQUESTED_AT_KEY];
@@ -754,6 +817,8 @@ async function buildContext(
       await ports.stores.pii.execute(statement.sql, statement.params);
     },
     async subject_delete() {
+      // The existing helper (it keeps a subject another live account shares), after a check that
+      // the account is `deleted`, in place of a statement gated on that state.
       if (!snapshot.primarySubjectId) return;
       const value = await current();
       if (value.lifecycleState !== 'deleted') throw new Error('account_deletion_not_finalized');
