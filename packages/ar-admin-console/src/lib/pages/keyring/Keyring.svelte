@@ -6,6 +6,7 @@
 		type WalletCredentialManager,
 		type WalletCredentialsClient
 	} from '#lib/api/wallet-credentials.js';
+	import type { WalletRefusalClient } from '#lib/api/wallet-refusals.js';
 	import { groupTransactionCode } from '#lib/keyring/confirmation-code.js';
 	import { HaipOfferFlow } from '#lib/keyring/haip-offer-flow.svelte.js';
 	import { KeyringFlow } from '#lib/keyring/keyring-flow.svelte.js';
@@ -18,6 +19,7 @@
 	import PageHeader from '#lib/ui/patterns/PageHeader.svelte';
 	import Page from '#lib/ui/templates/Page.svelte';
 	import KeyringCredentials from './KeyringCredentials.svelte';
+	import WalletRefusals from './WalletRefusals.svelte';
 
 	/**
 	 * Account → Authrim Keyring: issue the signed-in administrator's credential to the Keyring
@@ -26,17 +28,20 @@
 	 * key confirmation code with the one Keyring shows. Below, the admin's credentials are listed
 	 * and can be revoked. Where the tenant has a HAIP wallet, the admin can instead open the wallet
 	 * on the phone they are using (or scan a QR code with another phone): that offer holds no secret
-	 * and needs no transaction code.
+	 * and needs no transaction code. Under that card, an admin who may read it finds the record of
+	 * wallets the tenant refused (closed until opened).
 	 */
 	interface Props {
 		client: WalletCredentialsClient & WalletCredentialManager;
+		/** The refused-wallet record; without it the section is not offered. */
+		refusals?: WalletRefusalClient;
 		/** Where the sign-in page returns to (this page). */
 		returnPath?: string;
 		/** Clock for the countdown (tests, Storybook). */
 		now?: () => number;
 	}
 
-	let { client, returnPath = '/admin/me/keyring', now }: Props = $props();
+	let { client, refusals, returnPath = '/admin/me/keyring', now }: Props = $props();
 
 	// Props are read once: the flow is built for one client and one clock.
 	// svelte-ignore state_referenced_locally
@@ -308,6 +313,9 @@
 				{/if}
 				<p class="keyring__note">{t('keyring.haip.signInNote')}</p>
 			{/if}
+			{#if refusals}
+				<WalletRefusals client={refusals} />
+			{/if}
 			{#snippet footer()}
 				{#if haip.phase === 'idle'}
 					<Button onclick={() => haip.start()}>{t('keyring.haip.button')}</Button>
@@ -325,6 +333,10 @@
 	{:else if showHaipNotConfigured}
 		<Card title={t('keyring.haip.title')} description={t('keyring.haip.body')}>
 			<Callout tone="info" live>{t('keyring.haip.notConfigured')}</Callout>
+			<!-- Here most of all: what a refused wallet sent is what the allowlist entry needs. -->
+			{#if refusals}
+				<WalletRefusals client={refusals} />
+			{/if}
 		</Card>
 	{/if}
 

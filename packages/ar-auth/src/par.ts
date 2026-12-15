@@ -50,6 +50,8 @@ import {
   falRequiresSignedPushedRequest,
   authenticateWalletClient,
   hasWalletAttestationHeaders,
+  recordRefusedWalletAttempt,
+  CLIENT_ATTESTATION_HEADER,
   walletScopeAllowed,
   WALLET_ONLY_SCOPE,
   type FAPIProtocolSettings,
@@ -379,6 +381,26 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       });
       if (!wallet.ok) {
         log.warn('Wallet attestation refused', { reason: wallet.error });
+        if (wallet.error !== 'wallet_allowlist_unavailable') {
+          // Kept only while an administrator has a capture window open, so that a wallet type
+          // can be added to the allowlist from what it actually sent. After the response where
+          // the runtime allows it: the answer and its timing do not tell whether a window is open.
+          const recording = recordRefusedWalletAttempt(c.env, getTenantIdFromContext(c), {
+            reason: wallet.error,
+            clientId: params.client_id,
+            redirectUri: params.redirect_uri,
+            userAgent: c.req.header('User-Agent'),
+            attestation: c.req.header(CLIENT_ATTESTATION_HEADER),
+          });
+          let deferred = false;
+          try {
+            c.executionCtx.waitUntil(recording);
+            deferred = true;
+          } catch {
+            // No execution context (another runtime, a test): finish it within the request.
+          }
+          if (!deferred) await recording;
+        }
         throw new RFCError(
           wallet.error === 'wallet_allowlist_unavailable'
             ? 'temporarily_unavailable'

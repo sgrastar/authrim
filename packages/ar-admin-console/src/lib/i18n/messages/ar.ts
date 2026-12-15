@@ -979,6 +979,35 @@ export const ar = {
 		'لا توجد محفظة HAIP مُعدّة في هذه البيئة، لذا هذا الخيار غير متاح. يجب أولًا إضافة محفظة تدعم إثبات المفتاح إلى قائمة المحافظ المسموح بها.',
 	'keyring.haip.retry': 'حاول مرة أخرى',
 	'keyring.haip.refresh': 'جهّز رابطًا جديدًا',
+	'keyring.refusals.title': 'تعذّرت إضافة محفظة؟',
+	'keyring.refusals.desc':
+		'سجّل لفترة قصيرة ما أرسلته محفظة غير مدرجة في قائمة السماح، واطّلع عليه هنا.',
+	'keyring.refusals.idle':
+		'لا يجري تسجيل أي شيء. ابدأ التسجيل ثم حاول الإضافة من المحفظة مرة أخرى.',
+	'keyring.refusals.capturing': 'التسجيل جارٍ حتى',
+	'keyring.refusals.start': 'بدء التسجيل (10 دقائق)',
+	'keyring.refusals.restart': 'البدء من جديد',
+	'keyring.refusals.refresh': 'تحديث',
+	'keyring.refusals.empty':
+		'لم يُسجَّل شيء بعد. بعد البدء قد يستغرق الأمر نحو دقيقة قبل أن تُسجَّل المحاولات.',
+	'keyring.refusals.unverified':
+		'هذا ما ذكرته المحفظة عن نفسها ولم يُتحقَّق من أي منه. قارنه بما ينشره مزوّد المحفظة قبل إضافتها إلى قائمة السماح.',
+	'keyring.refusals.failed': 'تعذّرت قراءة السجل أو تغييره. انتظر قليلًا ثم حاول مرة أخرى.',
+	'keyring.refusals.copy': 'نسخ JSON',
+	'keyring.refusals.download': 'تنزيل JSON',
+	'keyring.refusals.clear': 'إيقاف ومسح',
+	'keyring.refusals.idleReadOnly':
+		'لا يجري تسجيل أي شيء. لا يمكن بدء التسجيل إلا لمسؤول يستطيع تغيير الإعدادات.',
+	'keyring.refusals.field.at': 'الوقت',
+	'keyring.refusals.field.reason': 'السبب',
+	'keyring.refusals.field.clientId': 'معرّف العميل',
+	'keyring.refusals.field.redirectUri': 'عنوان إعادة التوجيه',
+	'keyring.refusals.field.issuer': 'مُصدر الإثبات',
+	'keyring.refusals.field.userAgent': 'التطبيق',
+	'keyring.refusals.field.certificate': 'الشهادة {number}',
+	'keyring.refusals.certificate.unnamed': '(بلا اسم)',
+	'keyring.refusals.certificate.selfIssued': 'صادرة ذاتيًا',
+	'keyring.refusals.certificate.ca': 'جهة تصديق',
 	'keyring.credentials.title': 'بيانات اعتمادك',
 	'keyring.credentials.desc':
 		'بيانات الاعتماد الصادرة لك من أجل Authrim Keyring. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',

@@ -412,6 +412,22 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     '/api/admin/me/wallet-credentials/offers/*',
     'current admin wallet credential offer progress'
   ),
+  // Before the catch-all below (the first matching rule decides): the record of wallets the
+  // tenant refused is tenant configuration data, not the administrator's own.
+  ...byMethod(
+    '/api/admin/me/wallet-credentials/refusals',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'refused wallet attestations'
+  ),
+  ...byMethod(
+    '/api/admin/me/wallet-credentials/refusals/capture',
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'refused wallet attestations capture'
+  ),
   authenticated('/api/admin/me/wallet-credentials/*', 'current admin wallet credential revocation'),
 
   ...byMethod(

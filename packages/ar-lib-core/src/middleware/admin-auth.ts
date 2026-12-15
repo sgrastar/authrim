@@ -827,7 +827,8 @@ function isPlatformAdminSessionPath(path: string): boolean {
     /^\/api\/admin\/me\/keyring\/(?:step-up|enroll)(?:\/[^/]+(?:\/response)?)?\/?$/u.test(path) ||
     // The admin's own passkeys and administrator credentials (wallet): kept under the session's tenant.
     /^\/api\/admin\/me\/passkeys(?:\/[^/]+)?\/?$/u.test(path) ||
-    /^\/api\/admin\/me\/wallet-credentials(?:\/(?:offers(?:\/[^/]+)?|haip-offer|[^/]+\/revoke))?\/?$/u.test(
+    // The record of wallets the home tenant refused is read there too (settings permission).
+    /^\/api\/admin\/me\/wallet-credentials(?:\/(?:offers(?:\/[^/]+)?|haip-offer|refusals(?:\/capture)?|[^/]+\/revoke))?\/?$/u.test(
       path
     ) ||
     // Each admin's notice email choices, under the session's own tenant.

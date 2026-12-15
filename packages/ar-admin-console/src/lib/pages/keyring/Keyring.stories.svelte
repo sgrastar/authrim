@@ -9,6 +9,7 @@
 		type WalletCredentialsClient,
 		type WalletOfferStatus
 	} from '#lib/api/wallet-credentials.js';
+	import type { WalletRefusalClient, WalletRefusalLog } from '#lib/api/wallet-refusals.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import Button from '#lib/ui/primitives/Button.svelte';
@@ -29,6 +30,66 @@
 			}
 		}
 	});
+
+	/** A record that is empty until recording is started, then holds one refused wallet. */
+	function refusals(
+		options: { forbidden?: boolean; readOnly?: boolean; quiet?: boolean } = {}
+	): WalletRefusalClient {
+		const canManage = !options.readOnly;
+		const empty: WalletRefusalLog = { canManage, capturing: false, captureUntil: 0, items: [] };
+		const recorded: WalletRefusalLog = {
+			canManage,
+			capturing: true,
+			captureUntil: Date.now() + 10 * 60_000,
+			items: [
+				{
+					at: Date.now(),
+					reason: 'wallet_not_allowed',
+					clientId: 'example-wallet',
+					redirectUri: 'examplewallet://authorized',
+					userAgent: 'ExampleWallet/1 CFNetwork',
+					attestation: {
+						iss: 'https://wallet-provider.example.test',
+						sub: 'example-wallet',
+						x5cCount: 2,
+						certificates: [
+							{
+								sha256: 'ab12'.repeat(16),
+								certificate: 'MIIB…',
+								subjectCommonNames: ['Example Wallet Attestation'],
+								isCA: false,
+								selfIssued: false,
+								notAfter: 1_900_000_000
+							},
+							{
+								sha256: 'cd34'.repeat(16),
+								certificate: 'MIIC…',
+								subjectCommonNames: ['Example Wallet Provider CA'],
+								isCA: true,
+								selfIssued: false,
+								notAfter: 1_950_000_000
+							}
+						]
+					}
+				}
+			]
+		};
+		// `quiet`: recording, and no wallet has been refused yet. `readOnly`: someone else recorded.
+		const started: WalletRefusalLog = options.quiet ? { ...recorded, items: [] } : recorded;
+		let current = options.readOnly ? recorded : empty;
+		return {
+			async get() {
+				if (options.forbidden) throw new Error('forbidden');
+				return current;
+			},
+			async startCapture() {
+				return (current = started);
+			},
+			async clear() {
+				return (current = empty);
+			}
+		};
+	}
 
 	const OFFER_URI =
 		'openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fexample.test%2Foffer';
@@ -188,6 +249,78 @@
 </Story>
 
 <Story
+	name="Refused wallets"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		// Closed until opened; nothing is recorded before the administrator starts it.
+		await userEvent.click(await canvas.findByText(t('keyring.refusals.title')));
+		await canvas.findByText(t('keyring.refusals.idle'));
+		await userEvent.click(canvas.getByRole('button', { name: t('keyring.refusals.start') }));
+		await canvas.findByText('example-wallet');
+		await canvas.findByText('examplewallet://authorized');
+		await canvas.findByText(t('keyring.refusals.unverified'));
+		await canvas.findByText(/Example Wallet Provider CA/);
+		await userEvent.click(canvas.getByRole('button', { name: t('keyring.refusals.clear') }));
+		await canvas.findByText(t('keyring.refusals.empty'));
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'])} refusals={refusals()} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Refused wallets: a window with nothing recorded can be closed"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByText(t('keyring.refusals.title')));
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.refusals.start') }));
+		await canvas.findByText(t('keyring.refusals.empty'));
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.refusals.clear') }));
+		await canvas.findByText(t('keyring.refusals.idle'));
+		expect(canvas.queryByRole('button', { name: t('keyring.refusals.clear') })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'])} refusals={refusals({ quiet: true })} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Refused wallets: read only"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByText(t('keyring.refusals.title')));
+		await canvas.findByText('example-wallet');
+		await canvas.findByRole('button', { name: t('keyring.refusals.refresh') });
+		for (const key of [
+			'keyring.refusals.start',
+			'keyring.refusals.restart',
+			'keyring.refusals.clear'
+		] as const) {
+			expect(canvas.queryByRole('button', { name: t(key) })).toBeNull();
+		}
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'])} refusals={refusals({ readOnly: true })} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Refused wallets not shown without permission"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByRole('button', { name: t('keyring.haip.button') });
+		await waitFor(() => expect(canvas.queryByText(t('keyring.refusals.title'))).toBeNull());
+	}}
+>
+	{#snippet template()}
+		<Keyring client={client(['pending'])} refusals={refusals({ forbidden: true })} />
+	{/snippet}
+</Story>
+
+<Story
 	name="HAIP not configured"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
@@ -198,6 +331,29 @@
 >
 	{#snippet template()}
 		<Keyring client={client(['pending'], { failHaip: 'wallet_credential_haip_not_configured' })} />
+	{/snippet}
+</Story>
+
+<Story
+	name="Refused wallets stay at hand when HAIP is not configured"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await userEvent.click(await canvas.findByText(t('keyring.refusals.title')));
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.refusals.start') }));
+		await canvas.findByText('example-wallet');
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.haip.button') }));
+		await canvas.findByText(t('keyring.haip.notConfigured'));
+		// The record is still there to read and to stop.
+		await userEvent.click(await canvas.findByText(t('keyring.refusals.title')));
+		await canvas.findByText('example-wallet');
+		await canvas.findByRole('button', { name: t('keyring.refusals.clear') });
+	}}
+>
+	{#snippet template()}
+		<Keyring
+			client={client(['pending'], { failHaip: 'wallet_credential_haip_not_configured' })}
+			refusals={refusals()}
+		/>
 	{/snippet}
 </Story>
 

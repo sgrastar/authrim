@@ -10,6 +10,8 @@
  * - GET  /api/admin/me/wallet-credentials                 - The caller's own admin credentials
  * - POST /api/admin/me/wallet-credentials/:credentialId/revoke - Revoke one (fresh authentication,
  *   then an L2 step-up: admin_credential.revoke)
+ * - GET/DELETE /api/admin/me/wallet-credentials/refusals, POST …/refusals/capture - The record of
+ *   wallets the home tenant refused (settings permission; see wallet-refusal-log-admin.ts)
  */
 
 import { Hono } from 'hono';
@@ -24,7 +26,9 @@ import {
   rateLimitMiddleware,
   requiredIdempotencyMiddleware,
   requireDedicatedAdminDatabaseAdapter,
+  ADMIN_PERMISSIONS,
   ADMIN_SECOND_FACTOR_MINIMUM,
+  hasAdminPermission,
   markIdempotentResponseRetryable,
   AdminSecondFactorRepository,
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
@@ -35,6 +39,12 @@ import {
 import { writeAdminAuditLog } from '../../admin-shared';
 import { isFreshAdminHuman } from '../../agent-fresh-auth';
 import { requireAdminStepUp } from '../../admin-step-up-gate';
+import {
+  walletRefusalCaptureStart,
+  walletRefusalLogClear,
+  walletRefusalLogGet,
+  type WalletRefusalScope,
+} from '../../wallet-refusal-log-admin';
 import { getCanonicalTenantBaseUrlAsync } from '../../request-issuer';
 import {
   isOwnAdminCredential,
@@ -329,6 +339,37 @@ myWalletCredentialsRouter.get('/offers/:offerId', async (c) => {
   }
   c.header('Cache-Control', 'no-store');
   return c.json(status);
+});
+
+/**
+ * The record of wallets the home tenant refused (a diagnostic for its allowlist). The route gate
+ * has checked the settings permission; here the tenant is the verified home, never a selected one.
+ */
+async function refusalScope(c: WalletContext): Promise<WalletRefusalScope | Response> {
+  const home = await resolveHome(c);
+  if (home instanceof Response) return home;
+  return {
+    tenantId: home.tenantId,
+    canManage: hasAdminPermission(
+      c.get('adminAuth')?.permissions ?? [],
+      ADMIN_PERMISSIONS.SETTINGS_WRITE
+    ),
+  };
+}
+
+myWalletCredentialsRouter.get('/refusals', async (c) => {
+  const scope = await refusalScope(c);
+  return scope instanceof Response ? scope : walletRefusalLogGet(c, scope);
+});
+
+myWalletCredentialsRouter.post('/refusals/capture', async (c) => {
+  const scope = await refusalScope(c);
+  return scope instanceof Response ? scope : walletRefusalCaptureStart(c, scope);
+});
+
+myWalletCredentialsRouter.delete('/refusals', async (c) => {
+  const scope = await refusalScope(c);
+  return scope instanceof Response ? scope : walletRefusalLogClear(c, scope);
 });
 
 myWalletCredentialsRouter.get('/', homeTenantData, async (c) => {

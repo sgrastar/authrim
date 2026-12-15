@@ -11,6 +11,7 @@ import { systemSettingsPlatformDocuments } from '@authrim/ar-lib-core/utils/syst
 const mocks = vi.hoisted(() => ({
   authenticateWalletClient: vi.fn(),
   getClientCached: vi.fn(),
+  recordRefusedWalletAttempt: vi.fn(),
   storeRequestRpc: vi.fn(),
 }));
 
@@ -20,6 +21,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     authenticateWalletClient: mocks.authenticateWalletClient,
     getClientCached: mocks.getClientCached,
+    recordRefusedWalletAttempt: mocks.recordRefusedWalletAttempt,
     getPARRequestStoreForNewRequest: vi.fn(async () => ({
       requestUri: 'urn:ietf:params:oauth:request_uri:par_test',
       stub: { storeRequestRpc: mocks.storeRequestRpc },
@@ -68,7 +70,11 @@ function settings(document: Record<string, unknown> = {}): KVNamespace {
 
 async function push(
   body: Record<string, string | undefined>,
-  options: { headers?: Record<string, string>; settings?: KVNamespace } = {}
+  options: {
+    headers?: Record<string, string>;
+    settings?: KVNamespace;
+    executionCtx?: ExecutionContext;
+  } = {}
 ): Promise<Response> {
   const app = new Hono<{ Bindings: Env }>();
   app.use('*', async (c, next) => {
@@ -87,7 +93,8 @@ async function push(
   return app.request(
     '/par',
     { method: 'POST', headers: options.headers ?? walletHeaders, body: form.toString() },
-    env
+    env,
+    options.executionCtx
   );
 }
 
@@ -126,6 +133,57 @@ describe('PAR wallet attestation', () => {
     });
     expect((await push(walletBody('authrim_admin_credential'))).status).toBe(503);
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('hands a refused attestation to the refusal record, and nothing else', async () => {
+    await push(walletBody('authrim_admin_credential'));
+    expect(mocks.recordRefusedWalletAttempt).not.toHaveBeenCalled();
+
+    mocks.authenticateWalletClient.mockResolvedValue({ ok: false, error: 'wallet_not_allowed' });
+    const refused = await push(walletBody('authrim_admin_credential'), {
+      headers: { ...walletHeaders, 'User-Agent': 'Wallet/1' },
+    });
+    expect(refused.status).toBe(401);
+    expect(mocks.recordRefusedWalletAttempt).toHaveBeenCalledTimes(1);
+    const [, tenantId, input] = mocks.recordRefusedWalletAttempt.mock.calls[0] as [
+      unknown,
+      string,
+      Record<string, unknown>,
+    ];
+    expect(tenantId).toBe('default');
+    expect(input).toEqual({
+      reason: 'wallet_not_allowed',
+      clientId: 'keyring-wallet',
+      redirectUri: walletBody('authrim_admin_credential').redirect_uri,
+      userAgent: 'Wallet/1',
+      attestation: walletHeaders['oauth-client-attestation'],
+    });
+
+    // An allowlist that cannot be read says nothing about the wallet.
+    mocks.recordRefusedWalletAttempt.mockClear();
+    mocks.authenticateWalletClient.mockResolvedValue({
+      ok: false,
+      error: 'wallet_allowlist_unavailable',
+    });
+    await push(walletBody('authrim_admin_credential'));
+    expect(mocks.recordRefusedWalletAttempt).not.toHaveBeenCalled();
+  });
+
+  it('answers a refusal without waiting for the record where the runtime can finish it later', async () => {
+    mocks.authenticateWalletClient.mockResolvedValue({ ok: false, error: 'wallet_not_allowed' });
+    // A record that never finishes: the answer must not depend on it.
+    const never = new Promise<boolean>(() => undefined);
+    mocks.recordRefusedWalletAttempt.mockReturnValueOnce(never);
+    const waitUntil = vi.fn();
+    const refused = await push(walletBody('authrim_admin_credential'), {
+      executionCtx: { waitUntil, passThroughOnException: vi.fn() } as unknown as ExecutionContext,
+    });
+    expect(refused.status).toBe(401);
+    expect(await refused.json()).toMatchObject({
+      error: 'invalid_client',
+      error_description: 'Client authentication failed',
+    });
+    expect(waitUntil).toHaveBeenCalledWith(never);
   });
 
   it('lets a wallet ask for the credential scope only', async () => {
