@@ -24,7 +24,6 @@ import {
 } from './verifier/haip-login/haip-login-routes';
 import { VC_RATE_LIMITS } from './rate-limits';
 import { runSamlDrCoveredFetch } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
-import { runCoveredWithSettledRefusals } from './issuer/settled-refusal';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import {
@@ -246,13 +245,8 @@ export { KeyManager } from '@authrim/ar-lib-core';
 // Keep deferred effects inside the source-export admission permit.
 const unguardedFetch = app.fetch.bind(app);
 app.fetch = (request, env, context) =>
-  runCoveredWithSettledRefusals<
-    Parameters<typeof unguardedFetch>[1],
-    Parameters<typeof unguardedFetch>[2]
-  >(
-    (answer) => runSamlDrCoveredFetch(env, context, answer),
-    (coveredEnv, coveredContext) =>
-      Promise.resolve(unguardedFetch(request, coveredEnv, coveredContext))
+  runSamlDrCoveredFetch(env, context, (coveredEnv, coveredContext) =>
+    Promise.resolve(unguardedFetch(request, coveredEnv, coveredContext))
   );
 
 export const SAML_DR_WRITER_SURFACES = ['fetch'] as const;

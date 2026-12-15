@@ -61,6 +61,7 @@ function context(
     },
     get: () => ({ userId: 'admin-1' }),
     header: () => undefined,
+    set: vi.fn(),
     json: (body: unknown, status = 200) => Response.json(body, { status }),
   } as unknown as Context<{ Bindings: Env }>;
 }
@@ -364,5 +365,34 @@ describe('credential offers from a profile: pre-authorized gate', () => {
     mocks.preAuthorized.mockResolvedValue(true);
     expect(await adminCredentialOfferIssuanceGate(context(), next)).toBeUndefined();
     expect(next).toHaveBeenCalledOnce();
+  });
+
+  it('lets only a published, allowed profile reach the idempotency key', async () => {
+    const next = vi.fn(async () => undefined);
+    mocks.adminDb = {
+      queryOne: vi.fn(async () => ({ ...profile, lifecycle_state: 'disabled' })),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      404
+    );
+    mocks.adminDb = {
+      queryOne: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      503
+    );
+    mocks.adminDb = {
+      queryOne: vi.fn(async (sql: string) =>
+        sql.includes('FROM mapping_profiles WHERE')
+          ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
+          : null
+      ),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    expect(next).not.toHaveBeenCalled();
   });
 });

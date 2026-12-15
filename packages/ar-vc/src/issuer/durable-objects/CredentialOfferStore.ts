@@ -282,6 +282,12 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
     const tenantId = required(input.tenantId, 'tenant_id');
     const row = this.getOfferRow(id, tenantId);
     if (!row) return { reserved: false, reason: 'not_found' };
+    // An offer for a HAIP-only configuration (identity, administrator) is never exchanged. It is
+    // refused before anything else, so the row is never written (no lease reset, expiry, attempt
+    // or reservation); the cleanup alarm expires it.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(row.credential_configuration_id)) {
+      return { reserved: false, reason: 'haip_only' };
+    }
 
     if (row.status === 'processing' && row.lease_expires_at && row.lease_expires_at <= input.now) {
       this.ctx.storage.sql.exec(
@@ -309,11 +315,6 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
     }
     if (row.code_hash !== input.preAuthorizedCodeHash) {
       return { reserved: false, reason: 'invalid_code' };
-    }
-    // An offer for a HAIP-only configuration (identity, administrator) is never exchanged. It is
-    // refused before the tx_code is checked, so it neither counts an attempt nor is reserved.
-    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(row.credential_configuration_id)) {
-      return { reserved: false, reason: 'haip_only' };
     }
     // A missing or unexpected tx_code is a malformed request (OpenID4VCI §6.3), not a guess:
     // it neither counts as a failed attempt nor reserves the offer.

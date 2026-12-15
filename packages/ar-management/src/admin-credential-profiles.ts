@@ -23,6 +23,7 @@ import {
   HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
   ensureDatabaseAdapter,
   loadPreAuthorizedIssuanceEnabled,
+  markIdempotentResponseRetryable,
   resolveTenantMetadataContext,
 } from '@authrim/ar-lib-core';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
@@ -115,6 +116,8 @@ function pathId(c: AdminContext, name: 'id' | 'versionId'): string {
 }
 
 function settingsUnavailable(c: AdminContext) {
+  // Nothing was created: the same Idempotency-Key may be retried once the settings are readable.
+  markIdempotentResponseRetryable(c);
   c.header('Retry-After', '5');
   c.header('Cache-Control', 'no-store');
   return c.json(
@@ -153,27 +156,34 @@ async function offerIssuanceRefusal(
 }
 
 /**
- * Runs before the idempotency middleware, so a stored answer is never replayed once the
- * configuration or the tenant switch no longer allows an offer. Unknown or unpublished profiles
- * are left to the handler.
+ * Runs before the idempotency middleware, so a stored answer is never replayed once the profile,
+ * its configuration or the tenant switch no longer allows an offer: only a published profile
+ * whose offer is allowed now reaches the idempotency key. What cannot be read is a retryable 503.
  */
 export async function adminCredentialOfferIssuanceGate(c: AdminContext, next: () => Promise<void>) {
-  let refusal: Response | null = null;
+  let profile: Awaited<ReturnType<typeof loadProfile>>;
+  let version: Awaited<ReturnType<typeof loadVersion>> | null;
   try {
-    const profile = await loadProfile(c, pathId(c, 'id'));
-    const version =
+    profile = await loadProfile(c, pathId(c, 'id'));
+    version =
       profile?.current_published_version_id && profile.lifecycle_state === 'published'
         ? await loadVersion(c, profile.id, profile.current_published_version_id)
         : null;
-    if (profile && version)
-      refusal = await offerIssuanceRefusal(
-        c,
-        profile.tenant_id,
-        version.credential_configuration_id
-      );
-  } catch {
-    // The handler reports what could not be loaded.
+  } catch (error) {
+    getLogger(c)
+      .module('VC-PROFILES')
+      .warn('Credential profile could not be read for an offer', {}, error as Error);
+    return settingsUnavailable(c);
   }
+  if (!profile?.current_published_version_id || profile.lifecycle_state !== 'published')
+    return invalid(c, 'Published credential profile was not found', 404);
+  if (!version || version.lifecycle_state !== 'published')
+    return invalid(c, 'Published credential profile version is not usable', 409);
+  const refusal = await offerIssuanceRefusal(
+    c,
+    profile.tenant_id,
+    version.credential_configuration_id
+  );
   if (refusal) return refusal;
   await next();
 }

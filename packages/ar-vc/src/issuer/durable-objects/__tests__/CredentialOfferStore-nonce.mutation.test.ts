@@ -638,4 +638,30 @@ describe('HAIP-only offers', () => {
       expect(before?.status).toBe('pending');
     }
   );
+
+  it('leaves an expired or lapsed-lease HAIP-only offer as it is', () => {
+    store.createOfferRpc(
+      offerInput({
+        id: 'haip-old',
+        preAuthorizedCodeHash: 'h',
+        credentialConfigurationId: 'AuthrimIdentityCredential',
+        expiresAt: NOW + 1000,
+      })
+    );
+    harness.db
+      .prepare(
+        "UPDATE credential_offers SET status = 'processing', reservation_id = 'r', lease_expires_at = ? WHERE id = 'haip-old'"
+      )
+      .run(NOW + 500);
+    const before = row("SELECT * FROM credential_offers WHERE id = 'haip-old'");
+    expect(
+      store.reserveOfferRpc({
+        id: 'haip-old',
+        tenantId: T,
+        preAuthorizedCodeHash: 'h',
+        now: NOW + 2000,
+      })
+    ).toEqual({ reserved: false, reason: 'haip_only' });
+    expect(row("SELECT * FROM credential_offers WHERE id = 'haip-old'")).toEqual(before);
+  });
 });

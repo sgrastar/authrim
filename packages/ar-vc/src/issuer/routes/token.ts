@@ -20,7 +20,6 @@ import {
   preAuthorizedIssuanceAllowed,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../pre-authorized-gate';
-import { settledRefusal } from '../settled-refusal';
 import { isConfiguredShard, ShardConfigUnavailableError } from '../../utils/configured-shard';
 import {
   getCredentialOfferStoreById,
@@ -146,7 +145,7 @@ async function handlePreAuthorizedCodeGrant(
   // reserved.
   const gate = await readPreAuthorizedGate(c.env, getTenantIdFromContext(c));
   if (gate === 'unavailable') {
-    return settledRefusal(vciError(c, 503, 'temporarily_unavailable'));
+    return vciError(c, 503, 'temporarily_unavailable');
   }
   if (gate === 'disabled') {
     return vciError(c, 400, 'invalid_grant');

@@ -54,7 +54,7 @@
             },
             {
               "path": "011_admin_haip_status_list_backfill.sql",
-              "checksum": "dbaa82d39a0189478b4e8af9e0a88450fd26b03da3d5445b150ac4aa94b6aa70"
+              "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
             }
           ]
         },
@@ -219,7 +219,7 @@
             },
             {
               "path": "011_admin_haip_status_list_backfill.sql",
-              "checksum": "dbaa82d39a0189478b4e8af9e0a88450fd26b03da3d5445b150ac4aa94b6aa70"
+              "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
             }
           ]
         },
@@ -498,7 +498,7 @@
         },
         {
           "path": "011_admin_haip_status_list_backfill.sql",
-          "checksum": "dbaa82d39a0189478b4e8af9e0a88450fd26b03da3d5445b150ac4aa94b6aa70"
+          "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
         }
       ]
     },
@@ -959,7 +959,7 @@
         },
         {
           "path": "011_admin_haip_status_list_backfill.sql",
-          "checksum": "dbaa82d39a0189478b4e8af9e0a88450fd26b03da3d5445b150ac4aa94b6aa70"
+          "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
         }
       ]
     },

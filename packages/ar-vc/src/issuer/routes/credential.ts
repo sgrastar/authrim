@@ -33,7 +33,6 @@ import {
 } from '@authrim/ar-lib-core';
 import { extractBearerToken } from '../../utils/bearer';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
-import { settledRefusal } from '../settled-refusal';
 import { sha256Base64url } from '../../utils/crypto';
 import { calculateJwkThumbprint } from '../../utils/jwk-thumbprint';
 import { createVCConfigManager } from '../../utils/vc-config';
@@ -328,8 +327,7 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       // Pre-authorized (Bearer) path: the tenant switch and the HAIP-only rule, also for a token
       // issued before either changed.
       const gate = await readPreAuthorizedGateFor(c.env, tenantId, configuration.id);
-      if (gate === 'unavailable')
-        return settledRefusal(vciError(c, 503, 'temporarily_unavailable'));
+      if (gate === 'unavailable') return vciError(c, 503, 'temporarily_unavailable');
       if (gate === 'disabled') return invalidTokenError(c);
     }
     // The pre-Final single `proof` parameter is not accepted next to `proofs`.

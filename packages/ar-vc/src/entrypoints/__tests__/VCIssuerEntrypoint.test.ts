@@ -160,8 +160,8 @@ describe('VCIssuerEntrypoint', () => {
     expect(getStore).not.toHaveBeenCalled();
   });
 
-  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
-    'refuses the HAIP-only configuration %s before allocating durable state',
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential', ' AuthrimIdentityCredential '])(
+    'refuses the HAIP-only configuration %j before allocating durable state',
     async (credentialConfigurationId) => {
       await expect(
         createEntrypoint().createCredentialOffer(await signedInput({ credentialConfigurationId }))

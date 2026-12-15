@@ -39675,13 +39675,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialOfferResult' }
+        '404':
+          description: Published credential profile was not found.
         '409':
-          {
-            description: Published profile or pinned mapping could not be applied,
-            HAIP-only configuration,
-            or pre-authorized issuance off.,
-          }
-        '503': { description: Credential issuance settings are temporarily unavailable. }
+          description: >-
+            Published profile or pinned mapping could not be applied, HAIP-only configuration, or
+            pre-authorized issuance off.
+        '503':
+          description: Credential profile or issuance settings are temporarily unavailable.
   /api/admin/service-groups:
     get:
       tags: [Service Groups]

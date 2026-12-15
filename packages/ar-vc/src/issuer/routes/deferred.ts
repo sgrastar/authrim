@@ -15,18 +15,13 @@ import {
   getLogger,
   getTenantIdFromContext,
   resolveTenantMetadataContext,
-  HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
   type Env as CoreEnv,
 } from '@authrim/ar-lib-core';
 import { validateVCIAccessToken } from '../services/token-validation';
 import type { JWTPayload } from 'jose';
 import { getRequestIssuerUrl } from '../../request-identifiers';
-import {
-  getCredentialConfiguration,
-  listCredentialConfigurations,
-} from '../credential-configurations';
+import { getCredentialConfiguration } from '../credential-configurations';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
-import { settledRefusal } from '../settled-refusal';
 import { invalidTokenError } from '../oauth-errors';
 import { extractBearerToken } from '../../utils/bearer';
 
@@ -39,6 +34,14 @@ interface DeferredCredentialRequest {
  *
  * Retrieves a credential that was deferred during initial issuance.
  */
+/**
+ * Legacy deferred rows (no recorded configuration) map by vct, only to the configurations listed
+ * here: never identity or administrator, and a new configuration is never added implicitly.
+ */
+const LEGACY_DEFERRED_CONFIGURATION_BY_VCT: Readonly<Record<string, string>> = Object.freeze({
+  'https://authrim.com/credentials/age-verification/v1': 'AuthrimAgeVerification',
+});
+
 export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Promise<Response> {
   const log = getLogger(c).module('VC-ISSUER');
   const requestIssuerUrl = getRequestIssuerUrl(c);
@@ -89,16 +92,16 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       return deferredError(c, 'invalid_transaction_id');
     }
 
-    // The configuration of the row: by id for rows that record it; a legacy row (no id) maps by
-    // vct, and only to a configuration that may still be issued pre-authorized (never identity or
-    // administrator). The token must be for that same configuration.
-    const configuration = result.credential_configuration_id
-      ? getCredentialConfiguration(result.credential_configuration_id)
-      : listCredentialConfigurations().find(
-          (candidate) =>
-            candidate.vct === result.credential_type &&
-            !HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(candidate.id)
-        );
+    // The configuration of the row: by id for rows that record it (an empty id matches nothing);
+    // a legacy row (NULL) maps by vct through the explicit legacy table. The token must be for
+    // that same configuration.
+    const recordedId = result.credential_configuration_id;
+    const configuration =
+      recordedId === null || recordedId === undefined
+        ? getCredentialConfiguration(
+            LEGACY_DEFERRED_CONFIGURATION_BY_VCT[result.credential_type] ?? ''
+          )
+        : getCredentialConfiguration(recordedId);
     if (
       !configuration ||
       configuration.subjectKind !== 'end_user' ||
@@ -110,7 +113,7 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
     const gate = await readPreAuthorizedGateFor(c.env, tokenResult.tenantId, configuration.id);
     if (gate === 'unavailable') {
       c.header('Cache-Control', 'no-store');
-      return settledRefusal(c.json({ error: 'temporarily_unavailable' }, 503));
+      return c.json({ error: 'temporarily_unavailable' }, 503);
     }
     if (gate === 'disabled') {
       return invalidTokenError(c);

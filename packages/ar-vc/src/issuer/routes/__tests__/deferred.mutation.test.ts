@@ -365,6 +365,9 @@ describe('deferredCredentialRoute: configuration and gate', () => {
       deferred({ credential_type: ADMIN_VCT }),
       deferred({ credential_configuration_id: 'AuthrimIdentityCredential' }),
       deferred({ credential_configuration_id: 'AuthrimAdminCredential' }),
+      // An empty recorded id is not a legacy row, and an unlisted legacy vct maps to nothing.
+      deferred({ credential_configuration_id: '' }),
+      deferred({ credential_type: 'https://authrim.com/credentials/other/v1' }),
     ]) {
       h.findDeferred.mockResolvedValue(row);
       expect(await call()).toMatchObject(refused);

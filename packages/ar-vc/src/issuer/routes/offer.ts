@@ -18,7 +18,6 @@ import {
 } from '../../utils/credential-offer-sharding';
 import { getLogger, getTenantIdFromContext } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
-import { settledRefusal } from '../settled-refusal';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 
 interface CredentialOffer {
@@ -93,7 +92,7 @@ export async function credentialOfferRoute(c: Context<{ Bindings: Env }>): Promi
     const gate = await readPreAuthorizedGateFor(c.env, tenantId, offer.credentialConfigurationId);
     if (gate === 'unavailable') {
       c.header('Cache-Control', 'no-store');
-      return settledRefusal(c.json({ error: 'temporarily_unavailable' }, 503));
+      return c.json({ error: 'temporarily_unavailable' }, 503);
     }
     if (gate === 'disabled') {
       return offerNotFound(c);
