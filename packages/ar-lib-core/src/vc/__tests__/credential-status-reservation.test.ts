@@ -250,4 +250,134 @@ describe('reserveCredentialStatusSlot', () => {
       (db.sqlite.prepare('SELECT COUNT(*) AS n FROM status_lists').get() as { n: number }).n
     ).toBe(1);
   });
+
+  describe('issuance record (core migration 010)', () => {
+    const record = {
+      credentialConfigurationId: 'AuthrimIdentityCredential',
+      issuanceMode: 'end_user_haip' as const,
+      walletClientId: 'wallet-a',
+      walletInstanceKeyThumbprint: 'thumb-a',
+      walletLabel: 'Wallet A',
+      includedClaims: ['given_name', 'email'],
+      claimsDigest: 'digest-a',
+      claimsDigestKeyGeneration: 2,
+      policyRevision: 5,
+      consentId: 'consent-a',
+      accountLifecycleVersion: 9,
+      reevaluateAt: 1_900_000_000,
+    };
+
+    it('stores the issuance record with the pending credential and marks the list HAIP', async () => {
+      await insertList('list-a');
+      const slot = await reserveCredentialStatusSlot(db.adapter, {
+        ...base,
+        issuance: record,
+        haipSigning: true,
+      });
+      expect(
+        db.sqlite
+          .prepare(
+            `SELECT status, credential_configuration_id, issuance_mode, wallet_client_id,
+               wallet_instance_key_thumbprint, wallet_label, included_claims, claims_digest,
+               claims_digest_key_generation, policy_revision, consent_id,
+               account_lifecycle_version, reevaluate_at
+               FROM issued_credentials WHERE public_id = ?`
+          )
+          .get(slot.credentialId)
+      ).toEqual({
+        status: 'pending',
+        credential_configuration_id: 'AuthrimIdentityCredential',
+        issuance_mode: 'end_user_haip',
+        wallet_client_id: 'wallet-a',
+        wallet_instance_key_thumbprint: 'thumb-a',
+        wallet_label: 'Wallet A',
+        included_claims: '["given_name","email"]',
+        claims_digest: 'digest-a',
+        claims_digest_key_generation: 2,
+        policy_revision: 5,
+        consent_id: 'consent-a',
+        account_lifecycle_version: 9,
+        reevaluate_at: 1_900_000_000,
+      });
+      expect(
+        db.sqlite
+          .prepare('SELECT haip_signing_required FROM status_lists WHERE public_id = ?')
+          .get('list-a')
+      ).toEqual({ haip_signing_required: 1 });
+    });
+
+    it('never clears the HAIP mark when a non-HAIP credential lands on the list', async () => {
+      await insertList('list-b');
+      db.sqlite.exec(
+        `UPDATE status_lists SET haip_signing_required = 1 WHERE public_id = 'list-b'`
+      );
+      await reserveCredentialStatusSlot(db.adapter, base);
+      expect(
+        db.sqlite
+          .prepare('SELECT haip_signing_required, used_count FROM status_lists WHERE public_id = ?')
+          .get('list-b')
+      ).toEqual({ haip_signing_required: 1, used_count: 1 });
+    });
+
+    it('leaves a legacy reservation without a record and an unmarked list', async () => {
+      await insertList('list-c');
+      const slot = await reserveCredentialStatusSlot(db.adapter, base);
+      expect(
+        db.sqlite
+          .prepare(
+            'SELECT issuance_mode, credential_configuration_id FROM issued_credentials WHERE public_id = ?'
+          )
+          .get(slot.credentialId)
+      ).toEqual({ issuance_mode: null, credential_configuration_id: null });
+      expect(
+        db.sqlite
+          .prepare('SELECT haip_signing_required FROM status_lists WHERE public_id = ?')
+          .get('list-c')
+      ).toEqual({ haip_signing_required: 0 });
+    });
+
+    it('marks the list HAIP from the issuance mode even without haipSigning', async () => {
+      await insertList('list-e');
+      await reserveCredentialStatusSlot(db.adapter, { ...base, issuance: record });
+      expect(
+        db.sqlite
+          .prepare('SELECT haip_signing_required FROM status_lists WHERE public_id = ?')
+          .get('list-e')
+      ).toEqual({ haip_signing_required: 1 });
+    });
+
+    it('returns a CHECK violation at once instead of retrying it as a slot collision', async () => {
+      await insertList('list-f');
+      const original = db.adapter.batch.bind(db.adapter);
+      let calls = 0;
+      db.adapter.batch = async (statements) => {
+        calls += 1;
+        return original(statements);
+      };
+      db.sqlite.exec(
+        `CREATE TRIGGER fail_check BEFORE INSERT ON issued_credentials
+           BEGIN SELECT RAISE(ABORT, 'CHECK constraint failed: included_claims'); END`
+      );
+      await expect(reserveCredentialStatusSlot(db.adapter, base)).rejects.toThrow(
+        'CHECK constraint failed'
+      );
+      expect(calls).toBe(1);
+    });
+
+    it('refuses an incomplete end-user record before writing anything', async () => {
+      await insertList('list-d');
+      for (const missing of ['walletInstanceKeyThumbprint', 'claimsDigest', 'consentId'] as const) {
+        await expect(
+          reserveCredentialStatusSlot(db.adapter, {
+            ...base,
+            issuance: { ...record, [missing]: null },
+          })
+        ).rejects.toThrow('credential_issuance_record_invalid');
+      }
+      expect(usedCount('list-d')).toBe(0);
+      expect(
+        (db.sqlite.prepare('SELECT COUNT(*) AS n FROM issued_credentials').get() as { n: number }).n
+      ).toBe(0);
+    });
+  });
 });

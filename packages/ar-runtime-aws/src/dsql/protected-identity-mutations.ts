@@ -138,7 +138,7 @@ export function createDsqlIdentityProtectionSchemaPlan(schema: string) {
   const definitions = {
     core_event_outbox: `id TEXT COLLATE "C" PRIMARY KEY NOT NULL,
       tenant_id TEXT COLLATE "C" NOT NULL DEFAULT 'default',
-      outbox_kind TEXT COLLATE "C" NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration')),
+      outbox_kind TEXT COLLATE "C" NOT NULL CHECK (outbox_kind IN ('account_lifecycle', 'account_routing', 'account_webhook', 'plugin_hook', 'legal_hold_projection', 'lookup_retention_projection', 'guest_deletion_audit', 'tenant_placement_migration', 'credential_revocation')),
       topic TEXT COLLATE "C" NOT NULL DEFAULT 'core.event',
       event_type TEXT COLLATE "C" NOT NULL,
       event_version BIGINT NOT NULL DEFAULT 1,

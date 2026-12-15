@@ -29,7 +29,7 @@ function streamFor(family: (typeof MIGRATION_STREAM_CONTRACTS)[number]['schemaFa
 }
 
 it('pins the Phase 4 protocol and credential SQL scope to installed settings modules', () => {
-  expect(PHASE4_SQLITE_DATASET_REGISTRATIONS).toHaveLength(6);
+  expect(PHASE4_SQLITE_DATASET_REGISTRATIONS).toHaveLength(7);
   const identities = PHASE4_SQLITE_DATASET_REGISTRATIONS.map(
     ({ family, table }) => `${family}:${table}`
   );

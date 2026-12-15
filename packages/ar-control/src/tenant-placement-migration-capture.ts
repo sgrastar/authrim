@@ -85,17 +85,28 @@ function jsonScalar(alias: 'NEW' | 'OLD', column: string): string {
     ELSE ${value} END`;
 }
 
+/**
+ * A JSON object of the row's columns. SQLite caps function arguments, so columns go in groups of
+ * 24: the first group is a `json_object`, each later group is added with `json_set`. `json_patch`
+ * is not used to merge groups: it follows RFC 7396 and drops every key whose value is NULL, so a
+ * NULL column after the 24th would vanish from the captured row.
+ */
 function jsonObject(alias: 'NEW' | 'OLD', columns: readonly string[]): string {
-  const chunks: string[] = [];
+  let result = '';
   for (let offset = 0; offset < columns.length; offset += 24) {
-    const values = columns
-      .slice(offset, offset + 24)
-      .flatMap((column) => [sqlLiteral(column), jsonScalar(alias, column)]);
-    chunks.push(`json_object(${values.join(', ')})`);
+    const group = columns.slice(offset, offset + 24);
+    if (offset === 0) {
+      const values = group.flatMap((column) => [sqlLiteral(column), jsonScalar(alias, column)]);
+      result = `json_object(${values.join(', ')})`;
+    } else {
+      const values = group.flatMap((column) => [
+        sqlLiteral(`$."${column.replaceAll('"', '\\"')}"`),
+        jsonScalar(alias, column),
+      ]);
+      result = `json_set(${result}, ${values.join(', ')})`;
+    }
   }
-  return chunks.length === 1
-    ? chunks[0]
-    : chunks.slice(1).reduce((result, chunk) => `json_patch(${result}, ${chunk})`, chunks[0]);
+  return result;
 }
 
 function outboxInsert(input: {

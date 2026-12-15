@@ -1,6 +1,6 @@
 /**
  * Test helper: a node:sqlite database with the real status_lists / issued_credentials DDL (0.5.0
- * baseline + the Token Status List migration) behind the DatabaseAdapter surface the status code
+ * baseline + the Token Status List migration + core migration 010) behind the DatabaseAdapter surface the status code
  * uses. `batch` is a real transaction: a thrown statement rolls the whole batch back.
  */
 
@@ -50,6 +50,21 @@ export function createStatusTestDb(): StatusTestDb {
   sqlite.exec(
     readMigrationSource(join(root, 'migrations/core/d1'), '003_credential_status_list_formats.sql')
   );
+  // Core migration 010: the issuance columns, the end-user uniqueness and the HAIP list flag.
+  const issuance = readSql('migrations/core/d1/010_end_user_credential_issuance.sql');
+  for (const statement of issuance.split(/;\s*\n/u)) {
+    const sql = statement
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('--'))
+      .join('\n')
+      .trim();
+    if (
+      /^ALTER TABLE (issued_credentials|status_lists) /u.test(sql) ||
+      /^CREATE (UNIQUE )?INDEX idx_issued_credentials_/u.test(sql)
+    ) {
+      sqlite.exec(`${sql};`);
+    }
+  }
 
   const bind = (values: unknown[] = []): SQLInputValue[] =>
     values.map((value) => {

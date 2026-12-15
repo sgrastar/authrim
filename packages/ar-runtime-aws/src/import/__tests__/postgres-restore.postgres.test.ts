@@ -492,6 +492,105 @@ run.each([false, true])(
   }
 );
 
+run(
+  'accepts an older status list receipt only where migration 010 left the HAIP flag',
+  async () => {
+    await withFamilyDatabase('core', async (connectionString, client) => {
+      const list = (id: string) => {
+        const value = row('core.status_lists', {
+          internal_id: t(`${id}-internal`),
+          public_id: t(id),
+          tenant_id: t('tenant-a'),
+          purpose: t('revocation'),
+          encoded_list: t('eJwDAAAAAAE'),
+          capacity: i(8),
+          used_count: i(1),
+          version: i(0),
+          format: t('ietf_tsl_v1'),
+          bits: i(2),
+        });
+        delete (value as Record<string, unknown>).haip_signing_required;
+        return value;
+      };
+      const credential = row('core.issued_credentials', {
+        internal_id: t('cred-internal'),
+        public_id: t('cred'),
+        tenant_id: t('tenant-a'),
+        user_id: t('admin-1'),
+        credential_type: t('https://authrim.com/credentials/admin/v1'),
+        format: t('dc+sd-jwt'),
+        claims: t('{}'),
+        status: t('active'),
+        status_list_id: t('admin-list'),
+        status_list_internal_id: t('admin-list-internal'),
+        status_list_index: i(3),
+        created_at: i(1),
+        updated_at: i(1),
+      });
+      const lists = [list('admin-list'), list('other-list')];
+      const targetId = randomUUID();
+      const receipt = await restoreVerifiedPostgresFamily({
+        backup: backup(
+          'core',
+          { 'core.tenants': [tenantRow()] },
+          { 'core.status_lists': lists, 'core.issued_credentials': [credential] }
+        ),
+        family: 'core',
+        tenantId: 'tenant-a',
+        targetId,
+        connectionString,
+      });
+      // A list from an older backup is restored as HAIP (x5c kept).
+      expect(
+        (
+          await client.query<{ public_id: string; haip_signing_required: string }>(
+            'SELECT public_id, haip_signing_required FROM status_lists ORDER BY public_id'
+          )
+        ).rows.map((entry) => [entry.public_id, Number(entry.haip_signing_required)])
+      ).toEqual([
+        ['admin-list', 1],
+        ['other-list', 1],
+      ]);
+
+      // The receipt stored before migration 010, then the migration's own values on that database.
+      const hash = createHash('sha256');
+      for (const entry of [...lists].sort((a, b) =>
+        String(a.internal_id[1]).localeCompare(String(b.internal_id[1]))
+      )) {
+        const text = JSON.stringify([
+          JSON.stringify([entry.internal_id[1]]),
+          Object.values(entry).map((cell) => cell[1]),
+        ]);
+        hash.update(`${new TextEncoder().encode(text).byteLength}:${text}`);
+      }
+      const { digestSha256: _digest, ...body } = receipt;
+      body.tables = body.tables.map((table) =>
+        table.datasetId === 'core.status_lists'
+          ? { ...table, targetSha256: hash.digest('hex') }
+          : table
+      );
+      const historical = { ...body, digestSha256: sha256(stableJson(body)) };
+      await client.query(
+        'UPDATE authrim_aws_import_staging SET receipt_json=$1 WHERE target_id=$2',
+        [JSON.stringify(historical), targetId]
+      );
+      await client.query(
+        "UPDATE status_lists SET haip_signing_required = 0 WHERE public_id = 'other-list'"
+      );
+      expect(await verifyPostgresFamilyStagingRows({ connectionString, targetId })).toEqual(
+        historical
+      );
+      // The migration never leaves 0 on a list holding an administrator credential.
+      await client.query(
+        "UPDATE status_lists SET haip_signing_required = 0 WHERE public_id = 'admin-list'"
+      );
+      await expect(verifyPostgresFamilyStagingRows({ connectionString, targetId })).rejects.toThrow(
+        'aws_postgres_restore_invalid'
+      );
+    });
+  }
+);
+
 run.each([false, true])('restores SAML release consent labels with absent=%s', async (absent) => {
   await withFamilyDatabase('core', async (connectionString, client) => {
     const labels = '{"[\\"attribute\\",\\"mail\\",null]":"Email address"}';

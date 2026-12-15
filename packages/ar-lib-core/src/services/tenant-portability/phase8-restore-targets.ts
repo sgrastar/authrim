@@ -41,6 +41,9 @@ function sameDataset(left: TenantPortableDataset, right: TenantPortableDataset):
 const CORE_USERS_DATASETS_IN_METADATA: ReadonlySet<string> = new Set([
   'core.tenant_invitations',
   'core.tenant_invitation_redemptions',
+  // The issuer writes issued credentials beside their status lists in the tenant metadata
+  // database (one batch moves a credential and its list bit together).
+  'core.issued_credentials',
 ]);
 
 /**

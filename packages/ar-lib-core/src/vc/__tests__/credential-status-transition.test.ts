@@ -165,6 +165,119 @@ describe('transitionCredentialStatus', () => {
     expect(db.batches).toHaveLength(batches);
   });
 
+  describe('owner constraint', () => {
+    function setIssuance(id: string, values: Record<string, string>) {
+      const columns = Object.keys(values);
+      db.sqlite
+        .prepare(
+          `UPDATE issued_credentials SET ${columns.map((column) => `${column} = ?`).join(', ')}
+            WHERE public_id = ?`
+        )
+        .run(...Object.values(values), id);
+    }
+
+    it('changes only a credential of the given user, configuration and issuance mode', async () => {
+      insertCredential('owned', 'active');
+      setIssuance('owned', {
+        credential_configuration_id: 'AuthrimIdentityCredential',
+        issuance_mode: 'admin_haip',
+      });
+      const owner = {
+        userId: 'user-1',
+        credentialConfigurationId: 'AuthrimIdentityCredential',
+        issuanceMode: 'admin_haip' as const,
+      };
+      for (const other of [
+        { ...owner, userId: 'user-2' },
+        { ...owner, credentialConfigurationId: 'AuthrimAdminCredential' },
+        { ...owner, issuanceMode: 'pre_authorized' as const },
+      ]) {
+        expect(
+          await transitionCredentialStatus(db.adapter, {
+            tenantId: TENANT,
+            credentialId: 'owned',
+            from: ['active'],
+            to: 'revoked',
+            owner: other,
+          })
+        ).toEqual({ outcome: 'not_found' });
+      }
+      expect(await entry(3)).toBe(0x00);
+      expect(credentialRow('owned').status).toBe('active');
+
+      expect(
+        await transitionCredentialStatus(db.adapter, {
+          tenantId: TENANT,
+          credentialId: 'owned',
+          from: ['active'],
+          to: 'revoked',
+          owner,
+        })
+      ).toEqual({ outcome: 'changed', previous: 'active' });
+      expect(await entry(3)).toBe(0x01);
+    });
+
+    it('applies the owner to a credential without a status entry too', async () => {
+      insertCredential('no-slot', 'active', null);
+      setIssuance('no-slot', {
+        credential_configuration_id: 'AuthrimIdentityCredential',
+        issuance_mode: 'admin_haip',
+      });
+      const owner = {
+        userId: 'user-1',
+        credentialConfigurationId: 'AuthrimIdentityCredential',
+        issuanceMode: 'admin_haip' as const,
+      };
+      expect(
+        await transitionCredentialStatus(db.adapter, {
+          tenantId: TENANT,
+          credentialId: 'no-slot',
+          from: ['active'],
+          to: 'revoked',
+          owner: { ...owner, userId: 'user-2' },
+        })
+      ).toEqual({ outcome: 'not_found' });
+      expect(
+        await transitionCredentialStatus(db.adapter, {
+          tenantId: TENANT,
+          credentialId: 'no-slot',
+          from: ['active'],
+          to: 'revoked',
+          owner,
+        })
+      ).toEqual({ outcome: 'changed', previous: 'active' });
+    });
+
+    it('does not write when the owner changes between the read and the batch', async () => {
+      insertCredential('moved', 'active');
+      setIssuance('moved', {
+        credential_configuration_id: 'AuthrimIdentityCredential',
+        issuance_mode: 'admin_haip',
+      });
+      db.beforeBatch = () => {
+        db.sqlite.exec(
+          `UPDATE issued_credentials SET user_id = 'user-2' WHERE public_id = 'moved'`
+        );
+        db.beforeBatch = undefined;
+      };
+      expect(
+        await transitionCredentialStatus(db.adapter, {
+          tenantId: TENANT,
+          credentialId: 'moved',
+          from: ['active'],
+          to: 'revoked',
+          owner: {
+            userId: 'user-1',
+            credentialConfigurationId: 'AuthrimIdentityCredential',
+            issuanceMode: 'admin_haip',
+          },
+        })
+      ).toEqual({ outcome: 'not_found' });
+      expect(await entry(3)).toBe(0x00);
+      expect(listRow().version).toBe(0);
+    });
+  });
+
   it('reports not_found and not_allowed', async () => {
     insertCredential('c1', 'active');
     expect(
