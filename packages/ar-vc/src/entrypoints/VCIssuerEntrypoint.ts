@@ -152,107 +152,121 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
   async createCredentialOffer(
     input: CreateCredentialOfferServiceInput
   ): Promise<CreateCredentialOfferServiceResult> {
-    // A refusal is returned out of the replication permit as a value and thrown only after it:
-    // an exception inside the permit is kept as an unconfirmed write.
-    const outcome = await runSamlDrCoveredOperation(
-      this.env,
-      this.ctx,
-      async (env): Promise<CreateCredentialOfferServiceResult | { refusal: string }> => {
-        if (!isValidTenantIdentifier(input.tenantId)) return { refusal: 'invalid_tenant_id' };
-        const userId = requireIdentifier(input.userId, 'user_id');
-        const credentialProfileId = requireIdentifier(
-          input.credentialProfileId,
-          'credential_profile_id'
-        );
-        const credentialConfigurationId = requireIdentifier(
-          input.credentialConfigurationId,
-          'credential_configuration_id'
-        );
-        // Identity and administrator credentials are issued over HAIP only; Credential Profiles
-        // cannot offer them. Decided on the normalised id that is stored.
-        if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(credentialConfigurationId)) {
-          return { refusal: 'reserved_credential_configuration' };
-        }
-        const gate = await readPreAuthorizedGate(env, input.tenantId);
-        if (gate === 'unavailable') return { refusal: 'credential_issuance_settings_unavailable' };
-        if (gate === 'disabled') return { refusal: 'pre_authorized_issuance_disabled' };
-        const mappingVersionId = requireIdentifier(input.mappingVersionId, 'mapping_version_id');
-        if (
-          !Number.isSafeInteger(input.credentialProfileVersion) ||
-          input.credentialProfileVersion < 1
-        ) {
-          throw new Error('invalid_credential_profile_version');
-        }
-        if (!SNAPSHOT_HASH.test(input.mappingSnapshotHash)) {
-          throw new Error('invalid_mapping_snapshot_hash');
-        }
-        if (!SNAPSHOT_HASH.test(input.credentialProfileSnapshotHash)) {
-          throw new Error('invalid_credential_profile_snapshot_hash');
-        }
-        const credentialIssuer = normalizeIssuer(input.credentialIssuer);
-        const validated = validateClaims(input.claims, input.claimManifest);
-        if (!(await verifyProfileContract(env, input, validated.manifest))) {
-          throw new Error('invalid_credential_profile_contract');
-        }
-        const claimManifestHash = await sha256Base64url(JSON.stringify(validated.manifest));
-
-        const requestedExpiry = input.expiresInSeconds ?? DEFAULT_EXPIRY_SECONDS;
-        if (!Number.isFinite(requestedExpiry)) {
-          throw new Error('invalid_offer_expiry');
-        }
-        const expiresInSeconds = Math.min(
-          Math.max(Math.trunc(requestedExpiry), MIN_EXPIRY_SECONDS),
-          MAX_EXPIRY_SECONDS
-        );
-        const createdAt = Date.now();
-        const expiresAt = createdAt + expiresInSeconds * 1000;
-        const { stub, offerId } = await getCredentialOfferStoreForNewOffer(
-          env,
-          input.tenantId,
-          userId,
-          crypto.randomUUID()
-        );
-        const preAuthorizedCode = generatePreAuthorizedCode(offerId, generateRandomString(32));
-        const transactionCode = input.transactionCodeRequired
-          ? generateNumericTransactionCode()
-          : undefined;
-
-        await (stub as unknown as CredentialOfferStoreRpcStub).createOfferRpc({
-          id: offerId,
-          tenantId: input.tenantId,
-          userId,
-          credentialProfileId,
-          credentialProfileVersion: input.credentialProfileVersion,
-          credentialProfileSnapshotHash: input.credentialProfileSnapshotHash,
-          credentialConfigurationId,
-          mappingVersionId,
-          mappingSnapshotHash: input.mappingSnapshotHash,
-          claimManifestHash,
-          claims: JSON.parse(validated.claimsJson) as Record<string, unknown>,
-          preAuthorizedCodeHash: await sha256Base64url(preAuthorizedCode),
-          txCodeHash: transactionCode
-            ? await hashTransactionCode(
-                env.VC_TRANSACTION_CODE_HMAC_SECRET,
-                input.tenantId,
-                offerId,
-                transactionCode
-              )
-            : undefined,
-          createdAt,
-          expiresAt,
-        });
-
-        const credentialOfferUri = `${credentialIssuer}/vci/offers/${encodeURIComponent(preAuthorizedCode)}`;
-        return {
-          offerId,
-          credentialOfferUri,
-          credentialOffer: toCredentialOfferQrValue(credentialOfferUri),
-          expiresAt,
-          claimManifestHash,
-          ...(transactionCode ? { transactionCode } : {}),
-        };
-      }
+    // Input checks have no side effect and run before the replication permit: an exception inside
+    // the permit is kept as an unconfirmed write. Inside it, a refusal is returned as a value and
+    // thrown only after the permit completed.
+    if (!isValidTenantIdentifier(input.tenantId)) throw new Error('invalid_tenant_id');
+    const userId = requireIdentifier(input.userId, 'user_id');
+    const credentialProfileId = requireIdentifier(
+      input.credentialProfileId,
+      'credential_profile_id'
     );
+    const credentialConfigurationId = requireIdentifier(
+      input.credentialConfigurationId,
+      'credential_configuration_id'
+    );
+    // Identity and administrator credentials are issued over HAIP only; Credential Profiles
+    // cannot offer them. Decided on the normalised id that is stored.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(credentialConfigurationId)) {
+      throw new Error('reserved_credential_configuration');
+    }
+    const mappingVersionId = requireIdentifier(input.mappingVersionId, 'mapping_version_id');
+    if (
+      !Number.isSafeInteger(input.credentialProfileVersion) ||
+      input.credentialProfileVersion < 1
+    ) {
+      throw new Error('invalid_credential_profile_version');
+    }
+    if (!SNAPSHOT_HASH.test(input.mappingSnapshotHash)) {
+      throw new Error('invalid_mapping_snapshot_hash');
+    }
+    if (!SNAPSHOT_HASH.test(input.credentialProfileSnapshotHash)) {
+      throw new Error('invalid_credential_profile_snapshot_hash');
+    }
+    const credentialIssuer = normalizeIssuer(input.credentialIssuer);
+    const validated = validateClaims(input.claims, input.claimManifest);
+    if (!(await verifyProfileContract(this.env, input, validated.manifest))) {
+      throw new Error('invalid_credential_profile_contract');
+    }
+    const claimManifestHash = await sha256Base64url(JSON.stringify(validated.manifest));
+    const requestedExpiry = input.expiresInSeconds ?? DEFAULT_EXPIRY_SECONDS;
+    if (!Number.isFinite(requestedExpiry)) {
+      throw new Error('invalid_offer_expiry');
+    }
+    const expiresInSeconds = Math.min(
+      Math.max(Math.trunc(requestedExpiry), MIN_EXPIRY_SECONDS),
+      MAX_EXPIRY_SECONDS
+    );
+
+    // A permit that fails while the setting was being read (a failed read is an unconfirmed write)
+    // created no offer, so the caller may retry; later failures are reported as they are.
+    const progress: { stage: 'admission' | 'settings' | 'offer' } = { stage: 'admission' };
+    let outcome: CreateCredentialOfferServiceResult | { refusal: string };
+    try {
+      outcome = await runSamlDrCoveredOperation(
+        this.env,
+        this.ctx,
+        async (env): Promise<CreateCredentialOfferServiceResult | { refusal: string }> => {
+          progress.stage = 'settings';
+          const gate = await readPreAuthorizedGate(env, input.tenantId);
+          if (gate === 'unavailable')
+            return { refusal: 'credential_issuance_settings_unavailable' };
+          if (gate === 'disabled') return { refusal: 'pre_authorized_issuance_disabled' };
+          progress.stage = 'offer';
+          const createdAt = Date.now();
+          const expiresAt = createdAt + expiresInSeconds * 1000;
+          const { stub, offerId } = await getCredentialOfferStoreForNewOffer(
+            env,
+            input.tenantId,
+            userId,
+            crypto.randomUUID()
+          );
+          const preAuthorizedCode = generatePreAuthorizedCode(offerId, generateRandomString(32));
+          const transactionCode = input.transactionCodeRequired
+            ? generateNumericTransactionCode()
+            : undefined;
+
+          await (stub as unknown as CredentialOfferStoreRpcStub).createOfferRpc({
+            id: offerId,
+            tenantId: input.tenantId,
+            userId,
+            credentialProfileId,
+            credentialProfileVersion: input.credentialProfileVersion,
+            credentialProfileSnapshotHash: input.credentialProfileSnapshotHash,
+            credentialConfigurationId,
+            mappingVersionId,
+            mappingSnapshotHash: input.mappingSnapshotHash,
+            claimManifestHash,
+            claims: JSON.parse(validated.claimsJson) as Record<string, unknown>,
+            preAuthorizedCodeHash: await sha256Base64url(preAuthorizedCode),
+            txCodeHash: transactionCode
+              ? await hashTransactionCode(
+                  env.VC_TRANSACTION_CODE_HMAC_SECRET,
+                  input.tenantId,
+                  offerId,
+                  transactionCode
+                )
+              : undefined,
+            createdAt,
+            expiresAt,
+          });
+
+          const credentialOfferUri = `${credentialIssuer}/vci/offers/${encodeURIComponent(preAuthorizedCode)}`;
+          return {
+            offerId,
+            credentialOfferUri,
+            credentialOffer: toCredentialOfferQrValue(credentialOfferUri),
+            expiresAt,
+            claimManifestHash,
+            ...(transactionCode ? { transactionCode } : {}),
+          };
+        }
+      );
+    } catch (error) {
+      if (progress.stage === 'settings')
+        throw new Error('credential_issuance_settings_unavailable');
+      throw error;
+    }
     if ('refusal' in outcome) throw new Error(outcome.refusal);
     return outcome;
   }

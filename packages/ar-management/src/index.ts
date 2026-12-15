@@ -2727,7 +2727,7 @@ app.post(
 app.post(
   '/api/admin/credential-profiles/:id/offers',
   adminCredentialOfferIssuanceGate,
-  requiredIdempotencyMiddleware({ ttlSeconds: 900, reserveBeforeExecution: true }),
+  requiredIdempotencyMiddleware({ ttlSeconds: 900 }),
   adminCredentialOfferCreateHandler
 );
 

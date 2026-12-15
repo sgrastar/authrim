@@ -192,12 +192,28 @@ describe('VC issuer RPC source guard', () => {
     createOfferRpc.mockClear();
     const entrypoint = new VCIssuerEntrypoint(
       {} as ExecutionContext,
-      { ENABLE_SAML_DR_EXPORT: 'true' } as Env
+      { ENABLE_SAML_DR_EXPORT: 'true', VC_PROFILE_CONTRACT_HMAC_SECRET: CONTRACT_SECRET } as Env
     );
-    await expect(entrypoint.createCredentialOffer(validInput())).rejects.toThrow(
+    await expect(entrypoint.createCredentialOffer(await signedInput())).rejects.toThrow(
       'saml_dr_writer_unavailable'
     );
     expect(getStore).not.toHaveBeenCalled();
     expect(createOfferRpc).not.toHaveBeenCalled();
+  });
+
+  it('checks the input before taking the permit', async () => {
+    const acquire = vi.fn();
+    const entrypoint = new VCIssuerEntrypoint(
+      {} as ExecutionContext,
+      {
+        ENABLE_SAML_DR_EXPORT: 'true',
+        VC_PROFILE_CONTRACT_HMAC_SECRET: CONTRACT_SECRET,
+        SAML_DR_MUTATION_CONTROL: { acquireEnvironmentBackupMutationPermit: acquire },
+      } as unknown as Env
+    );
+    await expect(entrypoint.createCredentialOffer(validInput())).rejects.toThrow(
+      'invalid_credential_profile_contract'
+    );
+    expect(acquire).not.toHaveBeenCalled();
   });
 });

@@ -9,6 +9,11 @@ tags: [oid4vci, haip, conformance]
 
 # OID4VCI Final + HAIP: issuer-initiated SD-JWT VC issuer
 
+> **Not available in phase 1A.** `AuthrimIdentityCredential` is not advertised or issued over HAIP
+> until end-user HAIP issuance ships (phase 1A PR A5). Until then this profile cannot run; check the
+> metadata with `OIDF_OPENID4VC_CREDENTIAL_CONFIGURATION_ID=AuthrimAdminCredential`
+> (the default of `pnpm conformance:openid4vc:metadata`).
+
 This profile uses an issuer-initiated, by-value Credential Offer for
 `AuthrimIdentityCredential` and the authorization-code grant. The Offer selects the canonical
 tenant issuer as its authorization server and does not contain a pre-authorized code or user data.
