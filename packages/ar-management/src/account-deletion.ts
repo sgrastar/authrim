@@ -1,81 +1,63 @@
 /**
- * A routed account's full deletion, the one saga the administrator's delete, SCIM's delete and the
- * clean-up of unfinished sign-ups share (lite plan PR6b-2). It takes nothing from a request: the
- * account's own adapters, and how the sessions it ends are told downstream (the caller's wrapper:
- * an admin request's, SCIM's, or the scheduled job's).
+ * A routed account's full deletion as a caller asks for it (spec S6 PR 2a §7): the administrator's
+ * delete and anonymize, SCIM's delete (single and Bulk) and the clean-up of unfinished sign-ups.
+ * Each runs the shared runner (account-deletion-runner.ts) with its request: the plan is decided
+ * at acceptance and stored, and every later step (and a retry, recovery or restore) runs from it.
  *
- * The order is the deletion-race rules' (#758, #760, #761):
- * 1. A legal hold refuses it before anything changes.
- * 2. The tombstone is decided (the address's keyed fingerprint, the tenant's retention) while the
- *    address can still be read.
- * 3. Its sessions are ended (their auth state `deleting`), then the directory removal is prepared
- *    (the hold-checked move to `deleting`, after which no hold can be placed and the lifecycle
- *    never goes back), the deletion fenced, the tombstone written (it also stops later PII
- *    writes), the PII erased (the erasure marker in its batch), the runtime user deleted (its core
- *    authority row first; `account.deleted` is written by the core trigger), the sessions' auth
- *    state `deleted`, and the directory removals made ready and attempted.
- *
- * A retry finds what an earlier attempt wrote: the removal adopts its outbox rows, the tombstone is
- * an upsert, the erasure is re-run whole. A hold found by the prepared move throws
- * AccountDeletionHeldError, the account left as it was.
+ * The caller maps the result (§7): `completed`, `accepted` (the deletion is durable and finishes
+ * in the background: 202), and the refusals. A failure after the runner started converges to
+ * `accepted` when the account holds the deletion (read from the primary): recovery finishes it.
  */
 import type { KVNamespace } from '@cloudflare/workers-types';
 import {
-  CanonicalIdentityRepository,
-  CanonicalRuntimeUserWriter,
+  accountDeletionId,
+  ensureDatabaseAdapter,
   invalidateSubjectRBACCache,
+  readCoreLifecycleSnapshot,
+  requireDedicatedAdminDatabaseAdapter,
+  resolveTenantMetadataContext,
+  type AccountDeletionKind,
+  type AccountLifecycleAuditActor,
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
-import { eraseAccountIdentifierValues } from './account-identifier-erasure';
-import { findActiveAccountLegalHold } from './account-legal-hold-guard';
+import { accountDeletionPortsFromEnv } from './account-deletion-recovery';
 import {
-  attemptImmediateAccountDirectoryRemovals,
-  eraseAccountPiiAfterDirectoryRemovalPrepared,
-  fenceAccountDeletion,
-  markAccountDirectoryRemovalsReady,
-  prepareAccountDirectoryRemoval,
-} from './account-directory-removal-producer';
-import { prepareAccountTombstone, writeAccountTombstone } from './account-tombstone-write';
-import { transitionEndingSessions, type EndedSession } from './session-end-logout';
-
-/**
- * Runs the work that ends the account's sessions, then starts their downstream logout (also when
- * the work fails: the sessions it ended have ended all the same). An admin request's
- * `withAdminSessionEndLogout`, or an env-only one.
- */
-export type AccountDeletionSessionEnd = <T>(
-  operationId: string,
-  work: (ended: EndedSession[]) => Promise<T>
-) => Promise<T>;
+  AccountDeletionInProgressError,
+  isAccountDeletionTaken,
+  runAccountDeletion,
+  type AccountDeletionPorts,
+  type AccountDeletionRunResult,
+} from './account-deletion-runner';
+import { prepareAccountTombstone } from './account-tombstone-write';
+import type { AdminSessionEndTrigger } from './session-end-logout';
 
 export interface DeleteAccountInput {
   tenantId: string;
   userId: string;
+  /** The account's own Core and PII databases (its route). */
   core: DatabaseAdapter;
   pii: DatabaseAdapter;
+  kind: AccountDeletionKind;
+  /** The plan's source (`admin_user_delete`, `admin_user_anonymize`, `scim_delete`, ...). */
+  source: string;
   /**
    * The address the tombstone keeps a keyed fingerprint of (null: none, as for an unfinished
-   * sign-up's, which may sign up again, or a retry after its projection was erased).
+   * sign-up's, which may sign up again).
    */
   email: string | null | undefined;
-  /** The tombstone's tenant (an older record's own), when it differs from `tenantId`. */
-  tombstoneTenantId?: string;
   tombstone: { deletedBy: string; reason: string; metadata: Record<string, unknown> };
-  endSessions: AccountDeletionSessionEnd;
-  /** The erasure's time (epoch seconds); the producer's own when absent. */
-  erasedAtSeconds?: number;
-  /**
-   * How the directory removal is prepared (the move to `deleting` in its write): the published
-   * route's when absent; an unpublished account's on its creation's route
-   * (prepareUnpublishedAccountDirectoryRemoval).
-   */
-  prepareRemoval?: (
-    input: Parameters<typeof prepareAccountDirectoryRemoval>[1]
-  ) => Promise<Awaited<ReturnType<typeof prepareAccountDirectoryRemoval>>>;
+  /** Who asked (the lifecycle audit intents' actor). */
+  actor: AccountLifecycleAuditActor;
+  /** When the request was received, captured first in the handler (request order). */
+  requestedAtMs: number;
+  /** A new request (an administrator's, SCIM's): a recorded later request supersedes it. */
+  newRequest?: boolean;
+  /** Who the logout of the sessions the deletion ends names (`system:<source>` when absent). */
+  logoutTrigger?: Omit<AdminSessionEndTrigger, 'operationId'>;
+  /** Tests only: the runner's ports instead of the env's. */
+  ports?: AccountDeletionPorts;
 }
-
-export type DeleteAccountResult = { status: 'deleted' } | { status: 'held'; holdId: string };
 
 /**
  * The subject's own authorization rows on its account database: its direct role assignments and
@@ -104,70 +86,77 @@ export async function deleteAccountAuthorizationRows(
   if (cache) await invalidateSubjectRBACCache(cache, input.tenantId, input.userId);
 }
 
+/** The runner's result, with the tombstone retention the request asked for (for the response). */
+export type DeleteAccountResult = AccountDeletionRunResult & { retentionDays: number };
+
 export async function deleteAccount(
   env: Env,
   input: DeleteAccountInput
 ): Promise<DeleteAccountResult> {
-  const { tenantId, userId, core, pii } = input;
-  const legalHold = await findActiveAccountLegalHold(core, tenantId, userId);
-  if (legalHold) return { status: 'held', holdId: legalHold.holdId };
+  const { tenantId, userId } = input;
+  const ports =
+    input.ports ??
+    accountDeletionPortsFromEnv(env, {
+      tenantId,
+      userId,
+      stores: {
+        core: input.core,
+        pii: input.pii,
+        admin: requireDedicatedAdminDatabaseAdapter(env, 'account-deletion'),
+        metadata: ensureDatabaseAdapter(
+          (await resolveTenantMetadataContext(env, tenantId)).coreDb,
+          'account-deletion-metadata'
+        ),
+      },
+      source: input.source,
+      ...(input.logoutTrigger ? { logoutTrigger: input.logoutTrigger } : {}),
+    });
   // Decided before anything changes: the address's keyed fingerprint and the tenant's retention.
-  const tombstoneInput = await prepareAccountTombstone(env, { tenantId, email: input.email });
-  // The sessions the deletion ends: their relying parties are told after it (each logout token
-  // carries the sub recorded with its session-client, not one read from the account being
-  // removed), also when a later step fails.
-  const deletingOperationId = crypto.randomUUID();
-  await input.endSessions(deletingOperationId, async (ended) => {
-    const deletingVersionMs = Date.now();
-    await transitionEndingSessions(env, ended, {
+  const prepared = await prepareAccountTombstone(env, { tenantId, email: input.email });
+  const retentionDays = prepared.retentionDays;
+  try {
+    const result = await runAccountDeletion(ports, {
       tenantId,
       userId,
-      lifecycle: 'deleting',
-      sourceVersionMs: deletingVersionMs,
-      operationId: deletingOperationId,
+      request: {
+        kind: input.kind,
+        source: input.source,
+        deletedBy: input.tombstone.deletedBy,
+        reason: input.tombstone.reason,
+        tombstone: {
+          emailIndex: prepared.emailBlindIndex,
+          retentionDays: prepared.retentionDays,
+          metadata: input.tombstone.metadata,
+        },
+        actor: input.actor,
+        requestedVersionMs: input.requestedAtMs,
+        ...(input.newRequest ? { newRequest: true } : {}),
+      },
     });
-    const removals = input.prepareRemoval
-      ? await input.prepareRemoval({ tenantId, userId, core, pii })
-      : await prepareAccountDirectoryRemoval(env, { tenantId, userId, core, pii });
-    // Holds fenced off before anything is erased (see fenceAccountDeletion).
-    await fenceAccountDeletion(core, { tenantId, userId });
-    // The tombstone first, in the PII database (GDPR audit trail): it also stops later writes of
-    // the person's PII (a response record, a profile value) from landing after the erasure.
-    await writeAccountTombstone(pii, {
-      tenantId: input.tombstoneTenantId || tenantId,
-      userId,
-      prepared: tombstoneInput,
-      deletedBy: input.tombstone.deletedBy,
-      reason: input.tombstone.reason,
-      metadata: input.tombstone.metadata,
-    });
-    if (input.erasedAtSeconds === undefined) {
-      await eraseAccountPiiAfterDirectoryRemovalPrepared(pii, { tenantId, userId, core });
-    } else {
-      await eraseAccountPiiAfterDirectoryRemovalPrepared(
-        pii,
-        { tenantId, userId, core },
-        input.erasedAtSeconds
-      );
+    return { ...result, retentionDays };
+  } catch (error) {
+    const deletionId = await accountDeletionId(tenantId, `account:${userId}`);
+    if (error instanceof AccountDeletionInProgressError) {
+      return { outcome: 'deletion_in_progress', deletionId, retentionDays };
     }
-    // The identifier material imported for the account (stored identifiers, identifier sources).
-    await eraseAccountIdentifierValues(env, { tenantId, userId });
-    await new CanonicalRuntimeUserWriter(
-      new CanonicalIdentityRepository(core, tenantId),
-      pii
-    ).deleteRuntimeUser(userId);
-    // After the account is deleted (its lifecycle change also makes the service-group result
-    // stale, so no later publication writes dynamic rows for it again).
-    await deleteAccountAuthorizationRows(core, { tenantId, userId }, env.REBAC_CACHE);
-    await transitionEndingSessions(env, ended, {
-      tenantId,
-      userId,
-      lifecycle: 'deleted',
-      sourceVersionMs: Math.max(Date.now(), deletingVersionMs + 1),
-      operationId: crypto.randomUUID(),
-    });
-    await markAccountDirectoryRemovalsReady(core, removals);
-    await attemptImmediateAccountDirectoryRemovals(env.ACCOUNT_DIRECTORY, removals);
-  });
-  return { status: 'deleted' };
+    // Accepted before it failed: durable, and recovery finishes it.
+    const snapshot = await readCoreLifecycleSnapshot(
+      input.core,
+      { tenantId, userId, expectedAccountId: `account:${userId}` },
+      { deletion: true }
+    ).catch(() => null);
+    // The runner's own adoption rule (a restored legacy deletion adopted through its accept row too).
+    const taken =
+      snapshot !== null &&
+      (await isAccountDeletionTaken(input.core, snapshot, {
+        tenantId,
+        userId,
+        accountId: `account:${userId}`,
+        deletionId,
+      }).catch(() => false));
+    if (taken) {
+      return { outcome: 'accepted', deletionId, retentionDays };
+    }
+    throw error;
+  }
 }

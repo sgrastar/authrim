@@ -22,7 +22,10 @@ import {
 } from '@authrim/ar-lib-core';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
+import {
+  AccountDirectoryRemovalCoordinator,
+  retireAccountIndex,
+} from '../account-directory-removal';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
 import { IdentifierReplacementCoordinator } from '../identifier-replacement-coordinator';
 import { IdentifierReplacementOperationRepository } from '../identifier-replacement-operation';
@@ -575,6 +578,117 @@ describe('HMAC reindex and the reservations of the new generation', () => {
     await expect(reindex()).rejects.toThrow('lookup_hmac_reindex_source_reservation_invalid');
     expect(lastControl.checkpointLookupHmacRotationSource).not.toHaveBeenCalled();
     expect(currentRoute()).toBeUndefined();
+  });
+
+  /** The account's deletion retired its generation 2 route of the passkey (spec §4 T1). */
+  function retireCurrentRoute() {
+    lookup
+      .prepare(
+        `INSERT INTO lookup_identifiers (
+           virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+           identifier_blind_digest, tenant_id, account_id, route_schema_version,
+           account_route_generation, required_binding_route_generation, residency_policy_id,
+           route_projection_json, tenant_lifecycle_state, runtime_route_status,
+           lifecycle_state, disabled_at, retired_at, created_at, updated_at
+         ) VALUES (?, 'external_subject', ?, 2, ?, 'tenant-a', ?, 1, 1, 1, 'default-policy', ?,
+                   'active', 'disabled', 'disabled', ?, ?, ?, ?)`
+      )
+      .run(
+        currentIndex.virtualBucket,
+        currentIndex.normalizationVersion,
+        currentIndex.digest,
+        ACCOUNT,
+        JSON.stringify(publication.routeProjection),
+        NOW_SECONDS - 5,
+        NOW_SECONDS - 5,
+        NOW_SECONDS - 5,
+        NOW_SECONDS - 5
+      );
+  }
+
+  function retiredRoute() {
+    return lookup
+      .prepare(
+        `SELECT lifecycle_state, runtime_route_status, retired_at, disabled_at FROM lookup_identifiers
+          WHERE hmac_key_generation = 2 AND identifier_blind_digest = ? AND account_id = ?`
+      )
+      .get(currentIndex.digest, ACCOUNT);
+  }
+
+  function bucketCount() {
+    return lookup
+      .prepare(
+        `SELECT estimated_active_identifier_count AS active, successful_route_publication_count AS published
+           FROM lookup_bucket_counters WHERE virtual_bucket = ?`
+      )
+      .get(currentIndex.virtualBucket);
+  }
+
+  it('treats a retired route of the account as done: no reservation, no revival, cursor moves on', async () => {
+    retireCurrentRoute();
+    const counters = bucketCount();
+    const { result, control } = await reindex();
+    expect(result.processedRows).toBe(1);
+    expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceRowCount: 0, complete: true })
+    );
+    expect(currentReservation()).toBeUndefined();
+    expect(retiredRoute()).toEqual({
+      lifecycle_state: 'disabled',
+      runtime_route_status: 'disabled',
+      retired_at: NOW_SECONDS - 5,
+      disabled_at: NOW_SECONDS - 5,
+    });
+    expect(bucketCount()).toEqual(counters);
+  });
+
+  it('finishes a leftover passkey of a deleted account (Core deleted, route retired) without resolving its route', async () => {
+    // A normal deletion keeps the passkey row; it retired the account's route (its account_id
+    // index under the key of the time) and finalized Core.
+    core
+      .prepare(`UPDATE identity_accounts SET lifecycle_state = 'deleted' WHERE id = ?`)
+      .run(ACCOUNT);
+    await retireAccountIndex(
+      d1(lookup) as unknown as Parameters<typeof retireAccountIndex>[0],
+      publication,
+      publication.indexes[0],
+      NOW_SECONDS - 5,
+      NOW_SECONDS - 5
+    ).run();
+    const { result, control } = await reindex();
+    expect(result.processedRows).toBe(1);
+    expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
+      expect.objectContaining({ sourceRowCount: 0, complete: true })
+    );
+    expect(currentReservation()).toBeUndefined();
+    expect(currentRoute()).toBeUndefined();
+  });
+
+  it('never reserves or revives a route retired between its check and its writes', async () => {
+    const fired = beforeReservationUpsert(() => retireCurrentRoute());
+    const counters = bucketCount();
+    // The reservation insert reads the retired row in its own statement and writes nothing: the
+    // row fails as a conflict while the source is still authoritative (no CHECK error, no revival).
+    await expect(reindex()).rejects.toThrow('lookup_hmac_reindex_reservation_conflict');
+    expect(fired()).toBe(true);
+    expect(currentReservation()).toBeUndefined();
+    expect(retiredRoute()).toMatchObject({
+      lifecycle_state: 'disabled',
+      retired_at: NOW_SECONDS - 5,
+    });
+    expect(bucketCount()).toEqual(counters);
+    // The next run finds the retired index first and finishes the row.
+    hook.current = undefined;
+    const { result, control } = await reindex();
+    expect(result.processedRows).toBe(1);
+    expect(control.checkpointLookupHmacRotationSource).toHaveBeenCalledWith(
+      expect.objectContaining({ complete: true })
+    );
+    expect(currentReservation()).toBeUndefined();
+    expect(retiredRoute()).toMatchObject({
+      lifecycle_state: 'disabled',
+      retired_at: NOW_SECONDS - 5,
+    });
   });
 
   it("does not take another account's candidate reservation when the source is still authoritative", async () => {

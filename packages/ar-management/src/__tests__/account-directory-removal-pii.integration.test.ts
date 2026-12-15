@@ -259,9 +259,10 @@ describe('account directory removal PII erasure', () => {
         )
         .all()
     ).toEqual([
-      { id: 'ch-account', normalized_value_json: 'null' },
+      // The neutralisation table (spec S6 PR 2a §4): the raw value is SQL NULL, not JSON null.
+      { id: 'ch-account', normalized_value_json: null },
       { id: 'ch-other', normalized_value_json: '"b@example.com"' },
-      { id: 'ch-user', normalized_value_json: 'null' },
+      { id: 'ch-user', normalized_value_json: null },
     ]);
   });
 

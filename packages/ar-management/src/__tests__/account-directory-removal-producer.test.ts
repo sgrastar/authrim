@@ -1,5 +1,6 @@
 import {
   createLookupBlindIndex,
+  PII_OPERATION_ERASURE_SET_SQL,
   type AccountDirectoryPublication,
   type DatabaseAdapter,
   type Env,
@@ -309,17 +310,30 @@ describe('account directory removal producer', () => {
     // The erasure fence first, in the same batch: no value is written back after it.
     expect(calls[0].sql).toContain('INSERT INTO pii_erasure_tombstones');
     expect(calls[0].params).toEqual(['tenant-a', 'user-a', 'user-a', 100, 100]);
+    // Then the unfinished replacements canceled (F3) and their outbox rows blocked (F4).
     expect(calls[1]).toEqual({
-      sql: expect.stringContaining('UPDATE pii_identity_operations'),
-      params: [100, 100, 'tenant-a', 'user-a'],
+      sql: expect.stringContaining("WHERE operation_kind = 'identifier_replacement'"),
+      params: [100, 'tenant-a', 'user-a', 'account:user-a'],
     });
-    expect(calls[2].sql).toContain('pii_identity_operations');
+    expect(calls[2].sql).toContain('UPDATE pii_event_outbox');
+    // Every operation of the account neutralised by the one per-kind table (spec S6 PR 2a §4).
+    const neutralisation = calls.find((call) =>
+      call.sql.includes(`UPDATE pii_identity_operations SET ${PII_OPERATION_ERASURE_SET_SQL}`)
+    );
+    expect(neutralisation?.sql).toContain('WHERE tenant_id = ? AND (');
+    expect(neutralisation?.params).toEqual([
+      100,
+      100,
+      100,
+      'tenant-a',
+      'user-a',
+      'account:user-a',
+      'user-a',
+    ]);
     expect(calls.map((call) => call.sql)).toEqual(
       expect.arrayContaining([
         expect.stringContaining('raw_payload_json = NULL'),
-        expect.stringContaining('challenge_verifier = NULL'),
         expect.stringContaining('old_value_json = NULL'),
-        expect.stringContaining("raw_payload_json = 'null'"),
         expect.stringContaining("lifecycle_state = 'deleted'"),
         expect.stringContaining('DELETE FROM linked_identities'),
         expect.stringContaining('DELETE FROM subject_identifiers'),

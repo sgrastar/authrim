@@ -45,6 +45,7 @@ import {
   type Phase5InstalledAdapterPorts,
 } from './tenant-backup-phase5-adapter';
 import type { TenantBackupInstalledOperationAdapter } from './tenant-backup-operation-dispatcher';
+import type { TenantBackupInstalledImportAdapter } from './tenant-backup-import-dispatcher';
 import { tenantBackupRecordSnapshotId } from './tenant-backup-phase5-adapter';
 import {
   createPhase8TenantBackupRowFilter,
@@ -105,6 +106,11 @@ export interface Phase8InstalledAdapterPorts extends Omit<
     ): Promise<readonly TenantBackupSqliteRestorePlanTarget[]>;
     /** Additive physical-route guard; bundle and plan validation remain fixed inside this adapter. */
     assertUnpublishedTarget(context: TenantBackupStepContext, planDigest: string): Promise<void>;
+    /**
+     * The restore stage `reassert_deletions` on the unpublished target (see the dispatcher).
+     * Required: this composition restores the users, so their deletions must be reasserted.
+     */
+    reassertDeletions: NonNullable<TenantBackupInstalledImportAdapter['reassertDeletions']>;
   };
   rowTransform: Omit<Phase8SensitiveRowTransformPort, 'transformAdminEnvelope'>;
   otherStores: Omit<
@@ -721,5 +727,16 @@ export function createPhase8TenantBackupInstalledAdapter(
       ],
     },
   });
+  const reassertDeletions = input.ports.import.reassertDeletions;
+  installed = {
+    ...installed,
+    import: {
+      ...installed.import,
+      reassertDeletions: async (context, planDigest, cursor) => {
+        await validatedInput.assertValidatedUnpublishedPlan(context, planDigest);
+        return reassertDeletions(context, planDigest, cursor);
+      },
+    },
+  };
   return installed;
 }

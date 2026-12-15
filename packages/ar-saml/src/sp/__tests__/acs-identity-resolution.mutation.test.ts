@@ -8,16 +8,26 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withExplicitMappingGraphs } from '@authrim/ar-lib-field-mapping/test-support';
 
 const ident = vi.hoisted(() => {
-  const adapter = (queryOne: (sql: string) => unknown) => ({
-    query: vi.fn().mockResolvedValue([]),
-    queryOne: vi.fn(async (sql: string) => queryOne(sql)),
-    execute: vi.fn().mockResolvedValue({ rowsAffected: 1 }),
-    transaction: vi.fn(),
-    batch: vi.fn().mockResolvedValue([]),
-    isHealthy: vi.fn().mockResolvedValue(true),
-    getType: vi.fn().mockReturnValue('mock'),
-    close: vi.fn().mockResolvedValue(undefined),
-  });
+  const adapter = (queryOne: (sql: string) => unknown) => {
+    const execute = vi.fn().mockResolvedValue({ rowsAffected: 1 });
+    return {
+      query: vi.fn().mockResolvedValue([]),
+      queryOne: vi.fn(async (sql: string) => queryOne(sql)),
+      execute,
+      transaction: vi.fn(),
+      // A batch runs its statements in order (the linked-identity write is a K1 batch: the PII
+      // anchor, then the insert); each is observed through `execute`.
+      batch: vi.fn(async (statements: { sql: string; params?: unknown[] }[]) => {
+        const results: unknown[] = [];
+        for (const statement of statements)
+          results.push(await execute(statement.sql, statement.params ?? []));
+        return results;
+      }),
+      isHealthy: vi.fn().mockResolvedValue(true),
+      getType: vi.fn().mockReturnValue('mock'),
+      close: vi.fn().mockResolvedValue(undefined),
+    };
+  };
   const state = {
     routeBySubject: true,
     routeByEmail: true,

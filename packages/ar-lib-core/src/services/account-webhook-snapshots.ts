@@ -11,6 +11,13 @@ import {
 
 export const ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS = 7 * 86400_000;
 
+/**
+ * The fixed key of the replaceable slot for `account.updated` (custom profile) attempts: one per
+ * account, overwritten by each write. It is never a delivery snapshot id (those are event ids or
+ * `account-deletion:…`) and holds no e-mail.
+ */
+export const ACCOUNT_UPDATED_SNAPSHOT_SLOT = 'slot:account.updated';
+
 export interface AccountWebhookSnapshotOwner {
   id: string;
   tenant_id: string;
@@ -22,6 +29,18 @@ export interface AccountWebhookSnapshotOwner {
   lifecycle_state: string;
 }
 
+/**
+ * The anchor row's snapshot text that one attempt's CAS writes. An outbox row gated on it commits
+ * only when that CAS committed: the text holds the attempt's own random event id, so a lost CAS
+ * (which D1 does not roll back on a count mismatch) leaves no event behind.
+ */
+export interface AccountWebhookAttemptSnapshot {
+  /** `account_pii_records.account_id` of the row the CAS writes. */
+  accountId: string;
+  /** The exact `webhook_snapshot_json` the CAS writes. */
+  webhookSnapshotJson: string;
+}
+
 export function buildPiiAccountWebhookOutboxInsert(input: {
   id: string;
   tenantId: string;
@@ -31,7 +50,43 @@ export function buildPiiAccountWebhookOutboxInsert(input: {
   previousRegistrationState?: 'guest' | 'registered' | null;
   changedField?: string | null;
   occurredAt: number;
+  /** Gate the row on this attempt's snapshot text (the extras of a PII CAS batch). */
+  attemptSnapshot?: AccountWebhookAttemptSnapshot;
 }): PreparedStatement {
+  const payloadJson = JSON.stringify({
+    user_id: input.userId,
+    event_type: input.eventType,
+    registration_state: input.registrationState,
+    previous_registration_state: input.previousRegistrationState ?? null,
+    changed_field: input.changedField ?? null,
+    occurred_at: input.occurredAt,
+  });
+  if (input.attemptSnapshot) {
+    return {
+      sql: `INSERT INTO pii_event_outbox (
+              id, tenant_id, topic, partition_key, payload_json,
+              status, attempt_count, next_attempt_at, created_at, updated_at
+            )
+            SELECT ?, ?, 'account.webhook', ?, ?, 'pending', 0, 0, CAST(? AS BIGINT), CAST(? AS BIGINT)
+            FROM (SELECT 1) AS attempt
+            WHERE EXISTS (
+              SELECT 1 FROM account_pii_records
+               WHERE tenant_id = ? AND account_id = ? AND webhook_snapshot_json = ?
+            )
+            ON CONFLICT (id) DO NOTHING`,
+      params: [
+        input.id,
+        input.tenantId,
+        input.userId,
+        payloadJson,
+        input.occurredAt,
+        input.occurredAt,
+        input.tenantId,
+        input.attemptSnapshot.accountId,
+        input.attemptSnapshot.webhookSnapshotJson,
+      ],
+    };
+  }
   return {
     sql: `INSERT INTO pii_event_outbox (
             id, tenant_id, topic, partition_key, payload_json,
@@ -42,14 +97,7 @@ export function buildPiiAccountWebhookOutboxInsert(input: {
       input.id,
       input.tenantId,
       input.userId,
-      JSON.stringify({
-        user_id: input.userId,
-        event_type: input.eventType,
-        registration_state: input.registrationState,
-        previous_registration_state: input.previousRegistrationState ?? null,
-        changed_field: input.changedField ?? null,
-        occurred_at: input.occurredAt,
-      }),
+      payloadJson,
       input.occurredAt,
       input.occurredAt,
     ],
@@ -90,7 +138,7 @@ export async function persistAccountEmailMutation(
     subjectId: account!.primary_subject_id,
     setFields: { email: afterEmail },
     now: options?.now,
-    extraBatchStatements: ({ previous, nextWebhookSnapshots, now }) => {
+    extraBatchStatements: ({ previous, nextWebhookSnapshots, now, rowAccountId }) => {
       const previousEmail =
         previous && previous.lifecycle_state === 'active' ? previous.email : null;
       const hasExistingNonEmpty =
@@ -131,6 +179,10 @@ export async function persistAccountEmailMutation(
             registrationState: account.registration_state,
             changedField: 'email',
             occurredAt: now,
+            attemptSnapshot: {
+              accountId: rowAccountId,
+              webhookSnapshotJson: serializeAccountWebhookSnapshots(updatedSnapshots) ?? '',
+            },
           }),
         ],
       };
@@ -159,7 +211,10 @@ export async function captureAccountDeletionSnapshot(
     const snapshots = parseAccountWebhookSnapshots(current?.webhook_snapshot_json);
     if (snapshots[snapshotId]) return;
 
-    const currentEmail = current && current.lifecycle_state === 'active' ? current.email : null;
+    // The capture runs after the PII freeze, which turns the anchor to 'erasing' and keeps its
+    // values until the erasure: read the email from an active or erasing anchor.
+    const currentEmail =
+      current && ['active', 'erasing'].includes(current.lifecycle_state) ? current.email : null;
     snapshots[snapshotId] = {
       account_id: account.id || accountId,
       event_type: 'account.deleted',
@@ -261,11 +316,39 @@ export async function redactAccountWebhookEmailSnapshots(
   throw new Error('account_webhook_snapshot_redact_cas_conflict');
 }
 
+/** How many anchors one prune run reads. */
+export const ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE = 100;
+
+/** Where the prune of one PII store resumes (the last `account_id` of the previous page). */
+export interface AccountWebhookSnapshotPruneCursor {
+  kv: {
+    get(key: string): Promise<string | null>;
+    put(key: string, value: string): Promise<void>;
+  };
+  bindingRef: string;
+}
+
+export function accountWebhookSnapshotPruneCursorKey(tenantId: string, bindingRef: string): string {
+  return `account_webhook_snapshot_prune:${tenantId}:${bindingRef}`;
+}
+
+/**
+ * Nulls the e-mail values of expired snapshot entries, one page of anchors per run. Only anchors
+ * with a field still holding a value are selected (`serializeAccountWebhookSnapshots` writes no
+ * whitespace, so a value reads `"email_before_json":"` and a pruned field `"email_before_json":null`),
+ * in `account_id` order past the cursor; the cursor moves past every selected row, changed or not,
+ * and wraps to the start after a short page. Every matching anchor is therefore visited once per
+ * pass. Without a cursor each run starts from the beginning.
+ */
 export async function pruneExpiredAccountWebhookSnapshots(
   pii: DatabaseAdapter,
   tenantId: string,
-  nowMs: number
+  nowMs: number,
+  cursor?: AccountWebhookSnapshotPruneCursor
 ): Promise<void> {
+  const cursorKey = cursor ? accountWebhookSnapshotPruneCursorKey(tenantId, cursor.bindingRef) : '';
+  // A lost or unreadable cursor restarts the pass: that only delays.
+  const after = cursor ? ((await cursor.kv.get(cursorKey).catch(() => null)) ?? '') : '';
   const rows = await pii.query<{
     account_id: string;
     webhook_snapshot_json: string | null;
@@ -274,8 +357,12 @@ export async function pruneExpiredAccountWebhookSnapshots(
     `SELECT account_id, webhook_snapshot_json, version
        FROM account_pii_records
       WHERE tenant_id = ? AND webhook_snapshot_json IS NOT NULL
-      LIMIT 100`,
-    [tenantId]
+        AND (webhook_snapshot_json LIKE '%"email_before_json":"%'
+          OR webhook_snapshot_json LIKE '%"email_after_json":"%')
+        AND account_id > ?
+      ORDER BY account_id
+      LIMIT ${ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE}`,
+    [tenantId, after]
   );
   for (const row of rows) {
     if (!row.webhook_snapshot_json) continue;
@@ -307,6 +394,12 @@ export async function pruneExpiredAccountWebhookSnapshots(
         row.account_id,
         currentVersion,
       ]
+    );
+  }
+  if (cursor) {
+    await cursor.kv.put(
+      cursorKey,
+      rows.length < ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE ? '' : rows[rows.length - 1].account_id
     );
   }
 }

@@ -43,6 +43,13 @@ const mocks = vi.hoisted(() => {
   };
   const piiAdapter = {
     execute: vi.fn(async (..._args: unknown[]) => ({ rowsAffected: 1 })),
+    // A batch runs its statements in order; each is observed through `execute`.
+    batch: vi.fn(async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+      const results: Array<{ rowsAffected: number }> = [];
+      for (const statement of statements)
+        results.push(await piiAdapter.execute(statement.sql, statement.params ?? []));
+      return results;
+    }),
   };
   const publishEvent = vi.fn(
     async (
@@ -6230,6 +6237,14 @@ describe('LoginUI runtime Flow handlers', () => {
           expect.anything(),
           'user_1'
         );
+        // K1: written in one batch after the account's PII anchor upsert.
+        const batch = mocks.piiAdapter.batch.mock.calls.find(([statements]) =>
+          statements.some(({ sql }) => sql.includes('INSERT INTO screen_responses'))
+        )?.[0];
+        expect(batch?.map(({ sql }) => sql.match(/INSERT INTO (\w+)/)?.[1])).toEqual([
+          'account_pii_records',
+          'screen_responses',
+        ]);
       });
 
       it('keeps no response record for a guest, and the Flow goes on', async () => {

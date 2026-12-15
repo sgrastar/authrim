@@ -279,6 +279,7 @@ const TENANT_DR_STATES = new Set([
   'draining',
   'operator_restore_required',
   'verifying_restore',
+  'reasserting_deletions',
   'reprojecting_lookup',
   'smoke_verifying',
   'ready_for_reactivation',
@@ -302,6 +303,7 @@ const TENANT_DR_KEYS = new Set([
   'migrationVerifiedAt',
   'lookupReprojectedAt',
   'lookupReprojection',
+  'deletionReassert',
   'bindingSmokeVerifiedAt',
   'reactivatedRuntimeGeneration',
   'reactivatedAt',
@@ -314,6 +316,34 @@ const TENANT_DR_KEYS = new Set([
   'createdAt',
   'updatedAt',
 ]);
+const TENANT_DR_REASSERT_KEYS = new Set([
+  'reassertCursor',
+  'reassertedAccounts',
+  'deletionsReassertedAt',
+  'leaseActive',
+]);
+
+/** The deletion reassert progress of a recovery (spec §4 "Restore"). */
+function validTenantDrReassert(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const progress = value as Record<string, unknown>;
+  const cursor = progress.reassertCursor as Record<string, unknown> | undefined;
+  return (
+    exactKeys(progress, TENANT_DR_REASSERT_KEYS) &&
+    !!cursor &&
+    typeof cursor === 'object' &&
+    !Array.isArray(cursor) &&
+    exactKeys(cursor, new Set(['afterCreatedAt', 'afterId'])) &&
+    Number.isSafeInteger(cursor.afterCreatedAt) &&
+    (cursor.afterCreatedAt as number) >= 0 &&
+    typeof cursor.afterId === 'string' &&
+    (cursor.afterId === '' || SAFE_IDEMPOTENCY_KEY.test(cursor.afterId)) &&
+    Number.isSafeInteger(progress.reassertedAccounts) &&
+    (progress.reassertedAccounts as number) >= 0 &&
+    optionalSafeEpoch(progress.deletionsReassertedAt) &&
+    typeof progress.leaseActive === 'boolean'
+  );
+}
 const TENANT_DR_LOOKUP_PROGRESS_KEYS = new Set([
   'stage',
   'targetIndex',
@@ -327,6 +357,7 @@ const TENANT_DR_LOOKUP_PROGRESS_KEYS = new Set([
 ]);
 const TENANT_DR_LOOKUP_STAGES = new Set([
   'cleanup',
+  'retire_deleted',
   'account_id',
   'email_exact',
   'external_core',
@@ -1306,6 +1337,7 @@ function parseTenantDisasterRecovery(
     (lookupProgress.verifiedRows as number) < 0 ||
     typeof lookupProgress.registryDigestPinned !== 'boolean' ||
     typeof lookupProgress.leaseActive !== 'boolean' ||
+    !validTenantDrReassert(recovery.deletionReassert) ||
     !optionalSafeEpoch(recovery.bindingSmokeVerifiedAt) ||
     !optionalSafeEpoch(recovery.reactivatedRuntimeGeneration) ||
     !optionalSafeEpoch(recovery.reactivatedAt) ||
@@ -2020,7 +2052,7 @@ controlPlaneOperationsRouter.post('/tenant-recovery/:operationId/verify', async 
         resourceId: current.tenantId,
         result: 'success',
         before: { state: current.state },
-        after: { state: 'reprojecting_lookup' },
+        after: { state: 'reasserting_deletions' },
         metadata: {
           operationId,
           pinnedRouteGeneration: current.pinnedRouteGeneration,

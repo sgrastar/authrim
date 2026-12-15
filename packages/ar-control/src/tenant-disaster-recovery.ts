@@ -1,6 +1,10 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import type {
   ControlTenantDisasterRecoveryCancelRequest,
+  ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest,
+  ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest,
+  ControlTenantDisasterRecoveryDeletionReassertCompleteRequest,
+  ControlTenantDisasterRecoveryDeletionReassertWork,
   ControlTenantDisasterRecoveryDenyObservationRequest,
   ControlTenantDisasterRecoveryLookupCheckpointRequest,
   ControlTenantDisasterRecoveryLookupClaimRequest,
@@ -25,8 +29,17 @@ const SHA256 = /^[0-9a-f]{64}$/u;
 const ZERO_DIGEST = '0'.repeat(64);
 const DRAIN_SECONDS = 1800;
 const LOOKUP_LEASE_SECONDS = 120;
+const REASSERT_LEASE_SECONDS = 120;
+/** Accounts one reassert checkpoint may report (the worker pages far fewer). */
+const REASSERT_DELTA_MAX = 1000;
+/** A step statement's guard: the recovery moved on in this very completion (same `now`). */
+const REASSERTED_NOW = `EXISTS (
+  SELECT 1 FROM control_disaster_recovery_operations recovery
+   WHERE recovery.environment_id = ? AND recovery.operation_id = ?
+     AND recovery.state = 'reprojecting_lookup' AND recovery.deletions_reasserted_at = ?)`;
 const LOOKUP_STAGES: readonly ControlTenantDisasterRecoveryLookupStage[] = [
   'cleanup',
+  'retire_deleted',
   'account_id',
   'email_exact',
   'external_core',
@@ -37,6 +50,7 @@ const LOOKUP_STAGES: readonly ControlTenantDisasterRecoveryLookupStage[] = [
 type PhysicalLookupReprojectionStage =
   | 'pending'
   | 'purging_existing'
+  | 'retiring_deleted'
   | 'projecting_identifiers'
   | 'projecting_aliases'
   | 'verifying_counts'
@@ -79,6 +93,7 @@ interface RecoveryRow {
     | 'fencing'
     | 'awaiting_restore'
     | 'verifying_migrations'
+    | 'reasserting_deletions'
     | 'reprojecting_lookup'
     | 'verifying_bindings'
     | 'ready_for_reopen'
@@ -105,6 +120,22 @@ interface RecoveryRow {
   last_error_code: string | null;
   created_at: number;
   updated_at: number;
+  deletion_reassert_cursor_json: string;
+  deletion_reasserted_count: number;
+  deletions_reasserted_at: number | null;
+}
+
+/** `deletion_reassert_cursor_json`: the page cursor and the lease of the reassert worker. */
+interface DeletionReassertCursor {
+  afterCreatedAt?: number;
+  afterId?: string;
+  leaseOwner?: string | null;
+  fencingToken?: number;
+  leaseExpiresAt?: number | null;
+}
+
+function parseReassertCursor(raw: string | null): DeletionReassertCursor {
+  return parseDisasterRecoveryCursor(raw);
 }
 
 export interface TargetRow {
@@ -235,6 +266,8 @@ function resolveLogicalState(row: RecoveryRow): ControlTenantDisasterRecoverySta
       return 'operator_restore_required';
     case 'verifying_migrations':
       return 'verifying_restore';
+    case 'reasserting_deletions':
+      return 'reasserting_deletions';
     case 'reprojecting_lookup':
       return 'reprojecting_lookup';
     case 'verifying_bindings':
@@ -258,6 +291,8 @@ function physicalLookupStage(
   switch (logical) {
     case 'cleanup':
       return 'purging_existing';
+    case 'retire_deleted':
+      return 'retiring_deleted';
     case 'account_id':
     case 'email_exact':
       return 'projecting_identifiers';
@@ -280,6 +315,9 @@ function resolveLogicalLookupStage(
     case 'pending':
     case 'purging_existing':
       return 'cleanup';
+    // Retirement writes only disabled rows: resuming it from its start is idempotent.
+    case 'retiring_deleted':
+      return 'retire_deleted';
     case 'projecting_identifiers':
       return 'account_id';
     case 'projecting_aliases':
@@ -327,6 +365,7 @@ function view(
   const leaseOwner = cursor.leaseOwner ?? null;
   const leaseExpiresAt = cursor.leaseExpiresAt ?? null;
   const registryDigest = cursor.registryDigest ?? null;
+  const reassert = parseReassertCursor(row.deletion_reassert_cursor_json);
 
   return {
     operationId: row.operation_id,
@@ -353,6 +392,21 @@ function view(
       registryDigestPinned: registryDigest !== null,
       leaseActive: leaseOwner !== null && leaseExpiresAt !== null && leaseExpiresAt > now,
     },
+    deletionReassert: {
+      reassertCursor: {
+        afterCreatedAt: Number(reassert.afterCreatedAt ?? 0),
+        afterId: reassert.afterId ?? '',
+      },
+      reassertedAccounts: Number(row.deletion_reasserted_count ?? 0),
+      deletionsReassertedAt:
+        row.deletions_reasserted_at === null || row.deletions_reasserted_at === undefined
+          ? null
+          : Number(row.deletions_reasserted_at),
+      leaseActive:
+        (reassert.leaseOwner ?? null) !== null &&
+        (reassert.leaseExpiresAt ?? null) !== null &&
+        Number(reassert.leaseExpiresAt) > now,
+    },
     bindingSmokeVerifiedAt: row.binding_smoke_verified_at,
     reactivatedRuntimeGeneration: cursor.reactivatedRuntimeGeneration ?? null,
     reactivatedAt: row.reopened_at,
@@ -366,7 +420,10 @@ function view(
       drainNotBefore !== null &&
       now >= drainNotBefore,
     canVerify: logicalState === 'verifying_restore',
-    canReactivate: logicalState === 'ready_for_reactivation',
+    // No reopen without the deletion reassert (spec §4 "Restore"), also for a recovery that
+    // passed the stage before it existed: that one is held for an operator.
+    canReactivate:
+      logicalState === 'ready_for_reactivation' && row.deletions_reasserted_at !== null,
     targets: targets.map(target),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -713,6 +770,7 @@ export class TenantDisasterRecoveryService {
       { key: 'drain_runtime_snapshots', order: 20 },
       { key: 'operator_restore', order: 30 },
       { key: 'verify_migrations', order: 40 },
+      { key: 'reassert_deletions', order: 45 },
       { key: 'reproject_lookup', order: 50 },
       { key: 'verify_runtime_bindings', order: 60 },
       { key: 'reconcile_worker_bindings', order: 61 },
@@ -1332,6 +1390,273 @@ export class TenantDisasterRecoveryService {
     });
   }
 
+  /**
+   * Leases the next recovery in `reasserting_deletions` to a reassert worker (spec §4 "Restore").
+   * The lease lives in `deletion_reassert_cursor_json`, beside the page cursor; a later claim takes
+   * it over only once it expired.
+   */
+  async claimNextDeletionReassert(
+    environmentIdInput: unknown,
+    request: ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest
+  ): Promise<ControlTenantDisasterRecoveryDeletionReassertWork | null> {
+    const environmentId = id(environmentIdInput);
+    const ownerId = id(request.ownerId, 'control_tenant_dr_reassert_owner_invalid');
+    const now = this.now();
+    const rows = await this.db
+      .prepare(
+        `SELECT operation_id, deletion_reassert_cursor_json
+           FROM control_disaster_recovery_operations
+          WHERE environment_id = ? AND state = 'reasserting_deletions'
+            AND deletions_reasserted_at IS NULL
+          ORDER BY updated_at, operation_id LIMIT 25`
+      )
+      .bind(environmentId)
+      .all<{ operation_id: string; deletion_reassert_cursor_json: string }>();
+    const eligible = rows.results.find((entry) => {
+      const cursor = parseReassertCursor(entry.deletion_reassert_cursor_json);
+      const leaseOwner = cursor.leaseOwner ?? null;
+      const leaseExpiresAt = cursor.leaseExpiresAt ?? null;
+      return (
+        leaseOwner === null ||
+        leaseOwner === ownerId ||
+        leaseExpiresAt === null ||
+        leaseExpiresAt <= now
+      );
+    });
+    if (!eligible) return null;
+    const recoveryOperationId = eligible.operation_id;
+    const cursor = parseReassertCursor(eligible.deletion_reassert_cursor_json);
+    const nextCursor = JSON.stringify({
+      afterCreatedAt: Number(cursor.afterCreatedAt ?? 0),
+      afterId: cursor.afterId ?? '',
+      leaseOwner: ownerId,
+      fencingToken: Number(cursor.fencingToken ?? 0) + 1,
+      leaseExpiresAt: now + REASSERT_LEASE_SECONDS,
+    } satisfies DeletionReassertCursor);
+    const result = await this.db
+      .prepare(
+        `UPDATE control_disaster_recovery_operations
+            SET deletion_reassert_cursor_json = ?, updated_at = ?
+          WHERE environment_id = ? AND operation_id = ?
+            AND state = 'reasserting_deletions' AND deletions_reasserted_at IS NULL
+            AND deletion_reassert_cursor_json = ?`
+      )
+      .bind(
+        nextCursor,
+        now,
+        environmentId,
+        recoveryOperationId,
+        eligible.deletion_reassert_cursor_json
+      )
+      .run();
+    if ((result.meta.changes ?? 0) !== 1) {
+      throw new Error('control_tenant_dr_reassert_claim_conflict');
+    }
+    return this.deletionReassertWork(environmentId, recoveryOperationId);
+  }
+
+  /** Records a reassert page: the cursor moves forward and the lease is released. */
+  async checkpointDeletionReassert(
+    environmentIdInput: unknown,
+    request: ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest
+  ) {
+    const environmentId = id(environmentIdInput);
+    const recoveryOperationId = id(request.operationId);
+    const afterCreatedAt = nonNegativeInteger(
+      request.afterCreatedAt,
+      'control_tenant_dr_reassert_cursor_invalid'
+    );
+    const afterId = lookupCursorId(request.afterId);
+    const reassertedDelta = nonNegativeInteger(
+      request.reassertedDelta,
+      'control_tenant_dr_reassert_count_invalid',
+      REASSERT_DELTA_MAX
+    );
+    const { raw, work } = await this.heldDeletionReassert(
+      environmentId,
+      recoveryOperationId,
+      request
+    );
+    if (
+      afterCreatedAt < work.cursor.afterCreatedAt ||
+      (afterCreatedAt === work.cursor.afterCreatedAt && afterId < work.cursor.afterId)
+    ) {
+      throw new Error('control_tenant_dr_reassert_cursor_invalid');
+    }
+    const now = this.now();
+    const nextCursor = JSON.stringify({
+      afterCreatedAt,
+      afterId,
+      leaseOwner: null,
+      fencingToken: work.fencingToken,
+      leaseExpiresAt: null,
+    } satisfies DeletionReassertCursor);
+    const result = await this.db
+      .prepare(
+        `UPDATE control_disaster_recovery_operations
+            SET deletion_reassert_cursor_json = ?,
+                deletion_reasserted_count = deletion_reasserted_count + ?,
+                updated_at = ?
+          WHERE environment_id = ? AND operation_id = ?
+            AND state = 'reasserting_deletions' AND deletions_reasserted_at IS NULL
+            AND deletion_reassert_cursor_json = ?`
+      )
+      .bind(
+        nextCursor,
+        reassertedDelta,
+        now,
+        environmentId,
+        recoveryOperationId,
+        raw.deletion_reassert_cursor_json
+      )
+      .run();
+    if ((result.meta.changes ?? 0) !== 1) {
+      throw new Error('control_tenant_dr_reassert_stale_lease');
+    }
+    return this.required(environmentId, recoveryOperationId);
+  }
+
+  /**
+   * The last page is done: records `deletions_reasserted_at`, then moves the recovery on to the
+   * Lookup reprojection. That CAS requires `deletions_reasserted_at IS NOT NULL`, so no path
+   * reaches `reprojecting_lookup` (and later reactivation) without the reassert.
+   */
+  async completeDeletionReassert(
+    environmentIdInput: unknown,
+    request: ControlTenantDisasterRecoveryDeletionReassertCompleteRequest
+  ) {
+    const environmentId = id(environmentIdInput);
+    const recoveryOperationId = id(request.operationId);
+    const { raw, work } = await this.heldDeletionReassert(
+      environmentId,
+      recoveryOperationId,
+      request
+    );
+    const now = this.now();
+    const released = JSON.stringify({
+      afterCreatedAt: work.cursor.afterCreatedAt,
+      afterId: work.cursor.afterId,
+      leaseOwner: null,
+      fencingToken: work.fencingToken,
+      leaseExpiresAt: null,
+    } satisfies DeletionReassertCursor);
+    const result = await this.db.batch([
+      this.db
+        .prepare(
+          `UPDATE control_disaster_recovery_operations
+              SET deletions_reasserted_at = ?, deletion_reassert_cursor_json = ?, updated_at = ?
+            WHERE environment_id = ? AND operation_id = ?
+              AND state = 'reasserting_deletions' AND deletions_reasserted_at IS NULL
+              AND deletion_reassert_cursor_json = ?`
+        )
+        .bind(
+          now,
+          released,
+          now,
+          environmentId,
+          recoveryOperationId,
+          raw.deletion_reassert_cursor_json
+        ),
+      this.db
+        .prepare(
+          `UPDATE control_disaster_recovery_operations
+              SET state = 'reprojecting_lookup', updated_at = ?
+            WHERE environment_id = ? AND operation_id = ?
+              AND state = 'reasserting_deletions' AND deletions_reasserted_at IS NOT NULL`
+        )
+        .bind(now, environmentId, recoveryOperationId),
+      // The steps move only with the state: a lost CAS above leaves them as they were.
+      this.db
+        .prepare(
+          `UPDATE control_operation_targets
+              SET status = 'succeeded',
+                  progress_current = CASE
+                    WHEN progress_total IS NULL THEN progress_current ELSE progress_total
+                  END,
+                  completed_at = ?, updated_at = ?
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'reassert_deletions'
+              AND status = 'running' AND ${REASSERTED_NOW}`
+        )
+        .bind(now, now, recoveryOperationId, environmentId, recoveryOperationId, now),
+      this.db
+        .prepare(
+          `UPDATE control_operation_targets
+              SET status = 'running', attempt_count = attempt_count + 1,
+                  started_at = COALESCE(started_at, ?), updated_at = ?
+            WHERE operation_id = ? AND target_kind = 'step' AND target_key = 'reproject_lookup'
+              AND status IN ('queued', 'waiting_retry', 'blocked') AND ${REASSERTED_NOW}`
+        )
+        .bind(now, now, recoveryOperationId, environmentId, recoveryOperationId, now),
+    ]);
+    if (result[0]?.meta.changes !== 1 || result[1]?.meta.changes !== 1) {
+      throw new Error('control_tenant_dr_reassert_stale_lease');
+    }
+    return this.required(environmentId, recoveryOperationId);
+  }
+
+  private async heldDeletionReassert(
+    environmentId: string,
+    recoveryOperationId: string,
+    request: { ownerId: unknown; fencingToken: unknown }
+  ) {
+    const ownerId = id(request.ownerId, 'control_tenant_dr_reassert_owner_invalid');
+    const fencingToken = positiveInteger(
+      request.fencingToken,
+      'control_tenant_dr_reassert_fencing_invalid'
+    );
+    const raw = await this.readRow(environmentId, recoveryOperationId);
+    const work = await this.deletionReassertWork(environmentId, recoveryOperationId);
+    if (
+      !raw ||
+      work.ownerId !== ownerId ||
+      work.fencingToken !== fencingToken ||
+      work.leaseExpiresAt <= this.now()
+    ) {
+      throw new Error('control_tenant_dr_reassert_stale_lease');
+    }
+    return { raw, work };
+  }
+
+  private async deletionReassertWork(
+    environmentId: string,
+    recoveryOperationId: string
+  ): Promise<ControlTenantDisasterRecoveryDeletionReassertWork> {
+    const row = await this.readRow(environmentId, recoveryOperationId);
+    if (!row || row.state !== 'reasserting_deletions' || row.deletions_reasserted_at !== null) {
+      throw new Error('control_tenant_dr_reassert_work_unavailable');
+    }
+    const cursor = parseReassertCursor(row.deletion_reassert_cursor_json);
+    if (!cursor.leaseOwner || !cursor.leaseExpiresAt || !cursor.fencingToken) {
+      throw new Error('control_tenant_dr_reassert_work_unavailable');
+    }
+    const targets = parseTargetsJson(row.targets_json).map(target);
+    // The route a reassert rebuilds names the residency policy of the recovered shards: one.
+    const placeholders = targets.map(() => '?').join(', ');
+    const policies = await this.db
+      .prepare(
+        `SELECT DISTINCT residency_policy_id FROM control_tenant_shards
+          WHERE environment_id = ? AND shard_id IN (${placeholders})`
+      )
+      .bind(environmentId, ...targets.map((entry) => entry.shardId))
+      .all<{ residency_policy_id: string }>();
+    const policy = policies.results.length === 1 ? policies.results[0] : undefined;
+    if (!policy || !SAFE_ID.test(policy.residency_policy_id) || targets.length === 0) {
+      throw new Error('control_tenant_dr_reassert_residency_invalid');
+    }
+    return {
+      operationId: row.operation_id,
+      environmentId: row.environment_id,
+      tenantId: row.tenant_id,
+      residencyPolicyId: policy.residency_policy_id,
+      ownerId: cursor.leaseOwner,
+      fencingToken: Number(cursor.fencingToken),
+      leaseExpiresAt: Number(cursor.leaseExpiresAt),
+      cursor: { afterCreatedAt: Number(cursor.afterCreatedAt ?? 0), afterId: cursor.afterId ?? '' },
+      reassertedAccounts: Number(row.deletion_reasserted_count ?? 0),
+      targets,
+    };
+  }
+
   async recordVerification(
     environmentIdInput: unknown,
     request: ControlTenantDisasterRecoveryVerificationRequest
@@ -1350,11 +1675,12 @@ export class TenantDisasterRecoveryService {
       migration: {
         logicalState: 'verifying_restore',
         dbState: 'verifying_migrations',
-        nextDbState: 'reprojecting_lookup',
+        // The restored deletions are re-run before the Lookup is rebuilt (spec §4 "Restore").
+        nextDbState: 'reasserting_deletions',
         column: 'migration_verified_at',
         targetField: 'migration_verified_at' as const,
         step: 'verify_migrations',
-        nextStep: 'reproject_lookup',
+        nextStep: 'reassert_deletions',
       },
       lookup_reprojection: {
         logicalState: 'reprojecting_lookup',
@@ -1657,6 +1983,7 @@ export class TenantDisasterRecoveryService {
             WHERE environment_id = ? AND operation_id = ?
               AND state = 'ready_for_reopen'
               AND migration_verified_at IS NOT NULL
+              AND deletions_reasserted_at IS NOT NULL
               AND lookup_reprojected_at IS NOT NULL
               AND binding_smoke_verified_at IS NOT NULL
               AND reopen_idempotency_key IS NULL`

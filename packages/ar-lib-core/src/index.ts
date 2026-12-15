@@ -520,6 +520,7 @@ export {
   createEnvAccountAuthStateFollower,
 } from './services/session-revocation-store';
 export * from './services/account-lifecycle';
+export * from './services/pii-operation-neutralisation';
 export * from './services/tenant-database-health';
 export * from './services/tenant-backup-policy';
 export * from './services/tenant-database-naming';
@@ -896,10 +897,30 @@ export {
   captureAccountDeletionSnapshot,
   persistAccountEmailMutation,
   pruneExpiredAccountWebhookSnapshots,
+  ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE,
+  accountWebhookSnapshotPruneCursorKey,
+  type AccountWebhookSnapshotPruneCursor,
   readAccountWebhookSnapshot,
   redactAccountWebhookEmailSnapshots,
   type AccountWebhookSnapshotOwner,
 } from './services/account-webhook-snapshots';
+export {
+  ACCOUNT_IDENTIFIER_WRITE_NAMESPACE,
+  accountIdentifierWriteBanStatement,
+  accountIdentifierWriteGuard,
+  readBannedAccountIds,
+  writeIdentifierImportBatch,
+  type AccountIdentifierWriteGuard,
+} from './services/account-identifier-write-ban';
+export {
+  batchForLiveSubjects,
+  isSubjectRemovedError,
+  LIVE_SUBJECT_EXISTS_SQL,
+  liveSubjectGuard,
+  liveSubjectGuards,
+  SubjectRemovedError,
+  type LiveSubjectGuard,
+} from './services/account-lifecycle/live-subject-guard';
 export * from './repositories/pii/account-pii-record';
 export * from './services/control-plane/coordination-state';
 export {

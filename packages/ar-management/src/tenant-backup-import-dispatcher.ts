@@ -65,6 +65,16 @@ export interface TenantBackupInstalledImportAdapter {
     planDigest: string,
     cursor: string | null
   ): Promise<{ cursor: string | null; done: boolean }>;
+  /**
+   * Re-runs, in bounded pages, the deletion of every restored `deleting`/`deleted` account on the
+   * unpublished target (account deletion spec §4 "Restore"; phase `reassert_deletions`). Only an
+   * adapter that restores the users installs it; without it the phase has nothing to do.
+   */
+  reassertDeletions?(
+    context: TenantBackupStepContext,
+    planDigest: string,
+    cursor: { afterCreatedAt: number; afterId: string }
+  ): Promise<{ cursor: { afterCreatedAt: number; afterId: string }; done: boolean }>;
   /** Build a secret-free preview for the sealed plan before any target writes start. */
   previewRestore?(
     context: TenantBackupStepContext,
@@ -196,6 +206,36 @@ function storeVerificationCursor(value: string | null): StoreVerificationCursor 
     )
       fail();
     return cursor as unknown as StoreVerificationCursor;
+  } catch {
+    return fail();
+  }
+}
+
+interface ReassertCursor {
+  version: 1;
+  planDigest: string;
+  afterCreatedAt: number;
+  afterId: string;
+}
+
+function reassertCursor(value: string | null): ReassertCursor {
+  try {
+    if (value === null || new TextEncoder().encode(value).length > 2048) fail();
+    const cursor = JSON.parse(value ?? 'null') as Record<string, unknown>;
+    if (
+      !cursor ||
+      Array.isArray(cursor) ||
+      Object.keys(cursor).sort().join(',') !== 'afterCreatedAt,afterId,planDigest,version' ||
+      cursor.version !== 1 ||
+      typeof cursor.planDigest !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(cursor.planDigest) ||
+      !Number.isSafeInteger(cursor.afterCreatedAt) ||
+      (cursor.afterCreatedAt as number) < 0 ||
+      typeof cursor.afterId !== 'string' ||
+      (cursor.afterId !== '' && !/^[A-Za-z0-9_.:-]{1,512}$/.test(cursor.afterId))
+    )
+      fail();
+    return cursor as unknown as ReassertCursor;
   } catch {
     return fail();
   }
@@ -462,8 +502,13 @@ export async function runTenantBackupImportOperationStep(
     await adapter.assertSources(context);
     if (result.done)
       return {
-        phase: 'prepare_restore_activation',
-        cursor: JSON.stringify({ version: 1, planDigest: cursor.planDigest }),
+        phase: 'reassert_deletions',
+        cursor: JSON.stringify({
+          version: 1,
+          planDigest: cursor.planDigest,
+          afterCreatedAt: 0,
+          afterId: '',
+        } satisfies ReassertCursor),
         disposition: 'continue',
       };
     return {
@@ -471,6 +516,45 @@ export async function runTenantBackupImportOperationStep(
       cursor: JSON.stringify({ ...cursor, storeCursor: result.cursor }),
       disposition: 'continue',
     };
+  }
+  if (context.operation.phase === 'reassert_deletions') {
+    // Before activation publishes routing (account deletion spec §4 "Restore"): every restored
+    // deleting/deleted account is run again on the unpublished target.
+    const database = requireDedicatedAdminDatabaseAdapter(env, 'tenant-backup');
+    const inventory = new DatabaseTenantBackupRestorePlanInventory(database, context.lease, now);
+    const head = await inventory.headForLease(context.lease);
+    if (head.state !== 'sealed') fail();
+    const cursor = reassertCursor(context.operation.cursor_json);
+    if (cursor.planDigest !== head.chain_digest) fail();
+    await adapter.assertSources(context);
+    const result = adapter.reassertDeletions
+      ? await adapter.reassertDeletions(context, cursor.planDigest, {
+          afterCreatedAt: cursor.afterCreatedAt,
+          afterId: cursor.afterId,
+        })
+      : { cursor: { afterCreatedAt: cursor.afterCreatedAt, afterId: cursor.afterId }, done: true };
+    await adapter.assertSources(context);
+    if (result.done)
+      return {
+        phase: 'prepare_restore_activation',
+        cursor: JSON.stringify({ version: 1, planDigest: cursor.planDigest }),
+        disposition: 'continue',
+      };
+    const next = reassertCursor(
+      JSON.stringify({
+        version: 1,
+        planDigest: cursor.planDigest,
+        afterCreatedAt: result.cursor.afterCreatedAt,
+        afterId: result.cursor.afterId,
+      })
+    );
+    // An unfinished page must move the cursor forward, or the phase would never end.
+    if (
+      next.afterCreatedAt < cursor.afterCreatedAt ||
+      (next.afterCreatedAt === cursor.afterCreatedAt && next.afterId <= cursor.afterId)
+    )
+      fail();
+    return { phase: 'reassert_deletions', cursor: JSON.stringify(next), disposition: 'continue' };
   }
   if (
     ['prepare_restore_activation', 'activate_restore', 'verify_restore_activation'].includes(

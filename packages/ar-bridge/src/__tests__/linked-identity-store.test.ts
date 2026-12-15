@@ -56,6 +56,26 @@ vi.mock('@authrim/ar-lib-core', () => ({
       params: [input.tenantId, input.accountId, input.userId, input.now, input.now],
     })
   ),
+  // K1: the anchor and the statements run as one batch; recorded in order, anchor first.
+  executeWithActiveAccountPiiAnchor: vi.fn(
+    async (
+      _adapter: unknown,
+      anchor: { tenantId: string; userId: string; accountId: string; now: number },
+      statements: { sql: string; params?: unknown[] }[]
+    ) => {
+      sqlTracker.calls.push({
+        method: 'batch',
+        sql: 'INSERT INTO account_pii_records (tenant_id, account_id, user_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?)',
+        params: [anchor.tenantId, anchor.accountId, anchor.userId, anchor.now, anchor.now],
+      });
+      for (const statement of statements)
+        sqlTracker.calls.push({
+          method: 'batch',
+          sql: statement.sql,
+          params: statement.params ?? [],
+        });
+    }
+  ),
 }));
 
 import {

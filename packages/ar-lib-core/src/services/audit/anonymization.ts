@@ -13,6 +13,7 @@
 import { ensureDatabaseAdapter, type DatabaseAdapter, type DatabaseSource } from '../../db';
 import type { UserAnonymizationMap } from './types';
 import { forgetCachedAnonymizedUserId } from './anonymized-user-id-cache';
+import { executeWithActiveAccountPiiAnchor } from '../../repositories/pii/account-pii-record';
 
 function isUniqueConstraintError(error: unknown): boolean {
   return (
@@ -118,36 +119,15 @@ export class AnonymizationService implements IAnonymizationService {
     return found?.anonymized_user_id ?? null;
   }
 
+  /**
+   * The subject's anonymized id, created when missing. It takes the same anchored path as
+   * `getAnonymizedUserIdUnlessErased`, so no mapping is ever re-created for an erased subject:
+   * that case throws `audit_subject_erased`.
+   */
   async getAnonymizedUserId(tenantId: string, userId: string): Promise<string> {
-    const existing = await this.findAnonymizedUserId(tenantId, userId);
-    if (existing) {
-      return existing;
-    }
-
-    const anonymizedId = crypto.randomUUID();
-    const createdAt = Date.now();
-
-    try {
-      await this.piiAdapter.execute(
-        `INSERT INTO pii_erasure_tombstones (
-           tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
-         ) VALUES (?, 'anonymization_map', ?, ?, ?, ?, ?)`,
-        [tenantId, userId, userId, anonymizedId, createdAt, createdAt]
-      );
-    } catch (error) {
-      if (!isUniqueConstraintError(error)) {
-        throw error;
-      }
-    }
-
-    const inserted = await this.findAnonymizedUserId(tenantId, userId);
-    if (!inserted) {
-      throw new Error(
-        `Failed to get or create anonymized user ID for tenant=${tenantId}, user=${userId.substring(0, 8)}...`
-      );
-    }
-
-    return inserted;
+    const anonymized = await this.getAnonymizedUserIdUnlessErased(tenantId, userId);
+    if (!anonymized) throw new Error('audit_subject_erased');
+    return anonymized;
   }
 
   async getAnonymizedUserIdUnlessErased(tenantId: string, userId: string): Promise<string | null> {
@@ -158,20 +138,28 @@ export class AnonymizationService implements IAnonymizationService {
 
     const now = Date.now();
     try {
-      await this.piiAdapter.execute(
-        `INSERT INTO pii_erasure_tombstones (
-           tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
-         )
-         SELECT ?, 'anonymization_map', ?, ?, ?, ?, ?
-          WHERE NOT EXISTS (
-            SELECT 1 FROM pii_erasure_tombstones
-             WHERE tenant_id = ?
-               AND user_id = ?
-               AND erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
-          )`,
-        [tenantId, userId, userId, crypto.randomUUID(), now, now, tenantId, userId]
-      );
+      // K1: the mapping is created in one batch with the subject's PII anchor, so it is never
+      // written once the account's PII is frozen for deletion (the anchor refuses and the batch
+      // rolls back). The marker guard still covers retention tombstones and guests.
+      await executeWithActiveAccountPiiAnchor(this.piiAdapter, { tenantId, userId, now }, [
+        {
+          sql: `INSERT INTO pii_erasure_tombstones (
+                  tenant_id, erasure_kind, record_id, user_id, anonymized_user_id, created_at, updated_at
+                )
+                SELECT ?, 'anonymization_map', ?, ?, ?, ?, ?
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM pii_erasure_tombstones
+                    WHERE tenant_id = ?
+                      AND user_id = ?
+                      AND erasure_kind IN ('tombstone', 'account_marker', 'guest_marker')
+                 )`,
+          params: [tenantId, userId, userId, crypto.randomUUID(), now, now, tenantId, userId],
+        },
+      ]);
     } catch (error) {
+      if (error instanceof Error && error.message === 'account_pii_erasure_mutation_blocked') {
+        return null;
+      }
       if (!isUniqueConstraintError(error)) {
         throw error;
       }

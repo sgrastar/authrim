@@ -205,7 +205,10 @@ describe('DID Link Management', () => {
     mockLinkedIdentityRepo.createLinkedIdentity.mockReset();
     mockLinkedIdentityRepo.unlink.mockReset();
     mockPiiAdapter.queryOne.mockReset().mockResolvedValue(null);
-    mockPiiAdapter.batch.mockReset().mockResolvedValue([{ rowsAffected: 1 }, { rowsAffected: 1 }]);
+    mockPiiAdapter.batch
+      .mockReset()
+      // The PII anchor (K1), the unlink operation, the link delete.
+      .mockResolvedValue([{ rowsAffected: 1 }, { rowsAffected: 1 }, { rowsAffected: 1 }]);
     mockPiiAdapter.execute.mockReset().mockResolvedValue({ rowsAffected: 1 });
     mockProvisioner.publishAuthDidRoute.mockReset().mockImplementation(async (input) => ({
       status: 201,

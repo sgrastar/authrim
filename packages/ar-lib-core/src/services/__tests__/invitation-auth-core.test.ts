@@ -112,7 +112,11 @@ describe('invitation-auth-core', () => {
     vi.mocked(adapter.queryOne)
       .mockResolvedValueOnce({ id: 'role-1', grant_tier: 1, permissions_json: '[]' })
       .mockResolvedValueOnce(null);
-    vi.mocked(adapter.execute).mockResolvedValueOnce({ success: true, rowsAffected: 1 });
+    // [S0 (K3 lock on the subject's Core row), the gated insert].
+    vi.mocked(adapter.batch).mockResolvedValueOnce([
+      { success: true, rowsAffected: 1 },
+      { success: true, rowsAffected: 1 },
+    ]);
 
     const result = await applyInvitationAssignments(
       { metadata: adapter, account: adapter },
@@ -125,9 +129,17 @@ describe('invitation-auth-core', () => {
 
     expect(Object.keys(result)).toEqual(['roleAssignment']);
     expect(result.roleAssignment).toMatchObject({ success: true });
-    expect(adapter.execute).toHaveBeenCalledTimes(1);
-    expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO role_assignments'),
+    expect(adapter.execute).not.toHaveBeenCalled();
+    expect(adapter.batch).toHaveBeenCalledTimes(1);
+    const [statements] = vi.mocked(adapter.batch).mock.calls[0];
+    expect(statements).toHaveLength(2);
+    expect(statements[0].sql).toContain('UPDATE identity_accounts SET updated_at = updated_at');
+    expect(statements[0].params).toEqual(['tenant-1', 'user-1']);
+    expect(statements[1].sql).toContain('INSERT INTO role_assignments');
+    expect(statements[1].sql).toContain(
+      "EXISTS (SELECT 1 FROM identity_accounts WHERE tenant_id = ? AND user_id = ? AND lifecycle_state NOT IN ('deleting', 'deleted'))"
+    );
+    expect(statements[1].params).toEqual(
       expect.arrayContaining(['tenant-1', 'user-1', 'role-1', 'tenant-1'])
     );
   });

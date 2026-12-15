@@ -1,7 +1,13 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { TenantDisasterRecoveryService, type TargetRow } from '../tenant-disaster-recovery';
-import { REGISTRY_DIGEST, START, evidence, seedTenantDr } from './support/tenant-dr-fixtures';
+import {
+  REGISTRY_DIGEST,
+  START,
+  completeDeletionReassert,
+  evidence,
+  seedTenantDr,
+} from './support/tenant-dr-fixtures';
 import { controlDatabase, d1Over } from './support/sqlite-d1';
 
 const NOW = 2_000_000_000;
@@ -52,7 +58,7 @@ async function verifyingRestore() {
   return service.confirmRestore(E, restoreRequest(recovery.operationId));
 }
 
-async function reprojecting() {
+async function reasserting() {
   const recovery = await verifyingRestore();
   return service.recordVerification(E, {
     operationId: recovery.operationId,
@@ -60,6 +66,11 @@ async function reprojecting() {
     pinnedRouteGeneration: 7,
     targets: evidence(recovery),
   });
+}
+
+async function reprojecting() {
+  await reasserting();
+  return completeDeletionReassert(service, E);
 }
 
 const claim = (operationId: string, overrides: Record<string, unknown> = {}) =>
@@ -377,22 +388,34 @@ describe('verification and lookup reprojection guards', () => {
   );
 
   it('marks migration verified on the operation, targets and steps', async () => {
-    const recovery = await reprojecting();
-    expect(recovery).toMatchObject({
-      state: 'reprojecting_lookup',
-      migrationVerifiedAt: NOW + 1800,
-    });
-    expect(recovery.targets[0]).toMatchObject({ migrationVerifiedAt: NOW + 1800 });
-    expect(
+    const steps = () =>
       database
         .prepare(
           `SELECT target_key AS step_key, status FROM control_operation_targets
             WHERE target_kind = 'step'
-              AND target_key IN ('verify_migrations', 'reproject_lookup')
+              AND target_key IN ('verify_migrations', 'reassert_deletions', 'reproject_lookup')
             ORDER BY target_key`
         )
-        .all()
-    ).toEqual([
+        .all();
+    const verified = await reasserting();
+    expect(verified).toMatchObject({
+      state: 'reasserting_deletions',
+      migrationVerifiedAt: NOW + 1800,
+      deletionReassert: { deletionsReassertedAt: null },
+    });
+    expect(verified.targets[0]).toMatchObject({ migrationVerifiedAt: NOW + 1800 });
+    expect(steps()).toEqual([
+      { step_key: 'reassert_deletions', status: 'running' },
+      { step_key: 'reproject_lookup', status: 'queued' },
+      { step_key: 'verify_migrations', status: 'succeeded' },
+    ]);
+    const recovery = await completeDeletionReassert(service, E);
+    expect(recovery).toMatchObject({
+      state: 'reprojecting_lookup',
+      deletionReassert: { deletionsReassertedAt: NOW + 1800 },
+    });
+    expect(steps()).toEqual([
+      { step_key: 'reassert_deletions', status: 'succeeded' },
       { step_key: 'reproject_lookup', status: 'running' },
       { step_key: 'verify_migrations', status: 'succeeded' },
     ]);
@@ -428,6 +451,11 @@ describe('verification and lookup reprojection guards', () => {
       pinnedRouteGeneration: 7,
       targets: evidence(early),
     });
+    // The Lookup reprojection waits for the deletion reassert.
+    await expect(claim(early.operationId)).rejects.toThrow(
+      'control_tenant_dr_lookup_claim_conflict'
+    );
+    await completeDeletionReassert(service, E);
     await expect(claim(early.operationId, { lookupShardCount: 4096 })).resolves.toMatchObject({
       lookupShardCount: 4096,
       ownerId: 'owner-a',

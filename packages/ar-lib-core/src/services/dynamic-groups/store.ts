@@ -391,11 +391,19 @@ export class DynamicGroupStore {
       `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, user_id, input_revision) VALUES (?, 'user_evaluation', ?, ?, 0) ON CONFLICT(tenant_id, eval_kind, eval_key) DO NOTHING`,
       [this.tenantId, userId, userId]
     );
+    // K6m: the row of a deleted subject is a permanent tombstone (status 'erased'), which the
+    // INSERT above meets and which no claim, commit or release takes.
     const claimed = await this.db.execute(
-      `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ?`,
+      `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ? AND status <> 'erased'`,
       [lease, now + 60_000, this.tenantId, userId, now]
     );
-    if (claimed.rowsAffected !== 1) throw new Error('group_evaluation_busy');
+    if (claimed.rowsAffected !== 1) {
+      const row = await this.db.queryOne<{ status: string }>(
+        `SELECT status FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?`,
+        [this.tenantId, userId]
+      );
+      throw new Error(row?.status === 'erased' ? 'group_subject_erased' : 'group_evaluation_busy');
+    }
     let committed = false;
     try {
       const catalog = await this.catalog();
@@ -441,7 +449,7 @@ export class DynamicGroupStore {
           [
             {
               sql: `UPDATE dynamic_group_evaluations SET user_id = ?, generation = generation + 1, rule_version = ?, core_version = ?, pii_version = ?, metadata_version = ?, epoch = ?, result_json = ?, evaluated_at = ?, error_code = NULL, lease_until = 0, route_version = ?, updated_at = ?
-          WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ? AND lease_until > ?
+          WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ? AND lease_until > ? AND status <> 'erased'
           AND (route_version <> ? OR (core_version <= ? AND pii_version <= ?)) AND metadata_version <= ? AND epoch <= ?
           AND (SELECT revision FROM dynamic_group_rules WHERE tenant_id = ?) = ? AND generation = ?`,
               params: [
@@ -499,7 +507,7 @@ export class DynamicGroupStore {
           ? error.message
           : 'group_input_unavailable';
       await this.db.execute(
-        "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ?",
+        "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ? AND status <> 'erased'",
         [code, this.tenantId, userId, lease]
       );
       throw new Error(code);

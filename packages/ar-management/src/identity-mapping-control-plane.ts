@@ -64,6 +64,7 @@ import type {
   PlatformStoredMapping,
   PreparedStatement,
 } from '@authrim/ar-lib-core';
+import { isSubjectRemovedError } from '@authrim/ar-lib-core';
 import {
   carriesMetadataUrl,
   raiseInternalEventConsoleNotice,
@@ -7345,6 +7346,9 @@ export class IdentityMappingControlPlaneRepository {
         throw notFound('group not found');
       // The shared writer refused: the group hands out a role below its wildcard tier.
       if (isRoleTierBelowWildcardError(error)) throw roleTierBelowWildcard();
+      // K3: the subject was deleted (or is being deleted): nothing was written.
+      if (isSubjectRemovedError(error))
+        throw new IdentityMappingControlPlaneError('user not found', 404, 'user_not_found');
       throw error;
     }
     // From here the row this request wrote is revocable: a failure of anything after the upsert

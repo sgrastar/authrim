@@ -6,6 +6,7 @@ import {
   LookupDirectoryRepository,
   mergeRotatingLookupMemberships,
   validateAccountDirectoryPublication,
+  validateAccountDirectoryRemovalPublication,
   validateAccountRouteProjection,
   type AccountDirectoryPublication,
   type AccountRouteProjection,
@@ -21,12 +22,14 @@ import {
   LOOKUP_MAX_VIRTUAL_BUCKET,
   LOOKUP_VIRTUAL_BUCKET_COUNT,
 } from '@authrim/ar-lib-core/services/lookup-directory/contract';
+import { retireAccountIndex } from './account-directory-removal';
 import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const SAFE_BINDING = /^[A-Z][A-Z0-9_]{0,127}$/u;
 const PAGE_SIZE = 25;
+const RETIRE_PAGE_SIZE = 50;
 const DEADLINE_MS = 20_000;
 
 interface SourceCursorRow {
@@ -421,14 +424,16 @@ async function upsertIdentifier(input: {
 
 function sourceTargets(
   work: ControlTenantDisasterRecoveryLookupWork,
-  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'verify'>
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
 ) {
   const role =
     stage === 'email_exact' || stage === 'external_pii' ? 'tenant_pii' : 'tenant_core/users';
   return work.targets.filter((target) => target.dataRole === role);
 }
 
-function nextStage(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'verify'>) {
+function nextStage(
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
+) {
   const transitions = {
     account_id: 'email_exact',
     email_exact: 'external_core',
@@ -438,7 +443,16 @@ function nextStage(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
   return transitions[stage];
 }
 
-function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'verify'>) {
+/** Exported for the restore ordering test (reassert before the reprojection's source reads). */
+export function tenantDisasterRecoveryLookupSourceSql(
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
+) {
+  return sourceSql(stage);
+}
+
+function sourceSql(
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>
+) {
   if (stage === 'account_id') {
     return `SELECT account.id, account.tenant_id, account.created_at,
                    account.account_route_generation, outbox.payload_json
@@ -464,6 +478,8 @@ function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
              ORDER BY created_at, account_id LIMIT ?`;
   }
   if (stage === 'external_core') {
+    // A deletion keeps the account's passkeys while its route is retired (retire_deleted): such
+    // a row has no route to project and is no Lookup identifier any more, so it is not read.
     return `SELECT id, tenant_id, user_id, provider_id, provider_user_id, created_at
               FROM (
                 SELECT 'passkey:' || id AS id, tenant_id, user_id,
@@ -480,6 +496,12 @@ function sourceSql(stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cle
                    AND phase IN ('active', 'upgrading')
               ) authority
              WHERE tenant_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM identity_accounts account
+                  WHERE account.tenant_id = authority.tenant_id
+                    AND account.id = 'account:' || authority.user_id
+                    AND account.lifecycle_state IN ('deleting', 'deleted')
+               )
                AND (created_at > ? OR (created_at = ? AND id > ?))
              ORDER BY created_at, id LIMIT ?`;
   }
@@ -499,7 +521,7 @@ async function cleanupPage(
   const index = work.progress.targetIndex;
   if (index >= shards.length) {
     return checkpoint(env, work, {
-      nextStage: 'account_id',
+      nextStage: 'retire_deleted',
       targetIndex: 0,
       afterCreatedAt: 0,
       afterId: '',
@@ -565,10 +587,191 @@ async function cleanupPage(
   });
 }
 
+interface DeletedAccountRow {
+  id: string;
+  created_at: number | string;
+}
+
+/**
+ * The route projection a retired row carries. A retired row is never routed (it is disabled for
+ * good and the verification skips it), but the columns are required: an account-scope removal
+ * publication of the account, else its creation publication of the latest route generation. An account with neither
+ * was never published, so no publication exists that a replay could bring back.
+ */
+async function retiredRowRoute(
+  session: D1DatabaseSession,
+  tenantId: string,
+  accountId: string,
+  removals: Array<{ routeProjection: AccountRouteProjection }>
+): Promise<AccountRouteProjection | null> {
+  if (removals.length > 0) return removals[removals.length - 1].routeProjection;
+  const created = await session
+    .prepare(
+      `SELECT payload_json FROM core_event_outbox
+        WHERE tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
+          AND event_type = 'account_created'
+        ORDER BY route_generation DESC, id DESC LIMIT 1`
+    )
+    .bind(tenantId, accountId)
+    .first<{ payload_json: string }>();
+  if (!created) return null;
+  try {
+    return (
+      await validateAccountDirectoryPublication(
+        JSON.parse(created.payload_json) as AccountDirectoryPublication
+      )
+    ).routeProjection;
+  } catch {
+    throw new Error('tenant_dr_lookup_publication_invalid');
+  }
+}
+
+/**
+ * Lookup DR stage `retire_deleted` (spec §4 T): after the cleanup and before any active account
+ * is projected, every restored `deleting`/`deleted` account has its indexes retired (T1): the
+ * current-key `account_id` indexes, and the indexes of each of its account-scope removal
+ * publications (`account_deleted`). The source is the restored `identity_accounts` alone, with no
+ * outbox precondition, paged by (created_at, id). Retired rows are not projections: they are not
+ * counted, and the verification skips them.
+ */
+async function retirePage(
+  env: Env,
+  work: ControlTenantDisasterRecoveryLookupWork,
+  startedAt: number
+) {
+  const targets = work.targets.filter((target) => target.dataRole === 'tenant_core/users');
+  const index = work.progress.targetIndex;
+  if (index >= targets.length) {
+    return checkpoint(env, work, {
+      nextStage: 'account_id',
+      targetIndex: 0,
+      afterCreatedAt: 0,
+      afterId: '',
+      afterRowId: 0,
+    });
+  }
+  const source = targets[index];
+  const session = primary(binding(env, source.bindingRef, 'tenant_dr_lookup_source_unavailable'));
+  const rows = await session
+    .prepare(
+      `SELECT id, created_at FROM identity_accounts
+        WHERE tenant_id = ? AND lifecycle_state IN ('deleting', 'deleted')
+          AND (created_at > ? OR (created_at = ? AND id > ?))
+        ORDER BY created_at, id LIMIT ${RETIRE_PAGE_SIZE}`
+    )
+    .bind(
+      work.tenantId,
+      work.progress.afterCreatedAt,
+      work.progress.afterCreatedAt,
+      work.progress.afterId
+    )
+    .all<DeletedAccountRow>();
+  if (rows.results.length === 0) {
+    return checkpoint(env, work, {
+      nextStage: 'retire_deleted',
+      targetIndex: index + 1,
+      afterCreatedAt: 0,
+      afterId: '',
+      afterRowId: 0,
+    });
+  }
+  const keys = await loadLookupHmacRuntimeKeys(env, { bypassCache: true });
+  const lookupForBucket = await createLookupBucketWriteResolver(env);
+  let afterCreatedAt = work.progress.afterCreatedAt;
+  let afterId = work.progress.afterId;
+  for (const account of rows.results) {
+    if (Date.now() - startedAt >= DEADLINE_MS) break;
+    const createdAt = integer(account.created_at, 0, 'tenant_dr_lookup_source_row_invalid');
+    const accountId = id(account.id, 'tenant_dr_lookup_source_row_invalid');
+    const removalRows = await session
+      .prepare(
+        `SELECT payload_json, created_at FROM core_event_outbox
+          WHERE tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
+            AND event_type = 'account_deleted'
+          ORDER BY id`
+      )
+      .bind(work.tenantId, accountId)
+      .all<{ payload_json: string; created_at: number | string }>();
+    const removals = [];
+    // The retirement time is the deletion's own stored time (its earliest removal row), so a
+    // retry and every mirror write the same value (see retireAccountIndex); without a removal
+    // row, the time of this run.
+    let retiredAt: number | null = null;
+    for (const row of removalRows.results) {
+      let removal: Awaited<ReturnType<typeof validateAccountDirectoryRemovalPublication>>;
+      try {
+        removal = await validateAccountDirectoryRemovalPublication(
+          JSON.parse(row.payload_json) as Parameters<
+            typeof validateAccountDirectoryRemovalPublication
+          >[0]
+        );
+      } catch {
+        throw new Error('tenant_dr_lookup_removal_publication_invalid');
+      }
+      if (
+        removal.scope !== 'account' ||
+        removal.tenantId !== work.tenantId ||
+        removal.accountId !== accountId
+      ) {
+        throw new Error('tenant_dr_lookup_removal_publication_invalid');
+      }
+      removals.push(removal);
+      const preparedAt = integer(row.created_at, 0, 'tenant_dr_lookup_removal_publication_invalid');
+      retiredAt = retiredAt === null ? preparedAt : Math.min(retiredAt, preparedAt);
+    }
+    const route = await retiredRowRoute(session, work.tenantId, accountId, removals);
+    if (route) {
+      const retirement = { tenantId: work.tenantId, accountId, routeProjection: route };
+      const indexes = [
+        ...(await createLookupBlindIndexes('account_id', accountId, keys.writeKeys)),
+        ...removals.flatMap((removal) => removal.indexes),
+      ];
+      const now = Math.floor(Date.now() / 1000);
+      for (const lookupIndex of indexes) {
+        const lookup = primary(await lookupForBucket(lookupIndex.virtualBucket));
+        await retireAccountIndex(lookup, retirement, lookupIndex, retiredAt ?? now, now).run();
+        const retired = await lookup
+          .prepare(
+            `SELECT retired_at, lifecycle_state FROM lookup_identifiers
+              WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+                AND hmac_key_generation = ? AND identifier_blind_digest = ?
+                AND tenant_id = ? AND account_id = ?`
+          )
+          .bind(
+            lookupIndex.virtualBucket,
+            lookupIndex.indexKind,
+            lookupIndex.normalizationVersion,
+            lookupIndex.hmacKeyGeneration,
+            lookupIndex.digest,
+            work.tenantId,
+            accountId
+          )
+          .first<{ retired_at: number | string | null; lifecycle_state: string }>();
+        if (
+          retired?.retired_at === null ||
+          retired?.retired_at === undefined ||
+          retired.lifecycle_state !== 'disabled'
+        ) {
+          throw new Error('tenant_dr_lookup_retirement_not_reflected');
+        }
+      }
+    }
+    afterCreatedAt = createdAt;
+    afterId = accountId;
+  }
+  return checkpoint(env, work, {
+    nextStage: 'retire_deleted',
+    targetIndex: index,
+    afterCreatedAt,
+    afterId,
+    afterRowId: 0,
+  });
+}
+
 async function sourcePage(
   env: Env,
   work: ControlTenantDisasterRecoveryLookupWork,
-  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'verify'>,
+  stage: Exclude<ControlTenantDisasterRecoveryLookupStage, 'cleanup' | 'retire_deleted' | 'verify'>,
   startedAt: number
 ) {
   const targets = sourceTargets(work, stage);
@@ -762,7 +965,7 @@ async function verifyPage(
               route_projection_json, tenant_lifecycle_state, runtime_route_status,
               lifecycle_state
          FROM lookup_identifiers
-        WHERE tenant_id = ?
+        WHERE tenant_id = ? AND retired_at IS NULL
         ORDER BY virtual_bucket, index_kind, normalization_version,
                  hmac_key_generation, identifier_blind_digest, account_id
         LIMIT ? OFFSET ?`
@@ -887,6 +1090,8 @@ export async function processTenantDisasterRecoveryLookupReprojection(
   const startedAt = Date.now();
   if (work.progress.stage === 'cleanup') {
     await cleanupPage(env, work, shards);
+  } else if (work.progress.stage === 'retire_deleted') {
+    await retirePage(env, work, startedAt);
   } else if (work.progress.stage === 'verify') {
     await verifyPage(env, work, shards);
   } else {

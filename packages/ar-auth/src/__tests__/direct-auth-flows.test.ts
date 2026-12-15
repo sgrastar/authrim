@@ -230,6 +230,19 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
             typeof db.execute === 'function'
               ? db.execute.bind(db)
               : async () => ({ success: true, rowsAffected: 1 }),
+          // D1 runs a batch's statements in order. The boundary's live-account lock and gated
+          // insert each change the account's row as on D1, where the account row exists (the
+          // send created it, or it is an existing account).
+          batch: async (statements: Array<{ sql: string; params?: unknown[] }>) => {
+            const results = [];
+            for (const statement of statements)
+              results.push(
+                typeof db.execute === 'function'
+                  ? await db.execute(statement.sql, statement.params)
+                  : { success: true, rowsAffected: 1 }
+              );
+            return results;
+          },
         },
         tenant,
         user,

@@ -11,6 +11,11 @@ export interface AccountWebhookSnapshotEntry {
   email_after_json: string | null;
   created_at: number;
   expires_at: number;
+  /**
+   * The event of a replaceable slot (one key per account for an event class, overwritten by each
+   * write): its random id makes the snapshot text unique to the attempt that wrote it.
+   */
+  event_id?: string;
 }
 
 export type AccountWebhookSnapshotMap = Record<string, AccountWebhookSnapshotEntry>;
@@ -83,6 +88,7 @@ export function parseAccountWebhookSnapshots(raw: unknown): AccountWebhookSnapsh
           typeof entry.email_after_json === 'string' ? entry.email_after_json : null,
         created_at: Number(entry.created_at ?? 0),
         expires_at: Number(entry.expires_at ?? 0),
+        ...(typeof entry.event_id === 'string' ? { event_id: entry.event_id } : {}),
       };
     }
   }
@@ -256,6 +262,8 @@ export interface MutateAccountPiiRecordInput {
     nextEmail: string | null;
     nextWebhookSnapshots: AccountWebhookSnapshotMap;
     now: number;
+    /** `account_id` of the row this attempt's CAS writes (gate extras on its snapshot text). */
+    rowAccountId: string;
   }) => {
     webhookSnapshots?: AccountWebhookSnapshotMap;
     statements?: PreparedStatement[];
@@ -354,6 +362,7 @@ export async function mutateAccountPiiRecord(
         nextEmail: email,
         nextWebhookSnapshots: webhookSnapshots,
         now,
+        rowAccountId: current?.account_id ?? accountId,
       });
       if (extra.skipFieldWrite && current) {
         return current;

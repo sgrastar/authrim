@@ -1,4 +1,8 @@
 import { replacementWebhookStatements } from './account-webhook-replacement';
+import {
+  NOT_RETIRED_FOR_ACCOUNT_SQL,
+  notRetiredForAccountParams,
+} from './account-directory-reservation';
 import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 
@@ -340,13 +344,23 @@ export class IdentifierReplacementCoordinator {
         throw new Error('identifier_replacement_old_route_invalid');
       }
       const nextLookup = primary(await this.dependencies.lookupForBucket(pair.next.virtual_bucket));
+      const retiredParams = notRetiredForAccountParams(operation.tenant_id, lookupAccountId, {
+        virtualBucket: pair.next.virtual_bucket,
+        indexKind,
+        normalizationVersion: pair.next.normalization_version,
+        hmacKeyGeneration: pair.next.hmac_key_generation,
+        digest: pair.next.blind_digest,
+      });
       await nextLookup
         .prepare(
           `INSERT INTO lookup_identifier_claims (
              claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
              hmac_key_generation, identifier_blind_digest, claim_id, account_id,
              claim_state, operation_id, lease_expires_at, created_at, updated_at
-           ) VALUES ('reservation', ?, ?, '${indexKind}', ?, ?, ?, '', ?, 'reserved', ?, ?, ?, ?)
+           ) SELECT 'reservation', CAST(? AS BIGINT), ?, '${indexKind}', CAST(? AS BIGINT),
+                    CAST(? AS BIGINT), ?, '', ?, 'reserved', ?, CAST(? AS BIGINT),
+                    CAST(? AS BIGINT), CAST(? AS BIGINT)
+              WHERE ${NOT_RETIRED_FOR_ACCOUNT_SQL}
            ON CONFLICT (
              claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
              hmac_key_generation, identifier_blind_digest, claim_id
@@ -359,9 +373,10 @@ export class IdentifierReplacementCoordinator {
              released_at = NULL,
              created_at = excluded.created_at,
              updated_at = excluded.updated_at
-           WHERE lookup_identifier_claims.claim_state = 'released'
+           WHERE (lookup_identifier_claims.claim_state = 'released'
               OR (lookup_identifier_claims.claim_state = 'reserved'
-                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at)`
+                  AND lookup_identifier_claims.lease_expires_at <= excluded.created_at))
+             AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}`
         )
         .bind(
           pair.next.virtual_bucket,
@@ -373,7 +388,9 @@ export class IdentifierReplacementCoordinator {
           operation.operation_id,
           now + 2 * 60 * 60,
           now,
-          now
+          now,
+          ...retiredParams,
+          ...retiredParams
         )
         .run();
       const reservation = await nextLookup
@@ -676,7 +693,7 @@ export class IdentifierReplacementCoordinator {
                 AND normalization_version = ? AND hmac_key_generation = ?
                 AND identifier_blind_digest = ? AND tenant_id = ? AND account_id = ?
                 AND tenant_lifecycle_state = 'active' AND runtime_route_status = 'active'
-                AND lifecycle_state IN ('pending', 'active')
+                AND lifecycle_state IN ('pending', 'active') AND retired_at IS NULL
                 AND EXISTS (
                   SELECT 1 FROM lookup_bucket_counters counter
                    WHERE counter.virtual_bucket = lookup_identifiers.virtual_bucket

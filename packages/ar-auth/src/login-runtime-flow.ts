@@ -85,7 +85,7 @@ import {
   isSAMLAuthorizationChallenge,
   flowProfileRefsOfRuntime,
   layerTenantSettingsDocument,
-  ensureActiveAccountPiiAnchorStatement,
+  executeWithActiveAccountPiiAnchor,
   toCanonicalAccountId,
 } from '@authrim/ar-lib-core';
 import { resolveRuntimeScreenRow } from '@authrim/ar-lib-core/services/runtime-screen-resolution';
@@ -4367,17 +4367,12 @@ async function writeRuntimeScreenResponse(input: {
     toCanonicalAccountId(userId);
   const pii = createPIIContextFromHono(c, tenantId).defaultPiiAdapter;
   const now = Date.now();
-  const anchor = ensureActiveAccountPiiAnchorStatement({
-    tenantId,
-    userId,
-    accountId,
-    now,
-  });
-  await pii.execute(anchor.sql, anchor.params);
-  // Not for an account being deleted: its tombstone / anchor transition is written before its PII
-  // is erased, so a record written first is erased with the rest, and none is written after.
-  await pii.execute(
-    `INSERT INTO screen_responses (
+  // Not for an account being deleted (K1): the anchor upsert and the insert commit in one batch,
+  // so a record written first is erased with the rest, and the anchor refuses one after the
+  // account's PII is frozen for deletion (the batch rolls back).
+  await executeWithActiveAccountPiiAnchor(pii, { tenantId, userId, accountId, now }, [
+    {
+      sql: `INSERT INTO screen_responses (
        id, tenant_id, user_id, screen_id, screen_key, flow_id, flow_version_id, interaction_id,
        step_id, answers_json, created_at, updated_at, account_id
      )
@@ -4396,27 +4391,28 @@ async function writeRuntimeScreenResponse(input: {
        updated_at = excluded.updated_at
      WHERE screen_responses.tenant_id = excluded.tenant_id
        AND screen_responses.user_id = excluded.user_id`,
-    [
-      input.stepRowId,
-      tenantId,
-      userId,
-      input.screen.id,
-      input.screen.screen_key,
-      input.interaction.flow_id,
-      input.interaction.flow_version_id,
-      input.interaction.id,
-      input.stepId,
-      JSON.stringify(input.answers),
-      now,
-      now,
-      accountId,
-      tenantId,
-      userId,
-      accountId,
-      tenantId,
-      accountId,
-    ]
-  );
+      params: [
+        input.stepRowId,
+        tenantId,
+        userId,
+        input.screen.id,
+        input.screen.screen_key,
+        input.interaction.flow_id,
+        input.interaction.flow_version_id,
+        input.interaction.id,
+        input.stepId,
+        JSON.stringify(input.answers),
+        now,
+        now,
+        accountId,
+        tenantId,
+        userId,
+        accountId,
+        tenantId,
+        accountId,
+      ],
+    },
+  ]);
 }
 
 /** Removes what an earlier submit of this visit of a step kept for `userId` (a visit left empty). */

@@ -2,6 +2,7 @@ import {
   getTenantIdFromContext,
   readImportedIdentifierSalt,
   requireDedicatedAdminDatabaseAdapter,
+  writeIdentifierImportBatch,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import {
@@ -204,30 +205,44 @@ export async function adminIdentifierExceptionsImportHandler(c: AdminContext): P
 
   const adapter = adapterOf(c);
   const now = Date.now();
+  const refusedRows: typeof rows = [];
+  let refusedAccounts = new Set<string>();
   try {
-    // Replaced whole, in one batch: a failure leaves the list as it was.
-    await adapter.batch([
-      {
-        sql: "DELETE FROM mapped_identifiers WHERE tenant_id = ? AND record_kind = 'exception' AND scope_name = ?",
-        params: [tenantId, list],
-      },
-      ...rows.map((row) => ({
-        sql: `INSERT INTO mapped_identifiers
-                (id, tenant_id, record_kind, scope_name, account_id, audience, exception_action, salt_name, created_at, updated_at)
-              VALUES (?, ?, 'exception', ?, ?, ?, ?, ?, ?, ?)`,
-        params: [
-          `exc:${tenantId}:${list}:${row.accountId}:${row.audience}`,
-          tenantId,
-          list,
-          row.accountId,
-          row.audience,
-          row.action,
-          row.salt,
-          now,
-          now,
-        ],
-      })),
-    ]);
+    // Replaced whole, in one batch: a failure leaves the list as it was. K6: an account being
+    // deleted refuses its rows; they are dropped and the rest of the list written.
+    const outcome = await writeIdentifierImportBatch({
+      db: adapter,
+      tenantId,
+      rows,
+      accountIdOf: (row) => row.accountId,
+      leading: [
+        {
+          sql: "DELETE FROM mapped_identifiers WHERE tenant_id = ? AND record_kind = 'exception' AND scope_name = ?",
+          params: [tenantId, list],
+        },
+      ],
+      statementsFor: (written) =>
+        written.map((row) => ({
+          sql: `INSERT INTO mapped_identifiers
+                  (id, tenant_id, record_kind, scope_name, account_id, audience, exception_action, salt_name, created_at, updated_at)
+                VALUES (?, ?, 'exception', ?, ?, ?, ?, ?, ?, ?)`,
+          params: [
+            `exc:${tenantId}:${list}:${row.accountId}:${row.audience}`,
+            tenantId,
+            list,
+            row.accountId,
+            row.audience,
+            row.action,
+            row.salt,
+            now,
+            now,
+          ],
+        })),
+      now: () => now,
+    });
+    refusedAccounts = new Set(outcome.refused.map((row) => row.accountId));
+    rows.splice(0, rows.length, ...outcome.written);
+    for (const row of outcome.refused) refusedRows.push(row);
   } catch {
     return c.json(
       { error: 'conflict', error_description: 'The list could not be replaced; retry' },
@@ -272,15 +287,24 @@ export async function adminIdentifierExceptionsImportHandler(c: AdminContext): P
   if (auditFailure.error !== undefined) {
     throw auditFailure.error instanceof Error ? auditFailure.error : new Error('audit_log_failed');
   }
-  if (gone.size > 0) {
+  if (gone.size > 0 || refusedAccounts.size > 0) {
     return c.json(
       {
         error: 'invalid_request',
         error_description:
           'Some accounts were deleted during the import; the rows for them were removed',
-        row_errors: rows
-          .filter((row) => gone.has(row.accountId))
-          .map((row) => ({ row: row.line, column: 'account', code: 'unknown_account' })),
+        // `account_deleted`: the account's deletion refused the row (K6);
+        // `unknown_account`: the account was gone by the re-check after the write.
+        row_errors: [
+          ...refusedRows.map((row) => ({
+            row: row.line,
+            column: 'account',
+            code: 'account_deleted',
+          })),
+          ...rows
+            .filter((row) => gone.has(row.accountId))
+            .map((row) => ({ row: row.line, column: 'account', code: 'unknown_account' })),
+        ].sort((left, right) => left.row - right.row),
       },
       400
     );

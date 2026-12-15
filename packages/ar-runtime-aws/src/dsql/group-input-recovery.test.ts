@@ -18,6 +18,14 @@ describe('group input recovery audit publication', () => {
     pii.db.exec(
       'CREATE TABLE IF NOT EXISTS account_pii_records (tenant_id TEXT NOT NULL, user_id TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0);'
     );
+    // The live account the writes are for (the boundary is written only for a live account).
+    for (const fixture of [core, pii]) {
+      fixture.db.exec(
+        `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+           registration_state, directory_publication_state, created_at, updated_at)
+         VALUES ('account:user-a', 'tenant-a', 'user-a', 'user', 'active', 'registered', 'active', 1, 1)`
+      );
+    }
     logs = await logProducerFixture('scheduled', { separateAdmin: true });
     reader = new SavedGroupInputReader(
       core.adapter,
@@ -98,6 +106,14 @@ describe('group input recovery audit publication', () => {
   ])(
     'rejects failed boundaries owned by %s/%s without publishing recovery',
     async (tenant, user) => {
+      // The other live account whose write failed (its row id only needs to be unique here).
+      core.db
+        .prepare(
+          `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+             registration_state, directory_publication_state, created_at, updated_at)
+           VALUES (?, ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
+        )
+        .run(`account:${tenant}:${user}`, tenant, user);
       await expect(
         withGroupInputWrite(core.adapter, tenant, user, 'profile', async () => {
           throw new Error('synthetic other subject failure');

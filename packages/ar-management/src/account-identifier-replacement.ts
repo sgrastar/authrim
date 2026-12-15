@@ -1,6 +1,7 @@
 import type { AccountDirectoryPublication } from '@authrim/ar-lib-core';
 import type { Context } from 'hono';
 import {
+  executeWithActiveAccountPiiAnchor,
   AR_ERROR_CODES,
   CanonicalRuntimeUserStore,
   createAccountAuthContextFromHono,
@@ -359,29 +360,36 @@ export async function startAccountIdentifierReplacementHandler(
   const code = randomOtpCode();
   const verifier = await hmac(`${challengeId}\0${code}`, secret);
   const newValueHash = await sha256(newEmail);
-  await pii.defaultPiiAdapter.execute(
-    `INSERT INTO pii_identity_operations (
+  // K1: the challenge is created only while the account's PII anchor is active.
+  await executeWithActiveAccountPiiAnchor(
+    pii.defaultPiiAdapter,
+    { tenantId, userId: accountSession.userId },
+    [
+      {
+        sql: `INSERT INTO pii_identity_operations (
        operation_id, challenge_id, tenant_id, operation_kind, account_id, user_id,
        identifier_kind, raw_payload_json, value_sha256, challenge_verifier, state,
        attempt_limit, expires_at, initiating_session_ref, recent_reauth_verified_at,
        operation_mode, created_at, updated_at
      ) VALUES (?, ?, ?, 'identifier_challenge', ?, ?, 'email_exact', ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      challengeId,
-      challengeId,
-      tenantId,
-      accountSession.userId,
-      accountSession.userId,
-      JSON.stringify(newEmail),
-      newValueHash,
-      verifier,
-      ATTEMPT_LIMIT,
-      now + CHALLENGE_TTL_SECONDS,
-      accountSession.sessionId,
-      accountSession.authTime,
-      user.email ? 'replacement' : 'addition',
-      now,
-      now,
+        params: [
+          challengeId,
+          challengeId,
+          tenantId,
+          accountSession.userId,
+          accountSession.userId,
+          JSON.stringify(newEmail),
+          newValueHash,
+          verifier,
+          ATTEMPT_LIMIT,
+          now + CHALLENGE_TTL_SECONDS,
+          accountSession.sessionId,
+          accountSession.authTime,
+          user.email ? 'replacement' : 'addition',
+          now,
+          now,
+        ],
+      },
     ]
   );
   let deliveryState: 'sent' | 'failed' = 'failed';

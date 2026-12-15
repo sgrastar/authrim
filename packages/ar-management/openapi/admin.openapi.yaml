@@ -1213,15 +1213,25 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/AdminDeleteResult'
+        '202':
+          $ref: '#/components/responses/AdminAccountDeletionAccepted'
         '409':
           $ref: '#/components/responses/Error'
         '404':
           $ref: '#/components/responses/Error'
       description: >-
         Delete User in the Users area. The operation changes tenant state and should be protected by
-        the documented admin authorization and audit controls. Requires `admin:users:delete`. An
-        active account legal hold rejects deletion with 409 `legal_hold_active`, carrying the
-        `hold_id`.
+        the documented admin authorization and audit controls. Requires `admin:users:delete`. On a
+        tenant with routed account storage the deletion is ordered by the time the request was
+        received: 200 when it finished, 202 (`status: accepted` and the `deletion_id`) when it was
+        accepted and finishes in the background. It is refused with 409 and one of these codes:
+        `lifecycle_conflict` (a later lifecycle request for the user was already recorded, for
+        example a suspension committed while this request was being resolved),
+        `legal_hold_active` (an active account legal hold), `account_creation_in_progress`,
+        `account_deletion_in_progress` (another kind of deletion, such as an anonymization, is
+        under way) or `account_not_deletable` (the account cannot be deleted in its current state).
+        On other tenants an active legal hold rejects deletion with 409 `legal_hold_active`,
+        carrying the `hold_id`.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -15463,7 +15473,10 @@ paths:
         store needs replace=true, and an identifier that belongs to another account for the same
         audience refuses the import (409). An identifier that was given to an account and then replaced
         or erased with it stays reserved (kept only as an HMAC) and is refused as `value_retired`.
-        Nothing imported is echoed back. Rows are erased with the account.
+        An account deleted during the import loses what it was given, and its rows are reported
+        (400) as `account_deleted` (the account's deletion refused the row) or `unknown_account`
+        (the account was gone by the check after the write). Nothing imported is echoed back. Rows
+        are erased with the account.
       parameters:
         - name: name
           in: path
@@ -15572,8 +15585,9 @@ paths:
         value for an account already in the source needs replace=true, and a value another account
         holds refuses the import (409). A value that was given to an account and then replaced or
         erased with it stays reserved (kept only as an HMAC) and is refused as `value_retired`. An
-        account deleted during the import loses what it was given, and its rows are reported as
-        `unknown_account` (400). Nothing imported is echoed back and the audit log holds counts
+        account deleted during the import loses what it was given, and its rows are reported (400)
+        as `account_deleted` (the account's deletion refused the row) or `unknown_account` (the
+        account was gone by the check after the write). Nothing imported is echoed back and the audit log holds counts
         only. Values are erased with the account.
       parameters:
         - name: name
@@ -15683,7 +15697,10 @@ paths:
         `salt` is empty: no identifier is made, and a required target fails). One entry per
         account and audience. Rows with errors are reported as `row_errors` (row, column, code;
         never a value) and nothing is written. The list is replaced all at once or not at all. An
-        account's entries are erased with the account. The audit log holds counts only.
+        account deleted during the import loses its entries, and its rows are reported (400) as
+        `account_deleted` (the account's deletion refused the row) or `unknown_account` (the
+        account was gone by the check after the write). An account's entries are erased with the
+        account. The audit log holds counts only.
       parameters:
         - name: name
           in: path
@@ -28756,9 +28773,17 @@ paths:
       description: >-
         Permanently deletes user PII and account linkage, revokes sessions, creates a tombstone, and
         returns only a hashed user ID. An active account legal hold rejects anonymization with 409.
+        On a tenant with routed account storage the anonymization is the account's deletion,
+        ordered by the time the request was received: 200 when it finished, 202 (`status:
+        accepted`, the `deletion_id` and the `user_id_hash`) when it was accepted and finishes in
+        the background, and 409 with the deletion's refusal codes (`lifecycle_conflict`,
+        `legal_hold_active`, `account_creation_in_progress`, `account_deletion_in_progress`,
+        `account_not_deletable`).
       responses:
         '200':
           $ref: '#/components/responses/UserAnonymize'
+        '202':
+          $ref: '#/components/responses/AdminAccountDeletionAccepted'
         '400':
           $ref: '#/components/responses/Error'
         '401':
@@ -29015,7 +29040,9 @@ paths:
         tier are rejected. `expires_at` is in Unix seconds, as for group memberships and group role
         assignments (milliseconds are refused with 400); responses give it in seconds too. A role
         whose stored `grant_tier` is below what its wildcards need (`*` / `*:*`: 3, `resource:*`:
-        2) is not assigned: 409 `role_grant_tier_below_wildcard`.
+        2) is not assigned: 409 `role_grant_tier_below_wildcard`. A user that does not exist, or
+        is being deleted or deleted (also when the deletion is accepted while the request runs), gets
+        404 (`user_not_found` when the deletion won the race).
       responses:
         '201':
           $ref: '#/components/responses/UserRoleAssign'
@@ -29024,6 +29051,8 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
+          $ref: '#/components/responses/Error'
+        '404':
           $ref: '#/components/responses/Error'
         '409':
           $ref: '#/components/responses/Error'
@@ -48177,6 +48206,14 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AdminDeleteResult'
+    AdminAccountDeletionAccepted:
+      description: >-
+        The account's deletion was accepted (the account no longer signs in) and finishes in the
+        background.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AdminAccountDeletionAccepted'
     AdminUserStatusChangeResult:
       description: User status change response.
       content:
@@ -59182,6 +59219,26 @@ components:
       example:
         success: true
         message: User deleted successfully
+    AdminAccountDeletionAccepted:
+      type: object
+      additionalProperties: false
+      required:
+        - status
+        - deletion_id
+      properties:
+        status:
+          type: string
+          enum:
+            - accepted
+        deletion_id:
+          type: string
+          description: The deletion's id (stable across retries of the same deletion).
+        user_id_hash:
+          type: string
+          description: The anonymized user's hashed id (anonymization only).
+      example:
+        status: accepted
+        deletion_id: account-delete:0f1e2d3c4b5a69788796a5b4c3d2e1f0
     AdminAvatarUploadResponse:
       type: object
       additionalProperties: false
@@ -74466,7 +74523,8 @@ components:
       properties:
         stage:
           type: string
-          enum: [cleanup, account_id, email_exact, external_core, external_pii, verify]
+          enum:
+            [cleanup, retire_deleted, account_id, email_exact, external_core, external_pii, verify]
         targetIndex: { type: integer, minimum: 0, maximum: 4096 }
         afterCreatedAt: { type: integer, minimum: 0, format: int64 }
         afterId: { type: string }
@@ -74474,6 +74532,24 @@ components:
         projectedRows: { type: integer, minimum: 0, format: int64 }
         verifiedRows: { type: integer, minimum: 0, format: int64 }
         registryDigestPinned: { type: boolean }
+        leaseActive: { type: boolean }
+    AdminTenantDisasterRecoveryDeletionReassert:
+      type: object
+      additionalProperties: false
+      description: >-
+        The re-run of every restored deleting or deleted account's deletion (state
+        reasserting_deletions), before the Lookup reprojection.
+      required: [reassertCursor, reassertedAccounts, deletionsReassertedAt, leaseActive]
+      properties:
+        reassertCursor:
+          type: object
+          additionalProperties: false
+          required: [afterCreatedAt, afterId]
+          properties:
+            afterCreatedAt: { type: integer, minimum: 0, format: int64 }
+            afterId: { type: string }
+        reassertedAccounts: { type: integer, minimum: 0, format: int64 }
+        deletionsReassertedAt: { type: [integer, 'null'], format: int64 }
         leaseActive: { type: boolean }
     AdminTenantDisasterRecoveryTarget:
       type: object
@@ -74528,6 +74604,7 @@ components:
         - migrationVerifiedAt
         - lookupReprojectedAt
         - lookupReprojection
+        - deletionReassert
         - bindingSmokeVerifiedAt
         - reactivatedRuntimeGeneration
         - reactivatedAt
@@ -74550,6 +74627,7 @@ components:
             - draining
             - operator_restore_required
             - verifying_restore
+            - reasserting_deletions
             - reprojecting_lookup
             - smoke_verifying
             - ready_for_reactivation
@@ -74568,6 +74646,8 @@ components:
         lookupReprojectedAt: { type: [integer, 'null'], format: int64 }
         lookupReprojection:
           $ref: '#/components/schemas/AdminTenantDisasterRecoveryLookupProgress'
+        deletionReassert:
+          $ref: '#/components/schemas/AdminTenantDisasterRecoveryDeletionReassert'
         bindingSmokeVerifiedAt: { type: [integer, 'null'], format: int64 }
         reactivatedRuntimeGeneration: { type: [integer, 'null'], format: int64 }
         reactivatedAt: { type: [integer, 'null'], format: int64 }

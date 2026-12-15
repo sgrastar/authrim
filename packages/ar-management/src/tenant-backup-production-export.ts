@@ -42,6 +42,10 @@ import { createTenantBackupIcebergLogSnapshotPorts } from './tenant-backup-icebe
 import { createTenantBackupSamlPorts } from './tenant-backup-saml-port';
 import type { TenantBackupInstalledOperationAdapter } from './tenant-backup-operation-dispatcher';
 import { createProductionTenantBackupRestoreTargets } from './tenant-backup-production-restore-targets';
+import {
+  accountDeletionReassertPortsFromEnv,
+  reassertAccountDeletionsPage,
+} from './account-deletion-reassert';
 import { createProductionGuestRestoreAuthority } from './tenant-backup-guest-authority-production';
 import { createTenantBackupImportDiscard } from './tenant-backup-import-discard';
 import { assertIdentityMappingHistoryBoundaryReady } from './identity-mapping-history-maintenance';
@@ -388,6 +392,24 @@ export async function createProductionTenantBackupExportAdapter(
           restore
             ? restore.resolveTarget(restoreContext, resourceId, provisioningId)
             : unavailable(),
+        async reassertDeletions(restoreContext, _planDigest, cursor) {
+          if (!restore) unavailable();
+          await restore.assertUnpublished(restoreContext);
+          const target = await restore.reassertTarget(restoreContext);
+          const page = await reassertAccountDeletionsPage({
+            tenantId: restoreContext.lease.tenantId,
+            target,
+            cursor,
+            portsFor: (userId) =>
+              accountDeletionReassertPortsFromEnv(env, {
+                tenantId: restoreContext.lease.tenantId,
+                userId,
+                stores: target.stores,
+              }),
+          });
+          await restore.assertUnpublished(restoreContext);
+          return { cursor: page.cursor, done: page.done };
+        },
         async prepareActivation(restoreContext) {
           if (!restore) unavailable();
           await restore.assertUnpublished(restoreContext);

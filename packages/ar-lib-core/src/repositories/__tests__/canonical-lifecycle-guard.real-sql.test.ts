@@ -207,6 +207,15 @@ describe('canonical lifecycle guard', () => {
     expect(subject('subject:deleted')).toBe('deleted');
   });
 
+  it('refuses to move an account to a deletion state (only the deletion runner does that)', async () => {
+    for (const lifecycleState of ['deleting', 'deleted'] as const) {
+      await expect(
+        repository.updateAccountRuntimeFields('account:live', { lifecycleState })
+      ).rejects.toThrow('canonical_account_removal_not_a_runtime_write');
+    }
+    expect(account('account:live')).toEqual({ lifecycle_state: 'active', deleted_at: null });
+  });
+
   it("still lets a deletion's own move through", async () => {
     await expect(repository.transitionSubjectLifecycle('subject:live', 'deleted')).resolves.toBe(
       true

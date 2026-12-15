@@ -1,11 +1,15 @@
 import { resolve } from 'node:path';
-// @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
-import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from './test-sqlite';
 import { fileURLToPath } from 'node:url';
 import type { ControlLookupBucketMigrationView } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
-import { LookupBucketMigrationWorker } from '../lookup-bucket-migration-worker';
+import {
+  LOOKUP_IDENTIFIER_CONFLICT_COLUMNS,
+  LOOKUP_IDENTIFIER_COPY_COLUMNS,
+  LOOKUP_IDENTIFIER_MERGED_COLUMNS,
+  LookupBucketMigrationWorker,
+} from '../lookup-bucket-migration-worker';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -499,6 +503,135 @@ describe('LookupBucketMigrationWorker', () => {
       estimated_active_identifier_count: 0,
       estimated_active_alias_count: 0,
       reconciliation_cursor: 'migration-quarantine',
+    });
+  });
+
+  describe('retirement (spec §4 T)', () => {
+    const DIGEST_104 = (104).toString(16).padStart(64, '0');
+    const row104 = (database: DatabaseSync) =>
+      database
+        .prepare(
+          `SELECT route_projection_json, lifecycle_state, runtime_route_status, disabled_at,
+                  retired_at, updated_at
+             FROM lookup_identifiers WHERE virtual_bucket = ? AND account_id = 'account-104'`
+        )
+        .get(BUCKET);
+    const retire = (database: DatabaseSync, at: number) =>
+      database
+        .prepare(
+          `UPDATE lookup_identifiers
+              SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
+                  disabled_at = ?, retired_at = ?, updated_at = ?
+            WHERE virtual_bucket = ? AND account_id = 'account-104'`
+        )
+        .run(at, at, at, BUCKET);
+
+    it('lists every copied identifier column in the merge, by name', () => {
+      expect(
+        new Set([...LOOKUP_IDENTIFIER_MERGED_COLUMNS, ...LOOKUP_IDENTIFIER_CONFLICT_COLUMNS])
+      ).toEqual(new Set(LOOKUP_IDENTIFIER_COPY_COLUMNS));
+      expect(LOOKUP_IDENTIFIER_COPY_COLUMNS).toContain('retired_at');
+    });
+
+    it('a newer active source row does not bring back a row retired on the target', async () => {
+      const first = await worker.copyNext(migrationView('backfilling'), '{}');
+      // The deletion's T1 wrote the target during the backfill (dual write), before the copy.
+      target
+        .prepare(
+          `INSERT INTO lookup_identifiers (
+             virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+             identifier_blind_digest, tenant_id, account_id, route_schema_version,
+             account_route_generation, required_binding_route_generation, residency_policy_id,
+             route_projection_json, tenant_lifecycle_state, runtime_route_status,
+             lifecycle_state, created_at, updated_at, disabled_at, retired_at
+           ) VALUES (?, 'account_id', 1, 1, ?, 'tenant-a', 'account-104', 1, 1, 1,
+                     'default', '{"retired":true}', 'active', 'disabled', 'disabled', 40, 50, 45, 50)`
+        )
+        .run(BUCKET, DIGEST_104);
+
+      await worker.copyNext(migrationView('backfilling'), first.cursor);
+
+      expect(row104(target)).toEqual({
+        route_projection_json: '{}',
+        lifecycle_state: 'disabled',
+        runtime_route_status: 'disabled',
+        disabled_at: 45,
+        retired_at: 50,
+        updated_at: 100,
+      });
+    });
+
+    it('a source retirement is merged even onto a newer target row', async () => {
+      const first = await worker.copyNext(migrationView('backfilling'), '{}');
+      target
+        .prepare(
+          `INSERT INTO lookup_identifiers (
+             virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+             identifier_blind_digest, tenant_id, account_id, route_schema_version,
+             account_route_generation, required_binding_route_generation, residency_policy_id,
+             route_projection_json, tenant_lifecycle_state, runtime_route_status,
+             lifecycle_state, created_at, updated_at
+           ) VALUES (?, 'account_id', 1, 1, ?, 'tenant-a', 'account-104', 1, 1, 1,
+                     'default', '{"newer":true}', 'active', 'active', 'active', 100, 200)`
+        )
+        .run(BUCKET, DIGEST_104);
+      retire(source, 150);
+
+      await worker.copyNext(migrationView('backfilling'), first.cursor);
+
+      expect(row104(target)).toEqual({
+        route_projection_json: '{}',
+        lifecycle_state: 'disabled',
+        runtime_route_status: 'disabled',
+        disabled_at: 150,
+        retired_at: 150,
+        updated_at: 150,
+      });
+    });
+
+    it('of two retirement times the earlier is merged, so diverged mirrors converge', async () => {
+      const first = await worker.copyNext(migrationView('backfilling'), '{}');
+      // A partial dual write: the target was retired by a later retry (200), the source first (150).
+      target
+        .prepare(
+          `INSERT INTO lookup_identifiers (
+             virtual_bucket, index_kind, normalization_version, hmac_key_generation,
+             identifier_blind_digest, tenant_id, account_id, route_schema_version,
+             account_route_generation, required_binding_route_generation, residency_policy_id,
+             route_projection_json, tenant_lifecycle_state, runtime_route_status,
+             lifecycle_state, created_at, updated_at, disabled_at, retired_at
+           ) VALUES (?, 'account_id', 1, 1, ?, 'tenant-a', 'account-104', 1, 1, 1,
+                     'default', '{}', 'active', 'disabled', 'disabled', 100, 200, 200, 200)`
+        )
+        .run(BUCKET, DIGEST_104);
+      retire(source, 150);
+
+      await worker.copyNext(migrationView('backfilling'), first.cursor);
+
+      expect(row104(target)).toEqual({
+        route_projection_json: '{}',
+        lifecycle_state: 'disabled',
+        runtime_route_status: 'disabled',
+        disabled_at: 150,
+        retired_at: 150,
+        updated_at: 150,
+      });
+    });
+
+    it('a retirement on the source after the copy fails the verification (recopy)', async () => {
+      await copyAll();
+      retire(source, 150);
+      await expect(verifyAll()).rejects.toThrow('lookup_bucket_migration_verification_mismatch');
+    });
+
+    it('a retired source row is copied as retired and verifies', async () => {
+      retire(source, 150);
+      await copyAll();
+      expect(row104(target)).toEqual(row104(source));
+      await expect(verifyAll()).resolves.toMatchObject({
+        sourceRowCount: 108,
+        targetRowCount: 108,
+      });
     });
   });
 });

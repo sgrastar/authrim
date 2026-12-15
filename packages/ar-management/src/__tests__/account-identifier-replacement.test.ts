@@ -145,6 +145,15 @@ const currentSession = () => ({
   authTime: Math.floor(Date.now() / 1000),
 });
 
+/** The PII batch that created the replacement challenge (anchor first, then the challenge). */
+function challengeWrite(): Array<{ sql: string; params: unknown[] }> | undefined {
+  return (
+    mocks.batch.mock.calls as unknown as Array<[Array<{ sql: string; params: unknown[] }>]>
+  ).find(([statements]) =>
+    statements.some(({ sql }) => sql.includes('INSERT INTO pii_identity_operations'))
+  )?.[0];
+}
+
 describe('account identifier replacement handlers', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -248,8 +257,11 @@ describe('account identifier replacement handlers', () => {
     );
 
     expect(response.status).toBe(202);
-    expect(mocks.execute.mock.calls[0]?.[0]).toContain('operation_mode');
-    expect(mocks.execute.mock.calls[0]?.[1]).toContain('addition');
+    // K1: the challenge is written in one batch after the account's PII anchor upsert.
+    const challengeBatch = challengeWrite();
+    expect(challengeBatch?.[0]?.sql).toContain('INSERT INTO account_pii_records');
+    expect(challengeBatch?.[1]?.sql).toContain('operation_mode');
+    expect(challengeBatch?.[1]?.params).toContain('addition');
   });
 
   it('publishes and persists a verified first email after OTP verification', async () => {
@@ -361,9 +373,10 @@ describe('account identifier replacement handlers', () => {
     );
 
     expect(response.status).toBe(503);
-    expect(mocks.execute).toHaveBeenCalledTimes(2);
-    expect(mocks.execute.mock.calls[1]?.[0]).toContain('SET state = ?');
-    expect(mocks.execute.mock.calls[1]?.[1]?.[0]).toBe('failed');
+    expect(challengeWrite()).toBeDefined();
+    expect(mocks.execute).toHaveBeenCalledTimes(1);
+    expect(mocks.execute.mock.calls[0]?.[0]).toContain('SET state = ?');
+    expect(mocks.execute.mock.calls[0]?.[1]?.[0]).toBe('failed');
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',
@@ -409,7 +422,8 @@ describe('account identifier replacement handlers', () => {
     );
 
     expect(response.status).toBe(503);
-    expect(mocks.execute.mock.calls[1]?.[1]?.[0]).toBe('failed');
+    expect(challengeWrite()).toBeDefined();
+    expect(mocks.execute.mock.calls[0]?.[1]?.[0]).toBe('failed');
     await expect(response.json()).resolves.toMatchObject({
       error: 'temporarily_unavailable',
       error_code: 'AR030007',

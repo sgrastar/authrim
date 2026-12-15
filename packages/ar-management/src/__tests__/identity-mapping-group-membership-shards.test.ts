@@ -3,7 +3,7 @@ import type { KVNamespace } from '@cloudflare/workers-types';
 import type { Env } from '@authrim/ar-lib-core';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { IdentityMappingControlPlaneRepository } from '../identity-mapping-control-plane';
-import { openCoreStore } from './helpers/core-schema-sqlite';
+import { openCoreStore, seedSubjectAccount } from './helpers/core-schema-sqlite';
 
 /**
  * Provisioning rules and lifecycle signals with memberships on the subject's account database:
@@ -36,6 +36,8 @@ async function fixture() {
     ['user-a', shardA],
     ['user-b', shardB],
   ]);
+  // K3: memberships are written only for a subject with a live Core row on its shard.
+  for (const [subjectId, shard] of shards) seedSubjectAccount(shard.db, 'tenant-a', subjectId);
   const puts: string[] = [];
   const failPut = { next: false };
   const cache = {

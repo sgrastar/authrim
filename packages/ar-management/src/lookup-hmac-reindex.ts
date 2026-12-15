@@ -22,6 +22,10 @@ import { LOOKUP_MAX_VIRTUAL_BUCKET } from '@authrim/ar-lib-core/services/lookup-
 import type { DirectoryJobProcessor } from './directory-scheduled';
 import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
+import {
+  NOT_RETIRED_FOR_ACCOUNT_SQL,
+  notRetiredForAccountParams,
+} from './account-directory-reservation';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 
@@ -549,6 +553,25 @@ async function verifySourceReservation(input: {
   return Number.isSafeInteger(createdAt) && createdAt >= 1 ? createdAt : null;
 }
 
+/**
+ * Whether the account's route of the identifier in the current generation is retired (its
+ * deletion retired it, spec §4 T). Such an index is finished for the reindex: it is never
+ * reserved or projected for the account again, and a deleted account's source row is on its way
+ * out (or already erased).
+ */
+async function currentIndexRetired(input: {
+  lookupForBucket: (virtualBucket: number) => Promise<D1Database>;
+  currentIndex: LookupBlindIndex;
+  tenantId: string;
+  accountId: string;
+}): Promise<boolean> {
+  const row = await primary(await input.lookupForBucket(input.currentIndex.virtualBucket))
+    .prepare(`SELECT CASE WHEN ${NOT_RETIRED_FOR_ACCOUNT_SQL} THEN 0 ELSE 1 END AS retired`)
+    .bind(...notRetiredForAccountParams(input.tenantId, input.accountId, input.currentIndex))
+    .first<{ retired: number | string }>();
+  return Number(row?.retired) === 1;
+}
+
 async function upsertCurrentIdentifier(input: {
   lookupForBucket: (virtualBucket: number) => Promise<D1Database>;
   operationId: string;
@@ -568,7 +591,8 @@ async function upsertCurrentIdentifier(input: {
            claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
            hmac_key_generation, identifier_blind_digest, claim_id, account_id,
            claim_state, operation_id, committed_at, created_at, updated_at
-         ) VALUES ('reservation', ?, ?, ?, ?, ?, ?, '', ?, 'committed', ?, ?, ?, ?)
+         ) SELECT 'reservation', ?, ?, ?, ?, ?, ?, '', ?, 'committed', ?, ?, ?, ?
+            WHERE ${NOT_RETIRED_FOR_ACCOUNT_SQL}
          ON CONFLICT (
            claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
            hmac_key_generation, identifier_blind_digest, claim_id
@@ -587,7 +611,8 @@ async function upsertCurrentIdentifier(input: {
         // Not the time of the reindex: a reservation that looks newer than a removal prepared
         // before it was created is taken for a later add, and that removal leaves it behind.
         Math.min(input.sourceReservationCreatedAt ?? input.now, input.now),
-        input.now
+        input.now,
+        ...notRetiredForAccountParams(input.tenantId, input.accountId, input.currentIndex)
       )
       .run();
     const reservation = await lookup
@@ -611,6 +636,13 @@ async function upsertCurrentIdentifier(input: {
     }
   }
   const projection = JSON.stringify(input.routeProjection);
+  // A retired route of this account (its deletion retired the index) is never revived: every
+  // write below reads that in its own statement (see currentIndexRetired for the check before).
+  const retiredParams = notRetiredForAccountParams(
+    input.tenantId,
+    input.accountId,
+    input.currentIndex
+  );
   const publicationCounter = await lookup
     .prepare(`SELECT 1 AS present FROM lookup_bucket_counters WHERE virtual_bucket = ?`)
     .bind(input.currentIndex.virtualBucket)
@@ -670,11 +702,12 @@ async function upsertCurrentIdentifier(input: {
                  WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
                    AND hmac_key_generation = ? AND identifier_blind_digest = ?
                    AND tenant_id = ? AND account_id = ?
-                   AND lifecycle_state <> 'active'
+                   AND lifecycle_state <> 'active' AND retired_at IS NULL
                    AND route_projection_json = ? AND account_route_generation = ?
               )
             )
-            AND ${holdsReservation}`
+            AND ${holdsReservation}
+            AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}`
       )
       .bind(
         input.now,
@@ -697,7 +730,8 @@ async function upsertCurrentIdentifier(input: {
         input.accountId,
         projection,
         input.routeProjection.accountRouteGeneration,
-        ...reservationParams
+        ...reservationParams,
+        ...retiredParams
       ),
     lookup
       .prepare(
@@ -708,13 +742,14 @@ async function upsertCurrentIdentifier(input: {
          route_projection_json, tenant_lifecycle_state, runtime_route_status,
          lifecycle_state, created_at, updated_at
        ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 'active', 'active', ?, ?
-        WHERE ${holdsReservation}
+        WHERE ${holdsReservation} AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}
        ON CONFLICT(
          virtual_bucket, index_kind, normalization_version, hmac_key_generation,
          identifier_blind_digest, tenant_id, account_id
        ) DO UPDATE SET lifecycle_state = 'active', disabled_at = NULL, updated_at = excluded.updated_at
        WHERE lookup_identifiers.route_projection_json = excluded.route_projection_json
-         AND lookup_identifiers.account_route_generation = excluded.account_route_generation`
+         AND lookup_identifiers.account_route_generation = excluded.account_route_generation
+         AND lookup_identifiers.retired_at IS NULL`
       )
       .bind(
         input.currentIndex.virtualBucket,
@@ -733,7 +768,8 @@ async function upsertCurrentIdentifier(input: {
         projection,
         input.now,
         input.now,
-        ...reservationParams
+        ...reservationParams,
+        ...retiredParams
       ),
   ]);
   if (input.currentIndex.indexKind !== 'account_id') {
@@ -1478,6 +1514,39 @@ export function createLookupHmacReindexProcessor(env: Env): DirectoryJobProcesso
     for (const row of rows) {
       if (processedRows >= input.rowLimit || input.nowMs() >= input.deadlineMs) break;
       const raw = rawIdentifier(source.sourceKind, row);
+      const [sourceIndex, currentIndex, ...accountIndexes] = await Promise.all([
+        createLookupBlindIndex(source.sourceKind, raw.value, keys.source),
+        createLookupBlindIndex(source.sourceKind, raw.value, keys.current),
+        createLookupBlindIndex('account_id', raw.accountId, keys.source),
+        createLookupBlindIndex('account_id', raw.accountId, keys.current),
+      ]);
+      // Decided before the route is resolved: a deleted account's route is retired, so its
+      // leftover source rows (a passkey a deletion keeps, say) have no route to resolve. The
+      // row's own current index, or the account's `account_id` index under either key, retired:
+      // done, nothing is reserved or projected. It counts as processed (the cursor moves past
+      // it) but not as a successful reindex.
+      let retired = false;
+      for (const index of [currentIndex, ...accountIndexes]) {
+        if (
+          await currentIndexRetired({
+            lookupForBucket,
+            currentIndex: index,
+            tenantId: raw.tenantId,
+            accountId: raw.accountId,
+          })
+        ) {
+          retired = true;
+          break;
+        }
+      }
+      if (retired) {
+        nextCursor = {
+          afterCreatedAt: sourceTimestamp(row, source.sourceKind),
+          afterId: sourceId(row),
+        };
+        processedRows += 1;
+        continue;
+      }
       const publication = await publicationForRow({
         env,
         source,
@@ -1488,10 +1557,6 @@ export function createLookupHmacReindexProcessor(env: Env): DirectoryJobProcesso
       if (publication.tenantId !== raw.tenantId || publication.accountId !== raw.accountId) {
         throw new Error('lookup_hmac_reindex_publication_mismatch');
       }
-      const [sourceIndex, currentIndex] = await Promise.all([
-        createLookupBlindIndex(source.sourceKind, raw.value, keys.source),
-        createLookupBlindIndex(source.sourceKind, raw.value, keys.current),
-      ]);
       let projected: 'projected' | 'reservation_not_committed' = 'reservation_not_committed';
       try {
         const sourceReservationCreatedAt = await verifySourceReservation({

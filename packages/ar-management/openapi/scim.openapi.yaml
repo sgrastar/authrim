@@ -285,11 +285,20 @@ paths:
       tags:
         - SCIM Users
       summary: Delete a SCIM user.
-      description: An active account legal hold rejects deletion with a SCIM 409 response.
+      description: >-
+        An active account legal hold rejects deletion with a SCIM 409 response. On a tenant with
+        routed account storage the deletion is ordered by the time the request was received: 204
+        when it finished, 202 with no body when it was accepted (the user no longer signs in) and
+        finishes in the background, and a SCIM 409 when it is refused (a later lifecycle request
+        was already recorded, an active legal hold, an account still being created, another kind
+        of deletion in progress, or an account that cannot be deleted in its current state). A
+        user whose earlier deletion stopped part way is finished by a repeated DELETE.
       parameters:
         - $ref: '#/components/parameters/Id'
         - $ref: '#/components/parameters/IfMatch'
       responses:
+        '202':
+          description: User deletion accepted; it finishes in the background.
         '204':
           description: User deleted.
         '404':
@@ -403,7 +412,9 @@ paths:
       description: >-
         Executes supported SCIM operations and returns each operation's status in the bulk response.
         A user DELETE operation returns an operation-level 409 error while the account has an active
-        legal hold. A user POST operation returns an operation-level 503 while account capacity or a
+        legal hold, and maps the deletion like DELETE /scim/v2/Users/{id}: '204' when it finished,
+        '202' when it was accepted and finishes in the background, '409' when it is refused. A user
+        POST operation returns an operation-level 503 while account capacity or a
         newly deployed runtime database binding is temporarily unavailable.
       requestBody:
         $ref: '#/components/requestBodies/ScimBulkRequest'

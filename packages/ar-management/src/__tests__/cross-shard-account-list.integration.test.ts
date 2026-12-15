@@ -15,6 +15,11 @@ import {
   type AccountDirectoryPublication,
   type Env,
 } from '@authrim/ar-lib-core';
+import {
+  accountDeletionAcceptOperationId,
+  accountDeletionAcceptRowId,
+  accountDeletionId,
+} from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const resolveTenantAssignedDatabaseSourcesFromRegistry = vi.hoisted(() =>
@@ -78,6 +83,13 @@ class PreparedStatement {
       })
     );
   }
+}
+
+/** A typed view of the SQLite database, for the direct writes of the tests. */
+function sqlite(database: DatabaseSync) {
+  return database as unknown as {
+    prepare(sql: string): { run(...values: SqlValue[]): unknown };
+  };
 }
 
 function d1(database: DatabaseSync): D1Database {
@@ -336,6 +348,168 @@ describe('CrossShardAccountListService', () => {
       TDB_PII_A: d1(shardA),
     } as unknown as Env;
   }
+
+  /** An exact search over the shards (the account_id fan-out needs no Lookup route). */
+  function fanoutSearch(): CrossShardAccountExactSearchService {
+    const workerEnv = env();
+    workerEnv.AUTHRIM_ENVIRONMENT_NAME = 'test';
+    workerEnv.TENANT_RUNTIME_REGISTRY = { get: async () => null } as unknown as KVNamespace;
+    workerEnv.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS = JSON.stringify({ keys: [] });
+    return new CrossShardAccountExactSearchService(workerEnv);
+  }
+
+  it('resolves a deletion target whose creation never succeeded, in any lifecycle (account_delete)', async () => {
+    // An unfinished sign-up's account: its creation row still prepared, its route unpublished.
+    await insertAccount(shardA, 'account-7', 7, { publicationState: 'pending' });
+    const search = fanoutSearch();
+    const find = (purpose: 'account_lifecycle' | 'account_delete') =>
+      search.find({ tenantId: 'tenant-a', identifier: 'user-account-7', purpose });
+    // Only a succeeded creation resolves for the other purposes.
+    await expect(find('account_lifecycle')).resolves.toEqual([]);
+    await expect(find('account_delete')).resolves.toEqual([
+      expect.objectContaining({
+        id: 'account-7',
+        legacyUserId: 'user-account-7',
+        lifecycleState: 'active',
+        coreBindingRef: 'TDB_USERS_A',
+        piiBindingRef: 'TDB_PII_A',
+      }),
+    ]);
+    // Accepted: the creation blocked, the account deleting. Still the same route.
+    sqlite(shardA)
+      .prepare(`UPDATE core_event_outbox SET status = 'blocked' WHERE id = 'outbox:account-7'`)
+      .run();
+    sqlite(shardA)
+      .prepare(
+        `UPDATE identity_accounts SET lifecycle_state = 'deleting',
+            directory_publication_state = 'disabled' WHERE id = 'account-7'`
+      )
+      .run();
+    await expect(find('account_delete')).resolves.toEqual([
+      expect.objectContaining({ id: 'account-7', lifecycleState: 'deleting' }),
+    ]);
+  });
+
+  describe('the accept-row fallback for a restored deletion (account_delete)', () => {
+    const userId = 'user-restored';
+    const accountId = `account:${userId}`;
+
+    async function acceptPayload(overrides: Record<string, unknown> = {}) {
+      const deletionId = await accountDeletionId('tenant-a', accountId);
+      const digest = 'b'.repeat(64);
+      return {
+        rowId: accountDeletionAcceptRowId(deletionId),
+        payload: {
+          operationId: accountDeletionAcceptOperationId(deletionId),
+          tenantId: 'tenant-a',
+          accountId,
+          idempotencyKey: `account-delete:${'d'.repeat(64)}`,
+          scope: 'account',
+          routeProjection: {
+            schemaVersion: 1,
+            accountRouteGeneration: 1,
+            residencyPolicyId: 'default-policy',
+            targets: [
+              {
+                dataRole: 'tenant_core/users',
+                residencyPartition: 'default',
+                shardId: 'users-a',
+                bindingRef: 'TDB_USERS_A',
+                requiredBindingRouteGeneration: 3,
+              },
+              {
+                dataRole: 'tenant_pii',
+                residencyPartition: 'default',
+                shardId: 'pii-a',
+                bindingRef: 'TDB_PII_A',
+                requiredBindingRouteGeneration: 5,
+              },
+            ],
+          },
+          indexes: [
+            {
+              indexKind: 'account_id',
+              normalizationVersion: 1,
+              hmacKeyGeneration: 1,
+              digest,
+              virtualBucket: await lookupVirtualBucket('account_id', digest),
+            },
+          ],
+          ...overrides,
+        },
+      };
+    }
+
+    /** A restored deletion: the account without its creation row, its accept row rebuilt. */
+    async function seedRestored(
+      database: DatabaseSync,
+      options: { lifecycleState?: string; payload?: Record<string, unknown>; rowId?: string } = {}
+    ) {
+      const accept = await acceptPayload(options.payload);
+      sqlite(database)
+        .prepare(
+          `INSERT INTO identity_accounts (
+               id, user_id, tenant_id, account_type, lifecycle_state, display_label, created_at,
+               directory_publication_state, account_route_generation, metadata_json
+             ) VALUES (?, ?, 'tenant-a', 'user', ?, NULL, 9, 'disabled', 1, '{}')`
+        )
+        .run(accountId, userId, options.lifecycleState ?? 'deleted');
+      sqlite(database)
+        .prepare(
+          `INSERT INTO core_event_outbox (
+               id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+               route_generation, payload_json, status, created_at, updated_at
+             ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', 'account_deleted',
+                       'account', ?, 1, ?, 'prepared', 9, 9)`
+        )
+        .run(options.rowId ?? accept.rowId, accountId, JSON.stringify(accept.payload));
+    }
+
+    const find = (search: CrossShardAccountExactSearchService) =>
+      search.find({ tenantId: 'tenant-a', identifier: userId, purpose: 'account_delete' });
+
+    it('resolves the account from its verified accept row', async () => {
+      await seedRestored(shardA);
+      await expect(find(fanoutSearch())).resolves.toEqual([
+        expect.objectContaining({
+          id: accountId,
+          legacyUserId: userId,
+          lifecycleState: 'deleted',
+          coreBindingRef: 'TDB_USERS_A',
+          piiBindingRef: 'TDB_PII_A',
+        }),
+      ]);
+      // Only for a deletion: the other purposes do not see it.
+      await expect(
+        fanoutSearch().find({ tenantId: 'tenant-a', identifier: userId, purpose: 'admin_view' })
+      ).resolves.toEqual([]);
+    });
+
+    it("never matches a live account, or a row that is not this deletion's accept row", async () => {
+      await seedRestored(shardA, { lifecycleState: 'active' });
+      await expect(find(fanoutSearch())).resolves.toEqual([]);
+      sqlite(shardA).prepare(`DELETE FROM identity_accounts WHERE id = ?`).run(accountId);
+      sqlite(shardA).prepare(`DELETE FROM core_event_outbox WHERE subject_id = ?`).run(accountId);
+      // Another deletion's removal row (not `X:accept`).
+      await seedRestored(shardA, { rowId: 'account-routing-removal:other-operation' });
+      await expect(find(fanoutSearch())).resolves.toEqual([]);
+    });
+
+    it("refuses an accept row whose payload is not this deletion's account removal", async () => {
+      await seedRestored(shardA, { payload: { operationId: 'account-delete:other:accept' } });
+      await expect(find(fanoutSearch())).rejects.toThrow('cross_shard_account_route_invalid');
+      sqlite(shardA).prepare(`DELETE FROM core_event_outbox WHERE subject_id = ?`).run(accountId);
+      sqlite(shardA).prepare(`DELETE FROM identity_accounts WHERE id = ?`).run(accountId);
+      await seedRestored(shardA, { payload: { scope: 'identifier' } });
+      await expect(find(fanoutSearch())).rejects.toThrow('cross_shard_account_route_invalid');
+    });
+
+    it('fails closed when two shards hold the restored deletion', async () => {
+      await seedRestored(shardA);
+      await seedRestored(shardB);
+      await expect(find(fanoutSearch())).rejects.toThrow('cross_shard_account_search_ambiguous');
+    });
+  });
 
   it('performs a stable k-way merge and resumes each shard without duplicates', async () => {
     const service = new CrossShardAccountListService(env(), () => 100);
@@ -908,7 +1082,7 @@ describe('CrossShardAccountListService', () => {
       exactSearch.find({
         tenantId: 'tenant-a',
         identifier: 'user-account-5',
-        purpose: 'account_delete_retry',
+        purpose: 'account_delete',
       })
     ).resolves.toHaveLength(1);
 
@@ -945,7 +1119,7 @@ describe('CrossShardAccountListService', () => {
       exactSearch.find({
         tenantId: 'tenant-a',
         identifier: 'user@example.com',
-        purpose: 'account_delete_retry',
+        purpose: 'account_delete',
       })
     ).resolves.toEqual([
       expect.objectContaining({
@@ -970,17 +1144,19 @@ describe('CrossShardAccountListService', () => {
       exactSearch.find({
         tenantId: 'tenant-a',
         identifier: 'user@example.com',
-        purpose: 'account_delete_retry',
+        purpose: 'account_delete',
       })
     ).resolves.toHaveLength(1);
 
+    // A deletion needs no PII owner row (spec S6 PR 2a §7: the runner anchors the erasure itself):
+    // with none left on the account's PII shard, the account still resolves.
     shardA.prepare(`UPDATE pii_erasure_tombstones SET tenant_id = 'tenant-b'`).run();
     await expect(
       exactSearch.find({
         tenantId: 'tenant-a',
         identifier: 'user@example.com',
-        purpose: 'account_delete_retry',
+        purpose: 'account_delete',
       })
-    ).rejects.toThrow();
+    ).resolves.toEqual([expect.objectContaining({ id: 'account-5', lifecycleState: 'deleting' })]);
   });
 });

@@ -95,6 +95,11 @@ const PHASE8_PARTITIONED_REGISTRATIONS: readonly InstalledSqliteDatasetRegistrat
   partitionedRegistration('admin', 'admin_coordination_state', 'admin', 'admin', [
     'operational_notification',
   ]),
+  // The identifier write ban of deleted accounts: exported with the users so a restore cannot
+  // reopen identifier imports for an account the source had already deleted.
+  partitionedRegistration('admin', 'admin_coordination_state', 'users', 'users', [
+    'account_identifier_write',
+  ]),
   partitionedRegistration('admin', 'admin_event_outbox', 'admin', 'admin', [
     'agent.token_revocation',
   ]),

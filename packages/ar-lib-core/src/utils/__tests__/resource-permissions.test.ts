@@ -336,23 +336,31 @@ describe('Resource Permissions Utilities', () => {
     });
 
     it('should fetch from database and cache result', async () => {
-      mockKV.get.mockResolvedValue(null);
-      const dbs = createMockDatabases({
-        resource_permissions: [permissionRow('perm_1', 'documents', 'doc_123', '["read"]')],
-      });
+      // The TTL is what is left of the validity at the write: the clock is held still, so a slow
+      // run that crosses a second boundary does not shorten it.
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.500Z'));
+      try {
+        mockKV.get.mockResolvedValue(null);
+        const dbs = createMockDatabases({
+          resource_permissions: [permissionRow('perm_1', 'documents', 'doc_123', '["read"]')],
+        });
 
-      await evaluateIdLevelPermissions(dbs, 'user_123', 'default', {
-        cache: mockKV as unknown as KVNamespace,
-      });
+        await evaluateIdLevelPermissions(dbs, 'user_123', 'default', {
+          cache: mockKV as unknown as KVNamespace,
+        });
 
-      // The write is fire-and-forget: it lands after the validity boundary has been read.
-      await vi.waitFor(() =>
-        expect(mockKV.put).toHaveBeenCalledWith(
-          'policy:idperms:v6:default:user_123',
-          expect.stringContaining('"claims":["documents:doc_123:read"]'),
-          { expirationTtl: 300 }
-        )
-      );
+        // The write is fire-and-forget: it lands after the validity boundary has been read.
+        await vi.waitFor(() =>
+          expect(mockKV.put).toHaveBeenCalledWith(
+            'policy:idperms:v6:default:user_123',
+            expect.stringContaining('"claims":["documents:doc_123:read"]'),
+            { expirationTtl: 300 }
+          )
+        );
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

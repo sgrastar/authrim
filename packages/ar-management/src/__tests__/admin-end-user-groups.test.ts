@@ -38,6 +38,16 @@ vi.mock('@authrim/ar-lib-core', async () => {
           cause: 'account_inactive',
         });
       mocked.current = mocked.stores.accounts[mocked.routeOf(userId)];
+      // A user the fixture knows (CanonicalRuntimeUserStore below) has its Core row on its
+      // account database, which the K3 writers require.
+      if (userId.startsWith('user-'))
+        await mocked.current.execute(
+          `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+             registration_state, directory_publication_state, created_at, updated_at)
+           VALUES (?, 'tenant-a', ?, 'user', 'active', 'registered', 'active', 1, 1)
+           ON CONFLICT (id) DO NOTHING`,
+          [`account:${userId}`, userId]
+        );
     },
     CanonicalRuntimeUserStore: class {
       async findById(userId: string) {
@@ -423,6 +433,30 @@ describe('group members', () => {
     expect(accountDb.prepare('SELECT lifecycle_state FROM group_memberships').all()).toEqual([
       { lifecycle_state: 'active' },
     ]);
+  });
+
+  it('answers 404 user_not_found for a member being deleted, and writes nothing (K3)', async () => {
+    const groupId = await createGroupVia('team');
+    accountDb
+      .prepare(
+        `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+           registration_state, directory_publication_state, created_at, updated_at)
+         VALUES ('account:user-9', 'tenant-a', 'user-9', 'user', 'deleting', 'registered', 'active', 1, 1)`
+      )
+      .run();
+    const added = await call('POST', `/api/admin/groups/${groupId}/members`, {
+      subject_id: 'user-9',
+    });
+    expect(added.status).toBe(404);
+    expect(added.body).toMatchObject({ error: 'user_not_found' });
+    expect(accountDb.prepare('SELECT count(*) n FROM group_memberships').get()).toEqual({ n: 0 });
+    expect(
+      accountDb
+        .prepare(
+          "SELECT count(*) n FROM dynamic_group_evaluations WHERE eval_kind = 'user_evaluation'"
+        )
+        .get()
+    ).toEqual({ n: 0 });
   });
 
   it('adds and removes a manual membership in the account database and invalidates the subject', async () => {

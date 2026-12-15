@@ -6,6 +6,21 @@
  */
 
 import type { IStorageAdapter } from '../interfaces';
+import type { ExecuteResult, PreparedStatement } from '../../db/adapter';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  SubjectRemovedError,
+} from '../../services/account-lifecycle/live-subject-guard';
+
+/** A storage adapter that can run one atomic batch on the account's Core database. */
+type CoreBatchAdapter = IStorageAdapter & {
+  batchCore(statements: PreparedStatement[]): Promise<ExecuteResult[]>;
+};
+
+function hasCoreBatch(adapter: IStorageAdapter): adapter is CoreBatchAdapter {
+  return typeof (adapter as Partial<CoreBatchAdapter>).batchCore === 'function';
+}
 import type {
   RoleAssignment,
   RoleAssignmentRow,
@@ -59,25 +74,43 @@ export class RoleAssignmentStore implements IRoleAssignmentStore {
       updated_at: now,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO role_assignments (
+    // K3: only for a live subject. The subject's Core row is locked first (S0) in the same
+    // batch, so an accepted deletion either committed before (the S0 and the gated insert find
+    // no live row) or waits until this batch has committed (and its removal deletes the row).
+    // A storage adapter without an atomic batch cannot take that lock: refused (fail closed).
+    if (!hasCoreBatch(this.adapter)) throw new Error('role_assignment_store_batch_unavailable');
+    const adapter = this.adapter;
+    const [inserted] = await batchForLiveSubjects(
+      { batch: (statements) => adapter.batchCore(statements) },
+      newAssignment.tenant_id,
+      [newAssignment.subject_id],
+      [
+        {
+          sql: `INSERT INTO role_assignments (
         id, tenant_id, subject_id, role_id, scope_type, scope_target,
         expires_at, assigned_by, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        newAssignment.id,
-        newAssignment.tenant_id,
-        newAssignment.subject_id,
-        newAssignment.role_id,
-        newAssignment.scope_type,
-        newAssignment.scope_target,
-        newAssignment.expires_at ?? null,
-        newAssignment.assigned_by ?? null,
-        newAssignment.metadata_json ?? null,
-        newAssignment.created_at,
-        newAssignment.updated_at,
-      ]
+      ) SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+      WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+          params: [
+            newAssignment.id,
+            newAssignment.tenant_id,
+            newAssignment.subject_id,
+            newAssignment.role_id,
+            newAssignment.scope_type,
+            newAssignment.scope_target,
+            newAssignment.expires_at ?? null,
+            newAssignment.assigned_by ?? null,
+            newAssignment.metadata_json ?? null,
+            newAssignment.created_at,
+            newAssignment.updated_at,
+            newAssignment.tenant_id,
+            newAssignment.subject_id,
+          ],
+        },
+      ],
+      { requireLive: true }
     );
+    if (inserted?.rowsAffected !== 1) throw new SubjectRemovedError();
 
     return newAssignment;
   }

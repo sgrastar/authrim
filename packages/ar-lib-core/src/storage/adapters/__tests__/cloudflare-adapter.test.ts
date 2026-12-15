@@ -14,6 +14,7 @@ import {
   createStorageAdapter,
 } from '../cloudflare-adapter';
 import type { Env } from '../../../types/env';
+import { SubjectRemovedError } from '../../../services/account-lifecycle/live-subject-guard';
 import * as sessionHelper from '../../../utils/session-helper';
 
 // Assert against the mock function itself without treating a binding method as detached.
@@ -899,12 +900,36 @@ describe('PasskeyStore', () => {
       counter: 0,
     };
 
+    // D1 reports one changed row for the K3 lock (S0) and one for the gated insert.
+    mockMethod(env.DB, 'prepare').mockReturnValue({
+      bind: vi.fn().mockReturnThis(),
+      run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 1 } }),
+    });
     const passkey = await passkeyStore.create(newPasskey);
     expect(passkey.id).toBeDefined();
     expect(passkey.credential_id).toBe('cred_new');
-    expect(mockMethod(env.DB, 'prepare')).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO passkeys')
+    const prepared = mockMethod(env.DB, 'prepare').mock.calls.map(([sql]) => String(sql));
+    expect(prepared[0]).toContain('UPDATE identity_accounts SET updated_at = updated_at');
+    expect(prepared[1]).toMatch(
+      /INSERT INTO passkeys[\s\S]*SELECT[\s\S]*WHERE EXISTS \(SELECT 1 FROM identity_accounts/
     );
+    expect(mockMethod(env.DB, 'batch')).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses a passkey for a subject that is absent, deleting or deleted (K3)', async () => {
+    // The S0 lock and the gated insert both change no row.
+    mockMethod(env.DB, 'prepare').mockReturnValue({
+      bind: vi.fn().mockReturnThis(),
+      run: vi.fn().mockResolvedValue({ success: true, meta: { changes: 0 } }),
+    });
+    await expect(
+      passkeyStore.create({
+        user_id: 'user_gone',
+        credential_id: 'cred_gone',
+        public_key: 'pubkey',
+        counter: 0,
+      })
+    ).rejects.toBeInstanceOf(SubjectRemovedError);
   });
 
   it('should update passkey counter', async () => {

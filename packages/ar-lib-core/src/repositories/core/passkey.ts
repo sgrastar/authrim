@@ -29,6 +29,11 @@
 
 import { generateId, getCurrentTimestamp } from '../base';
 import type { DatabaseAdapter } from '../../db/adapter';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  SubjectRemovedError,
+} from '../../services/account-lifecycle/live-subject-guard';
 
 /**
  * WebAuthn transport types
@@ -198,24 +203,36 @@ export class PasskeyRepository {
     // Serialize transports array to JSON
     const transportsJson = input.transports ? JSON.stringify(input.transports) : null;
 
-    const sql = `
-      INSERT INTO passkeys (id, tenant_id, user_id, credential_id, rp_id, public_key, counter, transports, device_name, aaguid, created_at, last_used_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-    `;
-
-    await this.adapter.execute(sql, [
-      id,
+    // K3: only for a live subject. The S0 lock first, then the insert gated on the subject's row
+    // (an absent, deleting or deleted subject gets nothing and `SubjectRemovedError`).
+    const [inserted] = await batchForLiveSubjects(
+      this.adapter,
       this.tenantId,
-      input.user_id,
-      input.credential_id,
-      input.rp_id ?? null,
-      input.public_key,
-      validCounter,
-      transportsJson,
-      input.device_name ?? null,
-      input.aaguid ?? null,
-      now,
-    ]);
+      [input.user_id],
+      [
+        {
+          sql: `INSERT INTO passkeys (id, tenant_id, user_id, credential_id, rp_id, public_key, counter, transports, device_name, aaguid, created_at, last_used_at)
+          SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), ?, ?, ?, CAST(? AS BIGINT), NULL
+          WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+          params: [
+            id,
+            this.tenantId,
+            input.user_id,
+            input.credential_id,
+            input.rp_id ?? null,
+            input.public_key,
+            validCounter,
+            transportsJson,
+            input.device_name ?? null,
+            input.aaguid ?? null,
+            now,
+            this.tenantId,
+            input.user_id,
+          ],
+        },
+      ]
+    );
+    if ((inserted?.rowsAffected ?? 0) !== 1) throw new SubjectRemovedError();
 
     return {
       id,

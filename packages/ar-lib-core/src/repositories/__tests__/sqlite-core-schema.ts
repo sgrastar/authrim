@@ -82,3 +82,21 @@ export function sqliteAdapter(
   } as unknown as DatabaseAdapter;
   return { db, adapter };
 }
+
+/**
+ * A subject's Core row, as account creation writes it. K3 writers (passkeys, role assignments,
+ * group memberships, dynamic-group revisions) write only for a subject whose row exists and is
+ * not deleting or deleted.
+ */
+export function seedSubjectAccount(
+  db: DatabaseSync,
+  tenantId: string,
+  userId: string,
+  lifecycleState: 'active' | 'suspended' | 'locked' | 'deleting' | 'deleted' = 'active'
+): void {
+  db.prepare(
+    `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state,
+      registration_state, directory_publication_state, created_at, updated_at)
+     VALUES (?, ?, ?, 'user', ?, 'registered', 'active', 1, 1)`
+  ).run(`acc:${tenantId}:${userId}`, tenantId, userId, lifecycleState);
+}
