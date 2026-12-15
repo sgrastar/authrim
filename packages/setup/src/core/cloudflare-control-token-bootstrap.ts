@@ -5,6 +5,7 @@ import {
   createWorkerVersionWithSecrets,
   getLatestWorkerDeployment,
   getWorkerVersionDetail,
+  isCloudflareApiDeadlineError,
   listDeployableWorkerVersions,
   listWorkerSecrets,
   type WorkerApiCallOptions,
@@ -80,7 +81,13 @@ async function runWithinDeadline<T>(input: {
   try {
     return await Promise.race([input.operation(controller.signal), timeout]);
   } catch (error) {
-    if (timedOut || remainingDeadlineMs(input.deadline) <= 0) {
+    // The request's own timer is set from the same deadline and can fire a moment before this
+    // one (timers and Date.now() round differently): that is the deadline too, not a failure.
+    if (
+      timedOut ||
+      remainingDeadlineMs(input.deadline) <= 0 ||
+      isCloudflareApiDeadlineError(error)
+    ) {
       throw new OperationDeadlineExceededError(input.timeoutCode);
     }
     throw error;
