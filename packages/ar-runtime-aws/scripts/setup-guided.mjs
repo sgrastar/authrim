@@ -26,8 +26,9 @@
  *   issue-admin   --name <n> --email <e> [--display-name <d>] [--ttl-seconds <s>]
  *   admin-status  --name <n>                                   enrolled? pending token?
  *   close-admin   --name <n>                                   close-admin-setup
- *   finalize      --name <n> [--writes administration|settings|none]   phase two
- *   status        --name <n>                                   where the environment is
+ *   finalize      --name <n> [--writes clients|directory|administration|settings|none]   phase two
+ *   status        --name <n>                                   where the environment is (and
+ *                                                              `adminEmail` once a link is issued)
  *
  * Commands that act as the operator also take `--mfa-serial <arn> --mfa-code <123456>` when the
  * bootstrap principal is an IAM user (the operator role's trust requires MFA); the code is used
@@ -103,6 +104,7 @@ import {
 } from './setup-guided-maintenance.mjs';
 import {
   assertPhaseTwoPlan,
+  DEFAULT_FINALIZE_WRITES,
   FINALIZE_WRITES,
   phaseTwoConfig,
   phaseTwoState,
@@ -569,8 +571,14 @@ const commands = {
         },
         ...(dependencies.now ? { now: dependencies.now } : {}),
       });
-      // Public values only: never the token.
-      record.issueAdmin = { adminUserId: issued.adminUserId, expiresAt: issued.expiresAt };
+      // Public values only: never the token. The address is kept so that a front end can show
+      // the one the job function accepts from now on (another one is refused as
+      // aws_admin_setup_pending_admin_conflict).
+      record.issueAdmin = {
+        adminUserId: issued.adminUserId,
+        email: issued.email,
+        expiresAt: issued.expiresAt,
+      };
       await writeGuidedFile(paths.guided, record);
       const origin = normalizeSetupAdminApi(config).origin;
       return {
@@ -611,11 +619,16 @@ const commands = {
   },
 
   async finalize({ options, root, home, dependencies }) {
-    const writes = options.writes ?? 'administration';
-    if (!FINALIZE_WRITES.includes(writes)) fail('arguments_invalid');
+    if (options.writes !== undefined && !FINALIZE_WRITES.includes(options.writes))
+      fail('arguments_invalid');
     const { paths, config, record } = await loadEnvironment(home, options.name);
     return withGuidedLock(paths, async () => {
       if (!record.closed) fail('finalize_requires_close');
+      // Without --writes a finalize that already chose (a saved phase-two plan) keeps its choice,
+      // whatever the default has become since; only a first finalize takes the default.
+      const saved = await readGuidedFile(paths.plan2);
+      const writes = options.writes ?? (saved ? phaseTwoWrites(saved) : DEFAULT_FINALIZE_WRITES);
+      if (!FINALIZE_WRITES.includes(writes)) fail('arguments_invalid');
       const session = operatorSession(config, options, dependencies);
       // Before phase two starts the job must agree: enrolled, no token pending (close-admin-setup
       // revoked them). Once state-2 exists the job's environment is phase two's while the update
@@ -716,6 +729,9 @@ const commands = {
           ? { stage: consoleState.currentStage }
           : {}),
       ...(plan2 ? { writes: phaseTwoWrites(plan2) } : {}),
+      ...(typeof record.issueAdmin?.email === 'string'
+        ? { adminEmail: record.issueAdmin.email }
+        : {}),
       ...(remote ? { remote } : {}),
     };
   },

@@ -18,6 +18,7 @@ import {
   getAwsGuidedMarkup,
 } from '../web/aws-guided-ui.js';
 import { getHtmlTemplate } from '../web/ui.js';
+import { GUIDED_RUN_STAGES, GUIDED_WEB_BLOCKED_GROUPS } from '../core/aws-guided-steps.js';
 
 const LOCALES = { de, en, es, fr, id, ja, ko, pt, ru, 'zh-CN': zhCN, 'zh-TW': zhTW };
 const DR_KEYS = [
@@ -491,5 +492,295 @@ describe('web wizard AWS path retry after a reload', () => {
         harness.context
       )
     ).toBe('continue');
+  });
+});
+
+describe('web wizard AWS path: build stages, log, summary and the first administrator', () => {
+  const run = (extra: Record<string, unknown> = {}) => ({
+    state: 'running',
+    job: 'infrastructure',
+    jobId: 1,
+    name: 'prod',
+    phase: 'run',
+    configured: true,
+    stages: [],
+    log: [],
+    logTotal: 0,
+    records: [],
+    hostRecords: [],
+    cancelRequests: 0,
+    ...extra,
+  });
+  const states = (harness: ReturnType<typeof scriptHarness>, snapshot: unknown) =>
+    vm.runInContext(`awsStageStates(${JSON.stringify(snapshot)})`, harness.context) as string[];
+
+  it('shows every run stage from the start, with a state each', () => {
+    const harness = scriptHarness();
+    const all = GUIDED_RUN_STAGES.length;
+    expect(states(harness, run({ phase: 'domain' }))).toEqual(Array(all).fill('todo'));
+    const at = GUIDED_RUN_STAGES.indexOf('database');
+    const running = states(
+      harness,
+      run({
+        stages: [
+          { stage: 'bootstrap', status: 'running' },
+          { stage: 'database', status: 'running' },
+        ],
+      })
+    );
+    expect(running.slice(0, at)).toEqual(Array(at).fill('done'));
+    expect(running[at]).toBe('running');
+    expect(running.slice(at + 1)).toEqual(Array(all - at - 1).fill('todo'));
+    expect(states(harness, run({ stages: [{ stage: 'database', status: 'waiting' }] }))[at]).toBe(
+      'waiting'
+    );
+    // A resumed run: the stages before where the saved run stood are done before any event.
+    const resumed = states(harness, run({ runStart: 'database' }));
+    expect(resumed.slice(0, at)).toEqual(Array(at).fill('done'));
+    expect(resumed[at]).toBe('running');
+    // Failed and stopped show on the stage they happened at.
+    expect(
+      states(
+        harness,
+        run({ state: 'blocked', stages: [{ stage: 'database', status: 'running' }] })
+      )[at]
+    ).toBe('failed');
+    expect(
+      states(
+        harness,
+        run({ state: 'cancelled', stages: [{ stage: 'database', status: 'running' }] })
+      )[at]
+    ).toBe('stopped');
+    // After the run, and in the administrator's job, every stage is done.
+    expect(states(harness, run({ phase: 'signing-keys' }))).toEqual(Array(all).fill('done'));
+    expect(states(harness, run({ state: 'done', phase: 'awaiting-admin' }))).toEqual(
+      Array(all).fill('done')
+    );
+  });
+
+  it('renders the stage names once and announces only the stage that changed', () => {
+    const harness = scriptHarness();
+    vm.runInContext(
+      `awsRenderStages(${JSON.stringify(run({ stages: [{ stage: 'bootstrap', status: 'running' }] }))})`,
+      harness.context
+    );
+    const list = harness.get('aws-run-stages');
+    expect(list.children).toHaveLength(GUIDED_RUN_STAGES.length);
+    const row = (stage: string) => list.children[GUIDED_RUN_STAGES.indexOf(stage)];
+    expect(row('foundation')?.text).toContain(en['awsWeb.stage.foundation']);
+    expect(row('bootstrap')?.text).toContain(en['awsWeb.stageState.running']);
+    expect(row('bootstrap')?.className).toBe('aws-stage running');
+    expect(row('domain')?.text).toContain(en['awsWeb.stageState.done']);
+    expect(row('foundation')?.text).toContain(en['awsWeb.stageState.todo']);
+    // First render: nothing announced.
+    expect(harness.get('aws-run-stage-live').textContent).toBe('');
+    const first = list.children[0];
+    vm.runInContext(
+      `awsRenderStages(${JSON.stringify(
+        run({
+          stages: [
+            { stage: 'bootstrap', status: 'running' },
+            { stage: 'foundation', status: 'running' },
+          ],
+        })
+      )})`,
+      harness.context
+    );
+    // The same rows (not rebuilt); the live region names one stage.
+    expect(list.children[0]).toBe(first);
+    expect(harness.get('aws-run-stage-live').textContent).toBe(
+      `${en['awsWeb.stage.foundation']}: ${en['awsWeb.stageState.running']}`
+    );
+  });
+
+  it('appends only the new log lines of a job and starts over for a new job', () => {
+    const harness = scriptHarness();
+    const render = (snapshot: unknown) =>
+      vm.runInContext(`awsRenderLog(${JSON.stringify(snapshot)})`, harness.context);
+    const output = harness.get('aws-run-log-output');
+    render(run({ log: ['a', 'b'], logTotal: 2 }));
+    expect(output.textContent).toBe('a\nb');
+    render(run({ log: ['b', 'c', 'd'], logTotal: 4 }));
+    expect(output.textContent).toBe('a\nb\nc\nd');
+    render(run({ log: ['b', 'c', 'd'], logTotal: 4 }));
+    expect(output.textContent).toBe('a\nb\nc\nd');
+    render(run({ jobId: 2, log: ['x'], logTotal: 1 }));
+    expect(output.textContent).toBe('x');
+  });
+
+  it('renders the summary as a table of label and value, the note below it', () => {
+    const harness = scriptHarness();
+    const summary = {
+      rows: [
+        { label: 'awsWeb.summary.account', value: '123456789012', code: true },
+        {
+          label: 'awsWeb.summary.dns',
+          valueKey: 'awsWeb.summary.dns.automatic',
+          valueParams: { zone: 'example.com' },
+        },
+        { label: 'awsWeb.summary.caDigest', value: 'f'.repeat(64), code: true },
+        { label: 'awsWeb.summary.writes', valueKey: 'awsGuided.final.writes.clients' },
+        { label: 'awsGuided.summary.account', value: 'not a row' },
+        { label: 'awsWeb.summary.name', valueKey: 'web.other.key', value: 'prod' },
+      ],
+      note: 'awsGuided.summary.identities',
+    };
+    vm.runInContext(`awsRenderSummary(${JSON.stringify(summary)})`, harness.context);
+    const container = harness.get('aws-review-summary');
+    const [table, note] = container.children;
+    const rows = table?.children[0]?.children ?? [];
+    // The row with a label that is not a summary label is left out.
+    expect(rows).toHaveLength(5);
+    // The write set's own text is shown (a value key the renderer does not know shows nothing).
+    expect(rows[3]?.children[1]?.textContent).toBe(en['awsGuided.final.writes.clients']);
+    const [head, cell] = rows[0]?.children ?? [];
+    expect(head?.attributes.get('scope')).toBe('row');
+    expect(head?.textContent).toBe(en['awsWeb.summary.account']);
+    expect(cell?.children[0]?.className).toBe('inline');
+    expect(cell?.children[0]?.textContent).toBe('123456789012');
+    expect(rows[1]?.children[1]?.textContent).toBe(
+      'Created automatically in the Route 53 zone example.com'
+    );
+    // An unknown value key falls back to the plain value, never another text.
+    expect(rows[4]?.children[1]?.textContent).toBe('prod');
+    expect(note?.textContent).toBe(en['awsGuided.summary.identities']);
+  });
+
+  const admin = (state: string, phase: string, extra: Record<string, unknown> = {}) =>
+    run({ job: 'admin', state, phase, ...extra });
+
+  it('fixes the address a link was issued for, and says why', () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 9;
+    harness.context.sections = { awsComplete: harness.get('section-aws-complete') };
+    vm.runInContext(
+      `awsRender(${JSON.stringify(admin('done', 'link-ended', { adminEmail: 'first@example.com' }))})`,
+      harness.context
+    );
+    const input = harness.get('aws-admin-email') as unknown as { value: string; readOnly: boolean };
+    expect(input.value).toBe('first@example.com');
+    expect(input.readOnly).toBe(true);
+    expect(harness.get('aws-admin-email-fixed').classList.contains('hidden')).toBe(false);
+    vm.runInContext(`awsRender(${JSON.stringify(admin('done', 'link-ended'))})`, harness.context);
+    expect(input.readOnly).toBe(false);
+    expect(harness.get('aws-admin-email-fixed').classList.contains('hidden')).toBe(true);
+  });
+
+  it('says the setup is finishing while the link is closed and access enabled', () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 9;
+    harness.context.sections = { awsComplete: harness.get('section-aws-complete') };
+    for (const phase of ['close-admin', 'finalize']) {
+      vm.runInContext(`awsRender(${JSON.stringify(admin('running', phase))})`, harness.context);
+      expect(harness.get('aws-admin-finishing').classList.contains('hidden'), phase).toBe(false);
+      expect(harness.get('aws-final').classList.contains('hidden')).toBe(true);
+      expect(harness.get('aws-admin-link').classList.contains('hidden')).toBe(true);
+    }
+    vm.runInContext(
+      `awsRender(${JSON.stringify(admin('done', 'complete', { consoleUrl: 'https://console.example.com' }))})`,
+      harness.context
+    );
+    expect(harness.get('aws-admin-finishing').classList.contains('hidden')).toBe(true);
+    expect(harness.get('aws-final').classList.contains('hidden')).toBe(false);
+    expect(en['awsWeb.admin.finishing']).toMatch(/Do not close this window/u);
+    expect(ja['awsWeb.admin.finishing']).toMatch(/閉じないでください/u);
+  });
+
+  it('never stops a build that is ending to issue the link; only the wait for an old link', () => {
+    const harness = scriptHarness();
+    const needs = (snapshot: unknown) =>
+      vm.runInContext(`awsAdminNeedsStop(${JSON.stringify(snapshot)})`, harness.context);
+    expect(needs(run({ phase: 'signing-keys' }))).toBe(false);
+    expect(needs(admin('running', 'enrolment'))).toBe(true);
+    expect(needs(admin('done', 'link-ended'))).toBe(false);
+  });
+
+  it('waits for DNS before showing a link, and can issue anyway', async () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 9;
+    harness.context.sections = { awsComplete: harness.get('section-aws-complete') };
+    harness.get('aws-admin-email').value = 'admin@example.com';
+    const bodies: unknown[] = [];
+    let resolves = false;
+    harness.api.mockImplementation(async (path: string, options: { body: unknown }) => {
+      const sub = path.replace('/aws/', '');
+      if (sub === 'snapshot') return admin('done', 'awaiting-admin', { job: 'infrastructure' });
+      if (sub === 'issue-admin') {
+        bodies.push(options.body);
+        const body = options.body as { skipDnsCheck?: boolean };
+        return resolves || body.skipDnsCheck
+          ? { setupUrl: 'https://console.example.com/setup/complete?token=T', expiresAt: 1 }
+          : { status: 'dns-pending', host: 'console.example.com' };
+      }
+      throw new Error(sub);
+    });
+    vm.runInContext("awsGuided.name = 'prod';", harness.context);
+    await vm.runInContext('awsIssueLink(false)', harness.context);
+    expect(harness.get('aws-admin-dns').classList.contains('hidden')).toBe(false);
+    expect(harness.get('aws-admin-dns-text').textContent).toContain('console.example.com');
+    expect(harness.get('aws-admin-link-url').textContent).toBe('');
+    expect(vm.runInContext('awsGuided.dnsTimer !== null', harness.context)).toBe(true);
+    // "Issue the link anyway" sends the one boolean that skips the check.
+    await vm.runInContext('awsIssueLink(true)', harness.context);
+    expect(bodies.at(-1)).toEqual({ name: 'prod', email: 'admin@example.com', skipDnsCheck: true });
+    expect(harness.get('aws-admin-dns').classList.contains('hidden')).toBe(true);
+    expect(harness.get('aws-admin-link-url').textContent).toContain('/setup/complete');
+    expect(vm.runInContext('awsGuided.dnsTimer', harness.context)).toBeNull();
+    vm.runInContext('stopAwsGuidedPolling()', harness.context);
+  });
+
+  it('shows the link and starts the wait again when the server could not start it', async () => {
+    const harness = scriptHarness();
+    harness.context.currentStep = 9;
+    harness.context.sections = { awsComplete: harness.get('section-aws-complete') };
+    harness.get('aws-admin-email').value = 'admin@example.com';
+    const calls: string[] = [];
+    harness.api.mockImplementation(async (path: string) => {
+      const sub = path.replace('/aws/', '');
+      calls.push(sub);
+      if (sub === 'snapshot') return admin('done', 'awaiting-admin', { job: 'infrastructure' });
+      if (sub === 'issue-admin')
+        return {
+          setupUrl: 'https://console.example.com/setup/complete?token=T',
+          expiresAt: 1,
+          waitStarted: false,
+          waitCode: 'aws_web_operation_running',
+        };
+      if (sub === 'wait-admin') return admin('running', 'enrolment');
+      throw new Error(sub);
+    });
+    vm.runInContext("awsGuided.name = 'prod';", harness.context);
+    await vm.runInContext('awsIssueLink(false)', harness.context);
+    await vi.waitFor(() => expect(calls).toContain('wait-admin'));
+    expect(harness.get('aws-admin-link').classList.contains('hidden')).toBe(false);
+    expect(harness.get('aws-admin-link-url').textContent).toContain('/setup/complete');
+    vm.runInContext('stopAwsGuidedPolling()', harness.context);
+  });
+
+  it('has every stage, state, summary and message text in every locale', () => {
+    const keys = [
+      ...GUIDED_RUN_STAGES.map((stage) => `awsWeb.stage.${stage}`),
+      ...['todo', 'running', 'waiting', 'done', 'failed', 'stopped'].map(
+        (state) => `awsWeb.stageState.${state}`
+      ),
+      ...Object.keys(GUIDED_WEB_BLOCKED_GROUPS)
+        .map((group) => `awsWeb.blocked.${group}`)
+        .filter((key) => key in en),
+      'awsWeb.run.heading',
+      'awsWeb.log.title',
+      'awsWeb.admin.dnsPending',
+      'awsWeb.admin.issueAnyway',
+      'awsWeb.admin.emailFixed',
+    ];
+    for (const [locale, messages] of Object.entries(LOCALES))
+      for (const key of keys) expect(messages, `${locale} ${key}`).toHaveProperty([key]);
+    for (const group of Object.keys(GUIDED_WEB_BLOCKED_GROUPS))
+      expect(`awsWeb.blocked.${group}` in ja || `awsGuided.blocked.${group}` in ja, group).toBe(
+        true
+      );
+    // The build heading fits one line; the time it takes is in the step's description.
+    expect(ja['awsWeb.run.heading']).toBe('リソースを作成中');
+    expect(ja['awsWeb.step.8.aside']).toContain('40分');
+    expect(ja['awsWeb.blocked.adminPendingConflict']).toContain('別のメールアドレス');
   });
 });

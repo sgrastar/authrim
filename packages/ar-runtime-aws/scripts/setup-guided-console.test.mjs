@@ -12,6 +12,7 @@ import { createAwsSetupCli } from './setup-aws-cli.mjs';
 import { readSetupJson } from './setup-execution-state.mjs';
 import { CONSOLE_RESOURCE_TYPES, consoleStaticBucketName } from './setup-console-config.mjs';
 import { guidedRunStages, runGuidedCommand } from './setup-guided.mjs';
+import { ensureZoneRecords, zoneChangeInSync } from './setup-guided-domain.mjs';
 import {
   ACCOUNT,
   CONSOLE,
@@ -501,6 +502,105 @@ test('an interrupted console change set resumes; a conflicting record is refused
   assert.equal((await command(['run', '--name', NAME])).status, 'complete');
 });
 
+test('the alias change is waited for until Route 53 reports it in sync, never sent twice', async (t) => {
+  const { fake, command, refused, answersPath, read, calls } = await environment(t);
+  await command(['configure', '--answers', answersPath]);
+  const aliasChanges = () =>
+    calls('route53/change-resource-record-sets').filter((call) =>
+      call.input.ChangeBatch.Changes.some((c) => c.ResourceRecordSet.Name === `${HOST}.`)
+    );
+  // Still PENDING when the run runs out of time: it stops in console-dns, the id kept.
+  fake.world.changePending = Number.MAX_SAFE_INTEGER;
+  await refused(['run', '--name', NAME], 'aws_setup_guided_run_timeout');
+  const waiting = await read('console-state.json');
+  assert.equal(waiting.currentStage, 'console-dns');
+  assert.equal(waiting.stages['console-dns'].aliasChange.id, '/change/C1');
+  assert.equal(waiting.stages['console-ready'], undefined);
+  assert.equal(aliasChanges().length, 1);
+  assert.ok(calls('route53/get-change').length > 1);
+  // Interrupted while asking: the same change is asked about again, nothing is re-sent.
+  fake.world.changePending = 2;
+  fake.world.failOnce = (call) => call.action === 'get-change';
+  await refused(['run', '--name', NAME], 'aws_setup_access_denied');
+  assert.equal((await read('console-state.json')).currentStage, 'console-dns');
+  const asked = calls('route53/get-change').length;
+  assert.equal((await command(['run', '--name', NAME])).status, 'complete');
+  // Two PENDING answers, then INSYNC; the console was only checked after that.
+  assert.equal(calls('route53/get-change').length, asked + 3);
+  assert.ok(calls('route53/get-change').every((call) => call.input.Id === '/change/C1'));
+  assert.ok(calls('route53/get-change').every((call) => call.profile === 'bootstrap'));
+  assert.equal(aliasChanges().length, 1);
+  const done = await read('console-state.json');
+  assert.deepEqual(
+    done.stages['console-dns'].records.map(({ type, state }) => [type, state]),
+    [
+      ['A', 'created'],
+      ['AAAA', 'created'],
+    ]
+  );
+  assert.equal(done.stages['console-ready'].status, 'complete');
+});
+
+test('zoneChangeInSync and ensureZoneRecords against an injected AWS CLI', async () => {
+  const answers = [];
+  const aws = async (service, action, input) => {
+    answers.push([service, action, input]);
+    return answers.next.shift();
+  };
+  answers.next = [
+    { ChangeInfo: { Id: '/change/C9', Status: 'PENDING' } },
+    { ChangeInfo: { Id: '/change/C9', Status: 'INSYNC' } },
+    { ChangeInfo: { Id: '/change/OTHER', Status: 'INSYNC' } },
+    { ChangeInfo: { Id: '/change/C9', Status: 'FAILED' } },
+    {},
+  ];
+  assert.equal(await zoneChangeInSync(aws, '/change/C9'), false);
+  assert.equal(await zoneChangeInSync(aws, '/change/C9'), true);
+  for (let i = 0; i < 3; i += 1)
+    await assert.rejects(zoneChangeInSync(aws, '/change/C9'), {
+      code: 'aws_setup_guided_domain_response_invalid',
+    });
+  assert.deepEqual(answers[0], ['route53', 'get-change', { Id: '/change/C9' }]);
+
+  // The id of a sent change is handed over with the record states; none when nothing is sent.
+  const domain = { hostedZoneId: ZONE_ID };
+  const wanted = [{ purpose: 'console-host', name: HOST, type: 'A', alias: DISTRIBUTION }];
+  const seen = [];
+  answers.next = [
+    { ResourceRecordSets: [] },
+    { ChangeInfo: { Id: '/change/C7', Status: 'PENDING' } },
+  ];
+  const created = await ensureZoneRecords(aws, domain, wanted, 'c', async (id, states) =>
+    seen.push([id, states.map((r) => r.state)])
+  );
+  assert.deepEqual(seen, [['/change/C7', ['created']]]);
+  assert.deepEqual(
+    created.map((r) => r.state),
+    ['created']
+  );
+  answers.next = [
+    {
+      ResourceRecordSets: [
+        {
+          Name: `${HOST}.`,
+          Type: 'A',
+          AliasTarget: {
+            HostedZoneId: 'Z2FDTNDATAQYW2',
+            DNSName: `${DISTRIBUTION}.`,
+            EvaluateTargetHealth: false,
+          },
+        },
+      ],
+    },
+  ];
+  const present = await ensureZoneRecords(aws, domain, wanted, 'c', async () => seen.push('x'));
+  assert.deepEqual(
+    present.map((r) => r.state),
+    ['present']
+  );
+  assert.equal(seen.length, 1);
+});
+
 test('a validation name already holding another value is refused before any write', async (t) => {
   const { fake, command, refused, answersPath, calls } = await environment(t);
   await command(['configure', '--answers', answersPath]);
@@ -548,6 +648,17 @@ test('the transport: Route 53 and ACM only inside the scope, CREATE only', async
     },
   });
   await aws('route53', 'change-resource-record-sets', alias());
+  // Whether a change is in sync: its id only, read-only.
+  await aws('route53', 'get-change', { Id: '/change/C2682N5HXP0BZ4' });
+  for (const bad of [
+    { Id: 'C2682N5HXP0BZ4' },
+    { Id: '/change/../hostedzone/Z1' },
+    { Id: '/change/C1', HostedZoneId: ZONE_ID },
+    {},
+  ])
+    await assert.rejects(aws('route53', 'get-change', bad), {
+      code: 'aws_setup_operation_invalid',
+    });
   for (const bad of [
     alias({ Action: 'UPSERT' }),
     alias({ Action: 'DELETE' }),

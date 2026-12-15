@@ -4,6 +4,8 @@ import { mkdtemp, rm, stat, symlink, mkdir, chmod } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import { adminDatabaseStackParameters } from './setup-admin-database.mjs';
 import { EXECUTION_STAGES } from './setup-execution-plan.mjs';
 import { guidedConfiguration, normalizeGuidedAnswers } from './setup-guided-environment.mjs';
 import {
@@ -15,6 +17,8 @@ import {
 } from './setup-guided-layout.mjs';
 import {
   assertPhaseTwoPlan,
+  DEFAULT_FINALIZE_WRITES,
+  FINALIZE_WRITES,
   phaseTwoConfig,
   phaseTwoState,
   phaseTwoWrites,
@@ -62,6 +66,8 @@ const config = guidedConfiguration(
 
 test('phase two changes only the admin database profile and the Admin API', () => {
   for (const [writes, profile, adminApi] of [
+    ['clients', 'clients', { enabled: true, setupEnrolment: 'closed', writes: 'clients' }],
+    ['directory', 'directory', { enabled: true, setupEnrolment: 'closed', writes: 'directory' }],
     [
       'administration',
       'administration',
@@ -85,6 +91,28 @@ test('phase two changes only the admin database profile and the Admin API', () =
   assert.throws(() => phaseTwoConfig(phaseTwoConfig(config, 'settings'), 'settings'), {
     code: 'aws_setup_guided_finalize_requires_open_phase_one',
   });
+});
+
+test('finalize offers every write set and defaults to clients', () => {
+  assert.deepEqual(FINALIZE_WRITES, ['clients', 'directory', 'administration', 'settings', 'none']);
+  assert.equal(DEFAULT_FINALIZE_WRITES, 'clients');
+});
+
+test('phase two with clients deploys m4_clients with the clients grant profile', () => {
+  const next = phaseTwoConfig(config, 'clients');
+  const adminApi = normalizeSetupAdminApi(next);
+  assert.equal(adminApi.profile, 'm4_clients');
+  assert.equal(adminApi.mode, 'read_write');
+  assert.equal(adminApi.origin, 'https://console.example.test');
+  assert.deepEqual(adminDatabaseStackParameters(next), {
+    AdminDatabase: 'enabled',
+    AdminDatabaseProfile: 'clients',
+  });
+  // The Lookup database and both writer roles exist only beside the admin audit store and the
+  // Control database (the bootstrap generates them on the first initialise); phase two keeps both.
+  assert.deepEqual(next.adminAudit, {});
+  assert.deepEqual(next.controlDatabase, config.controlDatabase);
+  assert.equal(normalizeSetupAdminApi(phaseTwoConfig(config, 'directory')).profile, 'm3_directory');
 });
 
 test('plan-2 may differ from plan one in its config only', () => {

@@ -50,6 +50,8 @@ export interface GuidedBuildResult {
 export interface GuidedBuildControl {
   force?: AbortSignal;
   stopGraceMs?: number;
+  /** Each complete output line as it arrives (stdout and stderr), for a caller that shows it. */
+  onOutput?: (line: string) => void;
 }
 
 export interface GuidedAnswersFile {
@@ -131,8 +133,14 @@ function controlledBuild(
 ): Promise<GuidedBuildResult> {
   return new Promise<GuidedBuildResult>((resolveBuild) => {
     let output = '';
-    const keep = (chunk: Buffer) => {
-      output = (output + chunk.toString('utf8')).slice(-OUTPUT_TAIL);
+    const pending = { stdout: '', stderr: '' };
+    const lines = (from: 'stdout' | 'stderr') => (chunk: Buffer) => {
+      const text = chunk.toString('utf8');
+      output = (output + text).slice(-OUTPUT_TAIL);
+      if (!control.onOutput) return;
+      const parts = (pending[from] + text).split(/\r?\n|\r/u);
+      pending[from] = (parts.pop() ?? '').slice(-OUTPUT_TAIL);
+      for (const line of parts) if (line.trim()) control.onOutput(line);
     };
     const child = spawn(step.command, step.args, {
       cwd: root,
@@ -141,8 +149,8 @@ function controlledBuild(
       detached: true,
     });
     const pid = child.pid;
-    child.stdout?.on('data', keep);
-    child.stderr?.on('data', keep);
+    child.stdout?.on('data', lines('stdout'));
+    child.stderr?.on('data', lines('stderr'));
     let stopped = false;
     let killTimer: NodeJS.Timeout | undefined;
     const kill = () => {
@@ -167,6 +175,8 @@ function controlledBuild(
       if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener('abort', stop);
       control.force?.removeEventListener('abort', kill);
+      for (const rest of [pending.stdout, pending.stderr])
+        if (rest.trim()) control.onOutput?.(rest);
       // A stopped build's helpers (its process group) go with it before the call returns.
       if (stopped && pid !== undefined) {
         signalGroup(pid, 'SIGKILL');

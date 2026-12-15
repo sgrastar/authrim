@@ -211,7 +211,8 @@ describe('createAwsKeyRuntimePorts', () => {
       time.advance(30_000);
       await expect(read()).rejects.toBeInstanceOf(KeyStateRegressionError);
     }
-  });
+    // 201 sealed rows and some 800 reads: well past the default 5 s on a busy CI runner.
+  }, 30_000);
 
   it('opens again an envelope whose bytes changed under the same revision and digest', async () => {
     const dataKeys = memoryDataKeys();

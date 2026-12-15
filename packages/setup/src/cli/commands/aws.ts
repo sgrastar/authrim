@@ -169,8 +169,8 @@ export function registerAwsCommands(program: Command): void {
     .addOption(
       new Option(
         '--writes <scope>',
-        'What Admin API writes are enabled at the end (default: administration)'
-      ).choices(['administration', 'settings', 'none'])
+        'What Admin API writes are enabled at the end (default: clients)'
+      ).choices(['clients', 'directory', 'administration', 'settings', 'none'])
     )
     .option('--source <path>', 'Authrim source repository (defaults to current directory)')
     .option(

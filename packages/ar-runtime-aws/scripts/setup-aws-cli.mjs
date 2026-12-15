@@ -30,10 +30,12 @@ const OPERATIONS = new Set([
   'lambda/get-function-configuration',
   'lambda/invoke',
   // The guided path's console host (bootstrap identity, transport `scope` required): the public
-  // hosted zone lookup, its records, CREATE-only record changes, and DNS-validated certificates.
+  // hosted zone lookup, its records, CREATE-only record changes (and whether one is in sync), and
+  // DNS-validated certificates.
   'route53/list-hosted-zones-by-name',
   'route53/list-resource-record-sets',
   'route53/change-resource-record-sets',
+  'route53/get-change',
   'acm/request-certificate',
   'acm/describe-certificate',
   // Only to find a certificate an interrupted request created after ACM's one-hour idempotency
@@ -88,6 +90,8 @@ export const NO_CONFIG_FILE = '/dev/null';
 const REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 const HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const HOSTED_ZONE_ID = /^Z[A-Z0-9]{1,32}$/u;
+/** A Route 53 change id as change-resource-record-sets returns it (`/change/C...`). */
+const ROUTE53_CHANGE_ID = /^\/change\/[A-Z0-9]{1,32}$/u;
 /** CloudFront's fixed hosted zone id for alias records (the same in every partition Region). */
 export const CLOUDFRONT_HOSTED_ZONE_ID = 'Z2FDTNDATAQYW2';
 const exactKeys = (value, required, optional = []) =>
@@ -152,6 +156,9 @@ function validDomainInput(operation, input, region, scope) {
       input.CertificateStatuses[0] === 'PENDING_VALIDATION' &&
       input.CertificateStatuses[1] === 'ISSUED'
     );
+  // Read-only: whether a record change this tool made is in sync (the id names no zone).
+  if (operation === 'route53/get-change')
+    return exactKeys(input, ['Id']) && ROUTE53_CHANGE_ID.test(input.Id ?? '');
   // Record reads and writes: the scope's hosted zone only.
   if (!HOSTED_ZONE_ID.test(scope.hostedZoneId ?? '') || input.HostedZoneId !== scope.hostedZoneId)
     return false;

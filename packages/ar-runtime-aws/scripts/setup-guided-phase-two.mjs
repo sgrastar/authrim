@@ -10,11 +10,13 @@
  *   (AdminDatabase, ControlDatabase) and the admin audit store are already on in phase one.
  * - `initialize` is re-run with the SAME InitializationId: the runtime secret version, the
  *   databases' schema markers and the role markers all carry it, so it re-applies grants only;
- *   `effectiveAdminRuntimeProfile` grants the configured `settings`/`administration` (only
- *   `setup` falls back to read_only once closed).
- * - The manifest's adminApi becomes closed (m0, m1_settings or m2_admin) and the workload is
- *   updated with the new manifest pin (environment and the manifest read policy; no replacement).
- *   Every change set is still refused if CloudFormation reports a replacement or removal.
+ *   `effectiveAdminRuntimeProfile` grants the configured `settings`/`administration`/`directory`/
+ *   `clients` (only `setup` falls back to read_only once closed), and the Core and Lookup writer
+ *   roles (created in phase one beside the admin audit store) get their writes at those profiles.
+ * - The manifest's adminApi becomes closed (m0, m1_settings, m2_admin, m3_directory or
+ *   m4_clients) and the workload is updated with the new manifest pin (environment and the
+ *   manifest read policy; no replacement). Every change set is still refused if CloudFormation
+ *   reports a replacement or removal.
  *
  * How: plan-2 must equal plan one except its config (same source, build, templates and CA),
  * so phase one's prepared and uploaded packages are reused unchanged. state-2 is a successor of
@@ -32,7 +34,9 @@ import { SIGNING_KEY_RECORD } from './setup-signing-key-store.mjs';
 const fail = (code) => {
   throw new AwsSetupError(`aws_setup_guided_${code}`);
 };
-export const FINALIZE_WRITES = ['administration', 'settings', 'none'];
+export const FINALIZE_WRITES = ['clients', 'directory', 'administration', 'settings', 'none'];
+/** What `finalize` enables when `--writes` is not given. */
+export const DEFAULT_FINALIZE_WRITES = 'clients';
 /** The phase-two stages; everything else is carried over from phase one. */
 export const PHASE_TWO_STAGES = ['database', 'initialize', 'manifest', 'workload', 'complete'];
 const same = (left, right) => canonicalSetupJson(left) === canonicalSetupJson(right);
