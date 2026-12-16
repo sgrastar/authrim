@@ -22,9 +22,17 @@ describe('reserveCredentialStatusSlot', () => {
       format?: string;
       bits?: number;
       entries?: Record<number, number>;
+      haip?: boolean;
     } = {}
   ) {
-    const { capacity = 8, used = 0, format = 'ietf_tsl_v1', bits = 2, entries = {} } = options;
+    const {
+      capacity = 8,
+      used = 0,
+      format = 'ietf_tsl_v1',
+      bits = 2,
+      entries = {},
+      haip = false,
+    } = options;
     const listFormat = format === 'ietf_tsl_v1' ? 'ietf_tsl_v1' : 'w3c_bitstring_v1';
     const bytes = new Uint8Array((capacity * bits) / 8);
     for (const [index, value] of Object.entries(entries)) {
@@ -34,9 +42,10 @@ describe('reserveCredentialStatusSlot', () => {
     db.sqlite
       .prepare(
         `INSERT INTO status_lists (internal_id, public_id, tenant_id, purpose, encoded_list,
-           capacity, used_count, format, bits) VALUES (?, ?, ?, 'revocation', ?, ?, ?, ?, ?)`
+           capacity, used_count, format, bits, haip_signing_required)
+           VALUES (?, ?, ?, 'revocation', ?, ?, ?, ?, ?, ?)`
       )
-      .run(`${id}-internal`, id, TENANT, encoded, capacity, used, format, bits);
+      .run(`${id}-internal`, id, TENANT, encoded, capacity, used, format, bits, haip ? 1 : 0);
   }
 
   const usedCount = (id: string) =>
@@ -45,6 +54,12 @@ describe('reserveCredentialStatusSlot', () => {
         used_count: number;
       }
     ).used_count;
+  const listFlag = (id: string) =>
+    (
+      db.sqlite
+        .prepare('SELECT haip_signing_required AS f FROM status_lists WHERE public_id = ?')
+        .get(id) as { f: number }
+    ).f;
   const listState = (id: string) =>
     db.sqlite.prepare('SELECT state, sealed_at FROM status_lists WHERE public_id = ?').get(id) as {
       state: string;
@@ -267,8 +282,8 @@ describe('reserveCredentialStatusSlot', () => {
       reevaluateAt: 1_900_000_000,
     };
 
-    it('stores the issuance record with the pending credential and marks the list HAIP', async () => {
-      await insertList('list-a');
+    it('stores the issuance record with the pending credential on a HAIP list', async () => {
+      await insertList('list-a', { haip: true });
       const slot = await reserveCredentialStatusSlot(db.adapter, {
         ...base,
         issuance: record,
@@ -306,17 +321,51 @@ describe('reserveCredentialStatusSlot', () => {
       ).toEqual({ haip_signing_required: 1 });
     });
 
-    it('never clears the HAIP mark when a non-HAIP credential lands on the list', async () => {
-      await insertList('list-b');
-      db.sqlite.exec(
-        `UPDATE status_lists SET haip_signing_required = 1 WHERE public_id = 'list-b'`
-      );
-      await reserveCredentialStatusSlot(db.adapter, base);
-      expect(
-        db.sqlite
-          .prepare('SELECT haip_signing_required, used_count FROM status_lists WHERE public_id = ?')
-          .get('list-b')
-      ).toEqual({ haip_signing_required: 1, used_count: 1 });
+    it('never puts a non-HAIP credential on a HAIP list: it gets a new unmarked list', async () => {
+      await insertList('list-b', { haip: true });
+      const slot = await reserveCredentialStatusSlot(db.adapter, base);
+      expect(slot.listId).not.toBe('list-b');
+      expect(listFlag(slot.listId)).toBe(0);
+      expect(listFlag('list-b')).toBe(1);
+      expect(usedCount('list-b')).toBe(0);
+    });
+
+    it('never puts a HAIP credential on an unmarked list with room: a new marked list is created', async () => {
+      await insertList('list-plain');
+      const slot = await reserveCredentialStatusSlot(db.adapter, {
+        ...base,
+        haipSigning: true,
+      });
+      expect(slot.listId).not.toBe('list-plain');
+      expect(listFlag(slot.listId)).toBe(1);
+      expect(listFlag('list-plain')).toBe(0);
+      expect(usedCount('list-plain')).toBe(0);
+      // The marked list is then reused by the next HAIP reservation.
+      const next = await reserveCredentialStatusSlot(db.adapter, { ...base, haipSigning: true });
+      expect(next.listId).toBe(slot.listId);
+    });
+
+    it('reuses a list of the matching kind, whichever is newer', async () => {
+      await insertList('list-old-haip', { haip: true });
+      await insertList('list-plain');
+      const haip = await reserveCredentialStatusSlot(db.adapter, { ...base, haipSigning: true });
+      const plain = await reserveCredentialStatusSlot(db.adapter, base);
+      expect(haip.listId).toBe('list-old-haip');
+      expect(plain.listId).toBe('list-plain');
+    });
+
+    it('seals only lists of its own kind when a list is full', async () => {
+      await insertList('plain-full', { capacity: 8, used: 4 });
+      await insertList('haip-full', { capacity: 8, used: 4, haip: true });
+      const plain = await reserveCredentialStatusSlot(db.adapter, base);
+      expect(listState('plain-full').state).toBe('sealed');
+      expect(listState('haip-full').state).toBe('active');
+      expect(listFlag(plain.listId)).toBe(0);
+
+      const haip = await reserveCredentialStatusSlot(db.adapter, { ...base, haipSigning: true });
+      expect(listState('haip-full').state).toBe('sealed');
+      expect(listFlag(haip.listId)).toBe(1);
+      expect(listState(plain.listId).state).toBe('active');
     });
 
     it('leaves a legacy reservation without a record and an unmarked list', async () => {
@@ -336,14 +385,11 @@ describe('reserveCredentialStatusSlot', () => {
       ).toEqual({ haip_signing_required: 0 });
     });
 
-    it('marks the list HAIP from the issuance mode even without haipSigning', async () => {
-      await insertList('list-e');
-      await reserveCredentialStatusSlot(db.adapter, { ...base, issuance: record });
-      expect(
-        db.sqlite
-          .prepare('SELECT haip_signing_required FROM status_lists WHERE public_id = ?')
-          .get('list-e')
-      ).toEqual({ haip_signing_required: 1 });
+    it('uses a HAIP list from the issuance mode even without haipSigning', async () => {
+      await insertList('list-e', { haip: true });
+      await insertList('list-e-plain');
+      const slot = await reserveCredentialStatusSlot(db.adapter, { ...base, issuance: record });
+      expect(slot.listId).toBe('list-e');
     });
 
     it('returns a CHECK violation at once instead of retrying it as a slot collision', async () => {

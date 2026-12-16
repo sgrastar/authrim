@@ -59,6 +59,7 @@ import {
   EXPIRED_IDEMPOTENCY_KEYS_CONDITION,
   IDEMPOTENCY_RESERVATION_RETENTION_SECONDS,
   ensureDatabaseAdapter,
+  resolveTenantMetadataContext,
   type DatabaseAdapter,
   createErrorResponse,
   createTenantPlacementWriteFenceResponse,
@@ -941,6 +942,11 @@ import {
   processStatementConsentReferenceAuditJobs,
 } from './statement-consent-reference-audit';
 import { schedulerErrorMeta } from './scheduler-error-meta';
+import {
+  processScheduledEndUserCredentialRevocation,
+  pruneScheduledEndUserCredentialRevocationEvents,
+} from './end-user-credential-revocation-outbox';
+import { noRetryDatabaseAdapter } from './account-store-resolver';
 import { processStatementConsentProjectionJobs } from './statement-consent-projection-jobs';
 import { processTenantDisasterRecoveryLookupReprojection } from './tenant-disaster-recovery-lookup';
 import { processTenantDisasterRecoveryDeletionReassert } from './tenant-disaster-recovery-reassert';
@@ -4288,6 +4294,20 @@ app.onError((err, c) => {
   return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
 });
 
+/** A tenant once, however many tenant_core shards its target lists. */
+function endUserRevocationTenantIds(targets: Array<{ tenantId: string }>): string[] {
+  return [...new Set(targets.map((target) => target.tenantId))];
+}
+
+/** The revocation data (setting, credentials, status lists, outbox) is in the tenant metadata DB. */
+async function resolveEndUserRevocationMetadataAdapter(
+  env: Env,
+  tenantId: string
+): Promise<DatabaseAdapter> {
+  const context = await resolveTenantMetadataContext(env, tenantId);
+  return noRetryDatabaseAdapter(context.coreDb, 'end-user-credential-revocation');
+}
+
 async function listMaintenanceTenantIds(
   env: Env,
   log: ReturnType<typeof createLogger>,
@@ -4654,6 +4674,24 @@ async function handleCoveredScheduled(
       });
     }
     try {
+      const page = await listMaintenanceTenantIds(
+        env,
+        log,
+        'jobs:end-user-credential-revocation:tenant-cursor'
+      );
+      await processScheduledEndUserCredentialRevocation(
+        env,
+        endUserRevocationTenantIds(page.targets),
+        (tenantId) => resolveEndUserRevocationMetadataAdapter(env, tenantId),
+        log.module('END-USER-CREDENTIAL-REVOCATION')
+      );
+      await env.AUTHRIM_CONFIG!.put(page.cursorKey, page.nextCursor);
+    } catch (error) {
+      log.warn('End-user credential revocation deferred', {
+        ...schedulerErrorMeta(error),
+      });
+    }
+    try {
       const page = await listMaintenanceTenantIds(env, log, 'jobs:service-groups:tenant-cursor');
       await processScheduledServiceGroups(env, page.targets, log.module('SERVICE-GROUPS'));
       await env.AUTHRIM_CONFIG!.put(page.cursorKey, page.nextCursor);
@@ -4801,6 +4839,13 @@ async function handleCoveredScheduled(
       env,
       maintenanceTargets,
       log.module('SAML-CERTIFICATE-NOTICES')
+    );
+
+    // Completed end-user credential revocation events past their 30 days (tenant metadata DB).
+    await pruneScheduledEndUserCredentialRevocationEvents(
+      endUserRevocationTenantIds(maintenanceTargets),
+      (tenantId) => resolveEndUserRevocationMetadataAdapter(env, tenantId),
+      log.module('END-USER-CREDENTIAL-REVOCATION')
     );
 
     log.info('Scheduled maintenance cleanup completed', {

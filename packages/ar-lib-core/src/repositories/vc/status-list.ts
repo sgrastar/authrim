@@ -66,8 +66,8 @@ export class D1StatusListRepository implements IStatusListRepository {
       INSERT INTO status_lists (
         internal_id, public_id, tenant_id, purpose, encoded_list, current_index,
         capacity, used_count, state, sealed_at, created_at, updated_at,
-        format, bits, version, last_operation_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        format, bits, version, last_operation_id, haip_signing_required
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `;
 
     await this.adapter.execute(sql, [
@@ -87,6 +87,7 @@ export class D1StatusListRepository implements IStatusListRepository {
       record.bits,
       record.version,
       record.last_operation_id,
+      record.haip_signing_required === 1 ? 1 : 0,
     ]);
   }
 
