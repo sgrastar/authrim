@@ -60,6 +60,12 @@ export interface DirectoryJobProcessorInput {
   ownerId: string;
   fencingToken: number;
   nowMs: () => number;
+  /**
+   * routing_outbox only: how many lifecycle events are claimed and completed between two checks
+   * of `deadlineMs` (8 when absent). A caller whose statements can each take seconds passes 1, so
+   * the time after the deadline is one event's, not eight events'.
+   */
+  lifecycleBatchSize?: number;
 }
 
 export interface DirectoryJobProcessorResult {
@@ -354,6 +360,8 @@ type AccountLifecycleTargetCache = Map<string, Promise<readonly AccountLifecycle
 
 const ROUTING_OUTBOX_LEASE_SECONDS = 120;
 const ROUTING_OUTBOX_RETRY_BUDGET_SECONDS = 2 * 60 * 60;
+/** The id prefix of an account deletion's removal rows (account-deletion-removal-set.ts). */
+const ACCOUNT_DELETION_REMOVAL_OUTBOX_PREFIX = 'account-routing-removal:account-delete:';
 const ACCOUNT_EVENT_LEASE_SECONDS = 120;
 const ACCOUNT_EVENT_RETRY_BUDGET_SECONDS = 2 * 60 * 60;
 const SAFE_RUNTIME_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
@@ -923,15 +931,35 @@ function routingFailureCode(error: unknown): { code: string; permanent: boolean 
   return { code: 'directory_routing_retryable', permanent: false };
 }
 
+/**
+ * An account deletion's removal row: retried without an age limit (spec S6 PR 2b 5.3). Its
+ * `created_at` is the deletion's acceptance, so a removal armed or failing for more than the retry
+ * budget after it would otherwise be blocked without a removal attempt and leave the account's
+ * Lookup rows live. A removal only disables routes, so retrying it is always safe; a permanent
+ * failure still blocks it. Creation and identifier rows keep the budget.
+ */
+function exemptFromRoutingRetryBudget(claim: RoutingOutboxClaimRow): boolean {
+  return (
+    claim.event_kind === 'account_deleted' &&
+    claim.outbox_id.startsWith(ACCOUNT_DELETION_REMOVAL_OUTBOX_PREFIX)
+  );
+}
+
+function routingRetryBudgetExhausted(claim: RoutingOutboxClaimRow, nowSeconds: number): boolean {
+  const createdAt = strictNonNegativeInteger(claim.created_at, 'directory_routing_claim_invalid');
+  return (
+    !exemptFromRoutingRetryBudget(claim) &&
+    nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS
+  );
+}
+
 function routingFailureOutcome(
   claim: RoutingOutboxClaimRow,
   nowSeconds: number,
   error: unknown
 ): { code: string; blocked: boolean } {
-  const createdAt = strictNonNegativeInteger(claim.created_at, 'directory_routing_claim_invalid');
   const failure = routingFailureCode(error);
-  const blocked =
-    failure.permanent || nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS;
+  const blocked = failure.permanent || routingRetryBudgetExhausted(claim, nowSeconds);
   return {
     blocked,
     code: blocked && !failure.permanent ? 'directory_routing_retry_budget_exhausted' : failure.code,
@@ -1065,7 +1093,7 @@ export function createRoutingOutboxProcessor(
     let lifecycleDispatcher: Awaited<ReturnType<typeof createEventDispatcherFromEnv>> | null = null;
     while (processedRows < lifecycleRowLimit && input.nowMs() < input.deadlineMs) {
       const events: AccountLifecycleEventClaimRow[] = [];
-      const batchSize = Math.min(8, lifecycleRowLimit - processedRows);
+      const batchSize = Math.min(input.lifecycleBatchSize ?? 8, lifecycleRowLimit - processedRows);
       for (let index = 0; index < batchSize; index += 1) {
         const event = await claimAccountLifecycleEvent(
           sourceSession,
@@ -1131,11 +1159,7 @@ export function createRoutingOutboxProcessor(
         claim.attempt_count,
         'directory_routing_claim_invalid'
       );
-      const createdAt = strictNonNegativeInteger(
-        claim.created_at,
-        'directory_routing_claim_invalid'
-      );
-      if (nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS) {
+      if (routingRetryBudgetExhausted(claim, nowSeconds)) {
         if (claim.event_kind === 'account_created') {
           let publication: AccountDirectoryPublication | null = null;
           try {

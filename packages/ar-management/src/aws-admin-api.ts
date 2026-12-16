@@ -431,3 +431,15 @@ async function fetchWithAccountDirectory(
   };
   return worker.fetch(request, requestEnv, context);
 }
+
+export {
+  AWS_ADMIN_TASK_BOUNDS_MS,
+  AWS_ADMIN_TASK_EVENT,
+  AWS_ADMIN_TASK_UNIT_KEY,
+  isAwsAdminTaskEvent,
+  runAwsAdminTaskTick,
+  type AwsAdminTaskLogger,
+  type AwsAdminTaskStateStore,
+  type AwsAdminTaskTickInput,
+  type AwsAdminTaskTickResult,
+} from './aws-admin-task';

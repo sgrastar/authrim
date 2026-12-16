@@ -332,20 +332,43 @@ export function accountWebhookSnapshotPruneCursorKey(tenantId: string, bindingRe
   return `account_webhook_snapshot_prune:${tenantId}:${bindingRef}`;
 }
 
+/** What one prune run did (pruneExpiredAccountWebhookSnapshots). */
+export interface AccountWebhookSnapshotPruneResult {
+  /** Rows of the page whose turn came (changed or not). */
+  visited: number;
+  /** Rows whose expired values were nulled. */
+  pruned: number;
+  /** The run stopped at `deadlineMs` before a row; the cursor names the last row visited. */
+  stoppedForTime: boolean;
+  /** A short page: the pass reached its end and the cursor wrapped to the start. */
+  passComplete: boolean;
+}
+
+/** Optional bounds of one prune run. */
+export interface AccountWebhookSnapshotPruneOptions {
+  /** Epoch milliseconds: no row's UPDATE starts at or after it. None: the whole page. */
+  deadlineMs?: number;
+  /** The clock `deadlineMs` is checked against; `Date.now` otherwise. */
+  clock?: () => number;
+}
+
 /**
  * Nulls the e-mail values of expired snapshot entries, one page of anchors per run. Only anchors
  * with a field still holding a value are selected (`serializeAccountWebhookSnapshots` writes no
  * whitespace, so a value reads `"email_before_json":"` and a pruned field `"email_before_json":null`),
  * in `account_id` order past the cursor; the cursor moves past every selected row, changed or not,
  * and wraps to the start after a short page. Every matching anchor is therefore visited once per
- * pass. Without a cursor each run starts from the beginning.
+ * pass. Without a cursor each run starts from the beginning. With `deadlineMs`, the time is checked
+ * before each row; a run stopped by it saves the cursor at the last row visited, so the next run
+ * resumes from the row it did not reach.
  */
 export async function pruneExpiredAccountWebhookSnapshots(
   pii: DatabaseAdapter,
   tenantId: string,
   nowMs: number,
-  cursor?: AccountWebhookSnapshotPruneCursor
-): Promise<void> {
+  cursor?: AccountWebhookSnapshotPruneCursor,
+  options: AccountWebhookSnapshotPruneOptions = {}
+): Promise<AccountWebhookSnapshotPruneResult> {
   const cursorKey = cursor ? accountWebhookSnapshotPruneCursorKey(tenantId, cursor.bindingRef) : '';
   // A lost or unreadable cursor restarts the pass: that only delays.
   const after = cursor ? ((await cursor.kv.get(cursorKey).catch(() => null)) ?? '') : '';
@@ -364,7 +387,16 @@ export async function pruneExpiredAccountWebhookSnapshots(
       LIMIT ${ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE}`,
     [tenantId, after]
   );
+  const clock = options.clock ?? Date.now;
+  let visited = 0;
+  let pruned = 0;
+  let stoppedForTime = false;
   for (const row of rows) {
+    if (options.deadlineMs !== undefined && clock() >= options.deadlineMs) {
+      stoppedForTime = true;
+      break;
+    }
+    visited += 1;
     if (!row.webhook_snapshot_json) continue;
     const snapshots = parseAccountWebhookSnapshots(row.webhook_snapshot_json);
     let changed = false;
@@ -395,11 +427,20 @@ export async function pruneExpiredAccountWebhookSnapshots(
         currentVersion,
       ]
     );
+    pruned += 1;
   }
+  const passComplete = !stoppedForTime && rows.length < ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE;
   if (cursor) {
     await cursor.kv.put(
       cursorKey,
-      rows.length < ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE ? '' : rows[rows.length - 1].account_id
+      stoppedForTime
+        ? visited > 0
+          ? rows[visited - 1].account_id
+          : after
+        : passComplete
+          ? ''
+          : rows[rows.length - 1].account_id
     );
   }
+  return { visited, pruned, stoppedForTime, passComplete };
 }

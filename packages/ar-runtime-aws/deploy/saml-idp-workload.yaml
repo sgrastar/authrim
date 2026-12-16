@@ -164,8 +164,25 @@ Parameters:
     Default: ''
     Description: Optional existing SNS topic ARN for Lambda error and throttle alarms.
     AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):sns:[a-z0-9-]+:[0-9]{12}:.+$'
+  AdminTaskEnabled:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: A new environment whose Admin API writes users runs the scheduled admin task.
+  AdminTaskScheduleRoleArn:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^arn:(aws|aws-cn|aws-us-gov):iam::[0-9]{12}:role/authrim-dr/workload/[A-Za-z0-9-]{1,64}$'
+    Description: The admin task stack's schedule role; required with AdminTaskEnabled.
 
 Rules:
+  AdminTaskOnlyForFreshEnvironment:
+    RuleCondition: !Equals [!Ref AdminTaskEnabled, 'true']
+    Assertions:
+      - Assert: !Equals [!Ref DeploymentKind, fresh_environment]
+        AssertDescription: The admin task runs in a new environment only.
+      - Assert: !Not [!Equals [!Ref AdminTaskScheduleRoleArn, '']]
+        AssertDescription: The admin task requires the schedule role.
   RequireAuthStateEndpoint:
     RuleCondition: !Not [!Equals [!Ref AuthStateTableArn, '']]
     Assertions:
@@ -192,6 +209,7 @@ Conditions:
   HasRuntimeSecretKmsKey: !Not [!Equals [!Ref RuntimeSecretKmsKeyArn, '']]
   HasSnapshotKmsKey: !Not [!Equals [!Ref SnapshotKmsKeyArn, '']]
   HasAlarmTopic: !Not [!Equals [!Ref AlarmTopicArn, '']]
+  HasAdminTask: !Equals [!Ref AdminTaskEnabled, 'true']
 
 Resources:
   AuthStateRuntimeEgress:
@@ -482,7 +500,71 @@ Resources:
             Resource: '*'
             Condition:
               ArnEquals:
-                lambda:SourceFunctionArn: !GetAtt RuntimeFunction.Arn
+                lambda:SourceFunctionArn:
+                  - !GetAtt RuntimeFunction.Arn
+                  - !If [HasAdminTask, !GetAtt AdminTaskFunction.Arn, !Ref 'AWS::NoValue']
+
+  AdminTaskFunction:
+    Type: AWS::Lambda::Function
+    Condition: HasAdminTask
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Runs the Admin API's scheduled recovery, routing and snapshot prune, one tick at a time.
+        must:
+          - The serving function's code, role, network, secret and manifest pins; no API Gateway route.
+          - One concurrent tick; the tick ends before the timeout.
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-admin-task'
+      Description: Authrim Admin API scheduled task
+      Runtime: nodejs24.x
+      Handler: lambda.handler
+      Role: !GetAtt RuntimeRole.Arn
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: !Ref ArtifactKey
+        S3ObjectVersion: !Ref ArtifactObjectVersion
+      MemorySize: 1024
+      Timeout: 900
+      ReservedConcurrentExecutions: 1
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref RuntimeSecurityGroup
+        SubnetIds: !Ref PrivateSubnetIds
+      Environment:
+        Variables:
+          AUTHRIM_AWS_TASK_FUNCTION: admin-task
+          AUTHRIM_AWS_RUNTIME_SECRET_ARN: !Ref RuntimeSecretArn
+          AUTHRIM_AWS_RUNTIME_SECRET_VERSION_ID: !Ref RuntimeSecretVersionId
+          AUTHRIM_AWS_MANIFEST_BUCKET: !Ref ManifestBucket
+          AUTHRIM_AWS_MANIFEST_KEY: !Ref ManifestKey
+          AUTHRIM_AWS_MANIFEST_VERSION_ID: !Ref ManifestVersionId
+          AUTHRIM_AWS_MANIFEST_SHA256: !Ref ManifestSha256
+          AUTHRIM_AWS_BUCKET_OWNER: !Ref BucketOwnerAccountId
+          AUTHRIM_AWS_DEPLOYMENT_KIND: fresh_environment
+          NODE_EXTRA_CA_CERTS: /var/task/certs/rds-ca.pem
+      LoggingConfig:
+        LogFormat: JSON
+        # The tick's summary line is INFO (counts and codes only, a few lines per tick).
+        ApplicationLogLevel: INFO
+        SystemLogLevel: WARN
+        LogGroup: !Ref RuntimeLogGroup
+
+  AdminTaskSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: HasAdminTask
+    Properties:
+      Name: !Sub '${AWS::StackName}-admin-task'
+      Description: One Authrim admin task tick every 15 minutes.
+      ScheduleExpression: rate(15 minutes)
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      State: ENABLED
+      Target:
+        Arn: !GetAtt AdminTaskFunction.Arn
+        RoleArn: !Ref AdminTaskScheduleRoleArn
+        Input: '{"authrimTask":"admin-recovery","version":1}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0
 
   LambdaIntegration:
     Type: AWS::ApiGatewayV2::Integration

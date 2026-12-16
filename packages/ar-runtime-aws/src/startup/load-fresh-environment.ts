@@ -21,6 +21,7 @@ import { PLATFORM_TENANT_ID } from '../admin/admin-setup-state';
 import type { AwsPlatformAdminRuntime } from '../http-runtime';
 import type { AwsAdminIngress } from '../admin/admin-http';
 import type { AwsAdminAuditLogStore } from '../admin/admin-audit-store';
+import type { AwsAdminChallengeKeyStore } from '../admin/admin-webauthn-challenge-store';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -40,14 +41,22 @@ export interface LoadAwsFreshEnvironmentInput {
 }
 
 export interface LoadAwsFreshEnvironmentDependencies {
-  /** Test seam for the admin connections (Control included); production uses the admin adapter. */
+  /**
+   * The admin connections (Control included); production uses the admin adapter (the admin task:
+   * the statement-bounded one). Also a test seam.
+   */
   createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
-  /** Test seam for the state database; production uses a small bounded pool. */
+  /** The state database; production uses a small bounded pool. Also a test seam. */
   createStateDb?: (connectionString: string) => PostgresQueryClient & { end(): Promise<void> };
 }
 
 export interface LoadedAwsFreshEnvironment {
   platformAdmin: AwsPlatformAdminRuntime;
+  /**
+   * The state database's transient store, where the admin task keeps its cursors (always set by
+   * loadAwsFreshEnvironment; optional for the loader seam's stand-ins).
+   */
+  transientState?: AwsAdminChallengeKeyStore;
   close(): Promise<void>;
 }
 
@@ -114,6 +123,7 @@ export async function loadAwsFreshEnvironment(
     await admin.assertReady();
     return {
       platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin, ingress: { ...input.ingress } },
+      transientState: stores.state,
       close,
     };
   } catch {

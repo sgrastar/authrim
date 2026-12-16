@@ -901,6 +901,8 @@ export {
   ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE,
   accountWebhookSnapshotPruneCursorKey,
   type AccountWebhookSnapshotPruneCursor,
+  type AccountWebhookSnapshotPruneOptions,
+  type AccountWebhookSnapshotPruneResult,
   readAccountWebhookSnapshot,
   redactAccountWebhookEmailSnapshots,
   type AccountWebhookSnapshotOwner,
