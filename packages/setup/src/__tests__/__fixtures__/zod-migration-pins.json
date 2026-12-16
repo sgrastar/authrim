@@ -1604,6 +1604,11 @@
             "required": true
           },
           {
+            "capability": "vc_claims_digest.hmac",
+            "name": "VC_CLAIMS_DIGEST_HMAC_KEYRING",
+            "required": false
+          },
+          {
             "capability": "sign_in_attempt.subject_hash",
             "name": "INVESTIGATION_SUBJECT_HMAC_KEYRING",
             "required": false

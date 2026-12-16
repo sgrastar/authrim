@@ -686,6 +686,11 @@ export class CanonicalRuntimeUserWriter {
         includeInactive: true,
         consistencyClass: 'primary_required',
       });
+      if (nextEmail !== null && !input.emailVerified) {
+        // Drop the verified mark before the new value becomes readable, so a reader between the
+        // two writes (or after a failed second write) never sees the new address as verified.
+        await this.repository.demoteContactPointVerification(`contact:${input.userId}:email`);
+      }
       await this.writeContactEmailPii(input, subjectId, accountId, account, nextEmail);
       if (nextEmail === null) {
         await this.repository.upsertContactPoint({

@@ -2704,6 +2704,20 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     'wallet attestation allowlist'
   ),
   ...byMethod(
+    '/api/admin/credential-issuance/end-user',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'end-user credential issuance'
+  ),
+  ...byMethod(
+    '/api/admin/credential-issuance/pre-authorized',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'pre-authorized credential issuance'
+  ),
+  ...byMethod(
     '/api/admin/sign-in-confirmation-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
