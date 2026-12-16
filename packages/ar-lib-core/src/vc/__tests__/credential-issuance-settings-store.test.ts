@@ -65,6 +65,9 @@ describe('end-user setting store', () => {
       actor_id: 'admin-1',
       tenant_id: 't1',
     });
+    // Audit times are epoch milliseconds; the setting row keeps seconds.
+    expect(Number(audit[0].event_at)).toBeGreaterThan(1_000_000);
+    expect(audit[0].created_at).toBe(audit[0].event_at);
     expect(JSON.parse(audit[0].payload_json as string)).toMatchObject({
       previous_revision: 0,
       revision: 1,

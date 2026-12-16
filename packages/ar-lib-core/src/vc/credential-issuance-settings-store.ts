@@ -206,6 +206,8 @@ export interface SaveCredentialIssuanceSettingInput {
 }
 
 const int = (placeholder = '?') => `CAST(${placeholder} AS INTEGER)`;
+// Audit times are epoch milliseconds, past the 32-bit INTEGER of PostgreSQL.
+const bigint = (placeholder = '?') => `CAST(${placeholder} AS BIGINT)`;
 const text = (placeholder = '?') => `CAST(${placeholder} AS TEXT)`;
 
 function assertSaveInput(input: SaveCredentialIssuanceSettingInput): void {
@@ -247,6 +249,7 @@ export async function saveCredentialIssuanceSetting(
       ? parseEndUserIssuanceDocument(input.document)
       : parsePreAuthorizedIssuanceDocument(input.document);
   const { tenantId, kind, expectedRevision, actorId, operationId, now } = input;
+  const auditAtMs = now * 1000;
   const newRevision = expectedRevision + 1;
   const documentJson = stableStringify(document);
   const eventType = `credential_issuance.${kind === 'end_user_haip' ? 'end_user' : 'pre_authorized'}.updated`;
@@ -273,7 +276,7 @@ export async function saveCredentialIssuanceSetting(
             )
             SELECT ${text()}, ${text()}, 'credential_issuance', ${text()}, 'success', 'info',
                    'admin', ${text()}, 'credential_issuance_setting', ${text()}, ${text()},
-                   ${int()}, ${int()}
+                   ${bigint()}, ${bigint()}
              WHERE ${atExpected}
             ON CONFLICT DO NOTHING`,
     params: [
@@ -283,8 +286,8 @@ export async function saveCredentialIssuanceSetting(
       actorId,
       kind,
       auditPayload,
-      now,
-      now,
+      auditAtMs,
+      auditAtMs,
       ...atExpectedParams,
     ],
     expectedRowsAffected: 1,

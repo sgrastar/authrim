@@ -213,6 +213,10 @@ export async function evaluateEndUserCredentialEligibility(
     return refuse('claims_unavailable', true, { ...known, roleDueAt });
   }
   if (!built.found) return refuse('account_not_found', false, { ...known, roleDueAt });
+  // The claims read sees the account again; a state change since step 2 is retried, not issued.
+  if (!built.active || built.accountType !== 'user') {
+    return refuse('account_unavailable', true, { ...known, roleDueAt });
+  }
   if (built.includedClaims.length === 0) return refuse('no_claims', false, { ...known, roleDueAt });
 
   return {
