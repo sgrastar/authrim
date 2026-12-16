@@ -172,6 +172,24 @@ describe('end-user credential user events (real Core schema)', () => {
       ).toEqual({ enqueued: false, reason: 'not_configured' });
     });
 
+    it('treats a saved setting that cannot be parsed as configured', async () => {
+      seedCredential('c1', 'u1');
+      db.prepare(
+        `INSERT INTO credential_issuance_settings (tenant_id, setting_kind, revision, document_json, created_at, updated_at)
+         VALUES (?, 'end_user_haip', 1, '{not json', 1, 1)`
+      ).run(TENANT);
+      const { isIssuanceConfigured: _omit, ...withDefault } = deps;
+      expect(
+        (
+          await enqueueEndUserCredentialForceRevoke(
+            env,
+            { tenantId: TENANT, userId: 'u1', lifecycle: 'locked', versionMs: 1 },
+            withDefault
+          )
+        ).enqueued
+      ).toBe(true);
+    });
+
     it('does not throw when it cannot be told whether the tenant uses issuance', async () => {
       seedCredential('c1', 'u1');
       resolveFails = true;

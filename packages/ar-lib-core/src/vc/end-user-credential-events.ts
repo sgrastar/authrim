@@ -29,7 +29,10 @@ import type { DatabaseAdapter } from '../db/adapter';
 import { resolveTenantMetadataContext } from '../services/runtime-data-context';
 import { createLogger } from '../utils/logger';
 import type { Env } from '../types/env';
-import { isEndUserHaipIssuanceAvailable } from './credential-issuance-settings';
+import {
+  CredentialIssuanceSettingsInvalidError,
+  isEndUserHaipIssuanceAvailable,
+} from './credential-issuance-settings';
 import { loadCredentialIssuanceSettingRow } from './credential-issuance-settings-store';
 
 export const USER_FORCE_REVOKE_EVENT = 'user.force_revoke';
@@ -70,8 +73,15 @@ async function defaultIsIssuanceConfigured(
   adapter: DatabaseAdapter,
   tenantId: string
 ): Promise<boolean> {
-  const row = await loadCredentialIssuanceSettingRow(adapter, tenantId, 'end_user_haip');
-  return row.revision !== 0;
+  try {
+    const row = await loadCredentialIssuanceSettingRow(adapter, tenantId, 'end_user_haip');
+    return row.revision !== 0;
+  } catch (error) {
+    // A saved row that cannot be parsed is still a saved row: the tenant configured issuance, so
+    // it takes the strict path (a permanently malformed setting must not switch revocation off).
+    if (error instanceof CredentialIssuanceSettingsInvalidError) return true;
+    throw error;
+  }
 }
 
 export type EndUserCredentialEventResult =
