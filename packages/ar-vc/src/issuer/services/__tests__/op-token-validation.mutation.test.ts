@@ -135,6 +135,67 @@ describe('validateOpAccessToken: request and header', () => {
     expect(await validate(await sign(claimsOverride))).toEqual(failure('Invalid grant purpose'));
   });
 
+  describe('the end-user consent claim (1C C6)', () => {
+    const IDENTITY = {
+      authrim_grant_purpose: 'end_user_identity_credential',
+      authrim_grant_subject_type: 'end_user',
+    };
+    const CONSENT = {
+      consent_id: 'consent-1',
+      claims_digest: 'a'.repeat(64),
+      claims_digest_key_generation: 2,
+      policy_revision: 4,
+      wallet_instance_key_thumbprint: 'B'.repeat(43),
+    };
+
+    it('is reported, parsed, with the identity purpose', async () => {
+      const result = await validate(await sign({ ...IDENTITY, authrim_end_user_grant: CONSENT }));
+      expect(result).toMatchObject({
+        valid: true,
+        purpose: 'end_user_identity_credential',
+        subjectType: 'end_user',
+        endUserGrant: {
+          consentId: 'consent-1',
+          claimsDigest: 'a'.repeat(64),
+          claimsDigestKeyGeneration: 2,
+          policyRevision: 4,
+          walletInstanceKeyThumbprint: 'B'.repeat(43),
+        },
+      });
+    });
+
+    it.each([
+      ['the identity purpose without it', IDENTITY],
+      [
+        'it with the administrator purpose',
+        {
+          authrim_grant_purpose: 'admin_credential',
+          authrim_grant_subject_type: 'admin_user',
+          authrim_end_user_grant: CONSENT,
+        },
+      ],
+      ['it without any grant claims', { authrim_end_user_grant: CONSENT }],
+      [
+        'a malformed digest',
+        { ...IDENTITY, authrim_end_user_grant: { ...CONSENT, claims_digest: 'x' } },
+      ],
+      ['an extra field', { ...IDENTITY, authrim_end_user_grant: { ...CONSENT, claims: {} } }],
+      ['a non-object', { ...IDENTITY, authrim_end_user_grant: 'consent-1' }],
+    ])('refuses %s', async (_name, claimsOverride) => {
+      expect(await validate(await sign(claimsOverride))).toEqual(failure('Invalid grant purpose'));
+    });
+
+    it('an administrator token reports no end-user grant', async () => {
+      const result = await validate(
+        await sign({
+          authrim_grant_purpose: 'admin_credential',
+          authrim_grant_subject_type: 'admin_user',
+        })
+      );
+      expect(result).not.toHaveProperty('endUserGrant');
+    });
+  });
+
   it('names its logger module', () => {
     expect(loggerModuleNames).toContain('VCI-OP-TOKEN');
   });

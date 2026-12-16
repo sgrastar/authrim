@@ -31,6 +31,11 @@ import {
   validateDPoPProof,
   verifyKeyAttestation,
   walletGrantForConfigurationId,
+  activateEndUserCredentialReplacing,
+  keyStorageLevelSatisfies,
+  resolveRequiredKeyStorage,
+  type EndUserCredentialGrantPreparation,
+  type KeyStorageLevel,
 } from '@authrim/ar-lib-core';
 import { extractBearerToken } from '../../utils/bearer';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
@@ -49,6 +54,7 @@ import {
   validateOpAccessToken,
   type OpTokenResult,
 } from '../services/op-token-validation';
+import { checkEndUserGrant } from '../services/end-user-grant';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 import {
   getCredentialConfiguration,
@@ -69,6 +75,10 @@ import {
   getCredentialOfferStoreById,
   getCredentialOfferStoreByProofNonce,
 } from '../../utils/credential-offer-sharding';
+
+type CredentialIssuanceRecord = NonNullable<
+  Parameters<typeof reserveCredentialStatusSlot>[1]['issuance']
+>;
 
 interface CredentialRequest {
   credential_configuration_id?: unknown;
@@ -318,7 +328,9 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
         !configuration.haipKeyAttestation ||
         !haipIssuanceAvailable(configuration.id) ||
         !opToken.scopes.includes(configuration.scope) ||
-        !grantMatches
+        !grantMatches ||
+        // An end user's token carries what the consent covered; without it nothing is issued.
+        (configuration.subjectKind === 'end_user' && !opToken.endUserGrant)
       ) {
         return vciError(
           c,
@@ -376,6 +388,33 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       }
     }
 
+    // End-user identity credential, first checks. Nothing has been written yet (no nonce, no token
+    // burn), so a refusal here costs the wallet nothing and a retryable failure may be retried with
+    // the same token: eligibility now, and whether the claims still digest to what the user
+    // consented to (a changed, added or removed claim means consent again). The tenant's setting
+    // read here also gives the key storage level the key attestation below must reach.
+    let identityPreparation: EndUserCredentialGrantPreparation | undefined;
+    if (opToken?.endUserGrant && configuration.subjectKind === 'end_user') {
+      const early = await checkEndUserGrant(c.env, {
+        tenantId,
+        userId: tokenResult.userId,
+        grant: opToken.endUserGrant,
+      });
+      if (early.kind === 'refused') {
+        log.warn('End-user credential refused', { reason: early.reason, stage: 'early' });
+        return vciError(c, 400, 'invalid_credential_request', early.description);
+      }
+      if (early.kind === 'unavailable') {
+        log.warn('End-user credential not decidable now', { reason: early.reason, stage: 'early' });
+        return vciError(c, 424, 'temporarily_unavailable');
+      }
+      identityPreparation = early.preparation;
+    }
+
+    // The wallet's label (its allowlist entry) and the level its key was attested at.
+    let walletLabel: string | undefined;
+    let attestedKeyStorage: KeyStorageLevel | null = null;
+
     // HAIP: the holder key must be attested by a provider the wallet type's allowlist entry trusts,
     // bound to this request's nonce and strong enough for the configuration.
     if (opToken && configuration.haipKeyAttestation) {
@@ -390,6 +429,7 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
           await loadWalletAllowlist(c.env as unknown as CoreEnv, tenantId)
         ).entries.find((candidate) => candidate.enabled && candidate.clientId === opToken.clientId);
         anchors = entry?.keyAttestationRoots ?? [];
+        walletLabel = entry?.label;
       } catch {
         return vciError(c, 424, 'temporarily_unavailable');
       }
@@ -402,13 +442,24 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
               expectedNonce,
               expectedAudience: requestIssuerUrl,
               proofKey: proofResult.holderPublicKey,
-              requiredKeyStorage: configuration.haipKeyAttestation.requiredKeyStorage,
+              // The identity credential takes the tenant's level; every other configuration
+              // (the administrator's included) its own, whatever the tenant setting says.
+              requiredKeyStorage: resolveRequiredKeyStorage(
+                {
+                  id: configuration.id,
+                  haipKeyAttestation: configuration.haipKeyAttestation,
+                },
+                identityPreparation
+                  ? { minimumKeyStorage: identityPreparation.minimumKeyStorage }
+                  : null
+              ),
             })
           : null;
       if (!attested?.ok) {
         log.warn('Key attestation refused', { reason: attested?.error ?? 'missing' });
         return vciError(c, 400, 'invalid_proof');
       }
+      attestedKeyStorage = attested.keyStorage;
     }
 
     let nonceStore: ReturnType<typeof getCredentialOfferStoreByProofNonce>;
@@ -452,8 +503,12 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
     const isAdminCredential = configuration.subjectKind === 'admin';
     const vcConfig = createVCConfigManager(c.env);
-    // An admin credential is always holder-bound (design D3), whatever the tenant configures.
-    if ((isAdminCredential || (await vcConfig.isHolderBindingRequired())) && !holderBinding) {
+    // A credential of the OP flow (administrator or end user) is always holder-bound (design D3),
+    // whatever the tenant configures.
+    if (
+      (isAdminCredential || opToken !== undefined || (await vcConfig.isHolderBindingRequired())) &&
+      !holderBinding
+    ) {
       return refuse(() => vciError(c, 400, 'invalid_proof'));
     }
 
@@ -519,12 +574,13 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     }
 
     // D4 step 2: admin credentials never resolve end-user custom claims; theirs are built below
-    // from the eligibility result.
+    // from the eligibility result. The same holds for every credential of the OP flow: the end
+    // user's four claims come from the late check, and custom claims are never merged.
     let claims: Record<string, unknown> = isAdminCredential ? {} : { ...offer.claims };
 
     // Custom Claim Schema: merge is_vc_claim=1 claims + collect PII names for SD-JWT
     let vcPiiClaimNames: string[] = [];
-    if (!isAdminCredential) {
+    if (!opToken && !isAdminCredential) {
       try {
         const ccFeatureConfig = await loadFeatureConfig(
           c.env as unknown as CoreEnv,
@@ -595,6 +651,43 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       }
     }
 
+    // How the credential was issued. The end user's record carries the consent, the digest and
+    // the re-evaluation time (`reevaluateAt` is what gives the credential its daily review).
+    // Everything the record states was just read by the early check, and the late check below
+    // confirms the digest; a state that moved in between can only make the record older than the
+    // truth (a lifecycle version before a suspension, an earlier re-check), never newer.
+    let issuanceRecord: CredentialIssuanceRecord | undefined;
+    if (opToken && isAdminCredential) {
+      issuanceRecord = {
+        credentialConfigurationId: configuration.id,
+        issuanceMode: 'admin_haip',
+      };
+    } else if (opToken) {
+      if (!opToken.endUserGrant || !identityPreparation?.includedClaims) {
+        // Unreachable: the gate and the early check both require them. Never issue without.
+        return refuse(() => vciError(c, 400, 'invalid_credential_request'));
+      }
+      issuanceRecord = {
+        credentialConfigurationId: configuration.id,
+        issuanceMode: 'end_user_haip',
+        walletClientId: opToken.clientId,
+        walletInstanceKeyThumbprint: opToken.endUserGrant.walletInstanceKeyThumbprint,
+        walletLabel: walletLabel ?? null,
+        includedClaims: identityPreparation.includedClaims,
+        claimsDigest: opToken.endUserGrant.claimsDigest,
+        claimsDigestKeyGeneration: opToken.endUserGrant.claimsDigestKeyGeneration,
+        policyRevision: identityPreparation.policyRevision,
+        consentId: opToken.endUserGrant.consentId,
+        accountLifecycleVersion: identityPreparation.accountLifecycleVersion ?? null,
+        reevaluateAt: identityPreparation.reevaluateAt,
+      };
+    } else {
+      issuanceRecord = {
+        credentialConfigurationId: configuration.id,
+        issuanceMode: 'pre_authorized',
+      };
+    }
+
     // D4 step 3: reserve an unpredictable status list slot and record the credential as `pending`
     // before anything is signed, so a revocation can always find it.
     const reserved = await reserveCredentialStatusSlot(adapter, {
@@ -605,22 +698,8 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       holderBinding,
       expiresAt,
       // Every new row records how it was issued (NULL stays for legacy rows). The administrator
-      // HAIP record also marks the status list for x5c.
-      ...(opToken && isAdminCredential
-        ? {
-            issuance: {
-              credentialConfigurationId: configuration.id,
-              issuanceMode: 'admin_haip' as const,
-            },
-          }
-        : !opToken
-          ? {
-              issuance: {
-                credentialConfigurationId: configuration.id,
-                issuanceMode: 'pre_authorized' as const,
-              },
-            }
-          : {}),
+      // and end-user HAIP records also mark the status list for x5c.
+      ...(issuanceRecord ? { issuance: issuanceRecord } : {}),
     });
     pendingCredential = { adapter, tenantId, id: reserved.credentialId };
 
@@ -646,6 +725,40 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
           ? { name: eligibility.name }
           : {}),
       };
+    }
+
+    // D4 step 4 (end user): eligibility and the consented claim set once more, now that the slot
+    // is reserved. Every refusal compensates the pending row and the nonce (`refuse`).
+    if (opToken && !isAdminCredential) {
+      const late = await checkEndUserGrant(c.env, {
+        tenantId,
+        userId: tokenResult.userId,
+        grant: opToken.endUserGrant!,
+      });
+      if (late.kind === 'refused') {
+        log.warn('End-user credential refused', { reason: late.reason, stage: 'late' });
+        return refuse(() => vciError(c, 400, 'invalid_credential_request', late.description));
+      }
+      if (late.kind === 'unavailable') {
+        log.warn('End-user credential not decidable now', { reason: late.reason, stage: 'late' });
+        return refuse(() => vciError(c, 424, 'temporarily_unavailable'));
+      }
+      // The setting may have raised the level since the key was attested.
+      const requiredNow = resolveRequiredKeyStorage(
+        { id: configuration.id, haipKeyAttestation: configuration.haipKeyAttestation! },
+        { minimumKeyStorage: late.preparation.minimumKeyStorage }
+      );
+      if (!attestedKeyStorage || !keyStorageLevelSatisfies(attestedKeyStorage, requiredNow)) {
+        log.warn('End-user credential refused', {
+          reason: 'key_storage_insufficient',
+          stage: 'late',
+        });
+        return refuse(() =>
+          vciError(c, 400, 'invalid_credential_request', 'key_storage_insufficient')
+        );
+      }
+      // Exactly the consented claims: no `sub`, no tenant or internal id, no custom claims.
+      claims = { ...late.preparation.claims };
     }
 
     // Token Status List reference (SD-JWT VC `status.status_list`)
@@ -685,14 +798,31 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
 
     // D4 step 6: `pending → active` only if the row is still `pending`. A revocation that
     // happened while signing leaves no credential behind.
-    const activated = await issuedCredentialRepo.updateStatusIfCurrent(
-      tenantId,
-      reserved.credentialId,
-      'pending',
-      'active'
-    );
-    if (!activated) {
-      return refuse(() => vciError(c, 400, 'invalid_credential_request'));
+    if (opToken && !isAdminCredential) {
+      // One unit: this row becomes active and the user's earlier credential for the same wallet
+      // instance is revoked as replaced (or neither changes).
+      const activation = await activateEndUserCredentialReplacing(adapter, {
+        tenantId,
+        credentialId: reserved.credentialId,
+      });
+      if (activation.outcome === 'conflict') {
+        // Nothing was committed (the earlier credential is untouched); the pending row is
+        // compensated and the wallet may start over.
+        return refuse(() => vciError(c, 424, 'temporarily_unavailable'));
+      }
+      if (activation.outcome !== 'activated') {
+        return refuse(() => vciError(c, 400, 'invalid_credential_request'));
+      }
+    } else {
+      const activated = await issuedCredentialRepo.updateStatusIfCurrent(
+        tenantId,
+        reserved.credentialId,
+        'pending',
+        'active'
+      );
+      if (!activated) {
+        return refuse(() => vciError(c, 400, 'invalid_credential_request'));
+      }
     }
 
     const completeResponse = await nonceReservation.stub.fetch(

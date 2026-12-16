@@ -217,3 +217,35 @@ describe('VC issuer RPC source guard', () => {
     expect(acquire).not.toHaveBeenCalled();
   });
 });
+
+describe('VCIssuerEntrypoint.prepareEndUserCredentialConsent (1C C5)', () => {
+  const entrypoint = () => new VCIssuerEntrypoint({} as ExecutionContext, {} as Env);
+
+  it('says "not available" while end-user issuance is off, reading nothing', async () => {
+    // No database, keyring or Durable Object is configured: any read would throw.
+    await expect(
+      entrypoint().prepareEndUserCredentialConsent({ tenantId: 'tenant-a', userId: 'user-1' })
+    ).resolves.toEqual({ available: false });
+  });
+
+  it('refuses a malformed tenant or user before anything else', async () => {
+    await expect(
+      entrypoint().prepareEndUserCredentialConsent({ tenantId: '', userId: 'user-1' })
+    ).rejects.toThrow('invalid_tenant_id');
+    await expect(
+      entrypoint().prepareEndUserCredentialConsent({ tenantId: 'tenant-a', userId: ' ' })
+    ).rejects.toThrow('invalid_user_id');
+  });
+
+  it('takes the replication permit like the other entrypoint methods', async () => {
+    // The permit wrapper runs first: with the control unavailable it refuses before any read.
+    await expect(
+      new VCIssuerEntrypoint(
+        {} as ExecutionContext,
+        {
+          ENABLE_SAML_DR_EXPORT: 'true',
+        } as Env
+      ).prepareEndUserCredentialConsent({ tenantId: 'tenant-a', userId: 'user-1' })
+    ).rejects.toThrow('saml_dr_writer_unavailable');
+  });
+});

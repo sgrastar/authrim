@@ -18,6 +18,10 @@ import {
   isValidTenantIdentifier,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../issuer/pre-authorized-gate';
+import {
+  prepareEndUserCredentialConsent,
+  type PrepareEndUserCredentialConsentResult,
+} from '../issuer/services/end-user-grant';
 import type { Env } from '../types';
 import {
   consumeAdminPresentation,
@@ -271,6 +275,24 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
     return outcome;
   }
 
+  /**
+   * Whether the end user may be issued the identity credential and with which claims, for the
+   * consent screen (Phase 1C): eligibility, the claim values and the keyed digest of the full
+   * claim set. `{ available: false }` while end-user issuance is not available. Read-only. The
+   * tenant comes from the call, which only ar-auth's service binding can make (the same trust
+   * model as `createHaipLoginRequest`).
+   */
+  async prepareEndUserCredentialConsent(input: {
+    tenantId: string;
+    userId: string;
+  }): Promise<PrepareEndUserCredentialConsentResult> {
+    if (!isValidTenantIdentifier(input?.tenantId)) throw new Error('invalid_tenant_id');
+    const userId = requireIdentifier(input.userId, 'user_id');
+    return runSamlDrCoveredOperation(this.env, this.ctx, (env) =>
+      prepareEndUserCredentialConsent(env, { tenantId: input.tenantId, userId })
+    );
+  }
+
   /** Start a login by a HAIP presentation. */
   async createHaipLoginRequest(input: CreateHaipLoginInput): Promise<CreateHaipLoginResult> {
     return runSamlDrCoveredOperation(this.env, this.ctx, (env) =>
@@ -342,5 +364,6 @@ export const SAML_DR_WRITER_SURFACES = [
   'rpc:VCIssuerEntrypoint.createHaipLoginRequest',
   'rpc:VCIssuerEntrypoint.getAdminPresentationStatus',
   'rpc:VCIssuerEntrypoint.getHaipLoginStatus',
+  'rpc:VCIssuerEntrypoint.prepareEndUserCredentialConsent',
   'rpc:VCIssuerEntrypoint.submitAdminPresentationResponse',
 ] as const;
