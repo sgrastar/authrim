@@ -14,12 +14,13 @@
  * (at-least-once, the caller retries; the dedupe key makes a replay a no-op), with the daily
  * re-check as the backstop. Events carry identifiers only, never claim values.
  *
- * Cost: nothing at all while end-user HAIP issuance is unavailable; otherwise one indexed read
- * (does the user hold a live end-user credential?) and, only when so, one insert. A tenant that
- * never issued one pays the read and writes nothing.
+ * Cost: nothing at all while end-user HAIP issuance is unavailable. A lifecycle change otherwise
+ * costs one setting read; only a tenant that configured end-user issuance pays the indexed
+ * credential read and, when the user holds one, one insert.
  *
- * Failures: `emitEndUserCredentialLifecycleEvent` throws (the lifecycle caller retries: a
- * suspension must reach the credentials). `emitEndUserCredentialReevaluateEvent` never throws
+ * Failures: `emitEndUserCredentialLifecycleEvent` throws for a tenant known to have configured
+ * end-user issuance (the lifecycle caller retries: a suspension must reach the credentials), and
+ * never for another tenant or when the setting cannot be read (logged; the daily re-check). `emitEndUserCredentialReevaluateEvent` never throws
  * (an ordinary profile or role write must not fail because of an optional latency event; the
  * daily re-check covers it).
  */
@@ -29,6 +30,7 @@ import { resolveTenantMetadataContext } from '../services/runtime-data-context';
 import { createLogger } from '../utils/logger';
 import type { Env } from '../types/env';
 import { isEndUserHaipIssuanceAvailable } from './credential-issuance-settings';
+import { loadCredentialIssuanceSettingRow } from './credential-issuance-settings-store';
 
 export const USER_FORCE_REVOKE_EVENT = 'user.force_revoke';
 export const USER_REEVALUATE_EVENT = 'user.reevaluate';
@@ -43,6 +45,12 @@ export interface EndUserCredentialEventDependencies {
   resolveMetadataAdapter(env: Env, tenantId: string): Promise<DatabaseAdapter>;
   /** Whether end-user issuance exists at all; false means no event is ever written. */
   isAvailable(): boolean;
+  /**
+   * Whether the tenant ever saved an end-user issuance setting (enabled or since disabled). A
+   * tenant that never did cannot hold an end-user credential, so its lifecycle changes queue
+   * nothing. Defaults to reading the setting row's revision.
+   */
+  isIssuanceConfigured?(adapter: DatabaseAdapter, tenantId: string): Promise<boolean>;
   /** Epoch seconds. */
   now(): number;
   newId(): string;
@@ -58,8 +66,24 @@ export const defaultEndUserCredentialEventDependencies: EndUserCredentialEventDe
   newId: () => `uce_${crypto.randomUUID().replace(/-/gu, '')}`,
 };
 
+async function defaultIsIssuanceConfigured(
+  adapter: DatabaseAdapter,
+  tenantId: string
+): Promise<boolean> {
+  const row = await loadCredentialIssuanceSettingRow(adapter, tenantId, 'end_user_haip');
+  return row.revision !== 0;
+}
+
 export type EndUserCredentialEventResult =
-  | { enqueued: false; reason: 'unavailable' | 'no_credential' | 'already_queued' }
+  | {
+      enqueued: false;
+      reason:
+        | 'unavailable'
+        | 'not_configured'
+        | 'setting_unreadable'
+        | 'no_credential'
+        | 'already_queued';
+    }
   | { enqueued: true; rearmed: boolean };
 
 export interface EndUserCredentialForceRevokeInput {
@@ -131,9 +155,11 @@ async function insertEvent(
 }
 
 /**
- * Queues `user.force_revoke` for an account that is no longer active. Throws when the
- * credentials cannot be looked up or the event cannot be written: the lifecycle caller retries
- * (a replay of the same transition runs this again; the dedupe key makes that safe).
+ * Queues `user.force_revoke` for an account that is no longer active. For a tenant that
+ * configured end-user issuance, throws when the credentials cannot be looked up or the event
+ * cannot be written: the lifecycle caller retries (a replay of the same transition runs this
+ * again; the dedupe key makes that safe). Never throws for a tenant that did not, nor when that
+ * cannot be determined.
  */
 export async function enqueueEndUserCredentialForceRevoke(
   env: Env,
@@ -142,7 +168,32 @@ export async function enqueueEndUserCredentialForceRevoke(
 ): Promise<EndUserCredentialEventResult> {
   if (!deps.isAvailable()) return { enqueued: false, reason: 'unavailable' };
   if (input.lifecycle === 'active') return { enqueued: false, reason: 'no_credential' };
-  const adapter = await deps.resolveMetadataAdapter(env, input.tenantId);
+  // A tenant that never configured end-user issuance must not have its suspensions and locks
+  // fail because of this feature: when it cannot be told whether the tenant uses it (the metadata
+  // database or the setting is unreadable), nothing is queued and the caller proceeds; the daily
+  // re-check revokes for a tenant that does use it. Only a tenant known to have configured it
+  // gets the strict path below, where a failure propagates.
+  let adapter: DatabaseAdapter;
+  let configured: boolean;
+  try {
+    adapter = await deps.resolveMetadataAdapter(env, input.tenantId);
+    configured = await (deps.isIssuanceConfigured ?? defaultIsIssuanceConfigured)(
+      adapter,
+      input.tenantId
+    );
+  } catch (error) {
+    createLogger({ tenantId: input.tenantId }).warn(
+      'End-user issuance setting could not be read after an account lifecycle change; no revocation was queued and the daily re-check covers it',
+      {
+        tenantId: input.tenantId,
+        userId: input.userId,
+        lifecycle: input.lifecycle,
+        error: error instanceof Error ? error.message : 'unknown',
+      }
+    );
+    return { enqueued: false, reason: 'setting_unreadable' };
+  }
+  if (!configured) return { enqueued: false, reason: 'not_configured' };
   if (!(await hasLiveCredential(adapter, input.tenantId, input.userId))) {
     return { enqueued: false, reason: 'no_credential' };
   }

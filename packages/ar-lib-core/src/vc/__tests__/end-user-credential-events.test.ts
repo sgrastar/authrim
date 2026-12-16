@@ -23,6 +23,8 @@ describe('end-user credential user events (real Core schema)', () => {
   let clock = 10_000;
   let ids = 0;
   let resolveFails = false;
+  let configured = true;
+  let settingFails = false;
 
   const deps: EndUserCredentialEventDependencies = {
     async resolveMetadataAdapter() {
@@ -30,6 +32,10 @@ describe('end-user credential user events (real Core schema)', () => {
       return adapter;
     },
     isAvailable: () => available,
+    async isIssuanceConfigured() {
+      if (settingFails) throw new Error('setting_unreadable');
+      return configured;
+    },
     now: () => clock,
     newId: () => `evt-${(ids += 1)}`,
   };
@@ -72,6 +78,8 @@ describe('end-user credential user events (real Core schema)', () => {
     clock = 10_000;
     ids = 0;
     resolveFails = false;
+    configured = true;
+    settingFails = false;
   });
   afterEach(() => db.close());
 
@@ -145,18 +153,59 @@ describe('end-user credential user events (real Core schema)', () => {
       expect(events()).toEqual([]);
     });
 
-    it('throws when the metadata database cannot be read, so the lifecycle caller retries', async () => {
+    it('queues nothing and does not throw for a tenant that never configured issuance', async () => {
+      seedCredential('c1', 'u1');
+      configured = false;
+      expect(await force()).toEqual({ enqueued: false, reason: 'not_configured' });
+      expect(events()).toEqual([]);
+    });
+
+    it('reads the setting row by default: no saved setting means not configured', async () => {
+      seedCredential('c1', 'u1');
+      const { isIssuanceConfigured: _omit, ...withDefault } = deps;
+      expect(
+        await enqueueEndUserCredentialForceRevoke(
+          env,
+          { tenantId: TENANT, userId: 'u1', lifecycle: 'locked', versionMs: 1 },
+          withDefault
+        )
+      ).toEqual({ enqueued: false, reason: 'not_configured' });
+    });
+
+    it('does not throw when it cannot be told whether the tenant uses issuance', async () => {
       seedCredential('c1', 'u1');
       resolveFails = true;
-      await expect(force()).rejects.toThrow('metadata_unavailable');
+      expect(await force()).toEqual({ enqueued: false, reason: 'setting_unreadable' });
+      resolveFails = false;
+      settingFails = true;
       await expect(
         emitEndUserCredentialLifecycleEvent(
           env,
           { tenantId: TENANT, userId: 'u1', lifecycle: 'suspended', versionMs: 1 },
           deps
         )
-      ).rejects.toThrow('metadata_unavailable');
-      resolveFails = false;
+      ).resolves.toEqual({ enqueued: false, reason: 'setting_unreadable' });
+      expect(events()).toEqual([]);
+      settingFails = false;
+      expect((await force()).enqueued).toBe(true); // a later transition queues
+    });
+
+    it('throws for a configured tenant whose credentials cannot be looked up, so the caller retries', async () => {
+      seedCredential('c1', 'u1');
+      const failing = {
+        ...adapter,
+        execute: adapter.execute.bind(adapter),
+        queryOne: async () => {
+          throw new Error('read_failed');
+        },
+      } as unknown as DatabaseAdapter;
+      await expect(
+        enqueueEndUserCredentialForceRevoke(
+          env,
+          { tenantId: TENANT, userId: 'u1', lifecycle: 'locked', versionMs: 1 },
+          { ...deps, resolveMetadataAdapter: async () => failing }
+        )
+      ).rejects.toThrow('read_failed');
       expect((await force()).enqueued).toBe(true); // the retry
     });
 
