@@ -1502,6 +1502,8 @@ describe('KeyManager Durable Object', () => {
         alg: 'ES256',
         typ: 'dc+sd-jwt',
         kid: activeKey.kid,
+        // Class T: the ownership marker is added; the existing members are kept.
+        authrim_own: 'unset',
       });
     });
 
@@ -1836,6 +1838,8 @@ describe('KeyManager Durable Object', () => {
           alg: 'ES256',
           typ: 'oauth-authz-req+jwt',
           x5c: chain,
+          // Class T: the ownership marker is added; the existing members are kept.
+          authrim_own: 'unset',
         });
         await expect(
           jwtVerify(signed.token, await importJWK(key.publicJWK, 'ES256'))
@@ -1924,6 +1928,8 @@ describe('KeyManager Durable Object', () => {
         typ: 'dc+sd-jwt',
         kid: key.kid,
         x5c: chain,
+        // Class T: the ownership marker is added; the existing members are kept.
+        authrim_own: 'unset',
       });
 
       const list = await keyManager.signStatusListCredentialRpc(statusPayload());
@@ -1933,6 +1939,8 @@ describe('KeyManager Durable Object', () => {
         typ: 'statuslist+jwt',
         kid: key.kid,
         x5c: chain,
+        // Class T: the ownership marker is added; the existing members are kept.
+        authrim_own: 'unset',
       });
     });
 
@@ -1943,6 +1951,8 @@ describe('KeyManager Durable Object', () => {
         alg: 'ES256',
         typ: 'dc+sd-jwt',
         kid: key.kid,
+        // Class T: the ownership marker is added; the existing members are kept.
+        authrim_own: 'unset',
       });
     });
 
@@ -1965,6 +1975,8 @@ describe('KeyManager Durable Object', () => {
         alg: 'ES256',
         typ: 'dc+sd-jwt',
         kid: second.kid,
+        // Class T: the ownership marker is added; the existing members are kept.
+        authrim_own: 'unset',
       });
     });
 

@@ -23,6 +23,8 @@ import { createLogger } from './logger';
 import { KV_MIN_TTL_SECONDS } from './kv-ttl';
 import { createCompatibilityError } from './errors';
 import { readResponseTextWithLimit } from './url-security';
+import { provesDoCapability } from './do-capability';
+import { TOKEN_REVOCATION_SEMANTICS } from '../durable-objects/TokenRevocationStore';
 import { CanonicalRuntimeUserStore } from '../repositories/identity';
 import { resolveWalletClient } from '../vc/wallet-allowlist-read';
 
@@ -1330,6 +1332,59 @@ export async function revokeToken(
   if (!response.ok) {
     const error = await readResponseTextWithLimit(response, TOKEN_REVOCATION_ERROR_BODY_MAX_BYTES);
     throw new Error(`Failed to revoke token: ${error}`);
+  }
+}
+
+/**
+ * The result of an acknowledged revocation write. `acknowledged` only when the store proved the
+ * monotonic semantic (`semantics: 'max-expiry-v1'`, with the resulting expiry). A store running
+ * code that predates it answers without the field (`unsupported`); any transport, storage or
+ * response error is a `failure`. Neither is success: the caller keeps the work pending.
+ */
+export type TokenRevocationAcknowledgement =
+  | { kind: 'acknowledged'; semantics: typeof TOKEN_REVOCATION_SEMANTICS; expiresAt: number }
+  | { kind: 'unsupported' }
+  | { kind: 'failure' };
+
+/**
+ * Revoke an access token and report whether the store acknowledged monotonic (max-expiry)
+ * semantics. Same shard and request as `revokeToken`; never throws.
+ */
+export async function revokeTokenAcknowledged(
+  env: Env,
+  jti: string,
+  expiresIn: number,
+  reason: string | undefined,
+  tenantId: string
+): Promise<TokenRevocationAcknowledgement> {
+  if (!env.TOKEN_REVOCATION_STORE) return { kind: 'failure' };
+  try {
+    const { stub } = await getRevocationStoreByJti(env, jti, tenantId);
+    const response = await stub.fetch('http://internal/revoke', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        jti,
+        ttl: expiresIn,
+        reason: reason || 'Token revoked',
+      }),
+    });
+    if (!response.ok) return { kind: 'failure' };
+    const data = await response.json<Record<string, unknown>>();
+    if (data === null || typeof data !== 'object' || data.success !== true) {
+      return { kind: 'failure' };
+    }
+    if (!provesDoCapability(data, 'semantics', TOKEN_REVOCATION_SEMANTICS)) {
+      return { kind: 'unsupported' };
+    }
+    const expiresAt = data.expiresAt;
+    if (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt)) {
+      return { kind: 'failure' };
+    }
+    return { kind: 'acknowledged', semantics: TOKEN_REVOCATION_SEMANTICS, expiresAt };
+  } catch (error) {
+    log.error('Failed to revoke token (acknowledged)', {}, error as Error);
+    return { kind: 'failure' };
   }
 }
 

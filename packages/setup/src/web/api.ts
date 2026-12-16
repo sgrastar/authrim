@@ -160,6 +160,10 @@ import {
   withR2SetupObjectKeys,
   workerDeployToolOfLock,
 } from '../core/lock.js';
+import {
+  ensureLockTokenFamilyIdPersisted,
+  ensureLockTokenFamilyIdRecovered,
+} from '../core/lock-token-family.js';
 import { withNewEnvironmentWorkerDeploy } from '../core/cf-worker-deploy.js';
 import {
   getEnvironmentPaths,
@@ -3843,6 +3847,7 @@ export function createApiRoutes(): Hono {
             ? `Service Site binding configured: ${binding} -> ${normalizedWorkerName}`
             : 'Service Site binding disabled'
         );
+        lock = await ensureLockTokenFamilyIdPersisted(lock, lockPath);
         const resourceIds = await buildWorkerDeploymentResourceIds({
           lock,
           config: updatedConfig,
@@ -4185,6 +4190,7 @@ export function createApiRoutes(): Hono {
         });
         addProgress(`Saved email bootstrap files to ${configuredKeysDir}`);
 
+        lock = await ensureLockTokenFamilyIdPersisted(lock, lockPath);
         const resourceIds = await buildWorkerDeploymentResourceIds({
           lock,
           config: updatedConfig,
@@ -4763,9 +4769,15 @@ export function createApiRoutes(): Hono {
         enterStage(state.stageProgress, 'workerConfig');
         addProgress('Creating lock file...');
         const provisionedLock = createLockFile(env, resources);
-        const lock = operationLock.lock
-          ? mergeProvisionedResourcesIntoLock(operationLock.lock, provisionedLock)
-          : withNewEnvironmentWorkerDeploy(provisionedLock);
+        // AUTHRIM_TOKEN_FAMILY_ID is generated with the environment (an existing one is kept). The
+        // lock is saved after the master configurations, so a retry of an interrupted run takes
+        // the id back from those configurations instead of generating a different one.
+        const lock = await ensureLockTokenFamilyIdRecovered(
+          operationLock.lock
+            ? mergeProvisionedResourcesIntoLock(operationLock.lock, provisionedLock)
+            : withNewEnvironmentWorkerDeploy(provisionedLock),
+          { baseDir: rootDir, env }
+        );
         // Generate wrangler.toml files
         addProgress('Generating wrangler.toml files...');
         const resourceIds = await buildWorkerDeploymentResourceIds({
@@ -4923,8 +4935,16 @@ export function createApiRoutes(): Hono {
 
         addProgress('Generating wrangler.toml files...');
 
+        // AUTHRIM_TOKEN_FAMILY_ID: generated and kept in the lock before the Workers are generated.
+        const generatedLock = await ensureLockTokenFamilyIdPersisted(
+          lock,
+          operationLock.lockFilePath
+        );
         // Build resource IDs from lock file
         const resourceIds = {
+          ...(generatedLock.tokenFamilyId !== undefined
+            ? { tokenFamilyId: generatedLock.tokenFamilyId }
+            : {}),
           d1: lock.d1,
           kv: Object.fromEntries(
             Object.entries(lock.kv).map(([k, v]) => [k, { id: v.id, name: v.name }])
@@ -5985,6 +6005,7 @@ export function createApiRoutes(): Hono {
               );
             }
 
+            if (lockPath) lock = await ensureLockTokenFamilyIdPersisted(lock, lockPath);
             const lockResourceIds = await buildWorkerDeploymentResourceIds({
               lock,
               config,
@@ -10072,6 +10093,7 @@ export function createApiRoutes(): Hono {
               lock,
             })
           : null;
+        lock = await ensureLockTokenFamilyIdPersisted(lock, lockPath);
         const resourceIds = await buildWorkerDeploymentResourceIds({
           lock,
           config,
@@ -10995,8 +11017,13 @@ export function createApiRoutes(): Hono {
             }
             const configContent = await readFile(envPaths.config, 'utf-8');
             const parsedConfig = parseEnvironmentConfigForEnv(JSON.parse(configContent), env);
+            const { path: currentLockPath } = await loadLockFileAuto(rootDir, env);
+            const currentLockWithFamily = await ensureLockTokenFamilyIdPersisted(
+              currentLock,
+              currentLockPath
+            );
             const resourceIds = await buildWorkerDeploymentResourceIds({
-              lock: currentLock,
+              lock: currentLockWithFamily,
               config: parsedConfig,
               environmentId: env,
               components: [componentName as WorkerComponent],

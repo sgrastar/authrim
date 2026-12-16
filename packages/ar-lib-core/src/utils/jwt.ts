@@ -10,6 +10,32 @@ import type { JWK, CryptoKey, JWTPayload } from 'jose';
 import { generateSecureRandomString } from './crypto';
 import type { IDTokenClaims } from '../types/oidc';
 import type { OIDCSigningAlgorithm } from './oidc-signing';
+import {
+  GRANT_BOUND_CLAIM,
+  GRANT_BOUND_HEADER,
+  ownProtectedHeader,
+  type TokenFamilyEnv,
+} from './token-family';
+
+export {
+  GRANT_BOUND_CLAIM,
+  GRANT_BOUND_HEADER,
+  OWN_TOKEN_HEADER,
+  TOKEN_FAMILY_ID_UNSET,
+  mintedTokenFamilyId,
+  ownProtectedHeader,
+  tokenFamilyIds,
+  type TokenFamilyEnv,
+  type TokenFamilyIds,
+} from './token-family';
+
+/**
+ * What a class-T signer needs besides its key: the deployment's token family (for the
+ * `authrim_own` header). Absent, the header says `unset` (§ token-family.ts).
+ */
+export interface OwnTokenSigningOptions {
+  tokenFamily?: TokenFamilyEnv;
+}
 
 const MAX_JWT_SIZE_BYTES = 16 * 1024;
 const MAX_JWT_SEGMENT_SIZE_BYTES = 8 * 1024;
@@ -35,6 +61,7 @@ export interface AccessTokenClaims extends JWTPayload {
   authrim_release?: string[]; // Claim names the grant's information release was approved for
   authrim_subject_issuer?: string; // External issuer that asserted sub (JWT bearer, ID-JAG)
   authrim_subject_principal?: string; // Client or admin principal a Token Exchange's subject named
+  authrim_grant_bound_ms?: number; // Grant bound (ms); server-owned, meaningful only with authrim_gb
 }
 
 /**
@@ -51,7 +78,8 @@ export async function createIDToken(
   privateKey: CryptoKey,
   kid: string,
   expiresIn: number = 3600,
-  algorithm: OIDCSigningAlgorithm = 'RS256'
+  algorithm: OIDCSigningAlgorithm = 'RS256',
+  signing: OwnTokenSigningOptions = {}
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
 
@@ -61,7 +89,9 @@ export async function createIDToken(
     iat: now,
     exp: now + expiresIn,
   })
-    .setProtectedHeader({ alg: algorithm, typ: 'JWT', kid })
+    .setProtectedHeader(
+      ownProtectedHeader(signing.tokenFamily, { alg: algorithm, typ: 'JWT', kid })
+    )
     .sign(privateKey);
 }
 
@@ -85,7 +115,8 @@ export async function createSDJWTIDTokenFromClaims(
   kid: string,
   expiresIn: number = 3600,
   selectiveClaims: string[] = ['email', 'phone_number', 'address', 'birthdate'],
-  algorithm: OIDCSigningAlgorithm = 'RS256'
+  algorithm: OIDCSigningAlgorithm = 'RS256',
+  signing: OwnTokenSigningOptions = {}
 ): Promise<string> {
   const now = Math.floor(Date.now() / 1000);
 
@@ -101,7 +132,14 @@ export async function createSDJWTIDTokenFromClaims(
   };
 
   // Create SD-JWT
-  const sdJwt = await createSDJWTIDToken(fullClaims, privateKey, kid, selectiveClaims, algorithm);
+  const sdJwt = await createSDJWTIDToken(
+    fullClaims,
+    privateKey,
+    kid,
+    selectiveClaims,
+    algorithm,
+    signing
+  );
 
   return sdJwt.combined;
 }
@@ -121,24 +159,77 @@ export async function createAccessToken(
   privateKey: CryptoKey,
   kid: string,
   expiresIn: number = 3600,
-  providedJti?: string
+  providedJti?: string,
+  options: AccessTokenSigningOptions = {}
 ): Promise<{ token: string; jti: string }> {
   const now = Math.floor(Date.now() / 1000);
   // Use provided JTI (for region-aware sharding) or generate a random one
   const jti = providedJti ?? generateSecureRandomString(96);
-
-  const token = await new SignJWT({
+  const { grantBoundMs } = options;
+  // A bound is epoch-relative or registered with the authority: no relation to any clock.
+  if (grantBoundMs !== undefined && !isPositiveSafeInteger(grantBoundMs)) {
+    throw new Error('grant_bound_invalid');
+  }
+  const payload: Record<string, unknown> = {
     ...claims,
     // Preserve narrower internal token purposes while marking ordinary OAuth access tokens.
     token_use: claims.token_use ?? 'access',
     iat: now,
     exp: now + expiresIn,
     jti,
-  })
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+  };
+  if (grantBoundMs !== undefined) {
+    // The server's value, written last; a value carried in by the claims never survives.
+    delete payload[GRANT_BOUND_CLAIM];
+    payload[GRANT_BOUND_CLAIM] = grantBoundMs;
+  }
+
+  const token = await new SignJWT(payload)
+    .setProtectedHeader(
+      ownProtectedHeader(options.tokenFamily, {
+        alg: 'RS256',
+        typ: 'JWT',
+        kid,
+        ...(grantBoundMs !== undefined ? { [GRANT_BOUND_HEADER]: 1 } : {}),
+      })
+    )
     .sign(privateKey);
 
   return { token, jti };
+}
+
+export interface AccessTokenSigningOptions extends OwnTokenSigningOptions {
+  /**
+   * The grant bound (ms) the token is admitted against: a safe positive integer with no upper or
+   * lower bound relative to the clock. Given, the token is marked (`authrim_gb: 1`) and carries
+   * the claim; absent, it is unmarked as before.
+   */
+  grantBoundMs?: number;
+}
+
+function isPositiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * The grant bound of a verified access token, from its protected header and claims:
+ * - header `authrim_gb` absent: `'unmarked'`; the payload claim is ignored entirely, whatever its
+ *   presence, type or value (before A0 nothing kept a custom value from carrying the name);
+ * - `authrim_gb === 1`: the claim, which must be a safe positive integer, with `iat` a safe
+ *   positive integer; the bound has no relation to `iat` or to any clock (1 and E + 1 are valid);
+ * - anything else (a missing or non-integer claim, any other header value): `'malformed'`.
+ *
+ * Only for a token whose signature has been verified.
+ */
+export function grantBoundMs(
+  header: { readonly [GRANT_BOUND_HEADER]?: unknown },
+  claims: { readonly iat?: unknown; readonly [GRANT_BOUND_CLAIM]?: unknown }
+): number | 'unmarked' | 'malformed' {
+  if (!Object.prototype.hasOwnProperty.call(header, GRANT_BOUND_HEADER)) return 'unmarked';
+  if (header[GRANT_BOUND_HEADER] !== 1) return 'malformed';
+  const bound = claims[GRANT_BOUND_CLAIM];
+  if (!isPositiveSafeInteger(bound) || !isPositiveSafeInteger(claims.iat)) return 'malformed';
+  return bound;
 }
 
 /**
@@ -236,6 +327,10 @@ export interface JWTHeader {
   alg: string;
   typ?: string;
   kid?: string;
+  /** The deployment token family of an own token (token-family.ts). */
+  authrim_own?: unknown;
+  /** Marks an access token whose grant bound claim is server-owned (token-family.ts). */
+  authrim_gb?: unknown;
 }
 
 /**
@@ -427,7 +522,8 @@ export async function createRefreshToken(
   kid: string,
   expiresIn: number = 2592000,
   providedJti?: string,
-  rtv?: number
+  rtv?: number,
+  signing: OwnTokenSigningOptions = {}
 ): Promise<{ token: string; jti: string; rtv?: number }> {
   const now = Math.floor(Date.now() / 1000);
   // Use provided JTI (from RefreshTokenRotator) or generate a new one
@@ -441,7 +537,7 @@ export async function createRefreshToken(
     jti,
     ...(rtv !== undefined && { rtv }), // Include rtv if provided (V2)
   })
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid })
+    .setProtectedHeader(ownProtectedHeader(signing.tokenFamily, { alg: 'RS256', typ: 'JWT', kid }))
     .sign(privateKey);
 
   return { token, jti, rtv };

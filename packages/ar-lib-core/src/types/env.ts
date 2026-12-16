@@ -940,6 +940,9 @@ export interface Env extends LogIcebergSettingsEnv {
   // ============================================================
   ENVIRONMENT?: string; // "production", "staging", "development"
   AUTHRIM_ENVIRONMENT_NAME?: string; // Stable deployment label for public product metadata
+  // Comma-separated 22-character base64url token family ids (first minted, every one refused as
+  // an own assertion); generated once by setup, only ever appended to. Not a secret.
+  AUTHRIM_TOKEN_FAMILY_ID?: string;
   NODE_ENV?: string; // "production", "development" (fallback for ENVIRONMENT)
   CODE_VERSION_UUID?: string; // UUID v4 identifying this deployed bundle (set by deploy script)
   DEPLOY_TIME_UTC?: string; // ISO 8601 timestamp of deployment (set by deploy script)

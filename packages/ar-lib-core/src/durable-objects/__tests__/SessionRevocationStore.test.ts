@@ -200,13 +200,14 @@ describe('SessionRevocationStore', () => {
     );
   });
 
-  it('keeps revocation monotonic across retries', async () => {
+  it('keeps revocation monotonic: each revoke-all is a new revocation past the previous epoch', async () => {
     await store.revokeAllRpc('tenant-a', 'user-a', 'account:user-a', 2_000);
+    // No operation id: an older requested instant still moves past the previous epoch (+ 2).
     await expect(store.revokeAllRpc('tenant-a', 'user-a', 'account:user-a', 1_500)).resolves.toBe(
-      2_000
+      2_002
     );
     await expect(store.getRevokedAfterRpc('tenant-a', 'user-a', 'account:user-a')).resolves.toBe(
-      2_000
+      2_002
     );
   });
 
@@ -398,9 +399,10 @@ describe('SessionRevocationStore', () => {
         3_100
       )
     ).resolves.toMatchObject({ endedSessions: [] });
+    // A revoke-all moves the epoch past the previous one (+ 2); no live session is left to end.
     await expect(
       store.revokeAllEndingSessionsRpc('tenant-a', 'user-a', 'account:user-a', 2_000, 3_100)
-    ).resolves.toEqual({ revokedAfterMs: 3_000, endedSessions: [] });
+    ).resolves.toEqual({ revokedAfterMs: 3_002, endedSessions: [] });
     // A transition that does not revoke ends nothing.
     await expect(
       store.setAccountLifecycleEndingSessionsRpc(
@@ -440,7 +442,8 @@ describe('SessionRevocationStore', () => {
       true,
       5_100
     );
-    expect(result.state.revokedAfterMs).toBe(5_000);
+    // Past the watermark (nextRevocationEpoch): the last sign-in's bound + 1.
+    expect(result.state.revokedAfterMs).toBe(5_001);
     expect(result.endedSessions.map((entry) => entry.sessionId)).toEqual(['session-last']);
   });
 

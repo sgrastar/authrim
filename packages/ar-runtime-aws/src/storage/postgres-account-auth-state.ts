@@ -168,20 +168,19 @@ export class PostgresAccountAuthStateStore {
            (tenant_id, user_id, account_id, lifecycle, lifecycle_version_ms,
             lifecycle_operation_id, revoked_after_ms, last_login_at_ms)
          VALUES ($1, $2, $3, $4::text, $5::bigint, COALESCE($6::text, 'core-follow'),
-                 CASE WHEN $4::text <> 'active' THEN GREATEST($5::bigint, $7::bigint) ELSE NULL END,
+                 CASE WHEN $4::text <> 'active' THEN GREATEST(2, $5::bigint) ELSE NULL END,
                  NULL)
          ON CONFLICT (tenant_id, user_id) DO UPDATE
            SET lifecycle = $4::text,
                lifecycle_version_ms =
                  GREATEST(COALESCE(current.lifecycle_version_ms, 0) + 1, $5::bigint),
                lifecycle_operation_id = COALESCE($6::text, 'core-follow'),
+               -- nextRevocationEpoch (account-lifecycle/decide.ts), with no clock term: past
+               -- every epoch-relative bound (prev + 2) and every registered or reserved bound
+               -- (the watermark last_login_at_ms + 1), and at least the transition version.
                revoked_after_ms = CASE WHEN $4::text <> 'active'
-                 THEN GREATEST(COALESCE(current.revoked_after_ms, 0),
-                               COALESCE(current.last_login_at_ms, 0),
-                               -- Every session issued until now (this store keeps no last
-                               -- issue time): one issued after Core's version, before this
-                               -- denial landed, never comes back on a resume.
-                               $7::bigint,
+                 THEN GREATEST(COALESCE(current.revoked_after_ms, 0) + 2,
+                               COALESCE(current.last_login_at_ms, 0) + 1,
                                GREATEST(COALESCE(current.lifecycle_version_ms, 0) + 1, $5::bigint))
                  ELSE current.revoked_after_ms END
          WHERE current.account_id = $3
@@ -195,7 +194,7 @@ export class PostgresAccountAuthStateStore {
                     AND $5::bigint < current.lifecycle_version_ms)
          RETURNING lifecycle, lifecycle_version_ms, lifecycle_operation_id,
                    revoked_after_ms, last_login_at_ms`,
-        [tenantId, userId, accountId, lifecycle, coreVersionMs, operationId, nowMs]
+        [tenantId, userId, accountId, lifecycle, coreVersionMs, operationId]
       );
       if (result.rows[0]) {
         return { state: accountSnapshot(result.rows[0]), endedSessions: [], changed: true };

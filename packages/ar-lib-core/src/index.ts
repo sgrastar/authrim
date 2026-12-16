@@ -147,6 +147,9 @@ export * from './utils/issuer';
 export * from './utils/jwe';
 export * from './utils/request-object-encryption';
 export * from './utils/jwt';
+export * from './utils/own-assertion';
+export * from './utils/do-capability';
+export * from './utils/internal-signed-state';
 export * from './utils/oidc-signing';
 export * from './utils/issued-id-token';
 export * from './utils/mtls';
@@ -730,7 +733,9 @@ export { RefreshTokenRotator } from './durable-objects/RefreshTokenRotator';
 export type {
   RefreshTokenAuthContext,
   RefreshTokenLifetimePolicy,
+  CreateFamilyResult,
 } from './durable-objects/RefreshTokenRotator';
+export * from './durable-objects/refresh-family-bound';
 export { RateLimiterCounter } from './durable-objects/RateLimiterCounter';
 export { PARRequestStore } from './durable-objects/PARRequestStore';
 export type { PARRequestData } from './durable-objects/PARRequestStore';

@@ -198,10 +198,17 @@ function createTempRoot(): string {
   return dir;
 }
 
+/** The immediate Durable Object code update a retained ar-lib-core configuration must carry. */
+const IMMEDIATE_CODE_UPDATE_TOML =
+  '\n[env.test.durable_objects.code_update_strategy]\nmode = "immediate"\n';
+
 function createWorkerPackage(rootDir: string, component: string, version: string): void {
   const packageDir = join(rootDir, 'packages', component);
   mkdirSync(packageDir, { recursive: true });
-  writeFileSync(join(packageDir, 'wrangler.toml'), `name = "test-${component}"\n`);
+  writeFileSync(
+    join(packageDir, 'wrangler.toml'),
+    `name = "test-${component}"\n${component === 'ar-lib-core' ? IMMEDIATE_CODE_UPDATE_TOML : ''}`
+  );
   writeFileSync(
     join(packageDir, 'package.json'),
     JSON.stringify({
@@ -257,7 +264,7 @@ function createManagedWorkerPackage(
       'database_name = "test-core"',
       `database_id = "${databaseId}"`,
       '',
-    ].join('\n')
+    ].join('\n') + (component === 'ar-lib-core' ? IMMEDIATE_CODE_UPDATE_TOML : '')
   );
 }
 
@@ -3858,7 +3865,8 @@ describe('deployAll', () => {
         beforeWorkerMutations: async () => {
           writeFileSync(
             join(rootDir, 'packages', 'ar-lib-core', 'wrangler.toml'),
-            'name = "test-ar-lib-core"\n\n[[migrations]]\ntag = "v1"\nnew_sqlite_classes = ["SessionStore"]\n'
+            'name = "test-ar-lib-core"\n\n[[migrations]]\ntag = "v1"\nnew_sqlite_classes = ["SessionStore"]\n' +
+              IMMEDIATE_CODE_UPDATE_TOML
           );
           await writeDeploymentArchiveFixture(rootDir, 'test', { refreshMaster: true });
         },
@@ -3904,6 +3912,24 @@ describe('deployAll', () => {
     } finally {
       await deployConfigLock.release();
     }
+  });
+
+  it('refuses to upload ar-lib-core from a retained configuration without the immediate strategy', async () => {
+    const rootDir = createTempRoot();
+    createWorkerPackage(rootDir, 'ar-lib-core', '1.0.0');
+    writeFileSync(
+      join(rootDir, 'packages', 'ar-lib-core', 'wrangler.toml'),
+      'name = "test-ar-lib-core"\n\n[env.test]\nname = "test-ar-lib-core"\n'
+    );
+
+    const summary = await deployAll(
+      { env: 'test', rootDir, deploymentStrategy: 'direct', existingComponents: [] },
+      ['ar-lib-core']
+    );
+
+    expect(summary.failedCount).toBe(1);
+    expect(summary.results[0].error).toContain('wrangler_code_update_strategy_missing:ar-lib-core');
+    expect(execa).not.toHaveBeenCalled();
   });
 
   it('leases an absent Worker during a non-bootstrap deployment', async () => {

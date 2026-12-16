@@ -1,4 +1,5 @@
 import { CompactSign, compactVerify, decodeProtectedHeader, importJWK, type JWK } from 'jose';
+import { encodeInternalSignedStateClaims } from '../../utils/internal-signed-state';
 
 export const PLUGIN_RUNNER_REGISTRY_JWS_TYPE = 'authrim-plugin-runner-registry+jws';
 export const PLUGIN_RUNNER_REGISTRY_AUDIENCE = 'authrim-plugin-runner';
@@ -216,7 +217,7 @@ export async function signPluginRunnerRegistry(input: {
 }): Promise<string> {
   validateJwk(input.privateJwk, true);
   const claims = normalizeClaims(input.registry);
-  return new CompactSign(new TextEncoder().encode(JSON.stringify(claims)))
+  return new CompactSign(encodeInternalSignedStateClaims(claims))
     .setProtectedHeader({
       alg: 'EdDSA',
       typ: PLUGIN_RUNNER_REGISTRY_JWS_TYPE,

@@ -10,28 +10,46 @@ import {
 } from '../utils/refresh-token-sharding';
 import type {
   CreateFamilyRequestV3,
+  CreateFamilyResult,
   RefreshTokenAuthContext,
   RotateTokenRequestV2,
   RotateTokenResponseV2,
   TokenFamilyV2,
 } from '../durable-objects/RefreshTokenRotator';
+import type {
+  ClampLegacyFamilyBoundRequest,
+  ClampLegacyFamilyBoundResponse,
+  FamilyBoundInput,
+  RevokeFamilyIfCurrentResponse,
+  SettleFamilyObligationResponse,
+} from '../durable-objects/refresh-family-bound';
+import { classifyDoCallFailure, provesDoCapability } from '../utils/do-capability';
 import {
   listRefreshTokenFamiliesByUser,
   markRefreshTokenFamiliesRevoked,
 } from './refresh-token-family-index';
 
 export interface RefreshTokenRotatorRpcStub {
-  createFamilyRpc(request: CreateFamilyRequestV3): Promise<{
-    version: number;
-    newJti: string;
-    expiresIn: number;
-    allowedScope: string;
-  }>;
+  /** `bound` is absent from a rotator that predates A0 (parse it with parseStoredFamilyBound). */
+  createFamilyRpc(request: CreateFamilyRequestV3): Promise<CreateFamilyResult>;
   rotateRpc(request: RotateTokenRequestV2): Promise<RotateTokenResponseV2>;
   revokeByJtiRpc(jti: string, reason?: string): Promise<boolean>;
   revokeFamilyRpc(userId: string, reason?: string): Promise<void>;
   revokeFamilyIfFirstJtiRpc(userId: string, firstJti: string, reason?: string): Promise<boolean>;
   getFamilyRpc(userId: string): Promise<TokenFamilyV2 | null>;
+  settleFamilyObligationRpc(input: {
+    firstJti: string;
+    ownerHint?: string;
+  }): Promise<SettleFamilyObligationResponse>;
+  revokeFamilyIfCurrentRpc(
+    userId: string,
+    lastJti: string,
+    version: number,
+    reason?: string
+  ): Promise<RevokeFamilyIfCurrentResponse>;
+  clampLegacyFamilyBoundRpc(
+    request: ClampLegacyFamilyBoundRequest
+  ): Promise<ClampLegacyFamilyBoundResponse>;
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
@@ -58,16 +76,17 @@ export interface CreateRefreshTokenFamilyInput {
   releaseApproval?: string[];
   /** The sub the grant's ID token carried (after the app's identity mapping): kept so a refresh gives the same one. */
   issuedSubject?: string;
+  /**
+   * The family's grant bound (A0). Without it the rotator assigns the Tier-2 bound itself
+   * (`store_assigned`, or `store_unbounded` when its epoch read fails).
+   */
+  bound?: FamilyBoundInput;
 }
 
 export interface CreateRefreshTokenFamilyResult {
   jti: string;
-  family: {
-    version: number;
-    newJti: string;
-    expiresIn: number;
-    allowedScope: string;
-  };
+  /** The rotator's answer; its `bound` echo is absent from a rotator that predates A0. */
+  family: CreateFamilyResult;
   resolution: RefreshTokenRotatorResolution;
 }
 
@@ -151,6 +170,7 @@ export async function createRefreshTokenFamily(
     ...(input.consentGeneration !== undefined && { consentGeneration: input.consentGeneration }),
     ...(input.releaseApproval !== undefined && { releaseApproval: input.releaseApproval }),
     ...(input.issuedSubject !== undefined && { issuedSubject: input.issuedSubject }),
+    ...(input.bound !== undefined && { bound: input.bound }),
     generation: shardConfig.currentGeneration,
     shardIndex,
   });
@@ -214,4 +234,88 @@ export async function revokeUserRefreshTokenFamilies(
     jtis: families.map((family) => family.jti),
   });
   return { familyCount: families.length, instanceCount: revokedInstances.size };
+}
+
+/** The proven outcome of a family obligation, or why it stays pending (§3.5, §3.9). */
+export type FamilyObligationSettlement =
+  | { kind: 'proven'; outcome: 'revoked' | 'absent' | 'replaced'; owner?: string }
+  | { kind: 'pending'; reason: 'unresolved' | 'unsupported' | 'failure' };
+
+/**
+ * Settles a code-replay family obligation on the rotator that holds the family (routed by its
+ * first JWT ID). Only a `v:1` answer of `revoked`, `absent` or `replaced` is proof; an old
+ * rotator (unsupported), an unversioned answer, `unresolved` and every error stay pending.
+ */
+export async function settleFamilyObligation(
+  env: Env,
+  input: { tenantId: string; clientId: string; firstJti: string; ownerHint?: string }
+): Promise<FamilyObligationSettlement> {
+  let response: unknown;
+  try {
+    const { stub } = getRefreshTokenRotatorStubByJti(
+      env,
+      input.clientId,
+      input.firstJti,
+      input.tenantId
+    );
+    response = await stub.settleFamilyObligationRpc({
+      firstJti: input.firstJti,
+      ...(input.ownerHint !== undefined ? { ownerHint: input.ownerHint } : {}),
+    });
+  } catch (error) {
+    return { kind: 'pending', reason: classifyDoCallFailure(error) };
+  }
+  if (!provesDoCapability(response, 'v', 1)) return { kind: 'pending', reason: 'unsupported' };
+  const { outcome, owner } = response as SettleFamilyObligationResponse;
+  if (outcome === 'revoked' || outcome === 'absent' || outcome === 'replaced') {
+    return {
+      kind: 'proven',
+      outcome,
+      ...(typeof owner === 'string' && owner.length > 0 ? { owner } : {}),
+    };
+  }
+  return { kind: 'pending', reason: outcome === 'unresolved' ? 'unresolved' : 'failure' };
+}
+
+/**
+ * Revokes the user's family only while the presented token is its current one. An old rotator
+ * (method missing, or an unversioned answer) falls back to revoking the user's family on that
+ * rotator; any other error is thrown (the caller answers 503).
+ */
+export async function revokeRefreshTokenFamilyIfCurrent(
+  env: Env,
+  input: {
+    tenantId: string;
+    clientId: string;
+    userId: string;
+    lastJti: string;
+    version: number;
+    reason: string;
+  }
+): Promise<RevokeFamilyIfCurrentResponse['outcome'] | 'revoked_by_user_fallback'> {
+  const { stub } = getRefreshTokenRotatorStubByJti(
+    env,
+    input.clientId,
+    input.lastJti,
+    input.tenantId
+  );
+  let response: unknown;
+  try {
+    response = await stub.revokeFamilyIfCurrentRpc(
+      input.userId,
+      input.lastJti,
+      input.version,
+      input.reason
+    );
+  } catch (error) {
+    if (classifyDoCallFailure(error) === 'failure') throw error;
+    response = undefined;
+  }
+  if (provesDoCapability(response, 'v', 1)) {
+    const outcome = (response as RevokeFamilyIfCurrentResponse).outcome;
+    if (outcome === 'revoked' || outcome === 'absent' || outcome === 'not_current') return outcome;
+    throw new Error('refresh_token_family_revocation_invalid_response');
+  }
+  await stub.revokeFamilyRpc(input.userId, input.reason);
+  return 'revoked_by_user_fallback';
 }

@@ -37,6 +37,7 @@ import {
 import { resolveRegisteredSchemaReferences } from './release-migrations.js';
 import type { ActivePluginRunnerResourceBinding } from './plugin-resource-deployment-projection.js';
 import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from './managed-worker-deploy.js';
+import { parseTokenFamilyIdList, TOKEN_FAMILY_ID_VAR } from './token-family-id.js';
 
 // =============================================================================
 // Types
@@ -52,12 +53,15 @@ export interface ResourceIds {
   registeredSchemaReferences?: string[];
   controlKeyState?: ControlKeyState;
   pluginRunnerResources?: ActivePluginRunnerResourceBinding[];
+  /** AUTHRIM_TOKEN_FAMILY_ID from the lock, emitted into every Worker's vars. */
+  tokenFamilyId?: string;
 }
 
 export function buildResourceIdsFromLock(lock: AuthrimLock, config?: AuthrimConfig): ResourceIds {
   return {
     ...(lock.logArchive ? { logArchive: lock.logArchive } : {}),
     ...(lock.logArchiveCold ? { logArchiveCold: lock.logArchiveCold } : {}),
+    ...(lock.tokenFamilyId !== undefined ? { tokenFamilyId: lock.tokenFamilyId } : {}),
     d1: Object.fromEntries(
       Object.entries(lock.d1 || {}).map(([key, value]) => [key, { id: value.id, name: value.name }])
     ),
@@ -99,6 +103,8 @@ export interface WranglerConfig {
   pipelines?: Array<{ binding: string; stream: string }>;
   durable_objects?: {
     bindings: Array<{ name: string; class_name: string; script_name?: string }>;
+    /** Only on ar-lib-core: every deployment of it updates active objects immediately. */
+    code_update_strategy?: { mode: 'immediate' };
   };
   migrations?: Array<{ tag: string; new_sqlite_classes?: string[] }>;
   vars: Record<string, string>;
@@ -1005,6 +1011,9 @@ export function generateWranglerConfig(
         name: dob.name,
         class_name: dob.className,
       })),
+      // A hand `wrangler deploy` of this config sends the strategy too (see
+      // workerDeploymentCodeUpdateStrategy in cloudflare.ts).
+      code_update_strategy: { mode: 'immediate' },
     };
 
     if (options.includeDurableObjectMigrations !== false) {
@@ -1504,6 +1513,12 @@ export function generateWranglerConfig(
     wranglerConfig.vars['AUTHRIM_REPLICATION_WRITER'] = JSON.stringify(
       config.features.replicationWriter
     );
+  }
+
+  if (resourceIds.tokenFamilyId !== undefined) {
+    // Every Worker that signs or verifies own tokens reads it; all core Workers get the same list.
+    parseTokenFamilyIdList(resourceIds.tokenFamilyId);
+    wranglerConfig.vars[TOKEN_FAMILY_ID_VAR] = resourceIds.tokenFamilyId;
   }
 
   if (options.local) {
@@ -2255,6 +2270,11 @@ export function toToml(config: WranglerConfig, envName?: string): string {
         }
         lines.push('');
       }
+      if (config.durable_objects.code_update_strategy) {
+        lines.push(`[env.${envName}.durable_objects.code_update_strategy]`);
+        lines.push(`mode = "${config.durable_objects.code_update_strategy.mode}"`);
+        lines.push('');
+      }
     }
 
     // Environment variables
@@ -2462,6 +2482,11 @@ export function toToml(config: WranglerConfig, envName?: string): string {
         if (dob.script_name) {
           lines.push(`script_name = "${dob.script_name}"`);
         }
+        lines.push('');
+      }
+      if (config.durable_objects.code_update_strategy) {
+        lines.push('[durable_objects.code_update_strategy]');
+        lines.push(`mode = "${config.durable_objects.code_update_strategy.mode}"`);
         lines.push('');
       }
     }

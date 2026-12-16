@@ -96,6 +96,7 @@ import {
 } from '../../core/paths.js';
 import { saveMasterWranglerConfigs, syncWranglerConfigs } from '../../core/wrangler-sync.js';
 import { buildWorkerDeploymentResourceIds } from '../../core/deployment-resource-ids.js';
+import { ensureLockTokenFamilyIdPersisted } from '../../core/lock-token-family.js';
 import { refreshWorkerDeploymentArtifacts } from '../../core/worker-deployment-artifacts.js';
 import {
   createControlCoordinatorDeployer,
@@ -2591,6 +2592,9 @@ export async function updateCommand(options: UpdateCommandOptions): Promise<void
         ? error
         : new Error('control_generated_state_projection_failed', { cause: error });
     }
+    // AUTHRIM_TOKEN_FAMILY_ID: generated once and kept in the lock before any Worker is
+    // generated with it (never printed).
+    workingLock = await ensureLockTokenFamilyIdPersisted(workingLock, lockPath);
     const deploymentResourceIds = await buildWorkerDeploymentResourceIds({
       lock: workingLock,
       config,

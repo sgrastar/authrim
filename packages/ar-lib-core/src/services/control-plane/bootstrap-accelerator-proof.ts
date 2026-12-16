@@ -6,6 +6,7 @@ import {
   type CryptoKey,
   type JWK,
 } from 'jose';
+import { encodeInternalSignedStateClaims } from '../../utils/internal-signed-state';
 
 export const BOOTSTRAP_ACCELERATOR_JWS_TYPE = 'authrim-bootstrap-accelerator+jws';
 export const BOOTSTRAP_ACCELERATOR_TTL_SECONDS = 15;
@@ -135,7 +136,7 @@ export async function signBootstrapAcceleratorProof(input: {
   } catch {
     throw new Error('bootstrap_accelerator_private_jwk_import_failed');
   }
-  return new CompactSign(new TextEncoder().encode(JSON.stringify(claims)))
+  return new CompactSign(encodeInternalSignedStateClaims(claims))
     .setProtectedHeader({ alg: 'EdDSA', typ: BOOTSTRAP_ACCELERATOR_JWS_TYPE, kid: keyId })
     .sign(key);
 }

@@ -29,6 +29,7 @@ import { generateKeySet } from '../utils/keys';
 import { generateECKeySet, type ECAlgorithm, type ECCurve } from '../utils/ec-keys';
 import type { OIDCSigningAlgorithm } from '../utils/oidc-signing';
 import { timingSafeEqual } from '../utils/crypto';
+import { ownProtectedHeader, TOKEN_FAMILY_ID_INVALID } from '../utils/token-family';
 import type { Env } from '../types/env';
 import type { KeyStatus } from '../types/admin';
 import { readRequestJsonWithLimit } from '../utils/body-limits';
@@ -190,6 +191,24 @@ async function ensureVcKeyOrRefusal(
 /** An expected refusal returned out of a write-permit scope instead of thrown (see the RPCs). */
 interface Refusal {
   refused: string;
+}
+
+/**
+ * The class-T protected header (the existing one with `authrim_own` added, `x5c` kept), or the
+ * expected refusal when AUTHRIM_TOKEN_FAMILY_ID is invalid: nothing is signed then.
+ */
+function ownHeaderOrRefusal<H extends { alg: string }>(
+  env: Env,
+  header: H
+): { header: H & { authrim_own: string } } | Refusal {
+  try {
+    return { header: ownProtectedHeader(env, header) };
+  } catch (error) {
+    if (error instanceof Error && error.message === TOKEN_FAMILY_ID_INVALID) {
+      return { refused: TOKEN_FAMILY_ID_INVALID };
+    }
+    throw error;
+  }
 }
 
 /** What the certificate issuer needs to know about the active VC signing key. */
@@ -1570,7 +1589,10 @@ export class KeyManager extends DurableObject<Env> {
         credential_configuration_id: configurationId,
         scope: 'credential',
       })
-        .setProtectedHeader({ alg: 'ES256', typ: 'at+jwt', kid: activeKey.kid })
+        // An own token (class T): `authrim_own`, never `authrim_gb` (no account epoch applies).
+        .setProtectedHeader(
+          ownProtectedHeader(this.env, { alg: 'ES256', typ: 'at+jwt', kid: activeKey.kid })
+        )
         .setSubject(userId)
         .setIssuedAt(now)
         .setJti(jti)
@@ -1632,15 +1654,15 @@ export class KeyManager extends DurableObject<Env> {
         // An expected refusal is returned, not thrown: an exception inside a replication write
         // permit is kept as an unconfirmed write and would block a later switch of the primary.
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const header = ownHeaderOrRefusal(this.env, {
+          alg: 'ES256',
+          typ: 'dc+sd-jwt',
+          kid: activeKey.kid,
+          ...x5c,
+        });
+        if ('refused' in header) return header;
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
-        const token = await new SignJWT(payload)
-          .setProtectedHeader({
-            alg: 'ES256',
-            typ: 'dc+sd-jwt',
-            kid: activeKey.kid,
-            ...x5c,
-          })
-          .sign(privateKey);
+        const token = await new SignJWT(payload).setProtectedHeader(header.header).sign(privateKey);
         return { token, kid: activeKey.kid };
       }
     );
@@ -1661,11 +1683,13 @@ export class KeyManager extends DurableObject<Env> {
       const activeKey = await this.#ensureActiveVcES256Key();
       const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
       const token = await new SignJWT(payload)
-        .setProtectedHeader({
-          alg: 'ES256',
-          typ: 'oauth-authz-req+jwt',
-          kid: `${did}#${encodeURIComponent(activeKey.kid)}`,
-        })
+        .setProtectedHeader(
+          ownProtectedHeader(this.env, {
+            alg: 'ES256',
+            typ: 'oauth-authz-req+jwt',
+            kid: `${did}#${encodeURIComponent(activeKey.kid)}`,
+          })
+        )
         .sign(privateKey);
       return { token, kid: activeKey.kid };
     });
@@ -1708,10 +1732,14 @@ export class KeyManager extends DurableObject<Env> {
         ) {
           return { refused: 'x5c_required' };
         }
+        const header = ownHeaderOrRefusal(this.env, {
+          alg: 'ES256',
+          typ: 'oauth-authz-req+jwt',
+          x5c: chain,
+        });
+        if ('refused' in header) return header;
         const privateKey = await importPKCS8(key.privatePEM, 'ES256');
-        const token = await new SignJWT(payload)
-          .setProtectedHeader({ alg: 'ES256', typ: 'oauth-authz-req+jwt', x5c: chain })
-          .sign(privateKey);
+        const token = await new SignJWT(payload).setProtectedHeader(header.header).sign(privateKey);
         return { token, kid: key.kid };
       }
     );
@@ -1814,15 +1842,15 @@ export class KeyManager extends DurableObject<Env> {
               )
             : undefined;
         if (requireX5c && !x5c) return { refused: 'x5c_required' };
+        const header = ownHeaderOrRefusal(this.env, {
+          alg: 'ES256',
+          typ: 'statuslist+jwt',
+          kid: activeKey.kid,
+          ...x5c,
+        });
+        if ('refused' in header) return header;
         const privateKey = await importPKCS8(activeKey.privatePEM, 'ES256');
-        const token = await new SignJWT(payload)
-          .setProtectedHeader({
-            alg: 'ES256',
-            typ: 'statuslist+jwt',
-            kid: activeKey.kid,
-            ...x5c,
-          })
-          .sign(privateKey);
+        const token = await new SignJWT(payload).setProtectedHeader(header.header).sign(privateKey);
         return { token, kid: activeKey.kid };
       }
     );

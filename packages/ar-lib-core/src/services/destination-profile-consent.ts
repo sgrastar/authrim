@@ -121,6 +121,8 @@ export const AUTHORIZATION_SERVER_GRANT_CLAIMS = new Set([
   'authrim_subject_ref',
   'authrim_subject_account',
   'authrim_subject_principal',
+  // An access token's grant bound, written with its header marker by the token signer only.
+  'authrim_grant_bound_ms',
   // An ID-JAG exchange's record of the IdP that issued its subject token.
   'original_issuer',
 ]);

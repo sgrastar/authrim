@@ -7,6 +7,7 @@ import type {
 } from '../repositories/admin/tenant-database-registry';
 import { CompactSign, compactVerify, decodeProtectedHeader, importJWK, type JWK } from 'jose';
 import { ADMIN_ROLES } from '../constants/admin-roles';
+import { assertInternalSignedStatePayload } from '../utils/internal-signed-state';
 
 export const RUNTIME_REGISTRY_SNAPSHOT_VERSION = 4;
 export const DEFAULT_RUNTIME_REGISTRY_SNAPSHOT_TTL_SECONDS = 30 * 60;
@@ -668,6 +669,9 @@ export async function signRuntimeRegistrySnapshotPayloadJws(input: {
   if (getJwkKeyId(privateJwk) && getJwkKeyId(privateJwk) !== keyId) {
     throw new Error('runtime_registry_snapshot_signing_key_id_mismatch');
   }
+  // Class S: refuses a JSON object payload with a top-level `sub` (the bytes are arbitrary here;
+  // a non-JSON key-verification probe passes).
+  assertInternalSignedStatePayload(input.payload);
   const key = await importJWK({ ...privateJwk, kid: keyId, alg: 'EdDSA', use: 'sig' }, 'EdDSA');
   return new CompactSign(input.payload)
     .setProtectedHeader({

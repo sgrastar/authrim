@@ -192,6 +192,8 @@ export const RESERVED_CLAIMS = [
   // What a wallet grant is for and whose sign-in produced it: written by the token endpoint only.
   'authrim_grant_purpose',
   'authrim_grant_subject_type',
+  // An access token's grant bound (ms): written by the token signer only, with its header marker.
+  'authrim_grant_bound_ms',
   'original_issuer',
   // A person's identity assurance: computed from their evidence when an ID token or UserInfo
   // response is made, never stated by a rule (assurance.enabled, the evidence, the claim request

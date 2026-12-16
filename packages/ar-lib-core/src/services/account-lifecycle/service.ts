@@ -330,7 +330,8 @@ async function runTransition(
     const versionMs = nextTransitionVersion(
       now(),
       snapshot.versionMs,
-      settled.state.lifecycleVersionMs
+      settled.state.lifecycleVersionMs,
+      settled.state
     );
     const { deletionPlan, ...request } = input;
     const decision = decideLifecycleTransition(

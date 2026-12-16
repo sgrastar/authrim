@@ -63,7 +63,14 @@ function writeCfMasters(rootDir: string, components: readonly string[] = COMPONE
     writeFileSync(
       join(master, `${component}.cf.json`),
       JSON.stringify({
-        worker: { name: `test-${component}`, env: { GENERATED: { type: 'text', value: 'g' } } },
+        worker: {
+          name: `test-${component}`,
+          env: { GENERATED: { type: 'text', value: 'g' } },
+          // What the conversion of the generated configuration carries for the Durable Object Worker.
+          ...(component === 'ar-lib-core'
+            ? { unsafe: { metadata: { code_update_strategy: { mode: 'immediate' } } } }
+            : {}),
+        },
         generatedFrom: {
           wranglerTomlSha256: cfConfigSourceDigest(
             readFileSync(join(master, `${component}.toml`), 'utf8')

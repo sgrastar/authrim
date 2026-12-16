@@ -32,6 +32,19 @@ import { createAuditLog } from '../utils/audit-log';
 import { readRequestJsonWithLimit } from '../utils/body-limits';
 import { createLogger, type Logger } from '../utils/logger';
 import { isValidTenantIdentifier } from '../utils/tenant-request-policy';
+import { tier2BoundMs } from '../services/account-lifecycle/tier2-bound';
+import {
+  classifyFamilyBound,
+  isNonAccountFamilyOwner,
+  parseFamilyBoundInput,
+  type ClampLegacyFamilyBoundRequest,
+  type ClampLegacyFamilyBoundResponse,
+  type FamilyBoundInput,
+  type FamilyBoundSource,
+  type RevokeFamilyIfCurrentResponse,
+  type SettleFamilyObligationResponse,
+  type StoredFamilyBound,
+} from './refresh-family-bound';
 
 const MAX_ROTATOR_JSON_BODY_BYTES = 512 * 1024;
 const MAX_FAMILY_CACHE_ENTRIES = 1024;
@@ -118,6 +131,19 @@ export interface TokenFamilyV2 {
   allowed_scope: string; // Prevent scope amplification
   resource_aud?: string | string[]; // Original access token resource audience
   auth_context?: RefreshTokenAuthContext; // How the user authenticated for the first grant
+  // Grant bound (A0), additive; absent on families stored before A0. Rotation never changes it.
+  revocation_bound_at_ms?: number;
+  bound_source?: FamilyBoundSource;
+}
+
+/** `createFamilyRpc` result; `bound` is absent only from a rotator that predates A0. */
+export interface CreateFamilyResult {
+  version: number;
+  newJti: string;
+  expiresIn: number;
+  allowedScope: string;
+  resourceAudience?: string | string[];
+  bound?: StoredFamilyBound;
 }
 
 /** A stored list of approved claim names: strings, bounded. */
@@ -127,6 +153,11 @@ function isReleaseApprovalList(value: unknown): value is string[] {
     value.length <= 256 &&
     value.every((name) => typeof name === 'string' && name.length <= 256)
   );
+}
+
+/** A user key or JWT ID given to an A0 RPC: a non-empty, bounded string. */
+function isBoundedIdentifier(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512;
 }
 
 /** A stored sub: a non-empty, bounded string. */
@@ -152,6 +183,11 @@ export interface CreateFamilyRequestV2 {
   releaseApproval?: string[];
   /** The sub the grant's ID token carried, kept across rotations. */
   issuedSubject?: string;
+  /**
+   * The grant bound the creator supplies (A0). Absent from old Workers: the rotator then assigns
+   * the Tier-2 bound itself (`store_assigned`, or `store_unbounded` on a read failure).
+   */
+  bound?: FamilyBoundInput;
 }
 
 /**
@@ -365,12 +401,9 @@ export class RefreshTokenRotator extends DurableObject<Env> {
   /**
    * RPC: Create new token family
    */
-  async createFamilyRpc(request: CreateFamilyRequestV2 | CreateFamilyRequestV3): Promise<{
-    version: number;
-    newJti: string;
-    expiresIn: number;
-    allowedScope: string;
-  }> {
+  async createFamilyRpc(
+    request: CreateFamilyRequestV2 | CreateFamilyRequestV3
+  ): Promise<CreateFamilyResult> {
     return this.createFamily(request);
   }
 
@@ -403,6 +436,167 @@ export class RefreshTokenRotator extends DurableObject<Env> {
     if (!family || family.first_jti !== firstJti) return false;
     await this.revokeFamily(userId, reason);
     return true;
+  }
+
+  /**
+   * RPC (A0, §3.5): settles a code-replay family obligation. Unlike `revokeFamilyIfFirstJtiRpc`,
+   * whose `false` proves nothing, every outcome is versioned and only `revoked`, `absent` and
+   * `replaced` are proof:
+   * 1. the `ownerHint` family issued with `firstJti` → revoked;
+   * 2. otherwise a scan: a live family issued with `firstJti` → revoked, an expired one → replaced;
+   * 3. not found: every family records its `first_jti` → absent; a legacy family (no `first_jti`)
+   *    never rotated whose last JWT ID is `firstJti` → revoked; otherwise unresolved (pending).
+   */
+  async settleFamilyObligationRpc(input: {
+    firstJti: string;
+    ownerHint?: string;
+  }): Promise<SettleFamilyObligationResponse> {
+    await this.initializeState();
+    const firstJti = input?.firstJti;
+    const ownerHint = input?.ownerHint;
+    if (
+      !isBoundedIdentifier(firstJti) ||
+      (ownerHint !== undefined && !isBoundedIdentifier(ownerHint))
+    ) {
+      throw new Error('invalid_request: Invalid family obligation');
+    }
+    const now = Date.now();
+    const settleMatch = async (
+      userId: string,
+      family: TokenFamilyV2
+    ): Promise<SettleFamilyObligationResponse> => {
+      if (family.expires_at <= now) return { v: 1, outcome: 'replaced', owner: userId };
+      await this.revokeFamilyForSettlement(userId, family);
+      return { v: 1, outcome: 'revoked', owner: userId };
+    };
+
+    if (ownerHint !== undefined) {
+      const family = await this.loadFamily(ownerHint);
+      if (family && family.first_jti === firstJti) return settleMatch(ownerHint, family);
+    }
+
+    let everyFamilyRecordsFirstJti = true;
+    let legacyMatch: { userId: string; family: TokenFamilyV2 } | null = null;
+    for (const [key, family] of await this.listStoredFamilies()) {
+      const userId = key.substring(STORAGE_PREFIX.FAMILY.length);
+      if (family?.first_jti === firstJti) {
+        this.validateStoredFamily(userId, family);
+        return settleMatch(userId, family);
+      }
+      if (family?.first_jti === undefined) {
+        everyFamilyRecordsFirstJti = false;
+        if (family?.version === 1 && family.last_jti === firstJti) legacyMatch = { userId, family };
+      }
+    }
+    if (legacyMatch) {
+      this.validateStoredFamily(legacyMatch.userId, legacyMatch.family);
+      return settleMatch(legacyMatch.userId, legacyMatch.family);
+    }
+    return { v: 1, outcome: everyFamilyRecordsFirstJti ? 'absent' : 'unresolved' };
+  }
+
+  /**
+   * RPC (A0, §3.7): revokes the user's family only while the presented token is its current one
+   * (same last JWT ID and version), so a family rotated or re-issued meanwhile is left alone.
+   */
+  async revokeFamilyIfCurrentRpc(
+    userId: string,
+    lastJti: string,
+    version: number,
+    reason?: string
+  ): Promise<RevokeFamilyIfCurrentResponse> {
+    await this.initializeState();
+    if (
+      !isBoundedIdentifier(userId) ||
+      !isBoundedIdentifier(lastJti) ||
+      !Number.isSafeInteger(version) ||
+      version < 1
+    ) {
+      throw new Error('invalid_request: Invalid family revocation');
+    }
+    const family = await this.loadFamily(userId);
+    if (!family) return { v: 1, outcome: 'absent' };
+    if (family.last_jti !== lastJti || family.version !== version) {
+      return { v: 1, outcome: 'not_current' };
+    }
+    await this.revokeFamily(userId, reason ?? 'grant_revoked');
+    return { v: 1, outcome: 'revoked' };
+  }
+
+  /**
+   * RPC (A0, §3.7): at its first admission by A0 code, a pre-A0 family (no bound, no
+   * `bound_source`, `created_at` present) takes `min(created_at, E_admit + 1)` as its bound, with
+   * `bound_source: 'legacy_clamped'`. A CAS on the current token; it only lowers (never raises)
+   * and is the one bound write outside creation. An already clamped family answers its bound.
+   */
+  async clampLegacyFamilyBoundRpc(
+    request: ClampLegacyFamilyBoundRequest
+  ): Promise<ClampLegacyFamilyBoundResponse> {
+    await this.initializeState();
+    if (
+      !isBoundedIdentifier(request?.userId) ||
+      !isBoundedIdentifier(request.lastJti) ||
+      !Number.isSafeInteger(request.version) ||
+      request.version < 1 ||
+      !Number.isSafeInteger(request.boundMs) ||
+      request.boundMs < 1
+    ) {
+      throw new Error('invalid_request: Invalid legacy family bound clamp');
+    }
+    const family = await this.loadFamily(request.userId);
+    if (
+      !family ||
+      family.expires_at <= Date.now() ||
+      family.last_jti !== request.lastJti ||
+      family.version !== request.version
+    ) {
+      return { v: 1, outcome: 'not_current' };
+    }
+    const bound = classifyFamilyBound(family);
+    if (bound !== 'malformed' && bound.kind === 'bound' && bound.source === 'legacy_clamped') {
+      return {
+        v: 1,
+        outcome: 'already',
+        bound: { kind: 'bound', ms: bound.ms, source: 'legacy_clamped' },
+      };
+    }
+    const createdAt = family.created_at;
+    if (
+      bound === 'malformed' ||
+      bound.kind !== 'legacy' ||
+      createdAt === undefined ||
+      !Number.isSafeInteger(createdAt) ||
+      createdAt < 1
+    ) {
+      return { v: 1, outcome: 'not_clampable' };
+    }
+    const ms = Math.min(createdAt, request.boundMs);
+    await this.saveFamily(request.userId, {
+      ...family,
+      revocation_bound_at_ms: ms,
+      bound_source: 'legacy_clamped',
+    });
+    return { v: 1, outcome: 'clamped', bound: { kind: 'bound', ms, source: 'legacy_clamped' } };
+  }
+
+  /**
+   * Deletes a family for an obligation, then logs it. The deletion is the proof; an audit failure
+   * after it is logged, not thrown, so a retry does not find the family gone and stay unresolved.
+   */
+  private async revokeFamilyForSettlement(userId: string, family: TokenFamilyV2): Promise<void> {
+    await this.deleteFamily(userId);
+    try {
+      await this.logCritical({
+        action: 'family_revoked',
+        familyKey: userId,
+        userId,
+        clientId: family.client_id,
+        metadata: { reason: 'authorization_code_replay' },
+        timestamp: Date.now(),
+      });
+    } catch (error) {
+      this.log.error('Failed to audit a family revoked for a code replay', {}, error as Error);
+    }
   }
 
   /**
@@ -627,12 +821,9 @@ export class RefreshTokenRotator extends DurableObject<Env> {
    * V3 extension: If generation and shardIndex are provided, stores them
    * for use in generateJti() to create properly formatted JTIs.
    */
-  async createFamily(request: CreateFamilyRequestV2 | CreateFamilyRequestV3): Promise<{
-    version: number;
-    newJti: string;
-    expiresIn: number;
-    allowedScope: string;
-  }> {
+  async createFamily(
+    request: CreateFamilyRequestV2 | CreateFamilyRequestV3
+  ): Promise<CreateFamilyResult> {
     await this.initializeState();
     if (
       !request.jti.trim() ||
@@ -678,6 +869,14 @@ export class RefreshTokenRotator extends DurableObject<Env> {
       }
     }
 
+    const boundInput = parseFamilyBoundInput(request.bound);
+    // The epoch read is a non-storage await: done before the clock is read and the write composed.
+    const boundFields = await this.resolveFamilyBound(
+      normalizedTenantId,
+      request.userId,
+      boundInput
+    );
+
     const now = Date.now();
     const expiresAt = now + request.ttl * 1000;
     const resourceAudience = normalizeResourceAudience(request.resourceAudience);
@@ -702,6 +901,7 @@ export class RefreshTokenRotator extends DurableObject<Env> {
         release_approval: [...request.releaseApproval],
       }),
       ...(request.issuedSubject !== undefined && { issued_subject: request.issuedSubject }),
+      ...boundFields,
     };
 
     const writes: Record<string, unknown> = {
@@ -744,14 +944,39 @@ export class RefreshTokenRotator extends DurableObject<Env> {
       timestamp: now,
     });
 
-    // Response format consistent with rotate endpoint
+    // Response format consistent with rotate endpoint, plus the echo of the stored bound.
+    const bound = classifyFamilyBound(family);
     return {
       version: family.version,
       newJti: family.last_jti,
       expiresIn: request.ttl,
       allowedScope: family.allowed_scope,
       ...(family.resource_aud && { resourceAudience: family.resource_aud }),
+      ...(bound !== 'malformed' && bound.kind !== 'legacy' ? { bound } : {}),
     };
+  }
+
+  /**
+   * The bound fields of a new family (§3.7): a supplied bound is recorded as `supplied`. A caller
+   * without one is an old Worker (or a Tier-2 caller whose read failed): the rotator assigns the
+   * Tier-2 bound `(revokedAfterMs ?? 0) + 1` (`store_assigned`), or records `store_unbounded` when
+   * its own read fails, and the creation still succeeds. A non-account family (admin agent, owner
+   * `agf_…`) gets nothing and makes no epoch read; it is echoed as `non_account` (§4.2).
+   */
+  private async resolveFamilyBound(
+    tenantId: string,
+    userId: string,
+    input: FamilyBoundInput | undefined
+  ): Promise<Pick<TokenFamilyV2, 'revocation_bound_at_ms' | 'bound_source'>> {
+    if (isNonAccountFamilyOwner(userId)) {
+      if (input) throw new Error('invalid_request: Grant bound on a non-account family');
+      return {};
+    }
+    if (input) return { revocation_bound_at_ms: input.ms, bound_source: 'supplied' };
+    const decision = await tier2BoundMs(this.env, { tenantId, userId });
+    return decision.kind === 'bound'
+      ? { revocation_bound_at_ms: decision.ms, bound_source: 'store_assigned' }
+      : { bound_source: 'store_unbounded' };
   }
 
   /**
@@ -1213,6 +1438,7 @@ export class RefreshTokenRotator extends DurableObject<Env> {
           ...(body.authContext !== undefined && { authContext: body.authContext }),
           // The ID token's sub at the original authentication (validated by createFamily).
           ...(body.issuedSubject !== undefined && { issuedSubject: body.issuedSubject }),
+          ...(body.bound !== undefined && { bound: body.bound }),
           ...(body.generation !== undefined &&
             body.shardIndex !== undefined && {
               generation: body.generation,
