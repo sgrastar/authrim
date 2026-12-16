@@ -208,3 +208,24 @@ it('does not let readback accept 0 for a list an admin credential references', a
   verifier.expectStatusListHaip({ legacy: true });
   await expect(verifier.verifyRows(listPolicy, manifest, listRows)).rejects.toThrow();
 });
+
+it('only counts credentials of its own tenant', async () => {
+  const target = await SqliteRestoreTarget.open(input());
+  const listRows = [upgradeLegacySqliteRowJson('core.status_lists', oldList('plain'))];
+  const credentialRows = [
+    upgradeLegacySqliteRowJson(
+      'core.issued_credentials',
+      oldCredential('c1', 'plain', 'https://example.com/other')
+    ),
+  ];
+  await target.writeRows(listPolicy, manifest, listRows);
+  await target.writeRows(credentialPolicy, manifest, credentialRows);
+  // Another tenant's administrator credential on the same internal id: neither a reference
+  // that keeps the flag at 1 nor a credential that breaks the usage count.
+  db.exec(
+    `INSERT INTO issued_credentials(id, tenant_id, status_list_internal_id, credential_type)
+     VALUES ('foreign', 'other-tenant', 'i-plain', '${ADMIN}')`
+  );
+  await target.remarkStatusListHaip(listPolicy, { legacy: true });
+  expect(lists()).toEqual([{ id: 'plain', haip: 0 }]);
+});

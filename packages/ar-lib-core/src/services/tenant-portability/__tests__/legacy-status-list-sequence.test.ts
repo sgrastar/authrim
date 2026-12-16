@@ -15,12 +15,16 @@ import type { TenantBundleManifest } from '../bundle-manifest';
 import { SQLITE_COLUMNS_ADDED_LATER } from '../legacy-sqlite-compat';
 const ADDED = SQLITE_COLUMNS_ADDED_LATER[0].columns.map(({ column }) => column);
 let admin: DatabaseSync, target: DatabaseSync, now: number;
+// Readback statements for status list rows (the flag comparison), in issue order.
+const readbacks: string[] = [];
 function adapter(db: DatabaseSync) {
   return {
     async query<T>(sql: string, params: unknown[] = []) {
+      if (sql.includes('CASE WHEN') && sql.includes('haip_signing_required')) readbacks.push(sql);
       return db.prepare(sql).all(...(params as SQLInputValue[])) as T[];
     },
     async queryOne<T>(sql: string, params: unknown[] = []) {
+      if (sql.includes('CASE WHEN') && sql.includes('haip_signing_required')) readbacks.push(sql);
       return (db.prepare(sql).get(...(params as SQLInputValue[])) as T) ?? null;
     },
     async execute(sql: string, params: unknown[] = []) {
@@ -116,6 +120,7 @@ CREATE INDEX idx_core_snapshot_boundaries_tenant
 `;
 
 beforeEach(async () => {
+  readbacks.length = 0;
   admin = new DatabaseSync(':memory:');
   target = new DatabaseSync(':memory:');
   now = 101;
@@ -404,15 +409,38 @@ it('corrects a 0 on a list an admin credential references, in a current-schema b
   await finish();
 });
 
-it('reads back many lists across verification groups, an admin list among normal ones', async () => {
-  const lists = [oldList('admin', 1), ...Array.from({ length: 9 }, (_, i) => oldList(`n${i}`, 1))];
-  const credentials = [
-    oldCredential('c0', 'admin', ADMIN),
-    ...Array.from({ length: 9 }, (_, i) => oldCredential(`c${i + 1}`, `n${i}`, plain)),
+it('reads back many current-schema lists in several statements, the admin list only in the first', async () => {
+  const lists = [
+    current('admin', '0'),
+    ...Array.from({ length: 20 }, (_, i) => current(`n${String(i).padStart(2, '0')}`, '1')),
   ];
-  const { finish } = await runSequence(lists, credentials);
-  expect(Object.values(flags()).filter((flag) => flag === 1)).toHaveLength(1);
+  const credentials = [
+    currentCredential('c0', 'admin', ADMIN),
+    ...Array.from({ length: 20 }, (_, i) =>
+      currentCredential(`c${i + 1}`, `n${String(i).padStart(2, '0')}`, plain)
+    ),
+  ];
+  const { finish } = await runSequence(lists, credentials, 'current');
+  // The admin 0 is corrected; the 1 of every other list the backup carried stays.
+  expect(Object.values(flags()).every((flag) => flag === 1)).toBe(true);
+  readbacks.length = 0;
   await finish();
+  // More than one readback statement was needed to cover the lists.
+  expect(readbacks.length).toBeGreaterThan(1);
+});
+
+it('catches a changed list in a later readback group of a current-schema backup', async () => {
+  const ids = Array.from({ length: 20 }, (_, i) => `n${String(i).padStart(2, '0')}`);
+  const { finish } = await runSequence(
+    [current('admin', '0'), ...ids.map((id) => current(id, '1'))],
+    [
+      currentCredential('c0', 'admin', ADMIN),
+      ...ids.map((id, i) => currentCredential(`c${i + 1}`, id, plain)),
+    ],
+    'current'
+  );
+  target.exec("UPDATE status_lists SET encoded_list = 'tampered' WHERE id = 'n19'");
+  await expect(finish()).rejects.toThrow();
 });
 
 describe('the sealed readback compares the re-marked value exactly', () => {

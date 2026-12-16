@@ -312,13 +312,15 @@ export async function invalidateSqliteRestoreTarget(input: {
 /** An administrator credential references the status list of `table`. */
 function haipAdminReference(table: string): string {
   return `EXISTS (SELECT 1 FROM "issued_credentials" AS "legacy_credential"
-             WHERE "legacy_credential"."status_list_internal_id" = ${table}."internal_id"
+             WHERE "legacy_credential"."tenant_id" = ${table}."tenant_id"
+               AND "legacy_credential"."status_list_internal_id" = ${table}."internal_id"
                AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')`;
 }
 /** Every issued slot of the list has a restored credential: its credential data is complete. */
 function haipCredentialsComplete(table: string): string {
   return `${table}."used_count" = (SELECT count(*) FROM "issued_credentials" AS "legacy_count"
-                WHERE "legacy_count"."status_list_internal_id" = ${table}."internal_id")`;
+                WHERE "legacy_count"."tenant_id" = ${table}."tenant_id"
+                  AND "legacy_count"."status_list_internal_id" = ${table}."internal_id")`;
 }
 
 /** An isolated staging database. Activation and the whole import plan remain coordinator-owned. */

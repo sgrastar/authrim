@@ -777,25 +777,46 @@ export async function restoreVerifiedPostgresFamily(
                  WHERE c.tenant_id = s.tenant_id AND c.status_list_internal_id = s.internal_id)`,
           [tenantId, ADMIN_CREDENTIAL_TYPE]
         );
+      // What the two statements above must have produced, from the backup's own flag, the era
+      // and the restored credentials; the read-back flag has to equal it exactly.
+      const usage = await client.query<{ list: string | null; total: string; admin: boolean }>(
+        `SELECT c.status_list_internal_id AS list, count(*) AS total,
+                coalesce(bool_or(c.credential_type = $2), false) AS admin
+           FROM issued_credentials c
+          WHERE c.tenant_id = $1 AND c.status_list_internal_id IS NOT NULL
+          GROUP BY c.status_list_internal_id`,
+        [tenantId, ADMIN_CREDENTIAL_TYPE]
+      );
+      const credentialsOf = new Map(
+        usage.rows.map((row) => [String(row.list), { total: String(row.total), admin: row.admin }])
+      );
       const selected = await client.query<Record<string, unknown>>(
         `SELECT ${returnedNames.join(',')} FROM ${identifier(spec.table)} WHERE ${identifier(spec.tenantColumn)} = $1`,
         [tenantId]
       );
       if (selected.rowCount !== expected.size) invalid();
       const flag = spec.columns.indexOf('haip_signing_required');
+      const internalId = spec.columns.indexOf('internal_id');
+      const usedCount = spec.columns.indexOf('used_count');
+      if (flag < 0 || internalId < 0 || usedCount < 0) invalid();
       const observed = new Map<string, NormalizedValue[]>();
       for (const row of selected.rows) {
         const key = JSON.stringify(spec.primaryKey.map((column) => String(row[column])));
         if (observed.has(key)) invalid();
         const values = returnedRow(row, spec, extended);
         const before = expected.get(key);
-        // Only the flag may differ from the restored row, and only to 0 or 1.
-        if (
-          !before ||
-          before.some((value, index) => index !== flag && value !== values[index]) ||
-          (values[flag] !== '0' && values[flag] !== '1')
-        )
+        // Only the flag may differ from the restored row, and only to the value the re-mark
+        // defines: 1 for a list an administrator credential references; for an older backup 0
+        // when its credential data is complete; otherwise the restored value.
+        if (!before || before.some((value, index) => index !== flag && value !== values[index]))
           invalid();
+        const credentials = credentialsOf.get(String(values[internalId]));
+        const wanted = credentials?.admin
+          ? '1'
+          : legacy && String(values[usedCount]) === (credentials?.total ?? '0')
+            ? '0'
+            : before[flag];
+        if (values[flag] !== wanted) invalid();
         observed.set(key, values);
       }
       tableReceipts.set(spec.datasetId, {

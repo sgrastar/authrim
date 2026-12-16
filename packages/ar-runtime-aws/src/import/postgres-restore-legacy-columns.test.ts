@@ -139,6 +139,8 @@ type Row = Record<string, unknown>;
 class FakePg {
   tables = new Map<string, Row[]>();
   journal: Row[] = [];
+  /** Make the HAIP statements misbehave, to prove the read-back does not trust them. */
+  faults = { skipRaise: false, raiseAlsoLowers: false, lowerIgnoresConditions: false };
   readonly client = {
     connect: async () => undefined,
     end: async () => undefined,
@@ -173,17 +175,32 @@ class FakePg {
         );
         const admin = referencing.some((c) => c.credential_type === values[1]);
         if (entry.tenant_id !== values[0]) continue;
-        if (raise && entry.haip_signing_required === '0' && admin)
+        if (raise && entry.haip_signing_required === '0' && admin && !this.faults.skipRaise)
           entry.haip_signing_required = '1';
+        if (raise && this.faults.raiseAlsoLowers && !admin) entry.haip_signing_required = '0';
         if (
           !raise &&
           entry.haip_signing_required === '1' &&
-          !admin &&
-          entry.used_count === String(referencing.length)
+          (this.faults.lowerIgnoresConditions ||
+            (!admin && entry.used_count === String(referencing.length)))
         )
           entry.haip_signing_required = '0';
       }
       return ok();
+    }
+    if (text.startsWith('SELECT c.status_list_internal_id AS list')) {
+      const perList = new Map<string, { total: number; admin: boolean }>();
+      for (const c of this.tables.get('issued_credentials') ?? []) {
+        if (c.tenant_id !== values[0] || c.status_list_internal_id == null) continue;
+        const key = c.status_list_internal_id as string;
+        const entry = perList.get(key) ?? { total: 0, admin: false };
+        entry.total++;
+        entry.admin ||= c.credential_type === values[1];
+        perList.set(key, entry);
+      }
+      return ok(
+        [...perList].map(([list, e]) => ({ list, total: String(e.total), admin: e.admin }))
+      );
     }
     let m = /^SELECT 1 FROM "(\w+)" WHERE "(\w+)" = \$1 LIMIT 1/u.exec(text);
     if (m) return ok((this.tables.get(m[1]) ?? []).filter((r) => r[m![2]] === values[0]));
@@ -280,6 +297,50 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
     // 'plain' stays 1 and 'zero' stays 0, but a list holding an admin credential is never 0.
     expect(haip(fake)).toEqual({ plain: '1', 'admin-list': '1', zero: '0' });
     await expect(verify(fake)).resolves.toEqual(receipt);
+  });
+
+  describe('does not trust the HAIP statements', () => {
+    const current = {
+      'core.status_lists': [list('admin-list', [], '0'), list('other', [], '1')],
+      'core.issued_credentials': [
+        credential('c1', 'admin-list', ADMIN, []),
+        credential('c2', 'other', 'https://example.test/other', []),
+      ],
+    };
+    it('accepts the expected flags of a current-schema backup', async () => {
+      const fake = new FakePg();
+      await restore(fake, current);
+      expect(haip(fake)).toEqual({ 'admin-list': '1', other: '1' });
+    });
+
+    it('rejects a restore where the admin correction was not applied', async () => {
+      const fake = new FakePg();
+      fake.faults.skipRaise = true;
+      await expect(restore(fake, current)).rejects.toThrow();
+    });
+
+    it('rejects a restore where a normal list was wrongly lowered', async () => {
+      const fake = new FakePg();
+      fake.faults.raiseAlsoLowers = true;
+      await expect(restore(fake, current)).rejects.toThrow();
+    });
+
+    it('rejects an old-backup list lowered without complete credential data', async () => {
+      const fake = new FakePg();
+      fake.faults.lowerIgnoresConditions = true;
+      await expect(
+        restore(fake, {
+          'core.status_lists': [
+            list('admin-list'),
+            list('partial-list', ['haip_signing_required'], '1', '5'),
+          ],
+          'core.issued_credentials': [
+            credential('c1', 'admin-list', ADMIN),
+            credential('c3', 'partial-list', 'https://example.test/other'),
+          ],
+        })
+      ).rejects.toThrow();
+    });
   });
 
   it('rejects a partial set of the added issued_credentials columns', async () => {

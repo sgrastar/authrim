@@ -534,6 +534,31 @@ function orderDatasets<T extends { targetId: string; policy: DatasetInput['polic
   if (ordered.length !== datasets.length) throw fail();
   return ordered;
 }
+/**
+ * A physical table (of one target) may back several datasets only when they are row partitions of
+ * it: identical registered schemas and pairwise disjoint, non-empty partition lists. Anything else
+ * would let two datasets claim the same rows. Mirrors the import adapter's registration check.
+ */
+function sharesTablesOnlyByPartition(
+  datasets: readonly Pick<DatasetInput, 'targetId' | 'policy'>[]
+): boolean {
+  const byTable = new Map<string, DatasetInput['policy'][]>();
+  for (const { targetId, policy } of datasets) {
+    const key = JSON.stringify([targetId, policy.schema.table]);
+    byTable.set(key, [...(byTable.get(key) ?? []), policy]);
+  }
+  for (const group of byTable.values()) {
+    if (group.length === 1) continue;
+    const partitions = group.flatMap((policy) => policy.partitions ?? []);
+    if (
+      new Set(group.map((policy) => JSON.stringify(policy.schema))).size !== 1 ||
+      group.some((policy) => !policy.partitions?.length) ||
+      new Set(partitions).size !== partitions.length
+    )
+      return false;
+  }
+  return true;
+}
 /** Installed planner supplies complete dependency order after validating the fixed input set. */
 export async function persistSqliteRestoreSequence(
   inventory: TenantBackupRestorePlanInventoryPort,
@@ -588,10 +613,7 @@ export async function persistSqliteRestoreSequence(
     )
       throw fail();
   }
-  if (
-    jobs.some((job) => job.targetOrdinal >= ordinal) ||
-    new Set(jobs.map((job) => JSON.stringify([job.targetId, job.table]))).size !== jobs.length
-  )
+  if (jobs.some((job) => job.targetOrdinal >= ordinal) || !sharesTablesOnlyByPartition(pinned))
     throw fail();
   await inventory.append(
     ordinal,
