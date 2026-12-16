@@ -512,7 +512,7 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       900,
       expect.any(String),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
   });
 
@@ -547,7 +547,7 @@ describe('Admin Agent token endpoint', () => {
       'kid-rotated',
       900,
       expect.any(String),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
   });
 
@@ -735,7 +735,7 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       900,
       expect.any(String),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
     expect(mocks.createAccessToken.mock.calls[0][4]).toBe(
       mocks.consumeCodeRpc.mock.calls[0][0].accessTokenJti
@@ -749,7 +749,7 @@ describe('Admin Agent token endpoint', () => {
       expect.any(Number),
       expect.any(String),
       expect.any(Number),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'agent.token.issued', grantId: 'grant-1' })
@@ -807,7 +807,7 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       900,
       expect.any(String),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
   });
 
@@ -1115,7 +1115,8 @@ describe('Admin Agent token endpoint', () => {
       expect.anything(),
       expect.any(String),
       300,
-      expect.any(String)
+      expect.any(String),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
   });
 
@@ -1274,7 +1275,7 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       300,
       expect.any(String),
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
     await expect(response.json()).resolves.toMatchObject({ expires_in: 300 });
   });
@@ -1363,7 +1364,8 @@ describe('Admin Agent token endpoint', () => {
       {},
       'kid-1',
       900,
-      expect.any(String)
+      expect.any(String),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(mocks.createRefreshToken).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -1373,7 +1375,8 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       expect.any(Number),
       expect.any(String),
-      expect.any(Number)
+      expect.any(Number),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'agent.token.refreshed' })

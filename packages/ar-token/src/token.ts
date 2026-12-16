@@ -126,6 +126,7 @@ import {
   createSigningKeyCache,
   getRs256VerificationKeyFromPorts,
   getTenantSigningKey,
+  resolveAccountDataContext,
   resolveAccountDataContextFromHono,
   recordDeviceSecretRouteHint,
   resolveDeviceSecretRouteHint,
@@ -150,6 +151,8 @@ import {
   tokenExchangeCeilingRefusal,
   mintBoundOptions,
   parseStoredFamilyBound,
+  tier2BoundMs,
+  type GrantBoundInput,
   type MintBoundDecision,
   type RegisterIssuedTokensV2Request,
 } from '@authrim/ar-lib-core';
@@ -165,7 +168,17 @@ import {
   registerCodeTokens,
   revokeExactRefreshFamily,
   settleCode,
+  sourceTokenBoundPlan,
+  admitExchangeSource,
+  type ExchangeSource,
+  tier2FamilyGrantDecision,
 } from './grant-bound';
+import {
+  OWN_ASSERTION_REFUSED_DESCRIPTION,
+  ownAssertionRule,
+  ownAssertionRuleForToken,
+  reportOwnIssuerTrustEntries,
+} from './own-assertion-entry';
 import {
   createIDToken,
   createAccessToken,
@@ -1042,7 +1055,7 @@ async function abandonCodeIssuance(
   c: Context<{ Bindings: Env }>,
   input: {
     mode: 'authority' | 'legacy';
-    store: unknown;
+    codeStub: unknown;
     obligations: RegisterIssuedTokensV2Request;
     metric: string;
     reason: string;
@@ -1058,7 +1071,7 @@ async function abandonCodeIssuance(
   }
   const handOff =
     input.mode === 'authority'
-      ? await handOffCodeObligations(input.store, input.obligations)
+      ? await handOffCodeObligations(input.codeStub, input.obligations)
       : null;
   const fields = {
     metric: input.metric,
@@ -1233,6 +1246,88 @@ async function deriveIssuedSubject(
         response: idTokenReleaseFailureResponse(c, derived.failure),
         failure: derived.failure,
       };
+}
+
+/**
+ * An access token issued before `token_use` existed (#381) to a client or admin principal:
+ * a JWT ID, no `token_use`, and the claims the principal's issuance path signed then and still
+ * signs (`client:<client_id>`; `machine:<actor_id>` with actor_type machine; `admin_user:<id>`
+ * with its Agent Grant and actor mode). Its sub is in a non-account namespace, which no account
+ * id can be (account ids are generated: nanoid alphabet or UUID, never a `:`), so it is not
+ * resolved or admitted as an account.
+ */
+function legacyNonAccountPrincipal(payload: Record<string, unknown>): boolean {
+  return (
+    payload.token_use === undefined &&
+    typeof payload.jti === 'string' &&
+    payload.jti.length > 0 &&
+    nonAccountPrincipalKind({ ...payload, token_use: 'access' }) !== null
+  );
+}
+
+/**
+ * Which account a Token Exchange source (subject or actor) names, given the user id it opened to;
+ * the one rule for both, so they cannot diverge. A tenant account → `account`. An externally
+ * asserted subject (no sealed reference) with no lookup entry and no authentication state was
+ * never an account → `external_never_account`; one that was (deleted) is refused. Otherwise a
+ * missing account is refused, and a failed read is `unavailable`. Only the subject's resolution
+ * caches its account on the request; an actor's never replaces it.
+ */
+async function resolveExchangeSourceAccount(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  input: {
+    userId: string;
+    external: boolean;
+    hasReference: boolean;
+    role: 'subject' | 'actor';
+    payload: Record<string, unknown>;
+  }
+): Promise<ExchangeSource | { kind: 'refused' } | { kind: 'unavailable' }> {
+  if (legacyNonAccountPrincipal(input.payload)) return { kind: 'none' };
+  const log = getLogger(c).module('TOKEN');
+  try {
+    if (input.role === 'subject') {
+      // The subject is the request's account: cached on the request, as the handler reads it on.
+      await resolveAccountDataContextFromHono(c, input.userId);
+    } else {
+      // The actor is another account: resolved by explicit arguments, never cached on the
+      // request (the request's account stays the subject's).
+      await resolveAccountDataContext(c.env, { tenantId, accountId: input.userId });
+    }
+    return { kind: 'account', userId: input.userId };
+  } catch (error) {
+    const code = error instanceof Error ? error.message : 'account_data_route_unavailable';
+    log.warn(`Token exchange ${input.role} account route resolution failed`, { error: code });
+    const noAccount =
+      code === 'account_data_route_not_found' || code === 'account_data_account_id_invalid';
+    if (noAccount && input.external && !input.hasReference) {
+      let lifecycle: string | null = null;
+      if (code === 'account_data_route_not_found') {
+        try {
+          lifecycle = (await readAccountAuthenticationState(c.env, tenantId, input.userId))
+            .lifecycle;
+        } catch (stateError) {
+          if (
+            !(stateError instanceof Error) ||
+            stateError.message !== 'session_revocation_identity_invalid'
+          ) {
+            log.error(
+              `Failed to read the authentication state of a token exchange ${input.role}`,
+              {},
+              stateError as Error
+            );
+            return { kind: 'unavailable' };
+          }
+        }
+      }
+      return lifecycle !== null
+        ? { kind: 'refused' }
+        : { kind: 'external_never_account', userId: input.userId };
+    }
+    if (noAccount || code === 'lookup_destination_revalidation_failed') return { kind: 'refused' };
+    return { kind: 'unavailable' };
+  }
 }
 
 /**
@@ -3238,7 +3333,7 @@ async function handleAuthorizationCodeGrant(
       abandonIssuedToken: (jti, accessTokenExpiresAtMs, revoke) =>
         abandonCodeIssuance(c, {
           mode: codeAuthorityMode,
-          store: authCodeStore,
+          codeStub: authCodeStore,
           obligations: {
             tenantId,
             code: validCode,
@@ -3806,7 +3901,7 @@ async function handleAuthorizationCodeGrant(
     };
     await abandonCodeIssuance(c, {
       mode: codeAuthorityMode,
-      store: authCodeStore,
+      codeStub: authCodeStore,
       obligations: {
         tenantId: getTenantIdFromContext(c),
         code: validCode,
@@ -5953,8 +6048,16 @@ async function handleJWTBearerGrant(
     );
   }
 
+  // D16: an own token is not an assertion (token exchange is its route). Refused from the
+  // unverified header and payload, before any trust entry is looked up, even with none configured.
+  if (ownAssertionRuleForToken(c, assertion)) {
+    return oauthError(c, 'invalid_grant', OWN_ASSERTION_REFUSED_DESCRIPTION, 400);
+  }
+
   // Parse trusted issuers from environment
   const trustedIssuers = parseTrustedIssuers(c.env.TRUSTED_JWT_ISSUERS);
+  // D17: entries naming a known own issuer are reported, never removed.
+  reportOwnIssuerTrustEntries(c, trustedIssuers.keys());
 
   if (trustedIssuers.size === 0) {
     return c.json(
@@ -6141,6 +6244,12 @@ async function handleJWTBearerGrant(
     // The assertion issuer vouches for the subject, which need not be one of the tenant's accounts.
     [ACCESS_TOKEN_SUBJECT_ISSUER_CLAIM]: claims.iss,
   };
+  // Tier 2 (external issuer): the read-only epoch-relative bound, unmarked when it cannot be read;
+  // no admission. The sub is the issuer's; whether it names an account is the consumers' question.
+  const jwtBearerBound = await tier2BoundMs(c.env, {
+    tenantId: getTenantIdFromContext(c),
+    userId: claims.sub,
+  });
 
   let accessToken: string;
   let accessTokenJti: string = '';
@@ -6152,7 +6261,8 @@ async function handleJWTBearerGrant(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(jwtBearerBound), tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -6797,6 +6907,13 @@ async function handleDeviceCodeGrant(
     accessTokenClaims.authrim_resource_permissions = idLevelPermissions;
   }
 
+  // Tier 2 (device approval): the read-only epoch-relative bound for the token and the family it
+  // starts, unmarked when it cannot be read; no admission.
+  const deviceBound = await tier2FamilyGrantDecision(c.env, {
+    tenantId,
+    userId: metadata.sub,
+  });
+
   let accessToken: string;
   let accessTokenJti: string = '';
   try {
@@ -6807,7 +6924,8 @@ async function handleDeviceCodeGrant(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(deviceBound), tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -6842,6 +6960,10 @@ async function handleDeviceCodeGrant(
           consentGeneration: deviceConsentWithdrawal.generation,
           releaseApproval: deviceReleaseApproval ?? [],
           issuedSubject: issuedSub,
+          // Without a bound (an unmarked decision) the rotator assigns its own Tier-2 bound.
+          ...(deviceBound.kind === 'bound'
+            ? { bound: { kind: 'bound' as const, ms: deviceBound.ms } }
+            : {}),
         });
         refreshJti = familyResult.jti;
         const familyWithdrawn = familyConsentGenerationError(
@@ -6899,7 +7021,9 @@ async function handleDeviceCodeGrant(
         privateKey,
         keyId,
         refreshTokenExpiry,
-        refreshJti // V3: Pass pre-generated sharded JTI
+        refreshJti, // V3: Pass pre-generated sharded JTI
+        undefined,
+        { tokenFamily: c.env }
       );
       refreshToken = result.token;
 
@@ -7500,6 +7624,10 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     accessTokenClaims.authrim_resource_permissions = idLevelPermissions;
   }
 
+  // Tier 2 (CIBA approval): the read-only epoch-relative bound for the token and the family it
+  // starts, unmarked when it cannot be read; no admission.
+  const cibaBound = await tier2FamilyGrantDecision(c.env, { tenantId, userId: metadata.sub });
+
   // Generate region-aware JTI for token revocation sharding
   const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, getTenantIdFromContext(c));
   const { token: accessToken, jti: tokenJti } = await createAccessToken(
@@ -7507,7 +7635,8 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
     privateKey,
     kid,
     expiresIn,
-    regionAwareJti
+    regionAwareJti,
+    { ...mintBoundOptions(cibaBound), tokenFamily: c.env }
   );
 
   // Calculate at_hash for ID token
@@ -7623,6 +7752,10 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
         consentGeneration: cibaConsentWithdrawal.generation,
         releaseApproval: cibaReleaseApproval ?? [],
         issuedSubject: issuedSub,
+        // Without a bound (an unmarked decision) the rotator assigns its own Tier-2 bound.
+        ...(cibaBound.kind === 'bound'
+          ? { bound: { kind: 'bound' as const, ms: cibaBound.ms } }
+          : {}),
       });
       refreshTokenJti = cibaFamilyResult.jti;
       const familyWithdrawn = familyConsentGenerationError(
@@ -7674,7 +7807,9 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       privateKey,
       kid,
       refreshExpiresIn,
-      refreshTokenJti // V3: Pass pre-generated sharded JTI
+      refreshTokenJti, // V3: Pass pre-generated sharded JTI
+      undefined,
+      { tokenFamily: c.env }
     ));
 
     if (!cibaFamilyResult) {
@@ -8415,6 +8550,12 @@ async function handleTokenExchangeGrant(
   // ID-JAG: subject_token comes from external IdP, verify against allowedIssuers
   let originalIssuer: string | undefined;
   if (isIdJagTokenRequest) {
+    // D16: an own token is not an ID-JAG subject (exchange it as a first-party token instead).
+    // Refused from the unverified header and payload, before the allowed issuers are consulted.
+    if (ownAssertionRule(c, subjectTokenHeader, subjectTokenPayload)) {
+      return oauthError(c, 'invalid_grant', OWN_ASSERTION_REFUSED_DESCRIPTION, 400);
+    }
+
     // Validate subject_token issuer against allowed issuers
     if (!subjectIssuer) {
       return oauthError(c, 'invalid_grant', 'Subject token is missing issuer (iss) claim', 400);
@@ -8732,46 +8873,20 @@ async function handleTokenExchangeGrant(
       });
       return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
     }
-    let subjectHasAccount = true;
-    try {
-      await resolveAccountDataContextFromHono(c, accountUserId);
-    } catch (error) {
-      const code = error instanceof Error ? error.message : 'account_data_route_unavailable';
-      log.warn('Token exchange subject account route resolution failed', { error: code });
-      const noAccount =
-        code === 'account_data_route_not_found' || code === 'account_data_account_id_invalid';
-      if (noAccount && subjectExternalIssuer && typeof subjectReference !== 'string') {
-        // An externally asserted subject that is not one of the tenant's accounts. One that was
-        // (deleted: its lookup entry is gone, its authentication state stays) is still refused.
-        let lifecycle: string | null = null;
-        if (code === 'account_data_route_not_found') {
-          try {
-            lifecycle = (await readAccountAuthenticationState(c.env, tenantId, accountUserId))
-              .lifecycle;
-          } catch (stateError) {
-            if (
-              !(stateError instanceof Error) ||
-              stateError.message !== 'session_revocation_identity_invalid'
-            ) {
-              log.error(
-                'Failed to read the authentication state of a token exchange subject',
-                {},
-                stateError as Error
-              );
-              return oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503);
-            }
-          }
-        }
-        if (lifecycle !== null) {
-          return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
-        }
-        subjectHasAccount = false;
-      } else if (noAccount || code === 'lookup_destination_revalidation_failed') {
-        return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
-      } else {
-        return oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503);
-      }
+    const subjectSource = await resolveExchangeSourceAccount(c, tenantId, {
+      userId: accountUserId,
+      external: Boolean(subjectExternalIssuer),
+      hasReference: typeof subjectReference === 'string',
+      role: 'subject',
+      payload: subjectTokenPayload,
+    });
+    if (subjectSource.kind === 'refused') {
+      return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
     }
+    if (subjectSource.kind === 'unavailable') {
+      return oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503);
+    }
+    const subjectHasAccount = subjectSource.kind === 'account';
     if (subjectHasAccount) {
       subjectAccountUserId = accountUserId;
       let subjectConsentState: OAuthClientConsentRevocationState;
@@ -8804,6 +8919,67 @@ async function handleTokenExchangeGrant(
           [SUBJECT_REFERENCE_CLAIM]: subjectReference,
         }),
       };
+    }
+  }
+
+  // A0 (§4.5): the bound the exchanged token carries. A first-party source naming an account is
+  // admitted against it with its own bound (marked) or its conservative iat bound (unmarked,
+  // clamped), and rechecked before the response; a refused source mints nothing. An ID-JAG subject
+  // is external (own ones were refused above): Tier 2. A subject that names no account: none.
+  let subjectBound: MintBoundDecision;
+  const exchangeRechecks: { userId: string; bound: GrantBoundInput; description: string }[] = [];
+  const elevationUserTarget =
+    elevationGrantContext?.request.target_subject_type === 'user'
+      ? elevationGrantContext.request.target_subject_id
+      : null;
+  const admittedSubjectAccount =
+    subjectAccountUserId ??
+    elevationUserTarget ??
+    (subjectNamesAccount &&
+    !subjectExternalIssuer &&
+    subjectAccountSource === 'sub' &&
+    subjectUserId !== undefined
+      ? subjectUserId
+      : null);
+  const subjectBoundPlan = () =>
+    sourceTokenBoundPlan(subjectTokenHeader, subjectTokenPayload, {
+      idToken:
+        subject_token_type === 'urn:ietf:params:oauth:token-type:id_token' ||
+        subjectTokenPayload.token_use === 'id',
+    });
+  if (isIdJagTokenRequest) {
+    subjectBound =
+      subjectUserId !== undefined
+        ? await tier2BoundMs(c.env, { tenantId, userId: subjectUserId })
+        : { kind: 'unmarked' };
+  } else {
+    // An Authrim token for an externally asserted subject not resolved to an account here is not
+    // admitted (a never-account subject has no epoch); see admitExchangeSource.
+    const source: ExchangeSource =
+      admittedSubjectAccount !== null
+        ? { kind: 'account', userId: admittedSubjectAccount }
+        : subjectExternalIssuer && subjectUserId !== undefined
+          ? { kind: 'external_never_account', userId: subjectUserId }
+          : { kind: 'none' };
+    const admission = await admitExchangeSource(c.env, tenantId, source, subjectBoundPlan);
+    if (admission.outcome === 'unavailable') {
+      return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+    }
+    if (admission.outcome === 'deny') {
+      log.warn('Token exchange subject refused at admission', {
+        code: admission.reason === 'grant_bound_malformed' ? admission.reason : 'grant_revoked',
+        reason: admission.reason,
+        action: 'TokenExchange',
+      });
+      return oauthError(c, 'invalid_grant', 'Subject token is invalid or revoked', 400);
+    }
+    subjectBound = admission.decision;
+    if (admission.recheck !== null && source.kind === 'account') {
+      exchangeRechecks.push({
+        userId: source.userId,
+        bound: admission.recheck,
+        description: 'Subject token is invalid or revoked',
+      });
     }
   }
 
@@ -9130,10 +9306,12 @@ async function handleTokenExchangeGrant(
       // (never the same for another app): it is the requesting app's, with the reference its
       // tokens carry when it is not the user's id. Another app's would put that app's identifier
       // for the user (or the user's id) in act.sub.
+      // An actor asserted by an external issuer (an Authrim JWT-bearer or ID-JAG descendant) is
+      // resolved by the same rule as a subject: admitted when it names a tenant account.
+      const actorExternalIssuer = externalSubjectIssuer(actorTokenPayload);
       if (
         tokenNamesAccountSubject(actorTokenPayload) &&
-        nonAccountPrincipalKind(actorTokenPayload) === null &&
-        externalSubjectIssuer(actorTokenPayload) === undefined
+        nonAccountPrincipalKind(actorTokenPayload) === null
       ) {
         const actorConsent = accessTokenConsentGrant(actorTokenPayload);
         const actorReference = actorTokenPayload[SUBJECT_REFERENCE_CLAIM];
@@ -9144,15 +9322,67 @@ async function handleTokenExchangeGrant(
         if (
           !actorConsent.clientId ||
           !actorAccountUserId ||
-          (await userTokenRefusedForRequester(c, {
-            requester: typedClient,
-            requesterId: client_id,
-            issuerClientId: actorConsent.clientId,
-            hasReference: actorReference !== undefined,
-            accountUserId: actorAccountUserId,
-          }))
+          (!actorExternalIssuer &&
+            (await userTokenRefusedForRequester(c, {
+              requester: typedClient,
+              requesterId: client_id,
+              issuerClientId: actorConsent.clientId,
+              hasReference: actorReference !== undefined,
+              accountUserId: actorAccountUserId,
+            })))
         ) {
           return oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+        }
+        // A0: an account-bearing actor is admitted against its own account (its own bound, or its
+        // conservative iat bound when unmarked) and rechecked before the response.
+        let actorUserId = actorAccountUserId;
+        if (actorReference !== undefined) {
+          const opened = await resolvePresentedTokenAccount(c.env, tenantId, actorTokenPayload);
+          if (!opened.ok) {
+            return opened.reason === 'unavailable'
+              ? oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503)
+              : oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+          }
+          actorUserId = opened.userId;
+        }
+        const actorSource = await resolveExchangeSourceAccount(c, tenantId, {
+          userId: actorUserId,
+          external: actorExternalIssuer !== undefined,
+          hasReference: actorReference !== undefined,
+          role: 'actor',
+          payload: actorTokenPayload,
+        });
+        if (actorSource.kind === 'refused') {
+          return oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+        }
+        if (actorSource.kind === 'unavailable') {
+          return oauthError(c, 'temporarily_unavailable', 'Account data is unavailable', 503);
+        }
+        const actorAdmission = await admitExchangeSource(c.env, tenantId, actorSource, () =>
+          sourceTokenBoundPlan(actorTokenHeader, actorTokenPayload, { idToken: false })
+        );
+        if (actorAdmission.outcome === 'unavailable') {
+          return oauthError(
+            c,
+            'temporarily_unavailable',
+            'Authentication state is unavailable',
+            503
+          );
+        }
+        if (actorAdmission.outcome === 'deny') {
+          log.warn('Token exchange actor refused at admission', {
+            code: 'actor_grant_revoked',
+            reason: actorAdmission.reason,
+            action: 'TokenExchange',
+          });
+          return oauthError(c, 'invalid_grant', 'Actor token is invalid or revoked', 400);
+        }
+        if (actorAdmission.recheck !== null && actorSource.kind === 'account') {
+          exchangeRechecks.push({
+            userId: actorSource.userId,
+            bound: actorAdmission.recheck,
+            description: 'Actor token is invalid or revoked',
+          });
         }
       }
 
@@ -9276,7 +9506,8 @@ async function handleTokenExchangeGrant(
       privateKey,
       keyId,
       effectiveExpiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(subjectBound), tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -9293,78 +9524,116 @@ async function handleTokenExchangeGrant(
 
   // Token Exchange does NOT issue refresh tokens (stateless by design)
 
-  // Audit log for Token Exchange (helps with security monitoring and debugging)
-  // Maps URN to short name for readability
-  const tokenTypeShortName: Record<string, string> = {
-    'urn:ietf:params:oauth:token-type:access_token': 'access_token',
-    'urn:ietf:params:oauth:token-type:jwt': 'jwt',
-    'urn:ietf:params:oauth:token-type:id_token': 'id_token',
-    [TOKEN_TYPE_ID_JAG]: 'id-jag',
-  };
-  log.info('Token Exchange Success', {
-    clientId: client_id,
-    subjectTokenType: tokenTypeShortName[subject_token_type] || subject_token_type,
-    subjectSub,
-    // The account the subject token names (internal; never the sub an app was given).
-    accountUserId: subjectAccountUserId ?? undefined,
-    delegationMode,
-    hasActorToken: !!actor_token,
-    actorSub: actClaim?.sub,
-    elevationGrantId: elevationGrantContext?.grant.public_grant_id,
-    targetAudiences,
-    audienceSource,
-    resourceCount: resources.length,
-    audienceCount: audiences.length,
-    scopeSource,
-    subjectScope: subjectScope || '(none)',
-    grantedScope,
-    scopeDowngraded,
-    ...(removedScopes.length > 0 && { removedScopes }),
-    tokenBinding: dpopProof ? 'DPoP' : 'Bearer',
-    jti: accessTokenJti,
-    // ID-JAG specific logging
-    isIdJagRequest: isIdJagTokenRequest,
-    ...(isIdJagTokenRequest && { originalIssuer }),
-    action: 'TokenExchange',
-  });
+  // From here the access token is signed: any exit without `exchangePublished` revokes it (the
+  // `finally` below), so a token that is not returned cannot be used.
+  let exchangePublished = false;
+  try {
+    // A0: the same admissions again before the response (a transition may have landed since).
+    for (const recheck of exchangeRechecks) {
+      const verdict = await recheckBound(
+        c.env,
+        { tenantId, userId: recheck.userId },
+        recheck.bound
+      ).catch(() => 'unavailable' as const);
+      if (verdict === 'deny') return oauthError(c, 'invalid_grant', recheck.description, 400);
+      if (verdict === 'unavailable') {
+        return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+      }
+    }
 
-  // Publish token event (non-blocking, use waitUntil to ensure completion)
-  const nowEpoch = Math.floor(Date.now() / 1000);
-  c.executionCtx.waitUntil(
-    publishEvent(c, {
-      type: TOKEN_EVENTS.ACCESS_ISSUED,
-      tenantId,
-      data: {
-        jti: accessTokenJti,
-        clientId: client_id,
-        // The account (opened from the token's reference), never the sub an app was given.
-        userId: subjectAccountUserId ?? subjectSub,
-        scopes: grantedScope.split(' '),
-        expiresAt: nowEpoch + effectiveExpiresIn,
-        grantType: 'urn:ietf:params:oauth:grant-type:token-exchange',
-      } satisfies TokenEventData,
-    }).catch((err: unknown) => {
-      log.error('Failed to publish token.access.issued event', { action: 'Event' }, err as Error);
-    })
-  );
+    // Audit log for Token Exchange (helps with security monitoring and debugging)
+    // Maps URN to short name for readability
+    const tokenTypeShortName: Record<string, string> = {
+      'urn:ietf:params:oauth:token-type:access_token': 'access_token',
+      'urn:ietf:params:oauth:token-type:jwt': 'jwt',
+      'urn:ietf:params:oauth:token-type:id_token': 'id_token',
+      [TOKEN_TYPE_ID_JAG]: 'id-jag',
+    };
+    log.info('Token Exchange Success', {
+      clientId: client_id,
+      subjectTokenType: tokenTypeShortName[subject_token_type] || subject_token_type,
+      subjectSub,
+      // The account the subject token names (internal; never the sub an app was given).
+      accountUserId: subjectAccountUserId ?? undefined,
+      delegationMode,
+      hasActorToken: !!actor_token,
+      actorSub: actClaim?.sub,
+      elevationGrantId: elevationGrantContext?.grant.public_grant_id,
+      targetAudiences,
+      audienceSource,
+      resourceCount: resources.length,
+      audienceCount: audiences.length,
+      scopeSource,
+      subjectScope: subjectScope || '(none)',
+      grantedScope,
+      scopeDowngraded,
+      ...(removedScopes.length > 0 && { removedScopes }),
+      tokenBinding: dpopProof ? 'DPoP' : 'Bearer',
+      jti: accessTokenJti,
+      // ID-JAG specific logging
+      isIdJagRequest: isIdJagTokenRequest,
+      ...(isIdJagTokenRequest && { originalIssuer }),
+      action: 'TokenExchange',
+    });
 
-  // Set cache control headers
-  c.header('Cache-Control', 'no-store');
-  c.header('Pragma', 'no-cache');
+    // Publish token event (non-blocking, use waitUntil to ensure completion)
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    c.executionCtx.waitUntil(
+      publishEvent(c, {
+        type: TOKEN_EVENTS.ACCESS_ISSUED,
+        tenantId,
+        data: {
+          jti: accessTokenJti,
+          clientId: client_id,
+          // The account (opened from the token's reference), never the sub an app was given.
+          userId: subjectAccountUserId ?? subjectSub,
+          scopes: grantedScope.split(' '),
+          expiresAt: nowEpoch + effectiveExpiresIn,
+          grantType: 'urn:ietf:params:oauth:grant-type:token-exchange',
+        } satisfies TokenEventData,
+      }).catch((err: unknown) => {
+        log.error('Failed to publish token.access.issued event', { action: 'Event' }, err as Error);
+      })
+    );
 
-  // Determine issued_token_type for response
-  // For ID-JAG requests, return the id-jag token type
-  const issuedTokenType: TokenTypeURN = isIdJagTokenRequest
-    ? TOKEN_TYPE_ID_JAG
-    : requested_token_type || 'urn:ietf:params:oauth:token-type:access_token';
+    // Set cache control headers
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
 
-  return c.json({
-    access_token: accessToken,
-    issued_token_type: issuedTokenType,
-    token_type: dpopProof ? 'DPoP' : 'Bearer',
-    expires_in: effectiveExpiresIn,
-    scope: grantedScope,
-  });
+    // Determine issued_token_type for response
+    // For ID-JAG requests, return the id-jag token type
+    const issuedTokenType: TokenTypeURN = isIdJagTokenRequest
+      ? TOKEN_TYPE_ID_JAG
+      : requested_token_type || 'urn:ietf:params:oauth:token-type:access_token';
+
+    const exchangeResponse = c.json({
+      access_token: accessToken,
+      issued_token_type: issuedTokenType,
+      token_type: dpopProof ? 'DPoP' : 'Bearer',
+      expires_in: effectiveExpiresIn,
+      scope: grantedScope,
+    });
+    exchangePublished = true;
+    return exchangeResponse;
+  } finally {
+    if (!exchangePublished) {
+      await revokeToken(
+        c.env,
+        accessTokenJti,
+        effectiveExpiresIn,
+        'token_exchange_not_issued',
+        getTenantIdFromContext(c)
+      ).catch((error: unknown) => {
+        // Accepted limit: the token never left this process, and token exchange has no code
+        // authority to hold an obligation for it; the error log is the only record.
+        log.error(
+          'Failed to revoke an exchanged token that was not returned',
+          { metric: 'token_exchange_access_abandoned', reason: 'token_exchange_not_issued' },
+          error as Error
+        );
+      });
+    }
+  }
 }
 
 // =============================================================================
@@ -10112,6 +10381,14 @@ async function handleNativeSSOTokenExchange(
   // The sub the app receives, and the sealed account reference when it is not the user's id.
   Object.assign(accessTokenClaims, accessTokenSubject.claims);
 
+  // Tier 2 (Native SSO): the read-only epoch-relative bound for the token and the family it
+  // starts, unmarked when it cannot be read; no admission. The device secret's created_at is not a
+  // bound.
+  const nativeSSOBound = await tier2FamilyGrantDecision(c.env, {
+    tenantId,
+    userId: idTokenUserId,
+  });
+
   let accessToken: string;
   let accessTokenJti: string;
   try {
@@ -10121,7 +10398,8 @@ async function handleNativeSSOTokenExchange(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(nativeSSOBound), tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -10282,6 +10560,10 @@ async function handleNativeSSOTokenExchange(
           consentGeneration: nativeSSOConsentWithdrawal.generation,
           releaseApproval: nativeSSOReleaseApproval ?? [],
           issuedSubject: issuedSub,
+          // Without a bound (an unmarked decision) the rotator assigns its own Tier-2 bound.
+          ...(nativeSSOBound.kind === 'bound'
+            ? { bound: { kind: 'bound' as const, ms: nativeSSOBound.ms } }
+            : {}),
         });
         refreshTokenJti = familyResult.jti;
         rtv = familyResult.family.version;
@@ -10331,7 +10613,8 @@ async function handleNativeSSOTokenExchange(
         keyId,
         refreshTokenExpiresIn,
         refreshTokenJti,
-        rtv
+        rtv,
+        { tokenFamily: c.env }
       );
       refreshToken = result.token;
 
@@ -10781,7 +11064,8 @@ async function handleClientCredentialsGrant(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -11080,7 +11364,8 @@ async function handleAdminMachineClientCredentialsGrant(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;

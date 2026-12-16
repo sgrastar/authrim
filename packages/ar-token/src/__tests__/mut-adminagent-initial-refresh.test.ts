@@ -86,7 +86,7 @@ describe('Admin Agent initial refresh token', () => {
       PUBLIC_TTL,
       'rt_1_0_initial',
       1,
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
     const accessJti = callArg(mocks.consumeCodeRpc, 0).accessTokenJti;
     expect(mocks.registerIssuedTokensRpc).toHaveBeenCalledWith(
@@ -130,7 +130,7 @@ describe('Admin Agent initial refresh token', () => {
       CONFIDENTIAL_TTL,
       'rt_1_0_initial',
       1,
-      { tokenFamily: expect.anything() }
+      { tokenFamily: expect.anything() as unknown }
     );
   });
 

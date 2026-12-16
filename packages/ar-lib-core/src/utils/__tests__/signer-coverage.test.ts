@@ -9,11 +9,22 @@ import { describe, expect, it } from 'vitest';
  * T-pending token-shaped own JWS outside the shared primitives, not yet wired (later steps).
  * S        internal signed state: markerless, and refuses a top-level `sub` at the byte boundary.
  * S-pending internal signed state outside ar-lib-core, guard not yet added (later steps).
+ * HMAC-own  own JWS under a deployment-held symmetric key: neither assertion entry verifies an HMAC
+ *          algorithm (JWT bearer: ALLOWED_ASYMMETRIC_ALGS; ID-JAG: its asymmetric allowlist), so
+ *          it can never be presented as an assertion whatever its claims; markerless, unchanged.
  * not-own  signed with a key that is not an Authrim issuer key (client/RP/holder credentials).
  * not-JWS  MACs and signatures that are not JWS (HMAC digests, X.509, XML, WebAuthn, probes).
  * JWE-only encryption only.
  */
-type SignerClass = 'T' | 'T-pending' | 'S' | 'S-pending' | 'not-own' | 'not-JWS' | 'JWE-only';
+type SignerClass =
+  | 'T'
+  | 'T-pending'
+  | 'S'
+  | 'S-pending'
+  | 'HMAC-own'
+  | 'not-own'
+  | 'not-JWS'
+  | 'JWE-only';
 interface SiteCounts {
   /** `new SignJWT | CompactSign | FlattenedSign | GeneralSign` */
   jose?: number;
@@ -90,7 +101,11 @@ const CLASSIFICATION: Record<string, Entry> = {
   // Token-shaped own JWS outside the shared primitives (wired in later steps).
   'ar-auth/src/authorize.ts': { jose: 1, classes: ['T-pending'], note: 'JARM response' },
   'ar-userinfo/src/userinfo.ts': { jose: 2, classes: ['T-pending'], note: 'signed UserInfo' },
-  'ar-token/src/admin-agent-token.ts': { jose: 1, classes: ['T-pending'] },
+  'ar-token/src/admin-agent-token.ts': {
+    jose: 1,
+    classes: ['T'],
+    note: 'agent delegation token, through ownProtectedHeader',
+  },
   'ar-vc/src/verifier/haip-login/haip-login-protocol.ts': {
     jose: 1,
     classes: ['T-pending'],
@@ -98,8 +113,8 @@ const CLASSIFICATION: Record<string, Entry> = {
   },
   'ar-management/src/discovery.ts': {
     jose: 1,
-    classes: ['T-pending'],
-    note: 'HS256 discovery grant carries sub; needs a decision',
+    classes: ['HMAC-own'],
+    note: 'HS256 discovery grant: carries sub, but no assertion entry verifies HMAC',
   },
   // Internal signed state outside ar-lib-core (guard added later).
   'ar-management/src/cross-shard-account-list.ts': {
@@ -268,6 +283,44 @@ describe('signer coverage', () => {
       'async signHaipLoginRequestRpc(',
       'async signStatusListCredentialRpc(',
     ]);
+  });
+
+  it('builds the class-T headers outside ar-lib-core through the ownership helper', () => {
+    for (const path of ['ar-token/src/admin-agent-token.ts']) {
+      expect(CLASSIFICATION[path]?.classes).toEqual(['T']);
+      const text = readFileSync(join(PACKAGES_ROOT, path), 'utf8');
+      const headers = text.match(/\.setProtectedHeader\(/g)?.length ?? 0;
+      const own = text.match(/\.setProtectedHeader\(\s*ownProtectedHeader\(/g)?.length ?? 0;
+      expect({ path, unmarked: headers - own }).toEqual({ path, unmarked: 0 });
+    }
+  });
+
+  it('keeps HMAC-signed own JWS out of reach of both assertion entries', () => {
+    const hmacFiles = Object.entries(CLASSIFICATION).filter(([, entry]) =>
+      entry.classes.includes('HMAC-own')
+    );
+    expect(hmacFiles.map(([path]) => path)).toEqual(['ar-management/src/discovery.ts']);
+    for (const [path] of hmacFiles) {
+      const text = readFileSync(join(PACKAGES_ROOT, path), 'utf8');
+      const algs = [...text.matchAll(/\.setProtectedHeader\(\{\s*alg:\s*'([A-Z0-9]+)'/g)].map(
+        (match) => match[1]
+      );
+      expect(algs, path).toEqual(['HS256']);
+    }
+    // JWT bearer verifies with ALLOWED_ASYMMETRIC_ALGS only.
+    const bearer = readFileSync(join(PACKAGES_ROOT, 'ar-lib-core/src/utils/jwt-bearer.ts'), 'utf8');
+    expect(bearer).toMatch(/algorithms:\s*\[\.\.\.ALLOWED_ASYMMETRIC_ALGS\]/);
+    const constants = readFileSync(join(PACKAGES_ROOT, 'ar-lib-core/src/constants.ts'), 'utf8');
+    const asymmetric = constants.slice(constants.indexOf('ALLOWED_ASYMMETRIC_ALGS'));
+    expect(asymmetric.slice(0, asymmetric.indexOf(']'))).not.toMatch(/'HS\d+'/);
+    // ID-JAG verifies with its asymmetric allowlist only.
+    const jag = readFileSync(
+      join(PACKAGES_ROOT, 'ar-token/src/external-id-jag-verifier.ts'),
+      'utf8'
+    );
+    const allowlist = jag.slice(jag.indexOf('ALLOWED_SIGNING_ALGORITHMS = ['));
+    expect(allowlist.slice(0, allowlist.indexOf(']'))).not.toMatch(/'HS\d+'/);
+    expect(jag).toMatch(/algorithms:\s*\[\.\.\.ALLOWED_SIGNING_ALGORITHMS\]/);
   });
 
   it('keeps class-S signers in ar-lib-core behind the no-sub guard', () => {

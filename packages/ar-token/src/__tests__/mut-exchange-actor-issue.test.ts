@@ -55,6 +55,7 @@ const clientActor = (overrides: Record<string, unknown> = {}) => ({
   aud: [SERVICE_CLIENT],
   token_use: 'access',
   jti: 'actor-jti',
+  iat: Math.floor(Date.now() / 1000) - 60,
   exp: Math.floor(Date.now() / 1000) + 300,
   ...overrides,
 });
@@ -193,7 +194,8 @@ describe('the issued token', () => {
       expect.anything(),
       'kid-main',
       3600,
-      'region-jti-1'
+      'region-jti-1',
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(context.res.headers.get('Cache-Control')).toBe('no-store');
     expect(context.res.headers.get('Pragma')).toBe('no-cache');

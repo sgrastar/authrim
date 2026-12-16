@@ -10,6 +10,7 @@ import { RefreshTokenRotator, type TokenFamilyV2 } from '../RefreshTokenRotator'
 import {
   classifyFamilyBound,
   familyBoundForRefresh,
+  isNonAccountFamilyOwner,
   parseStoredFamilyBound,
   type StoredFamilyBound,
 } from '../refresh-family-bound';
@@ -21,6 +22,9 @@ import {
   settleFamilyObligation,
 } from '../../services/refresh-token-family-store';
 import { AccountEpochWorld, DoHarness, SimClock, fakeNamespace, rotatorStub } from './do-harness';
+
+/** A real admin-agent family key (`agf_` + crypto.randomUUID()). */
+const AGENT_FAMILY = 'agf_3f2b8c1e-9d4a-4b6e-8a1f-2c3d4e5f6a7b';
 
 vi.mock('../../utils/audit-log', () => ({ createAuditLog: vi.fn(async () => undefined) }));
 vi.mock('../../services/effective-settings', () => ({
@@ -122,31 +126,31 @@ describe('createFamilyRpc: bound echo and the store-assigned bound (§3.7)', () 
   });
 
   it('an admin-agent family (agf_…) without a bound: no authentication-state read, no bound stored, echoed non_account', async () => {
-    epochs.setEpoch(T, 'agf_1', NOW + 5_000);
-    const result = await create('v1_0_rt_agent', { userId: 'agf_1' });
+    epochs.setEpoch(T, AGENT_FAMILY, NOW + 5_000);
+    const result = await create('v1_0_rt_agent', { userId: AGENT_FAMILY });
     expect(epochs.reads).toEqual([]);
     expect(result.bound).toEqual({ kind: 'unbounded', source: 'non_account' });
     expect(parseStoredFamilyBound(result.bound)).toEqual(result.bound);
-    expect('revocation_bound_at_ms' in stored('agf_1')).toBe(false);
-    expect('bound_source' in stored('agf_1')).toBe(false);
-    expect(familyBoundForRefresh(stored('agf_1'))).toEqual({
+    expect('revocation_bound_at_ms' in stored(AGENT_FAMILY)).toBe(false);
+    expect('bound_source' in stored(AGENT_FAMILY)).toBe(false);
+    expect(familyBoundForRefresh(stored(AGENT_FAMILY))).toEqual({
       boundSource: 'non_account',
       revocationBoundAtMs: 'none',
     });
     // No epoch applies, so the legacy clamp never stamps one either.
     expect(
       await rotator.clampLegacyFamilyBoundRpc({
-        userId: 'agf_1',
+        userId: AGENT_FAMILY,
         lastJti: 'v1_0_rt_agent',
         version: 1,
         boundMs: NOW,
       })
     ).toEqual({ v: 1, outcome: 'not_clampable' });
-    expect('revocation_bound_at_ms' in stored('agf_1')).toBe(false);
+    expect('revocation_bound_at_ms' in stored(AGENT_FAMILY)).toBe(false);
     // A bound persisted on an admin-agent family is malformed, never a numeric bound.
     expect(
       classifyFamilyBound({
-        user_id: 'agf_1',
+        user_id: AGENT_FAMILY,
         revocation_bound_at_ms: 1,
         bound_source: 'store_assigned',
       })
@@ -155,10 +159,43 @@ describe('createFamilyRpc: bound echo and the store-assigned bound (§3.7)', () 
 
   it('a supplied bound on an admin-agent family is refused, nothing written, nothing read', async () => {
     await expect(
-      create('v1_0_rt_agent', { userId: 'agf_1', bound: { kind: 'bound', ms: 1_234 } })
+      create('v1_0_rt_agent', { userId: AGENT_FAMILY, bound: { kind: 'bound', ms: 1_234 } })
     ).rejects.toThrow('Grant bound on a non-account family');
-    expect(stored('agf_1')).toBeUndefined();
+    expect(stored(AGENT_FAMILY)).toBeUndefined();
     expect(epochs.reads).toEqual([]);
+  });
+
+  describe('an account id that begins with agf_ (a 21-character NanoID can)', () => {
+    const ACCOUNT = 'agf_Zx9-QwErTy_12345a';
+
+    it('is an account owner: a supplied bound is accepted and recorded', async () => {
+      expect(ACCOUNT).toHaveLength(21);
+      const result = await create('v1_0_rt_a', {
+        userId: ACCOUNT,
+        bound: { kind: 'bound', ms: 1_234 },
+      });
+      expect(result.bound).toEqual({ kind: 'bound', ms: 1_234, source: 'supplied' });
+      expect(familyBoundForRefresh(stored(ACCOUNT))).toMatchObject({
+        boundSource: 'supplied',
+        revocationBoundAtMs: 1_234,
+      });
+    });
+
+    it('is an account owner: without a bound the rotator reads its epoch (store_assigned)', async () => {
+      epochs.setEpoch(T, ACCOUNT, NOW + 7_000);
+      const result = await create('v1_0_rt_a', { userId: ACCOUNT });
+      expect(epochs.reads).toHaveLength(1);
+      expect(result.bound).toEqual({ kind: 'bound', ms: NOW + 7_001, source: 'store_assigned' });
+    });
+
+    it('the prefix or a malformed key alone is not an agent family', () => {
+      expect(isNonAccountFamilyOwner(ACCOUNT)).toBe(false);
+      expect(isNonAccountFamilyOwner('agf_1')).toBe(false);
+      expect(isNonAccountFamilyOwner(AGENT_FAMILY.toUpperCase())).toBe(false);
+      expect(isNonAccountFamilyOwner(`${AGENT_FAMILY}x`)).toBe(false);
+      expect(isNonAccountFamilyOwner(AGENT_FAMILY)).toBe(true);
+      expect(isNonAccountFamilyOwner(`agf_${crypto.randomUUID()}`)).toBe(true);
+    });
   });
 
   it('an end-user family without a bound still reads the epoch and gets store_assigned', async () => {
@@ -319,7 +356,7 @@ describe('settleFamilyObligationRpc (§3.5)', () => {
   it('owner hint: the family issued with firstJti is revoked, even after it rotated (M12 rotator half)', async () => {
     await rotator.createFamilyRpc({
       jti: 'v1_0_rt_agent',
-      userId: 'agf_1',
+      userId: AGENT_FAMILY,
       clientId: CLIENT,
       scope: 'openid',
       ttl: DAY_S,
@@ -330,7 +367,7 @@ describe('settleFamilyObligationRpc (§3.5)', () => {
     await rotator.rotateRpc({
       incomingVersion: 1,
       incomingJti: 'v1_0_rt_agent',
-      userId: 'agf_1',
+      userId: AGENT_FAMILY,
       clientId: CLIENT,
       tenantId: T,
     });
@@ -338,9 +375,12 @@ describe('settleFamilyObligationRpc (§3.5)', () => {
     expect(await rotator.revokeByJtiRpc('v1_0_rt_agent')).toBe(false);
     const scan = vi.spyOn(harness.storage, 'list');
     expect(
-      await rotator.settleFamilyObligationRpc({ firstJti: 'v1_0_rt_agent', ownerHint: 'agf_1' })
-    ).toEqual({ v: 1, outcome: 'revoked', owner: 'agf_1' });
-    expect(stored('agf_1')).toBeUndefined();
+      await rotator.settleFamilyObligationRpc({
+        firstJti: 'v1_0_rt_agent',
+        ownerHint: AGENT_FAMILY,
+      })
+    ).toEqual({ v: 1, outcome: 'revoked', owner: AGENT_FAMILY });
+    expect(stored(AGENT_FAMILY)).toBeUndefined();
     // Found by the hint, without a scan.
     expect(scan).not.toHaveBeenCalled();
   });

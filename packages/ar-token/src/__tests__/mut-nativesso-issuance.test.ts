@@ -364,4 +364,60 @@ describe('Native SSO token exchange: issued tokens', () => {
       },
     ]);
   });
+
+  describe('A0 Tier 2 (M21)', () => {
+    const options = () =>
+      (mocks.mockCreateAccessToken.mock.calls[0] as unknown[])[5] as Record<string, unknown>;
+
+    it('(i) mints with the Tier-2 bound E + 1 and starts the family with it', async () => {
+      setupNativeSSO(mocks, harness);
+      const { createFamilyRpc } = useRotator();
+      mocks.mockTier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 7_001 });
+      const { response } = await exchange();
+      expect(response.status).toBe(200);
+      expect(options()).toMatchObject({
+        grantBoundMs: 7_001,
+        tokenFamily: expect.anything() as unknown,
+      });
+      expect(createFamilyRpc.mock.calls[0][0]).toMatchObject({
+        bound: { kind: 'bound', ms: 7_001 },
+      });
+    });
+
+    it('gives an account id that begins with agf_ its Tier-2 bound', async () => {
+      const account = 'agf_Zx9-QwErTy_12345a';
+      setupNativeSSO(mocks, harness, { sub: account });
+      mocks.mockDeviceSecretRepository.validateAndUse.mockResolvedValue({
+        ok: true,
+        entity: deviceSecretEntity({ user_id: account }),
+      });
+      mocks.mockResolveDeviceSecretRouteHint.mockResolvedValue({
+        tenantId: 'default',
+        accountId: `account:${account}`,
+        issuedAt: 1_700_000_000_000,
+        expiresAt: 1_702_592_000_000,
+      });
+      const { createFamilyRpc } = useRotator();
+      mocks.mockTier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 7_002 });
+      const { response, body } = await exchange();
+      expect(response.status, JSON.stringify(body)).toBe(200);
+      expect(mocks.mockTier2BoundMs).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: expect.any(String) as unknown,
+        userId: account,
+      });
+      expect(options()).toMatchObject({ grantBoundMs: 7_002 });
+      expect(createFamilyRpc.mock.calls[0][0]).toMatchObject({
+        bound: { kind: 'bound', ms: 7_002 },
+      });
+    });
+
+    it('(iv) mints unmarked with the Tier-2 read failing, and stamps nothing on the family', async () => {
+      setupNativeSSO(mocks, harness);
+      const { createFamilyRpc } = useRotator();
+      const { response } = await exchange();
+      expect(response.status).toBe(200);
+      expect(options()).not.toHaveProperty('grantBoundMs');
+      expect(createFamilyRpc.mock.calls[0][0]).not.toHaveProperty('bound');
+    });
+  });
 });

@@ -24,11 +24,20 @@ export type FamilyBoundSource =
 export const ADMIN_AGENT_FAMILY_OWNER_PREFIX = 'agf_';
 
 /**
- * Whether a family owner (the rotator's user key) is a non-account subject. Only the admin
- * agent's `agf_…` key is one; callers pass no other marker, so this works without new arguments.
+ * The full admin-agent family key, `agf_` + `crypto.randomUUID()` (a lowercase v4 UUID): 40
+ * characters. No account id has this shape: account ids are generated (`generateUserId`), a
+ * 21-character NanoID (whose alphabet has `_`, so it can start with `agf_`, but never 40 long) or
+ * a UUID (which cannot start with `agf_`); no creation path takes a caller-supplied id.
+ */
+const ADMIN_AGENT_FAMILY_OWNER =
+  /^agf_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+
+/**
+ * Whether a family owner (the rotator's user key) is a non-account subject: only the admin
+ * agent's full family key (never by its prefix alone). Shared by issuance and the rotator.
  */
 export function isNonAccountFamilyOwner(userId: unknown): boolean {
-  return typeof userId === 'string' && userId.startsWith(ADMIN_AGENT_FAMILY_OWNER_PREFIX);
+  return typeof userId === 'string' && ADMIN_AGENT_FAMILY_OWNER.test(userId);
 }
 
 /** The bound a creator supplies. Absent from old Workers: the rotator then assigns one. */

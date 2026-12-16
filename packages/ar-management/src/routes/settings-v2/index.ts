@@ -72,6 +72,7 @@ import {
 } from '@authrim/ar-lib-core';
 import {
   categoryPatchNeedsState,
+  ownIssuerAllowedIssuersProblem,
   validateCategoryPatch,
   validateCategoryPatchAt,
   validatePlatformUIPatch,
@@ -1171,6 +1172,21 @@ settingsV2.patch('/platform/settings/:category', (c) => {
               reason: `${category}_validation_failed`,
             });
             return errorResponse(c, 'validation_failed', platformError, 400);
+          }
+
+          // A0 D17: the platform's ID-JAG issuers may not name a known own issuer.
+          if (category === 'tokens') {
+            const ownIssuer = await ownIssuerAllowedIssuersProblem(c.env, body, {
+              tenantId: null,
+            });
+            if (ownIssuer.kind !== 'ok') {
+              await recordSettingsAuditFailure(c, { category, scope, reason: ownIssuer.kind });
+              return ownIssuer.kind === 'own_issuer_check_unavailable'
+                ? errorResponse(c, ownIssuer.kind, ownIssuer.message, 503)
+                : errorResponse(c, ownIssuer.kind, ownIssuer.message, 400, {
+                    issuer: ownIssuer.issuer,
+                  });
+            }
           }
 
           // The Mapping Set a default names must exist and be usable by every tenant (checked in

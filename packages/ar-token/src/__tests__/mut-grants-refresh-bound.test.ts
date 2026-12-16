@@ -191,6 +191,24 @@ describe('bounded families', () => {
     }
   );
 
+  it('an account id that begins with agf_ is admitted against its epoch, like any account', async () => {
+    const ACCOUNT = 'agf_Zx9-QwErTy_12345a';
+    const presented = present({
+      sub: ACCOUNT,
+      family_bound_source: 'supplied',
+      family_revocation_bound_at_ms: 9_001,
+    });
+    mocks.parseToken.mockReturnValue({ ...presented.payload, sub: ACCOUNT });
+    mocks.admitGrant.mockResolvedValueOnce({ outcome: 'deny', reason: 'grant_revoked' });
+    expect((await refresh(env, presented)).status).toBe(400);
+    expect(mocks.admitGrant.mock.calls[0][1]).toEqual({
+      tenantId: 'default',
+      userId: ACCOUNT,
+      boundAtMs: 9_001,
+    });
+    expect(mocks.createAccessToken).not.toHaveBeenCalled();
+  });
+
   it('admission refused: invalid_grant before the mint; undecided: 503, nothing revoked', async () => {
     const family = { family_bound_source: 'supplied', family_revocation_bound_at_ms: 9_001 };
     mocks.admitGrant.mockResolvedValue({ outcome: 'deny', reason: 'account_not_active' });

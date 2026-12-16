@@ -60,6 +60,7 @@ export function r1Refuses(header: object, env: TokenFamilyEnv | undefined): bool
     // An invalid configuration mints nothing; refuse every marker, as when unset.
     return true;
   }
+  // M35 fallback: a deployment without a family id refuses every Authrim-marked assertion.
   if (family.kind === 'unset') return true;
   return typeof value === 'string' && family.ids.includes(value);
 }
@@ -112,7 +113,7 @@ export function buildR2IssuerSet(input: {
   const { env, tenantId, request, policy } = input;
   const base: unknown[] = [env.ISSUER_URL];
   if (tenantId) {
-    base.push(attempt(() => buildIssuerUrl(env as IssuerEnvLike, tenantId)));
+    base.push(attempt(() => buildIssuerUrl(env, tenantId)));
     if (request) {
       base.push(attempt(() => buildRequestIssuerUrl(request, env, tenantId)));
       add(attempt(() => buildRequestIdentifier(request, env, tenantId)));
@@ -159,8 +160,8 @@ export function refuseOwnAssertion(
   if (r1Refuses(input.header, c.env)) return { rule: 'R1' };
   let tenantId: string | null = null;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    tenantId = getTenantIdFromContext(c as any) || null;
+    tenantId =
+      getTenantIdFromContext(c as unknown as Parameters<typeof getTenantIdFromContext>[0]) || null;
   } catch {
     tenantId = null;
   }

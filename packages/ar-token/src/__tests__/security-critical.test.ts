@@ -666,7 +666,7 @@ describe('Security-Critical Tests', () => {
         'oidc-es256-token',
         expect.any(Number),
         'ES256',
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -799,7 +799,7 @@ describe('Security-Critical Tests', () => {
         expect.any(String),
         600,
         expect.any(String),
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
       const body = await parseJsonResponse<{ expires_in: number }>(response);
       expect(body.expires_in).toBe(3600);
@@ -855,7 +855,7 @@ describe('Security-Critical Tests', () => {
         'oidc-ps256-tenant',
         expect.any(Number),
         'PS256',
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1025,7 +1025,7 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -2929,7 +2929,7 @@ describe('Security-Critical Tests', () => {
           expect.anything(),
           expect.anything(),
           expect.anything(),
-          expect.objectContaining({ tokenFamily: expect.anything() })
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -3052,7 +3052,7 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -3096,7 +3096,7 @@ describe('Security-Critical Tests', () => {
         expect.anything(),
         expect.anything(),
         expect.anything(),
-        expect.objectContaining({ tokenFamily: expect.anything() })
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -4434,7 +4434,7 @@ describe('Security-Critical Tests', () => {
             1234,
             expect.anything(),
             expect.anything(),
-            expect.objectContaining({ tokenFamily: expect.anything() })
+            expect.objectContaining({ tokenFamily: expect.anything() as unknown })
           );
         });
 

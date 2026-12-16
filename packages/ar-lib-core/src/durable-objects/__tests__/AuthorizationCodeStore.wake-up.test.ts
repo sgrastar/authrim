@@ -35,6 +35,9 @@ import {
   rotatorStub,
 } from './do-harness';
 
+/** A real admin-agent family key (`agf_` + crypto.randomUUID()). */
+const AGENT_FAMILY = 'agf_3f2b8c1e-9d4a-4b6e-8a1f-2c3d4e5f6a7b';
+
 vi.mock('../../utils/audit-log', () => ({ createAuditLog: vi.fn(async () => undefined) }));
 
 const NOW = 1_800_000_000_000;
@@ -485,7 +488,7 @@ describe('family obligations on the rotator (§3.5)', () => {
   it('M11 (rotator half): admin agent, old Worker, new DO: the agent family is resolved by the scan', async () => {
     const real = await realRotator();
     rotator = real;
-    await family(real, 'agf_1', 'v1_0_rt_agent');
+    await family(real, AGENT_FAMILY, 'v1_0_rt_agent');
     await store.storeCodeRpc(
       codeRequest('a', {
         userId: 'admin-1',
@@ -503,7 +506,7 @@ describe('family obligations on the rotator (§3.5)', () => {
     expect(record('a').obligations![1]).toMatchObject({
       state: 'settled',
       outcome: 'revoked',
-      owner: 'agf_1',
+      owner: AGENT_FAMILY,
       ownerSource: 'resolved',
     });
   });
@@ -523,7 +526,7 @@ describe('family obligations on the rotator (§3.5)', () => {
       accessTokenJti: 'agent-at',
       expectedAuthorizationServer: 'admin_agent',
     });
-    await family(real, 'agf_1', 'v1_0_rt_agent', 900);
+    await family(real, AGENT_FAMILY, 'v1_0_rt_agent', 900);
     expect(
       await store.registerIssuedTokensV2Rpc({
         tenantId: T,
@@ -531,13 +534,13 @@ describe('family obligations on the rotator (§3.5)', () => {
         redemptionId: 'r-agent',
         accessTokenJti: 'agent-at',
         accessTokenExpiresAtMs: NOW + 900_000,
-        refresh: { jti: 'v1_0_rt_agent', owner: 'agf_1', clientId: CLIENT },
+        refresh: { jti: 'v1_0_rt_agent', owner: AGENT_FAMILY, clientId: CLIENT },
       })
     ).toEqual({ v: 1, result: 'registered' });
     await real.rotateRpc({
       incomingVersion: 1,
       incomingJti: 'v1_0_rt_agent',
-      userId: 'agf_1',
+      userId: AGENT_FAMILY,
       clientId: CLIENT,
       tenantId: T,
     });
@@ -545,11 +548,11 @@ describe('family obligations on the rotator (§3.5)', () => {
     expect(await store.settleRpc({ tenantId: T, code: 'a' })).toEqual({ v: 1, result: 'settled' });
     expect(record('a').obligations![1]).toMatchObject({
       kind: 'family',
-      owner: 'agf_1',
+      owner: AGENT_FAMILY,
       ownerSource: 'registered',
       outcome: 'revoked',
     });
-    expect(await real.getFamilyRpc('agf_1')).toBeNull();
+    expect(await real.getFamilyRpc(AGENT_FAMILY)).toBeNull();
     expect(revocation.markers.get('agent-at')!.expiresAt).toBe(NOW + 900_000);
   });
 

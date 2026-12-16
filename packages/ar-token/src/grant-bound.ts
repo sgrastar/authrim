@@ -11,8 +11,10 @@ import {
   clampBound,
   classifyDoCallFailure,
   getRefreshTokenRotatorStubByJti,
+  grantBoundMs,
   parseStoredCodeBound,
   provesDoCapability,
+  isNonAccountFamilyOwner,
   tier2BoundMs,
   type ClampLegacyFamilyBoundResponse,
   type Env,
@@ -225,6 +227,84 @@ export function codeBoundPlan(consumed: {
     return { kind: 'admit', boundMs: consumed.createdAt, clamp: true };
   }
   return { kind: 'missing' };
+}
+
+/**
+ * The Tier-2 decision of a grant that starts a refresh family (device, CIBA, Native SSO): an
+ * admin agent family owner is not an account, so it gets no bound and no epoch read (the
+ * rotator refuses a bound on such a family). Never throws: a failed read is `unmarked`.
+ */
+export async function tier2FamilyGrantDecision(
+  env: Env,
+  subject: { tenantId: string; userId: string }
+): Promise<MintBoundDecision> {
+  if (isNonAccountFamilyOwner(subject.userId)) return { kind: 'none_non_account' };
+  return tier2BoundMs(env, subject);
+}
+
+/**
+ * What a first-party token used as a token-exchange subject or actor is admitted with (§4.1 (b),
+ * §4.5): a marked token's own bound, as it is; an unmarked one's conservative clock-derived bound,
+ * `iat*1000` (for an ID token `min(auth_time, iat)*1000`), clamped after its admission. A marked
+ * token without a valid bound, or an unmarked one without a valid `iat`, is `missing` (refused as
+ * `grant_bound_malformed`). Only for a token whose signature has been verified.
+ */
+export function sourceTokenBoundPlan(
+  header: object,
+  payload: Record<string, unknown>,
+  options: { idToken: boolean }
+): Extract<CodeBoundPlan, { kind: 'admit' | 'missing' }> {
+  const marked = grantBoundMs(header, payload);
+  if (marked === 'malformed') return { kind: 'missing' };
+  if (marked !== 'unmarked') return { kind: 'admit', boundMs: marked, clamp: false };
+  const iat = payload.iat;
+  if (!isPositiveSafeInteger(iat) || !Number.isSafeInteger(iat * 1000)) return { kind: 'missing' };
+  let seconds = iat;
+  const authTime = payload.auth_time;
+  if (options.idToken && isPositiveSafeInteger(authTime) && authTime < iat) seconds = authTime;
+  return { kind: 'admit', boundMs: seconds * 1000, clamp: true };
+}
+
+/**
+ * What a token-exchange source (subject or actor) resolved to: a tenant account, an externally
+ * asserted subject that is not and never was one, or nothing that names an account.
+ */
+export type ExchangeSource =
+  | { kind: 'account'; userId: string }
+  | { kind: 'external_never_account'; userId: string }
+  | { kind: 'none' };
+
+/**
+ * The admission of a token-exchange source (§4.5), the same for subject and actor. An account is
+ * admitted against its epoch (recheck before publication). An external never-account source has
+ * no epoch: a marked bound is carried as it is, an unmarked one is clamped to the Tier-2 bound
+ * (unmarked when that cannot be read); a malformed one is refused.
+ */
+export async function admitExchangeSource(
+  env: Env,
+  tenantId: string,
+  source: ExchangeSource,
+  plan: () => ReturnType<typeof sourceTokenBoundPlan>
+): Promise<BoundAdmission> {
+  if (source.kind === 'none') {
+    return { outcome: 'allow', decision: { kind: 'none_non_account' }, recheck: null };
+  }
+  const subject = { tenantId, userId: source.userId };
+  if (source.kind === 'account') return admitCodeBound(env, subject, plan());
+  const planned = plan();
+  if (planned.kind === 'missing') return { outcome: 'deny', reason: 'grant_bound_malformed' };
+  if (!planned.clamp) {
+    return { outcome: 'allow', decision: { kind: 'bound', ms: planned.boundMs }, recheck: null };
+  }
+  const tier2 = await tier2BoundMs(env, subject);
+  return {
+    outcome: 'allow',
+    decision:
+      tier2.kind === 'bound'
+        ? { kind: 'bound', ms: Math.min(planned.boundMs, tier2.ms) }
+        : { kind: 'unmarked' },
+    recheck: null,
+  };
 }
 
 /** A refresh family's bound as `getRefreshToken` exposes it (§3.7 fixtures). */

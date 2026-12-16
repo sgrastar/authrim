@@ -26,6 +26,7 @@ import {
   getTenantIdFromContext,
   hasAdminPermission,
   isTokenRevoked,
+  ownProtectedHeader,
   parseTokenHeader,
   parseOAuthClientAuthenticationParams,
   validateRegisteredClientAuthenticationMethod,
@@ -711,7 +712,8 @@ async function handleAdminAgentRefresh(
     key.privateKey,
     key.kid,
     agentSettings.maxTokenTtlSeconds,
-    generateSecureRandomString(96)
+    generateSecureRandomString(96),
+    { tokenFamily: c.env }
   );
   const refresh = await createRefreshToken(
     {
@@ -735,7 +737,8 @@ async function handleAdminAgentRefresh(
     key.kid,
     rotated.expiresIn,
     rotated.newJti,
-    rotated.newVersion
+    rotated.newVersion,
+    { tokenFamily: c.env }
   );
   await repository.writeAudit({
     id: `audit_${crypto.randomUUID()}`,
@@ -881,7 +884,7 @@ export async function adminAgentDelegationHandler(
     may_act: { sub: `machine:${actor.principalId}` },
     cnf: { jkt: actor.dpopJkt },
   })
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid: key.kid })
+    .setProtectedHeader(ownProtectedHeader(c.env, { alg: 'RS256', typ: 'JWT', kid: key.kid }))
     .setIssuer(`${baseIssuer}/oauth/admin-agent`)
     .setSubject(`admin_user:${grant.delegatorId}`)
     .setAudience(`${baseIssuer}/oauth/admin-agent/token`)
@@ -1075,7 +1078,8 @@ async function handleAdminAgentModeBExchange(
     key.privateKey,
     key.kid,
     Math.min(settings.maxTokenTtlSeconds, 300),
-    generateSecureRandomString(96)
+    generateSecureRandomString(96),
+    { tokenFamily: c.env }
   );
   await repository.writeAudit({
     id: `audit_${crypto.randomUUID()}`,
