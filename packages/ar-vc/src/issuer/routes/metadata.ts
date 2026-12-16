@@ -11,15 +11,22 @@
 import type { Context } from 'hono';
 import type { Env } from '../../types';
 import {
+  IDENTITY_CREDENTIAL_CONFIGURATION_ID,
+  ensureDatabaseAdapter,
   getTenantIdFromContext,
+  loadEndUserIssuanceSetting,
   loadWalletAllowlist,
   haipIssuanceAvailable,
   preAuthorizedIssuanceAllowed,
+  resolveRequiredKeyStorage,
+  resolveTenantMetadataContext,
+  type KeyStorageLevel,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../pre-authorized-gate';
 import type { Env as CoreEnv } from '@authrim/ar-lib-core';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 import {
+  getCredentialConfiguration,
   listCredentialConfigurations,
   toCredentialConfigurationMetadata,
 } from '../credential-configurations';
@@ -54,6 +61,41 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
   const preAuthorized =
     (await readPreAuthorizedGate(c.env, getTenantIdFromContext(c as never))) === 'enabled';
 
+  // The end-user identity configuration is listed only while the tenant has enabled it (its saved
+  // setting) and the switch for end-user issuance is on; the setting also gives the key storage
+  // level the metadata lists. An unreadable setting counts as off. Nothing is read while the
+  // switch is off, and the administrator configuration never depends on this setting.
+  let identityKeyStorage: KeyStorageLevel | null = null;
+  const identityConfiguration = getCredentialConfiguration(IDENTITY_CREDENTIAL_CONFIGURATION_ID);
+  if (
+    opEnabled &&
+    identityConfiguration?.haipKeyAttestation &&
+    haipIssuanceAvailable(IDENTITY_CREDENTIAL_CONFIGURATION_ID)
+  ) {
+    try {
+      const tenantId = getTenantIdFromContext(c as never);
+      const tenantMetadata = await resolveTenantMetadataContext(
+        c.env as unknown as CoreEnv,
+        tenantId
+      );
+      const setting = await loadEndUserIssuanceSetting(
+        ensureDatabaseAdapter(tenantMetadata.coreDb, 'vc-issuer-metadata'),
+        tenantId
+      );
+      if (setting.state === 'enabled') {
+        identityKeyStorage = resolveRequiredKeyStorage(
+          {
+            id: identityConfiguration.id,
+            haipKeyAttestation: identityConfiguration.haipKeyAttestation,
+          },
+          setting.document
+        );
+      }
+    } catch {
+      // Unreadable: not listed.
+    }
+  }
+
   const authorizationServers = [
     ...(preAuthorized ? [getVciAuthorizationServer(baseUrl)] : []),
     ...(opEnabled ? [baseUrl] : []),
@@ -64,7 +106,9 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
     (configuration) =>
       (opEnabled &&
         configuration.haipKeyAttestation !== undefined &&
-        haipIssuanceAvailable(configuration.id)) ||
+        haipIssuanceAvailable(configuration.id) &&
+        (configuration.id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID ||
+          identityKeyStorage !== null)) ||
       (preAuthorized && preAuthorizedIssuanceAllowed(configuration.id, true))
   );
   const metadata = {
@@ -77,7 +121,12 @@ export async function issuerMetadataRoute(c: Context<{ Bindings: Env }>): Promis
     credential_configurations_supported: Object.fromEntries(
       available.map((configuration) => [
         configuration.id,
-        toCredentialConfigurationMetadata(configuration, { haip: opEnabled }),
+        toCredentialConfigurationMetadata(configuration, {
+          haip: opEnabled,
+          ...(configuration.id === IDENTITY_CREDENTIAL_CONFIGURATION_ID && identityKeyStorage
+            ? { requiredKeyStorage: identityKeyStorage }
+            : {}),
+        }),
       ])
     ),
   };

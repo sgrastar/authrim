@@ -116,6 +116,7 @@ const SURFACES: Partial<Record<SamlDrWriterComponent, readonly string[]>> = {
     'guarded:rpc:VCIssuerEntrypoint.createHaipLoginRequest',
     'guarded:rpc:VCIssuerEntrypoint.getAdminPresentationStatus',
     'guarded:rpc:VCIssuerEntrypoint.getHaipLoginStatus',
+    'guarded:rpc:VCIssuerEntrypoint.prepareEndUserCredentialConsent',
     'guarded:rpc:VCIssuerEntrypoint.submitAdminPresentationResponse',
     'readonly:do:KeyManager.exportTenantBackupStateRpc',
     'readonly:do:KeyManager.getExistingSecretRpc',
