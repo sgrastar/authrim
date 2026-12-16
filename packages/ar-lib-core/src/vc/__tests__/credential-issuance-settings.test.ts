@@ -5,6 +5,7 @@ import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   CredentialIssuanceSettingsInvalidError,
   END_USER_HAIP_ISSUANCE_AVAILABLE,
+  isEndUserHaipIssuanceAvailable,
   haipIssuanceAvailable,
   HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
   loadPreAuthorizedIssuanceEnabled,
@@ -58,6 +59,13 @@ describe('loadPreAuthorizedIssuanceEnabled', () => {
     await expect(loadPreAuthorizedIssuanceEnabled(adapter, 't1')).rejects.toBeInstanceOf(
       CredentialIssuanceSettingsInvalidError
     );
+  });
+});
+
+describe('isEndUserHaipIssuanceAvailable', () => {
+  it('answers the constant, which is off', () => {
+    expect(isEndUserHaipIssuanceAvailable()).toBe(END_USER_HAIP_ISSUANCE_AVAILABLE);
+    expect(isEndUserHaipIssuanceAvailable()).toBe(false);
   });
 });
 

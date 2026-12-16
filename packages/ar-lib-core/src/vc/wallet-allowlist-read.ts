@@ -10,15 +10,21 @@
 import type { ClientMetadata } from '../types/oidc';
 import type { Env } from '../types/env';
 import { loadWalletAttestationAnchors } from './wallet-attestation';
+import { ADMIN_CREDENTIAL_SCOPE, enabledWalletScopes } from './wallet-grants';
 import type {
   WalletAllowlist,
   WalletAllowlistEntry,
   WalletAttestationAnchor,
 } from '../types/wallet-allowlist';
 
-export const WALLET_ALLOWLIST_SCOPES = ['authrim_admin_credential'] as const;
-/** The credential scope: only an attestation-authenticated wallet may be granted it. */
-export const WALLET_ONLY_SCOPE = 'authrim_admin_credential';
+/**
+ * The administrator credential scope, the only scope a wallet entry is registered for while
+ * end-user issuance is unavailable. Wallet scopes are decided by `wallet-grants.ts`; this stays
+ * exported as the administrator-only value.
+ */
+export const WALLET_ALLOWLIST_SCOPES = [ADMIN_CREDENTIAL_SCOPE] as const;
+/** The administrator credential scope. Not "all wallet scopes": see `isWalletOnlyScope`. */
+export const WALLET_ONLY_SCOPE = ADMIN_CREDENTIAL_SCOPE;
 export const MAX_ENTRIES = 16;
 export const MAX_ROOTS_PER_ENTRY = 8;
 export const MAX_REDIRECT_URIS = 8;
@@ -172,7 +178,7 @@ export function walletEntryToClient(
     application_type: 'native',
     require_pkce: true,
     dpop_bound_access_tokens: true,
-    scope: WALLET_ALLOWLIST_SCOPES.join(' '),
+    scope: enabledWalletScopes().join(' '),
     enabled: entry.enabled,
     created_at: updatedAt,
     updated_at: updatedAt,

@@ -448,6 +448,7 @@ export * from './vc/sd-jwt-vc';
 export * from './vc/x509-certificate';
 export * from './vc/wallet-attestation';
 export * from './vc/wallet-allowlist';
+export * from './vc/wallet-grants';
 export * from './vc/wallet-refusal-log';
 export * from './vc/key-attestation';
 export * from './vc/haip-offer';
