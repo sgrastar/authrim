@@ -66,6 +66,7 @@ const config = guidedConfiguration(
 
 test('phase two changes only the admin database profile and the Admin API', () => {
   for (const [writes, profile, adminApi] of [
+    ['users', 'users', { enabled: true, setupEnrolment: 'closed', writes: 'users' }],
     ['clients', 'clients', { enabled: true, setupEnrolment: 'closed', writes: 'clients' }],
     ['directory', 'directory', { enabled: true, setupEnrolment: 'closed', writes: 'directory' }],
     [
@@ -94,8 +95,33 @@ test('phase two changes only the admin database profile and the Admin API', () =
 });
 
 test('finalize offers every write set and defaults to clients', () => {
-  assert.deepEqual(FINALIZE_WRITES, ['clients', 'directory', 'administration', 'settings', 'none']);
+  assert.deepEqual(FINALIZE_WRITES, [
+    'users',
+    'clients',
+    'directory',
+    'administration',
+    'settings',
+    'none',
+  ]);
   assert.equal(DEFAULT_FINALIZE_WRITES, 'clients');
+});
+
+test('phase two with users deploys m5_users with the users grant profile, in a new environment only', () => {
+  const next = phaseTwoConfig(config, 'users');
+  const adminApi = normalizeSetupAdminApi(next);
+  assert.deepEqual([adminApi.profile, adminApi.mode], ['m5_users', 'read_write']);
+  assert.deepEqual(adminDatabaseStackParameters(next), {
+    AdminDatabase: 'enabled',
+    AdminDatabaseProfile: 'users',
+  });
+  // Anywhere but a new environment (a restored one) it is refused by name.
+  assert.throws(() => normalizeSetupAdminApi({ ...next, mode: 'restored-tenant' }), {
+    code: 'aws_setup_users_requires_new_environment',
+  });
+  // The users write set needs the users grant profile, like every other write set.
+  assert.throws(() => normalizeSetupAdminApi({ ...next, adminDatabase: { profile: 'clients' } }), {
+    code: 'aws_setup_admin_api_writes_requires_users_profile',
+  });
 });
 
 test('phase two with clients deploys m4_clients with the clients grant profile', () => {

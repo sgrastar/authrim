@@ -62,11 +62,17 @@ test('new-environment configuration has no fixture, issuer or access stack', () 
   assert.equal(Object.hasOwn(config, 'fixture'), false);
   assert.equal(Object.hasOwn(config, 'issuer'), false);
   assert.deepEqual(Object.keys(config.stacks).sort(), [
+    'adminTaskRoles',
     'bootstrap',
     'database',
     'foundation',
     'workload',
   ]);
+  // The admin task's schedule role: a create-only stack of the bootstrap administrator.
+  assert.deepEqual(config.stacks.adminTaskRoles, {
+    name: 'fresh-test-bootstrap-task',
+    disposition: 'create',
+  });
   assert.equal(config.databasePrefix, 'authrim_dr_runtime');
   assert.deepEqual(config.freshEnvironment, base().freshEnvironment);
   assert.deepEqual(normalizeExecutionConfig(config), config);
@@ -74,6 +80,98 @@ test('new-environment configuration has no fixture, issuer or access stack', () 
     AdminDatabase: 'enabled',
     AdminDatabaseProfile: 'setup',
   });
+});
+
+test('the admin task roles stack exists only in a new environment, created, under its own name', () => {
+  const config = configure(base());
+  const refused = (value) =>
+    assert.throws(() => normalizeExecutionConfig(value), { code: 'aws_setup_config_invalid' });
+  // A new environment configured before the admin task existed has none: still a valid config
+  // (it keeps resuming and finalizing up to clients), with the templates it was planned with.
+  const { adminTaskRoles: _roles, ...withoutTask } = config.stacks;
+  const older = normalizeExecutionConfig({ ...config, stacks: withoutTask });
+  assert.equal(Object.hasOwn(older.stacks, 'adminTaskRoles'), false);
+  assert.equal(Object.hasOwn(executionTemplates(older), 'adminTaskRoles'), false);
+  assert.equal(Object.hasOwn(executionTemplates(config), 'adminTaskRoles'), true);
+  // Reused, it is refused.
+  refused({
+    ...config,
+    stacks: {
+      ...config.stacks,
+      adminTaskRoles: {
+        name: 'fresh-test-bootstrap-task',
+        disposition: 'reuse',
+        stackId: `arn:aws:cloudformation:${region}:${account}:stack/fresh-test-bootstrap-task/${uuid}`,
+        templateSha256: 'a'.repeat(64),
+      },
+    },
+  });
+  // Its name must not be another stack's.
+  refused({
+    ...config,
+    stacks: { ...config.stacks, adminTaskRoles: { name: 'fresh-test-db', disposition: 'create' } },
+  });
+  // With a parameter it does not take.
+  refused({
+    ...config,
+    stacks: {
+      ...config.stacks,
+      adminTaskRoles: {
+        name: 'fresh-test-bootstrap-task',
+        disposition: 'create',
+        parameters: { WorkloadStackName: 'other-workload' },
+      },
+    },
+  });
+  // A restored environment (here the browser rehearsal) never has it.
+  const input = {
+    ...base(),
+    mode: 'browser-rehearsal',
+    role: 'secondary',
+    ui: { login: { mode: 'disabled' }, admin: { mode: 'disabled' } },
+  };
+  delete input.adminDatabase;
+  delete input.adminApi;
+  delete input.freshEnvironment;
+  const restored = configure(input);
+  assert.equal(Object.hasOwn(restored.stacks, 'adminTaskRoles'), false);
+  assert.deepEqual(executionTemplates(restored), EXECUTION_TEMPLATES);
+  refused({
+    ...restored,
+    stacks: {
+      ...restored.stacks,
+      adminTaskRoles: { name: 'fresh-test-bootstrap-task', disposition: 'create' },
+    },
+  });
+});
+
+test('the users grant profile exists only in a new environment with the admin task roles stack', () => {
+  const named = (value) =>
+    assert.throws(() => normalizeExecutionConfig(value), {
+      code: 'aws_setup_users_requires_new_environment',
+    });
+  // A restored environment (the browser rehearsal) with the users profile and no Admin API.
+  const input = {
+    ...base(),
+    mode: 'browser-rehearsal',
+    role: 'secondary',
+    ui: { login: { mode: 'disabled' }, admin: { mode: 'disabled' } },
+  };
+  delete input.adminApi;
+  delete input.freshEnvironment;
+  input.adminDatabase = { profile: 'read_only' };
+  const restored = configure(input);
+  normalizeExecutionConfig(restored);
+  named({ ...restored, adminDatabase: { profile: 'users' } });
+  // A new environment at users, without the stack (configured before it existed).
+  const users = {
+    ...configure({ ...base(), controlDatabase: {}, adminAudit: {} }),
+    adminDatabase: { profile: 'users' },
+    adminApi: { enabled: true, setupEnrolment: 'closed', writes: 'users' },
+  };
+  normalizeExecutionConfig(users);
+  const { adminTaskRoles: _roles, ...withoutTask } = users.stacks;
+  named({ ...users, stacks: withoutTask });
 });
 
 test('the existing modes keep their exact configuration bytes', () => {
@@ -315,6 +413,9 @@ async function runPipeline(t, input) {
       FoundationAuroraPolicyArn: `arn:aws:iam::${account}:policy/authrim-dr/cfn/fresh-aurora`,
     },
     'bootstrap-kms': { SigningKeyKmsKeyArn: SIGNING_KEY_ARN },
+    'bootstrap-task': {
+      AdminTaskScheduleRoleArn: `arn:aws:iam::${account}:role/authrim-dr/workload/fresh-test-workload-admin-schedule`,
+    },
     foundation: {
       AssetsBucketName: 'fresh-assets',
       VpcId: 'vpc-123',
@@ -516,13 +617,19 @@ test('new-environment on Aurora PostgreSQL: only the foundation stack learns the
   assert.equal(foundation.DatabaseEngine, 'aurora-postgresql');
   assert.equal(foundation.AuroraMinCapacity, '0.5');
   assert.equal(foundation.AuroraMaxCapacity, '4');
-  // The foundation role's Aurora rights come first, in the bootstrap stage.
+  // The foundation role's Aurora rights come first, in the bootstrap stage (then the admin task
+  // roles stack of every new environment).
   assert.deepEqual(
     calls
       .filter((call) => call.action === 'create-change-set')
-      .slice(0, 3)
+      .slice(0, 4)
       .map((call) => call.input.StackName),
-    ['fresh-test-bootstrap', 'fresh-test-bootstrap-aurora', 'fresh-test']
+    [
+      'fresh-test-bootstrap',
+      'fresh-test-bootstrap-aurora',
+      'fresh-test-bootstrap-task',
+      'fresh-test',
+    ]
   );
   assert.deepEqual(parameters('fresh-test-bootstrap-aurora'), {
     FoundationCfnServiceRoleName: 'foundation',
@@ -654,8 +761,9 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   const created = calls
     .filter((call) => call.action === 'create-change-set')
     .map((call) => call.input.StackName.split('/').at(-2) ?? call.input.StackName);
-  assert.deepEqual(created.slice(0, 5), [
+  assert.deepEqual(created.slice(0, 6), [
     'fresh-test-bootstrap',
+    'fresh-test-bootstrap-task',
     'fresh-test-bootstrap-kms',
     'fresh-test',
     'fresh-test-bootstrap',
@@ -665,7 +773,7 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(state.stages['bootstrap-signing-key'].status, 'complete');
   assert.deepEqual(
     Object.keys(plan.templates).sort(),
-    [...Object.keys(EXECUTION_TEMPLATES), 'signingKey'].sort()
+    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles', 'signingKey'].sort()
   );
   assert.equal(plan.config.stacks.signingKey.name, 'fresh-test-bootstrap-kms');
   for (const name of ['fresh-test', 'fresh-test-workload'])
@@ -707,7 +815,7 @@ test('the signing-key store opt-in reaches the database stack, the job and the r
   assert.equal(Object.hasOwn(plain.plan.config.stacks, 'signingKey'), false);
   assert.deepEqual(
     Object.keys(plain.plan.templates).sort(),
-    Object.keys(EXECUTION_TEMPLATES).sort()
+    [...Object.keys(EXECUTION_TEMPLATES), 'adminTaskRoles'].sort()
   );
   assert.ok(!plain.calls.some((call) => call.input?.StackName === 'fresh-test-bootstrap-kms'));
   assert.equal(Object.hasOwn(plain.parameters('fresh-test'), 'KmsInterfaceEndpoint'), false);

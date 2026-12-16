@@ -22,6 +22,7 @@ import { join, resolve } from 'node:path';
 import { AwsSetupError } from './setup-aws-cli.mjs';
 import { readSetupJson, writeSetupState } from './setup-execution-state.mjs';
 import { ENVIRONMENT_NAME } from './setup-execution-plan.mjs';
+import { FINALIZE_WRITES } from './setup-guided-phase-two.mjs';
 
 /** The environment name: the foundation stack's name rule (setup-execution-plan.mjs). */
 export { ENVIRONMENT_NAME };
@@ -64,9 +65,16 @@ export async function readGuidedFile(path) {
 /** Canonical JSON, 0600, written atomically (writeSetupState). */
 export const writeGuidedFile = (path, value) => writeSetupState(path, value);
 
-/** The guided record, created empty on first use. */
+/**
+ * The guided record, created empty on first use. `requestedWrites` (absent in a record written
+ * before it existed) is the write set chosen when the environment was configured, for finalize.
+ */
 export async function readGuidedRecord(paths) {
   const record = (await readGuidedFile(paths.guided)) ?? { formatVersion: 1 };
-  if (record.formatVersion !== 1) throw new AwsSetupError('aws_setup_guided_record_invalid');
+  if (
+    record.formatVersion !== 1 ||
+    (Object.hasOwn(record, 'requestedWrites') && !FINALIZE_WRITES.includes(record.requestedWrites))
+  )
+    throw new AwsSetupError('aws_setup_guided_record_invalid');
   return record;
 }

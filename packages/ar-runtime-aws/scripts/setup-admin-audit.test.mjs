@@ -73,7 +73,7 @@ test('uses the plan’s new-environment mode value', () => {
 });
 
 test('a configuration without the opt-in keeps its exact bytes and inputs', () => {
-  assert.equal(digest(base()), 'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74');
+  assert.equal(digest(base()), 'd66d0deded7c8ef350d57aa22d28684520710d74e5f79f96bbdcb92403e9f78e');
   const config = configure(base());
   assert.equal(Object.hasOwn(config, 'adminAudit'), false);
   assert.deepEqual(adminAuditStackParameters(config), {});
