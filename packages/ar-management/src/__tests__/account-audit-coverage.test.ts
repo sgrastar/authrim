@@ -150,11 +150,13 @@ describe('Account Page audit coverage', () => {
 
   it('preserves guest registration context when the general Admin UI deletes an account', () => {
     const source = readRepositoryFile('packages/ar-management/src/admin-users.ts');
-    // Both deletion paths record the operation once: in the admin audit log, and in the user's
-    // history (endUser), with the registration state.
+    // Both deletion paths record the operation once: in the admin audit log (the routed path's
+    // admin record is the acceptance's lifecycle audit when that was written, so its call may
+    // carry adminRecordCoCommitted), and in the user's history (endUser), with the registration
+    // state.
     const deleteAuditCalls = [
       ...source.matchAll(
-        /recordAdminOperationAudit\(c, \{\s*action: 'user\.deleted',\s*resourceType: 'user',\s*resourceId: userId,\s*metadata: \{([^}]*)\},\s*endUser: \{ userId: userId \},\s*\}\)/gu
+        /recordAdminOperationAudit\(c, \{\s*(?:\.\.\.\(result\.acceptanceAudited[^\n]*\),\s*)?action: 'user\.deleted',\s*resourceType: 'user',\s*resourceId: userId,\s*metadata: \{([^}]*)\},\s*endUser: \{ userId: userId \},\s*\}\)/gu
       ),
     ];
 
