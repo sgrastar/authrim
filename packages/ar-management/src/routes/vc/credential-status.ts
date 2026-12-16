@@ -5,8 +5,8 @@
  *
  * Endpoints:
  * - POST /api/admin/vc/credentials/:id/revoke - Revoke a credential
- * - POST /api/admin/vc/credentials/:id/suspend - Suspend a credential
- * - POST /api/admin/vc/credentials/:id/activate - Activate a suspended credential
+ * - POST /api/admin/vc/credentials/:id/suspend - Suspend a credential (not an end-user one)
+ * - POST /api/admin/vc/credentials/:id/activate - Activate a suspended credential (not an end-user one)
  * - GET  /api/admin/vc/status-lists - List status lists
  * - GET  /api/admin/vc/status-lists/:id - Get status list details
  */
@@ -24,6 +24,8 @@ import {
   getLogger,
 } from '@authrim/ar-lib-core';
 import { ADMIN_CREDENTIAL_TYPE } from '../admin-management/admin-wallet-credential-store';
+
+const END_USER_ISSUANCE_MODE = 'end_user_haip';
 
 type TransitionSpec = {
   from: CredentialStatus[];
@@ -77,8 +79,11 @@ async function applyTransition(
 
     // Admin credentials have their own routes, which check authority over the admin and ask for
     // an L2 step-up. This generic route must not be a way around them. The type never changes.
-    const type = await adapter.queryOne<{ credential_type: string }>(
-      'SELECT credential_type FROM issued_credentials WHERE tenant_id = ? AND public_id = ?',
+    const type = await adapter.queryOne<{
+      credential_type: string;
+      issuance_mode?: string | null;
+    }>(
+      'SELECT credential_type, issuance_mode FROM issued_credentials WHERE tenant_id = ? AND public_id = ?',
       [tenantId, credentialId]
     );
     if (type?.credential_type === ADMIN_CREDENTIAL_TYPE) {
@@ -92,12 +97,41 @@ async function applyTransition(
       );
     }
 
+    // End-user credentials follow the holder and the issuance policy (the revocation worker), not
+    // an admin's toggle: an admin may revoke one, but never bring one back or park it.
+    const endUser = type?.issuance_mode === END_USER_ISSUANCE_MODE;
+    if (endUser && spec.to !== 'revoked') {
+      return c.json(
+        {
+          error: 'end_user_credential_not_managed_here',
+          error_description:
+            'End-user credentials cannot be suspended or activated by an administrator; they can only be revoked',
+        },
+        409
+      );
+    }
+
+    const adminAuth = (c.get as (key: string) => unknown)('adminAuth') as
+      | { userId?: string }
+      | undefined;
     const result = await transitionCredentialStatus(adapter, {
       tenantId,
       credentialId,
       from: spec.from,
       to: spec.to,
       now,
+      // Only end-user rows carry an audit row of their own here; other rows are unchanged.
+      ...(endUser
+        ? {
+            audit: {
+              id: `admin-revoke:${credentialId}:${crypto.randomUUID()}`,
+              eventType: 'credential.revoked.admin',
+              actorType: 'admin',
+              actorId: adminAuth?.userId ?? null,
+              reasonCode: 'admin_revoked',
+            },
+          }
+        : {}),
     });
 
     switch (result.outcome) {

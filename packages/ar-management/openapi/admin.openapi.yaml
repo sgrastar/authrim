@@ -29411,6 +29411,8 @@ paths:
         answers 409; an unknown one 404; a concurrent change 503 temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        An end-user credential is refused with 409 end_user_credential_not_managed_here (it can only
+        be revoked).
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -29448,6 +29450,7 @@ paths:
         state 409; a concurrent change 503 temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        A revoked end-user credential writes an audit event naming the administrator.
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -29485,6 +29488,8 @@ paths:
         temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        An end-user credential is refused with 409 end_user_credential_not_managed_here (it can only
+        be revoked).
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -56154,8 +56159,7 @@ components:
       enum: [iso_18045_basic, iso_18045_enhanced-basic, iso_18045_moderate, iso_18045_high]
     EndUserCredentialIssuanceView:
       type: object
-      required:
-        [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
+      required: [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
       properties:
         revision:
           type: integer

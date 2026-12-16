@@ -12,9 +12,12 @@
  * 2. the credential update applies only while the list carries that operation id, i.e. only when
  *    statement 1 of the same batch won.
  * (1, 1) is success; (0, 0) means a concurrent change, so everything is re-read and recomputed.
+ *
+ * With `audit`, a `core_audit_events` insert joins the same unit and lands exactly when the
+ * transition does (see `CredentialStatusTransitionAudit`). Without it nothing changes.
  */
 
-import type { DatabaseAdapter } from '../db/adapter';
+import type { DatabaseAdapter, PreparedStatement } from '../db/adapter';
 import type {
   CredentialIssuanceMode,
   CredentialStatus,
@@ -51,7 +54,28 @@ export interface CredentialStatusTransitionInput {
    * match is reported as `not_found`, like one that does not exist.
    */
   owner?: CredentialOwnerConstraint;
+  /**
+   * Written to `core_audit_events` in the same atomic unit as the transition: it exists exactly
+   * when the credential moved. A transition that loses a race, is not allowed or is already done
+   * writes nothing, and a re-run after a committed transition is `unchanged` (no second row).
+   */
+  audit?: CredentialStatusTransitionAudit;
   now?: number;
+}
+
+export interface CredentialStatusTransitionAudit {
+  /**
+   * Supplied by the caller (e.g. event id + credential id), unique per transition. It is the
+   * primary key: reusing the id of a *different* transition makes the insert fail, which rolls
+   * the whole unit back, so the credential is NOT changed and the error is thrown (fail closed).
+   */
+  id: string;
+  eventType: string;
+  actorType: string;
+  actorId: string | null;
+  reasonCode?: string;
+  /** Must be a JSON object (the column has a CHECK); anything else rolls the unit back */
+  payload?: Record<string, unknown>;
 }
 
 /**
@@ -121,6 +145,98 @@ function jitter(attempt: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, delay));
 }
 
+const bigint = (placeholder = '?') => `CAST(${placeholder} AS BIGINT)`;
+const text = (placeholder = '?') => `CAST(${placeholder} AS TEXT)`;
+
+/**
+ * `core_audit_events` insert guarded by `guardSql`. No `ON CONFLICT`: a primary key collision is an
+ * error, so the unit rolls back instead of committing a transition without its audit row.
+ * Audit times are epoch milliseconds.
+ */
+function auditStatement(
+  audit: CredentialStatusTransitionAudit,
+  tenantId: string,
+  credentialId: string,
+  to: CredentialStatusTransitionTarget,
+  now: number,
+  guardSql: string,
+  guardParams: unknown[]
+): PreparedStatement {
+  return {
+    sql: `INSERT INTO core_audit_events (
+              id, tenant_id, event_category, event_type, result, severity, actor_type, actor_id,
+              resource_type, resource_id, reason_code, payload_json, event_at, created_at
+            )
+            SELECT ${text()}, ${text()}, 'credential_status', ${text()}, 'success', 'info',
+                   ${text()}, ${text()}, 'issued_credential', ${text()}, ${text()}, ${text()},
+                   ${bigint()}, ${bigint()}
+             WHERE ${guardSql}`,
+    params: [
+      audit.id,
+      tenantId,
+      audit.eventType,
+      audit.actorType,
+      audit.actorId,
+      credentialId,
+      audit.reasonCode ?? (to === 'revoked' ? 'credential_revoked' : `credential_${to}`),
+      JSON.stringify(audit.payload ?? {}),
+      now,
+      now,
+      ...guardParams,
+    ],
+  };
+}
+
+class UnitMismatch extends Error {
+  constructor(readonly counts: number[]) {
+    super('database_batch_rows_affected_mismatch');
+  }
+}
+
+/**
+ * Runs the unit atomically on either engine. D1: one `batch` (retry off: the unit is CAS-guarded
+ * and not idempotent), row counts checked after the commit. PostgreSQL: one transaction whose
+ * statements are checked as they run, so a count other than 1 rolls everything back.
+ * `applied` is true only when every statement affected exactly one row. `false` means nothing was
+ * written (a rolled-back mismatch, or all-zero guards) and the caller re-reads; any other D1
+ * combination is a broken invariant.
+ */
+async function runAtomically(
+  adapter: DatabaseAdapter,
+  statements: PreparedStatement[]
+): Promise<{ applied: boolean }> {
+  const type = adapter.getType();
+  if (type !== 'd1' && type !== 'postgres') {
+    throw new Error('credential_status_transition_audit_capability_required');
+  }
+  let counts: number[];
+  if (type === 'd1') {
+    const results = await adapter.batch(statements, { retry: false });
+    counts = results.map((result) => result.rowsAffected);
+  } else {
+    try {
+      counts = await adapter.transaction(async (tx) => {
+        const out: number[] = [];
+        for (const statement of statements) {
+          const result = await tx.execute(statement.sql, statement.params);
+          if (!result.success) throw new Error('credential_status_transition_write_failed');
+          out.push(result.rowsAffected);
+          if (result.rowsAffected !== 1) throw new UnitMismatch(out);
+        }
+        return out;
+      });
+    } catch (error) {
+      // Rolled back: nothing was written, so the caller re-reads and retries.
+      if (error instanceof UnitMismatch) return { applied: false };
+      throw error;
+    }
+  }
+  if (counts.every((n) => n === 1)) return { applied: true };
+  if (counts.every((n) => n === 0)) return { applied: false };
+  // The guards tie the statements together, so any other combination is a broken invariant.
+  throw new Error('credential_status_transition_inconsistent');
+}
+
 export async function transitionCredentialStatus(
   adapter: DatabaseAdapter,
   input: CredentialStatusTransitionInput
@@ -149,6 +265,42 @@ export async function transitionCredentialStatus(
 
     // Without a status entry only the row changes (guarded by the status that was read).
     if (credential.status_list_internal_id === null || credential.status_list_index === null) {
+      if (input.audit) {
+        // The audit insert runs FIRST, guarded on the row still having the status that was read;
+        // the row update (guarded on the same status) follows. Both see the same row state in one
+        // atomic unit, so (1, 1) = changed and (0, 0) = lost the race. The reverse order has no
+        // sound guard: after the update nothing on the row says whose transition it was.
+        const outcome = await runAtomically(adapter, [
+          auditStatement(
+            input.audit,
+            tenantId,
+            credentialId,
+            to,
+            now,
+            `EXISTS (SELECT 1 FROM issued_credentials
+                      WHERE tenant_id = ? AND public_id = ? AND status = ?${owner.sql})`,
+            [tenantId, credentialId, credential.status, ...owner.params]
+          ),
+          {
+            sql: `UPDATE issued_credentials
+                     SET status = ?, revoked_at = COALESCE(?, revoked_at),
+                         revoked_reason = COALESCE(?, revoked_reason), updated_at = ?
+                   WHERE tenant_id = ? AND public_id = ? AND status = ?${owner.sql}`,
+            params: [
+              to,
+              revokedAt,
+              revokedReason,
+              now,
+              tenantId,
+              credentialId,
+              credential.status,
+              ...owner.params,
+            ],
+          },
+        ]);
+        if (outcome.applied) return { outcome: 'changed', previous: credential.status };
+        continue;
+      }
       const result = await adapter.execute(
         `UPDATE issued_credentials
             SET status = ?, revoked_at = COALESCE(?, revoked_at), revoked_reason = COALESCE(?, revoked_reason),
@@ -195,7 +347,7 @@ export async function transitionCredentialStatus(
     const operationId = crypto.randomUUID();
     const fromSql = placeholders(from.length);
 
-    const [listResult, rowResult] = await adapter.batch([
+    const statements: PreparedStatement[] = [
       {
         sql: `UPDATE status_lists
                  SET encoded_list = ?, version = version + 1, last_operation_id = ?, updated_at = ?
@@ -239,7 +391,27 @@ export async function transitionCredentialStatus(
           operationId,
         ],
       },
-    ]);
+    ];
+
+    if (input.audit) {
+      // Lands exactly when the list update of this unit won (same guard as the row update).
+      statements.push(
+        auditStatement(
+          input.audit,
+          tenantId,
+          credentialId,
+          to,
+          now,
+          'EXISTS (SELECT 1 FROM status_lists WHERE internal_id = ? AND last_operation_id = ?)',
+          [credential.status_list_internal_id, operationId]
+        )
+      );
+      const outcome = await runAtomically(adapter, statements);
+      if (outcome.applied) return { outcome: 'changed', previous: credential.status };
+      continue;
+    }
+
+    const [listResult, rowResult] = await adapter.batch(statements);
 
     if (listResult.rowsAffected === 1 && rowResult.rowsAffected === 1) {
       return { outcome: 'changed', previous: credential.status };

@@ -40,6 +40,9 @@ export type {
   UpdateIssuedCredentialInput,
   IssuedCredentialFilterOptions,
   CredentialStatus,
+  EndUserCredentialReview,
+  EndUserCredentialReviewPage,
+  EndUserCredentialPageOptions,
 } from './issued-credential';
 
 export { DIDDocumentCacheRepository } from './did-document-cache';

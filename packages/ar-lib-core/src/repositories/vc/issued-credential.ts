@@ -183,6 +183,79 @@ export interface IssuedCredentialFilterOptions {
 /**
  * Issued Credential Repository
  */
+/** An end-user credential as the revocation worker needs it (policy re-evaluation) */
+export interface EndUserCredentialReview {
+  /** issued_credentials.public_id */
+  id: string;
+  userId: string;
+  status: CredentialStatus;
+  policyRevision: number | null;
+  /** Parsed `included_claims`; null when absent or not a JSON array of strings */
+  includedClaims: string[] | null;
+  claimsDigest: string | null;
+  claimsDigestKeyGeneration: number | null;
+  accountLifecycleVersion: number | null;
+  /** Epoch seconds */
+  reevaluateAt: number | null;
+}
+
+export interface EndUserCredentialReviewPage {
+  items: EndUserCredentialReview[];
+  /** Pass as `after` for the next page; null on the last page */
+  nextCursor: string | null;
+}
+
+export interface EndUserCredentialPageOptions {
+  /** Keyset cursor: the `nextCursor` of the previous page (a public id) */
+  after?: string | null;
+  /** 1..500 (default 100) */
+  limit?: number;
+}
+
+const MAX_REVIEW_PAGE = 500;
+const DEFAULT_REVIEW_PAGE = 100;
+
+interface EndUserReviewRow {
+  public_id: string;
+  user_id: string;
+  status: CredentialStatus;
+  policy_revision: number | null;
+  included_claims: string | null;
+  claims_digest: string | null;
+  claims_digest_key_generation: number | null;
+  account_lifecycle_version: number | null;
+  reevaluate_at: number | null;
+}
+
+const REVIEW_COLUMNS = `public_id, user_id, status, policy_revision, included_claims, claims_digest,
+            claims_digest_key_generation, account_lifecycle_version, reevaluate_at`;
+
+function parseIncludedClaims(value: string | null): string[] | null {
+  if (value === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) && parsed.every((name) => typeof name === 'string')
+      ? parsed
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function toReview(row: EndUserReviewRow): EndUserCredentialReview {
+  return {
+    id: row.public_id,
+    userId: row.user_id,
+    status: row.status,
+    policyRevision: row.policy_revision ?? null,
+    includedClaims: parseIncludedClaims(row.included_claims ?? null),
+    claimsDigest: row.claims_digest ?? null,
+    claimsDigestKeyGeneration: row.claims_digest_key_generation ?? null,
+    accountLifecycleVersion: row.account_lifecycle_version ?? null,
+    reevaluateAt: row.reevaluate_at ?? null,
+  };
+}
+
 export class IssuedCredentialRepository extends BaseRepository<IssuedCredential> {
   constructor(adapter: DatabaseAdapter) {
     super(adapter, {
@@ -233,6 +306,100 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
         ORDER BY created_at DESC`,
       [tenantId, userId, credentialConfigurationId, ...(statuses ?? [])]
     );
+  }
+
+  /**
+   * One page of a tenant's end-user HAIP credentials whose status is in `statuses` (and, when
+   * given, whose policy revision is below `policyRevisionBelow`; a row without a revision never
+   * matches it). Keyset-paged by public id, which is unique per tenant.
+   */
+  async findEndUserCredentialsForReview(
+    tenantId: string,
+    criteria: { statuses: readonly CredentialStatus[]; policyRevisionBelow?: number },
+    page: EndUserCredentialPageOptions = {}
+  ): Promise<EndUserCredentialReviewPage> {
+    if (criteria.statuses.length === 0) return { items: [], nextCursor: null };
+    const conditions = [
+      'tenant_id = ?',
+      "issuance_mode = 'end_user_haip'",
+      `status IN (${criteria.statuses.map(() => '?').join(', ')})`,
+    ];
+    const params: unknown[] = [tenantId, ...criteria.statuses];
+    if (criteria.policyRevisionBelow !== undefined) {
+      conditions.push('policy_revision < ?');
+      params.push(criteria.policyRevisionBelow);
+    }
+    return this.reviewPage(conditions, params, page);
+  }
+
+  /**
+   * One page of a tenant's end-user HAIP credentials due for re-evaluation
+   * (`reevaluate_at <= nowSeconds`, epoch seconds). Same paging as
+   * `findEndUserCredentialsForReview`.
+   */
+  async findEndUserCredentialsDueForReevaluation(
+    tenantId: string,
+    nowSeconds: number,
+    page: EndUserCredentialPageOptions = {}
+  ): Promise<EndUserCredentialReviewPage> {
+    return this.reviewPage(
+      ['tenant_id = ?', "issuance_mode = 'end_user_haip'", 'reevaluate_at <= ?'],
+      [tenantId, nowSeconds],
+      page
+    );
+  }
+
+  private async reviewPage(
+    conditions: string[],
+    params: unknown[],
+    page: EndUserCredentialPageOptions
+  ): Promise<EndUserCredentialReviewPage> {
+    const limit = Math.min(
+      Math.max(Math.trunc(page.limit ?? DEFAULT_REVIEW_PAGE) || DEFAULT_REVIEW_PAGE, 1),
+      MAX_REVIEW_PAGE
+    );
+    if (page.after) {
+      conditions.push('public_id > ?');
+      params.push(page.after);
+    }
+    const rows = await this.adapter.query<EndUserReviewRow>(
+      `SELECT ${REVIEW_COLUMNS} FROM issued_credentials
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY public_id ASC LIMIT ?`,
+      [...params, limit + 1]
+    );
+    const pageRows = rows.slice(0, limit);
+    return {
+      items: pageRows.map(toReview),
+      nextCursor: rows.length > limit ? pageRows[pageRows.length - 1].public_id : null,
+    };
+  }
+
+  /**
+   * Sets (or clears, with null) `reevaluate_at` of an end-user HAIP credential, only while it
+   * still has the value the caller read (`ifCurrent`, null meaning unset). Returns whether a row
+   * changed.
+   */
+  async setEndUserCredentialReevaluateAt(
+    tenantId: string,
+    publicId: string,
+    value: number | null,
+    options: { ifCurrent: number | null }
+  ): Promise<boolean> {
+    const currentSql = options.ifCurrent === null ? 'reevaluate_at IS NULL' : 'reevaluate_at = ?';
+    const result = await this.adapter.execute(
+      `UPDATE issued_credentials SET reevaluate_at = ?, updated_at = ?
+        WHERE tenant_id = ? AND public_id = ? AND issuance_mode = 'end_user_haip'
+          AND ${currentSql}`,
+      [
+        value,
+        getCurrentTimestamp(),
+        tenantId,
+        publicId,
+        ...(options.ifCurrent === null ? [] : [options.ifCurrent]),
+      ]
+    );
+    return result.rowsAffected === 1;
   }
 
   /** One end-user HAIP credential by public id, only if it belongs to the user and configuration. */

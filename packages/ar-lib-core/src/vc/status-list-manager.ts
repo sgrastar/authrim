@@ -58,6 +58,8 @@ export interface StatusListRecord {
   /** Bumped by every status change; guards concurrent read-modify-write */
   version: number;
   last_operation_id: string | null;
+  /** 1 on a HAIP list (only HAIP credentials, tokens keep x5c); absent/0 otherwise */
+  haip_signing_required?: number;
 }
 
 /**
@@ -215,7 +217,8 @@ export class StatusListManager {
     tenantId: string,
     purpose: StatusListPurpose,
     capacity: number = DEFAULT_CAPACITY,
-    format: StatusListFormat = IETF_TSL_FORMAT
+    format: StatusListFormat = IETF_TSL_FORMAT,
+    haipSigningRequired: boolean = false
   ): Promise<StatusListRecord> {
     validateCapacity(capacity, format);
     const bits = bitsForFormat(format);
@@ -242,6 +245,7 @@ export class StatusListManager {
       bits,
       version: 0,
       last_operation_id: null,
+      haip_signing_required: haipSigningRequired ? 1 : 0,
     };
 
     await this.repository.create(record);

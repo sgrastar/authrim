@@ -1,6 +1,6 @@
 /**
  * Test helper: a node:sqlite database with the real status_lists / issued_credentials DDL (0.5.0
- * baseline + the Token Status List migration + core migration 010) behind the DatabaseAdapter surface the status code
+ * baseline + the Token Status List migration + core migrations 008 (core_audit_events) and 010) behind the DatabaseAdapter surface the status code
  * uses. `batch` is a real transaction: a thrown statement rolls the whole batch back.
  */
 
@@ -38,15 +38,27 @@ export interface StatusTestDb {
   adapter: DatabaseAdapter;
   /** Statements seen by `batch`, in order (for failure injection and assertions) */
   batches: PreparedStatement[][];
+  /** Options each `batch` call was given */
+  batchOptions: ({ retry?: boolean } | undefined)[];
   /** Runs before each batch is executed; may throw to simulate a failing or racing batch */
   beforeBatch?: (statements: PreparedStatement[]) => void;
 }
 
-export function createStatusTestDb(): StatusTestDb {
+export interface StatusTestDbOptions {
+  /** Engine the adapter reports: D1 runs `batch` as a transaction, PostgreSQL via `transaction` */
+  engine?: 'd1' | 'postgres';
+}
+
+export function createStatusTestDb(options: StatusTestDbOptions = {}): StatusTestDb {
+  const engine = options.engine ?? 'd1';
   const sqlite = new DatabaseSync(':memory:');
   const baseline = readSql('migrations/core/d1/001_0_5_0_core_baseline.sql');
   sqlite.exec(tableDdl(baseline, 'status_lists'));
   sqlite.exec(tableDdl(baseline, 'issued_credentials'));
+  // The real audit table (core migration 008), for the transition's audit rows.
+  sqlite.exec(
+    tableDdl(readSql('migrations/core/d1/008_consolidate_core_schema.sql'), 'core_audit_events')
+  );
   sqlite.exec(
     readMigrationSource(join(root, 'migrations/core/d1'), '003_credential_status_list_formats.sql')
   );
@@ -78,7 +90,7 @@ export function createStatusTestDb(): StatusTestDb {
     return { rowsAffected: Number(result.changes), success: true };
   };
 
-  const db: StatusTestDb = { sqlite, batches: [], adapter: undefined as never };
+  const db: StatusTestDb = { sqlite, batches: [], batchOptions: [], adapter: undefined as never };
   db.adapter = {
     async query<T>(sql: string, values?: unknown[]) {
       return sqlite.prepare(sql).all(...bind(values)) as T[];
@@ -89,7 +101,28 @@ export function createStatusTestDb(): StatusTestDb {
     async execute(sql: string, values?: unknown[]) {
       return run(sql, values);
     },
-    async batch(statements: PreparedStatement[]) {
+    getType() {
+      return engine;
+    },
+    async transaction<T>(fn: (tx: unknown) => Promise<T>) {
+      sqlite.exec('BEGIN');
+      try {
+        const out = await fn({
+          query: async (sql: string, values?: unknown[]) =>
+            sqlite.prepare(sql).all(...bind(values)),
+          queryOne: async (sql: string, values?: unknown[]) =>
+            sqlite.prepare(sql).get(...bind(values)) ?? null,
+          execute: async (sql: string, values?: unknown[]) => run(sql, values),
+        });
+        sqlite.exec('COMMIT');
+        return out;
+      } catch (error) {
+        sqlite.exec('ROLLBACK');
+        throw error;
+      }
+    },
+    async batch(statements: PreparedStatement[], batchOptions?: { retry?: boolean }) {
+      db.batchOptions.push(batchOptions);
       db.batches.push(statements);
       db.beforeBatch?.(statements);
       sqlite.exec('BEGIN');
