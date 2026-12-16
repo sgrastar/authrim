@@ -296,3 +296,68 @@ describe('user.reevaluate', () => {
     unsure.db.close();
   });
 });
+
+describe('claim order', () => {
+  it('a backlog of re-evaluations does not delay a force revoke or a wallet revoke', async () => {
+    const store = openRevocationStore(openTemplatedCoreStore);
+    store.setSetting(true, 2);
+    const digest = await matchingDigest();
+    await store.seedCredential({
+      id: 'c1',
+      user: 'u1',
+      status: 'active',
+      index: 1,
+      lifecycleVersion: 1,
+      digest,
+    });
+    await store.seedCredential({
+      id: 'w1',
+      user: 'u9',
+      status: 'active',
+      index: 2,
+      wallet: 'w-a',
+      createdAt: 100,
+      digest,
+    });
+    for (let i = 0; i < 6; i += 1) {
+      store.seedEvent({
+        id: `evt-r${i}`,
+        type: 'user.reevaluate',
+        createdAt: 100 + i,
+        payload: JSON.stringify({ tenant_id: TENANT, user_id: `x${i}`, cause: 'attribute' }),
+      });
+    }
+    store.seedEvent({
+      id: 'evt-f',
+      type: 'user.force_revoke',
+      createdAt: 5_000,
+      payload: payload(),
+    });
+    store.seedEvent({
+      id: 'evt-w',
+      type: 'wallet.revoke',
+      createdAt: 5_001,
+      payload: JSON.stringify({
+        tenant_id: TENANT,
+        client_id: 'w-a',
+        base_time_ms: 9_000,
+        requested_by: 'a',
+      }),
+    });
+    const result = await processEndUserCredentialRevocation(env, {
+      tenantId: TENANT,
+      metadataAdapter: store.adapter,
+      now: NOW,
+      deps: keep,
+    });
+    // One run handles three events: both late-created revocations come first.
+    expect(result).toMatchObject({ eventsCompleted: 3, revoked: 2 });
+    expect(store.credential('c1').status).toBe('revoked');
+    expect(store.credential('w1').status).toBe('revoked');
+    expect(store.event('evt-f').status).toBe('succeeded');
+    expect(store.event('evt-w').status).toBe('succeeded');
+    expect(store.event('evt-r0').status).toBe('succeeded');
+    expect(store.event('evt-r3').status).toBe('pending');
+    store.db.close();
+  });
+});

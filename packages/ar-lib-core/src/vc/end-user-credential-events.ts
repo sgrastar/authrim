@@ -194,6 +194,41 @@ export async function enqueueEndUserCredentialReevaluate(
     payload: { tenant_id: input.tenantId, user_id: input.userId, cause: input.cause },
   });
   if (outcome === 'inserted') return { enqueued: true, rearmed: false };
+  // The bucket's event exists. A change that lands after the worker looked at the user must still
+  // be evaluated: an event that has not started (fresh pending) will see it; one that succeeded
+  // is queued again; one that is leased or has progress (a cursor, a retry) may already have
+  // passed this user's credentials, so one follow-up event (a distinct key, at most one per
+  // bucket) is queued after it.
+  const first = await rearmOrClassify(adapter, input.tenantId, dedupeKey, now);
+  if (first === 'rearmed') return { enqueued: true, rearmed: true };
+  if (first === 'fresh') return { enqueued: false, reason: 'already_queued' };
+  const followUpKey = `${dedupeKey}:next`;
+  const followUp = await insertEvent(adapter, deps, {
+    tenantId: input.tenantId,
+    userId: input.userId,
+    eventType: USER_REEVALUATE_EVENT,
+    dedupeKey: followUpKey,
+    operationId: null,
+    payload: { tenant_id: input.tenantId, user_id: input.userId, cause: input.cause },
+  });
+  if (followUp === 'inserted') return { enqueued: true, rearmed: false };
+  const second = await rearmOrClassify(adapter, input.tenantId, followUpKey, now);
+  return second === 'rearmed'
+    ? { enqueued: true, rearmed: true }
+    : { enqueued: false, reason: 'already_queued' };
+}
+
+/**
+ * 'rearmed': the event had succeeded and is pending again. 'fresh': it has not started (pending,
+ * no progress), so it will see whatever changed. 'started': leased, retrying, with a cursor, or
+ * dead-lettered: it may have passed the user already.
+ */
+async function rearmOrClassify(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  dedupeKey: string,
+  now: number
+): Promise<'rearmed' | 'fresh' | 'started'> {
   const rearmed = await adapter.execute(
     `UPDATE core_event_outbox
         SET status = 'pending', attempt_count = 0, next_attempt_at = ?, completed_at = NULL,
@@ -201,11 +236,22 @@ export async function enqueueEndUserCredentialReevaluate(
             metadata_json = NULL, updated_at = ?
       WHERE tenant_id = ? AND outbox_kind = 'credential_revocation' AND dedupe_key = ?
         AND status = 'succeeded'`,
-    [now, now, input.tenantId, dedupeKey]
+    [now, now, tenantId, dedupeKey]
   );
-  return rearmed.rowsAffected === 1
-    ? { enqueued: true, rearmed: true }
-    : { enqueued: false, reason: 'already_queued' };
+  if (rearmed.rowsAffected === 1) return 'rearmed';
+  const row = await adapter.queryOne<{
+    status: string;
+    attempt_count: number;
+    metadata_json: string | null;
+  }>(
+    `SELECT status, attempt_count, metadata_json FROM core_event_outbox
+      WHERE tenant_id = ? AND outbox_kind = 'credential_revocation' AND dedupe_key = ? LIMIT 1`,
+    [tenantId, dedupeKey]
+  );
+  if (row && row.status === 'pending' && row.attempt_count === 0 && row.metadata_json === null) {
+    return 'fresh';
+  }
+  return 'started';
 }
 
 /** The lifecycle hook body: throws on failure so the caller retries the transition. */

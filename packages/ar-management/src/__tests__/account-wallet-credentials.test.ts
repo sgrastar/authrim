@@ -95,6 +95,14 @@ describe('account wallet credentials API', () => {
       revokedReason: 'policy_changed',
       createdAt: 1_000,
     });
+    // A reservation that failed before activation: compensated to revoked, no reason recorded.
+    await store.seedCredential({
+      id: 'never-issued',
+      user: 'u1',
+      configId: CONFIG,
+      index: 9,
+      status: 'revoked',
+    });
     await store.seedCredential({ id: 'theirs', user: 'u2', configId: CONFIG, index: 5 });
     await store.seedCredential({
       id: 'admin-mode',

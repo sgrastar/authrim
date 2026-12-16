@@ -37,6 +37,7 @@ import type { Env } from '../../types/env';
 import type { D1Result } from '../../utils/d1-retry';
 import { buildDOInstanceName } from '../../utils/tenant-context';
 import { createLogger } from '../../utils/logger';
+import { isEndUserHaipIssuanceAvailable } from '../../vc/credential-issuance-settings';
 import { emitEndUserCredentialReevaluateEvent } from '../../vc/end-user-credential-events';
 import {
   getSessionStoreBySessionId,
@@ -1172,12 +1173,18 @@ export function createStorageAdapter(
     passkeyStore: new PasskeyStore(adapter),
     // RBAC stores (Phase 1)
     roleStore: new RoleStore(adapter),
-    roleAssignmentStore: new RoleAssignmentStore(adapter, (changedTenantId, subjectId) =>
-      emitEndUserCredentialReevaluateEvent(env, {
-        tenantId: changedTenantId,
-        userId: subjectId,
-        cause: 'role',
-      })
+    // The re-evaluation hook only while end-user issuance exists: without it the store makes no
+    // extra read on delete (the hook needs the assignment's subject).
+    roleAssignmentStore: new RoleAssignmentStore(
+      adapter,
+      isEndUserHaipIssuanceAvailable()
+        ? (changedTenantId, subjectId) =>
+            emitEndUserCredentialReevaluateEvent(env, {
+              tenantId: changedTenantId,
+              userId: subjectId,
+              cause: 'role',
+            })
+        : undefined
     ),
     relationshipStore: new RelationshipStore(adapter),
   };

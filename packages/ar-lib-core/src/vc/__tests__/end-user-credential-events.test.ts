@@ -221,9 +221,13 @@ describe('end-user credential user events (real Core schema)', () => {
     it('queues a change that lands after the bucket event already succeeded, not one still waiting', async () => {
       seedCredential('c1', 'u1');
       await reeval();
-      // Still pending or leased: left as it is.
-      db.prepare("UPDATE core_event_outbox SET status = 'leased'").run();
+      // Fresh pending (nothing started): the event will see the change.
       expect(await reeval()).toEqual({ enqueued: false, reason: 'already_queued' });
+      db.prepare("UPDATE core_event_outbox SET status = 'leased'").run();
+      // (a leased event gets a follow-up: see the next test)
+      db.prepare("DELETE FROM core_event_outbox WHERE dedupe_key LIKE '%:next'").run();
+      await reeval();
+      db.prepare("DELETE FROM core_event_outbox WHERE dedupe_key LIKE '%:next'").run();
       // Succeeded: queued again, with its attempts reset.
       db.prepare(
         "UPDATE core_event_outbox SET status = 'succeeded', completed_at = 10001, attempt_count = 1"
@@ -237,6 +241,35 @@ describe('end-user credential user events (real Core schema)', () => {
         completed_at: null,
         next_attempt_at: 10_005,
       });
+    });
+
+    it('a change while the bucket event is leased or has progress queues one follow-up, at most one', async () => {
+      seedCredential('c1', 'u1');
+      await reeval();
+      db.prepare("UPDATE core_event_outbox SET status = 'leased', attempt_count = 1").run();
+      expect(await reeval()).toEqual({ enqueued: true, rearmed: false });
+      expect(events()).toHaveLength(2);
+      expect(events().map((e) => e.dedupe_key)).toEqual([
+        `user:u1:reeval:${Math.floor(10_000 / 300)}`,
+        `user:u1:reeval:${Math.floor(10_000 / 300)}:next`,
+      ]);
+      // Further changes: the follow-up has not started, it will see them.
+      expect(await reeval()).toEqual({ enqueued: false, reason: 'already_queued' });
+      expect(events()).toHaveLength(2);
+      // The follow-up succeeded: queued again, still two rows.
+      db.prepare(
+        "UPDATE core_event_outbox SET status = 'succeeded' WHERE dedupe_key LIKE '%:next'"
+      ).run();
+      expect(await reeval()).toEqual({ enqueued: true, rearmed: true });
+      expect(events()).toHaveLength(2);
+    });
+
+    it('a pending event with a cursor (progress) also gets a follow-up', async () => {
+      seedCredential('c1', 'u1');
+      await reeval();
+      db.prepare('UPDATE core_event_outbox SET metadata_json = \'{"cursor":"c0"}\'').run();
+      expect((await reeval()).enqueued).toBe(true);
+      expect(events()).toHaveLength(2);
     });
 
     it('never throws into a write path: a failure is swallowed, the daily re-check covers it', async () => {

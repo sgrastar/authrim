@@ -13,7 +13,11 @@
 import type { Context } from 'hono';
 import type { AdminAuthContext, Env } from '@authrim/ar-lib-core';
 import {
+  decodeEndUserDeadLetterCursor,
+  encodeEndUserDeadLetterCursor,
+  END_USER_EVENT_LIST_LIMIT,
   ensureDatabaseAdapter,
+  findEndUserCredentialDeadLetter,
   getLogger,
   getTenantIdFromContext,
   isValidEndUserEventId,
@@ -56,11 +60,36 @@ export async function adminEndUserEventsListHandler(c: HandlerContext) {
       NO_STORE
     );
   }
+  const cursorParam = c.req.query('cursor');
+  const after = cursorParam === undefined ? undefined : decodeEndUserDeadLetterCursor(cursorParam);
+  if (cursorParam !== undefined && !after) {
+    return c.json(
+      { error: 'invalid_request', error_description: 'cursor is invalid' },
+      400,
+      NO_STORE
+    );
+  }
   try {
     const adapter = await metadataAdapter(c, tenantId);
-    const events = await listEndUserCredentialDeadLetters(adapter, tenantId);
+    // One more than a page: whether there is a next page.
+    const fetched = await listEndUserCredentialDeadLetters(
+      adapter,
+      tenantId,
+      END_USER_EVENT_LIST_LIMIT + 1,
+      after ?? undefined
+    );
+    const events = fetched.slice(0, END_USER_EVENT_LIST_LIMIT);
+    const last = events[events.length - 1];
     return c.json(
       {
+        ...(fetched.length > END_USER_EVENT_LIST_LIMIT && last
+          ? {
+              next_cursor: encodeEndUserDeadLetterCursor({
+                createdAt: last.createdAt,
+                id: last.id,
+              }),
+            }
+          : {}),
         events: events.map((event) => ({
           id: event.id,
           type: event.eventType,
@@ -99,10 +128,7 @@ export async function adminEndUserEventRequeueHandler(c: HandlerContext) {
   let adapter: DatabaseAdapter;
   try {
     adapter = await metadataAdapter(c, tenantId);
-    const dead = (await listEndUserCredentialDeadLetters(adapter, tenantId, 500)).some(
-      (event) => event.id === eventId
-    );
-    if (!dead) {
+    if (!(await findEndUserCredentialDeadLetter(adapter, tenantId, eventId))) {
       return c.json(
         { error: 'not_found', error_description: 'No dead-lettered event with that id' },
         404,

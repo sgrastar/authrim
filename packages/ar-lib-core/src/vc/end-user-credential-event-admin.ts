@@ -34,11 +34,60 @@ export function isValidEndUserEventId(value: unknown): value is string {
   );
 }
 
+/** Where the next page of the dead-letter list starts: after this (created_at, id). */
+export interface EndUserDeadLetterCursor {
+  createdAt: number;
+  id: string;
+}
+
+export function encodeEndUserDeadLetterCursor(cursor: EndUserDeadLetterCursor): string {
+  return btoa(JSON.stringify([cursor.createdAt, cursor.id]))
+    .replace(/\+/gu, '-')
+    .replace(/\//gu, '_')
+    .replace(/=+$/u, '');
+}
+
+export function decodeEndUserDeadLetterCursor(value: string): EndUserDeadLetterCursor | null {
+  try {
+    if (!/^[A-Za-z0-9_-]{1,512}$/u.test(value)) return null;
+    const parsed = JSON.parse(atob(value.replace(/-/gu, '+').replace(/_/gu, '/'))) as unknown;
+    if (
+      Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      Number.isSafeInteger(parsed[0]) &&
+      isValidEndUserEventId(parsed[1])
+    ) {
+      return { createdAt: parsed[0] as number, id: parsed[1] };
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+/** One dead-lettered event of the tenant's credential revocation queue by id, direct lookup. */
+export async function findEndUserCredentialDeadLetter(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  eventId: string
+): Promise<boolean> {
+  if (!isValidEndUserEventId(eventId)) return false;
+  return (
+    (await adapter.queryOne<{ one: number }>(
+      `SELECT 1 AS one FROM core_event_outbox
+        WHERE tenant_id = ? AND outbox_kind = 'credential_revocation'
+          AND status IN ('dead_letter', 'dead_lettered') AND id = ?`,
+      [tenantId, eventId]
+    )) !== null
+  );
+}
+
 /** The tenant's dead-lettered credential revocation events, oldest first (no payload). */
 export async function listEndUserCredentialDeadLetters(
   adapter: DatabaseAdapter,
   tenantId: string,
-  limit: number = END_USER_EVENT_LIST_LIMIT
+  limit: number = END_USER_EVENT_LIST_LIMIT,
+  after?: EndUserDeadLetterCursor
 ): Promise<EndUserDeadLetterEvent[]> {
   const rows = await adapter.query<{
     id: string;
@@ -52,8 +101,13 @@ export async function listEndUserCredentialDeadLetters(
        FROM core_event_outbox
       WHERE tenant_id = ? AND outbox_kind = 'credential_revocation'
         AND status IN ('dead_letter', 'dead_lettered')
+        ${after ? 'AND (created_at > ? OR (created_at = ? AND id > ?))' : ''}
       ORDER BY created_at, id LIMIT ?`,
-    [tenantId, Math.min(Math.max(Math.trunc(limit) || END_USER_EVENT_LIST_LIMIT, 1), 500)]
+    [
+      tenantId,
+      ...(after ? [after.createdAt, after.createdAt, after.id] : []),
+      Math.min(Math.max(Math.trunc(limit) || END_USER_EVENT_LIST_LIMIT, 1), 500),
+    ]
   );
   return rows.map((row) => ({
     id: row.id,
@@ -238,6 +292,11 @@ export async function requestEndUserReevaluation(
         resourceId: 'end_user_haip',
         payload: { setting_kind: 'end_user_haip', revision },
         nowMs,
+        // The same revision condition as the event: a lost race writes neither.
+        guardSql: `EXISTS (SELECT 1 FROM credential_issuance_settings s
+                            WHERE s.tenant_id = ? AND s.setting_kind = 'end_user_haip'
+                              AND s.revision = ?)`,
+        guardParams: [tenantId, revision],
       }),
       {
         sql: `INSERT INTO core_event_outbox (

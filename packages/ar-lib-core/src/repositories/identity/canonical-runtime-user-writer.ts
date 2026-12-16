@@ -241,6 +241,8 @@ export class CanonicalRuntimeUserWriter {
     if (!account) {
       return this.createFromRuntimeUserInternal(input);
     }
+    // The prior verification flag, before this write changes it.
+    const priorEmailVerified = Boolean(account.email_verified);
     // An account being deleted (or deleted) is not written back to life, nor given PII again.
     if (isRemovedLifecycleState(account.lifecycle_state)) {
       throw new CanonicalAccountRemovedError();
@@ -307,11 +309,13 @@ export class CanonicalRuntimeUserWriter {
       );
     }
 
-    // The writer does not compare old and new values here, so it cannot tell what changed: when
-    // the input names a claim source it queues a re-evaluation (never a revoke) and the worker's
-    // review decides from the stored state.
+    // The writer does not compare the stored PII values here, so a named claim source may or may
+    // not have changed: it queues a re-evaluation (never a revoke) and the worker's review decides
+    // from the stored state. The verification flag is the one prior value at hand (the account
+    // row read above): a flag submitted unchanged (SCIM and CSV import send it every time) queues
+    // nothing by itself.
     if (
-      input.emailVerified !== undefined ||
+      (input.emailVerified !== undefined && priorEmailVerified !== input.emailVerified) ||
       namesClaimSource([
         ...Object.keys(input.sensitiveValues ?? {}),
         ...Object.entries(input.piiFields ?? {})

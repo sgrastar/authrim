@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
+import { requestEndUserReevaluation } from '@authrim/ar-lib-core';
 import type { Env } from '@authrim/ar-lib-core';
 import { openTemplatedCoreStore } from './helpers/core-schema-sqlite';
 import { openRevocationStore, type RevocationStore } from './helpers/end-user-revocation-fixture';
@@ -178,6 +179,58 @@ describe('end-user credential revocation events admin API', () => {
     store.setSetting(true, 7);
     mocks.stepUp.mockResolvedValue(new Response('step-up', { status: 403 }));
     expect((await post('/reevaluate')).status).toBe(403);
+    expect(
+      count("SELECT COUNT(*) AS c FROM core_event_outbox WHERE event_type = 'policy.reevaluate'")
+    ).toBe(0);
+  });
+
+  it('pages the dead letters by (created_at, id) and requeues one beyond any first page', async () => {
+    store.db.prepare("DELETE FROM core_event_outbox WHERE id = 'dead-1'").run();
+    const insert = store.db.prepare(
+      `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, event_version,
+         dedupe_key, status, attempt_count, max_attempts, payload_json, created_at, updated_at,
+         last_error_code, dead_lettered_at)
+       VALUES (?, 'tenant-a', 'credential_revocation', 'credential.revocation', 'policy.revoke', 1,
+         ?, 'dead_letter', 10, 10, '{}', ?, ?, 'x', 5)`
+    );
+    // 130 dead letters; several share a created_at so the id tie-break matters.
+    for (let i = 0; i < 130; i += 1) {
+      insert.run(`d-${String(i).padStart(3, '0')}`, `k${i}`, 1_000 + Math.floor(i / 3), 1_000);
+    }
+    const first = await (
+      await app().request('/events')
+    ).json<{
+      events: Array<{ id: string }>;
+      next_cursor?: string;
+    }>();
+    expect(first.events).toHaveLength(100);
+    expect(first.next_cursor).toBeTruthy();
+    const second = await (
+      await app().request(`/events?cursor=${first.next_cursor}`)
+    ).json<{ events: Array<{ id: string }>; next_cursor?: string }>();
+    expect(second.events).toHaveLength(30);
+    expect(second.next_cursor).toBeUndefined();
+    const ids = [...first.events, ...second.events].map((event) => event.id);
+    expect(new Set(ids).size).toBe(130);
+    expect(ids).toEqual([...ids].sort());
+    expect((await app().request('/events?cursor=%25%25')).status).toBe(400);
+    // The 130th is requeued directly, not found through a first page.
+    expect((await post('/events/d-129/requeue')).status).toBe(202);
+    expect(store.event('d-129').status).toBe('pending');
+  });
+
+  it('a re-evaluation that loses the setting-revision race writes neither audit nor event', async () => {
+    store.setSetting(true, 8);
+    await expect(
+      requestEndUserReevaluation(store.adapter, {
+        tenantId: 'tenant-a',
+        actorId: 'admin-1',
+        operationId: 'op-stale',
+        nowMs: 1_700_000_000_000,
+        revision: 7,
+      })
+    ).rejects.toThrow();
+    expect(count('SELECT COUNT(*) AS c FROM core_audit_events')).toBe(0);
     expect(
       count("SELECT COUNT(*) AS c FROM core_event_outbox WHERE event_type = 'policy.reevaluate'")
     ).toBe(0);

@@ -108,6 +108,11 @@ const CLAIMABLE = `(
   OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
 )`;
 
+/**
+ * Oldest first, except that `user.reevaluate` (a latency event, queued in bulk by imports and role
+ * changes) goes after every other type: a backlog of them never delays a force revoke, a policy
+ * event or a wallet revoke inside the per-run budget.
+ */
 async function claimEvent(
   adapter: DatabaseAdapter,
   tenantId: string,
@@ -117,7 +122,7 @@ async function claimEvent(
   const candidate = await adapter.queryOne<{ id: string }>(
     `SELECT id FROM core_event_outbox
       WHERE tenant_id = ? AND outbox_kind = '${OUTBOX_KIND}' AND ${CLAIMABLE}
-      ORDER BY created_at, id LIMIT 1`,
+      ORDER BY CASE WHEN event_type = 'user.reevaluate' THEN 1 ELSE 0 END, created_at, id LIMIT 1`,
     [tenantId, now, now]
   );
   if (!candidate) return null;

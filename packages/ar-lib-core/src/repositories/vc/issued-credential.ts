@@ -349,6 +349,10 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
          FROM issued_credentials
         WHERE tenant_id = ? AND user_id = ? AND credential_configuration_id = ?
           AND issuance_mode = 'end_user_haip' AND status IN ('active', 'suspended', 'revoked')
+          -- A reservation that was never activated (the pending row an issuance that failed
+          -- compensates to revoked) records no reason; every revocation of an issued credential
+          -- (replaced, the holder, policy, an account change, an administrator) does.
+          AND (status <> 'revoked' OR revoked_reason IS NOT NULL)
         ORDER BY created_at DESC, public_id DESC LIMIT ?`,
       [
         tenantId,

@@ -7,6 +7,7 @@ import type {
 } from '../durable-objects/SessionRevocationStore';
 import type { AccountAuthStateFollower } from './account-lifecycle/service';
 import { emitEndUserCredentialLifecycleEvent } from '../vc/end-user-credential-events';
+import { createLogger } from '../utils/logger';
 
 export const SESSION_REVOCATION_AUTHORITY = 'user-session-do-v1' as const;
 
@@ -308,13 +309,29 @@ export function createEnvAccountAuthStateFollower(
     // end-user issuance is unavailable. `env` is the runtime's full environment in every caller.
     async onLifecycleCommitted(event) {
       if (event.lifecycleState === 'active') return;
-      await emitEndUserCredentialLifecycleEvent(env as Env, {
-        tenantId: event.tenantId,
-        userId: event.userId,
-        lifecycle: event.lifecycleState,
-        versionMs: event.versionMs ?? Date.now(),
-        operationId: event.operationId,
-      });
+      try {
+        await emitEndUserCredentialLifecycleEvent(env as Env, {
+          tenantId: event.tenantId,
+          userId: event.userId,
+          lifecycle: event.lifecycleState,
+          versionMs: event.versionMs ?? Date.now(),
+          operationId: event.operationId,
+        });
+      } catch (error) {
+        // Some callers absorb this error (an IdP lifecycle signal, the deletion runner: the 24-hour
+        // re-check then revokes), so it is made visible here, ids only.
+        createLogger({ tenantId: event.tenantId }).error(
+          'End-user credential revocation was not queued after an account lifecycle change',
+          {
+            tenantId: event.tenantId,
+            userId: event.userId,
+            lifecycle: event.lifecycleState,
+            operationId: event.operationId,
+            error: error instanceof Error ? error.message : 'unknown',
+          }
+        );
+        throw error;
+      }
     },
   };
 }

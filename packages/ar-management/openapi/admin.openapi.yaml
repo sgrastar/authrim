@@ -35243,7 +35243,7 @@ paths:
       description: >-
         Requires admin:settings:read. Lists the events of the credential revocation queue that
         used up their attempts or could not be understood (policy, wallet and user events), oldest
-        first, capped at 100. Only status=dead_letter is supported. Never returns an event's
+        first, 100 to a page (next_cursor continues). Only status=dead_letter is supported. Never returns an event's
         payload. last_error_code says why the last attempt failed; fix the cause, then requeue.
       security:
         - adminBearer: []
@@ -35254,6 +35254,11 @@ paths:
           required: false
           description: Only dead_letter is supported (the default).
           schema: { type: string, enum: [dead_letter], default: dead_letter }
+        - name: cursor
+          in: query
+          required: false
+          description: The next_cursor of the previous page (opaque).
+          schema: { type: string, maxLength: 512 }
       responses:
         '200':
           description: The dead-lettered events.
@@ -56515,6 +56520,9 @@ components:
       type: object
       required: [events]
       properties:
+        next_cursor:
+          type: string
+          description: Present when there are more events; pass it as the cursor query parameter.
         events:
           type: array
           items:
