@@ -199,6 +199,21 @@ export interface EndUserCredentialReview {
   reevaluateAt: number | null;
 }
 
+/** An end-user credential as its holder sees it (account API): no digest, key or claim values. */
+export interface EndUserHolderCredentialRow {
+  /** issued_credentials.public_id */
+  id: string;
+  status: CredentialStatus;
+  walletLabel: string | null;
+  /** Names only; null when the record has none usable. */
+  claimNames: string[] | null;
+  /** Epoch milliseconds. */
+  issuedAt: number;
+  /** Epoch seconds. */
+  expiresAt: number | null;
+  revokedReason: string | null;
+}
+
 export interface EndUserCredentialReviewPage {
   items: EndUserCredentialReview[];
   /** Pass as `after` for the next page; null on the last page */
@@ -309,6 +324,52 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
   }
 
   /**
+   * The user's own end-user HAIP credentials for the account page: active, suspended and revoked
+   * ones (a pending row is mid-issuance and is not shown), newest first. Every owner condition is
+   * in the query, so another user's, another configuration's or an administrator-mode credential
+   * of the same user id is never returned.
+   */
+  async listEndUserCredentialsForHolder(
+    tenantId: string,
+    userId: string,
+    credentialConfigurationId: string,
+    limit = 50
+  ): Promise<EndUserHolderCredentialRow[]> {
+    const rows = await this.adapter.query<{
+      public_id: string;
+      status: CredentialStatus;
+      wallet_label: string | null;
+      included_claims: string | null;
+      created_at: number;
+      expires_at: number | null;
+      revoked_reason: string | null;
+    }>(
+      `SELECT public_id, status, wallet_label, included_claims, created_at, expires_at,
+              revoked_reason
+         FROM issued_credentials
+        WHERE tenant_id = ? AND user_id = ? AND credential_configuration_id = ?
+          AND issuance_mode = 'end_user_haip' AND status IN ('active', 'suspended', 'revoked')
+        ORDER BY created_at DESC, public_id DESC LIMIT ?`,
+      [
+        tenantId,
+        userId,
+        credentialConfigurationId,
+        Math.min(Math.max(Math.trunc(limit) || 50, 1), 200),
+      ]
+    );
+    return rows.map((row) => ({
+      id: row.public_id,
+      status: row.status,
+      walletLabel: row.wallet_label ?? null,
+      claimNames: parseIncludedClaims(row.included_claims ?? null),
+      issuedAt: Number(row.created_at),
+      expiresAt:
+        row.expires_at === null || row.expires_at === undefined ? null : Number(row.expires_at),
+      revokedReason: row.revoked_reason ?? null,
+    }));
+  }
+
+  /**
    * One page of a tenant's end-user HAIP credentials whose status is in `statuses` (and, when
    * given, whose policy revision is below `policyRevisionBelow`; a row without a revision never
    * matches it). Keyset-paged by public id, which is unique per tenant.
@@ -322,6 +383,8 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
       walletClientId?: string;
       /** Only credentials created at or before this time (epoch milliseconds). */
       createdAtOrBefore?: number;
+      /** Only this user's credentials. */
+      userId?: string;
     },
     page: EndUserCredentialPageOptions = {}
   ): Promise<EndUserCredentialReviewPage> {
@@ -343,6 +406,10 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
     if (criteria.createdAtOrBefore !== undefined) {
       conditions.push('created_at <= ?');
       params.push(criteria.createdAtOrBefore);
+    }
+    if (criteria.userId !== undefined) {
+      conditions.push('user_id = ?');
+      params.push(criteria.userId);
     }
     return this.reviewPage(conditions, params, page);
   }

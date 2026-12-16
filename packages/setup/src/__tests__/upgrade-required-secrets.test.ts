@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertDistributedSecretValues,
   assertRequiredWorkerSecrets,
@@ -315,5 +315,114 @@ describe('secrets a Worker cannot serve without', () => {
     );
     const web = await readFile(new URL('../web/api.ts', import.meta.url), 'utf-8');
     expect(web.split('await resolveDeployLookupHmacState(').length - 1).toBe(2);
+  });
+});
+
+describe('a regenerated claims-digest keyring', () => {
+  const made: string[] = [];
+  afterEach(async () => {
+    for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+  const NAME = 'VC_CLAIMS_DIGEST_HMAC_KEYRING';
+  const keyring = JSON.stringify({ current: 1, keys: { '1': 'a'.repeat(43) } });
+
+  async function freshKeysDirectory() {
+    const { ensureSupplementalKeyFiles, forgetFreshClaimsDigestKeyrings } =
+      await import('../core/keys.js');
+    forgetFreshClaimsDigestKeyrings();
+    const keysDir = await mkdtemp(join(process.cwd(), '.test-keys-keyring-guard-'));
+    made.push(keysDir);
+    const result = await ensureSupplementalKeyFiles(keysDir);
+    return { keysDir, created: result.createdFiles };
+  }
+
+  const baseOptions = (extra: Partial<DeployOptions> = {}) =>
+    ({
+      env: 'prod',
+      rootDir: '/tmp/none',
+      secrets: { [NAME]: keyring },
+      existingComponents: ['ar-vc'],
+      lookupHmacSlots: ['A'],
+      onProgress: vi.fn(),
+      ...extra,
+    }) as unknown as DeployOptions;
+
+  it('stops, removes the new file and deploys nothing when a Worker already holds the secret', async () => {
+    const { keysDir, created } = await freshKeysDirectory();
+    const path = join(keysDir, 'vc_claims_digest_hmac_keyring.json');
+    expect(created).toContain(path);
+    await expect(
+      assertRequiredWorkerSecrets(
+        baseOptions({
+          listWorkerSecretNames: async () => new Set([NAME]),
+        } as Partial<DeployOptions>),
+        ['ar-vc']
+      )
+    ).rejects.toThrow('vc_claims_digest_keyring_regenerated:ar-vc');
+    // The new file is gone, so the next run stops the same way instead of taking it for the original.
+    await expect(readFile(path, 'utf8')).rejects.toThrow();
+  });
+
+  it('lets the first deploy through (no Worker holds a keyring yet) and forgets the file', async () => {
+    const { created } = await freshKeysDirectory();
+    expect(created.length).toBeGreaterThan(0);
+    const { peekFreshClaimsDigestKeyrings } = await import('../core/keys.js');
+    expect(peekFreshClaimsDigestKeyrings()).toHaveLength(1);
+    await assertRequiredWorkerSecrets(
+      baseOptions({
+        listWorkerSecretNames: async () => new Set<string>(),
+      } as Partial<DeployOptions>),
+      ['ar-vc']
+    ).catch((error: Error) => {
+      // Other required secrets may be missing in this fixture; only the keyring guard matters.
+      expect(error.message).not.toContain('vc_claims_digest_keyring_regenerated');
+    });
+    expect(peekFreshClaimsDigestKeyrings()).toHaveLength(0);
+  });
+
+  it('does nothing when the file already existed (not new in this run)', async () => {
+    const { keysDir } = await freshKeysDirectory();
+    const { ensureSupplementalKeyFiles, forgetFreshClaimsDigestKeyrings } =
+      await import('../core/keys.js');
+    forgetFreshClaimsDigestKeyrings();
+    expect((await ensureSupplementalKeyFiles(keysDir)).createdFiles).toEqual([]);
+    await assertRequiredWorkerSecrets(
+      baseOptions({ listWorkerSecretNames: async () => new Set([NAME]) } as Partial<DeployOptions>),
+      ['ar-vc']
+    ).catch((error: Error) =>
+      expect(error.message).not.toContain('vc_claims_digest_keyring_regenerated')
+    );
+  });
+
+  it('does not stop a deploy that does not distribute the keyring', async () => {
+    await freshKeysDirectory();
+    await assertRequiredWorkerSecrets(
+      baseOptions({
+        secrets: {},
+        listWorkerSecretNames: async () => new Set([NAME]),
+      } as Partial<DeployOptions>),
+      ['ar-vc']
+    ).catch((error: Error) =>
+      expect(error.message).not.toContain('vc_claims_digest_keyring_regenerated')
+    );
+  });
+
+  it('names the Workers that hold it, and only existing Workers that take the secret', async () => {
+    const { findClaimsDigestKeyringHolders } = await import('../core/deploy.js');
+    const list = async (component: string) => new Set(component === 'ar-vc' ? [NAME] : ['OTHER']);
+    expect(
+      await findClaimsDigestKeyringHolders(
+        { existingComponents: ['ar-vc', 'ar-management'] },
+        ['ar-vc', 'ar-management', 'ar-router'] as never,
+        list as never
+      )
+    ).toEqual(['ar-vc']);
+    expect(
+      await findClaimsDigestKeyringHolders(
+        { existingComponents: [] },
+        ['ar-vc'] as never,
+        list as never
+      )
+    ).toEqual([]);
   });
 });

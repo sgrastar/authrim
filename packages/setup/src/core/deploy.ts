@@ -76,8 +76,10 @@ import {
   getLogArchiveSecretNamesForWorker,
   getSecretTargetWorkers,
   SECRET_KEY_FILES,
+  SECRET_UPLOAD_PLAN,
   type SecretName,
 } from './secrets.js';
+import { forgetFreshClaimsDigestKeyrings, peekFreshClaimsDigestKeyrings } from './keys.js';
 import type { AdminUiBffWorkerSecrets } from './admin-machine-access.js';
 import { lookupHmacKeyFingerprint } from './control-key-state.js';
 import {
@@ -895,12 +897,76 @@ async function assertLogArchiveDeploymentState(
   }
 }
 
+const CLAIMS_DIGEST_KEYRING_SECRET: SecretName = 'VC_CLAIMS_DIGEST_HMAC_KEYRING';
+
+/**
+ * The Workers among `components` that already hold the claims-digest keyring secret. Only asked
+ * when setup made the local keyring file new in this run: distributing it would replace the
+ * deployed keyring, and every digest made under the old one would read "claims changed".
+ */
+export async function findClaimsDigestKeyringHolders(
+  options: Pick<DeployOptions, 'existingComponents'>,
+  components: readonly WorkerComponent[],
+  listSecretNames: (component: WorkerComponent) => Promise<Set<string>>
+): Promise<WorkerComponent[]> {
+  const existing = new Set(options.existingComponents ?? []);
+  const holders: WorkerComponent[] = [];
+  for (const component of components) {
+    if (!existing.has(component)) continue;
+    if (!SECRET_UPLOAD_PLAN[component]?.includes(CLAIMS_DIGEST_KEYRING_SECRET)) continue;
+    if ((await listSecretNames(component)).has(CLAIMS_DIGEST_KEYRING_SECRET)) {
+      holders.push(component);
+    }
+  }
+  return holders;
+}
+
+/**
+ * Stops a deploy that would replace a deployed claims-digest keyring with one setup just made
+ * new (the local file was missing: another machine, a clean keys directory). The new file is
+ * removed again, so the next run cannot take it for the original; restore the original keys
+ * directory and deploy again.
+ */
+async function assertClaimsDigestKeyringNotRegenerated(
+  options: DeployOptions,
+  components: readonly WorkerComponent[],
+  list: (component: WorkerComponent) => Promise<Set<string>>
+): Promise<void> {
+  const fresh = peekFreshClaimsDigestKeyrings();
+  if (fresh.length === 0) return;
+  // Nothing replaced when this deploy does not distribute the keyring (--skip-secrets).
+  if (!options.secrets?.[CLAIMS_DIGEST_KEYRING_SECRET]?.trim()) return;
+  const holders = await findClaimsDigestKeyringHolders(options, components, list);
+  if (holders.length === 0) {
+    // No Worker holds one: the new file is the first, and this deploy distributes it.
+    forgetFreshClaimsDigestKeyrings();
+    return;
+  }
+  for (const path of fresh) await rm(path, { force: true });
+  forgetFreshClaimsDigestKeyrings();
+  for (const component of holders) {
+    options.onProgress?.(
+      `  ✗ ${getWorkerName(options.env, component)} already holds ${CLAIMS_DIGEST_KEYRING_SECRET}, but the local keyring file was missing and has just been made new`
+    );
+  }
+  options.onProgress?.(
+    "  Restore the environment's original keys directory (vc_claims_digest_hmac_keyring.json) and deploy again; a new keyring would make every issued end-user credential read as changed. Nothing was deployed."
+  );
+  throw new Error(`vc_claims_digest_keyring_regenerated:${holders.join(',')}`);
+}
+
 export async function assertRequiredWorkerSecrets(
   options: DeployOptions,
   components: readonly WorkerComponent[]
 ): Promise<void> {
   await assertLogArchiveDeploymentState(options, components);
   assertDistributedSecretValues(options, components);
+  await assertClaimsDigestKeyringNotRegenerated(
+    options,
+    components,
+    options.listWorkerSecretNames ??
+      ((component: WorkerComponent) => listDeployedWorkerSecretNames(options, component))
+  );
   const list =
     options.listWorkerSecretNames ??
     ((component: WorkerComponent) => listDeployedWorkerSecretNames(options, component));

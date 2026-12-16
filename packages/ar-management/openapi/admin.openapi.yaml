@@ -35235,6 +35235,140 @@ paths:
           $ref: '#/components/responses/Error'
         '503':
           $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user/events:
+    get:
+      tags: [Settings - Security]
+      operationId: listEndUserCredentialRevocationEvents
+      summary: List the dead-lettered end-user credential revocation events.
+      description: >-
+        Requires admin:settings:read. Lists the events of the credential revocation queue that
+        used up their attempts or could not be understood (policy, wallet and user events), oldest
+        first, capped at 100. Only status=dead_letter is supported. Never returns an event's
+        payload. last_error_code says why the last attempt failed; fix the cause, then requeue.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          description: Only dead_letter is supported (the default).
+          schema: { type: string, enum: [dead_letter], default: dead_letter }
+      responses:
+        '200':
+          description: The dead-lettered events.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialRevocationEventList'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user/events/{id}/requeue:
+    post:
+      tags: [Settings - Security]
+      operationId: requeueEndUserCredentialRevocationEvent
+      summary: Run one dead-lettered credential revocation event again.
+      description: >-
+        Requires admin:settings:write and an administrator identity. The event is set back to
+        pending with its attempts reset and the worker picks it up on its next run; the audit row
+        is written in the same atomic unit. 404 when the event is not dead-lettered in this
+        tenant's queue. The end_user_credentials.requeue_event operation always requires a
+        signed-in human administrator and L2 step-up, even if platform-wide enforcement is
+        disabled. Verification is bound to the tenant and the event id (see AdminStepUpRequired).
+        After completing step-up, repeat the same request with authrim-step-up-receipt.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 256 }
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact end_user_credentials.requeue_event operation.
+          schema: { type: string }
+      responses:
+        '202':
+          description: The event was requeued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialRevocationEventRequeued'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user/reevaluate:
+    post:
+      tags: [Settings - Security]
+      operationId: reevaluateEndUserCredentials
+      summary: Re-evaluate every end-user identity credential of the tenant.
+      description: >-
+        Requires admin:settings:write and an administrator identity. Queues one policy.reevaluate
+        event at the current setting revision (with its audit row, in one atomic unit): the worker
+        then reviews every active, suspended or pending credential like the daily re-check and
+        revokes the ones whose holder or claims no longer qualify. Use it after a tenant restore.
+        409 when the setting was never saved or changed while the request was being accepted. The
+        end_user_credentials.reevaluate operation always requires a signed-in human administrator
+        and L2 step-up, even if platform-wide enforcement is disabled. Verification is bound to
+        the tenant and the setting revision (see AdminStepUpRequired). After completing step-up,
+        repeat the same request with authrim-step-up-receipt.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact end_user_credentials.reevaluate operation.
+          schema: { type: string }
+      responses:
+        '202':
+          description: The re-evaluation was accepted and will be carried out by the worker.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialReevaluationAccepted'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
   /api/admin/credential-issuance/pre-authorized:
     get:
       tags: [Settings - Security]
@@ -56377,6 +56511,39 @@ components:
           type: integer
           minimum: 0
           description: Live credentials of the wallet created at or before base_time (informational).
+    EndUserCredentialRevocationEventList:
+      type: object
+      required: [events]
+      properties:
+        events:
+          type: array
+          items:
+            type: object
+            required: [id, type, last_error_code, attempts, created_at, dead_lettered_at]
+            properties:
+              id: { type: string }
+              type:
+                type: string
+                description: policy.revoke, policy.reevaluate, wallet.revoke, user.force_revoke or user.reevaluate (or an unknown type, which is why it was dead-lettered).
+              last_error_code: { type: [string, 'null'] }
+              attempts: { type: integer, minimum: 0 }
+              created_at: { type: string, format: date-time }
+              dead_lettered_at: { type: [string, 'null'], format: date-time }
+    EndUserCredentialRevocationEventRequeued:
+      type: object
+      required: [operation_id, event_id]
+      properties:
+        operation_id: { type: string, format: uuid }
+        event_id: { type: string }
+    EndUserCredentialReevaluationAccepted:
+      type: object
+      required: [operation_id, revision]
+      properties:
+        operation_id: { type: string, format: uuid }
+        revision:
+          type: integer
+          minimum: 1
+          description: The setting revision the re-evaluation was queued at.
     EndUserCredentialIssuanceView:
       type: object
       required:

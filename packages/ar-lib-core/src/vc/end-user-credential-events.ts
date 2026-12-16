@@ -1,0 +1,249 @@
+/**
+ * User-side events of the end-user credential revocation worker (Phase 1C, C12).
+ *
+ * Two event types go to the tenant metadata database's `core_event_outbox`
+ * (`outbox_kind = 'credential_revocation'`, the worker's queue):
+ * - `user.force_revoke`: the account left the active lifecycle (suspended, locked, inactive,
+ *   deleting, deleted). The decision is already taken, so the worker revokes the user's
+ *   credentials issued at or before that lifecycle version.
+ * - `user.reevaluate`: a role or an included attribute changed. The worker re-evaluates the
+ *   user's credentials with the same review as the daily re-check (never a blind revoke).
+ *
+ * The source write lives in the account database and the outbox in the tenant metadata database,
+ * so the enqueue cannot share the source's transaction: it runs after the source committed
+ * (at-least-once, the caller retries; the dedupe key makes a replay a no-op), with the daily
+ * re-check as the backstop. Events carry identifiers only, never claim values.
+ *
+ * Cost: nothing at all while end-user HAIP issuance is unavailable; otherwise one indexed read
+ * (does the user hold a live end-user credential?) and, only when so, one insert. A tenant that
+ * never issued one pays the read and writes nothing.
+ *
+ * Failures: `emitEndUserCredentialLifecycleEvent` throws (the lifecycle caller retries: a
+ * suspension must reach the credentials). `emitEndUserCredentialReevaluateEvent` never throws
+ * (an ordinary profile or role write must not fail because of an optional latency event; the
+ * daily re-check covers it).
+ */
+import { ensureDatabaseAdapter } from '../db/adapter-source';
+import type { DatabaseAdapter } from '../db/adapter';
+import { resolveTenantMetadataContext } from '../services/runtime-data-context';
+import { createLogger } from '../utils/logger';
+import type { Env } from '../types/env';
+import { isEndUserHaipIssuanceAvailable } from './credential-issuance-settings';
+
+export const USER_FORCE_REVOKE_EVENT = 'user.force_revoke';
+export const USER_REEVALUATE_EVENT = 'user.reevaluate';
+export const END_USER_REEVALUATE_BUCKET_SECONDS = 300;
+
+export type EndUserCredentialUserEventType =
+  | typeof USER_FORCE_REVOKE_EVENT
+  | typeof USER_REEVALUATE_EVENT;
+
+export interface EndUserCredentialEventDependencies {
+  /** The tenant metadata core database. */
+  resolveMetadataAdapter(env: Env, tenantId: string): Promise<DatabaseAdapter>;
+  /** Whether end-user issuance exists at all; false means no event is ever written. */
+  isAvailable(): boolean;
+  /** Epoch seconds. */
+  now(): number;
+  newId(): string;
+}
+
+export const defaultEndUserCredentialEventDependencies: EndUserCredentialEventDependencies = {
+  async resolveMetadataAdapter(env, tenantId) {
+    const context = await resolveTenantMetadataContext(env, tenantId);
+    return ensureDatabaseAdapter(context.coreDb, 'end-user-credential-events');
+  },
+  isAvailable: isEndUserHaipIssuanceAvailable,
+  now: () => Math.floor(Date.now() / 1000),
+  newId: () => `uce_${crypto.randomUUID().replace(/-/gu, '')}`,
+};
+
+export type EndUserCredentialEventResult =
+  | { enqueued: false; reason: 'unavailable' | 'no_credential' | 'already_queued' }
+  | { enqueued: true; rearmed: boolean };
+
+export interface EndUserCredentialForceRevokeInput {
+  tenantId: string;
+  userId: string;
+  /** The non-active lifecycle the account moved to. */
+  lifecycle: string;
+  /** The lifecycle version (epoch ms) the transition recorded. */
+  versionMs: number;
+  operationId?: string | null;
+}
+
+export interface EndUserCredentialReevaluateInput {
+  tenantId: string;
+  userId: string;
+  cause: 'role' | 'attribute';
+}
+
+function hasLiveCredential(
+  adapter: DatabaseAdapter,
+  tenantId: string,
+  userId: string
+): Promise<boolean> {
+  return adapter
+    .queryOne<{ one: number }>(
+      `SELECT 1 AS one FROM issued_credentials
+        WHERE tenant_id = ? AND user_id = ? AND issuance_mode = 'end_user_haip'
+          AND status IN ('active', 'suspended', 'pending') LIMIT 1`,
+      [tenantId, userId]
+    )
+    .then((row) => row !== null);
+}
+
+async function insertEvent(
+  adapter: DatabaseAdapter,
+  deps: EndUserCredentialEventDependencies,
+  row: {
+    tenantId: string;
+    userId: string;
+    eventType: EndUserCredentialUserEventType;
+    dedupeKey: string;
+    operationId: string | null;
+    payload: Record<string, unknown>;
+  }
+): Promise<'inserted' | 'conflict'> {
+  const now = deps.now();
+  const result = await adapter.execute(
+    `INSERT INTO core_event_outbox (
+        id, tenant_id, outbox_kind, topic, event_type, event_version, subject_type, subject_id,
+        operation_id, dedupe_key, sequence_number, status, attempt_count, next_attempt_at,
+        payload_json, created_at, updated_at
+      ) VALUES (?, ?, 'credential_revocation', 'credential.revocation', ?, 1, 'account', ?,
+                ?, ?, 1, 'pending', 0, ?, ?, ?, ?)
+      ON CONFLICT DO NOTHING`,
+    [
+      deps.newId(),
+      row.tenantId,
+      row.eventType,
+      row.userId,
+      row.operationId,
+      row.dedupeKey,
+      now,
+      JSON.stringify(row.payload),
+      now,
+      now,
+    ]
+  );
+  return result.rowsAffected === 1 ? 'inserted' : 'conflict';
+}
+
+/**
+ * Queues `user.force_revoke` for an account that is no longer active. Throws when the
+ * credentials cannot be looked up or the event cannot be written: the lifecycle caller retries
+ * (a replay of the same transition runs this again; the dedupe key makes that safe).
+ */
+export async function enqueueEndUserCredentialForceRevoke(
+  env: Env,
+  input: EndUserCredentialForceRevokeInput,
+  deps: EndUserCredentialEventDependencies = defaultEndUserCredentialEventDependencies
+): Promise<EndUserCredentialEventResult> {
+  if (!deps.isAvailable()) return { enqueued: false, reason: 'unavailable' };
+  if (input.lifecycle === 'active') return { enqueued: false, reason: 'no_credential' };
+  const adapter = await deps.resolveMetadataAdapter(env, input.tenantId);
+  if (!(await hasLiveCredential(adapter, input.tenantId, input.userId))) {
+    return { enqueued: false, reason: 'no_credential' };
+  }
+  const outcome = await insertEvent(adapter, deps, {
+    tenantId: input.tenantId,
+    userId: input.userId,
+    eventType: USER_FORCE_REVOKE_EVENT,
+    dedupeKey: `user:${input.userId}:life:${input.versionMs}:${input.lifecycle}`,
+    operationId: input.operationId ?? null,
+    payload: {
+      tenant_id: input.tenantId,
+      user_id: input.userId,
+      cause: 'lifecycle',
+      lifecycle: input.lifecycle,
+      version_ms: input.versionMs,
+      ...(input.operationId ? { operation_id: input.operationId } : {}),
+    },
+  });
+  return outcome === 'inserted'
+    ? { enqueued: true, rearmed: false }
+    : { enqueued: false, reason: 'already_queued' };
+}
+
+/**
+ * Queues `user.reevaluate` for a role or attribute change; a burst inside one 5-minute bucket is
+ * one event. An event of the bucket that already succeeded is queued again (the change may have
+ * landed after the worker looked); one still waiting or being processed is left as it is.
+ * Throws like the force revoke; use `emitEndUserCredentialReevaluateEvent` from write paths.
+ */
+export async function enqueueEndUserCredentialReevaluate(
+  env: Env,
+  input: EndUserCredentialReevaluateInput,
+  deps: EndUserCredentialEventDependencies = defaultEndUserCredentialEventDependencies
+): Promise<EndUserCredentialEventResult> {
+  if (!deps.isAvailable()) return { enqueued: false, reason: 'unavailable' };
+  const adapter = await deps.resolveMetadataAdapter(env, input.tenantId);
+  if (!(await hasLiveCredential(adapter, input.tenantId, input.userId))) {
+    return { enqueued: false, reason: 'no_credential' };
+  }
+  const now = deps.now();
+  const bucket = Math.floor(now / END_USER_REEVALUATE_BUCKET_SECONDS);
+  const dedupeKey = `user:${input.userId}:reeval:${bucket}`;
+  const outcome = await insertEvent(adapter, deps, {
+    tenantId: input.tenantId,
+    userId: input.userId,
+    eventType: USER_REEVALUATE_EVENT,
+    dedupeKey,
+    operationId: null,
+    payload: { tenant_id: input.tenantId, user_id: input.userId, cause: input.cause },
+  });
+  if (outcome === 'inserted') return { enqueued: true, rearmed: false };
+  const rearmed = await adapter.execute(
+    `UPDATE core_event_outbox
+        SET status = 'pending', attempt_count = 0, next_attempt_at = ?, completed_at = NULL,
+            lease_owner = NULL, lease_expires_at = NULL, last_error_code = NULL,
+            metadata_json = NULL, updated_at = ?
+      WHERE tenant_id = ? AND outbox_kind = 'credential_revocation' AND dedupe_key = ?
+        AND status = 'succeeded'`,
+    [now, now, input.tenantId, dedupeKey]
+  );
+  return rearmed.rowsAffected === 1
+    ? { enqueued: true, rearmed: true }
+    : { enqueued: false, reason: 'already_queued' };
+}
+
+/** The lifecycle hook body: throws on failure so the caller retries the transition. */
+export async function emitEndUserCredentialLifecycleEvent(
+  env: Env,
+  input: EndUserCredentialForceRevokeInput,
+  deps?: EndUserCredentialEventDependencies
+): Promise<EndUserCredentialEventResult> {
+  return enqueueEndUserCredentialForceRevoke(env, input, deps);
+}
+
+/** The role and attribute hook body: a failure is logged and never reaches the write path. */
+export async function emitEndUserCredentialReevaluateEvent(
+  env: Env,
+  input: EndUserCredentialReevaluateInput,
+  deps?: EndUserCredentialEventDependencies
+): Promise<void> {
+  try {
+    await enqueueEndUserCredentialReevaluate(env, input, deps);
+  } catch (error) {
+    createLogger({ tenantId: input.tenantId }).warn(
+      'End-user credential re-evaluation event was not queued; the daily re-check covers it',
+      {
+        tenantId: input.tenantId,
+        cause: input.cause,
+        error: error instanceof Error ? error.message : 'unknown',
+      }
+    );
+  }
+}
+
+/**
+ * The claim-source hook of the canonical user writer for a runtime that has `env` (admin API,
+ * SCIM, CSV import, account page). Writers that are not given it rely on the daily re-check.
+ */
+export function createEndUserClaimSourceHook(
+  env: Env
+): (input: { tenantId: string; userId: string }) => Promise<void> {
+  return ({ tenantId, userId }) =>
+    emitEndUserCredentialReevaluateEvent(env, { tenantId, userId, cause: 'attribute' });
+}

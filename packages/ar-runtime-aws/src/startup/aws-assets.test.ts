@@ -872,3 +872,30 @@ it('refuses an ingress verify secret on a restored tenant (it has no CloudFront 
   );
   expect(loadTenant).not.toHaveBeenCalled();
 });
+
+describe('the end-user credential claims-digest keyring (contract only)', () => {
+  const digestKeyring = JSON.stringify({ current: 1, keys: { '1': 'K'.repeat(43) } });
+
+  it('is accepted by the shared secret parser when it is a valid keyring, and refused otherwise', () => {
+    const value = { ...secret, vcClaimsDigestHmacKeyring: digestKeyring };
+    expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+    for (const bad of [
+      JSON.stringify({ current: 2, keys: { '1': 'K'.repeat(43) } }),
+      JSON.stringify({ current: 1, keys: { '1': 'short' } }),
+      'not json',
+      42,
+    ])
+      expect(() =>
+        parseAwsSamlDeploymentSecrets(
+          JSON.stringify({ ...secret, vcClaimsDigestHmacKeyring: bad }),
+          TENANT
+        )
+      ).toThrow('aws_deployment_config_invalid');
+  });
+
+  it('is never passed on to the runtime: the AWS runtime has no code that reads it', async () => {
+    const source = await readFile(new URL('../bootstrap.ts', import.meta.url), 'utf8');
+    expect(source).not.toContain('vcClaimsDigestHmacKeyring');
+    expect(source).not.toContain('VC_CLAIMS_DIGEST_HMAC_KEYRING');
+  });
+});

@@ -1022,6 +1022,59 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Id'
       security: *accountSession
+  /api/account/wallet-credentials:
+    get:
+      tags:
+        - Account Page
+      operationId: getApiAccountWalletCredentials
+      summary: List current user's wallet identity credentials.
+      description:
+        Returns the identity credentials (AuthrimIdentityCredential) issued to the authenticated
+        user's wallets, newest first, at most 50, in the active, suspended and revoked status
+        (a credential still being issued is not listed). Only the user's own credentials are
+        returned; another user's, another tenant's and administrator credentials never are. A user
+        who no longer qualifies, or whose tenant turned issuance off, still sees their own.
+        `enabled` says whether the tenant currently issues them (a hint for showing the section);
+        it is false while the feature is unavailable. Claim values are never returned, only
+        names.
+      responses:
+        '200':
+          $ref: '#/components/responses/AccountWalletCredentials'
+        '401':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security: *accountSession
+  /api/account/wallet-credentials/{id}/revoke:
+    post:
+      tags:
+        - Account Page
+      operationId: postApiAccountWalletCredentialRevoke
+      summary: Revoke one of current user's wallet identity credentials.
+      description:
+        Revokes a credential owned by the authenticated user (reason `revoked_by_user`, audited
+        in the same atomic unit; the status list bit follows). Recent authentication is required
+        (403 `reauth_required`, checked before the credential is looked at). A credential that
+        is not the user's, or does not exist, answers 404. Revoking an already revoked credential
+        answers 200 again and writes nothing more. 409 `credential_not_revocable` for a
+        credential still being issued, 409 `conflict` when it kept changing during the attempt.
+        A revoked credential is not restored; the user issues a new one from the wallet.
+      parameters:
+        - $ref: '#/components/parameters/Id'
+      responses:
+        '200':
+          $ref: '#/components/responses/AccountWalletCredentialRevoke'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+      security: *accountSession
   /api/account/totp:
     get:
       tags:
@@ -1819,6 +1872,18 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/AccountPasskeyDeleteResponse'
+    AccountWalletCredentials:
+      description: Account Page wallet identity credential list response.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AccountWalletCredentialsResponse'
+    AccountWalletCredentialRevoke:
+      description: Account Page wallet identity credential revoke response.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/AccountWalletCredentialRevokeResponse'
     AccountTotpCredentials:
       description: Account Page TOTP credential list response.
       content:
@@ -2858,6 +2923,65 @@ components:
           $ref: '#/components/schemas/AccountPasskey'
         webauthn_signal:
           $ref: '#/components/schemas/WebAuthnCredentialSignal'
+    AccountWalletCredentialsResponse:
+      type: object
+      required:
+        - enabled
+        - credentials
+      properties:
+        enabled:
+          type: boolean
+          description: Whether the tenant currently issues identity credentials to wallets.
+        credentials:
+          type: array
+          maxItems: 50
+          items:
+            type: object
+            required:
+              - id
+              - wallet_label
+              - status
+              - issued_at
+              - expires_at
+              - claim_names
+            properties:
+              id:
+                type: string
+              wallet_label:
+                type:
+                  - string
+                  - 'null'
+              status:
+                type: string
+                enum:
+                  - active
+                  - suspended
+                  - revoked
+              issued_at:
+                type: string
+                format: date-time
+              expires_at:
+                type:
+                  - string
+                  - 'null'
+                format: date-time
+              claim_names:
+                type: array
+                description: Names of the claims the credential carries; never their values.
+                items:
+                  type: string
+              revoked_reason:
+                type: string
+                description: Present on a revoked credential that has a recorded reason.
+    AccountWalletCredentialRevokeResponse:
+      type: object
+      required:
+        - status
+      properties:
+        status:
+          type: string
+          enum:
+            - revoked
     AccountPasskeyDeleteResponse:
       type: object
       required:

@@ -61,6 +61,14 @@ export interface CredentialSeed {
   /** The wallet client (default `wallet-<id>`) and creation time in epoch ms (default 1). */
   wallet?: string;
   createdAt?: number;
+  /** The lifecycle version recorded at issuance (epoch ms; default 1, null for none). */
+  lifecycleVersion?: number | null;
+  /** The credential configuration (default 'Cfg'). */
+  configId?: string;
+  walletLabel?: string | null;
+  /** Epoch seconds. */
+  expiresAt?: number | null;
+  revokedReason?: string | null;
 }
 
 export interface EventSeed {
@@ -78,8 +86,8 @@ export interface EventSeed {
   completedAt?: number | null;
 }
 
-export function openRevocationStore(): RevocationStore {
-  const { db, adapter: base } = openCoreStore(TENANT);
+export function openRevocationStore(open: typeof openCoreStore = openCoreStore): RevocationStore {
+  const { db, adapter: base } = open(TENANT);
   const adapter = { ...base, getType: () => 'd1' };
   db.prepare(
     `INSERT INTO status_lists (internal_id, public_id, tenant_id, purpose, encoded_list, capacity,
@@ -120,9 +128,9 @@ export function openRevocationStore(): RevocationStore {
            created_at, updated_at, credential_configuration_id, issuance_mode, wallet_client_id,
            wallet_instance_key_thumbprint, included_claims, claims_digest,
            claims_digest_key_generation, policy_revision, consent_id, account_lifecycle_version,
-           reevaluate_at)
+           reevaluate_at, wallet_label, expires_at, revoked_reason)
          VALUES (?, ?, ?, ?, 'vct', 'dc+sd-jwt', '{}', ?, 'list-1', 'list-internal', ?, ?, 1,
-                 'Cfg', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         `${seed.id}-internal`,
         seed.id,
@@ -131,6 +139,7 @@ export function openRevocationStore(): RevocationStore {
         seed.status ?? 'active',
         seed.index ?? Number(seed.id.replace(/\D/gu, '') || 0) % 64,
         seed.createdAt ?? 1,
+        seed.configId ?? 'Cfg',
         mode,
         endUser ? (seed.wallet ?? `wallet-${seed.id}`) : null,
         endUser ? `thumb-${seed.id}` : null,
@@ -139,8 +148,11 @@ export function openRevocationStore(): RevocationStore {
         endUser ? (seed.generation ?? 2) : null,
         seed.revision ?? 1,
         endUser ? 'consent' : null,
-        endUser ? 1 : null,
-        seed.reevaluateAt ?? null
+        endUser ? (seed.lifecycleVersion === undefined ? 1 : seed.lifecycleVersion) : null,
+        seed.reevaluateAt ?? null,
+        seed.walletLabel ?? null,
+        seed.expiresAt ?? null,
+        seed.revokedReason ?? null
       );
     },
     seedEvent(seed = {}) {

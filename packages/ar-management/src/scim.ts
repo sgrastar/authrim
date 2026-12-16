@@ -54,6 +54,7 @@ import {
   settleAccountLifecycle,
   transitionAccountLifecycleOnCore,
   createEnvAccountAuthStateFollower,
+  createEndUserClaimSourceHook,
   DefaultIALUnavailableError,
   ScimMaxIALUnavailableError,
   resolveTenantPolicyInitialAssurance,
@@ -332,7 +333,8 @@ async function maybeSyncCanonicalRuntimeUser(
   const active = internalUser.active === undefined ? true : internalUser.active !== 0;
   const writer = new CanonicalRuntimeUserWriter(
     new CanonicalIdentityRepository(coreAdapter, tenantId),
-    piiAdapter
+    piiAdapter,
+    createEndUserClaimSourceHook(c.env)
   );
   await writer.syncFromRuntimeUser({
     userId,

@@ -37,6 +37,7 @@ import type { Env } from '../../types/env';
 import type { D1Result } from '../../utils/d1-retry';
 import { buildDOInstanceName } from '../../utils/tenant-context';
 import { createLogger } from '../../utils/logger';
+import { emitEndUserCredentialReevaluateEvent } from '../../vc/end-user-credential-events';
 import {
   getSessionStoreBySessionId,
   getSessionStoreForNewSession,
@@ -1171,7 +1172,13 @@ export function createStorageAdapter(
     passkeyStore: new PasskeyStore(adapter),
     // RBAC stores (Phase 1)
     roleStore: new RoleStore(adapter),
-    roleAssignmentStore: new RoleAssignmentStore(adapter),
+    roleAssignmentStore: new RoleAssignmentStore(adapter, (changedTenantId, subjectId) =>
+      emitEndUserCredentialReevaluateEvent(env, {
+        tenantId: changedTenantId,
+        userId: subjectId,
+        cause: 'role',
+      })
+    ),
     relationshipStore: new RelationshipStore(adapter),
   };
 }

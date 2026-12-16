@@ -1871,6 +1871,23 @@ export async function ensureLogArchiveContentHmacKey(
   return value === null;
 }
 
+/**
+ * Claims-digest keyring files this process created (not found, so made new) and has not yet seen
+ * through a deploy. The keyring is made once and never replaced: a deployed secret that this
+ * file would silently replace reads every issued end-user credential as "claims changed". The
+ * deploy asks (`takeFreshClaimsDigestKeyrings`) before it distributes, and stops when a Worker
+ * already holds the secret.
+ */
+const freshClaimsDigestKeyrings = new Set<string>();
+
+export function peekFreshClaimsDigestKeyrings(): string[] {
+  return [...freshClaimsDigestKeyrings];
+}
+
+export function forgetFreshClaimsDigestKeyrings(): void {
+  freshClaimsDigestKeyrings.clear();
+}
+
 export async function ensureSupplementalKeyFiles(
   keysDir: string,
   options: { includeSetupMachineKeyPair?: boolean } = {}
@@ -2009,6 +2026,9 @@ export async function ensureSupplementalKeyFiles(
     isValidVcClaimsDigestHmacKeyring,
     createdFiles
   );
+  if (createdFiles.includes(paths.vcClaimsDigestHmacKeyring)) {
+    freshClaimsDigestKeyrings.add(paths.vcClaimsDigestHmacKeyring);
+  }
   await ensureNotificationPayloadKeySet(
     {
       privateSlotA: paths.notificationPayloadDecryptJwkSlotA,

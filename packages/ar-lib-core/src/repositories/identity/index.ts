@@ -65,6 +65,7 @@ export {
 
 export {
   CanonicalRuntimeUserWriter,
+  type CanonicalUserClaimSourceHook,
   type CanonicalRuntimeUserWriteInput,
   type CanonicalRuntimeUserWriteResult,
 } from './canonical-runtime-user-writer';

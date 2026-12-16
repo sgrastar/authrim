@@ -2729,6 +2729,24 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
     description: 'end-user credential revoke by wallet',
   }),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/events',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'end-user credential revocation dead letters read',
+  }),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/events/:id/requeue',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'end-user credential revocation event requeue',
+  }),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/reevaluate',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'end-user credential re-evaluation',
+  }),
   ...byMethod(
     '/api/admin/sign-in-confirmation-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,

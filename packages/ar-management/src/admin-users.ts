@@ -18,6 +18,7 @@ import {
   CanonicalIdentityRepository,
   CanonicalRuntimeUserProjectionRepository,
   CanonicalRuntimeUserWriter,
+  createEndUserClaimSourceHook,
   CanonicalSensitiveValueResolver,
   GuestLifecycleRepository,
   resolveAccountRegistrationState,
@@ -172,7 +173,8 @@ function createCanonicalRuntimeUserWriter(
   if (!piiAdapter) throw new Error('admin_user_pii_database_required');
   return new CanonicalRuntimeUserWriter(
     new CanonicalIdentityRepository(coreAdapter, tenantId),
-    piiAdapter
+    piiAdapter,
+    createEndUserClaimSourceHook(c.env)
   );
 }
 

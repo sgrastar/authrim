@@ -6,6 +6,7 @@ import type {
   AccountAuthenticationSnapshot,
 } from '../durable-objects/SessionRevocationStore';
 import type { AccountAuthStateFollower } from './account-lifecycle/service';
+import { emitEndUserCredentialLifecycleEvent } from '../vc/end-user-credential-events';
 
 export const SESSION_REVOCATION_AUTHORITY = 'user-session-do-v1' as const;
 
@@ -299,7 +300,23 @@ export async function adoptCoreAccountLifecycle(
 export function createEnvAccountAuthStateFollower(
   env: SessionRevocationEnv
 ): AccountAuthStateFollower {
-  return { adopt: (input) => adoptCoreAccountLifecycle(env, input) };
+  return {
+    adopt: (input) => adoptCoreAccountLifecycle(env, input),
+    // After the account change committed: queue the end-user credential force revoke for an
+    // account that is no longer active (O2: an enqueue failure propagates so the caller retries;
+    // a resumed account queues nothing and its credentials are not restored). Costs nothing while
+    // end-user issuance is unavailable. `env` is the runtime's full environment in every caller.
+    async onLifecycleCommitted(event) {
+      if (event.lifecycleState === 'active') return;
+      await emitEndUserCredentialLifecycleEvent(env as Env, {
+        tenantId: event.tenantId,
+        userId: event.userId,
+        lifecycle: event.lifecycleState,
+        versionMs: event.versionMs ?? Date.now(),
+        operationId: event.operationId,
+      });
+    },
+  };
 }
 
 /**
