@@ -56159,7 +56159,8 @@ components:
       enum: [iso_18045_basic, iso_18045_enhanced-basic, iso_18045_moderate, iso_18045_high]
     EndUserCredentialIssuanceView:
       type: object
-      required: [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
+      required:
+        [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
       properties:
         revision:
           type: integer
