@@ -7,7 +7,7 @@
  */
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
@@ -113,22 +113,62 @@ export interface TwoConnectionStores {
   close(): void;
 }
 
+const FAMILIES = ['core', 'pii'] as const;
+type Family = (typeof FAMILIES)[number];
+
+/**
+ * The migrated databases' bytes, built once per tenant in a test file's worker. Running every
+ * migration is the whole cost of a store (the Core stream alone is some 600 KB of SQL: about a
+ * second on an idle machine, over ten on a loaded CI runner, which is the hook timeout), so a
+ * test gets a copy of the files instead of its own migration run.
+ */
+const migrated = new Map<string, Record<Family, Uint8Array>>();
+
+function migratedDatabases(tenantId: string): Record<Family, Uint8Array> {
+  const known = migrated.get(tenantId);
+  if (known) return known;
+  const dir = mkdtempSync(join(tmpdir(), 'existing-user-update-template-'));
+  try {
+    const images = {} as Record<Family, Uint8Array>;
+    for (const family of FAMILIES) {
+      const path = join(dir, `${family}.sqlite`);
+      const db = new DatabaseSync(path) as Sqlite;
+      try {
+        for (const sql of readCurrentStreamSql(new URL(`${family}/d1/`, MIGRATIONS)))
+          db.exec(renderPortableMigrationSql(sql, 'sqlite'));
+        if (family === 'core')
+          db.prepare(
+            `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+             SELECT ?, ?, ?, ?, 1, 1 WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE id = ?)`
+          ).run(tenantId, `code-${tenantId}`, `key-${tenantId}`, `Tenant ${tenantId}`, tenantId);
+      } finally {
+        // Closed before it is read: the file is then the whole database (no journal beside it).
+        db.close();
+      }
+      images[family] = readFileSync(path);
+    }
+    migrated.set(tenantId, images);
+    return images;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Runs the migrations for `tenantId` ahead of the tests (a `beforeAll` with a timeout of its
+ * own), so that no test's `beforeEach` pays for them inside the default hook timeout.
+ */
+export function prepareTwoConnectionStores(tenantId: string): void {
+  migratedDatabases(tenantId);
+}
+
 export function twoConnectionStores(tenantId: string): TwoConnectionStores {
+  const images = migratedDatabases(tenantId);
   const dir = mkdtempSync(join(tmpdir(), 'existing-user-update-'));
   const paths = { core: join(dir, 'core.sqlite'), pii: join(dir, 'pii.sqlite') };
-  for (const family of ['core', 'pii'] as const) {
-    const db = new DatabaseSync(paths[family]) as Sqlite;
-    for (const sql of readCurrentStreamSql(new URL(`${family}/d1/`, MIGRATIONS)))
-      db.exec(renderPortableMigrationSql(sql, 'sqlite'));
-    if (family === 'core')
-      db.prepare(
-        `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
-         SELECT ?, ?, ?, ?, 1, 1 WHERE NOT EXISTS (SELECT 1 FROM tenants WHERE id = ?)`
-      ).run(tenantId, `code-${tenantId}`, `key-${tenantId}`, `Tenant ${tenantId}`, tenantId);
-    db.close();
-  }
+  for (const family of FAMILIES) writeFileSync(paths[family], images[family]);
   const open: Sqlite[] = [];
-  const connect = (family: 'core' | 'pii'): Connection => {
+  const connect = (family: Family): Connection => {
     const db = new DatabaseSync(paths[family]) as Sqlite;
     db.exec('PRAGMA foreign_keys = ON');
     db.exec('PRAGMA busy_timeout = 2000');
