@@ -293,21 +293,17 @@ function statusListHaipRemark(
   registeredJobs: readonly Job[]
 ): { legacy: boolean } | null {
   if (job.datasetId !== 'core.status_lists' || job.recordCount === 0) return null;
-  // The credentials may come from another bundle of a combined restore; what counts is that they
-  // land in the same target, where an administrator credential forces the flag to 1 wherever it
-  // came from.
-  const credentials = registeredJobs.filter(
-    (other) => other.datasetId === 'core.issued_credentials' && other.targetId === job.targetId
-  );
-  if (!credentials.length) return null;
+  if (
+    !registeredJobs.some(
+      (other) =>
+        other.datasetId === 'core.issued_credentials' &&
+        other.bundleId === job.bundleId &&
+        other.targetId === job.targetId
+    )
+  )
+    return null;
   if (job.schemaEra === null) throw fail();
-  // A flag is lowered to 0 only when the list and the credentials are of the same old era, which
-  // is what makes the used_count comparison conclusive; any other mix keeps the restored value.
-  return {
-    legacy:
-      job.schemaEra === 'legacy' &&
-      credentials.every((other) => other.schemaEra === 'legacy' || other.schemaEra == null),
-  };
+  return { legacy: job.schemaEra === 'legacy' };
 }
 
 async function remarkStatusLists(
@@ -600,31 +596,19 @@ export async function persistSqliteRestoreSequence(
     own.push(job);
     jobsByBundle.set(job.bundleId, own);
   }
-  // A dataset several bundles include is restored from the newest one only (input validation
-  // names it the owner), so each dataset has exactly one job and a bundle is checked against the
-  // datasets it owns.
-  const ownerOf = new Map<string, string>();
-  for (const job of jobs) {
-    if (ownerOf.has(job.datasetId)) throw fail();
-    ownerOf.set(job.datasetId, job.bundleId);
-  }
-  const boundaries = new Map(
-    pinned.map(({ manifest }) => [manifest.bundleId, manifest.boundaryUnixMs])
-  );
+  // Every bundle must have a job for each of its own SQL datasets, so two bundles that include the
+  // same dataset are refused here. Combining bundles of different times is not supported:
+  // consistency across bundles (a credential's status against the public status list bits) is not
+  // verified, and an old list could pair with newer credentials and show a revoked one as valid.
   const checkedBundles = new Set<string>();
   for (const dataset of pinned) {
     const bundleId = dataset.manifest.bundleId;
     if (checkedBundles.has(bundleId)) continue;
     checkedBundles.add(bundleId);
     const own = jobsByBundle.get(bundleId) ?? [];
-    const expected = dataset.manifest.datasets.filter((value) => {
-      if (value.store !== 'database' || value.disposition !== 'include') return false;
-      const owner = ownerOf.get(value.id);
-      if (owner === undefined || owner === bundleId) return true;
-      // Another bundle owns it: only a newer (or equally new) one may.
-      if ((boundaries.get(owner) ?? -1) < dataset.manifest.boundaryUnixMs) throw fail();
-      return false;
-    });
+    const expected = dataset.manifest.datasets.filter(
+      (value) => value.store === 'database' && value.disposition === 'include'
+    );
     const counts = new Map<string, number>();
     for (const job of own) counts.set(job.datasetId, (counts.get(job.datasetId) ?? 0) + 1);
     if (
