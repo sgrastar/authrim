@@ -45,7 +45,7 @@ const current = JSON.stringify({
   haip_signing_required: ['integer', '1'],
 });
 
-function step(cursor: object, rows: string[], from = 0) {
+function step(cursor: object, rows: string[], from = 0, target = { policy, manifest }) {
   const operation = {
     id: 'op',
     tenant_id: 'a',
@@ -63,8 +63,8 @@ function step(cursor: object, rows: string[], from = 0) {
     database: {} as never,
     now: () => 1,
     sessionId: 's',
-    policy,
-    manifest,
+    policy: target.policy,
+    manifest: target.manifest,
     assertPinnedInput: async () => undefined,
     readNextRow: async (sourceCursor) => {
       const index = sourceCursor === null ? from : Number(sourceCursor);
@@ -97,5 +97,40 @@ describe('schema era across the real input validation step', () => {
     await expect(step(saved, [current], 1)).rejects.toThrow();
     // The same era continues.
     await expect(step(saved, [old], 1)).resolves.toBeDefined();
+  });
+
+  it('checks the size of the row as restore will write it, with its filled-in columns', async () => {
+    const credentials = {
+      ...dataset,
+      id: 'core.issued_credentials',
+    };
+    const credentialPolicy = {
+      ...policy,
+      dataset: credentials,
+      schema: { ...policy.schema, table: 'issued_credentials' },
+    } as SqliteDatasetInspectionPolicy;
+    const target = {
+      policy: credentialPolicy,
+      manifest: { ...manifest, datasets: [credentials] } as TenantBundleManifest,
+    };
+    const cursor = { ...base, datasetId: credentials.id };
+    const shell = JSON.stringify({
+      id: ['text', 'c'],
+      tenant_id: ['text', 'a'],
+      pad: ['text', ''],
+    });
+    // Just under the limit as stored, over it once the 12 columns of migration 010 are added.
+    const room = 256 * 1024 - 1 - new TextEncoder().encode(shell).length - 10;
+    const nearLimit = JSON.stringify({
+      id: ['text', 'c'],
+      tenant_id: ['text', 'a'],
+      pad: ['text', 'x'.repeat(room)],
+    });
+    expect(new TextEncoder().encode(nearLimit).length + 1).toBeLessThan(256 * 1024);
+    await expect(step(cursor, [nearLimit], 0, target)).rejects.toThrow(
+      'backup_sqlite_row_too_large'
+    );
+    // A row of the same dataset that stays small passes.
+    await expect(step(cursor, [shell], 0, target)).resolves.toBeDefined();
   });
 });

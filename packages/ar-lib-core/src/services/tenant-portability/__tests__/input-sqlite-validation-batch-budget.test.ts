@@ -251,3 +251,58 @@ it('rejects a dataset mixing old and current schema rows in the combined batch p
     expect.objectContaining({ datasets: [expect.objectContaining({ era: 'current' })] })
   );
 });
+
+it('checks the size of an older row as restore will write it, in the combined batch path', async () => {
+  const credentials = {
+    ...datasets[0],
+    id: 'core.issued_credentials',
+    module: 'credentials' as const,
+  };
+  mocks.loadPlanned.mockResolvedValue({
+    identity: { key: 'input', version: 'v1', etag: 'etag', size: 1000 },
+    limits: { maxFrames: 100, maxTotalBytes: 1000 },
+    manifest: { ...manifest, datasets: [credentials] },
+  });
+  mocks.referencesPerRow = 0;
+  const run1 = (pad: number) => {
+    const line = JSON.stringify({
+      id: ['text', 'c'],
+      tenant_id: ['text', 'tenant'],
+      pad: ['text', 'x'.repeat(pad)],
+    });
+    const bytes = new TextEncoder().encode(line + '\n');
+    const policy = { dataset: credentials, schema: { table: 'issued_credentials' } } as never;
+    return runTenantBackupSqliteInputValidationSequenceStep(context, {
+      database: {} as never,
+      inventory,
+      now: () => 100,
+      loadInput: async () => ({
+        expected: {
+          bundleId,
+          source: manifest.source,
+          selection: manifest.selection,
+          datasets: [credentials],
+        } as never,
+        session: { envelope: new Uint8Array(93), contentKey: {} as CryptoKey },
+        loadPolicy: async () => policy,
+        loadPolicies: async () => [policy],
+        openDataset: async (id: string) => ({
+          id,
+          rows: 1,
+          bytes: bytes.length,
+          readAll: async () => bytes,
+          canReadAll: true,
+          readNextRow: async (cursor: string | null) =>
+            readNextTenantBackupContainerRow(bytes, cursor),
+        }),
+        assertAuthorized: async () => {},
+      }),
+    });
+  };
+  const base = new TextEncoder().encode(
+    JSON.stringify({ id: ['text', 'c'], tenant_id: ['text', 'tenant'], pad: ['text', ''] })
+  ).length;
+  // 10 bytes under the limit as stored; the 12 columns of migration 010 push it over.
+  await expect(run1(256 * 1024 - 1 - base - 10)).rejects.toThrow('backup_sqlite_row_too_large');
+  await expect(run1(10)).resolves.toBeDefined();
+});

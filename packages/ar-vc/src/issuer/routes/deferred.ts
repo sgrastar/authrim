@@ -105,7 +105,12 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
     if (
       !configuration ||
       configuration.subjectKind !== 'end_user' ||
-      configuration.id !== tokenResult.credentialConfigurationId
+      configuration.id !== tokenResult.credentialConfigurationId ||
+      // The row must be what its configuration says: its claims are never signed as another
+      // credential type, and a row issued over HAIP is not a pre-authorized deferral.
+      configuration.vct !== result.credential_type ||
+      result.issuance_mode === 'end_user_haip' ||
+      result.issuance_mode === 'admin_haip'
     ) {
       return deferredError(c, 'invalid_transaction_id');
     }

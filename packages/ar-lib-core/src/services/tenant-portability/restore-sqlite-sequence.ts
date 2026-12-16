@@ -54,6 +54,8 @@ const fail = () => new Error('backup_restore_sequence_invalid');
 // One shared D1 write batch; the restore target accepts at most 500 rows per call.
 const EXECUTION_BATCH_ROWS = 500;
 const EXECUTION_BATCH_BYTES = 4 * 1024 * 1024;
+/** Zero-row datasets read back as empty in one transition (one grouped query per 50). */
+const EMPTY_VERIFY_GROUP = 50;
 
 /** Round trips opening one restore target for writing costs the first time (pinning its seed). */
 const TARGET_OPEN_STATEMENTS = 80;
@@ -993,9 +995,26 @@ async function finalizeSqliteTargets(
   }
   if (sealIndex !== targets.length) throw fail();
   if (!emptyVerified) {
-    return {
-      phase: 'verify_sealed_sqlite_datasets',
-      cursor: JSON.stringify({
+    // Datasets registered with zero rows (including those completed for an older backup) were
+    // never written, so nothing has read them back: each must be empty on its target, within its
+    // own partition where several datasets share a table. Bounded groups, one target at a time.
+    const targetOrder = new Map(targets.map((target, index) => [target.targetId, index]));
+    const zeroRows = registeredJobs
+      .filter((job) => job.recordCount === 0)
+      .sort(
+        (left, right) =>
+          (targetOrder.get(left.targetId) ?? 0) - (targetOrder.get(right.targetId) ?? 0)
+      );
+    const emptyIndex = 'emptyIndex' in cursor ? cursor.emptyIndex : 0;
+    if (
+      typeof emptyIndex !== 'number' ||
+      !Number.isSafeInteger(emptyIndex) ||
+      emptyIndex < 0 ||
+      emptyIndex > zeroRows.length
+    )
+      throw fail();
+    const emptyState = (next: number) =>
+      JSON.stringify({
         version: 1,
         sequenceOrdinal: input.sequenceOrdinal,
         jobIndex: jobs.length,
@@ -1004,8 +1023,56 @@ async function finalizeSqliteTargets(
         sealIndex,
         verifyIndex,
         emptyPrepared: true,
-        emptyVerified: true,
-      }),
+        emptyVerified: next >= zeroRows.length,
+        emptyIndex: next,
+      });
+    if (emptyIndex < zeroRows.length) {
+      const group: Job[] = [];
+      for (
+        let index = emptyIndex;
+        index < zeroRows.length &&
+        group.length < EMPTY_VERIFY_GROUP &&
+        zeroRows[index].targetId === zeroRows[emptyIndex].targetId;
+        index++
+      )
+        group.push(zeroRows[index]);
+      const policies: Source['policy'][] = [];
+      for (const job of group) {
+        const loaded = await input.loadValidatedDataset(structuredClone(job));
+        if (
+          JSON.stringify(
+            await descriptor({
+              ...loaded,
+              targetId: job.targetId,
+              ordinal: job.targetOrdinal,
+              recordCount: job.recordCount,
+              byteCount: job.byteCount,
+              schemaEra: job.schemaEra,
+            })
+          ) !== JSON.stringify(job)
+        )
+          throw fail();
+        if (loaded.policy.restoreDisposition !== 'reference_only') policies.push(loaded.policy);
+      }
+      if (policies.length) {
+        const target = await openPlannedSqliteRestoreTarget({
+          ...input,
+          context,
+          targetId: group[0].targetId,
+          ordinal: group[0].targetOrdinal,
+          mode: 'verify',
+        });
+        await target.verifyEmptyDatasets(policies);
+      }
+      return {
+        phase: 'verify_sealed_sqlite_datasets',
+        cursor: emptyState(emptyIndex + group.length),
+        disposition: 'continue',
+      };
+    }
+    return {
+      phase: 'verify_sealed_sqlite_datasets',
+      cursor: emptyState(emptyIndex),
       disposition: 'continue',
     };
   }

@@ -213,9 +213,10 @@ export async function finalizeSqliteDatasetInspection(
     manifest_sha256: string;
     policy_sha256: string;
     record_count: number;
+    state: string | null;
   }>(
     `SELECT digest_sha256 AS manifest_sha256,secondary_digest_sha256 AS policy_sha256,
-            ordinal AS record_count
+            ordinal AS record_count,state
      FROM tenant_backup_operation_datasets
      WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=?
        AND bundle_id=? AND dataset_id=?`,
@@ -225,7 +226,9 @@ export async function finalizeSqliteDatasetInspection(
     !saved ||
     saved.manifest_sha256 !== manifestSha256 ||
     saved.policy_sha256 !== policySha256 ||
-    Number(saved.record_count) !== cursor.rows
+    Number(saved.record_count) !== cursor.rows ||
+    // A receipt that already existed (DO NOTHING) must carry the era just determined.
+    (saved.state ?? null) !== (cursor.era ?? null)
   )
     fail();
   await input.assertPinnedInput();
@@ -374,8 +377,9 @@ export async function finalizeSqliteDatasetBatchInspections(
     dataset_id: string;
     policy_sha256: string;
     record_count: number;
+    state: string | null;
   }>(
-    `SELECT dataset_id,secondary_digest_sha256 AS policy_sha256,ordinal AS record_count
+    `SELECT dataset_id,secondary_digest_sha256 AS policy_sha256,ordinal AS record_count,state
      FROM tenant_backup_operation_datasets
      WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=? AND bundle_id=?`,
     [input.sessionId, lease.tenantId, input.manifest.bundleId]
@@ -385,7 +389,9 @@ export async function finalizeSqliteDatasetBatchInspections(
     entries.some((entry) => {
       const row = byId.get(entry.datasetId);
       return (
-        row?.policy_sha256 !== entry.policySha256 || Number(row.record_count) !== entry.recordCount
+        row?.policy_sha256 !== entry.policySha256 ||
+        Number(row.record_count) !== entry.recordCount ||
+        (row.state ?? null) !== entry.era
       );
     })
   )

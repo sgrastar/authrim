@@ -375,6 +375,35 @@ describe('deferredCredentialRoute: configuration and gate', () => {
     expect(h.createSdjwt).not.toHaveBeenCalled();
   });
 
+  it('refuses a row whose type or issuance mode contradicts its recorded configuration', async () => {
+    for (const row of [
+      // Identity claims recorded under the age configuration are never signed as an age credential.
+      deferred({
+        credential_configuration_id: 'AuthrimAgeVerification',
+        credential_type: IDENTITY_VCT,
+      }),
+      deferred({
+        credential_configuration_id: 'AuthrimAgeVerification',
+        issuance_mode: 'end_user_haip',
+      }),
+      deferred({
+        credential_configuration_id: 'AuthrimAgeVerification',
+        issuance_mode: 'admin_haip',
+      }),
+    ]) {
+      h.findDeferred.mockResolvedValue(row);
+      expect(await call()).toMatchObject(refused);
+    }
+    expect(h.createSdjwt).not.toHaveBeenCalled();
+    h.findDeferred.mockResolvedValue(
+      deferred({
+        credential_configuration_id: 'AuthrimAgeVerification',
+        issuance_mode: 'pre_authorized',
+      })
+    );
+    expect((await call()).status).toBe(200);
+  });
+
   it('refuses a recorded HAIP-only row even with a token of that same configuration, ready or not', async () => {
     for (const configurationId of ['AuthrimIdentityCredential', 'AuthrimAdminCredential']) {
       h.validateToken.mockResolvedValue({
@@ -387,6 +416,8 @@ describe('deferredCredentialRoute: configuration and gate', () => {
         h.findDeferred.mockResolvedValue(
           deferred({
             credential_configuration_id: configurationId,
+            credential_type:
+              configurationId === 'AuthrimAdminCredential' ? ADMIN_VCT : IDENTITY_VCT,
             ...(claims ? { claims } : {}),
           })
         );

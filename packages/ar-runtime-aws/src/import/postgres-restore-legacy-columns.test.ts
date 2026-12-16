@@ -95,7 +95,10 @@ const credential = (id: string, listId: string, type: string, omit: string[] = A
     omit
   );
 
-function backupOf(extension: Record<string, string[]>): VerifiedTenantBackupV2 {
+function backupOf(
+  extension: Record<string, string[]>,
+  legacyCompletedDatasetIds: string[] = []
+): VerifiedTenantBackupV2 {
   const ids = [
     ...POSTGRES_RESTORE_TABLE_CONTRACTS.filter((entry) => entry.family === 'core').map(
       (entry) => entry.datasetId
@@ -103,6 +106,7 @@ function backupOf(extension: Record<string, string[]>): VerifiedTenantBackupV2 {
     ...Object.keys(extension),
   ];
   return {
+    legacyCompletedDatasetIds,
     manifest: {
       bundleId: 'b'.repeat(32),
       snapshotId: 'snap',
@@ -228,9 +232,13 @@ class FakePg {
   }
 }
 
-const restore = (fake: FakePg, extension: Record<string, string[]>) =>
+const restore = (
+  fake: FakePg,
+  extension: Record<string, string[]>,
+  legacyCompleted: string[] = []
+) =>
   restoreVerifiedPostgresFamily({
-    backup: backupOf(extension),
+    backup: backupOf(extension, legacyCompleted),
     family: 'core',
     tenantId: TENANT,
     targetId: TARGET,
@@ -297,6 +305,31 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
     // 'plain' stays 1 and 'zero' stays 0, but a list holding an admin credential is never 0.
     expect(haip(fake)).toEqual({ plain: '1', 'admin-list': '1', zero: '0' });
     await expect(verify(fake)).resolves.toEqual(receipt);
+  });
+
+  describe('a backup completed for being older than migration 010', () => {
+    const completed = ['core.credential_issuance_settings', 'admin.admin_coordination_state.users'];
+    it('restores old-schema rows', async () => {
+      const fake = new FakePg();
+      await restore(
+        fake,
+        {
+          'core.status_lists': [list('l1')],
+          'core.issued_credentials': [credential('c1', 'l1', 'https://example.test/a')],
+        },
+        completed
+      );
+      expect(haip(fake)).toEqual({ l1: '0' });
+    });
+
+    it('rejects rows that carry the 010 columns, as the schema contradicts the completion', async () => {
+      const fake = new FakePg();
+      await expect(
+        restore(fake, { 'core.status_lists': [list('l1', [], '1')] }, completed)
+      ).rejects.toThrow();
+      // The same rows restore when nothing was completed.
+      await restore(new FakePg(), { 'core.status_lists': [list('l1', [], '1')] });
+    });
   });
 
   describe('does not trust the HAIP statements', () => {

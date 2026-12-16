@@ -132,6 +132,8 @@ beforeEach(async () => {
   target.exec(
     `CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT);
      CREATE TABLE status_lists(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, internal_id TEXT NOT NULL, used_count INTEGER NOT NULL, encoded_list TEXT NOT NULL, haip_signing_required INTEGER NOT NULL);
+     CREATE TABLE credential_issuance_settings(tenant_id TEXT PRIMARY KEY NOT NULL, pre_authorized INTEGER NOT NULL);
+     CREATE TABLE coord(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, ns TEXT NOT NULL);
      CREATE TABLE issued_credentials(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, status_list_internal_id TEXT, credential_type TEXT NOT NULL, ${ADDED.map((c) => `${c} TEXT`).join(', ')})`
   );
   store = new TenantBackupOperationStore(adapter(admin));
@@ -260,19 +262,33 @@ type Era = 'legacy' | 'current';
  * Restore the lists (and the credentials, unless null) through the real sequence step up to the
  * sealed readback. `finish` runs the readback; a test may change the target before calling it.
  */
-async function runSequence(lists: string[], credentials: string[] | null, era: Era = 'legacy') {
-  const policies = credentials ? [listPolicy, credentialPolicy] : [listPolicy];
+async function runSequence(
+  lists: string[],
+  credentials: string[] | null,
+  era: Era = 'legacy',
+  extra: { policy: SqliteDatasetInspectionPolicy; rows: string[] }[] = []
+) {
+  const policies = [
+    ...(credentials ? [listPolicy, credentialPolicy] : [listPolicy]),
+    ...extra.map(({ policy: candidate }) => candidate),
+  ];
   const sourceManifest = {
     ...manifest,
     selection: { ...manifest.selection, users: true },
     datasets: policies.map(({ dataset }) => dataset),
   };
+  const sourceFor = (datasetId: string) =>
+    datasetId === 'core.status_lists'
+      ? lists
+      : datasetId === 'core.issued_credentials'
+        ? (credentials ?? [])
+        : (extra.find(({ policy: candidate }) => candidate.dataset.id === datasetId)?.rows ?? []);
   await persist();
   await persistSqliteRestoreSequence(
     inventory,
     1,
     policies.map((candidate) => {
-      const rows = candidate === listPolicy ? lists : (credentials ?? []);
+      const rows = sourceFor(candidate.dataset.id);
       return {
         targetId: 'target',
         ordinal: 0,
@@ -285,8 +301,6 @@ async function runSequence(lists: string[], credentials: string[] | null, era: E
     })
   );
   await seal();
-  const sourceFor = (datasetId: string) =>
-    datasetId === 'core.status_lists' ? lists : (credentials ?? []);
   const stepInput = {
     inventory,
     sequenceOrdinal: 1,
@@ -298,7 +312,7 @@ async function runSequence(lists: string[], credentials: string[] | null, era: E
     async loadValidatedDataset(job: { datasetId: string }) {
       const rows = sourceFor(job.datasetId);
       return {
-        policy: job.datasetId === 'core.status_lists' ? listPolicy : credentialPolicy,
+        policy: policies.find((candidate) => candidate.dataset.id === job.datasetId) as never,
         manifest: sourceManifest,
         async readNextValidatedRow({ sourceCursor }: { sourceCursor: string | null }) {
           const index = sourceCursor === null ? 0 : Number(sourceCursor);
@@ -493,5 +507,81 @@ describe('the sealed readback compares the re-marked value exactly', () => {
     expect(flags()).toEqual({ admin: 1, other: 1 });
     target.exec("UPDATE status_lists SET haip_signing_required = 0 WHERE id = 'other'");
     await expect(finish()).rejects.toThrow();
+  });
+});
+
+describe('datasets registered with zero rows are read back as empty', () => {
+  const dataset = (id: string) => ({ ...policy.dataset, id, module: 'credentials' as const });
+  const settingsPolicy: SqliteDatasetInspectionPolicy = {
+    dataset: dataset('core.credential_issuance_settings'),
+    schema: {
+      table: 'credential_issuance_settings',
+      columns: ['tenant_id', 'pre_authorized'],
+      primaryKey: ['tenant_id'],
+      uniqueKeys: [],
+      tenantColumn: 'tenant_id',
+    },
+    async inspectRow() {
+      return [];
+    },
+  };
+  const coordPolicy = (id: string, partition: string): SqliteDatasetInspectionPolicy => ({
+    dataset: dataset(id),
+    partitions: [partition],
+    schema: {
+      table: 'coord',
+      columns: ['id', 'tenant_id', 'ns'],
+      primaryKey: ['id'],
+      uniqueKeys: [],
+      tenantColumn: 'tenant_id',
+      rowPartition: { column: 'ns', values: ['a', 'b'] },
+    },
+    async inspectRow() {
+      return [];
+    },
+  });
+  const old = [oldList('l', 0)];
+
+  it('accepts an old restore whose settings dataset (completed as empty) is empty', async () => {
+    const { finish } = await runSequence(old, null, 'legacy', [
+      { policy: settingsPolicy, rows: [] },
+    ]);
+    await finish();
+  });
+
+  it('fails an old restore when the target holds a settings row of the tenant', async () => {
+    const { finish } = await runSequence(old, null, 'legacy', [
+      { policy: settingsPolicy, rows: [] },
+    ]);
+    target.exec("INSERT INTO credential_issuance_settings VALUES ('a', 1)");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('ignores the settings of another tenant', async () => {
+    const { finish } = await runSequence(old, null, 'legacy', [
+      { policy: settingsPolicy, rows: [] },
+    ]);
+    target.exec("INSERT INTO credential_issuance_settings VALUES ('other', 1)");
+    await finish();
+  });
+
+  describe('where an empty dataset shares a table with a non-empty one', () => {
+    const row = JSON.stringify({ id: text('x'), tenant_id: text('a'), ns: text('a') });
+    const shared = [
+      { policy: coordPolicy('admin.coord.a', 'a'), rows: [row] },
+      { policy: coordPolicy('admin.coord.b', 'b'), rows: [] },
+    ];
+
+    it('checks only the empty dataset’s own partition', async () => {
+      const { finish } = await runSequence(old, null, 'legacy', shared);
+      // The restored row of the other partition does not count against the empty one.
+      await finish();
+    });
+
+    it('fails when a row sits in the empty dataset’s partition', async () => {
+      const { finish } = await runSequence(old, null, 'legacy', shared);
+      target.exec("INSERT INTO coord VALUES ('y', 'a', 'b')");
+      await expect(finish()).rejects.toThrow();
+    });
   });
 });

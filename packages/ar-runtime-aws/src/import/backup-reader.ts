@@ -51,6 +51,11 @@ export interface VerifiedTenantBackupDatasetV2 {
 
 export interface VerifiedTenantBackupV2 {
   readonly manifest: TenantBundleManifest;
+  /**
+   * Datasets the backup lacked (it predates core migration 010) and that were completed as empty.
+   * Rows of the 010 schema in the same backup contradict this and must be refused by the restore.
+   */
+  readonly legacyCompletedDatasetIds?: readonly string[];
   /** Unknown IDs reject; no dataset can be read before the complete artifact has been verified. */
   dataset(id: string): VerifiedTenantBackupDatasetV2;
   close(): Promise<void>;
@@ -345,6 +350,7 @@ export async function openVerifiedTenantBackupV2(
     const frames: TenantBackupInputFrame[] = [];
     let verifiedManifest: TenantBundleManifest | undefined;
     let completedDatasets: TenantBackupContainerDatasetV2[] | undefined;
+    let legacyCompleted: string[] = [];
     let progress = initialTenantBackupContainerVerificationProgress();
     let complete: Awaited<ReturnType<typeof verifyTenantBackupContainerV2Slice>> | undefined;
     for (let transition = 0; transition < MAX_PARTS * 2 + 4; transition++) {
@@ -379,6 +385,10 @@ export async function openVerifiedTenantBackupV2(
             invalid();
           verifiedManifest = backup;
           completedDatasets = completed.datasets;
+          const present = new Set(containerManifest.datasets.map(({ id }) => id));
+          legacyCompleted = completed.datasets
+            .filter(({ id }) => !present.has(id))
+            .map(({ id }) => id);
         },
         signal,
       });
@@ -443,6 +453,7 @@ export async function openVerifiedTenantBackupV2(
     }
     return {
       manifest: publicManifest,
+      legacyCompletedDatasetIds: Object.freeze([...legacyCompleted]),
       dataset(id) {
         assertOpen();
         if (!allowed.has(id)) invalid();

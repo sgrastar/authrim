@@ -150,6 +150,7 @@ describe('offline reader and a backup from before core migration 010', () => {
   it('opens it against the current dataset list, with the settings dataset empty', async () => {
     const verified = await openVerifiedTenantBackupV2(await input([ACCOUNTS, SETTINGS]));
     expect(verified.manifest.datasets.map(({ id }) => id)).toEqual([ACCOUNTS.id, SETTINGS.id]);
+    expect(verified.legacyCompletedDatasetIds).toEqual([SETTINGS.id]);
     const accounts = verified.dataset(ACCOUNTS.id);
     expect(JSON.parse((await accounts.readNextRow(null))?.rowJson ?? '{}')).toEqual(ROW);
     const settings = verified.dataset(SETTINGS.id);
@@ -180,6 +181,7 @@ describe('offline reader and a backup from before core migration 010', () => {
       SETTINGS.id,
       BAN.id,
     ]);
+    expect(verified.legacyCompletedDatasetIds).toEqual([SETTINGS.id, BAN.id]);
     for (const id of [SETTINGS.id, BAN.id]) {
       const empty = verified.dataset(id);
       expect([empty.rows, empty.bytes]).toEqual([0, 0]);

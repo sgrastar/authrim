@@ -19,7 +19,7 @@ import { runSqliteInputValidationStep } from './validate-sqlite-input-step';
 import { runTenantBackupReferenceValidationStep } from './validate-references-step';
 import { DatabaseTenantBundleReferenceIndex } from './validation-index';
 import { inspectSqliteInputRow } from './sqlite-input-inspection';
-import { legacySchemaEra } from './legacy-sqlite-compat';
+import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute' | 'batch'>;
 interface PositionCursor {
@@ -294,7 +294,7 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
         const row = readNextTenantBackupContainerRow(bytes, cursor);
         if (!row) break;
         if (candidatePolicy.dataset.store === 'database')
-          assertTenantBackupSqliteRowFits(row.rowJson);
+          assertTenantBackupSqliteRowFits(upgradeLegacySqliteRowJson(candidate.id, row.rowJson));
         rows.push(row.rowJson);
         if (batchRows + rows.length > VALIDATION_BATCH_ROWS) break;
         cursor = row.nextCursor;

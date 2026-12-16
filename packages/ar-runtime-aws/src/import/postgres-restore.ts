@@ -692,6 +692,9 @@ export async function restoreVerifiedPostgresFamily(
         } else await insertRow(next.rowJson, false);
       }
       if (source && (await source.readNextRow(cursor)) !== null) invalid();
+      // The datasets an older backup lacks were excused on the strength of it predating migration
+      // 010; rows that carry the 010 columns contradict that.
+      if (datasetSchema === 'current' && backup.legacyCompletedDatasetIds?.length) invalid();
       if (spec.datasetId === 'core.relationships') {
         // In the shape migration 020 leaves (see currentRelationshipRows).
         const rows = currentRelationshipRows(hierarchyRows);

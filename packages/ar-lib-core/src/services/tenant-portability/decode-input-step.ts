@@ -149,10 +149,13 @@ export async function runTenantBackupInputDecodeStep(
       disposition: 'continue',
     };
   const store = new TenantBackupContainerInputStore(input.database, lease, input.now);
+  const completed = completeLegacyContainerManifest(slice.manifest, input.expected);
+  const written = new Set(slice.manifest.datasets.map(({ id }) => id));
   await store.save(
     bundleId,
     input.identity,
-    completeLegacyContainerManifest(slice.manifest, input.expected)
+    completed,
+    completed.datasets.filter(({ id }) => !written.has(id)).map(({ id }) => id)
   );
   await authorize();
   return {

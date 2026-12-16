@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { legacyCompletedDatasetIds } from '../container-input-store';
 import { loadSqliteDatasetInspectionEras } from '../dataset-inspection-receipt';
 
 const input = { tenantId: 't', operationId: 'op', bundleId: 'b'.repeat(32) };
@@ -38,5 +39,14 @@ describe('loadSqliteDatasetInspectionEras', () => {
     await expect(
       loadSqliteDatasetInspectionEras(database([{ dataset_id: 'x', state: 'weird' }]), input)
     ).rejects.toThrow();
+  });
+});
+
+describe('legacyCompletedDatasetIds', () => {
+  it('reads the completed datasets of a receipt, none when absent, and rejects other shapes', () => {
+    expect(legacyCompletedDatasetIds('{"formatVersion":2}')).toEqual([]);
+    expect(legacyCompletedDatasetIds('{"legacyCompleted":["core.a"]}')).toEqual(['core.a']);
+    expect(() => legacyCompletedDatasetIds('{"legacyCompleted":"core.a"}')).toThrow();
+    expect(() => legacyCompletedDatasetIds('{"legacyCompleted":[1]}')).toThrow();
   });
 });
