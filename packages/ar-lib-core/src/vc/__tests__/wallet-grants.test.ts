@@ -20,8 +20,13 @@ import {
   enabledWalletGrants,
   enabledWalletScopes,
   includesWalletOnlyScope,
+  isWalletGrantPurpose,
+  isWalletGrantSubjectType,
   isWalletOnlyScope,
+  walletGrantForConfigurationId,
   walletGrantForScope,
+  WALLET_GRANT_PURPOSE_CLAIM,
+  WALLET_GRANT_SUBJECT_TYPE_CLAIM,
   walletGrantMatches,
 } from '../wallet-grants';
 import {
@@ -185,6 +190,13 @@ describe('effectiveCodePurpose', () => {
   it('derives the administrator purpose only for an exact administrator code of the default server', () => {
     const legacy = { subjectType: 'admin_user', authorizationServer: 'default', scope: ADMIN };
     expect(effectiveCodePurpose(legacy)).toBe('admin_credential');
+    // A stored scope may carry surrounding spaces; more than one scope is not derived.
+    expect(effectiveCodePurpose({ subjectType: 'admin_user', scope: ` ${ADMIN} ` })).toBe(
+      'admin_credential'
+    );
+    expect(
+      effectiveCodePurpose({ subjectType: 'admin_user', scope: `${ADMIN} openid` })
+    ).toBeUndefined();
     // A record from before the authorization server existed is the default one.
     expect(effectiveCodePurpose({ subjectType: 'admin_user', scope: ADMIN })).toBe(
       'admin_credential'
@@ -283,5 +295,38 @@ describe('walletGrantMatches', () => {
         scope: `${ADMIN} openid`,
       })
     ).toBe(true);
+  });
+});
+
+describe('wallet grant claims and configuration lookup (B4/B5)', () => {
+  it('names the two token claims', () => {
+    expect(WALLET_GRANT_PURPOSE_CLAIM).toBe('authrim_grant_purpose');
+    expect(WALLET_GRANT_SUBJECT_TYPE_CLAIM).toBe('authrim_grant_subject_type');
+  });
+
+  it('finds the combination of a configuration, enabled or not, and none for another', () => {
+    expect(walletGrantForConfigurationId('AuthrimAdminCredential')).toMatchObject({
+      purpose: 'admin_credential',
+      subjectType: 'admin_user',
+    });
+    availability.endUser = false;
+    expect(walletGrantForConfigurationId('AuthrimIdentityCredential')).toMatchObject({
+      purpose: 'end_user_identity_credential',
+      subjectType: 'end_user',
+    });
+    expect(walletGrantForConfigurationId('AuthrimAgeVerification')).toBeUndefined();
+  });
+
+  it('knows exactly the purposes and subject types of the registry', () => {
+    expect(isWalletGrantPurpose('admin_credential')).toBe(true);
+    expect(isWalletGrantPurpose('end_user_identity_credential')).toBe(true);
+    for (const value of ['', 'admin', undefined, null, 1, ['admin_credential']]) {
+      expect(isWalletGrantPurpose(value)).toBe(false);
+    }
+    expect(isWalletGrantSubjectType('admin_user')).toBe(true);
+    expect(isWalletGrantSubjectType('end_user')).toBe(true);
+    for (const value of ['', 'user', undefined, null, 1]) {
+      expect(isWalletGrantSubjectType(value)).toBe(false);
+    }
   });
 });

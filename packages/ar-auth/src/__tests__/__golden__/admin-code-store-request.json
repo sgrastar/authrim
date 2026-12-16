@@ -12,5 +12,6 @@
   "dpopJkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
   "resource": "https://op.example.com",
   "authorizationServer": "default",
-  "subjectType": "admin_user"
+  "subjectType": "admin_user",
+  "purpose": "admin_credential"
 }

@@ -12,7 +12,9 @@
  *
  * The stage fixtures are the goldens of ar-auth, read from there on purpose: one source for what a
  * stage writes and what the next one reads. Later slices change a golden only by adding the keys
- * they name; a golden that must change otherwise is a regression to stop and look at.
+ * they name; a golden that must change otherwise is a regression to stop and look at. B3 added
+ * `purpose` and `walletInstanceKeyThumbprint` to the code record golden, B5 the two grant claims to
+ * the token claims golden; the code record of before B3 is kept as `admin-code-record-legacy.json`.
  */
 import {
   mocks,
@@ -74,6 +76,7 @@ const REDIRECT = 'https://wallet.example.com/cb';
 const REQUEST_URI = 'urn:ietf:params:oauth:request_uri:par_chain_1';
 const CODE = 'wallet-chain-code';
 const AUTH_TIME = 1_800_000_000;
+const PAR_INSTANCE_KEY = 'T'.repeat(43);
 
 const wallet = createPublicClient({
   client_id: 'keyring-wallet',
@@ -110,11 +113,17 @@ async function pushAndConsumePar(): Promise<Record<string, unknown>> {
   })) as unknown as Record<string, unknown>;
 }
 
-/** The code the administrator handler asks the store for (golden), with the PKCE challenge of VERIFIER. */
-async function storeAdminCode(): Promise<void> {
+/**
+ * The code the administrator handler asks the store for (golden), with the PKCE challenge of
+ * VERIFIER and, as the handler copies it from the consumed pushed request, the wallet instance key.
+ */
+async function storeAdminCode(extra: Record<string, unknown> = {}): Promise<void> {
   const request = readAuthGolden('admin-code-store-request.json');
   await codeStore.storeCodeRpc({
     ...request,
+    walletInstanceKeyThumbprint:
+      readAuthGolden('par-wallet-record.json').wallet_instance_key_thumbprint,
+    ...extra,
     code: CODE,
     authTime: AUTH_TIME,
     codeChallenge: await pkceChallenge(VERIFIER),
@@ -143,7 +152,12 @@ beforeEach(() => {
   mocks.getClientCached.mockResolvedValue(wallet);
   mocks.extractDPoPProof.mockReturnValue('dpop-proof');
   mocks.validateDPoPProof.mockResolvedValue({ valid: true, jkt: 'A'.repeat(43) });
-  walletAuth.authenticate.mockResolvedValue({ ok: true, client: wallet });
+  // The wallet attests with the instance key it pushed the request with.
+  walletAuth.authenticate.mockResolvedValue({
+    ok: true,
+    client: wallet,
+    instanceKeyThumbprint: PAR_INSTANCE_KEY,
+  });
   (env as unknown as Record<string, unknown>).ISSUER_URL = ISSUER;
 });
 
@@ -191,9 +205,10 @@ describe('administrator wallet chain (goldens)', () => {
   });
 
   it('redeems a code record exactly as the code store of today writes it (legacy format)', async () => {
-    // The legacy fixture is the golden record, with only the keys a run changes added back.
+    // The legacy fixture is the golden record of before B3 (no purpose, no instance key), with only
+    // the keys a run changes added back.
     const legacy = {
-      ...(readGolden('admin-code-record.json') as Record<string, unknown>),
+      ...(readGolden('admin-code-record-legacy.json') as Record<string, unknown>),
       code: CODE,
       createdAt: Date.now(),
       expiresAt: Date.now() + 600_000,
@@ -232,11 +247,38 @@ describe('administrator wallet chain (goldens)', () => {
       codeVerifier: VERIFIER,
       expectedAuthorizationServer: 'default',
       expectedSubjectType: 'admin_user',
+      expectedGrants: [
+        {
+          scope: 'authrim_admin_credential',
+          subjectType: 'admin_user',
+          purpose: 'admin_credential',
+        },
+      ],
+      presentedWalletInstanceKeyThumbprint: PAR_INSTANCE_KEY,
       expectedResource: ISSUER,
       expectedRedirectUri: REDIRECT,
       enforceDpopBinding: true,
       expectedDpopJkt: 'A'.repeat(43),
     });
+  });
+
+  it('issues for a wallet whose instance key changed since the pushed request (administrator: logged, not refused)', async () => {
+    await storeAdminCode();
+    walletAuth.authenticate.mockResolvedValue({
+      ok: true,
+      client: wallet,
+      instanceKeyThumbprint: 'R'.repeat(43),
+    });
+    const { response, body } = await postToken(env, tokenRequest(), attestationHeaders);
+    expect(response.status).toBe(200);
+    expect(goldenView(body)).toEqual(readGolden('admin-grant-response.json'));
+    expect(goldenView(accessTokenClaims())).toEqual(readGolden('admin-grant-token-claims.json'));
+  });
+
+  it('issues for a pushed request that had no instance key (a code without one)', async () => {
+    await storeAdminCode({ walletInstanceKeyThumbprint: undefined });
+    expect((await postToken(env, tokenRequest(), attestationHeaders)).response.status).toBe(200);
+    expect(goldenView(accessTokenClaims())).toEqual(readGolden('admin-grant-token-claims.json'));
   });
 
   it('keeps an administrator code from an ordinary client, without consuming it', async () => {

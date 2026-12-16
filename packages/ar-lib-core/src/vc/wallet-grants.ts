@@ -103,6 +103,25 @@ export function walletGrantForScope(
   return enabledWalletGrants(options).find((grant) => grant.scope === scopes[0]);
 }
 
+/** The combination a credential configuration is issued under (enabled or not). */
+export function walletGrantForConfigurationId(
+  configurationId: string
+): WalletGrantCombination | undefined {
+  return ALL_WALLET_GRANTS.find((grant) => grant.configurationId === configurationId);
+}
+
+export function isWalletGrantPurpose(value: unknown): value is WalletGrantPurpose {
+  return ALL_WALLET_GRANTS.some((grant) => grant.purpose === value);
+}
+
+export function isWalletGrantSubjectType(value: unknown): value is WalletGrantSubjectType {
+  return ALL_WALLET_GRANTS.some((grant) => grant.subjectType === value);
+}
+
+/** The names of the access token claims that carry the grant (reserved: rules cannot set them). */
+export const WALLET_GRANT_PURPOSE_CLAIM = 'authrim_grant_purpose';
+export const WALLET_GRANT_SUBJECT_TYPE_CLAIM = 'authrim_grant_subject_type';
+
 /** The fields of an authorization code the grant is read from. */
 export interface WalletGrantCodeFields {
   scope?: string;
@@ -117,6 +136,12 @@ export interface WalletGrantCodeFields {
  * written before purposes existed). The end-user purpose is never derived: a code without it is
  * never an identity grant.
  */
+/** Exactly one scope, tolerating the surrounding spaces a stored scope may carry. */
+function isExactlyScope(scope: string | undefined, expected: string): boolean {
+  const scopes = (scope ?? '').split(' ').filter(Boolean);
+  return scopes.length === 1 && scopes[0] === expected;
+}
+
 export function effectiveCodePurpose(
   record: WalletGrantCodeFields
 ): WalletGrantPurpose | undefined {
@@ -124,7 +149,7 @@ export function effectiveCodePurpose(
   if (
     record.subjectType === 'admin_user' &&
     (record.authorizationServer ?? 'default') === 'default' &&
-    record.scope === ADMIN_CREDENTIAL_SCOPE
+    isExactlyScope(record.scope, ADMIN_CREDENTIAL_SCOPE)
   ) {
     return 'admin_credential';
   }

@@ -1146,3 +1146,75 @@ describe('HAIP credential issuance: when a token is used up (characterization, A
     expect(slot).toBeLessThan(late);
   });
 });
+
+describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)', () => {
+  const ADMIN_GRANT = {
+    authrim_grant_purpose: 'admin_credential',
+    authrim_grant_subject_type: 'admin_user',
+  };
+  const IDENTITY_GRANT = {
+    authrim_grant_purpose: 'end_user_identity_credential',
+    authrim_grant_subject_type: 'end_user',
+  };
+
+  it('issues the admin credential for a token of the older format (no grant claims) and of the new one', async () => {
+    for (const claims of [{}, ADMIN_GRANT]) {
+      const { env } = setup();
+      const response = await call(env, { token: await opToken(claims) });
+      expect(response.status).toBe(200);
+    }
+  });
+
+  it('refuses a purpose and subject type that do not belong to the configuration', async () => {
+    for (const claims of [
+      IDENTITY_GRANT,
+      { ...ADMIN_GRANT, authrim_grant_subject_type: 'end_user' },
+      { ...ADMIN_GRANT, authrim_grant_purpose: 'end_user_identity_credential' },
+    ]) {
+      const { env, harness } = setup();
+      const response = await call(env, { token: await opToken(claims) });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_credential_request' });
+      expect(harness.offerCalls).toEqual([]);
+      expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses an unknown value, or only one of the two claims, as an invalid token', async () => {
+    for (const claims of [
+      { ...ADMIN_GRANT, authrim_grant_purpose: 'something_else' },
+      { ...ADMIN_GRANT, authrim_grant_subject_type: 'service' },
+      { authrim_grant_purpose: 'admin_credential' },
+      { authrim_grant_subject_type: 'admin_user' },
+      { ...ADMIN_GRANT, authrim_grant_purpose: 7 },
+    ]) {
+      const { env, harness } = setup();
+      const response = await call(env, { token: await opToken(claims) });
+      expect(response.status).toBe(401);
+      expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses an identity token with the right purpose before any nonce, slot or signature (switch off)', async () => {
+    const { env, harness } = setup();
+    const response = await call(env, {
+      token: await opToken({ scope: 'authrim_identity_credential', ...IDENTITY_GRANT }),
+      configuration: 'AuthrimIdentityCredential',
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'invalid_credential_request' });
+    expect(harness.offerCalls).toEqual([]);
+    expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+    expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+  });
+
+  it('refuses an identity token without grant claims (legacy tokens are administrator only)', async () => {
+    const { env, harness } = setup();
+    const response = await call(env, {
+      token: await opToken({ scope: 'authrim_identity_credential' }),
+      configuration: 'AuthrimIdentityCredential',
+    });
+    expect(response.status).toBe(400);
+    expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+  });
+});

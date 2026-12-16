@@ -76,6 +76,23 @@ describe('PostgresAuthorizationCodeStore (mutation hardening)', () => {
     expect(query).not.toHaveBeenCalled();
   });
 
+  it('refuses the wallet grant fields (purpose, instance key, digest fields) and persists nothing', async () => {
+    const { db, query } = makeDb(future());
+    const store = new PostgresAuthorizationCodeStore(db);
+    for (const fields of [
+      { purpose: 'admin_credential' },
+      { purpose: 'end_user_identity_credential' },
+      { walletInstanceKeyThumbprint: 'T'.repeat(43) },
+      { claimsDigest: 'ab'.repeat(32) },
+      { claimsDigestKeyGeneration: 1 },
+      { policyRevision: 1 },
+      { consentId: 'consent-1' },
+    ]) {
+      await expect(store.store(request(fields))).rejects.toThrow(UNSUPPORTED);
+    }
+    expect(query).not.toHaveBeenCalled();
+  });
+
   it('accepts authorizationServer "default" and subjectType "end_user" only', async () => {
     const { db, query } = makeDb(future());
     const store = new PostgresAuthorizationCodeStore(db);

@@ -1,7 +1,8 @@
 /**
  * Phase 1B, B1: with end-user issuance switched on inside the test only, the token endpoint still
- * issues nothing for the identity credential scope: the wallet grant is the administrator grant
- * until B5 shares it, and an ordinary client never redeems a wallet scope.
+ * issues nothing for a code that is not an identity grant (here: one with no purpose, as an old
+ * end-user code is), and an ordinary client never redeems a wallet scope. B5 (wallet-grant-shared
+ * test) covers the identity grant itself.
  */
 import {
   mocks,
@@ -89,10 +90,11 @@ describe('identity credential scope at the token endpoint, end-user issuance on 
       'invalid_grant',
       'Authorization code is not valid for this client'
     );
-    // The store still wants an administrator's code, so an identity code is not even consumed here.
-    expect(store.consumeCodeRpc).toHaveBeenCalledWith(
-      expect.objectContaining({ expectedSubjectType: 'admin_user' })
-    );
+    // Both wallet grants are enabled, so the store is asked for either (no single subject type);
+    // this code carries no purpose and is not an identity grant: refused after the store.
+    const [consumeRequest] = store.consumeCodeRpc.mock.calls[0] as [Record<string, unknown>];
+    expect(consumeRequest).not.toHaveProperty('expectedSubjectType');
+    expect(consumeRequest.expectedGrants).toHaveLength(2);
     expect(mocks.createAccessToken).not.toHaveBeenCalled();
   });
 });

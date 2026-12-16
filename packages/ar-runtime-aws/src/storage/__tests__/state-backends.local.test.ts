@@ -399,6 +399,18 @@ for (const backend of ['postgresql', 'dynamodb'] as const) {
         (await stores.authorizationCodes.store({ ...unique, tenantId: 'other-tenant' })).success
       ).toBe(true);
     });
+    it('refuses wallet grant fields on the authorization-code store', async () => {
+      const input = code('wallet-grant-user');
+      for (const fields of [
+        { purpose: 'end_user_identity_credential' },
+        { walletInstanceKeyThumbprint: 'T'.repeat(43) },
+        { claimsDigest: 'ab'.repeat(32) },
+      ]) {
+        await expect(
+          stores.authorizationCodes.store({ ...input, code: randomUUID(), ...fields } as never)
+        ).rejects.toThrow('aws_authorization_code_profile_unsupported');
+      }
+    });
     it('releases authorization-code capacity after expiry without deleting its duplicate guard', async () => {
       const input = { ...code('expiry-code-user'), maxCodesPerUser: 1, ttlSeconds: 1 };
       await stores.authorizationCodes.store(input);

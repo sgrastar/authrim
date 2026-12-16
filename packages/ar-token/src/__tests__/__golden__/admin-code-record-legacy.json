@@ -1,0 +1,16 @@
+{
+  "tenantId": "default",
+  "clientId": "keyring-wallet",
+  "redirectUri": "https://wallet.example.com/cb",
+  "userId": "admin-1",
+  "scope": "authrim_admin_credential",
+  "codeChallenge": "ImpiCd8pp4MveCNnbIS7-GXEtB0xF5HMIDoWqvGA5ig",
+  "codeChallengeMethod": "S256",
+  "state": "st-1",
+  "authTime": 1800000000,
+  "dpopJkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "authorizationServer": "default",
+  "subjectType": "admin_user",
+  "resource": "https://op.example.com",
+  "used": false
+}

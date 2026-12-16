@@ -652,6 +652,13 @@ describe('Token Claim Evaluator Service', () => {
             claim_value: ['https://example.org/assurance/IAL3'],
           },
           { type: 'add_claim', claim_name: 'verified_claims', claim_value: { claims: {} } },
+          { type: 'add_claim', claim_name: 'attestation_authenticated', claim_value: true },
+          {
+            type: 'add_claim',
+            claim_name: 'authrim_grant_purpose',
+            claim_value: 'admin_credential',
+          },
+          { type: 'add_claim', claim_name: 'authrim_grant_subject_type', claim_value: 'end_user' },
           { type: 'add_claim', claim_name: 'valid_claim', claim_value: 'allowed' },
         ]),
         priority: 100,
@@ -673,6 +680,9 @@ describe('Token Claim Evaluator Service', () => {
       expect(result.claims_to_add).not.toHaveProperty('cnf');
       expect(result.claims_to_add).not.toHaveProperty('sid');
       expect(result.claims_to_add).not.toHaveProperty('token_use');
+      expect(result.claims_to_add).not.toHaveProperty('attestation_authenticated');
+      expect(result.claims_to_add).not.toHaveProperty('authrim_grant_purpose');
+      expect(result.claims_to_add).not.toHaveProperty('authrim_grant_subject_type');
     });
   });
 

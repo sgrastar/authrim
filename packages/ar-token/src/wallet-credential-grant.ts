@@ -1,0 +1,152 @@
+/**
+ * The access token of a wallet credential grant.
+ *
+ * A wallet (attestation-authenticated client) redeems a code that /authorize issued for one of the
+ * wallet grants (`wallet-grants.ts`): an ADMINISTRATOR's sign-in for the administrator credential
+ * (`subjectType: 'admin_user'`, `userId` = `admin_users.id`), or, once end-user issuance is
+ * available, an end user's for the identity credential. The grant is not an OIDC login: none of the
+ * end-user steps of the authorization code grant (account route, authentication state, consent
+ * withdrawal, assurance, RBAC and PII claims, ID token, refresh token) apply. What is left is a
+ * short-lived, DPoP-bound access token which ar-vc turns into a credential after its own checks.
+ * The token names the grant it belongs to (`authrim_grant_purpose`, `authrim_grant_subject_type`),
+ * so the credential endpoint can tell the two apart.
+ */
+
+import type { Context } from 'hono';
+import {
+  ADMIN_CREDENTIAL_SCOPE,
+  WALLET_GRANT_PURPOSE_CLAIM,
+  WALLET_GRANT_SUBJECT_TYPE_CLAIM,
+  createAccessToken,
+  generateRegionAwareJti,
+  revokeToken,
+  walletGrantForScope,
+  type Env,
+  type WalletGrantPurpose,
+  type WalletGrantSubjectType,
+} from '@authrim/ar-lib-core';
+import { getRequestIssuer } from './issuer';
+
+/** The one scope this grant carries (the wallet-only scope; nothing else may ride along). */
+export const ADMIN_CREDENTIAL_GRANT_SCOPE = ADMIN_CREDENTIAL_SCOPE;
+
+export interface WalletCredentialGrantInput {
+  tenantId: string;
+  clientId: string;
+  /** The access token audience: the credential issuer (the wallet's resource). */
+  audience: string | string[];
+  code: {
+    /** `admin_users.id`, as the authorization endpoint recorded it. */
+    userId: string;
+    scope: string;
+    dpopJkt: string | undefined;
+  };
+  privateKey: CryptoKey;
+  keyId: string;
+  expiresIn: number;
+  tokenType: 'Bearer' | 'DPoP';
+  /** What the code is for and whose sign-in produced it; must be one of the enabled combinations. */
+  purpose: WalletGrantPurpose;
+  subjectType: WalletGrantSubjectType;
+  /** Records the token against its code, so a replay of the code revokes it (RFC 6749 4.1.2). */
+  registerIssuedToken: (jti: string) => Promise<boolean>;
+}
+
+export type WalletCredentialGrantResult =
+  | { ok: true; body: Record<string, unknown> }
+  | { ok: false; error: 'invalid_grant' | 'server_error'; description: string; status: 400 | 500 };
+
+/** True when the code's scope is exactly the administrator credential scope. */
+export function isAdminCredentialGrantScope(scope: string | undefined): boolean {
+  const scopes = (scope ?? '').split(' ').filter(Boolean);
+  return scopes.length === 1 && scopes[0] === ADMIN_CREDENTIAL_GRANT_SCOPE;
+}
+
+export async function issueWalletCredentialGrantToken(
+  c: Context<{ Bindings: Env }>,
+  input: WalletCredentialGrantInput
+): Promise<WalletCredentialGrantResult> {
+  const refuse = (): WalletCredentialGrantResult => ({
+    ok: false,
+    error: 'invalid_grant',
+    description: 'Authorization code is not valid for this client',
+    status: 400,
+  });
+  // The credential grant is sender-constrained to the wallet's key, for exactly one wallet scope,
+  // and only for an enabled (scope, subject type, purpose) combination.
+  const combination = walletGrantForScope(input.code.scope);
+  if (
+    !input.code.userId ||
+    !input.code.dpopJkt ||
+    input.tokenType !== 'DPoP' ||
+    !combination ||
+    combination.purpose !== input.purpose ||
+    combination.subjectType !== input.subjectType
+  ) {
+    return refuse();
+  }
+
+  let token: string;
+  let jti: string;
+  try {
+    const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, input.tenantId);
+    const claims = {
+      iss: getRequestIssuer(c),
+      sub: input.code.userId,
+      aud: input.audience,
+      scope: input.code.scope,
+      client_id: input.clientId,
+      token_use: 'access',
+      // Reserved: set here for a wallet that authenticated with its attestation, and for nobody else.
+      attestation_authenticated: true,
+      // What the grant is for, so the credential endpoint can tell the credentials apart.
+      [WALLET_GRANT_PURPOSE_CLAIM]: input.purpose,
+      [WALLET_GRANT_SUBJECT_TYPE_CLAIM]: input.subjectType,
+      cnf: { jkt: input.code.dpopJkt },
+    };
+    const created = await createAccessToken(
+      claims,
+      input.privateKey,
+      input.keyId,
+      input.expiresIn,
+      regionAwareJti
+    );
+    token = created.token;
+    jti = created.jti;
+  } catch {
+    return {
+      ok: false,
+      error: 'server_error',
+      description: 'Failed to create access token',
+      status: 500,
+    };
+  }
+
+  let accepted: boolean;
+  try {
+    accepted = await input.registerIssuedToken(jti);
+  } catch {
+    accepted = false;
+  }
+  if (!accepted) {
+    // A replay raced the issuance, or the record could not be written: the token must not live.
+    await revokeToken(
+      c.env,
+      jti,
+      input.expiresIn,
+      'Authorization code replay raced token issuance',
+      input.tenantId
+    ).catch(() => undefined);
+    return refuse();
+  }
+
+  return {
+    ok: true,
+    body: {
+      access_token: token,
+      token_type: input.tokenType,
+      expires_in: input.expiresIn,
+      scope: input.code.scope,
+    },
+  };
+}

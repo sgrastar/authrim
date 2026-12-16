@@ -30,6 +30,7 @@ import {
   recordReplayJti,
   validateDPoPProof,
   verifyKeyAttestation,
+  walletGrantForConfigurationId,
 } from '@authrim/ar-lib-core';
 import { extractBearerToken } from '../../utils/bearer';
 import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
@@ -304,10 +305,20 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     if (opToken) {
       // The OP flow issues the configurations that declare a HAIP key attestation, to the scope
       // the token was granted.
+      // The grant claims must name the configuration's own combination; a token without them is
+      // the older administrator token and is accepted for the administrator configuration only.
+      const walletGrant = walletGrantForConfigurationId(configuration.id);
+      const grantMatches =
+        walletGrant !== undefined &&
+        (opToken.purpose === undefined && opToken.subjectType === undefined
+          ? walletGrant.purpose === 'admin_credential'
+          : opToken.purpose === walletGrant.purpose &&
+            opToken.subjectType === walletGrant.subjectType);
       if (
         !configuration.haipKeyAttestation ||
         !haipIssuanceAvailable(configuration.id) ||
-        !opToken.scopes.includes(configuration.scope)
+        !opToken.scopes.includes(configuration.scope) ||
+        !grantMatches
       ) {
         return vciError(
           c,
@@ -452,7 +463,11 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     let offerId: string | undefined;
     let offer: { claims: Record<string, unknown>; subjectKind: CredentialSubjectKind };
     if (opToken) {
-      offer = { claims: {}, subjectKind: 'admin' };
+      // From the token's grant (the older administrator token has none and is an administrator).
+      offer = {
+        claims: {},
+        subjectKind: opToken.subjectType === 'end_user' ? 'end_user' : 'admin',
+      };
     } else {
       if (!tokenResult.offerId) throw new Error('vci_access_token_missing_offer_id');
       offerId = tokenResult.offerId;
