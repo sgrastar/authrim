@@ -367,9 +367,14 @@ describe('DELETE /api/admin/users/:id (routed) over the deletion runner', () => 
         async commit(row) {
           if (row.action !== 'user.deleted' || !row.id?.startsWith('account-lifecycle-outcome:'))
             return store.commit(row);
-          // A reconciler's outcome already holds the ID: its receipt is recovered (D1), this
-          // row's content is not stored.
-          await store.commit({ ...row, action: 'user.lifecycle_changed' });
+          // A reconciler's outcome already holds the ID (under the intent's own action, by the
+          // system, without the operation): its receipt is recovered (D1), this row's content is
+          // not stored.
+          await store.commit({
+            ...row,
+            admin_user_id: 'system',
+            metadata: { intent_id: row.metadata?.intent_id, reconciled: true },
+          });
           return { stored: 'existing' };
         },
       },

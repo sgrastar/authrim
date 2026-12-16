@@ -50,7 +50,7 @@ export function createMemoryAccountLifecycleAuditStore(
         )
         .sort((a, b) => (a.id! < b.id! ? -1 : 1))
         .slice(0, input.limit)
-        .map((row) => ({ id: row.id!, tenant_id: row.tenant_id ?? '' }));
+        .map((row) => ({ id: row.id!, tenant_id: row.tenant_id ?? '', action: row.action }));
     },
   };
 }

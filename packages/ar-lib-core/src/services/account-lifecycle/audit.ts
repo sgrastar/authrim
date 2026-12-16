@@ -12,7 +12,8 @@
  * 4. Reconciliation: an intent without an outcome is settled from the account's Core. The settler
  *    inserts a `rejected` fence under the marker's ID (ON CONFLICT DO NOTHING) and reads that ID:
  *    the marker means the change committed; the fence means it did not and never will (a late
- *    batch now fails on the marker's primary key).
+ *    batch now fails on the marker's primary key). The outcome keeps the intent's action
+ *    (reconciledOutcomeAction), `user.lifecycle_changed` only when nothing names it.
  *
  * Intent IDs name the account (`account-lifecycle-intent:<userId>:<uuid>`), so the intents of one
  * account are found by prefix and settled against that account's Core: before every audited
@@ -103,7 +104,8 @@ export interface AccountLifecycleAuditStore {
   exists(id: string): Promise<boolean>;
   /**
    * The intents (ID range `[from, to)`, and past `after` when given) created before `before`,
-   * without an outcome, in ID order.
+   * without an outcome, in ID order. `action` is the intent's own (`<action>.requested`) where the
+   * store can read it; a store or row without it leaves it out.
    */
   pendingIntents(input: {
     from: string;
@@ -111,7 +113,15 @@ export interface AccountLifecycleAuditStore {
     to: string;
     before: number;
     limit: number;
-  }): Promise<Array<{ id: string; tenant_id: string }>>;
+  }): Promise<AccountLifecyclePendingIntent[]>;
+}
+
+/** An intent without an outcome, as a store lists it. */
+export interface AccountLifecyclePendingIntent {
+  id: string;
+  tenant_id: string;
+  /** The intent's action (`<action>.requested`); absent when the store cannot read it. */
+  action?: string | null;
 }
 
 /**
@@ -193,6 +203,9 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
       );
       return row?.id === id;
     },
+    // Only the receipts are in this table (action `audit.receipt`); the record itself, with the
+    // intent's action, is in the log store. No action is listed: a settled outcome takes the
+    // action from the account's Core marker instead (settleIntentRecord).
     async pendingIntents(input) {
       return open().admin.query<{ id: string; tenant_id: string }>(
         `SELECT i.id AS id, i.tenant_id AS tenant_id FROM admin_audit_log i
@@ -301,7 +314,11 @@ function markerStatement(input: {
 export async function settleAccountLifecycleIntent(
   core: DatabaseAdapter,
   input: { tenantId: string; userId: string; uuid: string; now?: number }
-): Promise<{ applied: boolean }> {
+): Promise<{
+  applied: boolean;
+  /** The action the applied change's marker names (an audited action), when it is one. */
+  action?: AccountLifecycleAuditAction;
+}> {
   const id = markerId(input.uuid);
   const nowSeconds = Math.floor((input.now ?? Date.now()) / 1000);
   const body = '{}';
@@ -358,7 +375,50 @@ export async function settleAccountLifecycleIntent(
     parseAccountLifecycleIntentId(marker.intentId)?.uuid !== input.uuid
   )
     throw new Error(ACCOUNT_LIFECYCLE_MARKER_INVALID);
-  return { applied: true };
+  // An action this code does not know (a later release's) is not refused: it is left out.
+  return isAccountLifecycleAuditAction(marker.action)
+    ? { applied: true, action: marker.action }
+    : { applied: true };
+}
+
+/** Every audited action, once (the compiler checks the list against the type). */
+const AUDIT_ACTIONS: Readonly<Record<AccountLifecycleAuditAction, true>> = {
+  'user.suspended': true,
+  'user.locked': true,
+  'user.activated': true,
+  'user.lifecycle_changed': true,
+  'user.deleted': true,
+  'user.anonymized': true,
+  'user.deleted.finalized': true,
+  'user.anonymized.finalized': true,
+};
+
+function isAccountLifecycleAuditAction(value: unknown): value is AccountLifecycleAuditAction {
+  return typeof value === 'string' && Object.hasOwn(AUDIT_ACTIONS, value);
+}
+
+/** The outcome action when neither the intent nor its marker names one this code knows. */
+const RECONCILED_FALLBACK_ACTION: AccountLifecycleAuditAction = 'user.lifecycle_changed';
+
+/**
+ * The action a reconciled outcome is recorded under: the intent's own (`<action>` of
+ * `<action>.requested`, as the store lists it), else the one the applied change's Core marker
+ * names (the same action, co-committed with the change), else `user.lifecycle_changed`. Two
+ * sources that disagree name neither.
+ */
+export function reconciledOutcomeAction(input: {
+  intentAction?: string | null;
+  markerAction?: AccountLifecycleAuditAction;
+}): AccountLifecycleAuditAction {
+  const suffix = '.requested';
+  const fromIntent =
+    typeof input.intentAction === 'string' && input.intentAction.endsWith(suffix)
+      ? input.intentAction.slice(0, -suffix.length)
+      : null;
+  const intent = isAccountLifecycleAuditAction(fromIntent) ? fromIntent : null;
+  const marker = input.markerAction ?? null;
+  if (intent && marker) return intent === marker ? intent : RECONCILED_FALLBACK_ACTION;
+  return intent ?? marker ?? RECONCILED_FALLBACK_ACTION;
 }
 
 async function acknowledgeMarker(core: DatabaseAdapter, uuid: string, now: number): Promise<void> {
@@ -387,7 +447,7 @@ function accountIntentRange(userId: string): { from: string; to: string } {
 async function settleIntentRecord(input: {
   store: AccountLifecycleAuditStore;
   core: DatabaseAdapter;
-  intent: { id: string; tenant_id: string };
+  intent: AccountLifecyclePendingIntent;
   now: number;
 }): Promise<boolean> {
   const parsed = parseAccountLifecycleIntentId(input.intent.id);
@@ -409,7 +469,12 @@ async function settleIntentRecord(input: {
       id: outcomeId,
       tenant_id: input.intent.tenant_id,
       admin_user_id: 'system',
-      action: 'user.lifecycle_changed',
+      // The intent's action, so its outcome is the one record the change has under it (a
+      // deletion's finalize stays out of the default view as its own outcome would).
+      action: reconciledOutcomeAction({
+        intentAction: input.intent.action,
+        markerAction: result.action,
+      }),
       resource_type: 'user',
       resource_id: parsed.userId,
       result: result.applied ? 'success' : 'failure',

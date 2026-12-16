@@ -112,6 +112,7 @@ import {
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { isInactiveAccountRouteError } from './account-route-errors';
+import { resolveAdminAccountWriteSources } from './admin-account-write-sources';
 import {
   ADMIN_USER_PII_FIELDS,
   createAdminPiiAccessLog,
@@ -1930,9 +1931,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
   try {
     const userId = c.req.param('id')!;
     const tenantId = getTenantIdFromContext(c);
-    const customClaimSources = await resolveCustomClaimRuntimeSourcesFromEnv(c.env, tenantId, {
-      accountId: userId,
-    });
+    // The admin write route: a suspended or locked account too, never one being deleted.
+    const customClaimSources = await resolveAdminAccountWriteSources(c.env, tenantId, userId);
     if (!customClaimSources.nonPiiDb || !customClaimSources.piiDb) {
       throw new Error('admin_user_custom_claim_sources_required');
     }

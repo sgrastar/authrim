@@ -15,6 +15,7 @@ import {
   hasUnsettledAccountLifecycleIntents,
   parseAccountLifecycleIntentId,
   reconcileAccountLifecycleIntents,
+  reconciledOutcomeAction,
   ACCOUNT_LIFECYCLE_INTENT_IN_FLIGHT_MS,
   sweepAccountLifecycleIntents,
   systemLifecycleAuditActor,
@@ -41,6 +42,7 @@ interface Sqlite {
 }
 
 const CORE_MIGRATIONS = new URL('../../../../../../migrations/core/d1/', import.meta.url);
+const ADMIN_MIGRATIONS = new URL('../../../../../../migrations/admin/d1/', import.meta.url);
 const open: Sqlite[] = [];
 afterEach(() => {
   for (const db of open.splice(0)) db.close();
@@ -927,7 +929,8 @@ describe('account lifecycle audit', () => {
           userId: USER,
         });
       expect((await settle()).settled).toBe(1);
-      expect(outcomes(store).map((row) => row.result)).toEqual(['success']);
+      // Under the intent's own action: a finalize's stays hidden as its own outcome would be.
+      expect(outcomes(store).map((row) => [row.action, row.result])).toEqual([[action, 'success']]);
       expect((await settle()).settled).toBe(0);
     });
   });
@@ -1007,6 +1010,192 @@ describe('account lifecycle audit', () => {
     expect(parseAccountLifecycleIntentId(id)).toEqual({ userId: 'scim:user:42', uuid });
     expect(parseAccountLifecycleIntentId('account-lifecycle-intent:x')).toBeNull();
     expect(() => accountLifecycleIntentId('bad user', uuid)).toThrow();
+  });
+});
+
+describe("a reconciled outcome keeps its intent's action", () => {
+  /**
+   * A request that wrote its intent and then either committed its change with its marker (and
+   * ended before its outcome) or never reached Core: the intent is left without an outcome.
+   */
+  async function leftWithoutOutcome(
+    db: ReturnType<typeof core>,
+    audit: AccountLifecycleAudit,
+    input: { committed: boolean; lifecycle: string; operationId: string }
+  ) {
+    const run = await beginAccountLifecycleAudit({
+      audit,
+      core: db.adapter,
+      tenantId: TENANT,
+      userId: USER,
+      operationId: input.operationId,
+    });
+    if (!input.committed) return run;
+    const snapshot = await readCoreLifecycleSnapshot(db.adapter, {
+      tenantId: TENANT,
+      userId: USER,
+    });
+    if (!snapshot) throw new Error('account_missing');
+    const metadataJson = JSON.stringify({ status: input.lifecycle });
+    await db.adapter.execute(
+      `UPDATE identity_accounts SET lifecycle_state = ?, metadata_json = ?`,
+      [input.lifecycle, metadataJson]
+    );
+    const gate = lifecycleCommitGate(snapshot, {
+      kind: 'write',
+      lifecycleState: input.lifecycle,
+      metadataJson,
+      versionMs: 5,
+    });
+    await db.adapter.execute(run.coCommit(gate).sql, [...run.coCommit(gate).params]);
+    return run;
+  }
+
+  const settle = (db: ReturnType<typeof core>, store: AccountLifecycleAudit['store']) =>
+    reconcileAccountLifecycleIntents({ store, core: db.adapter, tenantId: TENANT, userId: USER });
+
+  /** The memory store, listing its intents without their action (as the Admin database does). */
+  function withoutListedAction(store: ReturnType<typeof createMemoryAccountLifecycleAuditStore>) {
+    const pending = store.pendingIntents.bind(store);
+    return {
+      ...store,
+      commit: store.commit.bind(store),
+      exists: store.exists.bind(store),
+      pendingIntents: async (input: Parameters<typeof store.pendingIntents>[0]) =>
+        (await pending(input)).map(({ id, tenant_id }) => ({ id, tenant_id })),
+    };
+  }
+
+  it.each([
+    ['committed', true, 'success'],
+    ['fenced', false, 'failure'],
+  ] as const)('from the listed intent (%s)', async (_label, committed, result) => {
+    const db = core();
+    const { store, audit } = auditWith();
+    await leftWithoutOutcome(db, audit, {
+      committed,
+      lifecycle: 'suspended',
+      operationId: 'op-r1',
+    });
+    expect((await settle(db, store)).settled).toBe(1);
+    expect(outcomes(store).map((row) => [row.action, row.result])).toEqual([
+      ['user.suspended', result],
+    ]);
+    expect(outcomes(store)[0].metadata).toMatchObject({ reconciled: true });
+  });
+
+  it("from the account's Core marker when the store lists no action (the Admin database)", async () => {
+    const db = core('deleting');
+    const memory = createMemoryAccountLifecycleAuditStore();
+    const store = withoutListedAction(memory);
+    const audit: AccountLifecycleAudit = {
+      store,
+      action: accountDeletionFinalizeAuditAction('delete'),
+      actor: systemLifecycleAuditActor('account-deletion-recovery'),
+    };
+    await leftWithoutOutcome(db, audit, {
+      committed: true,
+      lifecycle: 'deleted',
+      operationId: 'account-delete:0123456789abcdef0123456789abcdef#deleted',
+    });
+    expect((await settle(db, store)).settled).toBe(1);
+    expect(outcomes(memory).map((row) => [row.action, row.result])).toEqual([
+      ['user.deleted.finalized', 'success'],
+    ]);
+  });
+
+  it('falls back to user.lifecycle_changed when nothing names the action', async () => {
+    const db = core();
+    const memory = createMemoryAccountLifecycleAuditStore();
+    const store = withoutListedAction(memory);
+    // Fenced (no marker) and listed without an action: an old store or row.
+    await leftWithoutOutcome(
+      db,
+      { ...auditWith(memory).audit, store },
+      { committed: false, lifecycle: 'suspended', operationId: 'op-r2' }
+    );
+    expect((await settle(db, store)).settled).toBe(1);
+    expect(outcomes(memory).map((row) => [row.action, row.result])).toEqual([
+      ['user.lifecycle_changed', 'failure'],
+    ]);
+  });
+
+  it('reads the action only from a known `<action>.requested`; two sources that differ name none', () => {
+    expect(reconciledOutcomeAction({ intentAction: 'user.locked.requested' })).toBe('user.locked');
+    expect(reconciledOutcomeAction({ markerAction: 'user.activated' })).toBe('user.activated');
+    expect(
+      reconciledOutcomeAction({
+        intentAction: 'user.deleted.finalized.requested',
+        markerAction: 'user.deleted.finalized',
+      })
+    ).toBe('user.deleted.finalized');
+    for (const intentAction of [
+      'user.locked',
+      'user.unknown.requested',
+      'audit.receipt',
+      '.requested',
+      null,
+      undefined,
+    ])
+      expect(reconciledOutcomeAction({ intentAction })).toBe('user.lifecycle_changed');
+    // An unknown listed action leaves the marker's.
+    expect(
+      reconciledOutcomeAction({
+        intentAction: 'user.unknown.requested',
+        markerAction: 'user.locked',
+      })
+    ).toBe('user.locked');
+    expect(
+      reconciledOutcomeAction({
+        intentAction: 'user.locked.requested',
+        markerAction: 'user.deleted',
+      })
+    ).toBe('user.lifecycle_changed');
+  });
+
+  it('the Admin database store lists its intents (receipts) over real SQL, with no action', async () => {
+    const admin = new DatabaseSync(':memory:') as Sqlite;
+    open.push(admin);
+    for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS))
+      admin.exec(renderPortableMigrationSql(sql, 'sqlite'));
+    const values = (params: unknown[] = []) => params.map((v) => (v === undefined ? null : v));
+    const adapter = {
+      query: async (sql: string, params?: unknown[]) => admin.prepare(sql).all(...values(params)),
+      queryOne: async (sql: string, params?: unknown[]) =>
+        admin.prepare(sql).get(...values(params)) ?? null,
+      execute: async () => {
+        throw new Error('unused');
+      },
+      batch: async () => {
+        throw new Error('unused');
+      },
+      transaction: async () => {
+        throw new Error('unused');
+      },
+      isHealthy: async () => ({ healthy: true, latencyMs: 0 }),
+      close: async () => undefined,
+      getType: () => 'sqlite',
+    } as unknown as DatabaseAdapter;
+    const intentId = accountLifecycleIntentId(USER, '0f8fad5b-d9cb-469f-a165-70867728950e');
+    // The receipt adminAuditReceiptStatement writes for the intent's record.
+    admin
+      .prepare(
+        `INSERT INTO admin_audit_log (id, tenant_id, event_kind, action, result, receipt_hmac, created_at)
+         VALUES (?, ?, 'receipt', 'audit.receipt', 'recorded', ?, 1000)`
+      )
+      .run(intentId, TENANT, 'a'.repeat(64));
+    const store = accountLifecycleAuditStore({ DB_ADMIN: adapter });
+    const listed = await store.pendingIntents({
+      from: 'account-lifecycle-intent:',
+      to: 'account-lifecycle-intent;',
+      before: 2000,
+      limit: 20,
+    });
+    expect(listed).toEqual([{ id: intentId, tenant_id: TENANT }]);
+    // So a reconciled outcome's action comes from the marker (above), never `audit.receipt`.
+    expect(reconciledOutcomeAction({ intentAction: listed[0].action })).toBe(
+      'user.lifecycle_changed'
+    );
   });
 });
 
