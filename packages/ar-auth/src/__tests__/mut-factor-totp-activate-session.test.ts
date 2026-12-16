@@ -96,7 +96,8 @@ describe('TOTP sign-up activation: the session it makes', () => {
         proven_at: now,
         totp_credential_id: 'cred-signup',
       }),
-      'default'
+      'default',
+      { kind: 'unchanged', path: 'totp:signup' }
     );
     expect(sessionMetadata()).not.toHaveProperty('runtime_interaction_id');
     expect(m.challengeStore.deleteChallengeRpc).toHaveBeenCalledWith(

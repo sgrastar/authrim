@@ -1,6 +1,7 @@
 import type { RuntimeChallengeStore } from './flow-authentication-context';
 import type { Context, MiddlewareHandler } from 'hono';
 import {
+  admitGrant,
   buildDOInstanceName,
   createAuthContextFromHono,
   getChallengeStoreByChallengeId,
@@ -53,6 +54,21 @@ async function proofFor(c: AuthContext, clientId: string, tenantId: string, toke
   const proof = c.req.header('DPoP');
   if (!proof) return null;
   return validateDPoPProof(proof, c.req.method, c.req.url, token, c.env, clientId, tenantId);
+}
+
+/**
+ * The proof bound of a Direct Auth artifact: `null` without one; `'malformed'` when it is not a
+ * positive safe integer or differs from the bound its code stored.
+ */
+function flowProofBound(
+  metadata: Record<string, unknown>,
+  codeData: StoreCodeRequest
+): number | null | 'malformed' {
+  if (!Object.prototype.hasOwnProperty.call(metadata, 'proof_bound_at_ms')) return null;
+  const bound = metadata.proof_bound_at_ms;
+  if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < 1) return 'malformed';
+  if (codeData.bound?.kind === 'bound' && codeData.bound.ms !== bound) return 'malformed';
+  return bound;
 }
 
 /** Only Runtime routes understand this credential. It is neither an OP session ID nor an RP token. */
@@ -397,13 +413,46 @@ export async function loginRuntimeAuthenticateHandler(c: AuthContext) {
         401
       );
     }
-    const authenticated = await createDirectManagedSession(c, { interactionId });
+    // The original proof bound (§4.7, §4.8): admitted before the session, carried unchanged into
+    // the session (exact mode) and the final code, and admitted again before publication. An
+    // artifact without one (pre-A0, or a Tier-2 method) is handled as before.
+    const proofBound = flowProofBound(metadata ?? {}, codeData);
+    if (proofBound === 'malformed')
+      return failure(c, 'invalid_grant', 'The credential proof has an invalid grant bound.', 403);
+    if (proofBound !== null) {
+      const admitted = await admitGrant(c.env, {
+        tenantId,
+        userId: artifact.userId,
+        boundAtMs: proofBound,
+      });
+      if (admitted.outcome === 'unavailable')
+        return failure(c, 'temporarily_unavailable', 'The account state is unavailable.', 503);
+      if (admitted.outcome === 'deny')
+        return failure(c, 'invalid_grant', 'The credential proof is no longer valid.', 403);
+    }
+    const authenticated = await createDirectManagedSession(c, {
+      interactionId,
+      ...(proofBound !== null ? { proofBoundAtMs: proofBound } : {}),
+    });
     if (authenticated.status !== 200) return authenticated;
     const established = await authenticated.json<{
       session_id: string;
       user_id: string;
       expires_in: number;
+      revocation_bound_at_ms?: number;
     }>();
+    // The final code's bound: the proof's (no max), else the session's own registration.
+    const finalBound =
+      proofBound ??
+      (typeof established.revocation_bound_at_ms === 'number' &&
+      Number.isSafeInteger(established.revocation_bound_at_ms) &&
+      established.revocation_bound_at_ms > 0
+        ? established.revocation_bound_at_ms
+        : null);
+    const withdraw = async () => {
+      const { stub } = getSessionStoreBySessionId(c.env, established.session_id, tenantId);
+      await stub.invalidateSessionRpc(established.session_id).catch(() => undefined);
+    };
     const claimed = await db.execute(
       `UPDATE flow_interactions SET user_id=? WHERE tenant_id=? AND id=? AND state IN ('created','active') AND expires_at>? AND current_step_id=? AND (user_id IS NULL OR user_id=?)`,
       [
@@ -422,12 +471,27 @@ export async function loginRuntimeAuthenticateHandler(c: AuthContext) {
     );
     if (ttl <= 0) return failure(c, 'invalid_grant', 'The Flow authentication has expired.', 403);
     const finalArtifact = crypto.randomUUID();
+    const { bound: _sourceBound, ...sourceCode } = codeData;
     const pending: StoreCodeRequest = {
-      ...codeData,
+      ...sourceCode,
       code: finalArtifact,
       ttlSeconds: ttl,
       ...(proof?.jkt ? { dpopJkt: proof.jkt } : {}),
+      ...(finalBound !== null ? { bound: { kind: 'bound', ms: finalBound } } : {}),
     };
+    if (proofBound !== null) {
+      const rechecked = await admitGrant(c.env, {
+        tenantId,
+        userId: established.user_id,
+        boundAtMs: proofBound,
+      });
+      if (rechecked.outcome !== 'allow') {
+        await withdraw();
+        return rechecked.outcome === 'unavailable'
+          ? failure(c, 'temporarily_unavailable', 'The account state is unavailable.', 503)
+          : failure(c, 'invalid_grant', 'The credential proof is no longer valid.', 403);
+      }
+    }
     if (c.env.AUTH_RUNTIME_PORTS) {
       const codes = c.env.AUTH_RUNTIME_PORTS.authorizationCodes;
       if (!codes) throw new Error('auth_runtime_authorization_code_store_unavailable');

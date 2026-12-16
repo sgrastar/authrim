@@ -359,6 +359,8 @@ describe('the session it creates', () => {
     expect(body).toMatchObject({
       userId: 'user-001',
       tenantId: 'tenant-a',
+      // A0 Tier 2: registered as today, never a derived bound over HTTP.
+      bound: { kind: 'unchanged', path: 'saml:acs' },
       data: {
         amr: ['saml'],
         acr: 'urn:mace:incommon:iap:bronze',

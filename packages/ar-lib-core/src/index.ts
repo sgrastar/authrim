@@ -721,7 +721,13 @@ export { VersionManager } from './durable-objects/VersionManager';
 export { SAMLRequestStore } from './durable-objects/SAMLRequestStore';
 export { SAMLAggregateMetadataStore } from './durable-objects/SAMLAggregateMetadataStore';
 export { SessionStore } from './durable-objects/SessionStore';
-export type { Session, SessionData, SessionResponse } from './durable-objects/SessionStore';
+export type {
+  Session,
+  SessionData,
+  SessionResponse,
+  SessionBoundInput,
+  CreatedSession,
+} from './durable-objects/SessionStore';
 export { SessionRevocationStore } from './durable-objects/SessionRevocationStore';
 export type {
   AccountAuthenticationLifecycle,

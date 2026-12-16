@@ -23,6 +23,14 @@ export interface StoreSessionInput {
   userId: string;
   ttlMs: number;
   data?: Record<string, unknown>;
+  /**
+   * Exact mode (a Tier-1 derived session, as the Cloudflare revocation store's `{ mode: 'exact' }`):
+   * the session's bound is this value unchanged, refused with `session_bound_refused` when the
+   * account's revocation epoch has reached it, and the account's `lastLoginAtMs` is raised to at
+   * least it, in the same atomic write. Created and expiry instants stay the storage instant.
+   * Absent: the bound is `max(now, revokedAfterMs + 1)`, as before.
+   */
+  exactBoundAtMs?: number;
 }
 
 export interface StoreChallengeInput {

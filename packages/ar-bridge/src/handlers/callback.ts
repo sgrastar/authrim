@@ -480,7 +480,8 @@ async function completeExternalAuthentication(
         ...(flowSession.interactionId ? { runtime_interaction_id: flowSession.interactionId } : {}),
         ...flowSession.profiled.snapshot,
       },
-      tenantId
+      tenantId,
+      { kind: 'unchanged', path: 'bridge:callback' }
     );
     const externalSessionIndex = recordExternalProviderSession(c.env, {
       tenantId,

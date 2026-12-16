@@ -986,7 +986,8 @@ describe('TOTP login handlers', () => {
         authTime: Math.floor(Date.now() / 1000),
         totp_credential_id: 'totp-001',
       }),
-      'default'
+      'default',
+      { kind: 'unchanged', path: 'totp:login' }
     );
     expect(response.headers.get('Set-Cookie')).toContain('authrim_session=');
   });

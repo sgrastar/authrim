@@ -964,7 +964,8 @@ export async function totpSignupActivateHandler(c: Context<{ Bindings: Env }>) {
           : {}),
         ...signUpSession.snapshot,
       },
-      tenantId
+      tenantId,
+      { kind: 'unchanged', path: 'totp:signup' }
     );
 
     setCookie(c, 'authrim_session', sessionId, {
@@ -1533,7 +1534,8 @@ export async function totpLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
               : {}),
             ...flowSession.profiled.snapshot,
           },
-          tenantId
+          tenantId,
+          { kind: 'unchanged', path: 'totp:login' }
         )
       );
 

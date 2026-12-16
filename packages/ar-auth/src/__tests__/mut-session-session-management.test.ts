@@ -6,6 +6,7 @@ const m = vi.hoisted(() => ({
   session: {
     getSessionRpc: vi.fn(),
     createSessionRpc: vi.fn(),
+    invalidateSessionRpc: vi.fn(),
     extendSessionRpc: vi.fn(),
   },
   challenge: { storeChallengeRpc: vi.fn(), consumeChallengeRpc: vi.fn() },
@@ -70,6 +71,7 @@ beforeEach(() => {
     userId: 'user-1',
     expiresAt: Date.now() + 60_000,
     createdAt: 1000,
+    revocationBoundAtMs: 1000,
     data: {},
   });
   m.readSettings.mockResolvedValue({});
@@ -160,7 +162,12 @@ describe('verifySessionTokenHandler', () => {
       userId: 'user-1',
       metadata: { sessionId: SID, rpOrigin: 'https://rp.example.com' },
     });
-    m.session.createSessionRpc.mockResolvedValue({ id: 'rp-session', expiresAt: 42 });
+    m.session.createSessionRpc.mockResolvedValue({
+      id: 'rp-session',
+      expiresAt: 42,
+      revocationBoundAtMs: 1000,
+      boundContract: 'v1',
+    });
     const res = await call(
       verifySessionTokenHandler,
       ctx({ body: { token: 't', rp_origin: 'https://rp.example.com/' } })
@@ -174,8 +181,48 @@ describe('verifySessionTokenHandler', () => {
       'user-1',
       900,
       expect.objectContaining({ rpOrigin: 'https://rp.example.com', parentSessionId: SID }),
-      'default'
+      'default',
+      { kind: 'derived', boundAtMs: 1000, source: 'session' }
     );
+  });
+
+  describe('A0: the child carries the source session bound exactly (M26, M27)', () => {
+    beforeEach(() => {
+      m.challenge.consumeChallengeRpc.mockResolvedValue({
+        userId: 'user-1',
+        metadata: { sessionId: SID, rpOrigin: 'https://rp.example.com' },
+      });
+    });
+    const verify = () =>
+      call(
+        verifySessionTokenHandler,
+        ctx({ body: { token: 't', rp_origin: 'https://rp.example.com' } })
+      );
+
+    it('M26: an epoch at or past the source bound (suspend → activate) refuses the child', async () => {
+      m.session.createSessionRpc.mockRejectedValue(new Error('session_bound_refused'));
+      expect(await verify()).toEqual({
+        status: 401,
+        body: {
+          error: 'session_expired',
+          error_description: 'Original session is no longer valid',
+        },
+      });
+      expect(m.session.invalidateSessionRpc).not.toHaveBeenCalled();
+    });
+
+    it('M27: an old SessionStore (no bound contract) is withdrawn and answered 503', async () => {
+      m.session.createSessionRpc.mockImplementation(async (id: string) => ({
+        id,
+        expiresAt: 42,
+        revocationBoundAtMs: Date.now(),
+      }));
+      const res = await verify();
+      expect(res.status).toBe(503);
+      const created = m.session.createSessionRpc.mock.calls[0][0];
+      expect(m.session.invalidateSessionRpc).toHaveBeenCalledWith(created);
+      expect(created).not.toBe(SID);
+    });
   });
 
   it('refuses an RP session that reuses the OP session', async () => {
@@ -183,7 +230,12 @@ describe('verifySessionTokenHandler', () => {
       userId: 'user-1',
       metadata: { sessionId: SID },
     });
-    m.session.createSessionRpc.mockResolvedValue({ id: SID, expiresAt: 42 });
+    m.session.createSessionRpc.mockResolvedValue({
+      id: SID,
+      expiresAt: 42,
+      revocationBoundAtMs: 1000,
+      boundContract: 'v1',
+    });
     expect(
       await call(verifySessionTokenHandler, ctx({ body: { token: 't', rp_origin: 'https://rp' } }))
     ).toEqual({

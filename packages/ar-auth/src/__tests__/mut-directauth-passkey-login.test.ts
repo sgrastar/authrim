@@ -342,6 +342,45 @@ describe('Direct Auth passkey login finish (mutation hardening)', () => {
     );
   });
 
+  describe('A0: the grant bound reserved at the proof (§4.7)', () => {
+    it('stores the reserved bound on the code and the artifact, reserved at the proof instant', async () => {
+      const B = 1_800_000_000_001;
+      mocks.reserveGrantBound.mockResolvedValue({
+        outcome: 'bound',
+        boundAtMs: B,
+        source: 'reserved',
+      });
+      await loginChallenge();
+      const { response } = await loginFinish();
+      expect(response.status).toBe(200);
+      expect(mocks.reserveGrantBound).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'tenant_test',
+        userId: 'user_existing',
+        provenAtMs: expect.any(Number),
+      });
+      expect(mocks.authCodeStore.storeCodeRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ bound: { kind: 'bound', ms: B } })
+      );
+      const stored = mocks.challengeStore.storeChallengeRpc.mock.calls[0]?.[0] as {
+        metadata: Record<string, unknown>;
+      };
+      expect(stored.metadata.proof_bound_at_ms).toBe(B);
+    });
+
+    it.each([
+      ['unavailable', { outcome: 'unavailable' }, 503],
+      ['an account that is not active', { outcome: 'deny', reason: 'account_not_active' }, 400],
+      ['a revoked grant', { outcome: 'deny', reason: 'grant_revoked' }, 400],
+    ])('makes no code or artifact when the reservation is %s', async (_label, outcome, status) => {
+      mocks.reserveGrantBound.mockResolvedValue(outcome);
+      await loginChallenge();
+      const { response } = await loginFinish();
+      expect(response.status).toBe(status);
+      expect(mocks.authCodeStore.storeCodeRpc).not.toHaveBeenCalled();
+      expect(mocks.challengeStore.storeChallengeRpc).not.toHaveBeenCalled();
+    });
+  });
+
   it('makes no interaction binding for an artifact of a challenge without one', async () => {
     await loginChallenge({ attempt_interaction_id: undefined, transaction_id: 'tx_1' });
     await loginFinish();
