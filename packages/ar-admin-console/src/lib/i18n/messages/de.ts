@@ -25,6 +25,7 @@ import { deStorageTopology } from './storage-topology/de';
 import { deTeam } from './team/de';
 import { deAuthz } from './authz/de';
 import { deIpAllowlist } from './ip-allowlist/de';
+import { deCredentialIssuance } from './credential-issuance/de';
 import { deAccountPages } from './account-pages/de';
 import { deMachineAccess } from './machine-access/de';
 import { deTenants } from './tenants/de';
@@ -77,6 +78,7 @@ export const de = {
 	...deTeam,
 	...deAuthz,
 	...deIpAllowlist,
+	...deCredentialIssuance,
 	...deAccountPages,
 	...deMachineAccess,
 	...deTenants,
@@ -146,6 +148,7 @@ export const de = {
 	'nav.set.general': 'Basisdaten',
 	'nav.set.domains': 'Eigene Domains',
 	'nav.set.compliance': 'Compliance',
+	'nav.set.credentialIssuance': 'Nachweisausstellung',
 	'nav.set.team': 'Administratoren',
 	'nav.set.teamGroups': 'Administratorgruppen',
 	'nav.set.teamRoles': 'Administratorrollen',

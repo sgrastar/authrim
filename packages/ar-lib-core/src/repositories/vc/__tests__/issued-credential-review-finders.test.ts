@@ -14,6 +14,7 @@ interface Seed {
   claims?: string | null;
   reevaluateAt?: number | null;
   wallet?: string;
+  createdAt?: number;
 }
 
 describe('IssuedCredentialRepository review finders', () => {
@@ -30,6 +31,7 @@ describe('IssuedCredentialRepository review finders', () => {
     claims = '["given_name","email"]',
     reevaluateAt = null,
     wallet = id,
+    createdAt = 1,
   }: Seed) {
     const endUser = mode === 'end_user_haip';
     db.sqlite
@@ -39,7 +41,7 @@ describe('IssuedCredentialRepository review finders', () => {
            issuance_mode, wallet_client_id, wallet_instance_key_thumbprint, included_claims,
            claims_digest, claims_digest_key_generation, policy_revision, consent_id,
            account_lifecycle_version, reevaluate_at)
-         VALUES (?, ?, ?, ?, 'vct', 'dc+sd-jwt', '{}', ?, 1, 1, 'Cfg', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         VALUES (?, ?, ?, ?, 'vct', 'dc+sd-jwt', '{}', ?, ?, 1, 'Cfg', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         `${id}-internal`,
@@ -47,6 +49,7 @@ describe('IssuedCredentialRepository review finders', () => {
         tenant,
         user,
         status,
+        createdAt,
         mode,
         endUser ? wallet : null,
         endUser ? `thumb-${wallet}` : null,
@@ -63,6 +66,40 @@ describe('IssuedCredentialRepository review finders', () => {
   beforeEach(() => {
     db = createStatusTestDb();
     repo = new IssuedCredentialRepository(db.adapter);
+  });
+
+  describe('wallet criteria and counts', () => {
+    const statuses = ['active', 'suspended', 'pending'] as const;
+    beforeEach(() => {
+      seed({ id: 'a1', user: 'u-a1', wallet: 'w-a', createdAt: 100 });
+      seed({ id: 'a2', user: 'u-a2', wallet: 'w-a', createdAt: 200, status: 'pending' });
+      seed({ id: 'a3', user: 'u-a3', wallet: 'w-a', createdAt: 201 });
+      seed({ id: 'a4', user: 'u-a4', wallet: 'w-a', createdAt: 50, status: 'revoked' });
+      seed({ id: 'b1', user: 'u-b1', wallet: 'w-b', createdAt: 100, status: 'suspended' });
+      seed({ id: 'x1', user: 'u-x1', mode: 'admin_haip', revision: null, claims: null });
+      seed({ id: 'o1', user: 'u-o1', wallet: 'w-a', tenant: 'tenant-2' });
+    });
+
+    it('finds one wallet client created at or before the base time', async () => {
+      const page = await repo.findEndUserCredentialsForReview(TENANT, {
+        statuses,
+        walletClientId: 'w-a',
+        createdAtOrBefore: 200,
+      });
+      expect(page.items.map((i) => i.id)).toEqual(['a1', 'a2']);
+    });
+
+    it('counts live credentials per wallet, sorted and capped', async () => {
+      expect(await repo.countEndUserCredentialsByWallet(TENANT, statuses)).toEqual([
+        { clientId: 'w-a', credentialCount: 3 },
+        { clientId: 'w-b', credentialCount: 1 },
+      ]);
+      expect(await repo.countEndUserCredentialsByWallet(TENANT, statuses, 1)).toEqual([
+        { clientId: 'w-a', credentialCount: 3 },
+      ]);
+      expect(await repo.countEndUserCredentialsOfWallet(TENANT, 'w-a', statuses)).toBe(3);
+      expect(await repo.countEndUserCredentialsOfWallet(TENANT, 'none', statuses)).toBe(0);
+    });
   });
 
   describe('findEndUserCredentialsForReview', () => {

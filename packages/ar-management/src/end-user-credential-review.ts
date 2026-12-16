@@ -127,6 +127,7 @@ export async function revokeEndUserCredential(
     id: string;
     eventType:
       | 'credential.revoked.policy'
+      | 'credential.revoked.wallet'
       | 'credential.revoked.ineligible'
       | 'credential.revoked.claims_changed';
     reasonCode: string;
