@@ -160,7 +160,7 @@ export const awsGuidedEn = {
   'awsGuided.final.writes.settings': 'settings only',
   'awsGuided.final.writes.none': 'none (read only)',
   'awsGuided.final.writes.users':
-    'settings, administrators, tenant details, applications (add, edit, delete, issue a new secret), and users (add, delete)',
+    'settings, administrators, tenant details, applications (add, edit, delete, issue a new secret), and users (add, edit, suspend, lock, activate, delete)',
   'awsGuided.final.enabledUnknown': 'Enabled now: sign in to the console with your passkey.',
   'awsGuided.final.writesIgnored':
     '--writes ({{requested}}) has no effect: this environment is already finalized with {{actual}}.',
@@ -208,9 +208,9 @@ export const awsGuidedEn = {
   'awsGuided.blocked.processFailed':
     'The setup engine could not run. Check Node.js and the source folder.',
   'awsGuided.blocked.usersNewEnvironment':
-    'Adding and deleting users can be enabled only in an environment created by this version of the setup. This environment was set up before that existed: create a new environment to use it.',
+    'Managing users (add, edit, suspend, lock, activate, delete) can be enabled only in an environment created by this version of the setup. This environment was set up before that existed: create a new environment to use it.',
   'awsGuided.blocked.writesDowngrade':
-    'This environment was finished with adding and deleting users, which cannot be narrowed afterwards. Run the same command with --writes users.',
+    'This environment was finished with user management (add, edit, suspend, lock, activate, delete), which cannot be narrowed afterwards. Run the same command with --writes users.',
   'awsGuided.blocked.generic': 'The setup stopped with the code {{code}}.',
   'awsGuided.sourceMissing':
     'The setup engine was not found. Run this from the Authrim repository root, or pass --source.',
@@ -417,9 +417,9 @@ export const awsGuidedEn = {
   'awsWeb.summary.writes': 'What the console can change',
   'awsWeb.writes.title': 'What the console can change',
   'awsWeb.writes.help':
-    'Adding and deleting users also creates a task that runs every 15 minutes (one more Lambda function and an EventBridge Scheduler schedule). This choice cannot be narrowed later.',
+    'Managing users also creates a task that runs every 15 minutes (one more Lambda function and an EventBridge Scheduler schedule). This choice cannot be narrowed later.',
   'awsWeb.writes.option.clients': 'Settings, administrators and applications (default)',
-  'awsWeb.writes.option.users': 'Also add and delete users',
+  'awsWeb.writes.option.users': 'Also manage users (add, edit, suspend, lock, activate, delete)',
   'awsWeb.admin.emailFixed':
     'A setup link was already issued for this address. AWS accepts only this address for the first administrator, so it cannot be changed here.',
   'awsWeb.admin.dnsPending':
@@ -621,7 +621,7 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.final.writes.settings': '設定の変更のみ',
   'awsGuided.final.writes.none': 'なし（閲覧のみ）',
   'awsGuided.final.writes.users':
-    '設定の変更、管理者の管理、テナント情報の編集、アプリケーションの追加・編集・削除とシークレットの再発行、ユーザーの追加と削除',
+    '設定の変更、管理者の管理、テナント情報の編集、アプリケーションの追加・編集・削除とシークレットの再発行、ユーザーの追加・編集・停止・ロック・再開・削除',
   'awsGuided.final.enabledUnknown':
     '使えるようになったこと: パスキーでコンソールにログインできます。',
   'awsGuided.final.writesIgnored':
@@ -670,9 +670,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsGuided.blocked.processFailed':
     'セットアップの処理を実行できませんでした。Node.jsとソースの場所を確かめてください。',
   'awsGuided.blocked.usersNewEnvironment':
-    'ユーザーの追加と削除は、このバージョンのセットアップで作った環境でだけ有効にできます。この環境はそれより前に作られたため、使うには新しい環境を作ってください。',
+    'ユーザーの管理（追加・編集・停止・ロック・再開・削除）は、このバージョンのセットアップで作った環境でだけ有効にできます。この環境はそれより前に作られたため、使うには新しい環境を作ってください。',
   'awsGuided.blocked.writesDowngrade':
-    'この環境はユーザーの追加と削除ができる状態で仕上げ済みのため、あとから範囲を狭められません。--writes users を付けて同じコマンドを実行してください。',
+    'この環境はユーザーの管理（追加・編集・停止・ロック・再開・削除）ができる状態で仕上げ済みのため、あとから範囲を狭められません。--writes users を付けて同じコマンドを実行してください。',
   'awsGuided.blocked.generic': 'セットアップがコード {{code}} で止まりました。',
   'awsGuided.sourceMissing':
     'セットアップの処理が見つかりません。Authrimのリポジトリ直下で実行するか、--source で場所を指定してください。',
@@ -881,9 +881,9 @@ export const awsGuidedJa: Record<AwsGuidedKey, string> = {
   'awsWeb.summary.writes': 'コンソールで変更できること',
   'awsWeb.writes.title': 'コンソールで変更できること',
   'awsWeb.writes.help':
-    'ユーザーの追加と削除を選ぶと、15分ごとに動く処理（Lambda関数1つとEventBridge Schedulerのスケジュール）も作ります。あとから範囲を狭めることはできません。',
+    'ユーザーの管理を選ぶと、15分ごとに動く処理（Lambda関数1つとEventBridge Schedulerのスケジュール）も作ります。あとから範囲を狭めることはできません。',
   'awsWeb.writes.option.clients': '設定・管理者・アプリケーション（標準）',
-  'awsWeb.writes.option.users': 'ユーザーの追加と削除も行う',
+  'awsWeb.writes.option.users': 'ユーザーの管理（追加・編集・停止・ロック・再開・削除）も行う',
   'awsWeb.admin.emailFixed':
     'このアドレスでセットアップ用リンクを発行済みです。最初の管理者としてAWSが受け付けるのはこのアドレスだけなので、ここでは変更できません。',
   'awsWeb.admin.dnsPending':

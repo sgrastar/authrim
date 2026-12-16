@@ -1169,6 +1169,7 @@ import {
   updateDirectoryConnectorFleetInstanceHandler,
   updateDirectoryPendingUserHandler,
 } from './routes/directory-connectors';
+import { awsAdminUserUpdateRestrictions } from './aws-admin-user-update-restrictions';
 import {
   createDirectoryAuthEvidenceExportHandler,
   createDirectoryAuthMigrationCampaignHandler,
@@ -1681,7 +1682,8 @@ app.post(
   adminUserIdentifierReplacementResumeHandler
 );
 app.post('/api/admin/users', adminUserCreateHandler);
-app.put('/api/admin/users/:id', adminUserUpdateHandler);
+// AWS (`m5_users`) only: refusals that need the stored account; nothing on Cloudflare.
+app.put('/api/admin/users/:id', awsAdminUserUpdateRestrictions, adminUserUpdateHandler);
 app.delete('/api/admin/users/:id', adminUserDeleteHandler);
 app.post('/api/admin/users/:id/totp/reset', adminUserTotpResetHandler);
 app.post('/api/admin/users/:id/avatar', adminUserAvatarUploadHandler);

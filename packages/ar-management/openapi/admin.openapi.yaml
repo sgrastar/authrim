@@ -1256,6 +1256,17 @@ paths:
         into an error. `phases` reports the account (`core`) and profile value (`pii`) steps and
         `group_boundary` the group membership evaluation's release (`completed`, `failed` or
         `unknown`).
+
+        On AWS (`m5_users`) only the built-in profile fields, their aliases and the verification
+        flags can be sent. Any other field (a custom claim field, a standard claim that only a
+        schema stores, such as `middle_name`, `locale` or an address part) is refused with 400
+        `invalid_request` (`aws_admin_user_custom_fields_unsupported`), and so is every update of
+        a tenant with an active custom claim schema other than the built-in profile rows each
+        tenant starts with. `user_type` is refused whatever its value (400,
+        `aws_admin_user_type_unsupported`). `email` is accepted only when it equals the stored
+        address (compared case-insensitively after trimming, as the change detection does); a
+        changed or added address is refused with 400 (`aws_admin_user_email_change_unsupported`).
+        Every refusal is decided before any write.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1886,6 +1897,11 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`. The reason code, and
+        `duration_hours`, are stored as on Cloudflare, but nothing on AWS ends a suspension when
+        that time has passed: activate the user to end it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1929,6 +1945,11 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`. The reason code, and
+        `unlock_at`, are stored as on Cloudflare, but nothing on AWS unlocks the user at that time:
+        activate the user to unlock it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1971,6 +1992,9 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -59650,6 +59674,12 @@ components:
             sessions:
               type: integer
               description: '-1 means implicitly revoked through user status checks.'
+        reason_detail_stored:
+          type: boolean
+          enum:
+            - false
+          description: >-
+            Present on AWS (`m5_users`) only, always false: `reason_detail` is not stored there.
       example:
         user_id: user_123
         status: suspended
