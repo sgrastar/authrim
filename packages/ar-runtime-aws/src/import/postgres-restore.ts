@@ -338,9 +338,16 @@ const COLUMNS_ADDED_LATER: ReadonlyArray<{
    * administrator credential; checked separately below).
    */
   migrated?: readonly string[];
+  /** The migration that introduced the column; only core 010 columns date a backup against it */
+  generation: 'webauthn-023' | 'core-010';
 }> = [
   // Migration 023: Related Origin Requests opt-in.
-  { table: 'oauth_clients', column: 'webauthn_related_origins', legacy: null },
+  {
+    table: 'oauth_clients',
+    column: 'webauthn_related_origins',
+    legacy: null,
+    generation: 'webauthn-023',
+  },
   // Core migration 010: how an issued credential was issued (legacy rows say nothing).
   ...[
     'credential_configuration_id',
@@ -355,9 +362,20 @@ const COLUMNS_ADDED_LATER: ReadonlyArray<{
     'account_lifecycle_version',
     'reevaluate_at',
     'issuance_mode',
-  ].map((column) => ({ table: 'issued_credentials', column, legacy: null })),
+  ].map((column) => ({
+    table: 'issued_credentials',
+    column,
+    legacy: null,
+    generation: 'core-010' as const,
+  })),
   // Core migration 010: a list from an older backup may hold HAIP credentials; keep x5c.
-  { table: 'status_lists', column: 'haip_signing_required', legacy: '1', migrated: ['0'] },
+  {
+    table: 'status_lists',
+    column: 'haip_signing_required',
+    legacy: '1',
+    migrated: ['0'],
+    generation: 'core-010',
+  },
 ];
 
 const ADMIN_CREDENTIAL_TYPE = 'https://authrim.com/credentials/admin/v1';
@@ -375,11 +393,13 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
   // A backup from before a migration added columns gets their legacy values. The columns of one
   // table are one group: all present (current schema) or all absent (old schema), never some.
   let schema: 'legacy' | 'current' | undefined;
+  let core010: 'legacy' | 'current' | undefined;
   const added = COLUMNS_ADDED_LATER.filter((entry) => entry.table === spec.table);
   if (added.length && row && typeof row === 'object' && !Array.isArray(row)) {
     const present = added.filter((entry) => entry.column in row).length;
     if (present !== 0 && present !== added.length) invalid();
     schema = present === 0 ? 'legacy' : 'current';
+    if (added.some((entry) => entry.generation === 'core-010')) core010 = schema;
     if (present === 0)
       row = {
         ...row,
@@ -456,7 +476,7 @@ function sourceRow(rowJson: string, spec: PostgresRestoreTableContract, tenantId
     if (!value || value[1] === null) invalid();
     return value[1];
   });
-  return { values, normalized, key: JSON.stringify(key), schema };
+  return { values, normalized, key: JSON.stringify(key), schema, core010 };
 }
 
 function returnedRow(
@@ -654,6 +674,8 @@ export async function restoreVerifiedPostgresFamily(
       };
       // Old or current schema is decided once per dataset: a mix is not a legacy backup.
       let datasetSchema: 'legacy' | 'current' | undefined;
+      // The same for the columns core migration 010 introduced (the others predate it).
+      let datasetCore010: 'legacy' | 'current' | undefined;
       const insertRow = async (rowJson: string, supplement: boolean, alreadyHashed = false) => {
         if (supplement) {
           const row = JSON.parse(rowJson) as PortableSqliteRow;
@@ -666,6 +688,7 @@ export async function restoreVerifiedPostgresFamily(
         if (!supplement && decoded.schema) {
           if (datasetSchema && datasetSchema !== decoded.schema) invalid();
           datasetSchema = decoded.schema;
+          datasetCore010 = decoded.core010;
         }
         if (expected.has(decoded.key)) invalid();
         const inserted = await client.query<Record<string, unknown>>(insertSql, decoded.values);
@@ -694,7 +717,15 @@ export async function restoreVerifiedPostgresFamily(
       if (source && (await source.readNextRow(cursor)) !== null) invalid();
       // The datasets an older backup lacks were excused on the strength of it predating migration
       // 010; rows that carry the 010 columns contradict that.
-      if (datasetSchema === 'current' && backup.legacyCompletedDatasetIds?.length) invalid();
+      if (datasetCore010 === 'current' && backup.legacyCompletedDatasetIds?.length) invalid();
+      // The reverse: the settings dataset of migration 010 is really in the backup (selected and
+      // not completed), so rows in the old shape contradict it.
+      if (
+        datasetCore010 === 'legacy' &&
+        inManifest.has('core.credential_issuance_settings') &&
+        !backup.legacyCompletedDatasetIds?.includes('core.credential_issuance_settings')
+      )
+        invalid();
       if (spec.datasetId === 'core.relationships') {
         // In the shape migration 020 leaves (see currentRelationshipRows).
         const rows = currentRelationshipRows(hierarchyRows);

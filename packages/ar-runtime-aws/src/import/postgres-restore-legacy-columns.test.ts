@@ -100,10 +100,12 @@ function backupOf(
   legacyCompletedDatasetIds: string[] = []
 ): VerifiedTenantBackupV2 {
   const ids = [
-    ...POSTGRES_RESTORE_TABLE_CONTRACTS.filter((entry) => entry.family === 'core').map(
-      (entry) => entry.datasetId
-    ),
-    ...Object.keys(extension),
+    ...new Set([
+      ...POSTGRES_RESTORE_TABLE_CONTRACTS.filter((entry) => entry.family === 'core').map(
+        (entry) => entry.datasetId
+      ),
+      ...Object.keys(extension),
+    ]),
   ];
   return {
     legacyCompletedDatasetIds,
@@ -322,6 +324,31 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
       expect(haip(fake)).toEqual({ l1: '0' });
     });
 
+    it('restores an OAuth client that has the older webauthn_related_origins column', async () => {
+      // The column predates migration 010, so it says nothing about the generation of the backup.
+      const fake = new FakePg();
+      const client = portable('core.oauth_clients', {
+        client_id: 'client-1',
+        tenant_id: TENANT,
+        client_name: 'c',
+        redirect_uris: '[]',
+        grant_types: '[]',
+        response_types: '[]',
+        scope: 'openid',
+      });
+      expect(JSON.parse(client)).toHaveProperty('webauthn_related_origins');
+      await restore(
+        fake,
+        {
+          'core.oauth_clients': [client],
+          'core.status_lists': [list('l1')],
+          'core.issued_credentials': [credential('c1', 'l1', 'https://example.test/a')],
+        },
+        completed
+      );
+      expect(haip(fake)).toEqual({ l1: '0' });
+    });
+
     it('rejects rows that carry the 010 columns, as the schema contradicts the completion', async () => {
       const fake = new FakePg();
       await expect(
@@ -329,6 +356,27 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
       ).rejects.toThrow();
       // The same rows restore when nothing was completed.
       await restore(new FakePg(), { 'core.status_lists': [list('l1', [], '1')] });
+    });
+  });
+
+  describe('a backup that really holds the settings dataset', () => {
+    const SETTINGS = 'core.credential_issuance_settings';
+    it('rejects old-shape credential and status list rows', async () => {
+      await expect(
+        restore(new FakePg(), { [SETTINGS]: [], 'core.status_lists': [list('l1')] })
+      ).rejects.toThrow(INVALID);
+      await expect(
+        restore(new FakePg(), {
+          [SETTINGS]: [],
+          'core.status_lists': [list('l1', [])],
+          'core.issued_credentials': [credential('c1', 'l1', 'https://example.test/a')],
+        })
+      ).rejects.toThrow(INVALID);
+    });
+
+    it('accepts current rows, and is not affected when settings are not selected', async () => {
+      await restore(new FakePg(), { [SETTINGS]: [], 'core.status_lists': [list('l1', [])] });
+      await restore(new FakePg(), { 'core.status_lists': [list('l1')] });
     });
   });
 

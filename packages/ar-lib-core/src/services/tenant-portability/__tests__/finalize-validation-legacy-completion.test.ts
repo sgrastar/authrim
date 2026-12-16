@@ -34,7 +34,11 @@ vi.mock('../container-input-store', async (importOriginal) => ({
 const bundleId = 'a'.repeat(32);
 const datasetId = 'core.status_lists';
 
-async function run(inspectionState: string | null, legacyCompleted: string[]) {
+async function run(
+  inspectionState: string | null,
+  legacyCompleted: string[],
+  manifestDatasets: string[] = [datasetId]
+) {
   state.stats = JSON.stringify({
     formatVersion: 2,
     datasets: [],
@@ -72,7 +76,11 @@ async function run(inspectionState: string | null, legacyCompleted: string[]) {
           ordinal: 0,
           payload_json: JSON.stringify({
             kind: 'backup-input',
-            manifest: { bundleId, boundaryUnixMs: 1, datasets: [{ id: datasetId }] },
+            manifest: {
+              bundleId,
+              boundaryUnixMs: 1,
+              datasets: manifestDatasets.map((id) => ({ id })),
+            },
             identity: { key: 'k', version: 'v', etag: 'e', size: 5 },
           }),
         },
@@ -82,12 +90,12 @@ async function run(inspectionState: string | null, legacyCompleted: string[]) {
   const database = {
     async query() {
       return [
-        {
+        ...manifestDatasets.map((id) => ({
           bundle_id: bundleId,
-          dataset_id: datasetId,
+          dataset_id: id,
           manifest_sha256: manifestSha,
-          state: inspectionState,
-        },
+          state: id === datasetId ? inspectionState : null,
+        })),
       ];
     },
     async queryOne(sql: string) {
@@ -119,5 +127,25 @@ describe('a bundle completed for an older backup must not hold current-schema ro
 
   it('accepts current rows in a bundle that was not completed', async () => {
     await expect(run('current', [])).resolves.toBe(true);
+  });
+});
+
+describe('a bundle holding the settings dataset must not hold old-schema rows', () => {
+  const SETTINGS = 'core.credential_issuance_settings';
+
+  it('rejects old-shape status lists when the settings dataset really is in the bundle', async () => {
+    await expect(run('legacy', [], [datasetId, SETTINGS])).resolves.toBe(false);
+  });
+
+  it('accepts current rows next to the settings dataset', async () => {
+    await expect(run('current', [], [datasetId, SETTINGS])).resolves.toBe(true);
+  });
+
+  it('is not affected when the selection leaves the settings dataset out', async () => {
+    await expect(run('legacy', [], [datasetId])).resolves.toBe(true);
+  });
+
+  it('is not affected when the settings dataset was only completed', async () => {
+    await expect(run('legacy', [SETTINGS], [datasetId, SETTINGS])).resolves.toBe(true);
   });
 });

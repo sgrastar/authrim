@@ -83,6 +83,8 @@ export async function finalizeTenantBackupInputValidation(
   const inputEntries: InputEntry[] = [];
   // Bundles whose manifest was completed because they predate core migration 010.
   const completedBundles = new Set<string>();
+  // Bundles that really hold the settings dataset of migration 010 (selected, not completed).
+  const settingsBundles = new Set<string>();
   const bundleIds = new Set<string>();
   for (let offset = 0; offset < head.item_count; ) {
     const page = await input.inventory.readPage(offset);
@@ -116,8 +118,13 @@ export async function finalizeTenantBackupInputValidation(
         )
       )
         fail();
-      if (legacyCompletedDatasetIds(decoded.dataset_stats_json).length)
-        completedBundles.add(value.manifest.bundleId);
+      const completedIds = legacyCompletedDatasetIds(decoded.dataset_stats_json);
+      if (completedIds.length) completedBundles.add(value.manifest.bundleId);
+      if (
+        value.manifest.datasets.some((d) => d.id === 'core.credential_issuance_settings') &&
+        !completedIds.includes('core.credential_issuance_settings')
+      )
+        settingsBundles.add(value.manifest.bundleId);
       inputEntries.push({
         ordinal: item.ordinal,
         bundleId: value.manifest.bundleId,
@@ -176,7 +183,12 @@ export async function finalizeTenantBackupInputValidation(
       row.manifest_sha256 !== exp.manifestHash ||
       // The manifest was completed on the strength of the backup predating migration 010; rows
       // that carry the 010 columns contradict that, so the missing datasets are not excused.
-      (row.state === 'current' && completedBundles.has(row.bundle_id))
+      (row.state === 'current' && completedBundles.has(row.bundle_id)) ||
+      // The reverse: the settings dataset of migration 010 really is in the bundle, so rows in
+      // the old shape contradict it (the status list HAIP mark would be recomputed as legacy).
+      (row.state === 'legacy' &&
+        settingsBundles.has(row.bundle_id) &&
+        (row.dataset_id === 'core.issued_credentials' || row.dataset_id === 'core.status_lists'))
     )
       fail();
     seenDatasets.add(row.dataset_id);

@@ -264,12 +264,13 @@ it('checks the size of an older row as restore will write it, in the combined ba
     manifest: { ...manifest, datasets: [credentials] },
   });
   mocks.referencesPerRow = 0;
-  const run1 = (pad: number) => {
-    const line = JSON.stringify({
+  const run1 = (pad: number, spaces = 0) => {
+    const compact = JSON.stringify({
       id: ['text', 'c'],
       tenant_id: ['text', 'tenant'],
       pad: ['text', 'x'.repeat(pad)],
     });
+    const line = spaces ? `{${' '.repeat(spaces)}${compact.slice(1)}` : compact;
     const bytes = new TextEncoder().encode(line + '\n');
     const policy = { dataset: credentials, schema: { table: 'issued_credentials' } } as never;
     return runTenantBackupSqliteInputValidationSequenceStep(context, {
@@ -305,4 +306,6 @@ it('checks the size of an older row as restore will write it, in the combined ba
   // 10 bytes under the limit as stored; the 12 columns of migration 010 push it over.
   await expect(run1(256 * 1024 - 1 - base - 10)).rejects.toThrow('backup_sqlite_row_too_large');
   await expect(run1(10)).resolves.toBeDefined();
+  // Oversized as stored, small once re-serialized: the stored size is limited as well.
+  await expect(run1(10, 300 * 1024)).rejects.toThrow('backup_sqlite_row_too_large');
 });

@@ -1,3 +1,4 @@
+import { upgradeLegacySqliteRowJson } from '../legacy-sqlite-compat';
 import { describe, expect, it, vi } from 'vitest';
 import type { TenantBackupStepContext } from '../operation-executor';
 import type { SqliteDatasetInspectionPolicy } from '../sqlite-dataset-inspector';
@@ -132,5 +133,24 @@ describe('schema era across the real input validation step', () => {
     );
     // A row of the same dataset that stays small passes.
     await expect(step(cursor, [shell], 0, target)).resolves.toBeDefined();
+  });
+
+  it('still refuses an oversized stored row that shrinks once it is re-serialized', async () => {
+    const credentials = { ...dataset, id: 'core.issued_credentials' };
+    const credentialPolicy = {
+      ...policy,
+      dataset: credentials,
+      schema: { ...policy.schema, table: 'issued_credentials' },
+    } as SqliteDatasetInspectionPolicy;
+    const target = {
+      policy: credentialPolicy,
+      manifest: { ...manifest, datasets: [credentials] } as TenantBundleManifest,
+    };
+    const cursor = { ...base, datasetId: credentials.id };
+    const compact = JSON.stringify({ id: ['text', 'c'], tenant_id: ['text', 'a'] });
+    const padded = `{${' '.repeat(300 * 1024)}${compact.slice(1)}`;
+    expect(upgradeLegacySqliteRowJson(credentials.id, padded).length).toBeLessThan(256 * 1024);
+    await expect(step(cursor, [padded], 0, target)).rejects.toThrow('backup_sqlite_row_too_large');
+    await expect(step(cursor, [compact], 0, target)).resolves.toBeDefined();
   });
 });

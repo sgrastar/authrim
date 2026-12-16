@@ -133,10 +133,11 @@ export async function runSqliteInputValidationStep(
         throw new Error('backup_sqlite_row_too_large');
       if (prepared.length && preparedBytes + size > VALIDATION_BATCH_BYTES) break;
       // An older row grows by its filled-in columns before restore writes it; check that form too.
-      if (input.policy.dataset.store === 'database')
-        assertTenantBackupSqliteRowFits(
-          upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson)
-        );
+      if (input.policy.dataset.store === 'database') {
+        assertTenantBackupSqliteRowFits(row.rowJson);
+        const upgraded = upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson);
+        if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+      }
       prepared.push(row);
       preparedBytes += size;
       next = row.nextCursor;
@@ -166,10 +167,11 @@ export async function runSqliteInputValidationStep(
     if (rowBytes > TENANT_BACKUP_CONTAINER_MAX_ROW_BYTES)
       throw new Error('backup_sqlite_row_too_large');
     // SQL rows must also fit the restore target, or restore would fail on them much later.
-    if (input.policy.dataset.store === 'database')
-      assertTenantBackupSqliteRowFits(
-        upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson)
-      );
+    if (input.policy.dataset.store === 'database') {
+      assertTenantBackupSqliteRowFits(row.rowJson);
+      const upgraded = upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson);
+      if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+    }
     if (count > 0 && bytes + rowBytes > VALIDATION_BATCH_BYTES) break;
     // A dataset is wholly old or wholly current schema: a mix or a partial column set is refused.
     const rowEra = legacySchemaEra(input.policy.dataset.id, row.rowJson);

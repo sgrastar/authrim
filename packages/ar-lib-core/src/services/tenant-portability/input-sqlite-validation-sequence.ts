@@ -293,8 +293,12 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
       for (;;) {
         const row = readNextTenantBackupContainerRow(bytes, cursor);
         if (!row) break;
-        if (candidatePolicy.dataset.store === 'database')
-          assertTenantBackupSqliteRowFits(upgradeLegacySqliteRowJson(candidate.id, row.rowJson));
+        if (candidatePolicy.dataset.store === 'database') {
+          // Both forms must fit: re-serializing for the upgrade can shrink an oversized row.
+          assertTenantBackupSqliteRowFits(row.rowJson);
+          const upgraded = upgradeLegacySqliteRowJson(candidate.id, row.rowJson);
+          if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+        }
         rows.push(row.rowJson);
         if (batchRows + rows.length > VALIDATION_BATCH_ROWS) break;
         cursor = row.nextCursor;
