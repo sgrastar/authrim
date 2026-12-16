@@ -34,6 +34,7 @@ import {
   ensureSupplementalKeyFiles,
   isValidTombstoneHmacKeyring,
   isValidInvestigationSubjectHmacKeyring,
+  isValidVcClaimsDigestHmacKeyring,
   isValidHumanVerificationPowHmacKeyring,
   generateHumanVerificationPowHmacKeyring,
 } from '../core/keys.js';
@@ -272,6 +273,11 @@ describe('saveKeysToDirectory with external keys', () => {
     expect(
       isValidHumanVerificationPowHmacKeyring(
         readFileSync(join(keysDir, 'human_verification_pow_hmac_keyring.json'), 'utf-8')
+      )
+    ).toBe(true);
+    expect(
+      isValidVcClaimsDigestHmacKeyring(
+        readFileSync(join(keysDir, 'vc_claims_digest_hmac_keyring.json'), 'utf-8')
       )
     ).toBe(true);
     expect(existsSync(join(keysDir, 'logging_cursor_hmac_secret.txt'))).toBe(true);
@@ -708,7 +714,7 @@ describe('ensureSupplementalKeyFiles', () => {
 
     const result = await ensureSupplementalKeyFiles(keysDir);
 
-    expect(result.createdFiles).toHaveLength(28);
+    expect(result.createdFiles).toHaveLength(29);
     expect(existsSync(join(keysDir, 'object_encryption_root_key.txt'))).toBe(true);
     expect(existsSync(join(keysDir, 'pii_encryption_key.txt'))).toBe(true);
     expect(existsSync(join(keysDir, 'vc_transaction_code_hmac_secret.txt'))).toBe(true);
@@ -728,6 +734,10 @@ describe('ensureSupplementalKeyFiles', () => {
     // The lite Login UI's proof of work gets a keyring of the same shape (32-byte keys).
     expect(
       JSON.parse(readFileSync(join(keysDir, 'human_verification_pow_hmac_keyring.json'), 'utf-8'))
+    ).toEqual({ current: 1, keys: { '1': expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) } });
+    // The end-user identity credential's claims digest gets a keyring of the same shape.
+    expect(
+      JSON.parse(readFileSync(join(keysDir, 'vc_claims_digest_hmac_keyring.json'), 'utf-8'))
     ).toEqual({ current: 1, keys: { '1': expect.stringMatching(/^[A-Za-z0-9_-]{43}$/u) } });
     expect(existsSync(join(keysDir, 'flow_runtime_hmac_secret.txt'))).toBe(true);
     expect(existsSync(join(keysDir, 'plugin_encryption_key.txt'))).toBe(true);

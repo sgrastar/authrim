@@ -62,6 +62,8 @@ export interface Env extends SamlDrWriterEnv {
   VC_TRANSACTION_CODE_HMAC_SECRET?: string;
   VC_EVIDENCE_HMAC_SECRET?: string;
   VC_PROFILE_CONTRACT_HMAC_SECRET?: string;
+  /** Secret: the end-user identity credential's claims digest keys (JSON keyring). */
+  VC_CLAIMS_DIGEST_HMAC_KEYRING?: string;
   /**
    * The Authrim issuing CA (HAIP `x5c`). All three must be set for certificates to be issued:
    * the PKCS#8 PEM of its private key (a Worker secret), its certificate (base64 DER) and the

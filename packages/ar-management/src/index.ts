@@ -380,6 +380,12 @@ import {
   adminWalletAllowlistGetHandler,
   adminWalletAllowlistPutHandler,
 } from './wallet-allowlist-admin';
+import {
+  adminEndUserIssuanceGetHandler,
+  adminEndUserIssuancePutHandler,
+  adminPreAuthorizedIssuanceGetHandler,
+  adminPreAuthorizedIssuancePutHandler,
+} from './credential-issuance-admin';
 import { revokeHandler, batchRevokeHandler } from './revoke';
 import {
   adminUserAssuranceEvidenceCreateHandler,
@@ -4063,6 +4069,10 @@ app.delete('/api/admin/consent-statements/:sid/versions/:vid', adminConsentVersi
 // Client/SP trust and sign-in confirmation
 app.get('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistGetHandler);
 app.put('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistPutHandler);
+app.get('/api/admin/credential-issuance/end-user', adminEndUserIssuanceGetHandler);
+app.put('/api/admin/credential-issuance/end-user', adminEndUserIssuancePutHandler);
+app.get('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuanceGetHandler);
+app.put('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuancePutHandler);
 app.get('/api/admin/client-trust-policies', adminClientTrustPoliciesListHandler);
 app.put('/api/admin/client-trust-policies', adminClientTrustPolicyUpsertHandler);
 app.get('/api/admin/sign-in-confirmation-policies', adminSignInConfirmationPoliciesListHandler);

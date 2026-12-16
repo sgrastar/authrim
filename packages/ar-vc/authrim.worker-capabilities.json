@@ -3,12 +3,7 @@
   "packageName": "@authrim/ar-vc",
   "worker": "ar-vc",
   "lookupBlindIndex": true,
-  "requiredDataRoles": [
-    "tenant_core/default",
-    "tenant_core/users",
-    "tenant_pii",
-    "lookup"
-  ],
+  "requiredDataRoles": ["tenant_core/default", "tenant_core/users", "tenant_pii", "lookup"],
   "bindings": [
     {
       "name": "LOOKUP_DB",
@@ -146,6 +141,11 @@
       "name": "VC_EVIDENCE_HMAC_SECRET",
       "capability": "vc_evidence.verify",
       "required": true
+    },
+    {
+      "name": "VC_CLAIMS_DIGEST_HMAC_KEYRING",
+      "capability": "vc_claims_digest.hmac",
+      "required": false
     },
     {
       "name": "VC_PROFILE_CONTRACT_HMAC_SECRET",

@@ -377,6 +377,26 @@ describe('SECRET_UPLOAD_PLAN', () => {
     );
   });
 
+  it('gives the claims digest keyring to ar-vc and ar-management only', () => {
+    for (const worker of ['ar-vc', 'ar-management'] as const) {
+      expect(getSecretNamesForWorker(worker)).toContain('VC_CLAIMS_DIGEST_HMAC_KEYRING');
+    }
+    for (const worker of [
+      'ar-auth',
+      'ar-token',
+      'ar-userinfo',
+      'ar-discovery',
+      'ar-control',
+      'ar-saml',
+      'ar-bridge',
+    ] as const) {
+      expect(getSecretNamesForWorker(worker)).not.toContain('VC_CLAIMS_DIGEST_HMAC_KEYRING');
+    }
+    expect(SECRET_KEY_FILES.VC_CLAIMS_DIGEST_HMAC_KEYRING).toBe(
+      'vc_claims_digest_hmac_keyring.json'
+    );
+  });
+
   it('keeps runtime registry private signing material exclusive to Control', () => {
     expect(getSecretNamesForWorker('ar-management')).not.toContain(
       'TENANT_RUNTIME_REGISTRY_SIGNING_PRIVATE_JWK'
