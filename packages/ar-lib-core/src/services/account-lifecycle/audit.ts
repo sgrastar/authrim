@@ -28,6 +28,12 @@ import { AdminAuditLogRepository } from '../../repositories/admin/admin-audit-lo
 import type { AdminAuditLogCreateInput } from '../../types/admin-user';
 import type { CoreLifecycleCommitGate } from './core-store';
 import { LOG_ICEBERG_WRITER_TRANSACTION_TIMEOUT_MS } from '../log-iceberg-lease';
+import {
+  ACCOUNT_LIFECYCLE_INTENT_PREFIX,
+  type AccountDeletionFinalizeAuditAction,
+} from './audit-visibility';
+
+export { ACCOUNT_LIFECYCLE_INTENT_PREFIX };
 
 export const ACCOUNT_LIFECYCLE_AUDIT_UNAVAILABLE = 'account_lifecycle_audit_unavailable';
 export const ACCOUNT_LIFECYCLE_MARKER_INVALID = 'account_lifecycle_marker_invalid';
@@ -38,12 +44,16 @@ export type AccountLifecycleAuditAction =
   | 'user.locked'
   | 'user.activated'
   | 'user.lifecycle_changed'
-  /** An account deletion (acceptance and finalize; the runner's attempts). */
+  /**
+   * An account deletion's acceptance (the runner's attempts). Its finalize was recorded under this
+   * action too before `user.deleted.finalized`; such records settle as any other.
+   */
   | 'user.deleted'
-  /** An account anonymization (the same runner, kind `anonymize`). */
-  | 'user.anonymized';
+  /** An account anonymization's acceptance (the same runner, kind `anonymize`). */
+  | 'user.anonymized'
+  /** A deletion's finalize (`user.deleted.finalized`, `user.anonymized.finalized`). */
+  | AccountDeletionFinalizeAuditAction;
 
-export const ACCOUNT_LIFECYCLE_INTENT_PREFIX = 'account-lifecycle-intent:';
 export const ACCOUNT_LIFECYCLE_OUTCOME_PREFIX = 'account-lifecycle-outcome:';
 const MARKER_PREFIX = '__authrim_internal_account_lifecycle_write_v1__:';
 export const ACCOUNT_LIFECYCLE_MARKER_METHOD = 'INTERNAL_ACCOUNT_LIFECYCLE_WRITE';
@@ -77,9 +87,18 @@ export const ACCOUNT_LIFECYCLE_INTENT_FENCED = 'account_lifecycle_intent_fenced'
  * Where the records go: the Admin database (production: AdminAuditLogRepository). Tests supply
  * their own.
  */
+/**
+ * How a committed record came to be stored under its ID: `written` (this row's content) or
+ * `existing` (a record already there under that ID was kept, its content not known to be this
+ * row's). A store that answers nothing makes no claim either way.
+ */
+export interface AccountLifecycleAuditCommitResult {
+  stored: 'written' | 'existing';
+}
+
 export interface AccountLifecycleAuditStore {
   /** Commits one record with its receipt, or throws. */
-  commit(row: AdminAuditLogCreateInput): Promise<void>;
+  commit(row: AdminAuditLogCreateInput): Promise<void | AccountLifecycleAuditCommitResult>;
   /** Whether a record (its receipt) exists under this ID. */
   exists(id: string): Promise<boolean>;
   /**
@@ -163,7 +182,8 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
   };
   return {
     async commit(row) {
-      await open().repository.commitAuditLogWithReceipt(row);
+      const { stored } = await open().repository.commitAuditLogWithReceiptReporting(row);
+      return { stored };
     },
     async exists(id) {
       const row = await open().admin.queryOne<{ id: string }>(
@@ -411,6 +431,31 @@ async function settleIntentRecord(input: {
   }
   if (result.applied) await acknowledgeMarker(input.core, parsed.uuid, input.now).catch(() => {});
   return true;
+}
+
+/**
+ * Whether the account may have an intent without an outcome (any age), as the store reads it now:
+ * every intent of the account settled means each of its changes has its outcome record. A full
+ * page is answered as true without telling the accounts apart (a reader that must be sure of
+ * "settled" treats doubt as unsettled). Throws when the store cannot answer.
+ */
+export async function hasUnsettledAccountLifecycleIntents(input: {
+  store: AccountLifecycleAuditStore;
+  tenantId: string;
+  userId: string;
+}): Promise<boolean> {
+  const limit = 20;
+  const pending = await input.store.pendingIntents({
+    ...accountIntentRange(input.userId),
+    before: Number.MAX_SAFE_INTEGER,
+    limit,
+  });
+  if (pending.length >= limit) return true;
+  return pending.some(
+    (intent) =>
+      intent.tenant_id === input.tenantId &&
+      parseAccountLifecycleIntentId(intent.id)?.userId === input.userId
+  );
 }
 
 /**

@@ -7,3 +7,8 @@ export * from './audit';
 export * from './audit-memory';
 export * from './deletion-plan';
 export * from './deletion-steps';
+export {
+  ACCOUNT_DELETION_FINALIZE_AUDIT_ACTIONS,
+  adminAuditDefaultViewConditions,
+  type AccountDeletionFinalizeAuditAction,
+} from './audit-visibility';
