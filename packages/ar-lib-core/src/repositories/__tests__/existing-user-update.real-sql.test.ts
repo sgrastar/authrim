@@ -4,11 +4,12 @@
  * through the real D1Adapter: the lease, the units' compare-and-set, the phase states and what
  * reconciliation records for them.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   d1Binding,
   hooked,
   pause,
+  prepareTwoConnectionStores,
   twoConnectionStores,
   unit,
   type Connection,
@@ -52,6 +53,11 @@ let stores: TwoConnectionStores;
 let seedCore: Connection;
 let seedPii: Connection;
 let store: MemoryAccountLifecycleAuditStore;
+
+// Every Core and PII migration runs here, once for the file: about a second on an idle machine,
+// but more than the default 10 s hook timeout on a loaded CI runner, hence the explicit timeout.
+// Each test then starts from a copy of the migrated files.
+beforeAll(() => prepareTwoConnectionStores(TENANT), 120_000);
 
 beforeEach(async () => {
   stores = twoConnectionStores(TENANT);
