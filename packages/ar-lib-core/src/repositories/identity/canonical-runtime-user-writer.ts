@@ -25,6 +25,13 @@ import {
   type StoredProfileAttributeRef,
 } from './canonical-identity';
 import type { AccountDirectoryPublication } from '../../services/lookup-directory/publication';
+import type { AccountLifecycleAudit } from '../../services/account-lifecycle/audit';
+import {
+  PROFILE_FIELD_TO_CATALOG_ID as PROFILE_CATALOG_IDS,
+  updateExistingUserProfile,
+  type ExistingUserProfileChanges,
+  type ExistingUserUpdateResult,
+} from './existing-user-update';
 import {
   encodeCanonicalSensitiveValueRef,
   type CanonicalSensitiveUserField,
@@ -65,21 +72,8 @@ export interface CanonicalRuntimeUserWriteResult {
   created: boolean;
 }
 
-const PROFILE_FIELD_TO_CATALOG_ID: Partial<Record<CanonicalSensitiveUserField, string>> = {
-  name: 'field.canonical.name',
-  given_name: 'field.canonical.given_name',
-  family_name: 'field.canonical.family_name',
-  middle_name: 'field.canonical.middle_name',
-  nickname: 'field.canonical.nickname',
-  preferred_username: 'field.canonical.preferred_username',
-  profile: 'field.canonical.profile',
-  picture: 'field.canonical.picture',
-  website: 'field.canonical.website',
-  gender: 'field.canonical.gender',
-  birthdate: 'field.canonical.birthdate',
-  zoneinfo: 'field.canonical.zoneinfo',
-  locale: 'field.canonical.locale',
-};
+const PROFILE_FIELD_TO_CATALOG_ID: Partial<Record<CanonicalSensitiveUserField, string>> =
+  PROFILE_CATALOG_IDS;
 
 const ADDRESS_CATALOG_ENTRY_ID = 'field.canonical.address';
 const CUSTOM_ATTRIBUTES_CATALOG_ENTRY_ID = 'field.canonical.custom_attributes';
@@ -285,6 +279,26 @@ export class CanonicalRuntimeUserWriter {
       contactPointCount,
       created: false,
     };
+  }
+
+  /**
+   * An administrator's update of an existing user (existing-user-update.ts): only the submitted
+   * fields, never the lifecycle, under the profile update lease and the `user.updated` audit.
+   * Throws CanonicalAccountRemovedError for an account that is missing, being deleted or deleted.
+   */
+  async updateExistingUser(input: {
+    userId: string;
+    tenantId: string;
+    changes: ExistingUserProfileChanges;
+    audit: AccountLifecycleAudit;
+    now?: () => number;
+  }): Promise<ExistingUserUpdateResult> {
+    if (input.tenantId !== this.repository.boundTenantId)
+      throw new Error('existing_user_update_tenant_mismatch');
+    return updateExistingUserProfile(
+      { core: this.repository.coreAdapter, pii: this.sensitiveValueAdapter },
+      input
+    );
   }
 
   /** Whether an existing runtime user has a profile that `updateProfileFields` can write. */

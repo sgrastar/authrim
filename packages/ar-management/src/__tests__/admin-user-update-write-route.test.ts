@@ -76,11 +76,31 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { adminUserUpdateHandler } from '../admin-users';
 
+/**
+ * A hook on the next batch through a route's binding whose statements match: `before` runs first;
+ * `lose_ack` commits the batch, then throws (the acknowledgement lost).
+ */
+const batchHooks: Array<{ match: RegExp; before?: () => void; mode?: 'lose_ack' }> = [];
+
 /** A D1 binding with sessions, as Workers binds one (a session reads the same database). */
 function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
   const binding = d1OverSqlite(db) as unknown as Record<string, unknown>;
+  const batch = binding.batch as (statements: unknown[]) => Promise<unknown>;
+  binding.batch = async (statements: Array<{ sql?: string }>) => {
+    const index = batchHooks.findIndex((hook) =>
+      statements.some((statement) => hook.match.test(String(Reflect.get(statement, 'sql'))))
+    );
+    if (index < 0) return batch(statements);
+    const [hook] = batchHooks.splice(index, 1);
+    hook.before?.();
+    const result = await batch(statements);
+    if (hook.mode === 'lose_ack') throw new Error('network_error');
+    return result;
+  };
   return Object.assign(binding, { withSession: () => binding });
 }
+
+const PII_WRITE = /UPDATE account_pii_records\s+SET email = \?/;
 
 let fixture: DeletionFixture;
 let app: Hono<{ Bindings: Env }>;
@@ -114,6 +134,7 @@ beforeEach(() => {
   harness.fixture = fixture;
   harness.routed = [];
   harness.audit.mockReset();
+  batchHooks.length = 0;
   env = {
     // Present as on Workers (the search checks them first); an account id search reads the
     // tenant's shards, not the signed Lookup registry.
@@ -153,10 +174,9 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
     }
   );
 
-  // A tripwire, not a wanted behaviour: the update still writes the lifecycle (a suspended or
-  // locked account becomes `deprovisioned`, outside AccountLifecycleService). The update's own
-  // method (spec S6 PR 3 §2.1, F1) never writes it; this then passes, and `.fails` goes.
-  it.fails('keeps a suspended account suspended (F1)', async () => {
+  // F1: the update's own method (spec S6 PR 3 §2.1) never writes the lifecycle (it used to turn
+  // a suspended or locked account `deprovisioned`, outside AccountLifecycleService).
+  it('keeps a suspended account suspended (F1)', async () => {
     await seed('user-a', 'suspended');
     expect((await update('user-a', { name: 'Renamed' })).status).toBe(200);
     expect(fixture.core.db.prepare('SELECT lifecycle_state FROM identity_accounts').get()).toEqual({
@@ -181,6 +201,95 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
       expect(harness.audit).not.toHaveBeenCalled();
     }
   );
+
+  describe('answers by the data (spec S6 PR 3 §2.3)', () => {
+    const lease = () =>
+      (
+        JSON.parse(
+          (
+            fixture.core.db.prepare('SELECT metadata_json FROM identity_accounts').get() as {
+              metadata_json: string | null;
+            }
+          ).metadata_json ?? '{}'
+        ) as { profile_update_lease?: unknown }
+      ).profile_update_lease;
+
+    it('refuses an update while another holds the lease, writing nothing', async () => {
+      await seed('user-a', 'suspended');
+      fixture.core.db.prepare('UPDATE identity_accounts SET metadata_json = ?').run(
+        JSON.stringify({
+          profile_update_lease: { operation_id: 'other', until_ms: Date.now() + 30_000 },
+        })
+      );
+      const response = await app.request(
+        'https://admin.example.test/api/admin/users/user-a',
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Renamed' }),
+        },
+        env
+      );
+      expect(response.status).toBe(409);
+      expect(Number(response.headers.get('Retry-After'))).toBeGreaterThan(0);
+      expect(await response.json()).toMatchObject({
+        error: 'user_update_in_progress',
+        retry_after: expect.any(Number) as unknown,
+      });
+      expect(pii('user-a')?.display_name).toBe('Person A');
+      expect(harness.audit).not.toHaveBeenCalled();
+    });
+
+    it('answers 503 pending, lease kept, when the PII write is unknown', async () => {
+      await seed('user-a', 'suspended');
+      batchHooks.push({ match: PII_WRITE, mode: 'lose_ack' });
+      const { status, body } = await update('user-a', { name: 'Renamed' });
+      expect(status).toBe(503);
+      expect(body).toMatchObject({
+        error: 'user_update_outcome_pending',
+        operation_id: expect.any(String) as unknown,
+        phases: { core: 'applied', pii: 'unknown' },
+        group_boundary: 'failed',
+      });
+      expect(lease()).toBeDefined();
+    });
+
+    it('answers 500 partial with the fields to re-send when the PII write missed', async () => {
+      await seed('user-a', 'suspended');
+      batchHooks.push({
+        match: PII_WRITE,
+        before: () =>
+          fixture.pii.db.prepare('UPDATE account_pii_records SET version = version + 1').run(),
+      });
+      const { status, body } = await update('user-a', { name: 'Renamed', nickname: 'Nick' });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({
+        error: 'user_update_partial',
+        phases: { core: 'applied', pii: 'failed' },
+        resend_fields: ['name', 'nickname'],
+      });
+      expect(pii('user-a')?.display_name).toBe('Person A');
+      expect(lease()).toBeUndefined();
+      // The user's history says it failed; names only.
+      expect(harness.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'user.updated', result: 'failure' })
+      );
+      expect(JSON.stringify(harness.audit.mock.calls)).not.toContain('Renamed');
+    });
+
+    it('answers 200 by the data when the steps after the commit fail', async () => {
+      await seed('user-a', 'suspended');
+      harness.audit.mockRejectedValue(new Error('history_unavailable'));
+      const core = await import('@authrim/ar-lib-core');
+      vi.mocked(core.invalidateUserCache).mockRejectedValueOnce(new Error('kv_unavailable'));
+      vi.mocked(core.publishEvent).mockRejectedValueOnce(new Error('queue_unavailable'));
+      const { status } = await update('user-a', { name: 'Renamed' });
+      expect(status).toBe(200);
+      expect(pii('user-a')?.display_name).toBe('Renamed');
+      expect(harness.audit).toHaveBeenCalled();
+    });
+  });
 
   it('answers not found for an unknown account', async () => {
     expect((await update('user-missing', { name: 'Renamed' })).status).toBe(404);

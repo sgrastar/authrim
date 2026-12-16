@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 const PACKAGES_DIR = fileURLToPath(new URL('../../../../', import.meta.url));
 
 const CALL =
-  /\b(withGroupInputWrite|beginGroupInputBoundary|persistCustomClaimWrite|applyInvitationAssignments|completeSignupInvitation|assignScopedRoleToUser|assignTenantRoleToUser|joinInvitationGroup|upsertGroupMembership|adminUpsertGroupMembership|writeGroupMembership|replaceSourceMemberships|createRoleAssignment)\(|\b(?:passkey|passkeys|passkeyRepo)\.create\(/g;
+  /\b(withGroupInputWrite|withGroupInputWriteReporting|beginGroupInputBoundary|persistCustomClaimWrite|applyInvitationAssignments|completeSignupInvitation|assignScopedRoleToUser|assignTenantRoleToUser|joinInvitationGroup|upsertGroupMembership|adminUpsertGroupMembership|writeGroupMembership|replaceSourceMemberships|createRoleAssignment)\(|\b(?:passkey|passkeys|passkeyRepo)\.create\(/g;
 
 type Classification = { after: RegExp } | 'existing' | 'helper';
 
@@ -75,7 +75,8 @@ const CALLERS: Record<string, Classification> = {
   'ar-management/src/admin-users.ts :: writeAuthoritative :: persistCustomClaimWrite': {
     after: ACCOUNT_WRITTEN,
   },
-  'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: withGroupInputWrite': 'existing',
+  'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: withGroupInputWriteReporting':
+    'existing',
   'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: persistCustomClaimWrite':
     'existing',
   'ar-management/src/admin-users.ts :: adminUserDeletePiiHandler :: withGroupInputWrite':
@@ -119,6 +120,8 @@ const CALLERS: Record<string, Classification> = {
   'ar-lib-core/src/services/invitation-auth-core.ts :: applyInvitationAssignments :: joinInvitationGroup':
     'helper',
   'ar-lib-core/src/services/dynamic-groups/write-boundary.ts :: withGroupInputWrite :: beginGroupInputBoundary':
+    'helper',
+  'ar-lib-core/src/services/dynamic-groups/write-boundary.ts :: withGroupInputWriteReporting :: beginGroupInputBoundary':
     'helper',
   'ar-lib-core/src/services/custom-claims/write-validator.ts :: persistCustomClaimWrite :: withGroupInputWrite':
     'helper',

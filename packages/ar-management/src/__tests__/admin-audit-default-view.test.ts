@@ -9,6 +9,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
+  CanonicalIdentityRepository,
+  CanonicalRuntimeUserWriter,
   reconcileAccountLifecycleIntents,
   systemLifecycleAuditActor,
   type AccountLifecycleAuditActor,
@@ -499,4 +501,60 @@ describe('a deletion whose outcomes the reconciler records', () => {
       ]);
     }
   );
+});
+
+describe('an admin profile update', () => {
+  async function updateProfile(userId: string, settleOutcome: boolean) {
+    await fixture.seedAccount(userId);
+    fixture.seedPersonalData(userId, { email: `${userId}@example.com` });
+    const writer = new CanonicalRuntimeUserWriter(
+      new CanonicalIdentityRepository(fixture.core.adapter, TENANT),
+      fixture.pii.adapter
+    );
+    const result = await writer.updateExistingUser({
+      userId,
+      tenantId: TENANT,
+      changes: { fields: { name: 'Renamed' } },
+      audit: {
+        store: fixture.auditStore,
+        action: 'user.updated',
+        actor: ADMIN,
+        metadata: { changed_fields: ['name'] },
+      },
+    });
+    expect(result).toMatchObject({ status: 'ran', phases: { core: 'applied' } });
+    if (settleOutcome && result.status === 'ran') await result.recordOutcome();
+    fixture.now.ms += 1_000;
+  }
+
+  async function shown(userId: string) {
+    archive.rows = toRows();
+    archive.newestFirst = true;
+    const { body } = await get('?limit=50');
+    return body.items
+      .filter((item) => item.resource_id === userId)
+      .map((item) => [item.action, item.result, item.actor_type, item.actor_id]);
+  }
+
+  it('reads as one entry, by the administrator', async () => {
+    await updateProfile('user-u', true);
+    expect(await shown('user-u')).toEqual([['user.updated', 'success', 'admin_user', 'admin-1']]);
+  });
+
+  it('reads as one entry when reconciliation records its outcome', async () => {
+    await updateProfile('user-v', false);
+    fixture.now.ms += 10 * 60_000;
+    await reconcileAccountLifecycleIntents({
+      store: fixture.auditStore,
+      core: fixture.core.adapter,
+      tenantId: TENANT,
+      userId: 'user-v',
+      now: fixture.now.ms,
+      olderThanMs: 60_000,
+    });
+    // Recorded by the reconciler (as every reconciled outcome is), still one entry.
+    expect(await shown('user-v')).toEqual([
+      ['user.updated', 'failure', 'system', 'system:account-lifecycle-reconcile'],
+    ]);
+  });
 });

@@ -725,7 +725,7 @@ function activeClause(includeInactive: boolean | undefined, tableAlias?: string)
  * account row matches `where` (placed before the guarded UPDATE in the same batch, with the same
  * predicate, so the event commits exactly when the UPDATE matches).
  */
-function gateAccountWebhookOutboxInsert(
+export function gateAccountWebhookOutboxInsert(
   statement: PreparedStatement,
   where: string,
   whereParams: readonly unknown[]
@@ -776,6 +776,13 @@ import { nextAccountWebhookTimestampMs } from '../../db/monotonic-clock';
 export { nextAccountWebhookTimestampMs };
 
 const NOT_REMOVED_SQL = "AND lifecycle_state NOT IN ('deleting', 'deleted')";
+
+/**
+ * The key of `identity_accounts.metadata_json` that holds an admin profile update's lease
+ * (`{ operation_id, until_ms }`, existing-user-update.ts). Every writer that replaces the metadata
+ * carries it through.
+ */
+export const PROFILE_UPDATE_LEASE_KEY = 'profile_update_lease';
 
 export function buildCoreAccountWebhookOutboxInsert(input: {
   id?: string;
@@ -829,6 +836,16 @@ export class CanonicalIdentityRepository {
     tenantId: string
   ) {
     this.tenantId = requireTenantId(tenantId, 'CanonicalIdentityRepository');
+  }
+
+  /** The Core database this repository writes (for a caller's own compare-and-set batches). */
+  get coreAdapter(): DatabaseAdapter {
+    return this.adapter;
+  }
+
+  /** The tenant this repository is bound to. */
+  get boundTenantId(): string {
+    return this.tenantId;
   }
 
   async createIdentityGraph(
@@ -1325,6 +1342,8 @@ export class CanonicalIdentityRepository {
     // The lifecycle keys belong to AccountLifecycleService (Core decides): a runtime profile write
     // keeps them, and a lifecycle change it makes is stamped with a new version and operation,
     // compared against the row read (so it never overwrites a transition committed meanwhile).
+    // The profile update lease (existing-user-update.ts) is kept the same way: only its owner
+    // writes or removes it.
     const lifecycleChanges = existing.lifecycle_state !== lifecycleState;
     if (Object.prototype.hasOwnProperty.call(input, 'metadata') || lifecycleChanges) {
       const current = parseAccountMetadata(existingMetadataJson);
@@ -1336,6 +1355,7 @@ export class CanonicalIdentityRepository {
         'lifecycle_version_ms',
         'lifecycle_operation_id',
         'lifecycle_requested_at_ms',
+        PROFILE_UPDATE_LEASE_KEY,
       ]) {
         if (key in current) base[key] = current[key];
         else delete base[key];
