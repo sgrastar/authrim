@@ -25,6 +25,7 @@ import {
   type Env,
 } from '@authrim/ar-lib-core';
 import {
+  END_USER_DUE_RETRY_SECONDS,
   END_USER_REVIEW_STATUSES,
   createEndUserReviewDependencies,
   reviewEndUserCredential,
@@ -52,6 +53,8 @@ export interface EndUserRevocationRunInput {
   metadataAdapter: DatabaseAdapter;
   /** Epoch seconds. */
   now?: number;
+  /** Real time in epoch seconds for lease checks (default: `now` when given, else the clock). */
+  clock?: () => number;
   budget?: EndUserRevocationBudget;
   deps?: EndUserReviewDependencies;
   log?: RevocationLogger;
@@ -286,39 +289,70 @@ async function processEvent(
   ctx: EndUserReviewContext,
   claim: OutboxClaim,
   ownerId: string,
-  state: RunState
+  state: RunState,
+  clock: () => number
 ): Promise<EventOutcome> {
-  const { adapter, tenantId, nowSeconds, log } = ctx;
+  const { adapter, tenantId, log } = ctx;
   const revision = parsePayloadRevision(claim.payload_json, tenantId);
   if (revision === null) return { kind: 'retry', code: 'event_payload_invalid' };
+  const extend = () => extendLease(adapter, tenantId, ownerId, claim, clock());
+  // Every credential write is preceded by a lease check on the real clock (see beforeWrite).
+  ctx.beforeWrite = extend;
 
-  let setting: Awaited<ReturnType<typeof loadEndUserIssuanceSetting>>;
-  try {
-    setting = await loadEndUserIssuanceSetting(adapter, tenantId);
-  } catch {
-    return { kind: 'retry', code: 'setting_unavailable' };
-  }
-  if (setting.state === 'unset') {
-    log.error('End-user credential revocation: setting is unset', { tenantId, eventId: claim.id });
-    return { kind: 'retry', code: 'setting_unset' };
-  }
-  if (setting.revision < revision) return { kind: 'retry', code: 'setting_revision_stale' };
-  const disabled = setting.state === 'disabled';
-
-  let cursor = disabled ? null : parseCursor(claim.metadata_json);
+  let mode: 'revoke' | 'reevaluate' | null = null;
+  let safeCursor: string | null = null; // just before the first unresolved credential
+  let cursor: string | null = null;
   let retryCode: string | null = null;
+  let first = true;
   for (;;) {
+    // The setting is read again for every page: a blanket revoke only continues while it is
+    // still disabled, and then only for credentials issued below the disabled revision (one
+    // issued after a later re-enable carries a higher revision and is never matched).
+    let setting: Awaited<ReturnType<typeof loadEndUserIssuanceSetting>>;
+    try {
+      setting = await loadEndUserIssuanceSetting(adapter, tenantId);
+    } catch {
+      return { kind: 'retry', code: 'setting_unavailable' };
+    }
+    if (setting.state === 'unset') {
+      log.error('End-user credential revocation: setting is unset', {
+        tenantId,
+        eventId: claim.id,
+      });
+      return { kind: 'retry', code: 'setting_unset' };
+    }
+    if (setting.revision < revision) return { kind: 'retry', code: 'setting_revision_stale' };
+    const pageMode = setting.state === 'disabled' ? 'revoke' : 'reevaluate';
+    if (first) {
+      mode = pageMode;
+      cursor = mode === 'reevaluate' ? parseCursor(claim.metadata_json) : null;
+      safeCursor = cursor;
+      first = false;
+    } else if (pageMode !== mode) {
+      // The setting changed under the event: release it to be decided afresh.
+      return { kind: 'continue', cursor: null };
+    }
     const page = await ctx.repository.findEndUserCredentialsForReview(
       tenantId,
-      { statuses: END_USER_REVIEW_STATUSES },
+      {
+        statuses: END_USER_REVIEW_STATUSES,
+        ...(mode === 'revoke' ? { policyRevisionBelow: setting.revision } : {}),
+      },
       { after: cursor, limit: PAGE_SIZE }
     );
     for (const credential of page.items) {
-      if (state.credentialsLeft <= 0) return { kind: 'continue', cursor };
-      await extendLease(adapter, tenantId, ownerId, claim, nowSeconds);
+      if (state.credentialsLeft <= 0) {
+        // An unresolved credential must not be skipped by a stored cursor, and the event must not
+        // succeed over it: with one behind us the event is retried (cursor reset) instead.
+        return retryCode === null
+          ? { kind: 'continue', cursor: safeCursor }
+          : { kind: 'retry', code: retryCode };
+      }
+      await extend();
       state.credentialsLeft -= 1;
       const auditId = `${claim.id}:${credential.id}`;
-      if (disabled) {
+      let unresolved = false;
+      if (mode === 'revoke') {
         const outcome = await revokeEndUserCredential(ctx, credential.id, {
           id: auditId,
           eventType: 'credential.revoked.policy',
@@ -326,14 +360,21 @@ async function processEvent(
           payload: { previous_status: credential.status, setting_revision: setting.revision },
         });
         if (outcome === 'revoked') state.result.revoked += 1;
-        else if (outcome === 'conflict') retryCode ??= 'status_conflict';
+        else if (outcome === 'conflict') {
+          retryCode ??= 'status_conflict';
+          unresolved = true;
+        }
       } else {
         const outcome = await reviewEndUserCredential(ctx, credential, auditId);
         if (outcome.result === 'revoked') state.result.revoked += 1;
         else if (outcome.result === 'kept') state.result.kept += 1;
-        else retryCode ??= outcome.code;
+        else {
+          retryCode ??= outcome.code;
+          unresolved = true;
+        }
       }
       cursor = credential.id;
+      if (!unresolved && retryCode === null) safeCursor = credential.id;
     }
     if (page.nextCursor === null) break;
     cursor = page.nextCursor;
@@ -364,6 +405,9 @@ export async function processEndUserCredentialRevocation(
   const now = input.now ?? Math.floor(Date.now() / 1000);
   const ownerId = input.ownerId ?? `end-user-revocation-${crypto.randomUUID()}`;
   const ctx = newReviewContext(env, input, now);
+  const fixedNow = input.now;
+  const clock =
+    input.clock ?? (fixedNow !== undefined ? () => fixedNow : () => Math.floor(Date.now() / 1000));
   const { adapter, tenantId, log } = ctx;
   const state: RunState = {
     credentialsLeft: input.budget?.maxCredentials ?? 100,
@@ -380,13 +424,13 @@ export async function processEndUserCredentialRevocation(
   const maxEvents = input.budget?.maxEvents ?? 3;
 
   for (let handled = 0; handled < maxEvents && state.credentialsLeft > 0; handled += 1) {
-    const claim = await claimEvent(adapter, tenantId, ownerId, now);
+    const claim = await claimEvent(adapter, tenantId, ownerId, clock());
     if (!claim) break;
     try {
       let outcome: EventOutcome;
       if (claim.attempt_count > claim.max_attempts) {
         // Attempts burned by workers that died holding the lease.
-        await deadLetterEvent(adapter, tenantId, ownerId, claim, now, 'attempts_exhausted');
+        await deadLetterEvent(adapter, tenantId, ownerId, claim, clock(), 'attempts_exhausted');
         state.result.eventsDeadLettered += 1;
         continue;
       }
@@ -396,12 +440,12 @@ export async function processEndUserCredentialRevocation(
           eventId: claim.id,
           eventType: claim.event_type,
         });
-        await deadLetterEvent(adapter, tenantId, ownerId, claim, now, 'unknown_event_type');
+        await deadLetterEvent(adapter, tenantId, ownerId, claim, clock(), 'unknown_event_type');
         state.result.eventsDeadLettered += 1;
         continue;
       }
       try {
-        outcome = await processEvent(ctx, claim, ownerId, state);
+        outcome = await processEvent(ctx, claim, ownerId, state, clock);
       } catch (error) {
         if (error instanceof StaleLeaseError) throw error;
         log.error(
@@ -412,13 +456,20 @@ export async function processEndUserCredentialRevocation(
         outcome = { kind: 'retry', code: 'event_processing_failed' };
       }
       if (outcome.kind === 'done') {
-        await completeEvent(adapter, tenantId, ownerId, claim, now);
+        await completeEvent(adapter, tenantId, ownerId, claim, clock());
         state.result.eventsCompleted += 1;
       } else if (outcome.kind === 'continue') {
-        await releaseContinuation(adapter, tenantId, ownerId, claim, now, outcome.cursor);
+        await releaseContinuation(adapter, tenantId, ownerId, claim, clock(), outcome.cursor);
         state.result.eventsContinued += 1;
       } else {
-        const released = await releaseFailure(adapter, tenantId, ownerId, claim, now, outcome.code);
+        const released = await releaseFailure(
+          adapter,
+          tenantId,
+          ownerId,
+          claim,
+          clock(),
+          outcome.code
+        );
         if (released === 'dead_lettered') {
           log.error('End-user credential revocation: event dead-lettered', {
             tenantId,
@@ -501,12 +552,15 @@ export async function processDueEndUserCredentialReevaluations(
   const result: DueReevaluationResult = { revoked: 0, kept: 0, retry: 0, cleared: 0 };
   let left = input.budget?.maxCredentials ?? 100;
   let cursor: string | null = null;
-  while (left > 0) {
+  for (;;) {
     const page = await ctx.repository.findEndUserCredentialsDueForReevaluation(ctx.tenantId, now, {
       after: cursor,
       limit: PAGE_SIZE,
     });
     for (const credential of page.items) {
+      // Every row costs budget, clearing a revoked one included.
+      if (left <= 0) return result;
+      left -= 1;
       cursor = credential.id;
       if (credential.reevaluateAt === null) continue;
       if (!END_USER_REVIEW_STATUSES.includes(credential.status)) {
@@ -520,8 +574,6 @@ export async function processDueEndUserCredentialReevaluations(
         }
         continue;
       }
-      if (left <= 0) return result;
-      left -= 1;
       const outcome = await reviewEndUserCredential(
         ctx,
         credential,
@@ -529,7 +581,19 @@ export async function processDueEndUserCredentialReevaluations(
       );
       if (outcome.result === 'revoked') result.revoked += 1;
       else if (outcome.result === 'kept') result.kept += 1;
-      else result.retry += 1;
+      else {
+        result.retry += 1;
+        // Undecidable: never revoked or cleared, but moved back so later rows are reached. A lost
+        // CAS (the row changed under us) is left for the next tick.
+        if (outcome.code !== 'reevaluate_at_conflict') {
+          await ctx.repository.setEndUserCredentialReevaluateAt(
+            ctx.tenantId,
+            credential.id,
+            now + END_USER_DUE_RETRY_SECONDS,
+            { ifCurrent: credential.reevaluateAt }
+          );
+        }
+      }
     }
     if (page.nextCursor === null) break;
     cursor = page.nextCursor;

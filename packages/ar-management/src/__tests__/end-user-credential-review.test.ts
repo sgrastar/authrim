@@ -182,6 +182,93 @@ describe('policy.reevaluate', () => {
     expect(store.credential('c1').reevaluate_at).toBe(NOW + 500);
   });
 
+  it('caps the next look at 24 hours, and keeps an earlier role end', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest });
+    await store.seedCredential({ id: 'c2', index: 2, digest });
+    await store.seedCredential({ id: 'c3', index: 3, digest });
+    const dueAt: Record<string, number | null> = {
+      'user-c1': null,
+      'user-c2': NOW + 200_000,
+      'user-c3': NOW + 500,
+    };
+    await run(stubDeps((user) => eligible(CLAIMS, dueAt[user]), keys));
+    expect(store.credential('c1').reevaluate_at).toBe(NOW + 86_400);
+    expect(store.credential('c2').reevaluate_at).toBe(NOW + 86_400);
+    expect(store.credential('c3').reevaluate_at).toBe(NOW + 500);
+  });
+
+  it('retries the credential when its due time was changed by someone else meanwhile', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest });
+    const result = await run(
+      stubDeps(() => {
+        store.db
+          .prepare("UPDATE issued_credentials SET reevaluate_at = 5 WHERE public_id = 'c1'")
+          .run();
+        return eligible(CLAIMS, null);
+      }, keys)
+    );
+    expect(result).toMatchObject({ eventsRetried: 1 });
+    expect(store.event('evt-1').last_error_code).toBe('reevaluate_at_conflict');
+    expect(store.credential('c1').reevaluate_at).toBe(5);
+  });
+
+  it('does not succeed over, or skip past, a credential that could not be decided', async () => {
+    for (const n of [1, 2, 3]) await store.seedCredential({ id: `c${n}`, index: n, digest });
+    const flaky = stubDeps(
+      (user) => (user === 'user-c1' ? refused('roles_incomplete', true) : eligible(CLAIMS)),
+      keys
+    );
+    const first = await processEndUserCredentialRevocation(env, {
+      tenantId: TENANT,
+      metadataAdapter: store.adapter,
+      now: NOW,
+      deps: flaky,
+      budget: { maxCredentials: 2 },
+    });
+    expect(first).toMatchObject({ eventsRetried: 1, eventsContinued: 0, eventsCompleted: 0 });
+    expect(store.event('evt-1')).toMatchObject({ status: 'retry', metadata_json: null });
+    const evaluate = vi.fn(() => eligible(CLAIMS));
+    const second = await processEndUserCredentialRevocation(env, {
+      tenantId: TENANT,
+      metadataAdapter: store.adapter,
+      now: NOW + 3600,
+      deps: stubDeps(evaluate, keys),
+    });
+    expect(second.eventsCompleted).toBe(1);
+    expect(evaluate).toHaveBeenCalledTimes(3); // c1 was looked at again
+  });
+
+  it('stops at once when the lease is lost, with no further credential write', async () => {
+    for (const n of [1, 2, 3]) await store.seedCredential({ id: `c${n}`, index: n, digest });
+    const evaluate = vi.fn(() => {
+      store.db.prepare("UPDATE core_event_outbox SET lease_owner = 'someone-else'").run();
+      return eligible(CLAIMS);
+    });
+    const result = await run(stubDeps(evaluate, keys));
+    expect(result).toMatchObject({ staleLeases: 1, eventsCompleted: 0 });
+    expect(evaluate).toHaveBeenCalledTimes(1);
+    expect(store.credential('c1').reevaluate_at).toBeNull(); // not even the first write landed
+    expect(store.event('evt-1').lease_owner).toBe('someone-else');
+  });
+
+  it('extends the lease on the real clock, not the run start', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest });
+    let time = NOW;
+    const evaluate = vi.fn(() => {
+      time = NOW + 90;
+      return eligible(CLAIMS);
+    });
+    await processEndUserCredentialRevocation(env, {
+      tenantId: TENANT,
+      metadataAdapter: store.adapter,
+      now: NOW,
+      clock: () => time,
+      deps: stubDeps(evaluate, keys),
+    });
+    // The pre-write check extended from NOW + 90 (the event is complete, but it ran on that time).
+    expect(store.event('evt-1')).toMatchObject({ status: 'succeeded', completed_at: NOW + 90 });
+  });
+
   it('resumes a long re-evaluation from its cursor', async () => {
     for (const n of [1, 2, 3]) await store.seedCredential({ id: `c${n}`, index: n, digest });
     const evaluate = vi.fn(() => eligible(CLAIMS));
@@ -255,8 +342,51 @@ describe('due-time re-evaluation', () => {
     });
     const result = await run(stubDeps(() => refused('roles_incomplete', true), keys));
     expect(result).toMatchObject({ retry: 1, cleared: 1, revoked: 0 });
-    expect(store.credential('c1')).toMatchObject({ status: 'active', reevaluate_at: NOW - 5 });
+    expect(store.credential('c1')).toMatchObject({ status: 'active', reevaluate_at: NOW + 900 });
     expect(store.credential('c2').reevaluate_at).toBeNull();
+  });
+
+  it('moves an undecidable row forward so later rows are reached, never revoking it', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest, reevaluateAt: NOW - 5 });
+    await run(stubDeps(() => refused('claims_unavailable', true), keys));
+    expect(store.credential('c1')).toMatchObject({ status: 'active', reevaluate_at: NOW + 900 });
+  });
+
+  it('leaves a row alone when its due time changed under the evaluation', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest, reevaluateAt: NOW - 5 });
+    const result = await run(
+      stubDeps(() => {
+        store.db
+          .prepare("UPDATE issued_credentials SET reevaluate_at = 7 WHERE public_id = 'c1'")
+          .run();
+        return eligible(CLAIMS, null);
+      }, keys)
+    );
+    expect(result.retry).toBe(1);
+    expect(store.credential('c1').reevaluate_at).toBe(7);
+  });
+
+  it('applies the daily cap to a still-eligible due row', async () => {
+    await store.seedCredential({ id: 'c1', index: 1, digest, reevaluateAt: NOW - 5 });
+    await run(stubDeps(() => eligible(CLAIMS, null), keys));
+    expect(store.credential('c1').reevaluate_at).toBe(NOW + 86_400);
+  });
+
+  it('bounds the clearing of revoked rows by the budget too', async () => {
+    for (const n of [1, 2, 3]) {
+      await store.seedCredential({
+        id: `c${n}`,
+        index: n,
+        digest,
+        reevaluateAt: NOW - 5,
+        status: 'revoked',
+      });
+    }
+    const result = await run(
+      stubDeps(() => eligible(CLAIMS), keys),
+      { maxCredentials: 2 }
+    );
+    expect(result.cleared).toBe(2);
   });
 
   it('stays within the per-run budget', async () => {

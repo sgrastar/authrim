@@ -28,6 +28,11 @@ import {
   type IssuedCredentialRepository,
 } from '@authrim/ar-lib-core';
 
+/** A live end-user credential is re-checked at least this often (group memberships can end early). */
+export const END_USER_CREDENTIAL_RECHECK_SECONDS = 86_400;
+/** An undecidable due-time credential is looked at again after this long. */
+export const END_USER_DUE_RETRY_SECONDS = 900;
+
 export const END_USER_REVOCATION_ACTOR_ID = 'end-user-credential-revocation';
 
 /** Statuses a force revoke or a re-evaluation covers. */
@@ -101,8 +106,16 @@ export interface EndUserReviewContext {
   repository: IssuedCredentialRepository;
   deps: EndUserReviewDependencies;
   log: RevocationLogger;
-  /** Epoch seconds, fixed for the whole run. */
+  /** Epoch seconds, fixed for the whole run (eligibility and due-time arithmetic). */
   nowSeconds: number;
+  /**
+   * Called right before every credential write (after the slow evaluation). The event path
+   * re-checks and extends its lease here and throws when it was lost, so no further write follows.
+   * Residual window: the check is not part of the transition's atomic unit, so a lease lost
+   * between this check and the commit can still land one write; the write is idempotent (audit id
+   * per event and credential) and decided on the same inputs, so a second owner converges on it.
+   */
+  beforeWrite?: () => Promise<void>;
 }
 
 export type RevokeOutcome = 'revoked' | 'unchanged' | 'conflict';
@@ -179,6 +192,7 @@ export async function reviewEndUserCredential(
     eventType: 'credential.revoked.ineligible' | 'credential.revoked.claims_changed',
     reasonCode: string
   ): Promise<ReviewOutcome> => {
+    await ctx.beforeWrite?.();
     const outcome = await revokeEndUserCredential(ctx, credential.id, {
       id: auditId,
       eventType,
@@ -287,13 +301,20 @@ export async function reviewEndUserCredential(
   }
   if (match === 'changed') return revoke('credential.revoked.claims_changed', 'claims_changed');
 
-  if (eligibility.roleDueAt !== credential.reevaluateAt) {
-    await ctx.repository.setEndUserCredentialReevaluateAt(
+  // Next look: the role's end, but never later than the daily re-check.
+  const next = Math.min(
+    eligibility.roleDueAt ?? Number.POSITIVE_INFINITY,
+    ctx.nowSeconds + END_USER_CREDENTIAL_RECHECK_SECONDS
+  );
+  if (next !== credential.reevaluateAt) {
+    await ctx.beforeWrite?.();
+    const moved = await ctx.repository.setEndUserCredentialReevaluateAt(
       tenantId,
       credential.id,
-      eligibility.roleDueAt,
+      next,
       { ifCurrent: credential.reevaluateAt }
     );
+    if (!moved) return { result: 'retry', code: 'reevaluate_at_conflict' };
   }
   return { result: 'kept' };
 }

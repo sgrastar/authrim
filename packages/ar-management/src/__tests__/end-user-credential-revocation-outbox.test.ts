@@ -109,6 +109,34 @@ describe('policy.revoke', () => {
     expect(store.event('evt-1').last_error_code).toBe('setting_revision_stale');
   });
 
+  it('stops a blanket revoke when the setting is enabled again mid-event, keeping later credentials', async () => {
+    const digest = await matchingDigest();
+    const ids = Array.from({ length: 26 }, (_, i) => `c${String(i + 10)}`);
+    for (const [i, id] of ids.entries()) await store.seedCredential({ id, index: 10 + i, digest });
+    // Wake-up between pages: re-enable and issue a new credential (revision 3) that sorts last.
+    let batches = 0;
+    const racing = {
+      ...store.adapter,
+      batch: async (...args: Parameters<typeof store.adapter.batch>) => {
+        const out = await store.adapter.batch(...args);
+        batches += 1;
+        if (batches === 25) {
+          store.setSetting(true, 3);
+          await store.seedCredential({ id: 'zz', index: 41, digest, revision: 3 });
+        }
+        return out;
+      },
+    };
+    const result = await run({ metadataAdapter: racing });
+    expect(result).toMatchObject({ eventsContinued: 1, revoked: 25 });
+    expect(store.credential('zz').status).toBe('active');
+    expect(store.auditIds().some((id) => id.endsWith(':zz'))).toBe(false);
+    // Released at once and picked up again in the same run, now as a re-evaluation.
+    expect(result.eventsCompleted).toBe(1);
+    expect(store.event('evt-1').status).toBe('succeeded');
+    expect(store.credential('zz').status).toBe('active');
+  });
+
   it('is not a blanket revoke when the setting was enabled again before it ran', async () => {
     store.setSetting(true, 3);
     const result = await run();
