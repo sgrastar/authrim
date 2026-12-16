@@ -34,6 +34,7 @@ import {
   requireDedicatedAdminDatabaseAdapter,
   chunkForBoundParameters,
   getLogger,
+  adminAuditDefaultViewConditions,
 } from '@authrim/ar-lib-core';
 import {
   auditAdminSensitiveRead,
@@ -62,6 +63,31 @@ adminAuditRouter.use(
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
 const AUDIT_RESULTS = new Set(['success', 'failure', 'error']);
 const AUDIT_SEVERITIES = new Set(['debug', 'info', 'warn', 'error', 'critical']);
+
+/**
+ * `include_internal`: also the account lifecycle protocol's own records (intents, a deletion's
+ * finalize), which every list, count and summary here leaves out by default so that one change
+ * reads as one entry (audit-visibility.ts). `true` or `false`; anything else is refused (null).
+ * `GET /:id` returns any record by its ID either way.
+ */
+function includeInternal(c: AdminContext): boolean | null {
+  const value = c.req.query('include_internal');
+  if (value === undefined || value === 'false') return false;
+  return value === 'true' ? true : null;
+}
+
+function invalidIncludeInternal(c: AdminContext) {
+  return createErrorResponse(c, AR_ERROR_CODES.ADMIN_INVALID_REQUEST, {
+    extensions: { error_description: 'include_internal must be true or false.' },
+  });
+}
+
+/** The default view's conditions as SQL appended to a WHERE (none with `include_internal`). */
+function defaultViewSql(include: boolean): { sql: string; params: string[] } {
+  if (include) return { sql: '', params: [] };
+  const hidden = adminAuditDefaultViewConditions();
+  return { sql: ` AND ${hidden.conditions.join(' AND ')}`, params: hidden.params };
+}
 
 /**
  * Helper to get DB_ADMIN adapter
@@ -236,6 +262,8 @@ export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false
         extensions: { error_description: 'Invalid action, result or severity filter.' },
       });
     }
+    const include = includeInternal(c);
+    if (include === null) return invalidIncludeInternal(c);
     const logRead = getAdminLogRead(
       c,
       logPageRequest(
@@ -298,6 +326,7 @@ export async function listAdminAuditLogs(c: AdminContext, reportReadCost = false
       severity,
       from_timestamp: startTimestamp,
       to_timestamp: endTimestamp,
+      include_internal: include,
     };
     const logs = await searchAuditLogsPaged(auditRepo, logRead, auditFilters, page, limit);
 
@@ -442,13 +471,16 @@ adminAuditRouter.get('/:id', async (c) => {
  */
 adminAuditRouter.get('/actions/list', async (c) => {
   try {
+    const include = includeInternal(c);
+    if (include === null) return invalidIncludeInternal(c);
     const adapter = getAdminAdapter(c);
     const tenantId = getTenantIdFromContext(c);
+    const view = defaultViewSql(include);
 
-    // Query distinct actions
+    // Query distinct actions (those the list can show)
     const result = await adapter.query<{ action: string }>(
-      `SELECT DISTINCT action FROM admin_audit_log WHERE tenant_id = ? ORDER BY action ASC`,
-      [tenantId]
+      `SELECT DISTINCT action FROM admin_audit_log WHERE tenant_id = ?${view.sql} ORDER BY action ASC`,
+      [tenantId, ...view.params]
     );
 
     const actions = result.map((r) => r.action);
@@ -470,13 +502,16 @@ adminAuditRouter.get('/actions/list', async (c) => {
  */
 adminAuditRouter.get('/resource-types/list', async (c) => {
   try {
+    const include = includeInternal(c);
+    if (include === null) return invalidIncludeInternal(c);
     const adapter = getAdminAdapter(c);
     const tenantId = getTenantIdFromContext(c);
+    const view = defaultViewSql(include);
 
-    // Query distinct resource types
+    // Query distinct resource types (of the rows the list can show)
     const result = await adapter.query<{ resource_type: string }>(
-      `SELECT DISTINCT resource_type FROM admin_audit_log WHERE tenant_id = ? AND resource_type IS NOT NULL ORDER BY resource_type ASC`,
-      [tenantId]
+      `SELECT DISTINCT resource_type FROM admin_audit_log WHERE tenant_id = ? AND resource_type IS NOT NULL${view.sql} ORDER BY resource_type ASC`,
+      [tenantId, ...view.params]
     );
 
     const resourceTypes = result.map((r) => r.resource_type);
@@ -498,8 +533,12 @@ adminAuditRouter.get('/resource-types/list', async (c) => {
  */
 adminAuditRouter.get('/stats/summary', async (c) => {
   try {
+    const include = includeInternal(c);
+    if (include === null) return invalidIncludeInternal(c);
     const adapter = getAdminAdapter(c);
     const tenantId = getTenantIdFromContext(c);
+    // Counted over the rows the list shows.
+    const view = defaultViewSql(include);
 
     // Get time range (default: last 7 days)
     const days = parseInt(c.req.query('days') || '7', 10);
@@ -507,32 +546,32 @@ adminAuditRouter.get('/stats/summary', async (c) => {
 
     // Total entries
     const totalResult = await adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ?`,
-      [tenantId]
+      `SELECT COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ?${view.sql}`,
+      [tenantId, ...view.params]
     );
 
     // Entries in time range
     const recentResult = await adapter.queryOne<{ count: number }>(
-      `SELECT COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ?`,
-      [tenantId, startTimestamp]
+      `SELECT COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ?${view.sql}`,
+      [tenantId, startTimestamp, ...view.params]
     );
 
     // Success/failure breakdown
     const resultBreakdown = await adapter.query<{ result: string; count: number }>(
-      `SELECT result, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ? GROUP BY result`,
-      [tenantId, startTimestamp]
+      `SELECT result, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ?${view.sql} GROUP BY result`,
+      [tenantId, startTimestamp, ...view.params]
     );
 
     // Severity breakdown
     const severityBreakdown = await adapter.query<{ severity: string; count: number }>(
-      `SELECT severity, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ? GROUP BY severity`,
-      [tenantId, startTimestamp]
+      `SELECT severity, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ?${view.sql} GROUP BY severity`,
+      [tenantId, startTimestamp, ...view.params]
     );
 
     // Top actions
     const topActions = await adapter.query<{ action: string; count: number }>(
-      `SELECT action, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ? GROUP BY action ORDER BY count DESC LIMIT 10`,
-      [tenantId, startTimestamp]
+      `SELECT action, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ?${view.sql} GROUP BY action ORDER BY count DESC LIMIT 10`,
+      [tenantId, startTimestamp, ...view.params]
     );
 
     // Active admins
@@ -541,8 +580,8 @@ adminAuditRouter.get('/stats/summary', async (c) => {
       admin_email: string;
       count: number;
     }>(
-      `SELECT admin_user_id, admin_email, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ? AND admin_user_id IS NOT NULL GROUP BY admin_user_id, admin_email ORDER BY count DESC LIMIT 10`,
-      [tenantId, startTimestamp]
+      `SELECT admin_user_id, admin_email, COUNT(*) as count FROM admin_audit_log WHERE tenant_id = ? AND created_at >= ? AND admin_user_id IS NOT NULL${view.sql} GROUP BY admin_user_id, admin_email ORDER BY count DESC LIMIT 10`,
+      [tenantId, startTimestamp, ...view.params]
     );
 
     return c.json({
@@ -577,6 +616,8 @@ adminAuditRouter.get('/stats/summary', async (c) => {
  */
 adminAuditRouter.get('/user/:userId', async (c) => {
   try {
+    const include = includeInternal(c);
+    if (include === null) return invalidIncludeInternal(c);
     const logRead = getAdminLogRead(
       c,
       logPageRequest(
@@ -597,7 +638,7 @@ adminAuditRouter.get('/user/:userId', async (c) => {
     const logs = await searchAuditLogsPaged(
       auditRepo,
       logRead,
-      { tenant_id: tenantId, admin_user_id: userId },
+      { tenant_id: tenantId, admin_user_id: userId, include_internal: include },
       page,
       limit
     );

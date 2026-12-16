@@ -1101,6 +1101,9 @@ async function anonymizeRoutedAccount(
       },
     },
     actor: (await accountLifecycleAuditFromContext(c, 'user.anonymized')).actor,
+    // The acceptance's record is this request's admin record (see below): its reason and the
+    // pseudonym the user is named by elsewhere.
+    auditMetadata: { reason_code: reasonCode, user_id_hash: userIdHash },
     requestedAtMs: input.requestedAtMs,
     newRequest: true,
     // Each logout names the user by the hash only, as the anonymization's own audit does.
@@ -1135,21 +1138,24 @@ async function anonymizeRoutedAccount(
   const tombstoneIdHash = tombstone ? await anonymizedRef(tenantId, tombstone.record_id) : null;
   // Admin audit record only, by user_id_hash: no user is named any more. Best effort after
   // acceptance: the authoritative record is the `user.anonymized` lifecycle audit co-committed
-  // with the acceptance.
-  await afterAccountDeletionTaken(c, 'anonymize_admin_audit', () =>
-    recordAdminOperationAudit(c, {
-      action: 'user.anonymized',
-      resourceType: 'user',
-      resourceId: userIdHash,
-      metadata: {
-        reason_code: reasonCode,
-        tombstone_id: tombstoneIdHash,
-        retention_until: new Date(retentionUntilMs).toISOString(),
-        deletion_id: result.deletionId,
-        deletion_status: result.outcome,
-      },
-    })
-  );
+  // with the acceptance. When that record is this request's (it names this administrator), it is
+  // the request's one admin record and nothing more is written (no user history entry is kept for
+  // an anonymization); a request that adopted an anonymization already accepted gets its own.
+  if (!result.acceptanceAudited)
+    await afterAccountDeletionTaken(c, 'anonymize_admin_audit', () =>
+      recordAdminOperationAudit(c, {
+        action: 'user.anonymized',
+        resourceType: 'user',
+        resourceId: userIdHash,
+        metadata: {
+          reason_code: reasonCode,
+          tombstone_id: tombstoneIdHash,
+          retention_until: new Date(retentionUntilMs).toISOString(),
+          deletion_id: result.deletionId,
+          deletion_status: result.outcome,
+        },
+      })
+    );
   getLogger(c).module('ADMIN-USER').info('User anonymized', {
     action: 'user_anonymize',
     userIdHash,

@@ -12,6 +12,7 @@ import {
   accountLifecycleAuditStore,
   accountLifecycleIntentId,
   beginAccountLifecycleAudit,
+  hasUnsettledAccountLifecycleIntents,
   parseAccountLifecycleIntentId,
   reconcileAccountLifecycleIntents,
   ACCOUNT_LIFECYCLE_INTENT_IN_FLIGHT_MS,
@@ -20,6 +21,7 @@ import {
   type AccountLifecycleAudit,
 } from '../audit';
 import { createMemoryAccountLifecycleAuditStore } from '../audit-memory';
+import { accountDeletionFinalizeAuditAction } from '../deletion-plan';
 import { lifecycleCommitGate, readCoreLifecycleSnapshot } from '../core-store';
 import { transitionAccountLifecycleOnCore, type AccountAuthStateFollower } from '../service';
 import { admitByAccountLifecycle, createCoreAccountLifecycleGateReader } from '../gate-reader';
@@ -844,6 +846,92 @@ describe('account lifecycle audit', () => {
     ).toBe(0);
   });
 
+  describe("a deletion's finalize (its own audit action since the activity view split)", () => {
+    const FINALIZE_OP = 'account-delete:0123456789abcdef0123456789abcdef#deleted';
+    const finalizeAudit = (
+      action: AccountLifecycleAudit['action'],
+      store = createMemoryAccountLifecycleAuditStore()
+    ) => ({
+      store,
+      audit: {
+        store,
+        action,
+        actor: systemLifecycleAuditActor('account-deletion-recovery'),
+        metadata: { deletion_kind: 'delete' },
+      } satisfies AccountLifecycleAudit,
+    });
+
+    it('co-commits its marker and records intent and outcome under the finalize action', async () => {
+      const db = core('deleting');
+      const { store, audit } = finalizeAudit(accountDeletionFinalizeAuditAction('delete'));
+      const result = await transitionAccountLifecycleOnCore(
+        { core: db.adapter, authState: follower().authState },
+        {
+          tenantId: TENANT,
+          userId: USER,
+          lifecycleState: 'deleted',
+          status: 'deleted',
+          operationId: FINALIZE_OP,
+          requestedVersionMs: nextRequestedAt(),
+          accountOnly: true,
+          audit,
+        }
+      );
+      expect(result.outcome).toBe('taken');
+      expect(db.account().state).toBe('deleted');
+      expect(intents(store).map((row) => row.action)).toEqual(['user.deleted.finalized.requested']);
+      expect(outcomes(store).map((row) => [row.action, row.result])).toEqual([
+        ['user.deleted.finalized', 'success'],
+      ]);
+      expect(outcomes(store)[0].metadata).toMatchObject({ lifecycle_operation_id: FINALIZE_OP });
+      expect(db.markers().map((row) => row.status)).toEqual(['completed']);
+    });
+
+    it.each([
+      ['written by the previous code (`user.deleted`)', 'user.deleted' as const],
+      ['written now (`user.deleted.finalized`)', 'user.deleted.finalized' as const],
+    ])('settles a finalize intent %s left without an outcome', async (_label, action) => {
+      const db = core('deleting');
+      const { store, audit } = finalizeAudit(action);
+      // The finalize committed its change and marker, then ended before its outcome.
+      const run = await beginAccountLifecycleAudit({
+        audit,
+        core: db.adapter,
+        tenantId: TENANT,
+        userId: USER,
+        operationId: FINALIZE_OP,
+      });
+      expect(intents(store).map((row) => row.action)).toEqual([`${action}.requested`]);
+      const snapshot = await readCoreLifecycleSnapshot(db.adapter, {
+        tenantId: TENANT,
+        userId: USER,
+      });
+      if (!snapshot) throw new Error('account_missing');
+      const metadataJson = JSON.stringify({ status: 'deleted' });
+      await db.adapter.execute(
+        `UPDATE identity_accounts SET lifecycle_state = 'deleted', metadata_json = ?`,
+        [metadataJson]
+      );
+      const gate = lifecycleCommitGate(snapshot, {
+        kind: 'write',
+        lifecycleState: 'deleted',
+        metadataJson,
+        versionMs: 5,
+      });
+      await db.adapter.execute(run.coCommit(gate).sql, [...run.coCommit(gate).params]);
+      const settle = () =>
+        reconcileAccountLifecycleIntents({
+          store,
+          core: db.adapter,
+          tenantId: TENANT,
+          userId: USER,
+        });
+      expect((await settle()).settled).toBe(1);
+      expect(outcomes(store).map((row) => row.result)).toEqual(['success']);
+      expect((await settle()).settled).toBe(0);
+    });
+  });
+
   it('sweeps old intents, each against its own account Core', async () => {
     const db = core();
     let clock = 1_000_000;
@@ -919,5 +1007,49 @@ describe('account lifecycle audit', () => {
     expect(parseAccountLifecycleIntentId(id)).toEqual({ userId: 'scim:user:42', uuid });
     expect(parseAccountLifecycleIntentId('account-lifecycle-intent:x')).toBeNull();
     expect(() => accountLifecycleIntentId('bad user', uuid)).toThrow();
+  });
+});
+
+describe('hasUnsettledAccountLifecycleIntents', () => {
+  const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const intent = (userId: string, n: number, tenantId = 'tenant-a') => ({
+    id: accountLifecycleIntentId(userId, uuid(n)),
+    tenant_id: tenantId,
+    action: 'user.deleted.requested',
+    result: 'success' as const,
+  });
+
+  it("answers by the account's own intents left without an outcome, in its own tenant", async () => {
+    const store = createMemoryAccountLifecycleAuditStore(() => 1_000);
+    const ask = (userId: string) =>
+      hasUnsettledAccountLifecycleIntents({ store, tenantId: 'tenant-a', userId });
+    expect(await ask('user-a')).toBe(false);
+    await store.commit(intent('user-a', 1));
+    // Another account (even one whose ID starts with this one's) and another tenant do not count.
+    await store.commit(intent('user-ab', 2));
+    await store.commit(intent('user-b', 3, 'tenant-b'));
+    expect(await ask('user-a')).toBe(true);
+    expect(await ask('user-b')).toBe(false);
+    await store.commit({
+      ...intent('user-a', 1),
+      id: `account-lifecycle-outcome:user-a:${uuid(1)}`,
+      action: 'user.deleted',
+    });
+    expect(await ask('user-a')).toBe(false);
+  });
+
+  it('answers a full page as unsettled, and throws when the store cannot answer', async () => {
+    const store = createMemoryAccountLifecycleAuditStore(() => 1_000);
+    for (let n = 0; n < 20; n++) await store.commit(intent('user-a', n, 'tenant-b'));
+    await expect(
+      hasUnsettledAccountLifecycleIntents({ store, tenantId: 'tenant-a', userId: 'user-a' })
+    ).resolves.toBe(true);
+    await expect(
+      hasUnsettledAccountLifecycleIntents({
+        store: { ...store, pendingIntents: () => Promise.reject(new Error('down')) },
+        tenantId: 'tenant-a',
+        userId: 'user-a',
+      })
+    ).rejects.toThrow('down');
   });
 });

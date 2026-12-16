@@ -29849,8 +29849,9 @@ paths:
       summary: List admin audit log entries
       description:
         Lists admin audit log entries from the authorized Iceberg view with pagination and filters for actor,
-        action, resource type, result, severity, and date range. Retained whole-row archives are
-        included in supported log queries. A bounded query that cannot read its required rows
+        action, resource type, result, severity, and date range. The account lifecycle audit
+        protocol's own records are left out unless include_internal is true, so one change reads
+        as one entry. Retained whole-row archives are included in supported log queries. A bounded query that cannot read its required rows
         returns log_query_incomplete instead of partial statistics or an empty success.
       responses:
         '200':
@@ -29969,6 +29970,7 @@ paths:
           schema:
             type: string
           description: Filter by the exact resource ID together with resource_type.
+        - $ref: '#/components/parameters/AdminAuditIncludeInternal'
   /api/admin/admin-audit-log/{id}:
     get:
       tags:
@@ -30020,7 +30022,9 @@ paths:
         - Admin Audit
       operationId: getApiAdminAdminAuditLogActionsList
       summary: List admin audit actions
-      description: Returns distinct admin audit action names observed for the current tenant.
+      description: >-
+        Returns distinct admin audit action names observed for the current tenant, of the records
+        the list shows (see include_internal).
       responses:
         '200':
           $ref: '#/components/responses/AdminAuditLogStringList'
@@ -30030,10 +30034,13 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
       security:
         - adminBearer: []
         - adminSessionCookie: []
-      parameters: []
+      parameters:
+        - $ref: '#/components/parameters/AdminAuditIncludeInternal'
   /api/admin/admin-audit-log/resource-types/list:
     get:
       tags:
@@ -30052,10 +30059,13 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+        '400':
+          $ref: '#/components/responses/Error'
       security:
         - adminBearer: []
         - adminSessionCookie: []
-      parameters: []
+      parameters:
+        - $ref: '#/components/parameters/AdminAuditIncludeInternal'
   /api/admin/admin-audit-log/stats/summary:
     get:
       tags:
@@ -30064,7 +30074,8 @@ paths:
       summary: Get admin audit log summary
       description: >-
         Returns aggregate audit log counts, result and severity breakdowns, top actions, and most
-        active admins for the requested time window.
+        active admins for the requested time window, over the records the list shows (see
+        include_internal).
       responses:
         '200':
           $ref: '#/components/responses/AdminAuditStats'
@@ -30073,6 +30084,8 @@ paths:
         '403':
           $ref: '#/components/responses/Error'
         '500':
+          $ref: '#/components/responses/Error'
+        '400':
           $ref: '#/components/responses/Error'
       security:
         - adminBearer: []
@@ -30086,6 +30099,7 @@ paths:
             minimum: 1
             default: 7
           description: Number of days to include in the summary.
+        - $ref: '#/components/parameters/AdminAuditIncludeInternal'
   /api/admin/admin-audit-log/user/{userId}:
     get:
       tags:
@@ -30144,6 +30158,7 @@ paths:
           schema:
             type: string
             maxLength: 4096
+        - $ref: '#/components/parameters/AdminAuditIncludeInternal'
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -43418,6 +43433,24 @@ components:
       name: authrim_admin_session
       description: Admin UI session cookie for browser usage.
   parameters:
+    AdminAuditIncludeInternal:
+      name: include_internal
+      in: query
+      required: false
+      schema:
+        type: string
+        enum:
+          - 'true'
+          - 'false'
+        default: 'false'
+      description: >-
+        `true` also lists the account lifecycle audit protocol's own records, which are left out
+        by default so that one change reads as one entry: every intent (`<action>.requested`, ID
+        `account-lifecycle-intent:...`) and a deletion's or anonymization's finalize
+        (`user.deleted.finalized`, `user.anonymized.finalized`). The visible entry of a deletion is
+        its acceptance (`user.deleted` / `user.anonymized`), naming who caused it. Counts and pages
+        cover the same rows as the list. For investigations; `GET /api/admin/admin-audit-log/{id}`
+        returns any record by its ID either way. Any other value is refused with 400.
     AdminIpAllowlistAllowLockout:
       name: allow_lockout
       in: query

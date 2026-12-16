@@ -2414,12 +2414,16 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
       // Taken: from here on nothing turns the answer into a 500 (afterAccountDeletionTaken). The
       // authoritative record is the `user.deleted` lifecycle audit co-committed with the
       // acceptance; this operation audit and the cache invalidation are best effort (a failure
-      // of either cannot undo the deletion, so it is logged instead of answered as a 500).
+      // of either cannot undo the deletion, so it is logged instead of answered as a 500). When
+      // that acceptance record is this request's (it names this administrator and the deletion),
+      // only the user's history entry is written here: one deletion, one admin record. A request
+      // that adopted a deletion already accepted gets its own admin record, as before.
       await afterAccountDeletionTaken(c, 'delete_user_cache', () =>
         invalidateUserCache(c.env, tenantId, userId)
       );
       await afterAccountDeletionTaken(c, 'delete_admin_audit', () =>
         recordAdminOperationAudit(c, {
+          ...(result.acceptanceAudited ? { adminRecordCoCommitted: true as const } : {}),
           action: 'user.deleted',
           resourceType: 'user',
           resourceId: userId,

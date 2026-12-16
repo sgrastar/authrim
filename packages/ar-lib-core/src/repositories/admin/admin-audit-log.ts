@@ -19,6 +19,7 @@ import {
   confirmAdminAuditReceipt,
 } from '../../services/admin-audit-receipts';
 import { logIcebergDetailReference } from '../../services/log-iceberg-row-codec';
+import { adminAuditDefaultViewConditions } from '../../services/account-lifecycle/audit-visibility';
 import { requireTenantId } from '../tenant';
 import {
   BaseRepository,
@@ -83,6 +84,11 @@ export interface AdminAuditLogFilterOptions {
   ip_address?: string;
   from_timestamp?: number;
   to_timestamp?: number;
+  /**
+   * Also the account lifecycle protocol's own records (intents, a deletion's finalize), which a
+   * view leaves out by default (audit-visibility.ts). For investigations.
+   */
+  include_internal?: boolean;
 }
 
 /**
@@ -195,11 +201,24 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
    * failure, so the caller never acts on it.
    */
   async commitAuditLogWithReceipt(input: AdminAuditLogCreateInput): Promise<string> {
+    return (await this.commitAuditLogWithReceiptReporting(input)).id;
+  }
+
+  /**
+   * commitAuditLogWithReceipt, telling how the record under the ID came to be there: `written`
+   * (this input's content, refused otherwise: PostgreSQL's batch and the log store both reject
+   * other content under an ID they hold) or `existing` (a record an earlier commit under the same
+   * ID left before its receipt was kept and its receipt recovered: its content is not known to be
+   * this input's).
+   */
+  async commitAuditLogWithReceiptReporting(
+    input: AdminAuditLogCreateInput
+  ): Promise<{ id: string; stored: 'written' | 'existing' }> {
     if (this.adapter.getType() === 'postgres') {
       const prepared = await this.prepareAuditLog(input);
       await this.adapter.batch([...prepared.statements]);
       await prepared.confirm();
-      return prepared.id;
+      return { id: prepared.id, stored: 'written' };
     }
     if (!this.logEnv) throw new Error('log_iceberg_admin_writer_configuration_required');
     const { entry, write } = this.auditLogWrite(input);
@@ -207,12 +226,12 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
     // recovered from that record (its own HMAC and time), never written again with new content
     // (which the log store would refuse as a collision under the same ID).
     if (input.id !== undefined && (await this.recoverReceipt(entry.id, entry.tenant_id)))
-      return entry.id;
+      return { id: entry.id, stored: 'existing' };
     const record = await emitLogIcebergRow(this.logEnv, write);
     const receipt = adminAuditReceiptStatement(record, entry.tenant_id);
     await this.adapter.execute(receipt.sql, receipt.params);
     await confirmAdminAuditReceipt(this.adapter, record, entry.tenant_id);
-    return entry.id;
+    return { id: entry.id, stored: 'written' };
   }
 
   /**
@@ -389,6 +408,12 @@ export class AdminAuditLogRepository extends BaseRepository<AdminAuditLogEntity>
     if (filters.to_timestamp) {
       conditions.push('created_at <= ?');
       params.push(filters.to_timestamp);
+    }
+    // In the WHERE of both the count and the page, so a total always counts the rows shown.
+    if (!filters.include_internal) {
+      const hidden = adminAuditDefaultViewConditions();
+      conditions.push(...hidden.conditions);
+      params.push(...hidden.params);
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';

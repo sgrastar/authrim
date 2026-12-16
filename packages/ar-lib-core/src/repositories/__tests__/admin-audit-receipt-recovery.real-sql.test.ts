@@ -79,11 +79,21 @@ describe('admin audit receipt recovery (D1)', () => {
     await expect(repository.commitAuditLogWithReceipt(input(1_000))).rejects.toThrow(
       'crash_before_receipt'
     );
-    // The reconciler writes the same outcome ID later, with different content.
-    await expect(repository.commitAuditLogWithReceipt(input(2_000))).resolves.toBe(
-      'account-lifecycle-outcome:u:1'
-    );
+    // The reconciler writes the same outcome ID later, with different content: the record kept
+    // is the earlier one, reported as existing (its content is not this input's).
+    await expect(repository.commitAuditLogWithReceiptReporting(input(2_000))).resolves.toEqual({
+      id: 'account-lifecycle-outcome:u:1',
+      stored: 'existing',
+    });
     expect(emitted.calls).toBe(1);
+    // A record written by this commit is reported as written.
+    await expect(
+      repository.commitAuditLogWithReceiptReporting({
+        ...input(3_000),
+        id: 'account-lifecycle-outcome:u:2',
+      })
+    ).resolves.toEqual({ id: 'account-lifecycle-outcome:u:2', stored: 'written' });
+    expect(emitted.calls).toBe(2);
     expect(
       db
         .prepare("SELECT receipt_hmac, created_at FROM admin_audit_log WHERE event_kind='receipt'")

@@ -10,9 +10,19 @@ import { LIFECYCLE_DELETION_PLAN_KEY, type CoreLifecycleSnapshot } from './decid
 
 export type AccountDeletionKind = 'delete' | 'anonymize';
 
-/** The audit action of a kind's lifecycle intents. */
+/** The audit action of a kind's acceptance (its one record in an activity view). */
 export function accountDeletionAuditAction(kind: AccountDeletionKind) {
   return kind === 'anonymize' ? ('user.anonymized' as const) : ('user.deleted' as const);
+}
+
+/**
+ * The audit action of a kind's finalize (the system's move to `deleted`), apart from the
+ * acceptance's so an activity view shows the deletion once (audit-visibility.ts).
+ */
+export function accountDeletionFinalizeAuditAction(kind: AccountDeletionKind) {
+  return kind === 'anonymize'
+    ? ('user.anonymized.finalized' as const)
+    : ('user.deleted.finalized' as const);
 }
 
 /**
