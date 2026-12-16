@@ -225,6 +225,30 @@ describe('PUT end-user', () => {
   });
 });
 
+describe('saved but unreadable', () => {
+  it.each([
+    ['/e', BODY],
+    ['/p', { expected_revision: 3, enabled: true }],
+  ])('answers setting_saved_unreadable with no-store on %s', async (path, body) => {
+    let reads = 0;
+    mocks.loadRow.mockImplementation(async (_db: unknown, _t: string, kind: string) => {
+      reads += 1;
+      if (reads > 1) throw new Error('read-back failed');
+      return {
+        revision: 3,
+        document: kind === 'end_user_haip' ? END_USER_DOC : { enabled: false },
+        updatedAt: 50,
+        updatedBy: 'admin-0',
+      };
+    });
+    const response = await put(path, body);
+    expect(response.status).toBe(500);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect((await response.json<{ error: string }>()).error).toBe('setting_saved_unreadable');
+    expect(mocks.save).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('pre-authorized', () => {
   it('shows and saves the switch behind its own step-up operation', async () => {
     expect(await (await app().request('/p')).json()).toEqual({

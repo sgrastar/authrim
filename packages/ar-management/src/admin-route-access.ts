@@ -2717,6 +2717,18 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'pre-authorized credential issuance'
   ),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/wallets',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'end-user credential wallets read',
+  }),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/revoke-by-wallet',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'end-user credential revoke by wallet',
+  }),
   ...byMethod(
     '/api/admin/sign-in-confirmation-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,

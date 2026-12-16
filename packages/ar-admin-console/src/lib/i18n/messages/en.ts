@@ -25,6 +25,7 @@ import { enStorageTopology } from './storage-topology/en';
 import { enTeam } from './team/en';
 import { enAuthz } from './authz/en';
 import { enIpAllowlist } from './ip-allowlist/en';
+import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
 import { enTenants } from './tenants/en';
@@ -77,6 +78,7 @@ export const en = {
 	...enTeam,
 	...enAuthz,
 	...enIpAllowlist,
+	...enCredentialIssuance,
 	...enAccountPages,
 	...enMachineAccess,
 	...enTenants,
@@ -146,6 +148,7 @@ export const en = {
 	'nav.set.general': 'Basics',
 	'nav.set.domains': 'Custom domains',
 	'nav.set.compliance': 'Compliance',
+	'nav.set.credentialIssuance': 'Credential issuance',
 	'nav.set.team': 'Administrators',
 	'nav.set.teamGroups': 'Administrator groups',
 	'nav.set.teamRoles': 'Administrator roles',

@@ -121,6 +121,7 @@ export const DRAFT_PAGES: readonly DraftPage[] = [
 		note: 'A built page (Admin sign-in); the list of administrators is not built yet.'
 	},
 	{ id: 'settings/team-ip-allowlist', scope: 'tenant' },
+	{ id: 'settings/credential-issuance', scope: 'tenant' },
 	{ id: 'plat-tenants/discovery', scope: 'platform' },
 	{
 		id: 'plat-tenants/bulk-apply',

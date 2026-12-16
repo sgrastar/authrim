@@ -25,6 +25,7 @@ import { arStorageTopology } from './storage-topology/ar';
 import { arTeam } from './team/ar';
 import { arAuthz } from './authz/ar';
 import { arIpAllowlist } from './ip-allowlist/ar';
+import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
 import { arTenants } from './tenants/ar';
@@ -77,6 +78,7 @@ export const ar = {
 	...arTeam,
 	...arAuthz,
 	...arIpAllowlist,
+	...arCredentialIssuance,
 	...arAccountPages,
 	...arMachineAccess,
 	...arTenants,
@@ -146,6 +148,7 @@ export const ar = {
 	'nav.set.general': 'المعلومات الأساسية',
 	'nav.set.domains': 'النطاقات المخصصة',
 	'nav.set.compliance': 'الامتثال',
+	'nav.set.credentialIssuance': 'إصدار بيانات الاعتماد',
 	'nav.set.team': 'المسؤولون',
 	'nav.set.teamGroups': 'مجموعات المسؤولين',
 	'nav.set.teamRoles': 'أدوار المسؤولين',

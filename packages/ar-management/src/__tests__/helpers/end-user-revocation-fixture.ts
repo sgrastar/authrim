@@ -58,6 +58,9 @@ export interface CredentialSeed {
   generation?: number;
   revision?: number;
   reevaluateAt?: number | null;
+  /** The wallet client (default `wallet-<id>`) and creation time in epoch ms (default 1). */
+  wallet?: string;
+  createdAt?: number;
 }
 
 export interface EventSeed {
@@ -118,7 +121,7 @@ export function openRevocationStore(): RevocationStore {
            wallet_instance_key_thumbprint, included_claims, claims_digest,
            claims_digest_key_generation, policy_revision, consent_id, account_lifecycle_version,
            reevaluate_at)
-         VALUES (?, ?, ?, ?, 'vct', 'dc+sd-jwt', '{}', ?, 'list-1', 'list-internal', ?, 1, 1,
+         VALUES (?, ?, ?, ?, 'vct', 'dc+sd-jwt', '{}', ?, 'list-1', 'list-internal', ?, ?, 1,
                  'Cfg', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(
         `${seed.id}-internal`,
@@ -127,8 +130,9 @@ export function openRevocationStore(): RevocationStore {
         seed.user ?? `user-${seed.id}`,
         seed.status ?? 'active',
         seed.index ?? Number(seed.id.replace(/\D/gu, '') || 0) % 64,
+        seed.createdAt ?? 1,
         mode,
-        endUser ? `wallet-${seed.id}` : null,
+        endUser ? (seed.wallet ?? `wallet-${seed.id}`) : null,
         endUser ? `thumb-${seed.id}` : null,
         JSON.stringify(seed.includedClaims ?? ['given_name']),
         endUser ? (seed.digest ?? 'digest') : null,

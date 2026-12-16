@@ -361,6 +361,14 @@ export const API_GROUPS: readonly ApiGroup[] = [
 		note: 'Issuing and verifying flows are service flow connections.'
 	},
 	{
+		id: 'credential-issuance',
+		name: 'End-user credential issuance',
+		kind: 'settings',
+		page: 'settings/credential-issuance',
+		paths: [`${A}/credential-issuance`],
+		note: 'The end-user and pre-authorized switches, and revoking the credentials issued to one wallet type.'
+	},
+	{
 		id: 'tenant-policy',
 		name: 'Tenant policy profile',
 		kind: 'settings',

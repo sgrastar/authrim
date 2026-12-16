@@ -387,6 +387,10 @@ import {
   adminPreAuthorizedIssuanceGetHandler,
   adminPreAuthorizedIssuancePutHandler,
 } from './credential-issuance-admin';
+import {
+  adminEndUserRevokeByWalletHandler,
+  adminEndUserWalletsListHandler,
+} from './end-user-wallet-revocation-admin';
 import { revokeHandler, batchRevokeHandler } from './revoke';
 import {
   adminUserAssuranceEvidenceCreateHandler,
@@ -4077,6 +4081,11 @@ app.get('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistGetHandle
 app.put('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistPutHandler);
 app.get('/api/admin/credential-issuance/end-user', adminEndUserIssuanceGetHandler);
 app.put('/api/admin/credential-issuance/end-user', adminEndUserIssuancePutHandler);
+app.get('/api/admin/credential-issuance/end-user/wallets', adminEndUserWalletsListHandler);
+app.post(
+  '/api/admin/credential-issuance/end-user/revoke-by-wallet',
+  adminEndUserRevokeByWalletHandler
+);
 app.get('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuanceGetHandler);
 app.put('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuancePutHandler);
 app.get('/api/admin/client-trust-policies', adminClientTrustPoliciesListHandler);

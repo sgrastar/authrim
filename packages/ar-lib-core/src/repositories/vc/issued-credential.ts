@@ -315,7 +315,14 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
    */
   async findEndUserCredentialsForReview(
     tenantId: string,
-    criteria: { statuses: readonly CredentialStatus[]; policyRevisionBelow?: number },
+    criteria: {
+      statuses: readonly CredentialStatus[];
+      policyRevisionBelow?: number;
+      /** Only credentials issued to this wallet client. */
+      walletClientId?: string;
+      /** Only credentials created at or before this time (epoch milliseconds). */
+      createdAtOrBefore?: number;
+    },
     page: EndUserCredentialPageOptions = {}
   ): Promise<EndUserCredentialReviewPage> {
     if (criteria.statuses.length === 0) return { items: [], nextCursor: null };
@@ -329,7 +336,69 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
       conditions.push('policy_revision < ?');
       params.push(criteria.policyRevisionBelow);
     }
+    if (criteria.walletClientId !== undefined) {
+      conditions.push('wallet_client_id = ?');
+      params.push(criteria.walletClientId);
+    }
+    if (criteria.createdAtOrBefore !== undefined) {
+      conditions.push('created_at <= ?');
+      params.push(criteria.createdAtOrBefore);
+    }
     return this.reviewPage(conditions, params, page);
+  }
+
+  /**
+   * The wallet clients holding a tenant's end-user HAIP credentials in `statuses`, with how many
+   * each holds, sorted by client id and capped at `limit` (1..500).
+   */
+  async countEndUserCredentialsByWallet(
+    tenantId: string,
+    statuses: readonly CredentialStatus[],
+    limit = 200,
+    createdAtOrBefore?: number
+  ): Promise<{ clientId: string; credentialCount: number }[]> {
+    if (statuses.length === 0) return [];
+    const capped = Math.min(Math.max(Math.trunc(limit) || 1, 1), MAX_REVIEW_PAGE);
+    const rows = await this.adapter.query<{ client_id: string; credential_count: number | string }>(
+      `SELECT wallet_client_id AS client_id, COUNT(*) AS credential_count FROM issued_credentials
+        WHERE tenant_id = ? AND issuance_mode = 'end_user_haip' AND wallet_client_id IS NOT NULL
+          AND status IN (${statuses.map(() => '?').join(', ')})
+          ${createdAtOrBefore === undefined ? '' : 'AND created_at <= ?'}
+        GROUP BY wallet_client_id ORDER BY wallet_client_id ASC LIMIT ?`,
+      [
+        tenantId,
+        ...statuses,
+        ...(createdAtOrBefore === undefined ? [] : [createdAtOrBefore]),
+        capped,
+      ]
+    );
+    return rows.map((row) => ({
+      clientId: row.client_id,
+      credentialCount: Number(row.credential_count),
+    }));
+  }
+
+  /** How many end-user HAIP credentials of one wallet client are in `statuses`. */
+  async countEndUserCredentialsOfWallet(
+    tenantId: string,
+    walletClientId: string,
+    statuses: readonly CredentialStatus[],
+    createdAtOrBefore?: number
+  ): Promise<number> {
+    if (statuses.length === 0) return 0;
+    const row = await this.adapter.queryOne<{ n: number | string }>(
+      `SELECT COUNT(*) AS n FROM issued_credentials
+        WHERE tenant_id = ? AND issuance_mode = 'end_user_haip' AND wallet_client_id = ?
+          AND status IN (${statuses.map(() => '?').join(', ')})
+          ${createdAtOrBefore === undefined ? '' : 'AND created_at <= ?'}`,
+      [
+        tenantId,
+        walletClientId,
+        ...statuses,
+        ...(createdAtOrBefore === undefined ? [] : [createdAtOrBefore]),
+      ]
+    );
+    return Number(row?.n ?? 0);
   }
 
   /**

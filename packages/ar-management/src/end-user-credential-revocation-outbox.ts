@@ -35,6 +35,7 @@ import {
   type EndUserReviewDependencies,
   type RevocationLogger,
 } from './end-user-credential-review';
+import { WALLET_REVOKE_EVENT_TYPE, processWalletRevokeEvent } from './end-user-wallet-revocation';
 
 export const END_USER_REVOCATION_LEASE_SECONDS = 120;
 export const END_USER_REVOCATION_RETENTION_SECONDS = 30 * 24 * 60 * 60;
@@ -434,7 +435,11 @@ export async function processEndUserCredentialRevocation(
         state.result.eventsDeadLettered += 1;
         continue;
       }
-      if (claim.event_type !== 'policy.revoke' && claim.event_type !== 'policy.reevaluate') {
+      if (
+        claim.event_type !== 'policy.revoke' &&
+        claim.event_type !== 'policy.reevaluate' &&
+        claim.event_type !== WALLET_REVOKE_EVENT_TYPE
+      ) {
         log.error('End-user credential revocation: unknown event type', {
           tenantId,
           eventId: claim.id,
@@ -445,7 +450,19 @@ export async function processEndUserCredentialRevocation(
         continue;
       }
       try {
-        outcome = await processEvent(ctx, claim, ownerId, state, clock);
+        if (claim.event_type === WALLET_REVOKE_EVENT_TYPE) {
+          const budget = { credentialsLeft: state.credentialsLeft, revoked: 0 };
+          try {
+            outcome = await processWalletRevokeEvent(ctx, claim, budget, () =>
+              extendLease(adapter, tenantId, ownerId, claim, clock())
+            );
+          } finally {
+            state.credentialsLeft = budget.credentialsLeft;
+            state.result.revoked += budget.revoked;
+          }
+        } else {
+          outcome = await processEvent(ctx, claim, ownerId, state, clock);
+        }
       } catch (error) {
         if (error instanceof StaleLeaseError) throw error;
         log.error(

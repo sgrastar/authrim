@@ -24,6 +24,7 @@ import { jaStorageTopology } from './storage-topology/ja';
 import { jaTeam } from './team/ja';
 import { jaAuthz } from './authz/ja';
 import { jaIpAllowlist } from './ip-allowlist/ja';
+import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
@@ -79,6 +80,7 @@ export const ja = {
 	...jaTeam,
 	...jaAuthz,
 	...jaIpAllowlist,
+	...jaCredentialIssuance,
 	...jaAccountPages,
 	...jaMachineAccess,
 	...jaTenants,
@@ -148,6 +150,7 @@ export const ja = {
 	'nav.set.general': '基本情報',
 	'nav.set.domains': 'カスタムドメイン',
 	'nav.set.compliance': 'コンプライアンス',
+	'nav.set.credentialIssuance': 'クレデンシャル発行',
 	'nav.set.team': '管理者ユーザー',
 	'nav.set.teamGroups': '管理者グループ',
 	'nav.set.teamRoles': '管理者ロール',
