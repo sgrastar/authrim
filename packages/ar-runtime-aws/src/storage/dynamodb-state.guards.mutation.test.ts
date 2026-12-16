@@ -294,6 +294,14 @@ describe('DynamoAuthorizationCodeStore', () => {
       { subjectType: '' },
       { ttlSeconds: 3601 },
       { maxCodesPerUser: 10_001 },
+      // Wallet grant fields are not part of the AWS profile.
+      { purpose: 'admin_credential' },
+      { purpose: 'end_user_identity_credential' },
+      { walletInstanceKeyThumbprint: 'T'.repeat(43) },
+      { claimsDigest: 'ab'.repeat(32) },
+      { claimsDigestKeyGeneration: 1 },
+      { policyRevision: 1 },
+      { consentId: 'consent-1' },
     ];
     for (const c of cases) {
       await expect(codes.store(request(c))).rejects.toThrow(UNSUPPORTED);

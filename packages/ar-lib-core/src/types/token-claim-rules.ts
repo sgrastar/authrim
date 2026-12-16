@@ -189,6 +189,9 @@ export const RESERVED_CLAIMS = [
   'authrim_subject_principal',
   // Written by the token endpoint for a wallet that authenticated with its client attestation.
   'attestation_authenticated',
+  // What a wallet grant is for and whose sign-in produced it: written by the token endpoint only.
+  'authrim_grant_purpose',
+  'authrim_grant_subject_type',
   'original_issuer',
   // A person's identity assurance: computed from their evidence when an ID token or UserInfo
   // response is made, never stated by a rule (assurance.enabled, the evidence, the claim request

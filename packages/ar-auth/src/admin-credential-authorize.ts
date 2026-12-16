@@ -248,17 +248,25 @@ export async function handleAdminCredentialAuthorize(
   if (!eligible) return deny(c, input, 'not_eligible', admin.userId);
 
   // One use of the pushed request: consumed only now, with everything else settled.
+  // The instance key the wallet's attestation carried at PAR; only a record written after the
+  // field existed has it.
+  let walletInstanceKeyThumbprint: string | undefined;
   try {
     const parsedPar = parsePARRequestUri(input.requestUri);
     const stub = parsedPar
       ? getPARRequestStoreByUri(c.env, input.requestUri, tenantId).stub
       : c.env.PAR_REQUEST_STORE.get(c.env.PAR_REQUEST_STORE.idFromName(input.clientId));
-    await stub.consumeRequestRpc({
+    const consumed = await stub.consumeRequestRpc({
       requestUri: input.requestUri,
       tenant_id: tenantId,
       client_id: input.clientId,
       expected_authorization_server: 'default',
     });
+    const thumbprint = (consumed as { wallet_instance_key_thumbprint?: unknown } | undefined)
+      ?.wallet_instance_key_thumbprint;
+    if (typeof thumbprint === 'string' && thumbprint !== '') {
+      walletInstanceKeyThumbprint = thumbprint;
+    }
   } catch {
     return deny(c, input, 'par_invalid', admin.userId);
   }
@@ -307,6 +315,8 @@ export async function handleAdminCredentialAuthorize(
       resource: input.resource,
       authorizationServer: 'default',
       subjectType: 'admin_user',
+      purpose: 'admin_credential',
+      ...(walletInstanceKeyThumbprint ? { walletInstanceKeyThumbprint } : {}),
       ...(input.pushedSignedRequest ? { pushedSignedRequest: true } : {}),
     });
   } catch (error) {

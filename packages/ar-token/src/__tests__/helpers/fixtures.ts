@@ -322,6 +322,15 @@ export interface TestAuthCodeData {
   sessionId?: string;
   authorizationDetails?: string; // JSON string
   releaseApproval?: string[]; // Claim names the information release was approved for ('*': all)
+  // What the code store reports besides (wallet grants, phase 1B); all optional.
+  subjectType?: 'end_user' | 'admin_user';
+  authorizationServer?: string;
+  purpose?: 'admin_credential' | 'end_user_identity_credential';
+  walletInstanceKeyThumbprint?: string;
+  claimsDigest?: string;
+  claimsDigestKeyGeneration?: number;
+  policyRevision?: number;
+  consentId?: string;
   replayAttack?: {
     accessTokenJti?: string;
     refreshTokenJti?: string;

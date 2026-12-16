@@ -5,7 +5,8 @@
  * The claims are the golden of ar-token (`admin-grant-token-claims.json`), read from there on
  * purpose: this test is the consumer end of that artifact. The signature, the issuer, the
  * audience, the wallet marker and the key binding are real; only the account and consent reads are
- * stubbed.
+ * stubbed. B5 added the two grant claims to the golden; the token of before them (the same golden
+ * without those claims) is still accepted, and reported without a grant.
  */
 import { readFileSync } from 'node:fs';
 import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
@@ -73,6 +74,29 @@ const sign = (claims: Record<string, unknown>) =>
 describe('credential endpoint accepts the administrator wallet grant token (golden)', () => {
   it('validates the claims the token endpoint signs today', async () => {
     const claims = goldenClaims();
+    const result = await validateOpAccessToken(env, await sign(claims), {
+      issuer: claims.iss as string,
+      tenantId: 'default',
+      now: NOW * 1000,
+    });
+    expect(result).toEqual({
+      valid: true,
+      userId: 'admin-1',
+      tenantId: 'default',
+      clientId: 'keyring-wallet',
+      jti: 'jti-golden',
+      scopes: ['authrim_admin_credential'],
+      jkt: 'A'.repeat(43),
+      expiresAt: NOW + 600,
+      purpose: 'admin_credential',
+      subjectType: 'admin_user',
+    });
+  });
+
+  it('still validates the token of before the grant claims existed, and reports no grant', async () => {
+    const claims = goldenClaims();
+    delete claims.authrim_grant_purpose;
+    delete claims.authrim_grant_subject_type;
     const result = await validateOpAccessToken(env, await sign(claims), {
       issuer: claims.iss as string,
       tenantId: 'default',

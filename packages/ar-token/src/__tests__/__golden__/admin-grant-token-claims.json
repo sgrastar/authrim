@@ -6,5 +6,9 @@
   "client_id": "keyring-wallet",
   "token_use": "access",
   "attestation_authenticated": true,
-  "cnf": { "jkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+  "cnf": {
+    "jkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  "authrim_grant_purpose": "admin_credential",
+  "authrim_grant_subject_type": "admin_user"
 }

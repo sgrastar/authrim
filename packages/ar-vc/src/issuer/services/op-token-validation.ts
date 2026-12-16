@@ -17,6 +17,12 @@ import {
   findOAuthClientConsentRevocation,
   getRevocationStoreByJti,
   isAccessTokenConsentWithdrawn,
+  isWalletGrantPurpose,
+  isWalletGrantSubjectType,
+  WALLET_GRANT_PURPOSE_CLAIM,
+  WALLET_GRANT_SUBJECT_TYPE_CLAIM,
+  type WalletGrantPurpose,
+  type WalletGrantSubjectType,
   resolveIssuedTokenAccount,
   resolveTenantMetadataContext,
   type Env as CoreEnv,
@@ -53,6 +59,12 @@ export type OpTokenResult =
       jkt: string;
       /** Epoch seconds. */
       expiresAt: number;
+      /**
+       * What the grant is for and whose sign-in produced it, from the token's grant claims. Both
+       * are absent on a token issued before the claims existed (administrator tokens only).
+       */
+      purpose?: WalletGrantPurpose;
+      subjectType?: WalletGrantSubjectType;
     }
   | { valid: false; error: string };
 
@@ -150,6 +162,17 @@ export async function validateOpAccessToken(
     if (!cnf || typeof cnf.jkt !== 'string' || !JKT.test(cnf.jkt)) {
       return fail('Token is not DPoP-bound');
     }
+    // The grant claims: both or neither. A token without them is the older administrator token;
+    // whether that is acceptable is decided per configuration at the credential endpoint.
+    const purposeClaim = payload[WALLET_GRANT_PURPOSE_CLAIM];
+    const subjectTypeClaim = payload[WALLET_GRANT_SUBJECT_TYPE_CLAIM];
+    let grant: { purpose: WalletGrantPurpose; subjectType: WalletGrantSubjectType } | undefined;
+    if (purposeClaim !== undefined || subjectTypeClaim !== undefined) {
+      if (!isWalletGrantPurpose(purposeClaim) || !isWalletGrantSubjectType(subjectTypeClaim)) {
+        return fail('Invalid grant purpose');
+      }
+      grant = { purpose: purposeClaim, subjectType: subjectTypeClaim };
+    }
     return {
       valid: true,
       userId: account.userId,
@@ -159,6 +182,7 @@ export async function validateOpAccessToken(
       scopes,
       jkt: cnf.jkt,
       expiresAt: payload.exp,
+      ...(grant ?? {}),
     };
   } catch (error) {
     log.warn('OP access token validation failed', { reason: (error as Error).name });

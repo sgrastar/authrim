@@ -101,6 +101,9 @@ describe('DynamoDB state boundary', () => {
       f.authorizationCodes.store({ ...code, redirectUri: 'https://external.test' })
     ).rejects.toThrow('aws_authorization_code_profile_unsupported');
     await expect(
+      f.authorizationCodes.store({ ...code, purpose: 'admin_credential' } as never)
+    ).rejects.toThrow('aws_authorization_code_profile_unsupported');
+    await expect(
       f.rateLimit.check({ key: 'key', windowSeconds: 0, maxRequests: 1 })
     ).rejects.toThrow();
     await expect(
