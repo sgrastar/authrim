@@ -16,7 +16,10 @@
  * the Core reader; each is recorded as an intent, a marker committed with the change and an outcome.
  * `m4_clients`: `m3_directory` plus the client create and delete, with the `clients` grant, the
  * Core writer role's client rights and the Lookup writer role (the clients' discovery aliases, in
- * the environment's Lookup database), recorded the same way.
+ * the environment's Lookup database), recorded the same way. `m5_users`: `m4_clients` plus the
+ * end users' create and delete, with the `users` grant, the Core and Lookup writers' user rights
+ * and the PII writer role in place of the PII reader (a new environment only: it needs the PII
+ * writer and the tombstone keyring of its deployment secret, and exactly one Lookup key).
  */
 import { isAwsUiOrigin } from '../ui/runtime-ui-config';
 
@@ -26,7 +29,8 @@ export type AwsAdminApiRouteProfile =
   | 'm1_settings'
   | 'm2_admin'
   | 'm3_directory'
-  | 'm4_clients';
+  | 'm4_clients'
+  | 'm5_users';
 
 export interface AwsAdminApiConfig {
   /**
@@ -36,7 +40,7 @@ export interface AwsAdminApiConfig {
   profile: AwsAdminApiRouteProfile;
   /**
    * The Admin API mode: `read_only`, or `read_write` together with a writing profile
-   * (`m1_settings`, `m2_admin`, `m3_directory`, `m4_clients`) and nothing else: that profile's allowlist is then the only thing
+   * (`m1_settings`, `m2_admin`, `m3_directory`, `m4_clients`, `m5_users`) and nothing else: that profile's allowlist is then the only thing
    * that keeps other writes out.
    */
   mode: 'read_only' | 'read_write';
@@ -51,6 +55,7 @@ const PROFILES: ReadonlySet<string> = new Set<AwsAdminApiRouteProfile>([
   'm2_admin',
   'm3_directory',
   'm4_clients',
+  'm5_users',
 ]);
 const MODES: ReadonlySet<string> = new Set(['read_only', 'read_write']);
 export const AWS_ADMIN_API_MODE_PROFILE_MISMATCH = 'aws_admin_api_mode_profile_mismatch';
@@ -101,6 +106,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES = {
   m2_admin: true,
   m3_directory: true,
   m4_clients: true,
+  m5_users: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 /**
@@ -114,6 +120,7 @@ export const AWS_ADMIN_API_PROFILE_WRITES_CORE = {
   m2_admin: false,
   m3_directory: true,
   m4_clients: true,
+  m5_users: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_CORE_WRITER_DATABASE_URL_REQUIRED =
@@ -130,10 +137,29 @@ export const AWS_ADMIN_API_PROFILE_WRITES_LOOKUP = {
   m2_admin: false,
   m3_directory: false,
   m4_clients: true,
+  m5_users: true,
 } as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
 
 export const AWS_ADMIN_API_LOOKUP_WRITER_DATABASE_URL_REQUIRED =
   'aws_admin_api_lookup_writer_database_url_required';
+
+/**
+ * Whether a route profile writes the PII database (through the PII writer role, never the
+ * reader): `m5_users`, which creates and deletes end users. Total over the profiles, like
+ * AWS_ADMIN_API_PROFILE_WRITES.
+ */
+export const AWS_ADMIN_API_PROFILE_WRITES_PII = {
+  m0: false,
+  m0_setup: false,
+  m1_settings: false,
+  m2_admin: false,
+  m3_directory: false,
+  m4_clients: false,
+  m5_users: true,
+} as const satisfies Record<AwsAdminApiRouteProfile, boolean>;
+
+export const AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED =
+  'aws_admin_api_pii_writer_database_url_required';
 
 /** Whether this composition lets administrative writes reach ar-management's handlers. */
 export function awsAdminApiComposesWrites(config: AwsAdminApiConfig): boolean {
@@ -186,6 +212,11 @@ export interface AwsAdminApiSecretFields {
    * profile that writes the Lookup database (`m4_clients`), and never the owner's URL.
    */
   adminLookupWriterDatabaseUrl?: string;
+  /**
+   * The Admin API's PII writer role's URL (`<pii database>_admin_writer`); used only by a profile
+   * that writes the PII database, and never the owner's URL.
+   */
+  adminPiiWriterDatabaseUrl?: string;
   /** The tenant's own (owner) URLs, only to refuse a reader URL that names the same user. */
   coreDatabaseUrl?: string;
   piiDatabaseUrl?: string;
@@ -268,6 +299,38 @@ export function assertAwsAdminApiSecrets(secrets: AwsAdminApiSecretFields): void
     )
       throw new Error('aws_admin_api_writer_database_url_invalid');
   }
+  if (secrets.adminPiiWriterDatabaseUrl !== undefined) {
+    // Its own login role: never an owner (the Lookup database's included), a reader, the Core or
+    // Lookup writer, or the Admin runtime role.
+    const writer = databaseUser(secrets.adminPiiWriterDatabaseUrl);
+    if (
+      writer === undefined ||
+      writer === '' ||
+      owners.includes(writer) ||
+      writer === databaseUser(secrets.lookupDatabaseOwnerUrl) ||
+      writer === databaseUser(secrets.adminCoreDatabaseUrl) ||
+      writer === databaseUser(secrets.adminPiiDatabaseUrl) ||
+      writer === databaseUser(secrets.adminCoreWriterDatabaseUrl) ||
+      writer === databaseUser(secrets.adminLookupWriterDatabaseUrl) ||
+      writer === databaseUser(secrets.adminDatabaseUrl)
+    )
+      throw new Error('aws_admin_api_writer_database_url_invalid');
+  }
+}
+
+/**
+ * The PII URL the admin Env connects with for a route profile: the writer's for a profile that
+ * writes the PII database (refused without it), otherwise the SELECT-only reader's. A writer URL
+ * is never used by any other profile.
+ */
+export function awsAdminPiiDatabaseUrl(
+  config: Pick<AwsAdminApiConfig, 'profile'>,
+  urls: { adminPiiDatabaseUrl: string; adminPiiWriterDatabaseUrl?: string }
+): string {
+  if (!AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile]) return urls.adminPiiDatabaseUrl;
+  if (urls.adminPiiWriterDatabaseUrl === undefined)
+    throw new Error(AWS_ADMIN_API_PII_WRITER_DATABASE_URL_REQUIRED);
+  return urls.adminPiiWriterDatabaseUrl;
 }
 
 /**

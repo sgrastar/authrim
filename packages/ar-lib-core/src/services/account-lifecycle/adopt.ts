@@ -28,6 +28,14 @@ import type {
 } from '../../durable-objects/SessionRevocationStore';
 
 export const LIFECYCLE_DIVERGENCE_TERMINAL = 'lifecycle_divergence_terminal';
+
+/**
+ * A lifecycle operation id an authentication state records (every runtime's state store): the
+ * credential id characters plus `#`, which an account deletion's finalize operation carries
+ * (`<deletion id>#deleted`, accountDeletionFinalizeOperationId). Only for the lifecycle
+ * operation: credential ids, receipt owners and Support Ops operation ids keep the narrower rule.
+ */
+export const ACCOUNT_LIFECYCLE_OPERATION_ID = /^[a-zA-Z0-9_.:#-]{1,256}$/u;
 /** The operation a state records after following a Core snapshot that recorded none. */
 export const CORE_FOLLOW_OPERATION = 'core-follow';
 

@@ -10,6 +10,7 @@ import {
   ensureDatabaseAdapter,
   signLookupShardRegistry,
   type AccountDirectoryPublication,
+  type AccountDirectoryRemovalPublication,
   type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
@@ -20,6 +21,7 @@ import {
   processAccountLifecycleEventForOperation,
 } from '../directory-scheduled';
 import { AccountCreationOperationRepository } from '../account-creation-operation';
+import { withLostResponse } from './helpers/lost-response-d1';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -552,6 +554,114 @@ describe('directory routing outbox processor', () => {
     ).toEqual({ status: 'succeeded', attempt_count: 1 });
   });
 
+  it('takes the account event targets from ACCOUNT_EVENT_TARGETS before the plugin runner', async () => {
+    insertOutbox();
+    await operationRepository().recordDirectoryOutcome({
+      publication: value,
+      outcome: 'succeeded',
+      now: NOW,
+    });
+    const resolveAccountEventInstallations = vi.fn(async () => [
+      { installationId: 'installation-runner', capability: 'hook.account.lifecycle' as const },
+    ]);
+    const resolveTargets = vi.fn(async () => [
+      { installationId: 'installation-port', capability: 'hook.account.lifecycle' as const },
+    ]);
+    const settings = new Map<string, string>();
+    const workerEnv = env() as Env & Record<string, unknown>;
+    workerEnv.PLUGIN_RUNNER = {
+      ...gateService(),
+      resolveAccountEventInstallations,
+    } as unknown as Env['PLUGIN_RUNNER'];
+    workerEnv.ACCOUNT_EVENT_TARGETS = { resolve: resolveTargets };
+    workerEnv.SETTINGS = {
+      get: async (key: string) => settings.get(key) ?? null,
+      put: async (key: string, value: string) => {
+        settings.set(key, value);
+      },
+    } as unknown as Env['SETTINGS'];
+
+    await expect(
+      processAccountLifecycleEventForOperation(workerEnv, tenant.binding, {
+        tenantId: value.tenantId,
+        operationId: value.operationId,
+        now: NOW,
+      })
+    ).resolves.toBe(true);
+    expect(resolveTargets).toHaveBeenCalledTimes(1);
+    expect(resolveTargets).toHaveBeenCalledWith('tenant-a');
+    expect(resolveAccountEventInstallations).not.toHaveBeenCalled();
+    expect(
+      tenantDatabase
+        .prepare(
+          `SELECT plugin_installation_id FROM core_event_outbox WHERE outbox_kind = 'plugin_hook'`
+        )
+        .all()
+    ).toEqual([{ plugin_installation_id: 'installation-port' }]);
+  });
+
+  it.each([
+    ['a transient error', () => new Error('D1_ERROR: Network connection lost')],
+    [
+      'a UNIQUE constraint error',
+      () => new Error('D1_ERROR: UNIQUE constraint failed: core_event_outbox.id'),
+    ],
+  ] as const)(
+    'surfaces %s from a lost lifecycle event claim as it is, after one commit',
+    async (_name, make) => {
+      insertOutbox();
+      await operationRepository().recordDirectoryOutcome({
+        publication: value,
+        outcome: 'succeeded',
+        now: NOW,
+      });
+      const failure = make();
+      const losing = withLostResponse(
+        tenant.binding,
+        "SET status = 'leased', attempt_count = attempt_count + 1",
+        failure
+      );
+      await expect(
+        processAccountLifecycleEventForOperation(env(), losing.binding, {
+          tenantId: value.tenantId,
+          operationId: value.operationId,
+          now: NOW,
+        })
+      ).rejects.toBe(failure);
+      expect(losing.commits()).toBe(1);
+      expect(
+        tenantDatabase
+          .prepare(
+            `SELECT status, attempt_count FROM core_event_outbox
+              WHERE outbox_kind = 'account_lifecycle' LIMIT 1`
+          )
+          .get()
+      ).toEqual({ status: 'leased', attempt_count: 1 });
+    }
+  );
+
+  it('surfaces a lost routing claim response as it is, after one commit', async () => {
+    insertOutbox();
+    const failure = new Error('D1_ERROR: Network connection lost');
+    const losing = withLostResponse(
+      tenant.binding,
+      "WHERE id = ? AND outbox_kind = 'account_routing' AND (",
+      failure
+    );
+    const workerEnv = env() as Env & Record<string, unknown>;
+    workerEnv.TDB_USERS_1 = losing.binding;
+    await expect(run(workerEnv)).rejects.toBe(failure);
+    expect(losing.commits()).toBe(1);
+    expect(
+      tenantDatabase
+        .prepare(
+          `SELECT status, attempt_count FROM core_event_outbox
+            WHERE outbox_kind = 'account_routing' LIMIT 1`
+        )
+        .get()
+    ).toEqual({ status: 'leased', attempt_count: 1 });
+  });
+
   describe('external plugin code is allowed per tenant (plugin.enabled)', () => {
     const installation = [
       { installationId: 'installation-a', capability: 'hook.account.lifecycle' as const },
@@ -846,6 +956,96 @@ describe('directory routing outbox processor', () => {
     ]);
   });
 
+  it.each([
+    { lifecycleBatchSize: undefined, succeeded: 2 },
+    { lifecycleBatchSize: 1, succeeded: 1 },
+  ])(
+    'checks the deadline between lifecycle event batches of $lifecycleBatchSize',
+    async ({ lifecycleBatchSize, succeeded }) => {
+      insertOutbox();
+      insertIdentifierReservation();
+      await operationRepository().recordDirectoryOutcome({
+        publication: value,
+        outcome: 'succeeded',
+        now: NOW,
+      });
+      tenantDatabase.exec(
+        `INSERT INTO identity_subjects (
+           id, tenant_id, subject_type, lifecycle_state, created_at, updated_at
+         ) VALUES ('subject:user-b', 'tenant-a', 'person', 'active', ${NOW}, ${NOW});
+         INSERT INTO identity_accounts (
+           id, tenant_id, user_id, account_type, lifecycle_state,
+           primary_subject_id, created_at, updated_at
+         ) VALUES (
+           'account:user-b', 'tenant-a', 'user-b', 'end_user', 'active',
+           'subject:user-b', ${NOW - 1}, ${NOW}
+         );
+         INSERT INTO identity_onboarding_operations (
+           operation_id, operation_kind, tenant_id, actor_id, idempotency_key,
+           allocation_idempotency_key, request_hash, user_id, account_id,
+           status, publication_json, created_at, completed_at, updated_at
+         ) VALUES (
+           'operation-account-b', 'account_creation', 'tenant-a', 'admin-b', 'source-request-b',
+           'account-create:${'c'.repeat(64)}', '${'d'.repeat(64)}', 'user-b', 'account:user-b',
+           'succeeded', NULL, ${NOW - 1}, ${NOW - 1}, ${NOW - 1}
+         );
+         INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, event_version,
+           subject_type, subject_id, operation_id, payload_json, status,
+           attempt_count, created_at, updated_at
+         ) VALUES (
+           'account-event:user-b', 'tenant-a', 'account_lifecycle', 'account.lifecycle',
+           'account.created', 1, 'account', 'account:user-b', 'operation-account-b',
+           '{"tenantId":"tenant-a","accountId":"account:user-b","userId":"user-b","eventType":"account.created","eventVersion":1}',
+           'pending', 0, ${NOW - 1}, ${NOW - 1}
+         );`
+      );
+      let nowMs = NOW * 1000;
+      const workerEnv = env() as Env & Record<string, unknown>;
+      workerEnv.PLUGIN_RUNNER = {
+        ...gateService(),
+        resolveAccountEventInstallations: vi.fn(async () => {
+          nowMs += 1600;
+          return [];
+        }),
+      } as unknown as Env['PLUGIN_RUNNER'];
+      const settings = new Map<string, string>();
+      workerEnv.SETTINGS = {
+        get: async (key: string) => settings.get(key) ?? null,
+        put: async (key: string, value: string) => {
+          settings.set(key, value);
+        },
+      } as unknown as Env['SETTINGS'];
+
+      // No routing work waits: the lifecycle events are the whole visit.
+      tenantDatabase.exec(
+        `UPDATE core_event_outbox SET status = 'succeeded' WHERE outbox_kind = 'account_routing'`
+      );
+      await createRoutingOutboxProcessor(workerEnv, {
+        operationRepositoryForTenant: async () => operationRepository(),
+      })({
+        adapter: {} as DatabaseAdapter,
+        jobClass: 'routing_outbox',
+        cursor: {},
+        rowLimit: 100,
+        // The first event's target lookup takes the clock past it.
+        deadlineMs: NOW * 1000 + 1000,
+        ownerId: 'directory-owner',
+        fencingToken: 1,
+        nowMs: () => nowMs,
+        ...(lifecycleBatchSize === undefined ? {} : { lifecycleBatchSize }),
+      });
+      expect(
+        tenantDatabase
+          .prepare(
+            `SELECT COUNT(*) AS count FROM core_event_outbox
+              WHERE outbox_kind = 'account_lifecycle' AND status = 'succeeded'`
+          )
+          .get()
+      ).toEqual({ count: succeeded });
+    }
+  );
+
   it('processes a lifecycle event for a canonical symbol-prefixed NanoID', async () => {
     const userId = `-${'a'.repeat(20)}`;
     value = await publication(userId);
@@ -1068,6 +1268,105 @@ describe('directory routing outbox processor', () => {
       status: 'blocked',
       last_error_code: 'directory_routing_retry_budget_exhausted',
     });
+  });
+
+  /**
+   * A removal of the published account, accepted `ageSeconds` ago: an account deletion's row
+   * (`account-routing-removal:account-delete:…`) or an identifier unlink's.
+   */
+  async function insertRemoval(kind: 'account' | 'identifier', ageSeconds: number) {
+    const operationId =
+      kind === 'account' ? `account-delete:${'d'.repeat(64)}` : 'identifier-remove-a';
+    const removal: AccountDirectoryRemovalPublication = {
+      operationId,
+      tenantId: value.tenantId,
+      accountId: value.accountId,
+      idempotencyKey: operationId,
+      routeProjection: value.routeProjection,
+      scope: kind,
+      indexes:
+        kind === 'account'
+          ? value.indexes
+          : value.indexes.filter((index) => index.indexKind === 'email_exact'),
+    };
+    if (kind === 'account')
+      tenantDatabase.exec(
+        `UPDATE identity_accounts SET lifecycle_state = 'deleting', directory_publication_state = 'disabled'
+          WHERE id = 'account:user-a'`
+      );
+    const id = `account-routing-removal:${operationId}`;
+    tenantDatabase
+      .prepare(
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           route_generation, route_schema_version, hmac_key_generation, payload_json, status,
+           attempt_count, created_at, updated_at
+         ) VALUES (?, 'tenant-a', 'account_routing', 'account.routing', ?, 'account', ?, 1, 1, 1,
+                   ?, 'pending', 0, ?, ?)`
+      )
+      .run(
+        id,
+        kind === 'account' ? 'account_deleted' : 'identifier_removed',
+        value.accountId,
+        JSON.stringify(removal),
+        NOW - ageSeconds,
+        NOW - ageSeconds
+      );
+    return id;
+  }
+
+  const outboxRow = (id: string) =>
+    tenantDatabase
+      .prepare(`SELECT status, last_error_code FROM core_event_outbox WHERE id = ?`)
+      .get(id);
+
+  /** The published account: its routing row succeeded and its Lookup rows active. */
+  async function published() {
+    insertOutbox();
+    insertIdentifierReservation();
+    await expect(run(env())).resolves.toMatchObject({ processedRows: 1 });
+  }
+
+  it('removes an account deletion accepted three hours ago instead of blocking it (no age budget)', async () => {
+    await published();
+    const id = await insertRemoval('account', 3 * 60 * 60);
+
+    await run(env());
+    expect(outboxRow(id)).toEqual({ status: 'succeeded', last_error_code: null });
+    expect(
+      lookupDatabase
+        .prepare(`SELECT DISTINCT lifecycle_state, runtime_route_status FROM lookup_identifiers`)
+        .all()
+    ).toEqual([{ lifecycle_state: 'disabled', runtime_route_status: 'disabled' }]);
+  });
+
+  it('retries a failed account deletion removal past the age budget, never blocking it', async () => {
+    await published();
+    const id = await insertRemoval('account', 3 * 60 * 60);
+
+    await run(env({ includeLookup: false }));
+    expect(outboxRow(id)).toEqual({
+      status: 'retry',
+      last_error_code: 'directory_routing_retryable',
+    });
+  });
+
+  it('still blocks an identifier removal past the age budget (only account deletions are exempt)', async () => {
+    await published();
+    const id = await insertRemoval('identifier', 3 * 60 * 60);
+
+    await run(env());
+    expect(outboxRow(id)).toEqual({
+      status: 'blocked',
+      last_error_code: 'directory_routing_retry_budget_exhausted',
+    });
+    expect(
+      lookupDatabase
+        .prepare(
+          `SELECT COUNT(*) AS count FROM lookup_identifiers WHERE lifecycle_state = 'active'`
+        )
+        .get()
+    ).toEqual({ count: 2 });
   });
 
   it('blocks a payload containing an unexpected raw email without touching Lookup', async () => {

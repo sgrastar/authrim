@@ -89,6 +89,15 @@ const databaseUrl = (globalThis as { process?: { env?: Record<string, string | u
       await expect(b.adoptCoreLifecycleRpc(...ids, 'active', 6_000, 'op-x', 6_000)).rejects.toThrow(
         'lifecycle_divergence_terminal'
       );
+      // An account deletion's finalize operation (`<deletion id>#deleted`) is adopted; an id with
+      // any other character is still refused before a statement.
+      await expect(
+        b.adoptCoreLifecycleRpc(...ids, 'deleted', 7_000, 'account-delete:0123abcd#deleted', 7_000)
+      ).resolves.toMatchObject({ state: { lifecycle: 'deleted' } });
+      for (const operationId of ['op x', 'op/x', 'op?x', ''])
+        await expect(
+          a.adoptCoreLifecycleRpc(...ids, 'deleted', 8_000, operationId, 8_000)
+        ).rejects.toThrow('account_authentication_operation_id_invalid');
     } finally {
       if (schemaCreated) await first.query(`DROP SCHEMA "${schema}" CASCADE`);
       if (connected > 1) await second.end();

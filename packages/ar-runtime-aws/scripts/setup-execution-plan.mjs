@@ -19,8 +19,14 @@ import {
   SIGNING_KEY_STACK,
   SIGNING_KEY_TEMPLATE,
 } from './setup-signing-key-store.mjs';
-import { executionAdminApi, normalizeSetupAdminApi } from './setup-admin-api.mjs';
 import {
+  executionAdminApi,
+  normalizeSetupAdminApi,
+  SETUP_USERS_REQUIRES_NEW_ENVIRONMENT,
+} from './setup-admin-api.mjs';
+import {
+  ADMIN_TASK_ROLES_STACK,
+  ADMIN_TASK_ROLES_TEMPLATE,
   AURORA_ROLES_STACK,
   AURORA_ROLES_TEMPLATE,
   normalizeDatabaseEngineParameters,
@@ -45,6 +51,7 @@ export const ENVIRONMENT_STACK_SUFFIXES = Object.freeze([
   '-bootstrap',
   '-bootstrap-aurora',
   '-bootstrap-kms',
+  '-bootstrap-task',
   '-access',
   '-db',
   '-workload',
@@ -126,23 +133,28 @@ const PARAMETERS = {
   database: [],
   workload: ['ReservedConcurrency', 'ApiRateLimit', 'ApiBurstLimit'],
   [AURORA_ROLES_STACK]: [],
+  [ADMIN_TASK_ROLES_STACK]: [],
   [SIGNING_KEY_STACK]: [],
   [CONSOLE_STACK]: [],
   [CONSOLE_ROLES_STACK]: [],
 };
 
 /**
- * The templates a plan pins: the Aurora roles template only for an Aurora plan, the signing-key
- * template only with the signing-key store, the console templates only with the console.
+ * The templates a plan pins: the Aurora roles template only for an Aurora plan, the admin task
+ * roles template only for a new environment, the signing-key template only with the signing-key
+ * store, the console templates only with the console.
  */
 export function executionTemplates(config) {
   const aurora = planDatabaseEngine(config) === 'aurora-postgresql';
+  // Absent from a new environment configured before the admin task existed (it cannot take users).
+  const taskRoles = config.stacks?.[ADMIN_TASK_ROLES_STACK] !== undefined;
   const signingKeys = config.signingKeyStore !== undefined;
   const withConsole = config.freshEnvironment?.console !== undefined;
-  if (!aurora && !signingKeys && !withConsole) return EXECUTION_TEMPLATES;
+  if (!aurora && !taskRoles && !signingKeys && !withConsole) return EXECUTION_TEMPLATES;
   return {
     ...EXECUTION_TEMPLATES,
     ...(aurora ? { [AURORA_ROLES_STACK]: AURORA_ROLES_TEMPLATE } : {}),
+    ...(taskRoles ? { [ADMIN_TASK_ROLES_STACK]: ADMIN_TASK_ROLES_TEMPLATE } : {}),
     ...(signingKeys ? { [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE } : {}),
     ...(withConsole
       ? { [CONSOLE_STACK]: CONSOLE_TEMPLATE, [CONSOLE_ROLES_STACK]: CONSOLE_ROLES_TEMPLATE }
@@ -235,6 +247,7 @@ export function normalizeExecutionConfig(input) {
     'database',
     'workload',
     AURORA_ROLES_STACK,
+    ADMIN_TASK_ROLES_STACK,
     SIGNING_KEY_STACK,
     CONSOLE_STACK,
     CONSOLE_ROLES_STACK,
@@ -248,6 +261,15 @@ export function normalizeExecutionConfig(input) {
     'aurora-postgresql';
   // The Aurora roles stack exists exactly when the foundation is Aurora.
   if (!aurora && input.stacks[AURORA_ROLES_STACK] !== undefined) fail();
+  // The admin task roles stack exists only in a new environment, and is always created there; a
+  // new environment configured before it existed has none (it keeps running, without `users`).
+  const taskRoles = input.stacks[ADMIN_TASK_ROLES_STACK] !== undefined;
+  if (taskRoles && (!fresh || input.stacks[ADMIN_TASK_ROLES_STACK].disposition !== 'create'))
+    fail();
+  // The `users` grant profile (with or without the Admin API) only in a new environment that has
+  // the admin task roles stack: refused by name before any AWS change, not at a later stage.
+  if (adminDatabase?.profile === 'users' && !taskRoles)
+    throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
   // The signing-key stack exists exactly when the signing-key store is selected.
   if ((signingKeyStore !== undefined) !== (input.stacks[SIGNING_KEY_STACK] !== undefined)) fail();
   // A reused stack is checked against its recorded parameters only, so it could not be told to
@@ -269,6 +291,7 @@ export function normalizeExecutionConfig(input) {
     'workload',
     ...(input.mode === 'browser-rehearsal' ? ['access'] : []),
     ...(aurora ? [AURORA_ROLES_STACK] : []),
+    ...(taskRoles ? [ADMIN_TASK_ROLES_STACK] : []),
     ...(signingKeyStore === undefined ? [] : [SIGNING_KEY_STACK]),
     ...(withConsole ? [CONSOLE_STACK, CONSOLE_ROLES_STACK] : []),
   ]) {

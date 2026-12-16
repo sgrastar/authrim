@@ -8,10 +8,17 @@
  * created. Every AWS fact and action stays in the engine (packages/ar-runtime-aws).
  */
 
-export type AwsGuidedWrites = 'clients' | 'directory' | 'administration' | 'settings' | 'none';
+export type AwsGuidedWrites =
+  | 'users'
+  | 'clients'
+  | 'directory'
+  | 'administration'
+  | 'settings'
+  | 'none';
 export type AwsGuidedDatabase = 'postgresql' | 'aurora-postgresql';
 
 export const AWS_GUIDED_WRITES: readonly AwsGuidedWrites[] = [
+  'users',
   'clients',
   'directory',
   'administration',
@@ -24,6 +31,8 @@ export const AWS_GUIDED_DATABASES: readonly AwsGuidedDatabase[] = [
 ];
 /** What `finalize` enables when nothing else was chosen (the CLI's default for `--writes`). */
 export const DEFAULT_GUIDED_WRITES: AwsGuidedWrites = 'clients';
+/** The write sets the web wizard offers a new environment (the CLI's `--writes` takes them all). */
+export const AWS_WEB_GUIDED_WRITES: readonly AwsGuidedWrites[] = ['clients', 'users'];
 
 /**
  * The pinned default of the Lambda Web Adapter arm64 layer version the console runs on: the version
@@ -35,7 +44,7 @@ export const DEFAULT_WEB_ADAPTER_LAYER_VERSION = 30;
 // suffixes of this environment's own stack names, so a name ending in one would collide with
 // another environment's stacks.
 export const GUIDED_ENVIRONMENT_NAME =
-  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
+  /^(?!.*(?:-bootstrap|-bootstrap-aurora|-bootstrap-kms|-bootstrap-task|-access|-db|-workload|-console|-console-roles)$)[a-z][a-z0-9-]{0,27}$/u;
 export const GUIDED_REGION = /^[a-z]{2}(?:-[a-z]+)+-\d$/u;
 export const GUIDED_HOST = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 export const GUIDED_EMAIL = /^[^\s@]+@[^\s@]+$/u;
@@ -93,6 +102,11 @@ export const GUIDED_BLOCKED_GROUPS: Record<string, readonly string[]> = {
   ],
   processFailed: [PROCESS_FAILED],
   sourceMissing: [SOURCE_MISSING],
+  usersNewEnvironment: [
+    'aws_setup_users_requires_new_environment',
+    'aws_db_bootstrap_users_requires_new_environment',
+  ],
+  writesDowngrade: ['aws_setup_guided_writes_downgrade_unsupported'],
 };
 
 /** The message group of a blocked code, or undefined for a code without its own message. */
@@ -234,6 +248,8 @@ export interface GuidedProgress {
   finalized: string;
   /** What the environment was (or is being) finalized with; absent before, or on an older engine. */
   writes?: AwsGuidedWrites;
+  /** The write set chosen when the environment was configured (saved by the engine), if any. */
+  requestedWrites?: AwsGuidedWrites;
   /** The stage an unfinished `run` stopped at (the engine's `stage`), when it says. */
   stage?: string;
   /** The address the first setup link was issued for (newer engines record it). */
@@ -263,6 +279,9 @@ export function readGuidedProgress(value: Record<string, unknown>): GuidedProgre
     finalized: text(steps.finalized) ?? 'absent',
     ...(AWS_GUIDED_WRITES.includes(value.writes as AwsGuidedWrites)
       ? { writes: value.writes as AwsGuidedWrites }
+      : {}),
+    ...(AWS_GUIDED_WRITES.includes(value.requestedWrites as AwsGuidedWrites)
+      ? { requestedWrites: value.requestedWrites as AwsGuidedWrites }
       : {}),
   };
 }
@@ -300,10 +319,15 @@ export const afterInfrastructure = (progress: GuidedProgress): GuidedProgress =>
 });
 
 /** A finalize already started keeps the writes it started with. */
+/**
+ * The write set finalize runs with: one already started, else the one asked for now, else the one
+ * saved when the environment was configured, else the default (the engine's own order).
+ */
 export const resolveFinalizeWrites = (
   progress: GuidedProgress,
   requested?: AwsGuidedWrites
-): AwsGuidedWrites => progress.writes ?? requested ?? DEFAULT_GUIDED_WRITES;
+): AwsGuidedWrites =>
+  progress.writes ?? requested ?? progress.requestedWrites ?? DEFAULT_GUIDED_WRITES;
 
 // ---- engine arguments and answers ---------------------------------------------------------------
 
@@ -456,6 +480,8 @@ export interface GuidedFacts {
   /** The Route 53 zone the records go into, when DNS is automatic and the engine says which. */
   zone?: string;
   stacks: string[];
+  /** The write set chosen for the end (absent: the default). */
+  writes?: AwsGuidedWrites;
 }
 
 /** The facts of a configured environment from its saved files (the CA digest is the caller's). */
@@ -479,6 +505,8 @@ export function savedGuidedFacts(
     stacks: Object.values((config.stacks ?? {}) as Record<string, { name?: unknown }>)
       .map((stack) => stack?.name)
       .filter((name): name is string => typeof name === 'string'),
+    // What finalize runs (or ran) with, by the same rule as the run.
+    writes: resolveFinalizeWrites(progress),
   };
 }
 
@@ -593,10 +621,10 @@ export function guidedSummaryTable(facts: GuidedFacts, name: string): GuidedSumm
       { label: 'awsWeb.summary.caPath', value: facts.caPath, code: true },
       { label: 'awsWeb.summary.caDigest', value: facts.caDigest, code: true },
       ...(facts.email ? [{ label: 'awsWeb.summary.email', value: facts.email }] : []),
-      // The web wizard always finalizes a new environment with the default write set.
+      // The write set the web wizard finalizes a new environment with (the default unless chosen).
       {
         label: 'awsWeb.summary.writes',
-        valueKey: `awsGuided.final.writes.${DEFAULT_GUIDED_WRITES}`,
+        valueKey: `awsGuided.final.writes.${facts.writes ?? DEFAULT_GUIDED_WRITES}`,
       },
     ],
     note: 'awsGuided.summary.identities',

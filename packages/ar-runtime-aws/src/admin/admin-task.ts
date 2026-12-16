@@ -1,0 +1,255 @@
+/**
+ * The admin task function (`${StackName}-admin-task`, spec S6 PR 2b 7.1-7.3): invoked by the
+ * EventBridge schedule every 15 minutes with exactly `{"authrimTask":"admin-recovery","version":1}`,
+ * it runs one tick of the AWS Admin API's scheduled work (ar-management aws-admin-task.ts) over
+ * its own runtime instance: every connection of the tick, the Admin and state databases included,
+ * is opened for that tick with the 6.875 s statement bound and closed when it ends.
+ *
+ * The same code is deployed as the API function; the environment variable
+ * `AUTHRIM_AWS_TASK_FUNCTION` decides the role (createAwsLambdaEntry): `admin-task` takes the task
+ * event and refuses every other event, unset takes API Gateway events and refuses a task event.
+ * The tick runs only for a fresh environment whose Admin API writes users (`m5_users`); otherwise
+ * the task logs `admin_recovery_disabled` and returns.
+ */
+import { Pool } from 'pg';
+import { withReplicationSqlQueries } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
+import type { AwsAdminChallengeKeyStore } from './admin-webauthn-challenge-store';
+import type { AwsAdminRuntime } from './admin-env';
+import {
+  AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+  createAwsAdminDatabaseAdapter,
+} from './admin-database';
+import { AWS_ADMIN_API_PROFILE_WRITES_PII } from './admin-api-config';
+
+/** The value of `AUTHRIM_AWS_TASK_FUNCTION` on the task function. */
+export const AWS_ADMIN_TASK_FUNCTION = 'admin-task';
+/** How long the tick's cursors and unit record live without a tick refreshing them. */
+export const AWS_ADMIN_TASK_STATE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** The key prefix of the task's entries in the state database's transient store. */
+export const AWS_ADMIN_TASK_STATE_PREFIX = 'admin-task:';
+
+/** The task's cursor store over the state database's transient store (kind `kv`). */
+export function createAwsAdminTaskStateStore(
+  state: AwsAdminChallengeKeyStore,
+  tenantId: string
+): { get(key: string): Promise<string | null>; put(key: string, value: string): Promise<void> } {
+  return {
+    get: (key) => state.getKey({ tenantId, key: `${AWS_ADMIN_TASK_STATE_PREFIX}${key}` }),
+    put: (key, value) =>
+      state.putKey({
+        tenantId,
+        key: `${AWS_ADMIN_TASK_STATE_PREFIX}${key}`,
+        value,
+        ttlMs: AWS_ADMIN_TASK_STATE_TTL_MS,
+      }),
+  };
+}
+
+/** Every Admin-side connection of one tick: bounded per statement (7.3). */
+export function createAwsAdminTaskDatabase(connectionString: string) {
+  return createAwsAdminDatabaseAdapter(connectionString, {
+    statementTimeoutMs: AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+  });
+}
+
+/** The tick's state database: a small pool, each connection bounded per statement. */
+export function createAwsAdminTaskStateDb(connectionString: string) {
+  return withReplicationSqlQueries(
+    new Pool({
+      connectionString,
+      max: 2,
+      connectionTimeoutMillis: 5_000,
+      statement_timeout: AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+    })
+  );
+}
+
+/** One tick's loaded deployment: its admin runtime and transient store, closed after the tick. */
+export interface AwsAdminTaskDeployment {
+  tenantId: string;
+  admin: AwsAdminRuntime;
+  state: AwsAdminChallengeKeyStore;
+  close(): Promise<void>;
+}
+
+/** The tick itself (ar-management's runAwsAdminTaskTick, loaded lazily). */
+export type AwsAdminTaskTick = (input: {
+  admin: AwsAdminRuntime;
+  tenantId: string;
+  state: ReturnType<typeof createAwsAdminTaskStateStore>;
+  startedAtMs: number;
+  log: AwsAdminTaskLog;
+}) => Promise<Record<string, unknown>>;
+
+export interface AwsAdminTaskLog {
+  info(message: string, context?: Record<string, unknown>): void;
+  warn(message: string, context?: Record<string, unknown>): void;
+  error(message: string, context?: Record<string, unknown>, error?: Error): void;
+}
+
+export type AwsAdminTaskOutcome =
+  | { status: 'refused' }
+  | { status: 'disabled' }
+  | { status: 'completed'; result: Record<string, unknown> };
+
+const SAFE_TEXT = /^[A-Za-z0-9_.:-]{0,120}$/u;
+
+/** Only counts, flags and code-like strings reach the log; any other text is withheld. */
+function safeContext(context: Record<string, unknown> | undefined): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(context ?? {})) {
+    if (!/^[A-Za-z][A-Za-z0-9_]{0,63}$/u.test(key)) continue;
+    if (typeof value === 'number' || typeof value === 'boolean' || value === null) out[key] = value;
+    else if (typeof value === 'string') out[key] = SAFE_TEXT.test(value) ? value : '[withheld]';
+    else if (typeof value === 'object' && !Array.isArray(value))
+      out[key] = safeContext(value as Record<string, unknown>);
+  }
+  return out;
+}
+
+/** JSON lines on stdout/stderr (CloudWatch), withholding anything that is not a code or count. */
+export function createAwsAdminTaskLog(
+  write: (level: 'INFO' | 'WARN' | 'ERROR', line: string) => void = (level, line) =>
+    (level === 'ERROR' ? process.stderr : process.stdout).write(`${line}\n`)
+): AwsAdminTaskLog {
+  const emit = (
+    level: 'INFO' | 'WARN' | 'ERROR',
+    message: string,
+    context?: Record<string, unknown>,
+    error?: Error
+  ) => {
+    try {
+      write(
+        level,
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level,
+          event: 'authrim.aws_admin_task',
+          message: SAFE_TEXT.test(message.replaceAll(' ', '_'))
+            ? message
+            : 'admin_task_message_withheld',
+          ...safeContext(context),
+          ...(error && /^[a-z0-9_]{1,80}$/u.test(error.message)
+            ? { errorCode: error.message }
+            : {}),
+        })
+      );
+    } catch {
+      // A log line must never fail the tick.
+    }
+  };
+  return {
+    info: (message, context) => emit('INFO', message, context),
+    warn: (message, context) => emit('WARN', message, context),
+    error: (message, context, error) => emit('ERROR', message, context, error),
+  };
+}
+
+export interface CreateAwsAdminTaskHandlerInput {
+  /** `AUTHRIM_AWS_DEPLOYMENT_KIND`: the tick runs only for `fresh_environment`. */
+  deploymentKind: string | undefined;
+  /** Loads the deployment for one tick (its connections bounded); closed by the handler. */
+  load(this: void): Promise<AwsAdminTaskDeployment>;
+  /** Runs the tick; ar-management's runAwsAdminTaskTick otherwise. */
+  tick?: AwsAdminTaskTick;
+  log?: AwsAdminTaskLog;
+  /** Test seam; `Date.now` otherwise. */
+  nowMs?: () => number;
+}
+
+const defaultTick: AwsAdminTaskTick = async (input) => {
+  const { runAwsAdminTaskTick } = await import('@authrim/ar-management/aws-admin-api');
+  return (await runAwsAdminTaskTick({
+    env: input.admin.env(),
+    tenantId: input.tenantId,
+    state: input.state,
+    startedAtMs: input.startedAtMs,
+    log: input.log,
+  })) as unknown as Record<string, unknown>;
+};
+
+/**
+ * The task function's handler. A refused event loads nothing. A tick that fails to load or throws
+ * is logged and rethrown (the invocation fails; Lambda's own retry runs another tick, which is
+ * harmless: every stage is idempotent).
+ */
+export function createAwsAdminTaskHandler(input: CreateAwsAdminTaskHandlerInput) {
+  const log = input.log ?? createAwsAdminTaskLog();
+  const clock = input.nowMs ?? Date.now;
+  const tick = input.tick ?? defaultTick;
+  return async (event: unknown): Promise<AwsAdminTaskOutcome> => {
+    const startedAtMs = clock();
+    const { isAwsAdminTaskEvent } = await import('@authrim/ar-management/aws-admin-api');
+    if (!isAwsAdminTaskEvent(event)) {
+      log.warn('admin_task_event_refused');
+      return { status: 'refused' };
+    }
+    if (input.deploymentKind !== 'fresh_environment') {
+      log.info('admin_recovery_disabled', { reason: 'not_fresh_environment' });
+      return { status: 'disabled' };
+    }
+    let deployment: AwsAdminTaskDeployment;
+    try {
+      deployment = await input.load();
+    } catch (error) {
+      log.error('admin_task_load_failed', {}, error instanceof Error ? error : undefined);
+      throw new Error('aws_admin_task_load_failed');
+    }
+    try {
+      const config = deployment.admin.config;
+      if (
+        config.mode !== 'read_write' ||
+        !(AWS_ADMIN_API_PROFILE_WRITES_PII as Record<string, boolean>)[config.profile]
+      ) {
+        log.info('admin_recovery_disabled', { reason: 'profile', profile: config.profile });
+        return { status: 'disabled' };
+      }
+      const result = await tick({
+        admin: deployment.admin,
+        tenantId: deployment.tenantId,
+        state: createAwsAdminTaskStateStore(deployment.state, deployment.tenantId),
+        startedAtMs,
+        log,
+      });
+      return { status: 'completed', result };
+    } catch (error) {
+      log.error('admin_task_tick_failed', {}, error instanceof Error ? error : undefined);
+      throw new Error('aws_admin_task_tick_failed');
+    } finally {
+      await deployment.close().catch(() => undefined);
+    }
+  };
+}
+
+/** The refusal an API function answers to a task event (it never runs the tick). */
+const TASK_EVENT_REFUSED = Object.freeze({
+  statusCode: 400,
+  headers: { 'content-type': 'application/json' },
+  body: JSON.stringify({ error: 'untrusted_ingress' }),
+  isBase64Encoded: false,
+});
+
+/**
+ * The Lambda entry for either role: the task handler when `taskFunction` is `admin-task`; the API
+ * handler (with task events refused before it) when unset; a handler refusing every event for any
+ * other value. Only the role's own handler is built.
+ */
+export function createAwsLambdaEntry<ApiHandler extends (...args: never[]) => unknown>(input: {
+  taskFunction: string | undefined;
+  api(this: void): ApiHandler;
+  task(this: void): (event: unknown) => Promise<AwsAdminTaskOutcome>;
+}) {
+  if (input.taskFunction === AWS_ADMIN_TASK_FUNCTION) return input.task();
+  if (input.taskFunction !== undefined)
+    return async (): Promise<never> => {
+      throw new Error('aws_task_function_unknown');
+    };
+  const api = input.api();
+  return async (...args: Parameters<ApiHandler>) => {
+    // Any event naming a task (valid or not) is refused here, without loading the Admin API.
+    const event: unknown = args[0];
+    if (event !== null && typeof event === 'object' && Object.hasOwn(event, 'authrimTask'))
+      return TASK_EVENT_REFUSED;
+    return api(...args) as ReturnType<ApiHandler>;
+  };
+}

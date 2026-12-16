@@ -1113,6 +1113,11 @@ paths:
         When the tenant's default IAL (`assurance.default_ial`) is IAL2 or IAL3, the account is
         created with it recorded as tenant-policy evidence; at IAL1 nothing is recorded. When the
         setting cannot be read the account is not created (503).
+
+        On AWS (`m5_users`) custom claim fields are refused with 400. On AWS (`m5_users`)
+        `user_type` must be absent or `end_user`; any other value is refused with 400
+        `invalid_request` (`aws_admin_user_type_unsupported`); custom claim fields with 400
+        (`aws_admin_user_custom_fields_unsupported`).
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1138,7 +1143,7 @@ paths:
       description: >-
         Return the current state of an account creation operation owned by the authenticated
         administrator in the selected tenant. Unknown, cross-tenant, and differently owned
-        operations all return 404.
+        operations all return 404. On AWS (`m5_users`) custom claim fields are refused with 400.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1231,7 +1236,7 @@ paths:
         `account_deletion_in_progress` (another kind of deletion, such as an anonymization, is
         under way) or `account_not_deletable` (the account cannot be deleted in its current state).
         On other tenants an active legal hold rejects deletion with 409 `legal_hold_active`,
-        carrying the `hold_id`.
+        carrying the `hold_id`. On AWS (`m5_users`) custom claim fields are refused with 400.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -58746,6 +58751,10 @@ components:
           type: boolean
         user_type:
           type: string
+          description: >-
+            On AWS (`m5_users`) `user_type` must be absent or `end_user`; any other value is
+            refused with 400 `invalid_request` (`aws_admin_user_type_unsupported`); custom claim
+            fields with 400 (`aws_admin_user_custom_fields_unsupported`).
     AdminUser:
       type: object
       additionalProperties: false

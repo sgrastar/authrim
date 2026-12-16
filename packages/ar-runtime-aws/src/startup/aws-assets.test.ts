@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { access, readFile, stat } from 'node:fs/promises';
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
 import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import { canonicalRestoreJson } from '../import/restore-evidence';
@@ -770,6 +770,57 @@ it('accepts the Control URLs in the shared secret parser only over verified TLS'
         TENANT
       )
     ).toThrow('aws_deployment_config_invalid');
+});
+
+describe('the PII writer and the tombstone keyring', () => {
+  const lookup = {
+    lookupDatabaseOwnerUrl: 'postgres://l:p@db.example.test/l?sslmode=verify-full',
+    adminLookupWriterDatabaseUrl:
+      'postgres://l_admin_writer:p@db.example.test/l?sslmode=verify-full',
+  };
+  const pair = {
+    adminPiiWriterDatabaseUrl:
+      'postgres://pii_admin_writer:p@db.example.test/pii?sslmode=verify-full',
+    tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { '1': 'K'.repeat(43) } }),
+  };
+
+  it('are accepted by the shared secret parser together, beside the Lookup writer only', () => {
+    const value = { ...secret, ...lookup, ...pair };
+    expect(parseAwsSamlDeploymentSecrets(JSON.stringify(value), TENANT)).toEqual(value);
+    for (const bad of [
+      { ...secret, ...lookup, adminPiiWriterDatabaseUrl: pair.adminPiiWriterDatabaseUrl },
+      { ...secret, ...lookup, tombstoneHmacKeyring: pair.tombstoneHmacKeyring },
+      { ...secret, ...pair },
+      {
+        ...value,
+        adminPiiWriterDatabaseUrl: 'postgres://pii_admin_writer:p@db.example.test/pii',
+      },
+      {
+        ...value,
+        tombstoneHmacKeyring: JSON.stringify({ current: 2, keys: { '1': 'K'.repeat(43) } }),
+      },
+      { ...value, tombstoneHmacKeyring: JSON.stringify({ current: 1, keys: { '1': 'short' } }) },
+      { ...value, tombstoneHmacKeyring: 'not json' },
+      { ...value, tombstoneHmacKeyring: 42 },
+    ])
+      expect(() => parseAwsSamlDeploymentSecrets(JSON.stringify(bad), TENANT)).toThrow(
+        'aws_deployment_config_invalid'
+      );
+  });
+
+  it('are refused on a restored tenant (user writes are for fresh environments only)', async () => {
+    const value = fixture(undefined, undefined, undefined, adminApi);
+    value.getSecret.mockResolvedValue({
+      arn: value.location.secretArn,
+      versionId: value.location.secretVersionId,
+      value: JSON.stringify({ ...secret, ...adminSecrets, ...lookup, ...pair }),
+    });
+    const loadTenant = adminLoader();
+    await expect(loadAwsSamlDeployment({ ...value, loadTenant })).rejects.toThrow(
+      'aws_deployment_load_failed'
+    );
+    expect(loadTenant).not.toHaveBeenCalled();
+  });
 });
 
 it('accepts the admin audit log store in the shared secret parser only as the log store accepts it', () => {

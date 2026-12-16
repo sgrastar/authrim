@@ -1,0 +1,137 @@
+import { createHash } from 'node:crypto';
+import { describe, expect, it } from 'vitest';
+import {
+  ADMIN_RUNTIME_PERMISSION_MANIFEST,
+  CORE_RUNTIME_PERMISSION_MANIFEST,
+  LOOKUP_RUNTIME_PERMISSION_MANIFEST,
+  adminDirectoryWriterPrivileges,
+  runtimeRolePrivileges,
+} from '../../../ar-lib-core/src/db/runtime-role-permissions';
+import {
+  ADMIN_DATABASE_PROFILES,
+  adminCoreWriterGrantStatements,
+  adminLookupWriterGrantStatements,
+  adminPiiWriterGrantStatements,
+  adminReaderGrantStatements,
+  adminRuntimeGrantStatements,
+  adminWriterLevelOf,
+} from './database';
+
+/**
+ * SHA-256 of the JSON of each grant set as the code produced it before the `users` profile existed
+ * (develop at the Admin `clients` profile). The `users` level must not change any of them: every
+ * earlier profile keeps byte-identical grants and privilege lists.
+ */
+const BEFORE_USERS: Record<string, string> = {
+  'admin.read_only': '49f58430503ab772d415da4488ab7165e09f9e588b40bc5bed9625d6860ea7f0',
+  'core_writer.read_only': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
+  'lookup_writer.read_only': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin_privileges.read_only': '6328f838f85e2d9f2ad46fc9dfd1c9fc8722de88d65e99d56eb6e91a1ecabcc9',
+  'admin.read_write': '853fb02081c4b98ef998d83d06b8391c8f6b62901dd7d7fd08cfd9018881124c',
+  'core_writer.read_write': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
+  'lookup_writer.read_write': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin.setup': 'c735cb4b55f1c3912ff890bd65ae3070f1bfdb2abc7c39cb11760645f0f0bb59',
+  'core_writer.setup': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
+  'lookup_writer.setup': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin_privileges.setup': 'd162985a688ea3cbaea26d34e0184afc67cb29af6c001636e4ffeaba164e2f50',
+  'admin.settings': 'd45b648c92451234be3469424fa52d8cc56ce93b222ac57d77e441a9cb8d6931',
+  'core_writer.settings': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
+  'lookup_writer.settings': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin_privileges.settings': '8f3e0d270589fe23da3223588c4f1cf0fc90b98a2f9240d5745dda8df484da4c',
+  'admin.administration': '8297b659897864f2a68262906e6c82babd1716a92f5cfb2abb2c666ab26ac9f6',
+  'core_writer.administration': 'c16fda43482fdb9a96b676e3b135bed0127a67c01f2f53e3a77a3eb35b60bb44',
+  'lookup_writer.administration':
+    'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin_privileges.administration':
+    '3a645bd1c9ae29b6bec6b1e7b91c259cea855fde6f9d8273a0a408fdf10ced78',
+  'admin.directory': 'e7602bc3baa0011f7457422b4bbff87d378bea05aa382a6bb6de1445a5c4dbed',
+  'core_writer.directory': 'c2b9974eb4fb5e22e0c850c41f9ba23d516560212eb778be1953ecc69ac9f38f',
+  'lookup_writer.directory': 'd3cf4878bcaae0d24895edb6018332a87d24748a10a9d54dc5cc9a26053068a3',
+  'admin_privileges.directory': '78fbc4bb6364fbdd7688fffcf2218f9e5bdcb658ae1e736199acdc8fb93a1fe3',
+  'admin.clients': 'e7602bc3baa0011f7457422b4bbff87d378bea05aa382a6bb6de1445a5c4dbed',
+  'core_writer.clients': '36c2630ae916443824f8edc4fc325f39aa8a7091f16c2a8ac0e41ed3c99cbabb',
+  'lookup_writer.clients': '8e2f39bdb3128ed6f0dcc99e8738692ca2cc45f405350443ffe08a8b6ed6703f',
+  'admin_privileges.clients': '78fbc4bb6364fbdd7688fffcf2218f9e5bdcb658ae1e736199acdc8fb93a1fe3',
+  core_reader: '910fa7da67dcb49ecda4c6a67798948f0a388bfe8e30f4586ba205d609853bc5',
+  pii_reader: '13398795c59ed2b3050eb3dca5edd4dd8b8296ca44cdae3e3cb798f1244356a0',
+  'core_writer_privileges.directory':
+    'dd66a1ed3a0f96f37839b6956e147ce1fe64e99b1847317c8ebced1546a851e1',
+  'core_writer_privileges.clients':
+    'd9df306ad5f0d27173f91a87874e8c53240dd36a5214adc8e677affd35e8cc59',
+  'lookup_writer_privileges.clients':
+    'f239f1cc8b639136124abadb87f4bb48e1f888a140b82586952446dc3df93c10',
+};
+
+const sha = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+describe('grants of the profiles before users', () => {
+  it('are byte-identical to what they were', () => {
+    const now: Record<string, string> = {};
+    for (const profile of ADMIN_DATABASE_PROFILES) {
+      if (profile === 'users') continue;
+      now[`admin.${profile}`] = sha(adminRuntimeGrantStatements('p_admin_runtime', profile));
+      now[`core_writer.${profile}`] = sha(
+        adminCoreWriterGrantStatements('p_core_admin_writer', profile)
+      );
+      now[`lookup_writer.${profile}`] = sha(
+        adminLookupWriterGrantStatements('p_lookup_admin_writer', profile)
+      );
+      if (profile !== 'read_write')
+        now[`admin_privileges.${profile}`] = sha(
+          runtimeRolePrivileges(ADMIN_RUNTIME_PERMISSION_MANIFEST, profile)
+        );
+    }
+    now.core_reader = sha(adminReaderGrantStatements('core', 'p_core_reader'));
+    now.pii_reader = sha(adminReaderGrantStatements('pii', 'p_pii_reader'));
+    now['core_writer_privileges.directory'] = sha(
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'directory')
+    );
+    now['core_writer_privileges.clients'] = sha(
+      adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'clients')
+    );
+    now['lookup_writer_privileges.clients'] = sha(
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients')
+    );
+    expect(now).toEqual(BEFORE_USERS);
+  });
+});
+
+describe('the users profile of the maintenance grants', () => {
+  it('is the last Admin database profile and gives every writer its users level', () => {
+    expect(ADMIN_DATABASE_PROFILES.at(-1)).toBe('users');
+    expect(adminWriterLevelOf('users')).toBe('users');
+    expect(adminWriterLevelOf('clients')).toBe('clients');
+    expect(adminWriterLevelOf('directory')).toBe('directory');
+    for (const profile of [
+      'read_only',
+      'read_write',
+      'setup',
+      'settings',
+      'administration',
+    ] as const)
+      expect(adminWriterLevelOf(profile)).toBeUndefined();
+  });
+
+  it('grants each writer more than at clients, and the PII writer something only here', () => {
+    for (const statements of [adminCoreWriterGrantStatements, adminLookupWriterGrantStatements]) {
+      const clients = statements('p_writer', 'clients');
+      const users = statements('p_writer', 'users');
+      expect(users.length).toBeGreaterThan(clients.length);
+      expect(users.join('\n')).not.toMatch(/TRUNCATE|migration_metadata/u);
+    }
+    for (const profile of ADMIN_DATABASE_PROFILES) {
+      const grants = adminPiiWriterGrantStatements('p_pii_admin_writer', profile);
+      expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(profile === 'users');
+      expect(grants.join('\n')).not.toMatch(/TRUNCATE|migration_metadata/u);
+    }
+  });
+
+  it('refuses an unknown profile and a bad role name', () => {
+    expect(() => adminPiiWriterGrantStatements('p_pii_admin_writer', 'admin' as never)).toThrow(
+      'aws_database_initialization_invalid'
+    );
+    expect(() => adminPiiWriterGrantStatements('P-writer', 'users')).toThrow(
+      'aws_database_initialization_invalid'
+    );
+  });
+});

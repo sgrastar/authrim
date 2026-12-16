@@ -64,19 +64,43 @@ export const AWS_ADMIN_TRANSACTION_TIMEOUT_SQL = `SET transaction_timeout = ${St
 )}`;
 
 /**
+ * The statement bound of the writer connections that create and delete users (`m5_users`): the
+ * largest batch on those paths has 8 statements, one transaction under `transaction_timeout`
+ * (60 s), so each statement may take 55 s / 8 and the batch still commits with 5 s to spare.
+ */
+export const AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS = Math.floor(55_000 / 8);
+
+export interface AwsAdminDatabaseOptions {
+  /** `statement_timeout` of the connection, in milliseconds; none (the server's) when absent. */
+  statementTimeoutMs?: number;
+}
+
+/**
  * The adapter the Admin API uses for a PostgreSQL connection: the same bounded connection as the
  * core/pii adapters (connection timeout, TLS from the connection string, replication query
  * tracking), with int8/COUNT(*) returned as numbers as the D1-written Admin code expects, and every
  * transaction bounded by `AWS_ADMIN_TRANSACTION_TIMEOUT_SQL` (a server that cannot set it fails the
- * connection). Not assumed read-only.
+ * connection), and each statement by `statementTimeoutMs` when given (set the same way). Not
+ * assumed read-only.
  */
-export function createAwsAdminDatabaseAdapter(connectionString: string): PostgresAdapter {
+export function createAwsAdminDatabaseAdapter(
+  connectionString: string,
+  options: AwsAdminDatabaseOptions = {}
+): PostgresAdapter {
+  const statementTimeoutMs = options.statementTimeoutMs;
+  if (
+    statementTimeoutMs !== undefined &&
+    (!Number.isSafeInteger(statementTimeoutMs) || statementTimeoutMs < 1)
+  )
+    throw new Error('admin_database_statement_timeout_invalid');
   const types = createAwsAdminTypeParsers();
   const clientFactory = async (url: string) => {
     const client = boundedClient(url, types);
     await client.connect();
     try {
       await client.query(AWS_ADMIN_TRANSACTION_TIMEOUT_SQL);
+      if (statementTimeoutMs !== undefined)
+        await client.query(`SET statement_timeout = ${String(statementTimeoutMs)}`);
     } catch (error) {
       await client.end().catch(() => undefined);
       throw error;

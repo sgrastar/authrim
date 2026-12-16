@@ -285,6 +285,34 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
             // AWS sessions are refused by the epoch at use; no index lists them here.
             return { ...result, endedSessions: [] };
           },
+          // The transition that ends sessions (an account deletion's `end_sessions` step): on AWS
+          // Core decides the lifecycle, so the state adopts it, as adoptCoreLifecycleRpc does,
+          // with the transition's version as Core's; a denying lifecycle moves the revocation
+          // epoch. Only a transition that ends sessions is taken; no index lists them here.
+          async setAccountLifecycleEndingSessionsRpc(
+            requestTenantId: string,
+            requestUserId: string,
+            accountId: string,
+            lifecycle: Parameters<typeof input.accountAuthentication.adoptCoreLifecycleRpc>[3],
+            sourceVersionMs: number,
+            operationId: string,
+            revokeSessions: boolean,
+            nowMs: number
+          ) {
+            assertAccountIdentity(tenantId, userId, requestTenantId, requestUserId, accountId);
+            if (revokeSessions !== true)
+              throw new Error('aws_account_lifecycle_transition_unsupported');
+            const result = await input.accountAuthentication.adoptCoreLifecycleRpc(
+              tenantId,
+              userId,
+              accountId,
+              lifecycle,
+              sourceVersionMs,
+              operationId,
+              nowMs
+            );
+            return { state: result.state, endedSessions: [] };
+          },
           async advancePasskeyCounterRpc(
             requestTenantId,
             requestUserId,

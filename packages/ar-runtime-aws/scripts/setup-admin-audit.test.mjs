@@ -73,7 +73,7 @@ test('uses the plan’s new-environment mode value', () => {
 });
 
 test('a configuration without the opt-in keeps its exact bytes and inputs', () => {
-  assert.equal(digest(base()), 'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74');
+  assert.equal(digest(base()), 'd66d0deded7c8ef350d57aa22d28684520710d74e5f79f96bbdcb92403e9f78e');
   const config = configure(base());
   assert.equal(Object.hasOwn(config, 'adminAudit'), false);
   assert.deepEqual(adminAuditStackParameters(config), {});
@@ -258,7 +258,7 @@ test('the database bootstrap template allows the administration profile setup pa
   // adminDatabaseStackParameters hands AdminDatabaseProfile: administration to this stack.
   assert.match(
     template,
-    /\n {2}AdminDatabaseProfile:\n {4}Type: String\n {4}Default: read_only\n {4}AllowedValues: \[read_only, read_write, setup, settings, administration, directory, clients\]\n/u
+    /\n {2}AdminDatabaseProfile:\n {4}Type: String\n {4}Default: read_only\n {4}AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users\]\n/u
   );
 });
 
@@ -308,7 +308,7 @@ test('the database bootstrap template wires the parameter, rule, condition and j
   );
   assert.match(
     template,
-    /AllowedValues: \[read_only, read_write, setup, settings, administration, directory, clients\]\n/u
+    /AllowedValues:\s+\[read_only, read_write, setup, settings, administration, directory, clients, users\]\n/u
   );
   assert.match(
     template,

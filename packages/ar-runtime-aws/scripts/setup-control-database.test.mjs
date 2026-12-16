@@ -51,8 +51,9 @@ test('uses the plan’s new-environment mode value', () => {
 });
 
 test('a new environment without the opt-in keeps its exact configuration bytes', () => {
-  // Computed with the scripts before the Control database existed (origin/develop).
-  assert.equal(digest(base()), 'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74');
+  // Computed with the scripts before the Control database existed (origin/develop), then again
+  // when every new environment gained the admin task roles stack (S6 2b).
+  assert.equal(digest(base()), 'd66d0deded7c8ef350d57aa22d28684520710d74e5f79f96bbdcb92403e9f78e');
   assert.equal(
     digest(
       base({
@@ -60,11 +61,11 @@ test('a new environment without the opt-in keeps its exact configuration bytes',
         adminApi: { enabled: true, setupEnrolment: 'closed' },
       })
     ),
-    '744ff6a622a1f662480cd68423e4fa91963dbae27749d7c04f5d4cd6c2265422'
+    'fe088a70002856a6ea4efc5b39398679c9cac399e9b20eb91d7c4fb1fdc321cf'
   );
   assert.equal(
     digest(base({ database: 'aurora-postgresql', aurora: { minCapacity: 0.5, maxCapacity: 4 } })),
-    '82692c0bd737b57853f9ce8aa3cabd7c67f45b8e2a8220f4dfd1fe4ff5ca71b5'
+    'a18eb4b2bc850537ef8b497d1c4aff1d2b7de2638630a46215b3821f146204c5'
   );
   const config = configure(base());
   assert.equal(Object.hasOwn(config, 'controlDatabase'), false);

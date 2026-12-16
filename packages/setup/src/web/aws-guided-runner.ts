@@ -32,6 +32,7 @@ import {
   afterInfrastructure,
   buildGuidedAnswers,
   certificatesIssued,
+  DEFAULT_GUIDED_WRITES,
   DEFAULT_WEB_ADAPTER_LAYER_VERSION,
   deriveArguments,
   GUIDED_PRINCIPAL,
@@ -73,8 +74,9 @@ const ACCOUNT_ID = /^\d{12}$/u;
 /** How long a stopped build may take to end before its process tree is killed. */
 export const BUILD_STOP_GRACE_MS = 10_000;
 const INPUT_KEYS = ['name', 'profile', 'region', 'host', 'database', 'email'] as const;
+const writesOf = (input: NewEnvironmentInput) => input.writes ?? DEFAULT_GUIDED_WRITES;
 const sameInput = (left: NewEnvironmentInput, right: NewEnvironmentInput) =>
-  INPUT_KEYS.every((key) => left[key] === right[key]);
+  INPUT_KEYS.every((key) => left[key] === right[key]) && writesOf(left) === writesOf(right);
 const STAGE_STATUS = /^[A-Za-z][A-Za-z-]{0,31}$/u;
 const MAX_STAGES = 64;
 /** The detailed log keeps this many lines (the latest ones). */
@@ -223,6 +225,11 @@ export interface NewEnvironmentInput {
   host: string;
   database: AwsGuidedDatabase;
   email: string;
+  /**
+   * The write set finalize enables (absent: the default). `configure` saves it in the
+   * environment's guided record, so a finalize after a restart of the wizard still takes it.
+   */
+  writes?: AwsGuidedWrites;
 }
 
 export interface AwsGuidedRunnerOptions {
@@ -442,6 +449,7 @@ export class AwsGuidedWebRunner {
         email: input.email,
         ...guidedDnsFacts(derived),
         stacks: [],
+        writes: writesOf(input),
       };
       // What /start may build: these inputs, in this account (configure refuses another one).
       if (ACCOUNT_ID.test(facts.account) && GUIDED_PRINCIPAL.test(facts.principal))
@@ -565,7 +573,12 @@ export class AwsGuidedWebRunner {
       // A retry after configure saved the environment (an interrupt, a sign-in, a restart) goes
       // on with it only when it holds exactly what was reviewed; any other saved environment is
       // opened through "Saved environment", which shows its own saved settings.
-      if (progress && !(await this.savedAsReviewed(name, fresh)))
+      if (
+        progress &&
+        (!(await this.savedAsReviewed(name, fresh)) ||
+          // What this environment's finalize would run with (the run's own rule).
+          writesOf(fresh.input) !== resolveFinalizeWrites(progress))
+      )
         throw new Stop('blocked', 'aws_web_environment_differs');
       if (!progress) {
         await this.prepare(activity, fresh);
@@ -641,6 +654,7 @@ export class AwsGuidedWebRunner {
         await this.call(activity, 'close-admin', ['--name', name]);
       }
       this.phase('finalize');
+      // The choice saved at configure (status reports it), else the default.
       const chosen = resolveFinalizeWrites(progress);
       await this.call(activity, 'finalize', ['--name', name, '--writes', chosen], (event) =>
         this.onStage(event)
@@ -695,6 +709,8 @@ export class AwsGuidedWebRunner {
         accountId,
         '--expected-principal',
         reviewed.principal,
+        // Saved by the engine in the guided record, for finalize (also after a restart).
+        ...(input.writes !== undefined ? ['--writes', input.writes] : []),
       ]);
       this.current.configured = true;
       this.current.inputs = undefined;

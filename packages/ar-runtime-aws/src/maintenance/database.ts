@@ -3,6 +3,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import { Client, type QueryResultRow } from 'pg';
 import { renderPortableMigrationSql } from '../../../ar-lib-core/src/migrations/sql-portability';
 import {
+  type AdminWriterLevel,
   ADMIN_RUNTIME_PERMISSION_MANIFEST,
   CONTROL_RUNTIME_PERMISSION_MANIFEST,
   CORE_RUNTIME_PERMISSION_MANIFEST,
@@ -53,7 +54,9 @@ export interface MaintenanceDatabase {
  * those the Admin side of the tenant and client writes (the `m3_directory` Admin API; their Core
  * side is the Core writer role's, see adminCoreWriterGrantStatements); `clients` is `directory`
  * on the Admin side and also gives the Core writer the client create and delete and the Lookup
- * writer its alias writes (the `m4_clients` Admin API); `read_write` is for an AWS side that later becomes the writable
+ * writer its alias writes (the `m4_clients` Admin API); `users` adds to `clients` the Admin-side
+ * writes of creating and deleting a user and gives the Core, Lookup and PII writers theirs;
+ * `read_write` is for an AWS side that later becomes the writable
  * primary. No profile allows DDL,
  * TRUNCATE or ownership.
  */
@@ -65,6 +68,7 @@ export const ADMIN_DATABASE_PROFILES = [
   'administration',
   'directory',
   'clients',
+  'users',
 ] as const;
 export type AdminDatabaseProfile = (typeof ADMIN_DATABASE_PROFILES)[number];
 /** The login role the Admin runtime connects as; its database owner stays a separate role. */
@@ -114,11 +118,21 @@ export function adminReaderGrantStatements(family: AdminReaderFamily, role: stri
   return buildPostgresSelectOnlyGrantStatements(manifest, role);
 }
 /**
+ * The writer level an Admin database profile gives the Admin API's writer roles: `directory`,
+ * `clients` or `users` at those profiles, none at any other (the roles then hold no table right).
+ */
+export function adminWriterLevelOf(profile: AdminDatabaseProfile): AdminWriterLevel | undefined {
+  return profile === 'directory' || profile === 'clients' || profile === 'users'
+    ? profile
+    : undefined;
+}
+/**
  * The statements that set the Admin API's Core writer role's rights (`<core database>_admin_writer`):
- * revoke everything, then, only while the Admin database is at the `directory` or `clients`
- * profile, SELECT as the Core reader has plus the Core manifest's adminDirectoryWriterExceptions
- * (and, at `clients`, its adminClientWriterExceptions). At any other profile the role keeps CONNECT
- * and no table right at all.
+ * revoke everything, then, only while the Admin database is at the `directory`, `clients` or
+ * `users` profile, SELECT as the Core reader has plus the Core manifest's
+ * adminDirectoryWriterExceptions (from `clients`, its adminClientWriterExceptions; at `users`,
+ * its adminUserWriterExceptions). At any other profile the role keeps CONNECT and no table right
+ * at all.
  */
 export function adminCoreWriterGrantStatements(
   role: string,
@@ -126,18 +140,21 @@ export function adminCoreWriterGrantStatements(
 ): string[] {
   identifier(role);
   if (!(ADMIN_DATABASE_PROFILES as readonly string[]).includes(profile)) invalid();
+  const level = adminWriterLevelOf(profile);
   return buildPostgresAdminDirectoryWriterGrantStatements(
     CORE_RUNTIME_PERMISSION_MANIFEST,
     role,
-    profile === 'directory' || profile === 'clients',
-    profile === 'clients'
+    level !== undefined,
+    level ?? 'directory'
   );
 }
 /**
  * The statements that set the Admin API's Lookup writer role's rights
  * (`<lookup database>_admin_writer`): revoke everything, then, only while the Admin database is at
- * the `clients` profile, SELECT on the Lookup manifest's adminWriterReadTables (the two tables the
- * alias statements read) plus its adminClientWriterExceptions. At any other profile the role keeps CONNECT and no table right.
+ * the `clients` or `users` profile, SELECT on the tables adminWriterReadTablesFor gives for that
+ * level (`clients`: the two tables the alias statements read; `users`: also the identifier rows
+ * and claims) plus its adminClientWriterExceptions (and, at `users`, its
+ * adminUserWriterExceptions). At any other profile the role keeps CONNECT and no table right.
  */
 export function adminLookupWriterGrantStatements(
   role: string,
@@ -148,8 +165,27 @@ export function adminLookupWriterGrantStatements(
   return buildPostgresAdminDirectoryWriterGrantStatements(
     LOOKUP_RUNTIME_PERMISSION_MANIFEST,
     role,
-    profile === 'clients',
-    true
+    profile === 'clients' || profile === 'users',
+    profile === 'users' ? 'users' : 'clients'
+  );
+}
+/**
+ * The statements that set the Admin API's PII writer role's rights (`<pii database>_admin_writer`):
+ * revoke everything, then, only while the Admin database is at the `users` profile, SELECT as the
+ * PII reader has plus the PII manifest's adminUserWriterExceptions. At any other profile the role
+ * keeps CONNECT and no table right.
+ */
+export function adminPiiWriterGrantStatements(
+  role: string,
+  profile: AdminDatabaseProfile
+): string[] {
+  identifier(role);
+  if (!(ADMIN_DATABASE_PROFILES as readonly string[]).includes(profile)) invalid();
+  return buildPostgresAdminDirectoryWriterGrantStatements(
+    PII_RUNTIME_PERMISSION_MANIFEST,
+    role,
+    profile === 'users',
+    'users'
   );
 }
 /** The fence's Control tables (control/control-rollout-tables.ts), re-exported for maintenance callers. */
@@ -381,6 +417,11 @@ export async function initializeMaintenanceDatabases(input: {
    * `clients` profile. Granted writes only at that profile.
    */
   adminLookupWriter?: MaintenanceReaderRole;
+  /**
+   * The Admin API's PII writer role (`<pii database>_admin_writer`); only with adminLookupWriter,
+   * and required by the `users` profile. Granted writes only at that profile.
+   */
+  adminPiiWriter?: MaintenanceReaderRole;
   /** The Control database's SELECT-only runtime role; required exactly when control takes part. */
   controlRuntime?: MaintenanceReaderRole;
   clientFactory?: MaintenanceSqlFactory;
@@ -428,7 +469,12 @@ export async function initializeMaintenanceDatabases(input: {
   }
   const writer = input.adminCoreWriter;
   if (writer !== undefined && runtime === undefined) invalid();
-  if ((runtime?.profile === 'directory' || runtime?.profile === 'clients') && writer === undefined)
+  if (
+    (runtime?.profile === 'directory' ||
+      runtime?.profile === 'clients' ||
+      runtime?.profile === 'users') &&
+    writer === undefined
+  )
     invalid();
   if (
     writer &&
@@ -443,7 +489,11 @@ export async function initializeMaintenanceDatabases(input: {
   const lookupWriter = input.adminLookupWriter;
   if ((lookupWriter === undefined) !== (input.databases.lookup === undefined)) invalid();
   if (lookupWriter !== undefined && writer === undefined) invalid();
-  if (runtime?.profile === 'clients' && lookupWriter === undefined) invalid();
+  if (
+    (runtime?.profile === 'clients' || runtime?.profile === 'users') &&
+    lookupWriter === undefined
+  )
+    invalid();
   if (
     lookupWriter &&
     (lookupWriter.user !== `${target('lookup').name}_admin_writer` ||
@@ -455,6 +505,21 @@ export async function initializeMaintenanceDatabases(input: {
   )
     invalid();
   if (lookupWriter) identifier(lookupWriter.user);
+  const piiWriter = input.adminPiiWriter;
+  if (piiWriter !== undefined && lookupWriter === undefined) invalid();
+  if (runtime?.profile === 'users' && piiWriter === undefined) invalid();
+  if (
+    piiWriter &&
+    (piiWriter.user !== `${target('pii').name}_admin_writer` ||
+      names.includes(piiWriter.user) ||
+      piiWriter.user === runtime?.user ||
+      piiWriter.user === writer?.user ||
+      piiWriter.user === lookupWriter?.user ||
+      readerRoles.some(({ role }) => role.user === piiWriter.user) ||
+      !/^[A-Za-z0-9_-]{43}$/u.test(piiWriter.password))
+  )
+    invalid();
+  if (piiWriter) identifier(piiWriter.user);
   const control = input.controlRuntime;
   if ((control === undefined) !== (input.databases.control === undefined)) invalid();
   if (
@@ -464,6 +529,7 @@ export async function initializeMaintenanceDatabases(input: {
       control.user === runtime?.user ||
       control.user === writer?.user ||
       control.user === lookupWriter?.user ||
+      control.user === piiWriter?.user ||
       readerRoles.some(({ role }) => role.user === control.user) ||
       !/^[A-Za-z0-9_-]{43}$/u.test(control.password))
   )
@@ -476,6 +542,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...readerRoles.map(({ role }) => role.user),
     ...(writer ? [writer.user] : []),
     ...(lookupWriter ? [lookupWriter.user] : []),
+    ...(piiWriter ? [piiWriter.user] : []),
     ...(control ? [control.user] : []),
   ]);
   // Preflight all destinations before changing any one of them.
@@ -507,6 +574,7 @@ export async function initializeMaintenanceDatabases(input: {
     ...readerRoles.map(({ role }) => role),
     ...(writer ? [writer] : []),
     ...(lookupWriter ? [lookupWriter] : []),
+    ...(piiWriter ? [piiWriter] : []),
     ...(control ? [control] : []),
   ]) {
     const role = before.roles.find((row) => row.name === reader.user);
@@ -650,6 +718,16 @@ export async function initializeMaintenanceDatabases(input: {
       statements: adminLookupWriterGrantStatements(lookupWriter.user, appliedProfile ?? invalid()),
       marker,
       exists: before.roles.some((row) => row.name === lookupWriter.user),
+      factory,
+    });
+  if (piiWriter)
+    await applyRuntimeRole({
+      master: input.master,
+      owner: target('pii'),
+      runtime: piiWriter,
+      statements: adminPiiWriterGrantStatements(piiWriter.user, appliedProfile ?? invalid()),
+      marker,
+      exists: before.roles.some((row) => row.name === piiWriter.user),
       factory,
     });
   if (control)

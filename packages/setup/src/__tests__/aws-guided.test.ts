@@ -84,6 +84,8 @@ interface Setup {
   savedWrites?: string;
   /** The engine reports `writes` in status after finalize (default true). */
   reportsWrites?: boolean;
+  /** The write set configure saved in the guided record (status reports `requestedWrites`). */
+  requestedWrites?: string;
   /** What derive adds when it is given --console-host (absent: an older engine). */
   dnsInfo?: Record<string, unknown>;
   /** Runs inside the CA download (tests abort here). */
@@ -142,7 +144,10 @@ function harness(root: string, setup: Setup = {}) {
     throw new Error(`unexpected prompt: ${message}`);
   };
 
-  const saved: { writes?: string } = setup.savedWrites ? { writes: setup.savedWrites } : {};
+  const saved: { writes?: string; requested?: string } = {
+    ...(setup.savedWrites ? { writes: setup.savedWrites } : {}),
+    ...(setup.requestedWrites ? { requested: setup.requestedWrites } : {}),
+  };
   const ok = (value: Record<string, unknown>): GuidedEngineResult => ({ ok: true, value });
   const blocked = (code: string): GuidedEngineResult => ({ ok: false, code });
   const needsCode = (sub: string, args: string[]) =>
@@ -161,6 +166,7 @@ function harness(root: string, setup: Setup = {}) {
               status: 'status',
               name: 'prod',
               ...(saved.writes ? { writes: saved.writes } : {}),
+              ...(saved.requested ? { requestedWrites: saved.requested } : {}),
               steps: {
                 configure: true,
                 run: steps.run,
@@ -184,6 +190,7 @@ function harness(root: string, setup: Setup = {}) {
         });
       case 'configure':
         answersContent = await readFile(args[1] as string, 'utf8');
+        if (args.includes('--writes')) saved.requested = args[args.indexOf('--writes') + 1];
         steps.configured = true;
         return ok({ status: 'configured' });
       case 'domain': {
@@ -843,6 +850,42 @@ describe('which Admin API writes are enabled', () => {
     const h = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
     expect(await h.execute({ writes: 'settings' })).toBe(0);
     expect(h.text()).toContain('Changes: settings only');
+  });
+
+  it('finalizes a new environment with users when asked, and says so', async () => {
+    const h = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
+    expect(await h.execute({ writes: 'users' })).toBe(0);
+    expect(h.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
+      '--name',
+      'prod',
+      '--writes',
+      'users',
+    ]);
+    expect(h.text()).toContain('and users (add, delete)');
+  });
+
+  it('saves the --writes of a new environment at configure, and a resume without it keeps it', async () => {
+    const h = harness(root);
+    expect(await h.execute({ writes: 'users' })).toBe(0);
+    expect(h.calls.find((call) => call.sub === 'configure')?.args.slice(-2)).toEqual([
+      '--writes',
+      'users',
+    ]);
+    const resumed = harness(root, {
+      steps: { ...done, closed: false, finalized: 'absent' },
+      requestedWrites: 'users',
+    });
+    expect(await resumed.execute({ writes: undefined })).toBe(0);
+    expect(resumed.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
+      '--name',
+      'prod',
+      '--writes',
+      'users',
+    ]);
+    // Without a saved choice (an environment configured before), the default as before.
+    const older = harness(root, { steps: { ...done, closed: false, finalized: 'absent' } });
+    expect(await older.execute({ writes: undefined })).toBe(0);
+    expect(older.calls.find((call) => call.sub === 'finalize')?.args.at(-1)).toBe('clients');
   });
 
   it('a finalize that already started keeps its writes', async () => {

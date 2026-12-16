@@ -100,10 +100,16 @@ test('aurora-postgresql is accepted in every mode: foundation engine parameters 
       };
     };
     assert.deepEqual(strip(aurora), strip(postgres), mode);
-    assert.deepEqual(executionTemplates(postgres), EXECUTION_TEMPLATES);
+    // A new environment also pins the admin task roles template, whatever its engine.
+    const task =
+      postgres.mode === 'new-environment'
+        ? { adminTaskRoles: 'saml-idp-admin-task-roles.yaml' }
+        : {};
+    assert.deepEqual(executionTemplates(postgres), { ...EXECUTION_TEMPLATES, ...task });
     assert.deepEqual(executionTemplates(aurora), {
       ...EXECUTION_TEMPLATES,
       auroraRoles: 'saml-idp-bootstrap-roles-aurora.yaml',
+      ...task,
     });
     assert.deepEqual(normalizeExecutionConfig(aurora), aurora, mode);
     // postgresql spells the engine by absence: its plan bytes are those from before the choice.

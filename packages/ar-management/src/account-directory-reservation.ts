@@ -1,8 +1,9 @@
-import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import {
   validateAccountDirectoryPublication,
   type AccountDirectoryPublication,
+  type DatabaseSource,
 } from '@authrim/ar-lib-core';
+import { noRetryDatabaseAdapter } from './account-store-resolver';
 
 const DEFAULT_RESERVATION_LEASE_SECONDS = 2 * 60 * 60;
 
@@ -81,14 +82,20 @@ interface ReservationRow {
 }
 
 export interface InitialAccountIdentifierReservationDependencies {
-  lookupForBucket(virtualBucket: number): Promise<D1Database>;
+  /** D1 runs without retry, as the raw D1 calls did; an adapter is used as given. */
+  lookupForBucket(virtualBucket: number): Promise<DatabaseSource>;
   now: () => number;
   leaseSeconds?: number;
 }
 
-function primary(db: D1Database): D1DatabaseSession {
-  if (typeof db.withSession !== 'function') throw new Error('d1_sessions_api_required');
-  return db.withSession('first-primary');
+async function lookupAdapter(
+  dependencies: InitialAccountIdentifierReservationDependencies,
+  virtualBucket: number
+) {
+  return noRetryDatabaseAdapter(
+    await dependencies.lookupForBucket(virtualBucket),
+    'account-directory-reservation'
+  );
 }
 
 export class InitialAccountIdentifierReservationService {
@@ -111,7 +118,7 @@ export class InitialAccountIdentifierReservationService {
     const reservable = publication.indexes.filter((index) => index.indexKind !== 'account_id');
 
     for (const index of reservable) {
-      const lookup = primary(await this.dependencies.lookupForBucket(index.virtualBucket));
+      const lookup = await lookupAdapter(this.dependencies, index.virtualBucket);
       // A reservation is the only claim on an identifier, and it is one row per identifier whoever
       // held it before. A row that was released (the identifier was removed) or whose lease ran out
       // is free again and is taken over in this single statement, except by the operation that
@@ -123,9 +130,8 @@ export class InitialAccountIdentifierReservationService {
       // the operation id) until its own completion releases them, and the two cannot be told
       // apart from this table, so a stuck one is repaired by an operator
       // (docs/operations/lookup-directory-known-limits.md).
-      await lookup
-        .prepare(
-          `INSERT INTO lookup_identifier_claims (
+      await lookup.execute(
+        `INSERT INTO lookup_identifier_claims (
              claim_kind, virtual_bucket, tenant_id, index_kind, normalization_version,
              hmac_key_generation, identifier_blind_digest, claim_id, account_id,
              claim_state, operation_id, lease_expires_at, created_at, updated_at
@@ -149,9 +155,8 @@ export class InitialAccountIdentifierReservationService {
                    AND lookup_identifier_claims.operation_id <> excluded.operation_id)
               OR (lookup_identifier_claims.claim_state = 'reserved'
                   AND lookup_identifier_claims.lease_expires_at <= excluded.created_at))
-             AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}`
-        )
-        .bind(
+             AND ${NOT_RETIRED_FOR_ACCOUNT_SQL}`,
+        [
           index.virtualBucket,
           publication.tenantId,
           index.indexKind,
@@ -164,12 +169,11 @@ export class InitialAccountIdentifierReservationService {
           now,
           now,
           ...notRetiredForAccountParams(publication.tenantId, publication.accountId, index),
-          ...notRetiredForAccountParams(publication.tenantId, publication.accountId, index)
-        )
-        .run();
-      await lookup
-        .prepare(
-          `UPDATE lookup_identifier_claims
+          ...notRetiredForAccountParams(publication.tenantId, publication.accountId, index),
+        ]
+      );
+      await lookup.execute(
+        `UPDATE lookup_identifier_claims
               SET lease_expires_at = CASE
                     WHEN lease_expires_at IS NULL OR lease_expires_at < ? THEN ?
                     ELSE lease_expires_at
@@ -179,9 +183,8 @@ export class InitialAccountIdentifierReservationService {
               AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
               AND identifier_blind_digest = ? AND claim_id = ''
               AND account_id = ? AND operation_id = ?
-              AND claim_state = 'reserved'`
-        )
-        .bind(
+              AND claim_state = 'reserved'`,
+        [
           leaseExpiresAt,
           leaseExpiresAt,
           now,
@@ -192,26 +195,24 @@ export class InitialAccountIdentifierReservationService {
           index.hmacKeyGeneration,
           index.digest,
           publication.accountId,
-          publication.operationId
-        )
-        .run();
-      const reflected = await lookup
-        .prepare(
-          `SELECT tenant_id, account_id, operation_id, claim_state
+          publication.operationId,
+        ]
+      );
+      const reflected = await lookup.queryOne<ReservationRow>(
+        `SELECT tenant_id, account_id, operation_id, claim_state
              FROM lookup_identifier_claims
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
               AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
-              AND identifier_blind_digest = ? AND claim_id = ''`
-        )
-        .bind(
+              AND identifier_blind_digest = ? AND claim_id = ''`,
+        [
           index.virtualBucket,
           publication.tenantId,
           index.indexKind,
           index.normalizationVersion,
           index.hmacKeyGeneration,
-          index.digest
-        )
-        .first<ReservationRow>();
+          index.digest,
+        ]
+      );
       if (
         !reflected ||
         reflected.tenant_id !== publication.tenantId ||
@@ -234,19 +235,17 @@ export class InitialAccountIdentifierReservationService {
     }
     let releasedCount = 0;
     for (const index of publication.indexes.filter((entry) => entry.indexKind !== 'account_id')) {
-      const lookup = primary(await this.dependencies.lookupForBucket(index.virtualBucket));
-      const result = await lookup
-        .prepare(
-          `UPDATE lookup_identifier_claims
+      const lookup = await lookupAdapter(this.dependencies, index.virtualBucket);
+      const result = await lookup.execute(
+        `UPDATE lookup_identifier_claims
               SET claim_state = 'released', lease_expires_at = NULL,
                   released_at = COALESCE(released_at, ?), updated_at = ?
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
               AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
               AND identifier_blind_digest = ? AND claim_id = ''
               AND account_id = ? AND operation_id = ?
-              AND claim_state = 'reserved'`
-        )
-        .bind(
+              AND claim_state = 'reserved'`,
+        [
           now,
           now,
           index.virtualBucket,
@@ -256,10 +255,10 @@ export class InitialAccountIdentifierReservationService {
           index.hmacKeyGeneration,
           index.digest,
           publication.accountId,
-          publication.operationId
-        )
-        .run();
-      releasedCount += Number(result.meta?.changes ?? 0);
+          publication.operationId,
+        ]
+      );
+      releasedCount += Number(result.rowsAffected ?? 0);
     }
     return { releasedCount };
   }

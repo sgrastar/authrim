@@ -571,6 +571,101 @@ describe('account directory producer', () => {
     ).rejects.toThrow('account_directory_write_binding_unavailable');
   });
 
+  it('takes the write targets from ACCOUNT_STORES when the runtime sets it', async () => {
+    const { workerEnv } = env();
+    const publication = await buildInitialAccountDirectoryPublication(workerEnv, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      residencyPolicyId: 'policy-a',
+      residencyPartition: 'jp',
+      idempotencyKey: 'create-account-a',
+      operationId: 'operation-account-a',
+    });
+    const core = {
+      query: vi.fn(),
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      getType: vi.fn(),
+      close: vi.fn(),
+    };
+    const pii = {
+      query: vi.fn(),
+      queryOne: vi.fn(),
+      execute: vi.fn(),
+      transaction: vi.fn(),
+      batch: vi.fn(),
+      isHealthy: vi.fn(),
+      getType: vi.fn(),
+      close: vi.fn(),
+    };
+    const byBindingRef = vi.fn((ref: string) =>
+      ref === 'TEST_TDB_USERS_JP_1' ? core : ref === 'TEST_TDB_PII_JP_1' ? pii : null
+    );
+    Object.assign(workerEnv as unknown as Record<string, unknown>, {
+      ACCOUNT_STORES: { byBindingRef },
+      // Ignored while the port is set.
+      TEST_TDB_USERS_JP_1: { prepare: vi.fn(), batch: vi.fn(), withSession: vi.fn() },
+    });
+    await expect(
+      resolveInitialAccountDirectoryWriteTargets(workerEnv, publication)
+    ).resolves.toEqual({ tenantCoreUsers: core, tenantPii: pii, residencyPartition: 'jp' });
+    byBindingRef.mockImplementation((ref: string) => (ref === 'TEST_TDB_USERS_JP_1' ? core : null));
+    await expect(
+      resolveInitialAccountDirectoryWriteTargets(workerEnv, publication)
+    ).rejects.toThrow('account_directory_write_binding_unavailable');
+  });
+
+  it('still retries the authoritative write once on a transient failure', async () => {
+    const { workerEnv, commitAccountRoute } = env();
+    let attempts = 0;
+    const statement = {
+      bind: () => statement,
+      run: async () => {
+        attempts += 1;
+        if (attempts === 1) throw new Error('D1_ERROR: Network connection lost');
+        return { success: true, results: [], meta: { changes: 1 } };
+      },
+    };
+    const binding = {
+      prepare: () => statement,
+      batch: vi.fn(),
+      withSession: () => ({ prepare: () => statement, batch: vi.fn() }),
+    };
+    Object.assign(workerEnv as unknown as Record<string, unknown>, {
+      TEST_TDB_USERS_JP_1: binding,
+      TEST_TDB_PII_JP_1: binding,
+    });
+    const stop = new Error('test_stop_after_write');
+    await expect(
+      executeInitialAccountDirectoryWrite(
+        workerEnv,
+        {
+          tenantId: 'tenant-a',
+          accountId: 'account-a',
+          email: 'person@example.com',
+          residencyPolicyId: 'policy-a',
+          residencyPartition: 'jp',
+          idempotencyKey: 'create-account-a',
+          operationId: 'operation-account-a',
+        },
+        {
+          now: () => 100,
+          reserveIdentifiers: async () => {},
+          releaseIdentifiers: async () => {},
+          writeAuthoritative: async ({ tenantCoreUsers }) => {
+            await tenantCoreUsers.execute('UPDATE identity_accounts SET updated_at = ?', [100]);
+            throw stop;
+          },
+        }
+      )
+    ).rejects.toBe(stop);
+    expect(attempts).toBe(2);
+    expect(commitAccountRoute).not.toHaveBeenCalled();
+  });
+
   it('runs reservation, authoritative write, ready transition, and immediate RPC in order', async () => {
     const { workerEnv, commitAccountRoute } = env();
     const order: string[] = [];
@@ -1215,5 +1310,221 @@ describe('account directory producer', () => {
     expect(publishAccountDirectory).toHaveBeenCalledTimes(2);
     expect(publishAccountDirectory).toHaveBeenNthCalledWith(1, publication);
     expect(publishAccountDirectory).toHaveBeenNthCalledWith(2, publication);
+  });
+});
+
+describe('the registration re-check after the reservation and a refused creation', () => {
+  function scaffold(input: {
+    status?: AccountCreationOperationStatus;
+    recheck?: () => Promise<'allowed' | 'blocked' | 'unavailable'>;
+    order?: string[];
+  }) {
+    const harness = env();
+    const order = input.order ?? [];
+    const core = writableD1(order);
+    const pii = writableD1([]);
+    Object.assign(harness.workerEnv as unknown as Record<string, unknown>, {
+      TEST_TDB_USERS_JP_1: core.binding,
+      TEST_TDB_PII_JP_1: pii.binding,
+    });
+    const state: { operation: AccountCreationOperation } = {
+      operation: {
+        operationId: 'operation-recheck',
+        tenantId: 'tenant-a',
+        actorId: 'admin-a',
+        idempotencyKey: 'request-recheck',
+        allocationIdempotencyKey: `account-create:${'e'.repeat(64)}`,
+        requestHash: 'f'.repeat(64),
+        userId: 'user-recheck',
+        accountId: 'account:user-recheck',
+        status: input.status ?? 'preparing',
+        publication: null,
+      },
+    };
+    const recordDirectoryOutcome = vi.fn(
+      async (outcome: { outcome: string; errorCode?: string }) => {
+        order.push(`outcome:${outcome.errorCode ?? outcome.outcome}`);
+        state.operation = {
+          ...state.operation,
+          status: 'blocked',
+          lastErrorCode: outcome.errorCode ?? null,
+        };
+        return state.operation;
+      }
+    );
+    const releaseIdentifiers = vi.fn(async () => {
+      order.push('release');
+    });
+    const reserveIdentifiers = vi.fn(async () => {
+      order.push('reserve');
+    });
+    const recheck = vi.fn(async () => {
+      order.push('recheck');
+      return (await input.recheck?.()) ?? ('allowed' as const);
+    });
+    const dependencies = {
+      operationRepository: {
+        touch: vi.fn(async (current: AccountCreationOperation) => current),
+        acquire: vi.fn(async () => state.operation),
+        recordPublication: vi.fn(
+          async (_current: AccountCreationOperation, publication: AccountDirectoryPublication) => {
+            state.operation = { ...state.operation, publication };
+            return state.operation;
+          }
+        ),
+        transition: vi.fn(
+          async (current: AccountCreationOperation, status: AccountCreationOperationStatus) => {
+            order.push(`transition:${status}`);
+            state.operation = { ...current, status };
+            return state.operation;
+          }
+        ),
+        recordDirectoryOutcome,
+      } as never,
+      now: () => 100,
+      reserveIdentifiers,
+      releaseIdentifiers,
+      recheckRegistrationAfterReservation: recheck,
+      writeAuthoritative: vi.fn(async () => {
+        order.push('write');
+      }),
+    };
+    const request = {
+      tenantId: 'tenant-a',
+      actorId: 'admin-a',
+      idempotencyKey: 'request-recheck',
+      requestHash: 'f'.repeat(64),
+      candidateOperationId: 'operation-recheck',
+      candidateUserId: 'user-recheck',
+      email: 'returning@example.com',
+      residencyPolicyId: 'policy-a',
+      residencyPartition: 'jp',
+    };
+    return {
+      ...harness,
+      state,
+      order,
+      dependencies,
+      request,
+      recordDirectoryOutcome,
+      releaseIdentifiers,
+      reserveIdentifiers,
+      recheck,
+    };
+  }
+
+  it('refuses after the reservation when the address was deleted since: outcome, rollback, 409', async () => {
+    const run = scaffold({ recheck: async () => 'blocked' });
+
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('directory_identifier_reservation_conflict');
+    expect(run.order).toEqual([
+      'reserve',
+      'recheck',
+      'outcome:email_reregistration_blocked',
+      'release',
+    ]);
+    expect(run.releaseAccountRoute).toHaveBeenCalledOnce();
+    expect(run.dependencies.writeAuthoritative).not.toHaveBeenCalled();
+    expect(run.commitAccountRoute).not.toHaveBeenCalled();
+
+    // The same key again: the outcome is final; the rollback is repeated, the answer is the same.
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('directory_identifier_reservation_conflict');
+    expect(run.reserveIdentifiers).toHaveBeenCalledOnce();
+    expect(run.recheck).toHaveBeenCalledOnce();
+    expect(run.releaseIdentifiers).toHaveBeenCalledTimes(2);
+    expect(run.releaseAccountRoute).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers the conflict even when the rollback fails, and a re-send repeats the rollback', async () => {
+    const run = scaffold({ recheck: async () => 'blocked' });
+    run.releaseIdentifiers.mockRejectedValueOnce(new Error('lookup_unavailable'));
+
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('directory_identifier_reservation_conflict');
+    expect(run.state.operation.lastErrorCode).toBe('email_reregistration_blocked');
+    run.releaseAccountRoute.mockRejectedValueOnce(new Error('control_down'));
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('directory_identifier_reservation_conflict');
+    expect(run.releaseIdentifiers).toHaveBeenCalledTimes(2);
+  });
+
+  it('answers a reservation conflict whose rollback fails with the conflict, not the rollback error', async () => {
+    const run = scaffold({});
+    run.reserveIdentifiers.mockRejectedValueOnce(
+      new Error('directory_identifier_reservation_conflict')
+    );
+    run.releaseIdentifiers.mockRejectedValueOnce(new Error('lookup_unavailable'));
+
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('directory_identifier_reservation_conflict');
+    expect(run.recheck).not.toHaveBeenCalled();
+    expect(run.dependencies.writeAuthoritative).not.toHaveBeenCalled();
+  });
+
+  it('refuses retryably, with nothing written or decided, when the re-check is unavailable', async () => {
+    const run = scaffold({ recheck: async () => 'unavailable' });
+
+    await expect(
+      executeDurableInitialAccountDirectoryWrite(run.workerEnv, run.request, run.dependencies)
+    ).rejects.toThrow('account_registration_check_unavailable');
+    expect(run.recordDirectoryOutcome).not.toHaveBeenCalled();
+    expect(run.dependencies.writeAuthoritative).not.toHaveBeenCalled();
+    expect(run.releaseIdentifiers).not.toHaveBeenCalled();
+  });
+
+  it.each(['preparing', 'reserved', 'writing'] as const)(
+    'checks a %s run after its reservation and before any transition or write',
+    async (status) => {
+      const run = scaffold({ status });
+      await executeDurableInitialAccountDirectoryWrite(
+        run.workerEnv,
+        run.request,
+        run.dependencies
+      ).catch(() => undefined);
+      const recheckAt = run.order.indexOf('recheck');
+      expect(run.order.slice(0, recheckAt + 1)).toEqual(['reserve', 'recheck']);
+      expect(run.order).toContain('write');
+      expect(run.order.indexOf('write')).toBeGreaterThan(recheckAt);
+    }
+  );
+
+  it('does not check again a run that did not reserve (directory pending)', async () => {
+    const run = scaffold({ status: 'directory_pending' });
+    await executeDurableInitialAccountDirectoryWrite(
+      run.workerEnv,
+      run.request,
+      run.dependencies
+    ).catch(() => undefined);
+    expect(run.recheck).not.toHaveBeenCalled();
+    expect(run.reserveIdentifiers).not.toHaveBeenCalled();
+  });
+});
+
+describe('the immediate publication against a request deadline', () => {
+  it('does not try again when the in-process binding is out of request time', async () => {
+    const { workerEnv } = env();
+    const publication = await buildInitialAccountDirectoryPublication(workerEnv, {
+      tenantId: 'tenant-a',
+      accountId: 'account-a',
+      residencyPolicyId: 'policy-a',
+      residencyPartition: 'jp',
+      idempotencyKey: 'create-account-a',
+      operationId: 'operation-account-a',
+    });
+    const publishAccountDirectory = vi
+      .fn()
+      .mockRejectedValue(new Error('account_directory_publish_deadline'));
+
+    await expect(
+      attemptImmediateAccountDirectoryPublication({ publishAccountDirectory }, publication)
+    ).resolves.toEqual({ status: 202, accountId: 'account-a', operationId: 'operation-account-a' });
+    expect(publishAccountDirectory).toHaveBeenCalledOnce();
   });
 });

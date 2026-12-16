@@ -75,7 +75,7 @@ test('uses the plan’s new-environment mode value', () => {
 
 test('a configuration without the opt-in keeps its exact bytes, inputs and runbook', () => {
   // The same digest the admin audit test pins for this input.
-  assert.equal(digest(base()), 'fb39ee857ac66e6a2b9838d9ca6f3b29096802290c904883e63c85e9f0cbcc74');
+  assert.equal(digest(base()), 'd66d0deded7c8ef350d57aa22d28684520710d74e5f79f96bbdcb92403e9f78e');
   const config = configure(base());
   assert.equal(Object.hasOwn(config, 'signingKeyStore'), false);
   const unread = () => assert.fail('no stack output is read');
@@ -83,7 +83,10 @@ test('a configuration without the opt-in keeps its exact bytes, inputs and runbo
   assert.deepEqual(signingKeyStoreFoundationParameters(config), {});
   assert.deepEqual(signingKeyStoreBootstrapParameters(config, unread), {});
   assert.equal(Object.hasOwn(config.stacks, SIGNING_KEY_STACK), false);
-  assert.deepEqual(executionTemplates(config), EXECUTION_TEMPLATES);
+  assert.deepEqual(executionTemplates(config), {
+    ...EXECUTION_TEMPLATES,
+    adminTaskRoles: 'saml-idp-admin-task-roles.yaml',
+  });
   assert.deepEqual(
     signingKeyStoreEnvironment(config, () => assert.fail('no stack output is read')),
     {}
@@ -113,6 +116,7 @@ test('signingKeyStore {} normalises into the plan and selects the stack and job 
   });
   assert.deepEqual(executionTemplates(config), {
     ...EXECUTION_TEMPLATES,
+    adminTaskRoles: 'saml-idp-admin-task-roles.yaml',
     [SIGNING_KEY_STACK]: SIGNING_KEY_TEMPLATE,
   });
   // The stack exists exactly when the store is selected.

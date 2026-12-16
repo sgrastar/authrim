@@ -138,6 +138,28 @@ describe('D1 Retry Utilities', () => {
       await rejection;
     });
 
+    it('rethrows the last error object itself, unlogged, when asked (rethrowLastError)', async () => {
+      for (const failure of [
+        new Error('D1_ERROR: Network connection lost'),
+        new Error('lookup_write_reflection_mismatch'),
+        new Error('D1_ERROR: UNIQUE constraint failed: lookup_identifiers.digest'),
+      ]) {
+        vi.clearAllMocks();
+        const operation = vi.fn().mockRejectedValue(failure);
+        const promise = retryD1Operation(operation, 'request-write', {
+          maxRetries: 0,
+          shouldRetry: isTransientD1Error,
+          throwOnExhausted: true,
+          rethrowLastError: true,
+        });
+        const rejection = expect(promise).rejects.toBe(failure);
+        await vi.runAllTimersAsync();
+        await rejection;
+        expect(operation).toHaveBeenCalledTimes(1);
+        expect(mockLogger.error).not.toHaveBeenCalled();
+      }
+    });
+
     it('should use exponential backoff for delays', async () => {
       const operation = vi
         .fn()

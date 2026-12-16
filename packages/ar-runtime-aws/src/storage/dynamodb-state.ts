@@ -1,7 +1,10 @@
 /** Regional DynamoDB implementations of the existing AWS authentication state ports. */
 import { createHash, randomUUID } from 'node:crypto';
 import { trackReplicationStorageOperation } from '@authrim/ar-lib-core/services/deployment-replication/write-effects';
-import { adoptCoreLifecycle } from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
+import {
+  ACCOUNT_LIFECYCLE_OPERATION_ID,
+  adoptCoreLifecycle,
+} from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
 import {
   GetItemCommand,
   PutItemCommand,
@@ -407,7 +410,7 @@ export class DynamoAccountAuthStateStore implements AccountAuthStateStore {
     if (!LIFECYCLES.has(lifecycle)) throw new Error('account_authentication_lifecycle_invalid');
     integer(coreVersionMs, 'account auth state timestamp');
     integer(nowMs, 'state clock');
-    if (operationId !== null && !/^[a-zA-Z0-9_.:-]{1,256}$/u.test(operationId))
+    if (operationId !== null && !ACCOUNT_LIFECYCLE_OPERATION_ID.test(operationId))
       throw new Error('account_authentication_operation_id_invalid');
     const key = this.table.accountKey(tenantId, userId);
     for (let attempt = 0; attempt < 5; attempt += 1) {

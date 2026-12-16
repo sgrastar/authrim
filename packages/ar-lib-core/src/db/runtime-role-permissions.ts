@@ -13,6 +13,9 @@ import type { MigrationSchemaFamily } from '../services/control-plane/migration-
  * `clients` likewise: `directory` on the Admin side (it adds no Admin-side write: the client create
  * and delete record only audit intents and outcomes), with the Admin API's writer roles also given
  * `adminClientWriterExceptions` (Core: creating and deleting a client; Lookup: its discovery alias).
+ * `users` likewise: `clients` plus the Admin-side writes of creating and deleting a user (see
+ * `usersWriteExceptions`), with the writer roles also given `adminUserWriterExceptions` (Core,
+ * Lookup and PII).
  */
 export type RuntimeDatabaseProfile =
   | 'read_write'
@@ -21,7 +24,14 @@ export type RuntimeDatabaseProfile =
   | 'settings'
   | 'administration'
   | 'directory'
-  | 'clients';
+  | 'clients'
+  | 'users';
+
+/**
+ * The level an Admin API writer login role (`<database>_admin_writer`) is granted at: `directory`
+ * (`m3_directory`), `clients` (`m4_clients`) or `users`. Each includes the one before it.
+ */
+export type AdminWriterLevel = 'directory' | 'clients' | 'users';
 
 export interface StandbyWriteException {
   table: string;
@@ -64,6 +74,11 @@ export interface RuntimeRolePermissionManifest {
    */
   directoryWriteExceptions?: readonly StandbyWriteException[];
   /**
+   * The writes the `users` profile adds to `clients` (whose lists it also needs). A family
+   * without all four lists refuses the `users` profile.
+   */
+  usersWriteExceptions?: readonly StandbyWriteException[];
+  /**
    * The writes of the Admin API's own Core login role (`<core database>_admin_writer`): SELECT on
    * every manifest table, as the SELECT-only reader, plus these and nothing else. Never the Core
    * runtime role's profile: none of `readOnlyWriteExceptions` applies to it.
@@ -76,11 +91,21 @@ export interface RuntimeRolePermissionManifest {
    */
   adminClientWriterExceptions?: readonly StandbyWriteException[];
   /**
+   * What the same writer login role holds in addition at the `users` level (creating and deleting
+   * a user). A family may have this list alone (PII: its writer exists only for that level).
+   */
+  adminUserWriterExceptions?: readonly StandbyWriteException[];
+  /**
    * The tables the writer login role may SELECT, where that is fewer than every manifest table and
    * view (Lookup: only the tables its alias statements read). Absent: every manifest table and
-   * view, as the SELECT-only reader (Core).
+   * view, as the SELECT-only reader (Core, PII). Read through `adminWriterReadTablesFor`.
    */
   adminWriterReadTables?: readonly string[];
+  /**
+   * The tables the writer login role may SELECT in addition at the `users` level only (Lookup:
+   * the identifier rows and claims of the account directory). Only beside `adminWriterReadTables`.
+   */
+  adminUserWriterReadTables?: readonly string[];
 }
 
 const PG_IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/u;
@@ -129,14 +154,19 @@ export function buildPostgresRuntimeGrantStatements(
       profile !== 'settings' &&
       profile !== 'administration' &&
       profile !== 'directory' &&
-      profile !== 'clients') ||
+      profile !== 'clients' &&
+      profile !== 'users') ||
     (profile === 'setup' && !manifest.setupWriteExceptions?.length) ||
     (profile === 'settings' && !manifest.settingsWriteExceptions?.length) ||
-    ((profile === 'administration' || profile === 'directory' || profile === 'clients') &&
+    ((profile === 'administration' ||
+      profile === 'directory' ||
+      profile === 'clients' ||
+      profile === 'users') &&
       (!manifest.settingsWriteExceptions?.length ||
         !manifest.administrationWriteExceptions?.length)) ||
-    ((profile === 'directory' || profile === 'clients') &&
-      !manifest.directoryWriteExceptions?.length)
+    ((profile === 'directory' || profile === 'clients' || profile === 'users') &&
+      !manifest.directoryWriteExceptions?.length) ||
+    (profile === 'users' && !manifest.usersWriteExceptions?.length)
   ) {
     throw new Error(`runtime_role_permission_invalid_profile:${String(profile)}`);
   }
@@ -181,15 +211,20 @@ function profileWriteExceptions(
     ...(profile === 'settings' ||
     profile === 'administration' ||
     profile === 'directory' ||
-    profile === 'clients'
+    profile === 'clients' ||
+    profile === 'users'
       ? [manifest.settingsWriteExceptions ?? []]
       : []),
-    ...(profile === 'administration' || profile === 'directory' || profile === 'clients'
+    ...(profile === 'administration' ||
+    profile === 'directory' ||
+    profile === 'clients' ||
+    profile === 'users'
       ? [manifest.administrationWriteExceptions ?? []]
       : []),
-    ...(profile === 'directory' || profile === 'clients'
+    ...(profile === 'directory' || profile === 'clients' || profile === 'users'
       ? [manifest.directoryWriteExceptions ?? []]
       : []),
+    ...(profile === 'users' ? [manifest.usersWriteExceptions ?? []] : []),
   ];
 }
 
@@ -268,32 +303,59 @@ export function buildPostgresSelectOnlyGrantStatements(
 }
 
 /**
- * The writes an Admin API writer login role holds when enabled: `adminDirectoryWriterExceptions`,
- * plus `adminClientWriterExceptions` at the `clients` level. A manifest with neither list, or
- * without the client list when the `clients` level is asked for, refuses.
+ * The writes an Admin API writer login role holds when enabled at a level:
+ * `adminDirectoryWriterExceptions`, plus `adminClientWriterExceptions` from the `clients` level,
+ * plus `adminUserWriterExceptions` at the `users` level. A manifest without the list of the level
+ * asked for (`clients`: the client list; `users`: the user list), or with no list at all at
+ * `directory`, refuses.
  */
 function adminWriterExceptions(
   manifest: RuntimeRolePermissionManifest,
-  clients: boolean
+  level: AdminWriterLevel
 ): StandbyWriteException[] {
-  if (clients && !manifest.adminClientWriterExceptions?.length)
+  if (level === 'clients' && !manifest.adminClientWriterExceptions?.length)
     throw new Error('runtime_role_permission_invalid_profile:clients');
+  if (level === 'users' && !manifest.adminUserWriterExceptions?.length)
+    throw new Error('runtime_role_permission_invalid_profile:users');
   const exceptions = [
     ...(manifest.adminDirectoryWriterExceptions ?? []),
-    ...(clients ? (manifest.adminClientWriterExceptions ?? []) : []),
+    ...(level !== 'directory' ? (manifest.adminClientWriterExceptions ?? []) : []),
+    ...(level === 'users' ? (manifest.adminUserWriterExceptions ?? []) : []),
   ];
   if (!exceptions.length) throw new Error('runtime_role_permission_invalid_profile:directory');
   return exceptions;
 }
 
 /**
- * The manifest narrowed to what the writer login role reads: `adminWriterReadTables` when the
- * family lists them (each must be one of its tables), else every table and view.
+ * The tables a family's writer login role may SELECT at a level: `undefined` when the family has
+ * no `adminWriterReadTables` (every manifest table and view, as the SELECT-only reader), else
+ * `adminWriterReadTables`, plus `adminUserWriterReadTables` at the `users` level. The one source
+ * for the writer's grants (adminWriterReadManifest) and for the start-up check's SELECT
+ * prohibition, so neither can drift from the other.
+ */
+export function adminWriterReadTablesFor(
+  manifest: RuntimeRolePermissionManifest,
+  level: AdminWriterLevel
+): readonly string[] | undefined {
+  const read = manifest.adminWriterReadTables;
+  if (read === undefined) {
+    if (manifest.adminUserWriterReadTables !== undefined)
+      throw new Error('runtime_role_permission_invalid_profile:writer_read_tables');
+    return undefined;
+  }
+  if (level !== 'users') return read;
+  return [...new Set([...read, ...(manifest.adminUserWriterReadTables ?? [])])];
+}
+
+/**
+ * The manifest narrowed to what the writer login role reads at a level (adminWriterReadTablesFor;
+ * each table must be one of the family's), else every table and view.
  */
 function adminWriterReadManifest(
-  manifest: RuntimeRolePermissionManifest
+  manifest: RuntimeRolePermissionManifest,
+  level: AdminWriterLevel
 ): RuntimeRolePermissionManifest {
-  const read = manifest.adminWriterReadTables;
+  const read = adminWriterReadTablesFor(manifest, level);
   if (read === undefined) return manifest;
   if (!read.length || read.some((table) => !manifest.tables.includes(table)))
     throw new Error('runtime_role_permission_invalid_profile:writer_read_tables');
@@ -303,48 +365,46 @@ function adminWriterReadManifest(
 /**
  * The statements that set an Admin API writer role's rights (`<core database>_admin_writer`, used
  * by the `m3_directory` and `m4_clients` Admin APIs; `<lookup database>_admin_writer`, used by
- * `m4_clients`): revoke everything, then SELECT on every manifest table and view as the SELECT-only
- * reader has (only `adminWriterReadTables` where the family lists them), plus
- * `adminDirectoryWriterExceptions` (and, with `clients`,
- * `adminClientWriterExceptions`) and nothing else. `enabled: false` (the Admin database is at a
- * profile that does not use the role) leaves the role with no table right at all. A manifest with
- * neither list refuses.
+ * `m4_clients`; all three and `<pii database>_admin_writer` at the `users` level): revoke
+ * everything, then SELECT on every manifest table and view as the SELECT-only reader has (only the
+ * tables adminWriterReadTablesFor gives, where the family lists them), plus the level's writes
+ * (adminWriterExceptions) and nothing else. `enabled: false` (the Admin database is at a profile
+ * that does not use the role) leaves the role with no table right at all. A manifest with none of
+ * the writer lists refuses.
  */
 export function buildPostgresAdminDirectoryWriterGrantStatements(
   manifest: RuntimeRolePermissionManifest,
   granteeRole: string,
   enabled: boolean,
-  clients = false
+  level: AdminWriterLevel = 'directory'
 ): string[] {
   if (
     !manifest.adminDirectoryWriterExceptions?.length &&
-    !manifest.adminClientWriterExceptions?.length
+    !manifest.adminClientWriterExceptions?.length &&
+    !manifest.adminUserWriterExceptions?.length
   )
     throw new Error('runtime_role_permission_invalid_profile:directory');
   const reader = buildPostgresSelectOnlyGrantStatements(
-    adminWriterReadManifest(manifest),
+    adminWriterReadManifest(manifest, level),
     granteeRole
   );
   if (!enabled) return reader.filter((sql) => !sql.startsWith('GRANT SELECT '));
   return [
     ...reader,
-    ...exceptionGrantStatements(
-      adminWriterExceptions(manifest, clients),
-      pgIdentifier(granteeRole)
-    ),
+    ...exceptionGrantStatements(adminWriterExceptions(manifest, level), pgIdentifier(granteeRole)),
   ];
 }
 
 /**
- * Every privilege a writer role holds when enabled (one per table, or per column), read from the
- * same lists as its grants: for the readiness check of the connected role.
+ * Every privilege a writer role holds when enabled at a level (one per table, or per column), read
+ * from the same lists as its grants: for the readiness check of the connected role.
  */
 export function adminDirectoryWriterPrivileges(
   manifest: RuntimeRolePermissionManifest,
-  clients = false
+  level: AdminWriterLevel = 'directory'
 ): RuntimeRolePrivilege[] {
-  const exceptions = adminWriterExceptions(manifest, clients);
-  const read = adminWriterReadManifest(manifest);
+  const exceptions = adminWriterExceptions(manifest, level);
+  const read = adminWriterReadManifest(manifest, level);
   const privileges: RuntimeRolePrivilege[] = [...read.tables, ...read.views].map((table) => ({
     table,
     privilege: 'SELECT',
@@ -636,6 +696,21 @@ export const ADMIN_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
   ],
+  // The Admin side of creating and deleting a user (ar-management's user create and delete
+  // routes at the `users` profile). Their audit records use `settings`' audit grants. Only the
+  // deletion's ban of the account's identifier writes needs more: accountIdentifierWriteBanStatement
+  // (account-identifier-write-ban.ts) inserts the account's row of the identifier-write namespace
+  // or, on its key, sets status, epoch_or_version and updated_at (`administration` has status and
+  // updated_at). Not granted: INSERT or DELETE of `mapped_identifiers` (no AWS writer creates such
+  // rows; a row that exists stops the deletion at its DELETE, fail closed), the open and close of
+  // an import's identifier-write window, and `admin_jobs` (the AWS log store is hot-only).
+  usersWriteExceptions: [
+    {
+      table: 'admin_coordination_state',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['epoch_or_version'],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const CONTROL_RUNTIME_PERMISSION_MANIFEST = {
@@ -695,6 +770,10 @@ export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
   // SELECT on exactly the two tables those statements read (LOOKUP_ALIAS_SQL and the SQL-backed
   // port's counter row claim), none on the other Lookup tables.
   adminWriterReadTables: ['lookup_bucket_counters', 'lookup_tenant_aliases'],
+  // At the `users` level only: the identifier rows and their claims, which the account directory's
+  // reservation, publication and removal read (account-directory-reservation.ts,
+  // account-directory-coordinator.ts, account-directory-removal.ts).
+  adminUserWriterReadTables: ['lookup_identifier_claims', 'lookup_identifiers'],
   adminClientWriterExceptions: [
     {
       table: 'lookup_tenant_aliases',
@@ -719,6 +798,55 @@ export const LOOKUP_RUNTIME_PERMISSION_MANIFEST = {
         'successful_route_publication_count',
         'publication_counter_updated_at',
       ],
+    },
+  ],
+  // What the same writer adds at the `users` level: the account directory's writes of creating and
+  // deleting a user. Each ON CONFLICT DO UPDATE needs the UPDATE right on every column it sets.
+  // Not granted: `lookup_coordination_state` (the Cloudflare scheduler's lease) and the bucket
+  // counter reconciliation, which the AWS runtime does not run; no DELETE anywhere.
+  adminUserWriterExceptions: [
+    {
+      // InitialAccountIdentifierReservationService: reserve (INSERT ... ON CONFLICT DO UPDATE),
+      // extend the lease and release; the publication commits the claim and the removal releases
+      // it.
+      table: 'lookup_identifier_claims',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'account_id',
+        'claim_state',
+        'operation_id',
+        'lease_expires_at',
+        'committed_at',
+        'released_at',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      // AccountDirectoryCoordinator: the pending row, its re-activation and activation;
+      // AccountDirectoryRemovalCoordinator: the disabled row (INSERT ... ON CONFLICT DO UPDATE)
+      // and the disable of a live row.
+      table: 'lookup_identifiers',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'route_schema_version',
+        'account_route_generation',
+        'required_binding_route_generation',
+        'residency_policy_id',
+        'route_projection_json',
+        'tenant_lifecycle_state',
+        'runtime_route_status',
+        'lifecycle_state',
+        'disabled_at',
+        'retired_at',
+        'updated_at',
+      ],
+    },
+    {
+      // The publication's and the removal's bucket counter update (the other columns they set are
+      // the `clients` level's).
+      table: 'lookup_bucket_counters',
+      updatableColumns: ['estimated_active_identifier_count'],
     },
   ],
 } as const satisfies RuntimeRolePermissionManifest;
@@ -978,6 +1106,141 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
       tablePrivileges: ['INSERT', 'DELETE'],
     },
   ],
+  // What the same writer adds at the `users` level: creating a user (the creation operation, the
+  // identity graph, its contact points and initial assurance, the directory publication) and
+  // deleting one (the deletion runner's Core steps, the removal rows, the routing and lifecycle
+  // outbox). The idempotency and audit marker rows are the directory level's. Not granted:
+  // `identity_accounts.password_hash` and `external_id` (the admin create never sets them),
+  // DELETE of `sessions` and `passkeys` (an anonymising deletion only), `core_audit_events`.
+  // Nor what only a create carrying custom claim fields runs, which is refused at the AWS ingress
+  // (C4): persistCustomClaimWrite returns before any statement when the validation holds no value
+  // and no key to delete; with one it runs the group-input boundary (beginGroupInputBoundary:
+  // `dynamic_group_evaluations.input_revision` UPDATE through bumpGroupInputRevisionStatement's
+  // ON CONFLICT) and, for a non-PII field, mutateUserCustomFields
+  // (`identity_accounts.version` UPDATE with `custom_fields_json`).
+  adminUserWriterExceptions: [
+    {
+      // AccountCreationOperationRepository: acquire (INSERT), publication saved, outcome,
+      // resume and abandon.
+      table: 'identity_onboarding_operations',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'publication_json',
+        'last_error_code',
+        'completed_at',
+        'updated_at',
+      ],
+    },
+    {
+      // CanonicalIdentityRepository: the graph's subject, its primary account, lifecycle and
+      // runtime fields, profile document and version bump; the deletion's subject delete.
+      table: 'identity_subjects',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'primary_account_id',
+        'lifecycle_state',
+        'display_label',
+        'locale',
+        'zoneinfo',
+        'profile_json',
+        'deleted_at',
+        'updated_at',
+      ],
+    },
+    {
+      // The graph's account and its runtime fields (resume); the directory publication state;
+      // the lifecycle CAS (core-store.ts); the deletion's acceptance and custom field erasure.
+      table: 'identity_accounts',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'lifecycle_state',
+        'display_label',
+        'metadata_json',
+        'email_verified',
+        'phone_number_verified',
+        'pii_field_keys_json',
+        'directory_publication_state',
+        'custom_fields_json',
+        'deleted_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'subject_account_links',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      // createContactPoint; upsertContactPoint on a resumed creation (ON CONFLICT DO UPDATE).
+      table: 'contact_points',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'subject_id',
+        'account_id',
+        'contact_type',
+        'purpose',
+        'normalized_hash',
+        'value_storage_ref',
+        'display_label',
+        'is_primary',
+        'verification_state',
+        'lifecycle_state',
+        'updated_at',
+        'deleted_at',
+      ],
+    },
+    {
+      // recordInitialAssurance: the tenant's default IAL above 1.
+      table: 'subject_verifications',
+      tablePrivileges: ['INSERT'],
+    },
+    {
+      // The routing, removal, webhook and lifecycle rows, and their processing (lease, outcome,
+      // retry, dead letter, the lifecycle event's metadata).
+      table: 'core_event_outbox',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'status',
+        'attempt_count',
+        'lease_owner',
+        'lease_expires_at',
+        'next_attempt_at',
+        'last_error_code',
+        'completed_at',
+        'dead_lettered_at',
+        'metadata_json',
+        'updated_at',
+      ],
+    },
+    {
+      // deleteAccountAuthorizationRows.
+      table: 'role_assignments',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'group_memberships',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      // deleteAccountAuthorizationRows (DELETE) and the evaluation tombstone (INSERT ... ON
+      // CONFLICT DO UPDATE): the tenant metadata store is the Core database on AWS.
+      table: 'dynamic_group_evaluations',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'user_id',
+        'result_json',
+        'unknown_groups_json',
+        'binding_ref',
+        'publication_generation',
+        'cursor_id',
+        'status',
+        'lease_token',
+        'lease_until',
+        'error_code',
+        'updated_at',
+      ],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const PII_RUNTIME_PERMISSION_MANIFEST = {
@@ -997,6 +1260,99 @@ export const PII_RUNTIME_PERMISSION_MANIFEST = {
   views: [],
   migrationTables: ['migration_metadata'],
   readOnlyWriteExceptions: [],
+  // The Admin API's PII writer (`<pii database>_admin_writer`, the `users` level only): the PII
+  // writes of creating a user (mutateAccountPiiRecord) and of deleting one (the freeze, the
+  // retention tombstone, the deletion snapshot, the erasure and its anchor), and the webhook
+  // snapshot prune. Reads are SELECT, as the PII reader has. Not granted: INSERT into
+  // `pii_event_outbox` (only a changed email of an active account writes it; a resumed creation
+  // carries the same request, so the same email). Nor the `account.updated` outbox row of a PII
+  // custom claim field (persistCustomClaimWrite's extraBatchStatements, written for an active
+  // account even when the value is unchanged, e.g. on a resumed creation): custom claim fields are
+  // refused at the AWS ingress (C4), and without one persistCustomClaimWrite writes nothing.
+  adminUserWriterExceptions: [
+    {
+      table: 'account_pii_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'subject_id',
+        'email',
+        'phone_number',
+        'preferred_username',
+        'display_name',
+        'claims_json',
+        'custom_attributes_json',
+        'webhook_snapshot_json',
+        'lifecycle_state',
+        'version',
+        'updated_at',
+      ],
+    },
+    {
+      // The account marker, the retention tombstone (INSERT ... ON CONFLICT DO UPDATE) and the
+      // erasure's DELETE of the audit pseudonym (`anonymization_map`).
+      table: 'pii_erasure_tombstones',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: [
+        'retention_until',
+        'email_blind_index',
+        'deleted_at',
+        'deleted_by',
+        'deletion_reason',
+        'deletion_metadata_json',
+        'updated_at',
+      ],
+    },
+    {
+      // The freeze's replacement cancel and the erasure's neutralisation.
+      table: 'pii_identity_operations',
+      updatableColumns: [
+        'state',
+        'consumed_at',
+        'challenge_verifier',
+        'raw_payload_json',
+        'projections_json',
+        'raw_values_erased_at',
+        'error_code',
+        'lease_owner',
+        'lease_expires_at',
+        'next_attempt_at',
+        'updated_at',
+      ],
+    },
+    {
+      // The freeze's block of the replacements' outbox rows.
+      table: 'pii_event_outbox',
+      updatableColumns: [
+        'status',
+        'last_error',
+        'lock_owner',
+        'lock_expires_at',
+        'next_attempt_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'pii_audit_events',
+      updatableColumns: ['old_value_json', 'new_value_json', 'raw_values_erased_at'],
+    },
+    {
+      table: 'linked_identities',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'screen_responses',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      table: 'subject_identifiers',
+      tablePrivileges: ['DELETE'],
+    },
+    {
+      // The deletion batches' guest epoch bump (PostgreSQL only; the row is seeded).
+      table: 'pii_coordination_state',
+      updatableColumns: ['epoch_or_version', 'updated_at'],
+    },
+  ],
 } as const satisfies RuntimeRolePermissionManifest;
 
 export const POSTGRES_RUNTIME_PERMISSION_MANIFESTS = {

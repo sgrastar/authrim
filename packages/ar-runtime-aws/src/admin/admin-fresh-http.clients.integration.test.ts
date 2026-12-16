@@ -120,8 +120,8 @@ const audit = createPostgresAuditRuntimePorts(
 const store = generateAwsAdminAuditLogStore();
 // SQLite has no privilege catalogue: the three grant checks are explicit seams here.
 const grantsReady = vi.fn(async (_admin: unknown, _profile: string) => undefined);
-const writerReady = vi.fn(async (_core: unknown, _clients: boolean) => undefined);
-const lookupReady = vi.fn(async (_lookup: unknown) => undefined);
+const writerReady = vi.fn(async (_core: unknown, _level: string) => undefined);
+const lookupReady = vi.fn(async (_lookup: unknown, _level: string) => undefined);
 
 function runtime(
   config: Pick<AwsAdminApiConfig, 'profile' | 'mode'>,
@@ -366,8 +366,8 @@ describe('fresh environment with client writes: intent, marker, outcome and disc
     lookupReady.mockClear();
     await expect(writing.admin.assertReady()).resolves.toBeUndefined();
     expect(grantsReady).toHaveBeenCalledWith(adminAdapter, 'clients');
-    expect(writerReady).toHaveBeenCalledWith(writerAdapter, true);
-    expect(lookupReady).toHaveBeenCalledWith(lookupAdapter);
+    expect(writerReady).toHaveBeenCalledWith(writerAdapter, 'clients');
+    expect(lookupReady).toHaveBeenCalledWith(lookupAdapter, 'clients');
     expect(opened).toContain('postgresql://writer@db/lookup');
     const env = writing.admin.env();
     expect(env).toMatchObject({
@@ -386,7 +386,7 @@ describe('fresh environment with client writes: intent, marker, outcome and disc
     writerReady.mockClear();
     await expect(directory.admin.assertReady()).resolves.toBeUndefined();
     expect(lookupReady).not.toHaveBeenCalled();
-    expect(writerReady).toHaveBeenCalledWith(writerAdapter, false);
+    expect(writerReady).toHaveBeenCalledWith(writerAdapter, 'directory');
     expect(directory.admin.env()).not.toHaveProperty('LOOKUP_ALIAS_DIRECTORY');
     expect(directory.admin.env()).not.toHaveProperty('CLIENT_OWNED_CONFIGURATION');
     await directory.admin.close();

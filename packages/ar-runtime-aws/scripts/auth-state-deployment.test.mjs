@@ -10,6 +10,7 @@ const names = [
   'saml-idp-db-bootstrap',
   'saml-idp-workload',
   'saml-browser-workload',
+  'saml-idp-admin-task-roles',
 ];
 const customTags = [
   ...['Ref', 'Sub', 'Condition', 'GetAZs'].map((name) => ({
@@ -234,4 +235,169 @@ test('all templates remain within the inline CloudFormation size limit', () => {
     assert.ok(Buffer.byteLength(body) <= 51_200, name);
     assert.equal(templates[name].Metadata.AWSToolsMetrics.AWSAgentToolkit, 'aws-cloudformation@3');
   }
+});
+
+test('admin task roles: the schedule role invokes only the task function; the workload role manages only its schedule', () => {
+  const template = templates['saml-idp-admin-task-roles'];
+  const sub = (value) => ({ 'Fn::Sub': value });
+  assert.deepEqual(Object.keys(template.Resources), [
+    'AdminTaskScheduleRole',
+    'WorkloadSchedulePolicy',
+  ]);
+  const role = template.Resources.AdminTaskScheduleRole;
+  assert.equal(role.Type, 'AWS::IAM::Role');
+  assert.equal(role.Properties.Path, '/authrim-dr/workload/');
+  assert.deepEqual(role.Properties.RoleName, sub('${WorkloadStackName}-admin-schedule'));
+  assert.equal(Object.hasOwn(role.Properties, 'ManagedPolicyArns'), false);
+  assert.deepEqual(role.Properties.AssumeRolePolicyDocument.Statement, [
+    {
+      Effect: 'Allow',
+      Principal: { Service: 'scheduler.amazonaws.com' },
+      Action: 'sts:AssumeRole',
+      Condition: {
+        StringEquals: { 'aws:SourceAccount': { Ref: 'AWS::AccountId' } },
+        ArnEquals: {
+          'aws:SourceArn': sub(
+            'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+          ),
+        },
+      },
+    },
+  ]);
+  assert.equal(role.Properties.Policies.length, 1);
+  assert.deepEqual(role.Properties.Policies[0].PolicyDocument.Statement, [
+    {
+      Sid: 'InvokeOnlyAdminTaskFunction',
+      Effect: 'Allow',
+      Action: 'lambda:InvokeFunction',
+      Resource: sub(
+        'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-admin-task'
+      ),
+    },
+  ]);
+  const policy = template.Resources.WorkloadSchedulePolicy;
+  assert.equal(policy.Type, 'AWS::IAM::ManagedPolicy');
+  assert.equal(policy.Properties.Path, '/authrim-dr/cfn/');
+  assert.deepEqual(policy.Properties.Roles, [{ Ref: 'WorkloadCfnServiceRoleName' }]);
+  assert.deepEqual(policy.Properties.PolicyDocument.Statement, [
+    {
+      Sid: 'ManageOnlyAdminTaskSchedule',
+      Effect: 'Allow',
+      Action: [
+        'scheduler:CreateSchedule',
+        'scheduler:GetSchedule',
+        'scheduler:UpdateSchedule',
+        'scheduler:DeleteSchedule',
+      ],
+      Resource: sub(
+        'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${WorkloadStackName}-admin-task'
+      ),
+    },
+    {
+      Sid: 'PassOnlyScheduleRole',
+      Effect: 'Allow',
+      Action: 'iam:PassRole',
+      Resource: { 'Fn::GetAtt': ['AdminTaskScheduleRole', 'Arn'] },
+      Condition: { StringEquals: { 'iam:PassedToService': 'scheduler.amazonaws.com' } },
+    },
+  ]);
+  // No wildcard resource anywhere.
+  assert.ok(!/"Resource":"\*"/u.test(JSON.stringify(template.Resources)));
+  const roleName = new RegExp(template.Parameters.WorkloadCfnServiceRoleName.AllowedPattern, 'u');
+  assert.match('fresh-test-bootstrap-workload-cfn', roleName);
+  assert.doesNotMatch('fresh-test-bootstrap-foundation-cfn', roleName);
+  // The longest workload stack name setup makes (28 + '-workload') fits the role name limit.
+  const workload = new RegExp(template.Parameters.WorkloadStackName.AllowedPattern, 'u');
+  assert.match(`${'a'.repeat(28)}-workload`, workload);
+  assert.doesNotMatch('a'.repeat(50), workload);
+  assert.deepEqual(template.Outputs.AdminTaskScheduleRoleArn.Value, {
+    'Fn::GetAtt': ['AdminTaskScheduleRole', 'Arn'],
+  });
+});
+
+test('workload: the admin task function and its schedule exist only when enabled, beside the serving function', () => {
+  const template = templates['saml-idp-workload'];
+  const resources = template.Resources;
+  assert.deepEqual(template.Parameters.AdminTaskEnabled, {
+    Type: 'String',
+    Default: 'false',
+    AllowedValues: ['true', 'false'],
+    Description: template.Parameters.AdminTaskEnabled.Description,
+  });
+  assert.equal(template.Parameters.AdminTaskScheduleRoleArn.Default, '');
+  assert.deepEqual(template.Conditions.HasAdminTask, {
+    'Fn::Equals': [{ Ref: 'AdminTaskEnabled' }, 'true'],
+  });
+  const rule = template.Rules.AdminTaskOnlyForFreshEnvironment;
+  assert.deepEqual(rule.RuleCondition, { 'Fn::Equals': [{ Ref: 'AdminTaskEnabled' }, 'true'] });
+  assert.deepEqual(
+    rule.Assertions.map((assertion) => assertion.Assert),
+    [
+      { 'Fn::Equals': [{ Ref: 'DeploymentKind' }, 'fresh_environment'] },
+      { 'Fn::Not': [{ 'Fn::Equals': [{ Ref: 'AdminTaskScheduleRoleArn' }, ''] }] },
+    ]
+  );
+  const task = resources.AdminTaskFunction;
+  const serving = resources.RuntimeFunction.Properties;
+  assert.equal(task.Condition, 'HasAdminTask');
+  const properties = task.Properties;
+  assert.deepEqual(properties.FunctionName, { 'Fn::Sub': '${AWS::StackName}-admin-task' });
+  assert.equal(properties.Timeout, 900);
+  assert.equal(properties.ReservedConcurrentExecutions, 1);
+  assert.equal(properties.MemorySize, 1024);
+  for (const key of ['Runtime', 'Handler', 'Role', 'Code', 'VpcConfig'])
+    assert.deepEqual(properties[key], serving[key], key);
+  assert.deepEqual(properties.LoggingConfig.LogGroup, serving.LoggingConfig.LogGroup);
+  const {
+    AUTHRIM_AWS_ISSUER_ORIGIN: _origin,
+    AUTHRIM_AWS_DEPLOYMENT_KIND: _kind,
+    ...pins
+  } = serving.Environment.Variables;
+  assert.deepEqual(properties.Environment.Variables, {
+    AUTHRIM_AWS_TASK_FUNCTION: 'admin-task',
+    ...pins,
+    AUTHRIM_AWS_DEPLOYMENT_KIND: 'fresh_environment',
+  });
+  // No HTTP route reaches it: nothing else references the task function but the schedule and
+  // the Deny of the VPC APIs.
+  const referencing = Object.entries(resources)
+    .filter(([name]) => name !== 'AdminTaskFunction')
+    .filter(([, resource]) => JSON.stringify(resource).includes('"AdminTaskFunction"'))
+    .map(([name]) => name);
+  assert.deepEqual(referencing.sort(), ['AdminTaskSchedule', 'DenyFunctionCodeVpcApis']);
+  assert.deepEqual(
+    resources.DenyFunctionCodeVpcApis.Properties.PolicyDocument.Statement[0].Condition.ArnEquals[
+      'lambda:SourceFunctionArn'
+    ],
+    [
+      { 'Fn::GetAtt': ['RuntimeFunction', 'Arn'] },
+      {
+        'Fn::If': [
+          'HasAdminTask',
+          { 'Fn::GetAtt': ['AdminTaskFunction', 'Arn'] },
+          { Ref: 'AWS::NoValue' },
+        ],
+      },
+    ]
+  );
+  const schedule = resources.AdminTaskSchedule;
+  assert.equal(schedule.Type, 'AWS::Scheduler::Schedule');
+  assert.equal(schedule.Condition, 'HasAdminTask');
+  assert.deepEqual(schedule.Properties.Name, { 'Fn::Sub': '${AWS::StackName}-admin-task' });
+  assert.equal(schedule.Properties.ScheduleExpression, 'rate(15 minutes)');
+  assert.deepEqual(schedule.Properties.FlexibleTimeWindow, { Mode: 'OFF' });
+  assert.deepEqual(schedule.Properties.Target, {
+    Arn: { 'Fn::GetAtt': ['AdminTaskFunction', 'Arn'] },
+    RoleArn: { Ref: 'AdminTaskScheduleRoleArn' },
+    Input: '{"authrimTask":"admin-recovery","version":1}',
+    RetryPolicy: { MaximumRetryAttempts: 0 },
+  });
+  assert.deepEqual(JSON.parse(schedule.Properties.Target.Input), {
+    authrimTask: 'admin-recovery',
+    version: 1,
+  });
+  assert.match(
+    'arn:aws:iam::123456789012:role/authrim-dr/workload/fresh-test-workload-admin-schedule',
+    new RegExp(template.Parameters.AdminTaskScheduleRoleArn.AllowedPattern, 'u')
+  );
 });

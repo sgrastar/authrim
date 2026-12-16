@@ -121,6 +121,69 @@ describe('SessionRevocationStore', () => {
     ).rejects.toThrow('lifecycle_divergence_terminal');
   });
 
+  it('takes an account deletion finalize operation id (`#deleted`) as a lifecycle operation, and no wider id', async () => {
+    const finalize = `account-delete:${'0123456789abcdef'.repeat(2)}#deleted`;
+    const ids = ['tenant-a', 'user-a', 'account:user-a'] as const;
+    await store.adoptCoreLifecycleRpc(...ids, 'deleting', 1_000, 'account-delete:x', 1_000);
+    await expect(
+      store.adoptCoreLifecycleRpc(...ids, 'deleted', 2_000, finalize, 2_000)
+    ).resolves.toMatchObject({
+      changed: true,
+      state: { lifecycle: 'deleted', lifecycleOperationId: finalize },
+    });
+
+    const other = new SessionRevocationStore(
+      new MockDurableObjectState() as unknown as DurableObjectState,
+      {} as Env
+    );
+    await other.adoptCoreLifecycleRpc(...ids, 'deleting', 1_000, 'account-delete:x', 1_000);
+    await expect(
+      other.setAccountLifecycleEndingSessionsRpc(...ids, 'deleted', 2_000, finalize, true, 2_000)
+    ).resolves.toMatchObject({
+      state: { lifecycle: 'deleted', lifecycleOperationId: finalize },
+    });
+    // The retry of the same transition settles.
+    await expect(
+      other.setAccountLifecycleEndingSessionsRpc(...ids, 'deleted', 2_000, finalize, true, 2_100)
+    ).resolves.toMatchObject({ endedSessions: [] });
+
+    for (const operationId of ['op/x', 'op x', '', 'a'.repeat(257), 'op?x']) {
+      await expect(
+        store.adoptCoreLifecycleRpc(...ids, 'deleted', 3_000, operationId, 3_000)
+      ).rejects.toThrow('account_authentication_operation_id_invalid');
+      await expect(
+        other.setAccountLifecycleEndingSessionsRpc(
+          ...ids,
+          'deleted',
+          3_000,
+          operationId,
+          true,
+          3_000
+        )
+      ).rejects.toThrow('account_authentication_operation_id_invalid');
+    }
+    // 256 characters is still accepted.
+    const longest = `${'a'.repeat(248)}#deleted`;
+    expect(longest).toHaveLength(256);
+    await expect(
+      store.adoptCoreLifecycleRpc(...ids, 'deleted', 4_000, longest, 4_000)
+    ).resolves.toMatchObject({ state: { lifecycle: 'deleted' } });
+  });
+
+  it('keeps the credential id rule for a Support Ops operation id (it keys the receipt)', async () => {
+    await expect(
+      store.beginSupportOpsSuspensionRpc(
+        'tenant-a',
+        'user-a',
+        'account:user-a',
+        1_000,
+        'support-op#1',
+        'owner-1',
+        1_000
+      )
+    ).rejects.toThrow('account_authentication_operation_id_invalid');
+  });
+
   it('registers a session after the current epoch and records last login', async () => {
     await expect(store.revokeAllRpc('tenant-a', 'user-a', 'account:user-a', 1_000)).resolves.toBe(
       1_000

@@ -1,0 +1,357 @@
+/**
+ * The AWS Admin API's scheduled task (spec S6 PR 2b 7.3): one tick, every 15 minutes, finishes
+ * what a request of the `m5_users` profile left behind, in this order:
+ *
+ * 1. prune: the expiry of webhook e-mail snapshots on the PII store (one page);
+ * 2. recovery: account deletions that stopped part way (`processAccountDeletionRecovery`);
+ * 3. routing: the directory routing outbox (publication and removal rows) and the account
+ *    lifecycle events, with the shard cursor always at the start (one source shard: nothing to
+ *    page, and the processor's own cursor would make every second run an empty pass).
+ *
+ * Time: each stage gets an absolute deadline measured from the tick's start (AWS_ADMIN_TASK_BOUNDS_MS)
+ * that keeps one planned unit of every later stage in reserve; after each stage has had its first
+ * chance, the time left goes to routing, then recovery, then prune. A stage's existing deadline
+ * check runs before each unit (one deletion, one outbox row, one lifecycle event, one prune row);
+ * a unit is never stopped part way.
+ *
+ * What the bounds are and are not: they are a plan, not a proof. The planned unit times (W_*) are
+ * the spec's statement counts at the 6.875 s statement cap; a real deletion or publication runs
+ * more statements than those counts, so a unit whose every statement sits at the cap can end after
+ * the tick's 840 s and even be cut by the function's 900 s timeout. That case means the database
+ * is close to unusable, and it is handled, not prevented: every unit is idempotent and
+ * lease-fenced, a cut unit is run again from its start by a later tick, and the unit record below
+ * reports it. What the bounds do keep in ordinary operation is the order of service: a backlog in
+ * one stage does not take the first chance of the stages after it.
+ *
+ * Each stage records that it started (stage and an opaque id of its starting position) in the
+ * cursor store and clears the record when the stage returns. A tick killed inside a stage leaves
+ * the record; the next tick logs `admin_task_unit_unfinished` at error level when it reaches that
+ * stage, with `repeated: true` and a count in `unfinished_repeats` when the stage starts from the
+ * very same position (nothing completed before the cut: a unit longer than one invocation never
+ * completes, because re-entry re-runs it from its start). A stage that completed some units
+ * before the cut has moved its cursor: that cut is logged with `repeated: false`, and becomes
+ * `repeated: true` one tick later if the same unit is cut again.
+ *
+ * No ACCOUNT_DIRECTORY binding is used: a deletion's removal rows are left `pending` by recovery
+ * and removed by the routing stage of the same tick. The result holds counts and flags only.
+ */
+import {
+  ensureDatabaseAdapter,
+  pruneExpiredAccountWebhookSnapshots,
+  accountWebhookSnapshotPruneCursorKey,
+  type Env,
+} from '@authrim/ar-lib-core';
+import {
+  ACCOUNT_DELETION_RECOVERY_CURSOR_KEY,
+  processAccountDeletionRecovery,
+} from './account-deletion-recovery';
+import { accountStoreResolverFromEnv } from './account-store-resolver';
+import { createRoutingOutboxProcessor } from './directory-scheduled';
+
+/** The one event the task function accepts (the schedule's input). */
+export const AWS_ADMIN_TASK_EVENT = Object.freeze({
+  authrimTask: 'admin-recovery',
+  version: 1,
+} as const);
+
+/** Whether `event` is exactly AWS_ADMIN_TASK_EVENT (no other key, no other value). */
+export function isAwsAdminTaskEvent(event: unknown): boolean {
+  if (event === null || typeof event !== 'object' || Array.isArray(event)) return false;
+  const keys = Object.keys(event);
+  return (
+    keys.length === 2 &&
+    (event as Record<string, unknown>).authrimTask === AWS_ADMIN_TASK_EVENT.authrimTask &&
+    (event as Record<string, unknown>).version === AWS_ADMIN_TASK_EVENT.version
+  );
+}
+
+/**
+ * Milliseconds after the tick's start (spec 7.3). Planned unit times at the 6.875 s statement cap:
+ * W_prune_row 7 s, W_recovery 351 s, W_life 21 s, W_pub 241 s, W_routing_first 269 s (a plan, not
+ * a worst case: see the module comment).
+ */
+export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
+  /** The tick's end (the function's timeout is 900 s). */
+  tick: 840_000,
+  /** Prune: its 60 s slice; no row starts after it. */
+  pruneRows: 60_000,
+  /** Recovery: no item starts after 840 − W_recovery − W_routing_first. */
+  recoveryItems: 220_000,
+  /** Routing: the stage starts only before 840 − W_routing_first. */
+  routingStart: 571_000,
+  /** Routing: no row starts after 840 − W_pub. */
+  routingRows: 599_000,
+  /** Leftover recovery: no item starts after 840 − W_recovery. */
+  leftoverRecoveryItems: 489_000,
+  /**
+   * Leftover prune: no row starts after 840 − 21 s (the row, the cursor write, the clearing of
+   * the unit record), no page after 840 − 35 s (the cursor read and the page read before them).
+   */
+  leftoverPrunePage: 805_000,
+  leftoverPruneRows: 819_000,
+} as const);
+
+/** The routing stage's rows per call (the Cloudflare routing job's row limit). */
+const ROUTING_ROW_LIMIT = 100;
+/** The key of the unit a stage started (cleared when the stage returns). */
+export const AWS_ADMIN_TASK_UNIT_KEY = 'admin_task_unit';
+
+export type AwsAdminTaskStage = 'prune' | 'recovery' | 'routing';
+
+/** Where the cursors and the unit record live (AWS: the state database's transient store). */
+export interface AwsAdminTaskStateStore {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+}
+
+export interface AwsAdminTaskLogger {
+  info(message: string, context?: Record<string, unknown>): void;
+  warn(message: string, context?: Record<string, unknown>): void;
+  error(message: string, context?: Record<string, unknown>, error?: Error): void;
+}
+
+/** What one call of a stage did. */
+export interface AwsAdminTaskStageRun {
+  /** Units completed or attempted (rows, items, events). */
+  units: number;
+  /** Units that failed (left for a later tick). */
+  failed: number;
+  /** Work may remain that this call did not reach (a full page, or stopped by its deadline). */
+  more: boolean;
+}
+
+/** The three stages; production uses the shared functions, tests may replace them. */
+export interface AwsAdminTaskStages {
+  prune(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  recovery(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  routing(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  /** The opaque position a stage starts from (its cursor), for the unit record. */
+  position(stage: AwsAdminTaskStage): Promise<string>;
+}
+
+export interface AwsAdminTaskTickInput {
+  /** The admin Env of a profile that writes users (`m5_users`). */
+  env: Env;
+  tenantId: string;
+  state: AwsAdminTaskStateStore;
+  log: AwsAdminTaskLogger;
+  /** When the tick started (epoch milliseconds); the clock's first reading otherwise. */
+  startedAtMs?: number;
+  /** Test seam; `Date.now` otherwise. */
+  nowMs?: () => number;
+  /** Test seam; the shared functions otherwise. */
+  stages?: AwsAdminTaskStages;
+}
+
+export interface AwsAdminTaskStageResult {
+  units: number;
+  failed: number;
+  /** The stage did not start, or stopped with work left, because its time had run out. */
+  skipped_for_time: boolean;
+  /** The stage threw; its error code (no message text, no identifiers). */
+  error?: string;
+}
+
+export interface AwsAdminTaskTickResult {
+  prune: AwsAdminTaskStageResult;
+  recovery: AwsAdminTaskStageResult;
+  routing: AwsAdminTaskStageResult;
+  /** Units found again where the previous tick had left them unfinished. */
+  unfinished_repeats: number;
+}
+
+const SAFE_ERROR = /^[a-z][a-z0-9_]{0,100}$/u;
+
+function errorCode(error: unknown): string {
+  return error instanceof Error && SAFE_ERROR.test(error.message)
+    ? error.message
+    : 'admin_task_stage_failed';
+}
+
+async function opaqueId(stage: AwsAdminTaskStage, position: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(`${stage}\u0000${position}`)
+  );
+  return Array.from(new Uint8Array(digest).slice(0, 12), (byte) =>
+    byte.toString(16).padStart(2, '0')
+  ).join('');
+}
+
+/** The production stages over the admin Env (spec 7.3). */
+export function createAwsAdminTaskStages(input: {
+  env: Env;
+  tenantId: string;
+  state: AwsAdminTaskStateStore;
+  log: AwsAdminTaskLogger;
+}): AwsAdminTaskStages {
+  const { env, tenantId, state, log } = input;
+  // No in-process directory: removals are left to the routing stage (it runs after recovery).
+  const taskEnv = { ...env, ACCOUNT_DIRECTORY: undefined } as Env;
+  const stores = accountStoreResolverFromEnv(taskEnv);
+  const piiSources = () => stores.activeSources(tenantId, 'tenant_pii');
+  const routing = createRoutingOutboxProcessor(taskEnv);
+  return {
+    async prune({ deadlineMs, clock }) {
+      let units = 0;
+      let failed = 0;
+      let more = false;
+      for (const source of await piiSources()) {
+        const result = await pruneExpiredAccountWebhookSnapshots(
+          ensureDatabaseAdapter(source.store, `admin-task-prune:${source.bindingRef}`),
+          tenantId,
+          clock(),
+          { kv: state, bindingRef: source.bindingRef },
+          { deadlineMs, clock }
+        ).catch((error: unknown) => {
+          failed += 1;
+          log.warn('Account webhook snapshot prune deferred', { code: errorCode(error) });
+          return null;
+        });
+        if (!result) continue;
+        units += result.visited;
+        more ||= !result.passComplete;
+      }
+      return { units, failed, more };
+    },
+    async recovery({ deadlineMs, clock }) {
+      const result = await processAccountDeletionRecovery(taskEnv, log, {
+        budgetMs: Math.max(0, deadlineMs - clock()),
+        now: clock,
+        cursorStore: state,
+      });
+      return {
+        units: result.attempted,
+        failed: result.failed,
+        more: clock() >= deadlineMs,
+      };
+    },
+    async routing({ deadlineMs, clock }) {
+      const result = await routing({
+        adapter: ensureDatabaseAdapter(await stores.lookupForBucket(0), 'admin-task-routing'),
+        jobClass: 'routing_outbox',
+        cursor: { after_shard_id: null },
+        rowLimit: ROUTING_ROW_LIMIT,
+        // One event between deadline checks: every statement here may take up to 6.875 s.
+        lifecycleBatchSize: 1,
+        deadlineMs,
+        ownerId: `admin-task-${crypto.randomUUID()}`,
+        fencingToken: 0,
+        nowMs: clock,
+      });
+      return { units: result.processedRows, failed: 0, more: result.processedRows > 0 };
+    },
+    async position(stage) {
+      if (stage === 'recovery')
+        return (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
+      if (stage === 'prune') {
+        const positions: string[] = [];
+        for (const source of await piiSources())
+          positions.push(
+            (await state.get(accountWebhookSnapshotPruneCursorKey(tenantId, source.bindingRef))) ??
+              ''
+          );
+        return positions.join('\u0000');
+      }
+      // The routing outbox has no cursor of its own here: the stage is the unit's position.
+      return '';
+    },
+  };
+}
+
+/** One tick of the task (see the module comment). Never throws for a stage's failure. */
+export async function runAwsAdminTaskTick(
+  input: AwsAdminTaskTickInput
+): Promise<AwsAdminTaskTickResult> {
+  const clock = input.nowMs ?? Date.now;
+  const start = input.startedAtMs ?? clock();
+  const at = (offsetMs: number) => start + offsetMs;
+  const stages =
+    input.stages ??
+    createAwsAdminTaskStages({
+      env: input.env,
+      tenantId: input.tenantId,
+      state: input.state,
+      log: input.log,
+    });
+  const result: AwsAdminTaskTickResult = {
+    prune: { units: 0, failed: 0, skipped_for_time: false },
+    recovery: { units: 0, failed: 0, skipped_for_time: false },
+    routing: { units: 0, failed: 0, skipped_for_time: false },
+    unfinished_repeats: 0,
+  };
+  // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
+  // once per tick: a stage called again in the same tick is this tick's own progress.
+  let left = await input.state.get(AWS_ADMIN_TASK_UNIT_KEY).catch(() => null);
+
+  /**
+   * Runs one call of a stage; null when it did not start or failed. The bookkeeping (position
+   * read, unit record) is part of the stage's attempt: its failure is that stage's error and the
+   * later stages still run. The start bound is checked again after the bookkeeping, so slow
+   * bookkeeping cannot push a stage's start past its bound; only the clearing of the unit record
+   * (one bounded statement) follows the stage's own deadline.
+   */
+  async function run(
+    stage: AwsAdminTaskStage,
+    deadlineMs: number,
+    startBeforeMs = deadlineMs
+  ): Promise<AwsAdminTaskStageRun | null> {
+    const stageResult = result[stage];
+    if (clock() >= startBeforeMs) {
+      stageResult.skipped_for_time = true;
+      return null;
+    }
+    let recorded = false;
+    try {
+      const unit = `${stage}:${await opaqueId(stage, await stages.position(stage))}`;
+      if (left !== null && left.startsWith(`${stage}:`)) {
+        // The previous tick was cut inside this stage. `repeated`: it starts from the same
+        // position again, so the unit it was cut in has now been started twice from there.
+        const repeated = left === unit;
+        if (repeated) result.unfinished_repeats += 1;
+        input.log.error('admin_task_unit_unfinished', { stage, repeated });
+        left = null;
+      }
+      await input.state.put(AWS_ADMIN_TASK_UNIT_KEY, unit);
+      recorded = true;
+      if (clock() >= startBeforeMs) {
+        stageResult.skipped_for_time = true;
+        return null;
+      }
+      const run = await stages[stage]({ deadlineMs, clock });
+      stageResult.units += run.units;
+      stageResult.failed += run.failed;
+      // Work left when the time is up: the stage was cut short for time.
+      stageResult.skipped_for_time = run.more && clock() >= deadlineMs;
+      return run;
+    } catch (error) {
+      stageResult.error = errorCode(error);
+      input.log.error('admin_task_stage_failed', { stage, code: stageResult.error });
+      return null;
+    } finally {
+      // A record that cannot be cleared only makes the next tick report a repeat.
+      if (recorded)
+        await input.state.put(AWS_ADMIN_TASK_UNIT_KEY, '').catch(() => {
+          input.log.warn('admin_task_unit_record_not_cleared', { stage });
+        });
+    }
+  }
+
+  const bounds = AWS_ADMIN_TASK_BOUNDS_MS;
+  // First chance of each stage, in order.
+  const pruned = await run('prune', at(bounds.pruneRows));
+  const recovered = await run('recovery', at(bounds.recoveryItems));
+  let routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
+  // Leftover time: routing (while its last call found work), recovery, then prune.
+  while (routed?.more && clock() < at(bounds.routingStart))
+    routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
+  if (recovered?.more && clock() < at(bounds.leftoverRecoveryItems))
+    await run('recovery', at(bounds.leftoverRecoveryItems));
+  let prunedMore = pruned?.more ?? false;
+  while (prunedMore && clock() < at(bounds.leftoverPrunePage)) {
+    const page = await run('prune', at(bounds.leftoverPruneRows), at(bounds.leftoverPrunePage));
+    prunedMore = (page?.more ?? false) && (page?.units ?? 0) > 0;
+  }
+  input.log.info('admin_task_tick_completed', { ...result });
+  return result;
+}
