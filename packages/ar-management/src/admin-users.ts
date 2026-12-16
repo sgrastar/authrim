@@ -347,6 +347,60 @@ function buildCanonicalPiiDeletionPatch(): Record<string, null> {
   };
 }
 
+/**
+ * The canonical profile values (by storage key) that the copy step copies: what develop's
+ * handler derived (formatCanonicalAdminUser of the projection) for the stored state this update
+ * leaves, read under its lease after its PII write. The projection is read over the PII record at
+ * `piiVersion` (null when the record is at another version); the fields U3 has yet to publish
+ * are taken as U3 publishes them: a catalog field (and the phone) the record holds is referenced
+ * by U3 (its value is the record's), and the phone's flag is the one U3 publishes on its contact
+ * (the account's flag, or verified when this update verifies the phone the record holds).
+ * Everything else (the email and its flag, the address) is the projection's.
+ */
+export async function copiedCanonicalProfile(
+  core: DatabaseAdapter,
+  pii: DatabaseAdapter,
+  input: {
+    tenantId: string;
+    userId: string;
+    piiVersion: number;
+    verifyPhone: { phone: string | null } | null;
+  }
+): Promise<Record<string, unknown> | null> {
+  const record = await readAccountPiiRecord(pii, input.tenantId, input.userId);
+  if (Number(record?.version ?? 0) !== input.piiVersion) return null;
+  const projection = await new CanonicalRuntimeUserProjectionRepository(
+    core,
+    input.tenantId,
+    new CanonicalSensitiveValueResolver(pii).withScopedRecord(input.tenantId, input.userId, record)
+  ).findByLegacyUserId(input.userId, { includeInactive: true });
+  if (!projection) return null;
+  const user: Record<string, unknown> = await formatCanonicalAdminUser(core, projection);
+  // The fields this update writes (catalog fields, the phone): U3 references the ones the record
+  // holds (value as the projection gives it), and leaves the others as read.
+  for (const field of PROFILE_STRING_FIELDS.filter((key) => isExistingUserUpdateField(key))) {
+    const value = extractSensitiveFieldFromPiiRecord(record, field);
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string') user[field] = value;
+    else if (typeof value === 'number' || typeof value === 'boolean') user[field] = String(value);
+  }
+  // The phone's flag as U3 publishes it with the phone's contact: verified when the account's
+  // flag (as U1 left it) is set, or when this update verifies the phone the record holds.
+  if (record !== null && record.phone_number !== null && record.phone_number !== undefined) {
+    const account = await core.queryOne<{ phone_number_verified: number | string }>(
+      'SELECT phone_number_verified FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
+      [input.tenantId, input.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    const verifies = input.verifyPhone !== null && record.phone_number === input.verifyPhone.phone;
+    user.phone_number_verified = Number(account?.phone_number_verified) === 1 || verifies ? 1 : 0;
+  } else {
+    // No phone: U3 retires the phone's contact (the projection then has no flag set).
+    user.phone_number_verified = 0;
+  }
+  return user;
+}
+
 async function formatCanonicalAdminUser(
   core: DatabaseAdapter,
   projection: CanonicalRuntimeUserProjection,
@@ -2388,24 +2442,13 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
                   // the account's stored flags, never from the read above; only the tenant's own
                   // custom values come from the request.
                   prepare: async (fence) => {
-                    const record = await readAccountPiiRecord(accountPii, tenantId, userId);
-                    if (Number(record?.version ?? 0) !== fence.piiVersion) return null;
-                    const flags = await accountCore.queryOne<{
-                      email_verified: number | string;
-                      phone_number_verified: number | string;
-                    }>(
-                      `SELECT email_verified, phone_number_verified FROM identity_accounts
-                        WHERE tenant_id = ? AND user_id = ?`,
-                      [tenantId, userId],
-                      { consistencyClass: 'primary_required' }
-                    );
-                    if (!flags) return null;
-                    const stored: Record<string, unknown> = {
-                      email_verified: Number(flags.email_verified) === 1,
-                      phone_number_verified: Number(flags.phone_number_verified) === 1,
-                    };
-                    for (const key of PROFILE_STRING_FIELDS)
-                      stored[key] = extractSensitiveFieldFromPiiRecord(record, key);
+                    const stored = await copiedCanonicalProfile(accountCore, accountPii, {
+                      tenantId,
+                      userId,
+                      piiVersion: fence.piiVersion,
+                      verifyPhone: fence.verifyPhone,
+                    });
+                    if (!stored) return null;
                     const copied = await validateCustomClaimWrite({
                       db: customClaimSources.nonPiiDb,
                       dbPii: customClaimSources.piiDb,

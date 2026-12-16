@@ -149,6 +149,13 @@ export interface ExistingUserUpdateCopyFence {
   ownsLease: (metadataJson: string | null) => boolean;
   /** The PII record version its ONE PII compare-and-set must find (0: no record). */
   piiVersion: number;
+  /**
+   * The phone this update changed and asked to verify (U3 verifies it while the record holds
+   * it at the version this update's writes leave); null when it verifies none. A copy of the
+   * phone's verification flag is the final one: verified when the record at `piiVersion` holds
+   * this phone. If U3 then does not verify it, the update reports the copies as failed.
+   */
+  verifyPhone: { phone: string | null } | null;
 }
 
 /**
@@ -156,9 +163,15 @@ export interface ExistingUserUpdateCopyFence {
  * (with whether it wrote the PII record: it then advanced its version by one) or `failed` (known
  * not to be wholly written); throws when that is not known.
  */
-export type ExistingUserUpdateCopyStep = (
-  fence: ExistingUserUpdateCopyFence
-) => Promise<{ status: 'applied'; piiWritten: boolean } | { status: 'failed' }>;
+export type ExistingUserUpdateCopyStep = (fence: ExistingUserUpdateCopyFence) => Promise<
+  | {
+      status: 'applied';
+      piiWritten: boolean;
+      /** It copied the phone as verified on `fence.verifyPhone` (U3 must then verify it). */
+      phoneVerifiedCopied?: boolean;
+    }
+  | { status: 'failed' }
+>;
 
 /** Why an update stopped without its Core unit. */
 export type ExistingUserUpdateStop =
@@ -485,10 +498,7 @@ function referenceUnitStatements(input: {
     accountParams.push(JSON.stringify([...keys].sort()));
     // Another write of the record since this request's (a different version or phone) leaves the
     // verification state as found.
-    const verifyChangedPhone =
-      input.verifyPhone !== null &&
-      Number(record.version) === input.verifyPhone.version &&
-      (record.phone_number ?? null) === input.verifyPhone.phone;
+    const verifyChangedPhone = verifiesPhone(record, input.verifyPhone);
     const phoneVerified = verifyChangedPhone || Number(input.account.phone_number_verified) === 1;
     if (verifyChangedPhone) accountSets.push('phone_number_verified = 1');
 
@@ -603,6 +613,15 @@ function parseProfile(text: string): Record<string, unknown> {
   return {};
 }
 
+/** Whether U3 verifies the phone on this record (the version and phone this update wrote). */
+function verifiesPhone(record: AccountPiiRecordRow, verifyPhone: WrittenPhone | null): boolean {
+  return (
+    verifyPhone !== null &&
+    Number(record.version) === verifyPhone.version &&
+    (record.phone_number ?? null) === verifyPhone.phone
+  );
+}
+
 /**
  * U3: the references recomputed from the PII record read now, and the lease released. True when
  * it committed; false when it is not proven (the lease is no longer this operation's, the account
@@ -616,6 +635,8 @@ async function recomputeAndRelease(input: {
   operationId: string;
   verifyPhone: WrittenPhone | null;
   now: () => number;
+  /** Set when the committed unit verified the phone. */
+  verified?: { phone: boolean };
 }): Promise<boolean> {
   try {
     for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
@@ -645,6 +666,8 @@ async function recomputeAndRelease(input: {
           }),
           { retry: false }
         );
+        if (input.verified)
+          input.verified.phone = record !== null && verifiesPhone(record, input.verifyPhone);
         return true;
       } catch (error) {
         if (!isLifecycleCasMiss(error)) return false;
@@ -783,8 +806,19 @@ export async function updateExistingUserProfile(
       { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
       { reason: 'update_in_progress', retryAfterSeconds: acquired.retryAfterSeconds }
     );
-  const release = async (verifyPhone: WrittenPhone | null = null) =>
-    refs(await recomputeAndRelease({ core, pii, tenantId, userId, operationId, verifyPhone, now }));
+  const release = async (verifyPhone: WrittenPhone | null = null, verified?: { phone: boolean }) =>
+    refs(
+      await recomputeAndRelease({
+        core,
+        pii,
+        tenantId,
+        userId,
+        operationId,
+        verifyPhone,
+        now,
+        ...(verified ? { verified } : {}),
+      })
+    );
 
   // Everything after U0 is finalised: an error whose PII write was not attempted (or is proven
   // not applied) still runs U3 and records the outcome with the phases known, then rethrows.
@@ -970,6 +1004,7 @@ export async function updateExistingUserProfile(
     // Copies: after U2 (its compare-and-set stays at the version read under the lease), before U3
     // (which reads the record they leave), fenced by this lease and the version U2 left.
     let copies: ExistingUserUpdateCopiesPhase = 'not_needed';
+    let phoneVerifiedCopied = false;
     if (input.copies) {
       const recordVersion = record ? Number(record.version) : 0;
       const piiVersion = piiNeeded ? (record ? recordVersion + 1 : 1) : recordVersion;
@@ -981,6 +1016,7 @@ export async function updateExistingUserProfile(
             return lease !== null && lease !== 'malformed' && lease.operationId === operationId;
           },
           piiVersion,
+          verifyPhone: verifyPhone ? { phone: verifyPhone.phone } : null,
         });
       } catch {
         // Not known whether it was written: the lease is kept (no U3), so the next owner's
@@ -993,13 +1029,17 @@ export async function updateExistingUserProfile(
         });
       }
       copies = copied.status;
+      phoneVerifiedCopied = copied.status === 'applied' && copied.phoneVerifiedCopied === true;
       // Its PII write advanced the version by one: the phone verification is bound to that.
       if (copied.status === 'applied' && copied.piiWritten && verifyPhone)
         verifyPhone = { ...verifyPhone, version: verifyPhone.version + 1 };
     }
 
     // U3
-    const references = await release(verifyPhone);
+    const verified = { phone: false };
+    const references = await release(verifyPhone, verified);
+    // A copy that says verified while U3 did not (provably) verify is not the final state.
+    if (phoneVerifiedCopied && !verified.phone) copies = 'failed';
     return done({ core: 'applied', pii: piiPhase(references), references, copies });
   }
 }

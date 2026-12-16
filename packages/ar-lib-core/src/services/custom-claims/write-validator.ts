@@ -539,7 +539,15 @@ export function customClaimCopyStep(
       Object.keys(validation.piiValues).length > 0 || validation.piiKeysToDelete.length > 0;
     try {
       await persistCustomClaimWrite({ ...write, validation, fence });
-      return { status: 'applied', piiWritten: piiChanges };
+      return {
+        status: 'applied',
+        piiWritten: piiChanges,
+        // The update checks this against what its U3 then did.
+        phoneVerifiedCopied:
+          fence.verifyPhone !== null &&
+          (validation.nonPiiValues.phone_number_verified === 'true' ||
+            validation.piiValues.phone_number_verified === 'true'),
+      };
     } catch (error) {
       if (isDefinitiveCopyRefusal(error)) return { status: 'failed' };
       throw error;

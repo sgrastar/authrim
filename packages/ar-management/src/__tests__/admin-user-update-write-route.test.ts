@@ -10,7 +10,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
-import type { Env } from '@authrim/ar-lib-core';
+import { encodeCanonicalSensitiveValueRef, type Env } from '@authrim/ar-lib-core';
 import {
   deletionFixture,
   ROUTE,
@@ -103,7 +103,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   };
 });
 
-import { adminUserUpdateHandler } from '../admin-users';
+import { adminUserUpdateHandler, copiedCanonicalProfile } from '../admin-users';
+import { canonicalProfileValues, PROFILE_STRING_FIELDS } from '../admin-user-profile';
 
 /**
  * A hook on the next batch through a route's binding whose statements match: `before` runs first;
@@ -493,6 +494,256 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
         expect.anything(),
         expect.objectContaining({ action: 'user.updated', result: 'success' })
       );
+    });
+
+    /** A tenant schema row for a canonical key (cloned from a seeded built-in of its kind). */
+    function addSchema(fieldKey: string, like: 'email_verified' | 'display_name') {
+      const row = fixture.metadata.db
+        .prepare('SELECT * FROM custom_claim_schemas WHERE tenant_id = ? AND field_key = ?')
+        .get(TENANT, like) as Record<string, unknown>;
+      const next = {
+        ...row,
+        id: `test:${fieldKey}`,
+        field_key: fieldKey,
+        active_field_key: fieldKey,
+      };
+      const columns = Object.keys(next);
+      fixture.metadata.db
+        .prepare(
+          `INSERT INTO custom_claim_schemas (${columns.join(', ')})
+           VALUES (${columns.map(() => '?').join(', ')})`
+        )
+        .run(...(Object.values(next) as never[]));
+    }
+    const flags = () =>
+      fixture.core.db
+        .prepare('SELECT email_verified, phone_number_verified FROM identity_accounts')
+        .get() as { email_verified: number; phone_number_verified: number };
+    const copiedFlags = () => {
+      const core = JSON.parse(copies().core ?? '{}') as Record<string, { value?: string }>;
+      return {
+        email_verified: core.email_verified?.value,
+        phone_number_verified: core.phone_number_verified?.value,
+      };
+    };
+
+    it.each([
+      [
+        'a changed phone, verified',
+        { phone_number: '+810000000011', phone_number_verified: true },
+        1,
+        'true',
+      ],
+      ['the phone verified only', { phone_number_verified: true }, 1, 'true'],
+      ['a changed phone, not verified', { phone_number: '+810000000012' }, 0, 'false'],
+      ['the phone unverified only', { phone_number_verified: false }, 0, 'false'],
+    ] as const)('copies the final phone flag (H1): %s', async (_name, body, canonical, copied) => {
+      addSchema('phone_number_verified', 'email_verified');
+      // Start verified, on a stored phone.
+      fixture.pii.db.prepare("UPDATE account_pii_records SET phone_number = '+810000000010'").run();
+      fixture.core.db.prepare('UPDATE identity_accounts SET phone_number_verified = 1').run();
+      const { status } = await update('user-a', body);
+      expect(status).toBe(200);
+      expect(flags().phone_number_verified).toBe(canonical);
+      expect(copiedFlags().phone_number_verified).toBe(copied);
+    });
+
+    it.each([
+      ['verified', true, 1, 'true'],
+      ['unverified', false, 0, 'false'],
+    ] as const)('copies the final email flag (H1): %s', async (_name, value, canonical, copied) => {
+      addEmailContact(value ? 'unverified' : 'verified');
+      const { status } = await update('user-a', { email_verified: value });
+      expect(status).toBe(200);
+      expect(flags().email_verified).toBe(canonical);
+      expect(copiedFlags().email_verified).toBe(copied);
+    });
+
+    it('reports the copies failed when U3 does not verify the phone the copy said verified (H1)', async () => {
+      addSchema('phone_number_verified', 'email_verified');
+      batchHooks.push({
+        // The copy's last write (its PII compare-and-set, after its Core write).
+        match: COPY_PII_WRITE,
+        // Another writer moves the record after the copy, before U3.
+        after: () =>
+          fixture.pii.db.prepare('UPDATE account_pii_records SET version = version + 1').run(),
+      });
+      const { status, body } = await update('user-a', {
+        phone_number: '+810000000013',
+        phone_number_verified: true,
+      });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({
+        error: 'user_update_partial',
+        phases: { core: 'applied', references: 'confirmed', copies: 'failed' },
+      });
+      expect(flags().phone_number_verified).toBe(0);
+    });
+
+    /** The account's email contact (the projection's source of the email and its flag). */
+    function addEmailContact(state: 'verified' | 'unverified') {
+      const subject = fixture.core.db.prepare('SELECT id FROM identity_subjects').get() as {
+        id: string;
+      };
+      fixture.core.db
+        .prepare(
+          `INSERT INTO contact_points (
+             id, tenant_id, subject_id, account_id, contact_type, purpose, normalized_hash,
+             value_storage_ref, display_label, is_primary, verification_state, lifecycle_state,
+             created_at, updated_at, deleted_at)
+           VALUES (?, ?, ?, 'account:user-a', 'email', 'primary', 'email-hash', ?, NULL, 1, ?,
+                   'active', 1, 1, NULL)`
+        )
+        .run(
+          'contact:user-a:email',
+          TENANT,
+          subject.id,
+          encodeCanonicalSensitiveValueRef({ tenantId: TENANT, userId: 'user-a', field: 'email' }),
+          state
+        );
+    }
+
+    /** The subject's address entry: a reference to the record's address document. */
+    function referenceAddress() {
+      const subject = fixture.core.db
+        .prepare('SELECT id, profile_json FROM identity_subjects')
+        .get() as { id: string; profile_json: string | null };
+      fixture.core.db.prepare('UPDATE identity_subjects SET profile_json = ? WHERE id = ?').run(
+        JSON.stringify({
+          ...(JSON.parse(subject.profile_json ?? '{}') as object),
+          'field.canonical.address': {
+            $ref: encodeCanonicalSensitiveValueRef({
+              tenantId: TENANT,
+              userId: 'user-a',
+              field: 'address_json',
+            }),
+          },
+        }),
+        subject.id
+      );
+    }
+
+    describe('address copies (H2)', () => {
+      beforeEach(() => {
+        addSchema('address_country', 'display_name');
+        addSchema('address_formatted', 'display_name');
+      });
+      const storeAddress = (address: Record<string, string>) => {
+        referenceAddress();
+        const row = fixture.pii.db.prepare('SELECT claims_json FROM account_pii_records').get() as {
+          claims_json: string | null;
+        };
+        fixture.pii.db
+          .prepare(
+            'UPDATE account_pii_records SET claims_json = ?, custom_attributes_json = ?, version = version + 1'
+          )
+          .run(
+            JSON.stringify({
+              ...(JSON.parse(row.claims_json ?? '{}') as object),
+              address_json: JSON.stringify(address),
+            }),
+            JSON.stringify({ x: 1, address_country: 'JP', address_formatted: 'Old street' })
+          );
+      };
+
+      it('keeps the address copies on an unrelated update', async () => {
+        storeAddress({ country: 'JP', formatted: 'Old street' });
+        const { status } = await update('user-a', { name: 'Renamed' });
+        expect(status).toBe(200);
+        expect(JSON.parse(copies().pii ?? '{}')).toMatchObject({
+          address_country: 'JP',
+          address_formatted: 'Old street',
+          display_name: 'Renamed',
+        });
+      });
+
+      it('follows a changed stored address', async () => {
+        // The address changed in the record (its copies still the old ones).
+        storeAddress({ country: 'US', formatted: 'New street' });
+        const { status } = await update('user-a', { name: 'Renamed' });
+        expect(status).toBe(200);
+        expect(JSON.parse(copies().pii ?? '{}')).toMatchObject({
+          address_country: 'US',
+          address_formatted: 'New street',
+        });
+      });
+    });
+
+    it("derives every built-in key as develop's handler did for the same stored state (H2)", async () => {
+      // A fully populated record and flags.
+      fixture.pii.db
+        .prepare(
+          `UPDATE account_pii_records SET phone_number = '+810000000020',
+                  preferred_username = 'full', display_name = 'Full Name', claims_json = ?,
+                  version = version + 1`
+        )
+        .run(
+          JSON.stringify({
+            given_name: 'Given',
+            family_name: 'Family',
+            middle_name: 'Middle',
+            nickname: 'Nick',
+            profile: 'https://example.test/p',
+            picture: 'https://example.test/pic.png',
+            website: 'https://example.test',
+            gender: 'other',
+            birthdate: '2000-01-02',
+            zoneinfo: 'Asia/Tokyo',
+            locale: 'ja-JP',
+            address_json: JSON.stringify({
+              formatted: 'F',
+              street_address: 'S',
+              locality: 'L',
+              region: 'R',
+              postal_code: 'P',
+              country: 'C',
+            }),
+          })
+        );
+      fixture.core.db
+        .prepare('UPDATE identity_accounts SET email_verified = 1, phone_number_verified = 1')
+        .run();
+      referenceAddress();
+      // A first update publishes the references (the phone contact among them).
+      expect((await update('user-a', { email_verified: true })).status).toBe(200);
+      addEmailContact('verified');
+      // Its answer is develop's formatCanonicalAdminUser of the stored state.
+      const { status, body } = await update('user-a', { email_verified: true });
+      expect(status).toBe(200);
+      const developUser = body.user as Record<string, unknown>;
+      const record = fixture.pii.db.prepare('SELECT version FROM account_pii_records').get() as {
+        version: number;
+      };
+      const keys = [
+        ...PROFILE_STRING_FIELDS,
+        'email_verified',
+        'phone_number_verified',
+        'display_name',
+        'picture_url',
+      ];
+      const schemas = keys.map((field_key) => ({ field_key })) as unknown as Parameters<
+        typeof canonicalProfileValues
+      >[0];
+      const stored = await copiedCanonicalProfile(fixture.core.adapter, fixture.pii.adapter, {
+        tenantId: TENANT,
+        userId: 'user-a',
+        piiVersion: Number(record.version),
+        verifyPhone: null,
+      });
+      const ours = canonicalProfileValues(schemas, stored ?? {}, {});
+      const develop = canonicalProfileValues(schemas, developUser, {});
+      for (const key of keys) expect([key, ours[key]]).toEqual([key, develop[key]]);
+      // Populated: not a comparison of nulls.
+      expect(develop).toMatchObject({
+        address_country: 'C',
+        address_formatted: 'F',
+        email: 'user-a@example.com',
+        email_verified: true,
+        phone_number: '+810000000020',
+        phone_number_verified: true,
+        locale: 'ja-JP',
+        name: 'Full Name',
+      });
     });
 
     it('writes no copy when the intent cannot be recorded (503, nothing changed)', async () => {
