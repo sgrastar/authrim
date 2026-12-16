@@ -27,6 +27,7 @@ import {
   type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import { buildAdminAuditRow, writeAdminAuditRowOrThrow } from './admin-shared';
+import { adminAuditRequestWait } from './admin-audit-wait';
 
 export type AdminOperationAuditSeverity = 'info' | 'warning' | 'critical';
 
@@ -168,7 +169,13 @@ export async function recordAdminOperationAudit(
         },
         { tenantId }
       );
-      recordId = await writeAdminAuditRowOrThrow(env, row);
+      // A fail-closed action stops on a record that is absent, so it waits for the real answer;
+      // any other one stops waiting at the request's limit and the write goes on behind it.
+      recordId = await writeAdminAuditRowOrThrow(
+        env,
+        row,
+        failsClosed ? undefined : adminAuditRequestWait(c)
+      );
     } catch (error) {
       log.error('Admin operation not recorded', { action: input.action }, error as Error);
       if (failsClosed) {
