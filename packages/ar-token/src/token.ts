@@ -172,12 +172,12 @@ import {
   hasWalletAttestationHeaders,
   isWalletClient,
   walletScopeAllowed,
-  isWalletOnlyScope,
   enabledWalletGrants,
   type ExpectedWalletGrant,
   type WalletGrantPurpose,
   effectiveCodePurpose,
   walletGrantMatches,
+  includesWalletOnlyScope,
   authenticateConfidentialOAuthClient,
   isDeviceCodePublicClient,
   validateRegisteredClientAuthenticationMethod,
@@ -855,6 +855,9 @@ async function enforceTokenIdentityAssurance(
           );
   }
 }
+
+/** What a grant says when it refuses a wallet-only scope (only the wallet grant carries one). */
+const WALLET_ONLY_SCOPE_REFUSAL = 'Scope not allowed for this client';
 
 function oauthError(
   c: Context<{ Bindings: Env }>,
@@ -2966,7 +2969,7 @@ async function handleAuthorizationCodeGrant(
 
   // The credential scopes (every wallet scope, enabled or not) are the wallets' alone, whatever
   // else a stored client is registered for.
-  if (!walletClient && parseScopeList(authCodeData.scope).some(isWalletOnlyScope)) {
+  if (!walletClient && includesWalletOnlyScope(authCodeData.scope)) {
     return oauthError(c, 'invalid_scope', 'Authorization grant scope is not allowed', 400);
   }
 
@@ -4726,6 +4729,12 @@ async function handleRefreshTokenGrant(
   }
   const assuranceEnabled = assurance.settings['assurance.enabled'] === true;
 
+  // A wallet-only scope is refused for every client of this grant, including one an older release
+  // let a refresh token inherit; refused, not dropped, so the grant is never silently changed.
+  if (includesWalletOnlyScope(refreshTokenData.scope) || includesWalletOnlyScope(scope)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
+  }
+
   // If scope is requested, validate it's a subset of the original scope
   let grantedScope = refreshTokenData.scope;
   if (scope) {
@@ -5553,6 +5562,9 @@ async function handleJWTBearerGrant(
     return oauthError(c, 'invalid_scope', 'Requested scope exceeds the JWT assertion', 400);
   }
   let grantedScope = requestedScopes.length ? requestedScopes.join(' ') : assertionScopes.join(' ');
+  if (includesWalletOnlyScope(grantedScope)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
+  }
 
   // Validate scope against allowed scopes for the issuer
   const trustedIssuer = trustedIssuers.get(claims.iss);
@@ -6022,6 +6034,11 @@ async function handleDeviceCodeGrant(
       },
       400
     );
+  }
+
+  // Wallet-only scopes are never granted through this flow, whatever the client registered.
+  if (includesWalletOnlyScope(metadata.scope)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
   }
 
   const dpopProof = extractDPoPProof(c.req.raw.headers);
@@ -6768,6 +6785,11 @@ async function handleCIBAGrant(c: Context<{ Bindings: Env }>, formData: Record<s
       },
       400
     );
+  }
+
+  // Wallet-only scopes are never granted through this flow, whatever the client registered.
+  if (includesWalletOnlyScope(metadata.scope)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
   }
 
   const dpopProof = extractDPoPProof(c.req.raw.headers);
@@ -8398,6 +8420,9 @@ async function handleTokenExchangeGrant(
   }
 
   const grantedScope = grantedScopes.join(' ');
+  if (includesWalletOnlyScope(grantedScopes)) {
+    return c.json({ error: 'invalid_scope', error_description: WALLET_ONLY_SCOPE_REFUSAL }, 400);
+  }
 
   // Identity assurance: exchanging a user's token is issuing tokens for that user, so the user
   // must meet the requesting client's minimum IAL and the scope map for the scopes the new token
@@ -9552,6 +9577,15 @@ async function handleNativeSSOTokenExchange(
   }
 
   const grantedScope = grantedScopes.join(' ');
+  if (includesWalletOnlyScope(grantedScopes)) {
+    return exchangeError(
+      'invalid_scope',
+      WALLET_ONLY_SCOPE_REFUSAL,
+      'native_sso_scope_invalid',
+      400,
+      'contact_support'
+    );
+  }
 
   // Identity assurance: the user must meet the client's minimum IAL and the scope map for the
   // scopes granted, as of now. The ID token and a use of the device secret are spent by now, so a
@@ -10207,6 +10241,10 @@ async function handleClientCredentialsGrant(
   // 4. Scope validation
   const defaultScope = typedClient.default_scope || 'openid';
   const scopes = requestedScope ? requestedScope.split(' ') : defaultScope.split(' ');
+  // Wallet-only scopes are refused outright, before any registration ceiling can allow them.
+  if (includesWalletOnlyScope(requestedScope) || includesWalletOnlyScope(scopes)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
+  }
   const hasScopePolicy =
     Boolean(typedClient.requestable_scopes?.length) ||
     Boolean(typedClient.allowed_scopes?.length) ||
@@ -10505,6 +10543,9 @@ async function handleAdminMachineClientCredentialsGrant(
   const requestedScopes = splitScope(formData.scope);
   if (requestedScopes.length === 0) {
     return oauthError(c, 'invalid_scope', 'Admin API machine access requires scope', 400);
+  }
+  if (includesWalletOnlyScope(requestedScopes)) {
+    return oauthError(c, 'invalid_scope', WALLET_ONLY_SCOPE_REFUSAL, 400);
   }
 
   // What the token carries is decided on one snapshot of the principal, the credential and their

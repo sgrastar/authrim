@@ -112,6 +112,19 @@ describe('wallet-only scopes (what an ordinary client is refused)', () => {
     expect(includesWalletOnlyScope('')).toBe(false);
     expect(includesWalletOnlyScope(undefined)).toBe(false);
   });
+
+  it('splits on any whitespace, in a string and in a list', () => {
+    for (const separator of ['\t', '\n', '  ', ' \t\n ']) {
+      expect(
+        includesWalletOnlyScope(`openid${separator}${IDENTITY}`),
+        JSON.stringify(separator)
+      ).toBe(true);
+      expect(includesWalletOnlyScope([`openid${separator}${ADMIN}`])).toBe(true);
+    }
+    expect(includesWalletOnlyScope(['openid', ADMIN])).toBe(true);
+    expect(includesWalletOnlyScope(['openid', 'profile'])).toBe(false);
+    expect(includesWalletOnlyScope([])).toBe(false);
+  });
 });
 
 describe('walletGrantForScope', () => {

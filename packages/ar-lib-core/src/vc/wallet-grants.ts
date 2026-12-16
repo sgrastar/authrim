@@ -14,6 +14,7 @@
  * import it (see `wallet-allowlist-read.ts`).
  */
 
+import { parseScopeList } from '../utils/client-scopes';
 import { ADMIN_CREDENTIAL_CONFIGURATION_ID } from '../types/vc-service';
 import {
   IDENTITY_CREDENTIAL_CONFIGURATION_ID,
@@ -79,9 +80,14 @@ export function isWalletOnlyScope(scope: string): boolean {
   return ALL_WALLET_GRANTS.some((grant) => grant.scope === scope);
 }
 
-/** Whether a space-separated scope string contains any wallet-only scope. */
-export function includesWalletOnlyScope(scope: string | undefined): boolean {
-  return (scope ?? '').split(' ').some((value) => value !== '' && isWalletOnlyScope(value));
+/**
+ * Whether a scope string (or list) contains any wallet-only scope. Split like every other scope
+ * parser (any whitespace, `parseScopeList`), so a tab or newline cannot hide one.
+ */
+export function includesWalletOnlyScope(scope: string | readonly string[] | undefined): boolean {
+  // A list is re-split too: an entry such as 'openid<TAB>wallet_scope' is two scopes downstream.
+  const joined = typeof scope === 'string' || scope === undefined ? scope : scope.join(' ');
+  return parseScopeList(joined).some((value) => isWalletOnlyScope(value));
 }
 
 /**

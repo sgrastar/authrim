@@ -203,6 +203,32 @@ describe('PAR identity scope with end-user issuance unavailable (B1)', () => {
   });
 });
 
+describe('PAR wallet-only scopes split on any whitespace', () => {
+  it('refuses an ordinary client a wallet scope behind a tab, newline or double space', async () => {
+    mocks.getClientCached.mockResolvedValue({
+      client_id: 'client-123',
+      redirect_uris: ['https://client.example.com/callback'],
+      token_endpoint_auth_method: 'none',
+    });
+    for (const wallet of [ADMIN_SCOPE, IDENTITY_SCOPE]) {
+      for (const separator of ['\t', '\n', '  ', ' \t ']) {
+        const response = await push(
+          {
+            client_id: 'client-123',
+            response_type: 'code',
+            redirect_uri: 'https://client.example.com/callback',
+            scope: `openid${separator}${wallet}`,
+          },
+          plainHeaders
+        );
+        expect(response.status, JSON.stringify(separator + wallet)).toBe(400);
+        expect(await response.json()).toMatchObject({ error: 'invalid_scope' });
+      }
+    }
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+});
+
 describe('PAR identity resource with end-user issuance on (test switch, B2)', () => {
   beforeEach(() => {
     mocks.availability.endUser = true;

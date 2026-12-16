@@ -152,6 +152,36 @@ describe('authorize: identity scope with end-user issuance unavailable', () => {
   });
 });
 
+describe('authorize: wallet-only scopes split on any whitespace', () => {
+  it('refuses an ordinary client registered for the scope when a tab or newline separates it', async () => {
+    for (const wallet of [ADMIN_SCOPE, IDENTITY_SCOPE]) {
+      for (const separator of ['\t', '\n', '  ']) {
+        const scope = `openid${separator}${wallet}`;
+        mocks.getClient.mockResolvedValue({ ...DEFAULT_CLIENT, scope: `openid ${wallet}` });
+        usePar({
+          client_id: 'test-client',
+          response_type: 'code',
+          redirect_uri: 'https://example.com/callback',
+          scope,
+          state: 's',
+        });
+        expectRefusedAsScope(await viaPar('test-client'));
+      }
+    }
+    expect(mocks.adminHandler).not.toHaveBeenCalled();
+  });
+
+  it('refuses it for a direct (non-PAR) request too', async () => {
+    mocks.getClient.mockResolvedValue({ ...DEFAULT_CLIENT, scope: `openid ${ADMIN_SCOPE}` });
+    const response = await app.request(
+      `/authorize?response_type=code&client_id=test-client&redirect_uri=${encodeURIComponent('https://example.com/callback')}&scope=${encodeURIComponent(`openid\t${ADMIN_SCOPE}`)}&state=s`,
+      { method: 'GET' },
+      env
+    );
+    expectRefusedAsScope(response);
+  });
+});
+
 describe('authorize: pushed records of both formats (B2)', () => {
   it('gives the administrator handler the same input for a record with and without the wallet keys', async () => {
     const inputs: unknown[] = [];
