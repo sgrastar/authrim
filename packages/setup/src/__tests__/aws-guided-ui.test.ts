@@ -67,6 +67,20 @@ describe('web wizard AWS path markup', () => {
     expect(html).not.toContain('section-aws-setup');
   });
 
+  it('offers clients (the default) or users as what the console can change, nothing else', () => {
+    const markup = awsMarkup(page());
+    const choices = [
+      ...markup.matchAll(/<input type="radio" name="aws-writes" value="([a-z]+)"( checked)?>/gu),
+    ];
+    expect(choices.map((match) => [match[1], Boolean(match[2])])).toEqual([
+      ['clients', true],
+      ['users', false],
+    ]);
+    expect(markup).toContain(
+      'aria-labelledby="aws-writes-label" aria-describedby="aws-writes-help"'
+    );
+  });
+
   it('keeps nothing of the SAML DR preparation', () => {
     const html = page();
     for (const key of DR_KEYS) {

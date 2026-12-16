@@ -148,4 +148,71 @@ describe('the account webhook snapshot prune', () => {
       beforeRestart.slice(ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE).filter((row) => row.expired)
     );
   });
+
+  it('stops before a row at its deadline and the next run resumes from the row it did not reach', async () => {
+    fixture = deletionFixture();
+    seed(fixture);
+    const kv = memoryKv();
+    const key = accountWebhookSnapshotPruneCursorKey(TENANT, BINDING);
+    const before = withValue(fixture).slice(0, ACCOUNT_WEBHOOK_SNAPSHOT_PRUNE_PAGE);
+    // A clock that advances one second per check: rows 0..29 start before the deadline.
+    let clock = 0;
+    const first = await pruneExpiredAccountWebhookSnapshots(
+      fixture.pii.adapter,
+      TENANT,
+      NOW,
+      { kv, bindingRef: BINDING },
+      { deadlineMs: 30_000, clock: () => (clock += 1_000) - 1_000 }
+    );
+    expect(first).toMatchObject({ visited: 30, stoppedForTime: true, passComplete: false });
+    expect(first.pruned).toBe(before.slice(0, 30).filter((row) => row.expired).length);
+    expect(kv.values.get(key)).toBe(before[29]?.id);
+    // Rows past the stop keep their values.
+    const after = withValue(fixture);
+    for (const row of before.slice(30)) if (row.expired) expect(after).toContainEqual(row);
+    // The next run, unbounded, takes the page that starts right after the saved row.
+    const selected: string[] = [];
+    const pii = fixture.pii.adapter;
+    const spy = new Proxy(pii, {
+      get(target, property, receiver) {
+        if (property !== 'query') {
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === 'function'
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
+        }
+        return async <T>(sql: string, params?: unknown[]) => {
+          const rows = (await pii.query<T>(sql, params)) as Array<{ account_id: string }>;
+          selected.push(...rows.map((row) => row.account_id));
+          return rows as T[];
+        };
+      },
+    });
+    const second = await pruneExpiredAccountWebhookSnapshots(spy, TENANT, NOW, {
+      kv,
+      bindingRef: BINDING,
+    });
+    expect(second.stoppedForTime).toBe(false);
+    expect(selected[0]).toBe(after.find((row) => row.id > (before[29]?.id ?? ''))?.id);
+    expect(
+      withValue(fixture).filter((row) => row.id <= (selected.at(-1) ?? '') && row.expired)
+    ).toEqual([]);
+  });
+
+  it('stopped before its first row, keeps the cursor where it was', async () => {
+    fixture = deletionFixture();
+    seed(fixture);
+    const kv = memoryKv();
+    const key = accountWebhookSnapshotPruneCursorKey(TENANT, BINDING);
+    kv.values.set(key, 'account:0050');
+    const result = await pruneExpiredAccountWebhookSnapshots(
+      fixture.pii.adapter,
+      TENANT,
+      NOW,
+      { kv, bindingRef: BINDING },
+      { deadlineMs: 10, clock: () => 10 }
+    );
+    expect(result).toEqual({ visited: 0, pruned: 0, stoppedForTime: true, passComplete: false });
+    expect(kv.values.get(key)).toBe('account:0050');
+  });
 });

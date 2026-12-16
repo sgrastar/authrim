@@ -5,6 +5,7 @@
 // the SQL helpers and the admin-setup SQL are stand-ins.
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { parseTombstoneHmacKeyring } from '@authrim/ar-lib-core/services/tombstone-hmac-keyring';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { AWS_FRESH_ENVIRONMENT_KIND } from '../startup/deployment-config';
 
@@ -746,11 +747,14 @@ describe('fresh environment with the admin audit log store and settings writes',
 
   it('refuses the directory profile on a secret stored before the writer existed', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
-    // A secret that old has no Lookup database either (generated after the Core writer).
+    // A secret that old has no Lookup database either (generated after the Core writer), nor the
+    // PII writer and tombstone keyring (generated after the Lookup writer).
     const {
       adminCoreWriterDatabaseUrl: _dropped,
       lookupDatabaseOwnerUrl: _owner,
       adminLookupWriterDatabaseUrl: _writer,
+      adminPiiWriterDatabaseUrl: _piiWriter,
+      tombstoneHmacKeyring: _keyring,
       ...earlier
     } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
     state.runtime = canonicalRestoreJson(earlier);
@@ -825,9 +829,12 @@ describe('fresh environment with the admin audit log store and settings writes',
 
   it('keeps a secret stored before the Lookup database without it, and refuses the clients profile there', async () => {
     await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    // Nor the PII writer and tombstone keyring, generated after the Lookup writer.
     const {
       lookupDatabaseOwnerUrl: _owner,
       adminLookupWriterDatabaseUrl: _writer,
+      adminPiiWriterDatabaseUrl: _piiWriter,
+      tombstoneHmacKeyring: _keyring,
       ...earlier
     } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
     state.runtime = canonicalRestoreJson(earlier);
@@ -866,6 +873,127 @@ describe('fresh environment with the admin audit log store and settings writes',
     await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).rejects.toThrow(
       /^aws_database_maintenance_failed:/u
     );
+  });
+
+  it('parses the users profile under the same rules as settings', () => {
+    const USERS = { ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'users' };
+    expect(mod.parseMaintenanceConfiguration(freshEnv(USERS))).toMatchObject({
+      adminAuditStore: true,
+      controlDatabase: true,
+      adminDatabaseProfile: 'users',
+    });
+    for (const overrides of [
+      { AUTHRIM_AWS_CONTROL_DATABASE: 'enabled', AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'users' },
+      { ...AUDIT, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'users' },
+    ])
+      expect(() => mod.parseMaintenanceConfiguration(freshEnv(overrides))).toThrow(
+        'aws_maintenance_configuration_invalid'
+      );
+  });
+
+  it('generates the PII writer and the tombstone keyring with the Lookup writer, and hands the writer to every initialise', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const first = state.runtime ?? '';
+    const stored = JSON.parse(first) as {
+      piiDatabaseUrl: string;
+      adminPiiDatabaseUrl: string;
+      adminPiiWriterDatabaseUrl: string;
+      tombstoneHmacKeyring: string;
+    };
+    const owner = new URL(stored.piiDatabaseUrl);
+    const writer = new URL(stored.adminPiiWriterDatabaseUrl);
+    expect(decodeURIComponent(writer.username)).toBe(`${owner.pathname.slice(1)}_admin_writer`);
+    expect(writer.pathname).toBe(owner.pathname);
+    expect(writer.searchParams.get('sslmode')).toBe('verify-full');
+    for (const other of [owner, new URL(stored.adminPiiDatabaseUrl)])
+      expect(writer.password).not.toBe(other.password);
+    // One generation of 256 random bits, in the TOMBSTONE_HMAC_KEYRING shape.
+    const keyring = JSON.parse(stored.tombstoneHmacKeyring) as {
+      current: number;
+      keys: Record<string, string>;
+    };
+    expect(keyring.current).toBe(1);
+    expect(Object.keys(keyring.keys)).toEqual(['1']);
+    expect(keyring.keys['1']).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(parseTombstoneHmacKeyring(stored.tombstoneHmacKeyring).writeKey.generation).toBe(1);
+    const settings = h.initDatabases.mock.calls[0][0] as {
+      adminPiiWriter?: { user: string; connectionString: string };
+    };
+    expect(settings.adminPiiWriter?.connectionString).toBe(stored.adminPiiWriterDatabaseUrl);
+    await run(
+      { action: 'initialize' },
+      freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'users' })
+    );
+    const users = h.initDatabases.mock.calls[1][0] as {
+      adminRuntime?: { profile: string };
+      adminPiiWriter?: { user: string };
+      adminLookupWriter?: unknown;
+      adminCoreWriter?: unknown;
+    };
+    expect(users.adminRuntime?.profile).toBe('users');
+    expect(users.adminPiiWriter?.user).toBe(settings.adminPiiWriter?.user);
+    expect(users.adminLookupWriter).toBeDefined();
+    expect(users.adminCoreWriter).toBeDefined();
+    // Never regenerated.
+    expect(state.runtime).toBe(first);
+  });
+
+  it('refuses the users profile on a secret stored before the PII writer existed, by name and before any grant', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const {
+      adminPiiWriterDatabaseUrl: _piiWriter,
+      tombstoneHmacKeyring: _keyring,
+      ...earlier
+    } = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    state.runtime = canonicalRestoreJson(earlier);
+    h.initDatabases.mockClear();
+    // Still fine at the clients profile.
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'clients' })
+      )
+    ).resolves.toMatchObject({ status: 'initialized' });
+    expect(
+      (h.initDatabases.mock.calls[0][0] as Record<string, unknown>).adminPiiWriter
+    ).toBeUndefined();
+    h.initDatabases.mockClear();
+    await expect(
+      run(
+        { action: 'initialize' },
+        freshEnv({ ...SETTINGS, AUTHRIM_AWS_ADMIN_DATABASE_PROFILE: 'users' })
+      )
+    ).rejects.toThrow(
+      /^aws_database_maintenance_failed:[a-z_]+:aws_db_bootstrap_users_requires_new_environment$/u
+    );
+    expect(h.initDatabases).not.toHaveBeenCalled();
+  });
+
+  it('refuses a stored PII writer without the keyring, without the Lookup writer, or naming another user', async () => {
+    await run({ action: 'initialize' }, freshEnv(SETTINGS));
+    const stored = JSON.parse(state.runtime ?? '{}') as Record<string, unknown>;
+    const { tombstoneHmacKeyring: _keyring, ...noKeyring } = stored;
+    const { adminPiiWriterDatabaseUrl: _writer, ...noWriter } = stored;
+    const {
+      lookupDatabaseOwnerUrl: _owner,
+      adminLookupWriterDatabaseUrl: _lookupWriter,
+      ...noLookup
+    } = stored;
+    const otherUser = new URL(String(stored.adminPiiWriterDatabaseUrl));
+    otherUser.username = `${otherUser.pathname.slice(1)}_reader`;
+    for (const secret of [
+      noKeyring,
+      noWriter,
+      noLookup,
+      { ...stored, adminPiiWriterDatabaseUrl: otherUser.toString() },
+    ]) {
+      state.runtime = canonicalRestoreJson(secret);
+      h.initDatabases.mockClear();
+      await expect(run({ action: 'initialize' }, freshEnv(SETTINGS))).rejects.toThrow(
+        /^aws_database_maintenance_failed:/u
+      );
+      expect(h.initDatabases).not.toHaveBeenCalled();
+    }
   });
 
   it('refuses a stored store the log store would not accept', async () => {

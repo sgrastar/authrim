@@ -53,6 +53,10 @@ vi.mock('../account-creation-operation', async (importOriginal) => ({
     async findForActor() {
       return state.prior ? { status: 'writing' } : null;
     }
+    // The admin create's look for a re-send of a creation refused with a conflict: none here.
+    async findByIdempotencyKeys() {
+      return [];
+    }
   },
 }));
 vi.mock('../cross-shard-account-list', () => ({

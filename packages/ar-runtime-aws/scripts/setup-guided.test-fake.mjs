@@ -78,6 +78,9 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
       DbBootstrapPermissionsBoundaryArn: role('job-boundary'),
     },
     'bootstrap-kms': { SigningKeyKmsKeyArn: SIGNING_KEY_ARN },
+    'bootstrap-task': {
+      AdminTaskScheduleRoleArn: `arn:aws:iam::${ACCOUNT}:role/authrim-dr/workload/${NAME}-workload-admin-schedule`,
+    },
     foundation: {
       AssetsBucketName: 'fresh-assets',
       VpcId: 'vpc-123',
@@ -160,6 +163,10 @@ export function createFakeAws(root, { bootstrap = 'role', zone = true } = {}) {
     const p = parameters(`${NAME}-db`);
     const admin = world.admin;
     if (event.action === 'initialize') {
+      // A job that refuses the initialize with a named code (an older runtime secret, say).
+      if (world.initializeRefusal)
+        // The real job refuses while it reads the runtime secret (db-bootstrap-handler.ts).
+        return { error: functionError('read_runtime_secret', world.initializeRefusal) };
       admin.grant =
         p.AdminDatabaseProfile === 'setup' && admin.enrolled ? 'read_only' : p.AdminDatabaseProfile;
       return {

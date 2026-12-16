@@ -23,15 +23,21 @@ import {
   AWS_ADMIN_API_CONTROL_DATABASE_REQUIRED,
   AWS_ADMIN_API_PROFILE_WRITES_CORE,
   AWS_ADMIN_API_PROFILE_WRITES_LOOKUP,
+  AWS_ADMIN_API_PROFILE_WRITES_PII,
   awsAdminApiComposesWrites,
   awsAdminCoreDatabaseUrl,
   awsAdminLookupDatabaseUrl,
+  awsAdminPiiDatabaseUrl,
   normalizeAwsAdminApiConfig,
   sharesAwsAdminHost,
 } from './admin-api-config';
 import { awsAdminAuditLogStoreEnv, type AwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminClientConfiguration } from './admin-client-configuration';
-import { createAwsAdminDatabaseAdapter } from './admin-database';
+import {
+  AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+  createAwsAdminDatabaseAdapter,
+  type AwsAdminDatabaseOptions,
+} from './admin-database';
 import { createAdminSetupClosedCheck } from './admin-setup-state';
 import type { RateLimitStore } from '../storage/state-ports';
 import {
@@ -130,10 +136,16 @@ export interface AwsAdminDatabases {
    */
   control?: DatabaseAdapter;
   /**
-   * A fresh environment under a profile that writes the Lookup database (`m4_clients`) only: the
-   * Lookup writer role's connection (every virtual bucket lives in this one database).
+   * A fresh environment under a profile that writes the Lookup database (`m4_clients`, `m5_users`)
+   * only: the Lookup writer role's connection (every virtual bucket lives in this one database).
    */
   lookup?: DatabaseAdapter;
+  /**
+   * A profile that writes the PII database (`m5_users`) only: a second connection of the Core
+   * writer role, for the in-process account directory alone, so that a publication or removal the
+   * request stopped waiting for never holds the connection the handler goes on with.
+   */
+  corePublication?: DatabaseAdapter;
 }
 
 /**
@@ -331,6 +343,12 @@ export interface AwsAdminRuntime {
   /** The admin Env, built on first use and reused for the life of the Lambda instance. */
   env(): Env;
   /**
+   * A profile that writes users (`m5_users`): the Env the in-process account directory runs with
+   * (the admin Env over the separate Core publication connection), built with `env()`. Absent, or
+   * answering undefined, under every other profile.
+   */
+  accountDirectoryEnv?(this: void): Env | undefined;
+  /**
    * Whether the first platform administrator has enrolled (admin-setup-state.ts), read through
    * the admin Env's Admin database. Only "closed" is cached. Used by the `m0_setup` routes.
    */
@@ -398,12 +416,35 @@ export interface CreateLazyAwsAdminRuntimeInput {
    * (`m4_clients`, a fresh environment only) and opened by it alone.
    */
   adminLookupWriterDatabaseUrl?: string;
+  /**
+   * The Admin API's PII writer role's URL; required by a profile that writes the PII database (a
+   * fresh environment only) and connected in place of the PII reader, never otherwise.
+   */
+  adminPiiWriterDatabaseUrl?: string;
   /** The Control database's runtime role URL; a fresh environment with that family only. */
   controlDatabaseUrl?: string;
-  createDatabase?: (connectionString: string) => DatabaseAdapter & { close(): Promise<void> };
+  createDatabase?: AwsAdminDatabaseFactory;
   /** Builds the admin Env over the admin connections (createAwsAdminEnv or the fresh one). */
   compose(this: void, config: AwsAdminApiConfig, databases: AwsAdminDatabases): Env;
+  /**
+   * A profile that writes users: builds the in-process account directory's Env from the admin Env
+   * and the connections (the fresh one only). Required by such a profile, which refuses without it.
+   */
+  composeAccountDirectory?(
+    this: void,
+    config: AwsAdminApiConfig,
+    databases: AwsAdminDatabases,
+    env: Env
+  ): Env;
 }
+
+/** Opens one admin connection; the options are given only to the `m5_users` writer connections. */
+export type AwsAdminDatabaseFactory = (
+  connectionString: string,
+  options?: AwsAdminDatabaseOptions
+) => DatabaseAdapter & { close(): Promise<void> };
+
+export const AWS_ADMIN_API_ACCOUNT_DIRECTORY_REQUIRED = 'aws_admin_api_account_directory_required';
 
 /**
  * The lazy runtime both paths share. Only the URLs given here are ever opened: the restricted
@@ -419,14 +460,30 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       ? { adminCoreWriterDatabaseUrl: input.adminCoreWriterDatabaseUrl }
       : {}),
   });
+  const piiUrl = awsAdminPiiDatabaseUrl(config, {
+    adminPiiDatabaseUrl: input.adminPiiDatabaseUrl,
+    ...(input.adminPiiWriterDatabaseUrl !== undefined
+      ? { adminPiiWriterDatabaseUrl: input.adminPiiWriterDatabaseUrl }
+      : {}),
+  });
   const lookupUrl = awsAdminLookupDatabaseUrl(config, {
     ...(input.adminLookupWriterDatabaseUrl !== undefined
       ? { adminLookupWriterDatabaseUrl: input.adminLookupWriterDatabaseUrl }
       : {}),
   });
   const createDatabase = input.createDatabase ?? createAwsAdminDatabaseAdapter;
+  // The writer connections that create and delete users bound each statement (7.3); every other
+  // connection, and every connection of another profile, is opened exactly as before.
+  const writesUsers = AWS_ADMIN_API_PROFILE_WRITES_PII[config.profile];
+  if (writesUsers && !input.composeAccountDirectory)
+    throw new Error(AWS_ADMIN_API_ACCOUNT_DIRECTORY_REQUIRED);
+  const openWriter = (url: string) =>
+    writesUsers
+      ? createDatabase(url, { statementTimeoutMs: AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS })
+      : createDatabase(url);
   const opened: Array<{ close(): Promise<void> }> = [];
   let built: Env | undefined;
+  let directoryEnv: Env | undefined;
   let setupClosed: (() => Promise<boolean>) | undefined;
   let closed = false;
   const runtime: AwsAdminRuntime = {
@@ -437,22 +494,32 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       if (closed) throw new Error('aws_admin_runtime_closed');
       if (built) return built;
       const admin = createDatabase(input.adminDatabaseUrl);
-      const core = createDatabase(coreUrl);
-      const pii = createDatabase(input.adminPiiDatabaseUrl);
+      const core = openWriter(coreUrl);
+      const pii = openWriter(piiUrl);
       opened.push(admin, core, pii);
       const databases: AwsAdminDatabases = { admin, core, pii };
+      if (writesUsers) {
+        const corePublication = openWriter(coreUrl);
+        opened.push(corePublication);
+        databases.corePublication = corePublication;
+      }
       if (input.controlDatabaseUrl !== undefined) {
         const control = createDatabase(input.controlDatabaseUrl);
         opened.push(control);
         databases.control = control;
       }
       if (lookupUrl !== undefined) {
-        const lookup = createDatabase(lookupUrl);
+        const lookup = openWriter(lookupUrl);
         opened.push(lookup);
         databases.lookup = lookup;
       }
       try {
-        built = input.compose(config, databases);
+        const env = input.compose(config, databases);
+        directoryEnv =
+          writesUsers && input.composeAccountDirectory
+            ? input.composeAccountDirectory(config, databases, env)
+            : undefined;
+        built = env;
         setupClosed ??= createAdminSetupClosedCheck(databases.admin);
       } catch (error) {
         const failed = opened.splice(0);
@@ -460,6 +527,10 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
         throw error;
       }
       return built;
+    },
+    accountDirectoryEnv() {
+      runtime.env();
+      return directoryEnv;
     },
     async isSetupClosed() {
       runtime.env();
@@ -470,6 +541,7 @@ export function createLazyAwsAdminRuntime(input: CreateLazyAwsAdminRuntimeInput)
       if (closed) return;
       closed = true;
       built = undefined;
+      directoryEnv = undefined;
       await Promise.allSettled(opened.splice(0).map((db) => db.close()));
     },
   };

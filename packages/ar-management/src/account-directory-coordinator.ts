@@ -1,15 +1,19 @@
-import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import type { D1DatabaseSession } from '@cloudflare/workers-types';
 import {
   accountDirectoryOutboxId,
   validateAccountDirectoryPublication,
   type AccountDirectoryPublication,
   type AccountDirectoryPublishResult,
+  type DatabaseAdapter,
+  type DatabaseSource,
   type LookupBlindIndex,
+  type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import {
   accountCreatedLifecycleEvent,
   accountCreatedWebhookEventId,
 } from './account-created-events';
+import { noRetryDatabaseAdapter } from './account-store-resolver';
 
 interface AccountRow {
   directory_publication_state: string;
@@ -45,15 +49,11 @@ export interface AccountDirectoryOutboxClaim {
 }
 
 export interface AccountDirectoryCoordinatorDependencies {
-  tenantCore: D1Database;
-  lookupForBucket(virtualBucket: number): Promise<D1Database>;
+  /** D1 runs without retry, as the raw D1 calls did; an adapter is used as given. */
+  tenantCore: DatabaseSource;
+  lookupForBucket(virtualBucket: number): Promise<DatabaseSource>;
   now: () => number;
   onAccountActivated?(publication: AccountDirectoryPublication, now: number): Promise<void>;
-}
-
-function primary(db: D1Database): D1DatabaseSession {
-  if (typeof db.withSession !== 'function') throw new Error('d1_sessions_api_required');
-  return db.withSession('first-primary');
 }
 
 async function first<T>(
@@ -131,9 +131,17 @@ export function reviveRemovedIdentifierStatement(
   index: LookupBlindIndex,
   now: number
 ) {
-  return lookup
-    .prepare(
-      `UPDATE lookup_identifiers
+  const statement = reviveRemovedIdentifier(publication, index, now);
+  return lookup.prepare(statement.sql).bind(...(statement.params ?? []));
+}
+
+function reviveRemovedIdentifier(
+  publication: AccountDirectoryPublication,
+  index: LookupBlindIndex,
+  now: number
+): PreparedStatement {
+  return {
+    sql: `UPDATE lookup_identifiers
           SET route_schema_version = ?, account_route_generation = ?,
               required_binding_route_generation = ?, residency_policy_id = ?,
               route_projection_json = ?, tenant_lifecycle_state = 'active',
@@ -144,9 +152,8 @@ export function reviveRemovedIdentifierStatement(
           AND tenant_id = ? AND account_id = ?
           AND lifecycle_state = 'disabled' AND tenant_lifecycle_state = 'active'
           AND retired_at IS NULL
-          AND ${OWNS_RESERVATION_SQL}`
-    )
-    .bind(
+          AND ${OWNS_RESERVATION_SQL}`,
+    params: [
       publication.routeProjection.schemaVersion,
       publication.routeProjection.accountRouteGeneration,
       Math.max(
@@ -160,8 +167,9 @@ export function reviveRemovedIdentifierStatement(
       ...indexParams(index),
       publication.tenantId,
       publication.accountId,
-      publication.operationId
-    );
+      publication.operationId,
+    ],
+  };
 }
 
 /**
@@ -174,13 +182,23 @@ export async function accountActivationStatements(
   publication: AccountDirectoryPublication,
   now: number
 ) {
-  const occurredAtMs = now < 100_000_000_000 ? now * 1000 : now;
-  const subject = await first<{ user_id: string | null }>(
-    tenant,
-    `SELECT user_id FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
-    [publication.tenantId, publication.accountId]
+  const subject = await first<{ user_id: string | null }>(tenant, ACCOUNT_USER_ID_SQL, [
+    publication.tenantId,
+    publication.accountId,
+  ]);
+  return (await accountActivation(subject?.user_id ?? null, publication, now)).map((statement) =>
+    tenant.prepare(statement.sql).bind(...(statement.params ?? []))
   );
-  const userId = subject?.user_id ?? null;
+}
+
+const ACCOUNT_USER_ID_SQL = `SELECT user_id FROM identity_accounts WHERE tenant_id = ? AND id = ?`;
+
+async function accountActivation(
+  userId: string | null,
+  publication: AccountDirectoryPublication,
+  now: number
+): Promise<PreparedStatement[]> {
+  const occurredAtMs = now < 100_000_000_000 ? now * 1000 : now;
   const webhookEventId = await accountCreatedWebhookEventId(
     publication.tenantId,
     publication.operationId
@@ -218,23 +236,21 @@ export async function accountActivationStatements(
     publication.accountId,
     publication.routeProjection.accountRouteGeneration,
   ];
-  const statements = [
-    tenant
-      .prepare(
-        `UPDATE identity_accounts SET directory_publication_state = 'active'
+  const statements: PreparedStatement[] = [
+    {
+      sql: `UPDATE identity_accounts SET directory_publication_state = 'active'
           WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
             AND directory_publication_state = 'active_pending_directory'
             AND deleted_at IS NULL
-            AND lifecycle_state NOT IN ('deleting', 'deleted')`
-      )
-      .bind(
+            AND lifecycle_state NOT IN ('deleting', 'deleted')`,
+      params: [
         publication.tenantId,
         publication.accountId,
-        publication.routeProjection.accountRouteGeneration
-      ),
-    tenant
-      .prepare(
-        `INSERT INTO core_event_outbox (
+        publication.routeProjection.accountRouteGeneration,
+      ],
+    },
+    {
+      sql: `INSERT INTO core_event_outbox (
            id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
            status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
          )
@@ -244,16 +260,16 @@ export async function accountActivationStatements(
                 CAST(? AS BIGINT), CAST(? AS BIGINT)
            FROM identity_accounts account
           WHERE ${postState}
-         ON CONFLICT (id) DO NOTHING`
-      )
-      .bind(
+         ON CONFLICT (id) DO NOTHING`,
+      params: [
         webhookEventId,
         guestWebhookPayload,
         registeredWebhookPayload,
         occurredAtMs,
         occurredAtMs,
-        ...postStateParams
-      ),
+        ...postStateParams,
+      ],
+    },
   ];
   if (userId !== null) {
     const lifecycleEvent = await accountCreatedLifecycleEvent({
@@ -262,10 +278,8 @@ export async function accountActivationStatements(
       userId,
       operationId: publication.operationId,
     });
-    statements.push(
-      tenant
-        .prepare(
-          `INSERT INTO core_event_outbox (
+    statements.push({
+      sql: `INSERT INTO core_event_outbox (
              id, tenant_id, outbox_kind, topic, event_type, event_version,
              subject_type, subject_id, operation_id, payload_json,
              status, attempt_count, created_at, updated_at
@@ -275,18 +289,17 @@ export async function accountActivationStatements(
                   CAST(? AS BIGINT), CAST(? AS BIGINT)
              FROM identity_accounts account
             WHERE ${postState} AND account.user_id = ?
-           ON CONFLICT (id) DO NOTHING`
-        )
-        .bind(
-          lifecycleEvent.id,
-          publication.operationId,
-          lifecycleEvent.payload,
-          now,
-          now,
-          ...postStateParams,
-          userId
-        )
-    );
+           ON CONFLICT (id) DO NOTHING`,
+      params: [
+        lifecycleEvent.id,
+        publication.operationId,
+        lifecycleEvent.payload,
+        now,
+        now,
+        ...postStateParams,
+        userId,
+      ],
+    });
   }
   return statements;
 }
@@ -299,19 +312,19 @@ export class AccountDirectoryCoordinator {
     claim?: AccountDirectoryOutboxClaim
   ): Promise<AccountDirectoryPublishResult> {
     const publication = await validateAccountDirectoryPublication(input);
-    const lookupByBucket = new Map<number, Promise<D1Database>>();
-    const lookupForBucket = (virtualBucket: number): Promise<D1Database> => {
+    // The store is kept per bucket; each use opens its own primary session, as before.
+    const lookupByBucket = new Map<number, Promise<DatabaseSource>>();
+    const lookupForBucket = async (virtualBucket: number): Promise<DatabaseAdapter> => {
       let lookup = lookupByBucket.get(virtualBucket);
       if (!lookup) {
         lookup = this.dependencies.lookupForBucket(virtualBucket);
         lookupByBucket.set(virtualBucket, lookup);
       }
-      return lookup;
+      return noRetryDatabaseAdapter(await lookup, 'account-directory-lookup');
     };
     const now = this.dependencies.now();
-    const tenant = primary(this.dependencies.tenantCore);
-    const account = await first<AccountRow>(
-      tenant,
+    const tenant = noRetryDatabaseAdapter(this.dependencies.tenantCore, 'account-directory-core');
+    const account = await tenant.queryOne<AccountRow>(
       `SELECT directory_publication_state, account_route_generation
          FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
       [publication.tenantId, publication.accountId]
@@ -323,8 +336,7 @@ export class AccountDirectoryCoordinator {
     ) {
       throw new Error('directory_account_state_conflict');
     }
-    const outbox = await first<RoutingOutboxRow>(
-      tenant,
+    const outbox = await tenant.queryOne<RoutingOutboxRow>(
       `SELECT id AS outbox_id, event_type AS event_kind, payload_json, status, attempt_count, lease_owner
          FROM core_event_outbox
         WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?
@@ -374,9 +386,8 @@ export class AccountDirectoryCoordinator {
       for (const index of publication.indexes.filter(
         (candidate) => candidate.indexKind === 'account_id'
       )) {
-        const lookup = primary(await lookupForBucket(index.virtualBucket));
-        const baseRoute = await first<LookupRow>(
-          lookup,
+        const lookup = await lookupForBucket(index.virtualBucket);
+        const baseRoute = await lookup.queryOne<LookupRow>(
           `SELECT tenant_id, account_id, route_projection_json, lifecycle_state
              FROM lookup_identifiers
             WHERE virtual_bucket = ? AND index_kind = 'account_id'
@@ -402,9 +413,8 @@ export class AccountDirectoryCoordinator {
     }
     for (const index of publication.indexes) {
       if (index.indexKind === 'account_id') continue;
-      const lookup = primary(await lookupForBucket(index.virtualBucket));
-      const reservation = await first<ReservationRow>(
-        lookup,
+      const lookup = await lookupForBucket(index.virtualBucket);
+      const reservation = await lookup.queryOne<ReservationRow>(
         `SELECT tenant_id, account_id, operation_id, claim_state
            FROM lookup_identifier_claims
           WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
@@ -430,10 +440,9 @@ export class AccountDirectoryCoordinator {
       }
     }
     for (const index of publication.indexes) {
-      const lookup = primary(await lookupForBucket(index.virtualBucket));
-      await lookup
-        .prepare(
-          `INSERT INTO lookup_identifiers (
+      const lookup = await lookupForBucket(index.virtualBucket);
+      await lookup.execute(
+        `INSERT INTO lookup_identifiers (
                virtual_bucket, index_kind, normalization_version, hmac_key_generation,
                identifier_blind_digest, tenant_id, account_id, route_schema_version,
                account_route_generation, required_binding_route_generation, residency_policy_id,
@@ -443,9 +452,8 @@ export class AccountDirectoryCoordinator {
              ON CONFLICT (
                virtual_bucket, index_kind, normalization_version, hmac_key_generation,
                identifier_blind_digest, tenant_id, account_id
-             ) DO NOTHING`
-        )
-        .bind(
+             ) DO NOTHING`,
+        [
           ...indexParams(index),
           publication.tenantId,
           publication.accountId,
@@ -459,16 +467,16 @@ export class AccountDirectoryCoordinator {
           publication.routeProjection.residencyPolicyId,
           projection,
           now,
-          now
-        )
-        .run();
+          now,
+        ]
+      );
       if (index.indexKind !== 'account_id') {
         // An identifier that was removed from this account earlier leaves its (disabled) route
         // row behind, and the insert above leaves that row alone (see the statement's rules).
-        await reviveRemovedIdentifierStatement(lookup, publication, index, now).run();
+        const revival = reviveRemovedIdentifier(publication, index, now);
+        await lookup.execute(revival.sql, revival.params);
       }
-      const reflected = await first<LookupRow>(
-        lookup,
+      const reflected = await lookup.queryOne<LookupRow>(
         `SELECT tenant_id, account_id, route_projection_json, lifecycle_state
            FROM lookup_identifiers
           WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
@@ -484,8 +492,7 @@ export class AccountDirectoryCoordinator {
         throw new Error('directory_lookup_pending_reflection_failed');
       }
       if (index.indexKind !== 'account_id') {
-        const reservation = await first<ReservationRow>(
-          lookup,
+        const reservation = await lookup.queryOne<ReservationRow>(
           `SELECT tenant_id, account_id, operation_id, claim_state
              FROM lookup_identifier_claims
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
@@ -512,20 +519,17 @@ export class AccountDirectoryCoordinator {
     }
 
     if (accountCreation) {
-      await tenant
-        .prepare(
-          `UPDATE identity_accounts SET directory_publication_state = 'active_pending_directory'
+      await tenant.execute(
+        `UPDATE identity_accounts SET directory_publication_state = 'active_pending_directory'
             WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
-              AND directory_publication_state IN ('pending', 'active_pending_directory')`
-        )
-        .bind(
+              AND directory_publication_state IN ('pending', 'active_pending_directory')`,
+        [
           publication.tenantId,
           publication.accountId,
-          publication.routeProjection.accountRouteGeneration
-        )
-        .run();
-      const pendingDirectory = await first<AccountRow>(
-        tenant,
+          publication.routeProjection.accountRouteGeneration,
+        ]
+      );
+      const pendingDirectory = await tenant.queryOne<AccountRow>(
         `SELECT directory_publication_state, account_route_generation
            FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
         [publication.tenantId, publication.accountId]
@@ -541,11 +545,11 @@ export class AccountDirectoryCoordinator {
     }
 
     for (const index of publication.indexes) {
-      const lookup = primary(await lookupForBucket(index.virtualBucket));
-      const publicationCounter = await lookup
-        .prepare(`SELECT 1 AS present FROM lookup_bucket_counters WHERE virtual_bucket = ?`)
-        .bind(index.virtualBucket)
-        .first<{ present: number }>();
+      const lookup = await lookupForBucket(index.virtualBucket);
+      const publicationCounter = await lookup.queryOne<{ present: number }>(
+        `SELECT 1 AS present FROM lookup_bucket_counters WHERE virtual_bucket = ?`,
+        [index.virtualBucket]
+      );
       if (publicationCounter?.present !== 1) {
         throw new Error('directory_publication_counter_missing');
       }
@@ -556,9 +560,8 @@ export class AccountDirectoryCoordinator {
         index.indexKind === 'account_id' ? '' : `\n                AND ${OWNS_RESERVATION_SQL}`;
       const ownershipParams = index.indexKind === 'account_id' ? [] : [publication.operationId];
       await lookup.batch([
-        lookup
-          .prepare(
-            `UPDATE lookup_bucket_counters
+        {
+          sql: `UPDATE lookup_bucket_counters
                 SET estimated_active_identifier_count = estimated_active_identifier_count + 1,
                     reconciliation_cursor = 'identifier-batch',
                     reconciliation_error_code = NULL,
@@ -575,9 +578,8 @@ export class AccountDirectoryCoordinator {
                      AND hmac_key_generation = ? AND identifier_blind_digest = ?
                      AND tenant_id = ? AND account_id = ? AND route_projection_json = ?
                      AND lifecycle_state = 'pending'${ownership}
-                )`
-          )
-          .bind(
+                )`,
+          params: [
             now,
             now,
             now,
@@ -586,39 +588,37 @@ export class AccountDirectoryCoordinator {
             publication.tenantId,
             publication.accountId,
             projection,
-            ...ownershipParams
-          ),
-        lookup
-          .prepare(
-            `UPDATE lookup_identifiers SET lifecycle_state = 'active', updated_at = ?
+            ...ownershipParams,
+          ],
+        },
+        {
+          sql: `UPDATE lookup_identifiers SET lifecycle_state = 'active', updated_at = ?
               WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
                 AND hmac_key_generation = ? AND identifier_blind_digest = ?
                 AND tenant_id = ? AND account_id = ? AND route_projection_json = ?
-                AND lifecycle_state IN ('pending', 'active') AND retired_at IS NULL${ownership}`
-          )
-          .bind(
+                AND lifecycle_state IN ('pending', 'active') AND retired_at IS NULL${ownership}`,
+          params: [
             now,
             ...indexParams(index),
             publication.tenantId,
             publication.accountId,
             projection,
-            ...ownershipParams
-          ),
+            ...ownershipParams,
+          ],
+        },
         ...(index.indexKind === 'account_id'
           ? []
           : [
-              lookup
-                .prepare(
-                  `UPDATE lookup_identifier_claims
+              {
+                sql: `UPDATE lookup_identifier_claims
                       SET claim_state = 'committed', committed_at = COALESCE(committed_at, ?),
                           updated_at = ?
                     WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
                       AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
                       AND identifier_blind_digest = ? AND claim_id = ''
                       AND account_id = ? AND operation_id = ?
-                      AND claim_state IN ('reserved', 'committed')`
-                )
-                .bind(
+                      AND claim_state IN ('reserved', 'committed')`,
+                params: [
                   now,
                   now,
                   index.virtualBucket,
@@ -628,12 +628,12 @@ export class AccountDirectoryCoordinator {
                   index.hmacKeyGeneration,
                   index.digest,
                   publication.accountId,
-                  publication.operationId
-                ),
+                  publication.operationId,
+                ],
+              },
             ]),
       ]);
-      const active = await first<LookupRow>(
-        lookup,
+      const active = await lookup.queryOne<LookupRow>(
         `SELECT tenant_id, account_id, route_projection_json, lifecycle_state
            FROM lookup_identifiers
           WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
@@ -649,8 +649,7 @@ export class AccountDirectoryCoordinator {
         throw new Error('directory_lookup_activation_reflection_failed');
       }
       if (index.indexKind !== 'account_id') {
-        const committed = await first<ReservationRow>(
-          lookup,
+        const committed = await lookup.queryOne<ReservationRow>(
           `SELECT tenant_id, account_id, operation_id, claim_state
              FROM lookup_identifier_claims
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
@@ -677,18 +676,21 @@ export class AccountDirectoryCoordinator {
     }
 
     if (accountCreation) {
+      const subject = await tenant.queryOne<{ user_id: string | null }>(ACCOUNT_USER_ID_SQL, [
+        publication.tenantId,
+        publication.accountId,
+      ]);
       const activationBatch = await tenant.batch(
-        await accountActivationStatements(tenant, publication, now)
+        await accountActivation(subject?.user_id ?? null, publication, now)
       );
       const completed = activationBatch[0];
-      const activated = await first<AccountRow>(
-        tenant,
+      const activated = await tenant.queryOne<AccountRow>(
         `SELECT directory_publication_state, account_route_generation
            FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
         [publication.tenantId, publication.accountId]
       );
       if (
-        ((completed?.meta.changes ?? 0) !== 1 &&
+        ((completed?.rowsAffected ?? 0) !== 1 &&
           activated?.directory_publication_state !== 'active') ||
         Number(activated?.account_route_generation) !==
           publication.routeProjection.accountRouteGeneration
@@ -710,11 +712,16 @@ export class AccountDirectoryCoordinator {
                 last_error_code = NULL, updated_at = ?
           WHERE id = ? AND outbox_kind = 'account_routing'
             AND status IN ('pending', 'leased', 'retry', 'succeeded')`;
-    const completion = tenant.prepare(completionSql);
     const outboxCompleted = claim
-      ? await completion.bind(now, now, outbox.outbox_id, claim.ownerId, claim.fencingToken).run()
-      : await completion.bind(now, now, outbox.outbox_id).run();
-    if ((outboxCompleted.meta.changes ?? 0) !== 1) {
+      ? await tenant.execute(completionSql, [
+          now,
+          now,
+          outbox.outbox_id,
+          claim.ownerId,
+          claim.fencingToken,
+        ])
+      : await tenant.execute(completionSql, [now, now, outbox.outbox_id]);
+    if (outboxCompleted.rowsAffected !== 1) {
       throw new Error('directory_routing_outbox_completion_failed');
     }
     return { status: 201, accountId: publication.accountId, operationId: publication.operationId };

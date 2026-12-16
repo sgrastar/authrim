@@ -7,6 +7,8 @@
  *                                                              host also `dns` (automatic|manual)
  *                                                              and `hostedZone` {id, name}
  *   configure     --answers <file> [--expected-account <id>] [--expected-principal <arn>]
+ *                 [--writes <set>]                             (the write set a later finalize
+ *                                                              without --writes takes, saved once)
  *                                                              the console package (pinned), the
  *                                                              input and origin-verify secrets,
  *                                                              the console host's zone and
@@ -26,7 +28,8 @@
  *   issue-admin   --name <n> --email <e> [--display-name <d>] [--ttl-seconds <s>]
  *   admin-status  --name <n>                                   enrolled? pending token?
  *   close-admin   --name <n>                                   close-admin-setup
- *   finalize      --name <n> [--writes clients|directory|administration|settings|none]   phase two
+ *   finalize      --name <n> [--writes users|clients|directory|administration|settings|none]   phase two
+ *                 (default clients; users only in a new environment, and never narrowed after)
  *   status        --name <n>                                   where the environment is (and
  *                                                              `adminEmail` once a link is issued)
  *
@@ -58,7 +61,11 @@ import {
 import { executeAwsSetup } from './setup-executor.mjs';
 import { assertSetupIdentity } from './setup-cloudformation.mjs';
 import { normalizeSetupSigningKeyStore } from './setup-signing-key-store.mjs';
-import { normalizeSetupAdminApi } from './setup-admin-api.mjs';
+import {
+  normalizeSetupAdminApi,
+  SETUP_USERS_REQUIRES_NEW_ENVIRONMENT,
+} from './setup-admin-api.mjs';
+import { ADMIN_TASK_ROLES_RECORD, ADMIN_TASK_ROLES_STACK } from './setup-database-engine.mjs';
 import {
   guidedPaths,
   prepareGuidedDirectory,
@@ -125,7 +132,7 @@ const PRINCIPAL_ARN = /^arn:aws:iam::\d{12}:(?:role|user)\/[A-Za-z0-9/+=,.@_-]{1
 const CONSOLE_HOST = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/u;
 const COMMANDS = {
   derive: ['bootstrap-profile', 'region', 'console-host'],
-  configure: ['answers', 'expected-account', 'expected-principal'],
+  configure: ['answers', 'expected-account', 'expected-principal', 'writes'],
   domain: ['name'],
   'domain-status': ['name'],
   run: ['name', 'through', ...MFA],
@@ -383,6 +390,8 @@ const commands = {
     const expectedPrincipal = options['expected-principal'];
     if (expectedPrincipal !== undefined && !PRINCIPAL_ARN.test(expectedPrincipal))
       fail('arguments_invalid');
+    if (options.writes !== undefined && !FINALIZE_WRITES.includes(options.writes))
+      fail('arguments_invalid');
     const answers = normalizeGuidedAnswers(await readSetupJson(resolve(options.answers)));
     const paths = guidedPaths(home, answers.name);
     return withGuidedLock(paths, async () => {
@@ -401,7 +410,23 @@ const commands = {
         fail('expected_principal_mismatch');
       if (!saved) await writeGuidedFile(paths.answers, answers);
       const record = await readGuidedRecord(paths);
+      // The write set chosen for finalize, kept in the guided record (not the config, so no plan
+      // digest changes): set once; a re-run may repeat it or leave it out, not change it. Only
+      // checked here; saved once every check of configure has passed.
+      if (
+        options.writes !== undefined &&
+        record.requestedWrites !== undefined &&
+        record.requestedWrites !== options.writes
+      )
+        fail('answers_changed');
       const existing = await readGuidedFile(paths.config);
+      // An environment configured before the admin task existed has no admin task roles stack:
+      // its re-run keeps it absent (the saved config still compares equal), and it cannot take
+      // `users`.
+      const olderThanAdminTask =
+        existing !== undefined && existing.stacks?.[ADMIN_TASK_ROLES_STACK] === undefined;
+      if (olderThanAdminTask && options.writes === 'users')
+        throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       // The console package first, before any AWS write: its digests go into the config and so
       // into the plan. A configure re-run keeps the pinned copy while it still matches.
       const assets = `${paths.console}.assets`;
@@ -435,7 +460,15 @@ const commands = {
         originVerifySecret: secrets.originVerify,
         package: consolePackage,
       });
+      if (olderThanAdminTask) delete config.stacks[ADMIN_TASK_ROLES_STACK];
       if (existing && !same(existing, config)) fail('config_changed');
+      // Every check has passed. The choice is saved before the config: a configure stopped between
+      // the two is run again (no config yet) and repeats the choice, instead of leaving a
+      // configured environment without it.
+      if (options.writes !== undefined && record.requestedWrites !== options.writes) {
+        record.requestedWrites = options.writes;
+        await writeGuidedFile(paths.guided, record);
+      }
       if (!existing) await writeGuidedFile(paths.config, config);
       return {
         status: 'configured',
@@ -625,10 +658,16 @@ const commands = {
     return withGuidedLock(paths, async () => {
       if (!record.closed) fail('finalize_requires_close');
       // Without --writes a finalize that already chose (a saved phase-two plan) keeps its choice,
-      // whatever the default has become since; only a first finalize takes the default.
+      // whatever the default has become since; a first finalize takes the choice saved at
+      // configure, else the default.
       const saved = await readGuidedFile(paths.plan2);
-      const writes = options.writes ?? (saved ? phaseTwoWrites(saved) : DEFAULT_FINALIZE_WRITES);
+      const writes =
+        options.writes ??
+        (saved ? phaseTwoWrites(saved) : (record.requestedWrites ?? DEFAULT_FINALIZE_WRITES));
       if (!FINALIZE_WRITES.includes(writes)) fail('arguments_invalid');
+      // Leaving `users` would remove the admin task and its schedule, which phase two never does.
+      if (saved && phaseTwoWrites(saved) === 'users' && writes !== 'users')
+        fail('writes_downgrade_unsupported');
       const session = operatorSession(config, options, dependencies);
       // Before phase two starts the job must agree: enrolled, no token pending (close-admin-setup
       // revoked them). Once state-2 exists the job's environment is phase two's while the update
@@ -639,6 +678,10 @@ const commands = {
       }
       const plan = await readGuidedFile(paths.plan);
       const state = await readGuidedFile(paths.state);
+      // `users` needs the schedule role phase one created; an environment configured before it
+      // existed is refused here, before plan-2 or any AWS change (so it can still finish narrower).
+      if (writes === 'users' && state?.stages?.[ADMIN_TASK_ROLES_RECORD]?.status !== 'complete')
+        throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
       const planSha256 = digest(plan);
       const config2 = phaseTwoConfig(plan.config, writes);
       let plan2 = await readGuidedFile(paths.plan2);
@@ -729,6 +772,8 @@ const commands = {
           ? { stage: consoleState.currentStage }
           : {}),
       ...(plan2 ? { writes: phaseTwoWrites(plan2) } : {}),
+      // The choice saved at configure (what a finalize without --writes takes before plan-2).
+      ...(record.requestedWrites ? { requestedWrites: record.requestedWrites } : {}),
       ...(typeof record.issueAdmin?.email === 'string'
         ? { adminEmail: record.issueAdmin.email }
         : {}),

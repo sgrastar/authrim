@@ -309,7 +309,21 @@ describe('fresh environment with settings writes: the environment banner and its
     expect(documentCount()).toBe(1);
     const winner = results.find((result) => result.status === 200);
     expect(bannerRow()?.version_hash).toBe(winner?.body.version);
-    expect(auditRows()).toEqual([1, 1, 1]);
+    // The winner's record, and the loser's failure record (settings.patch.failure), each with its
+    // receipt: an admin audit row is committed with its receipt in the Admin database.
+    expect(auditRows()).toEqual([2, 2, 2]);
+    const listed = await send(writing.app, '/api/admin/admin-audit-log', {
+      cookie,
+      tenant: 'default',
+    });
+    expect(
+      (listed.body.items as Array<{ action: string; result: string }>)
+        .map((item) => [item.action, item.result])
+        .sort()
+    ).toEqual([
+      ['settings.patch.failure', 'failure'],
+      ['settings.settings.updated', 'success'],
+    ]);
     // Back to an empty database for the save below.
     adminDb.exec('DELETE FROM settings_documents');
     adminDb.exec('DELETE FROM log_iceberg_records');

@@ -3,17 +3,19 @@ import { CompactSign, compactVerify, decodeProtectedHeader } from 'jose';
 import {
   buildReadShardMetadataQuery,
   createLookupBlindIndexes,
+  isDatabaseAdapter,
   isValidPersistedUserId,
   loadVerifiedLookupBucketAssignmentProvider,
   LookupRouteResolver,
   parseShardMetadataCoordinationRow,
-  resolveTenantAssignedDatabaseSourcesFromRegistry,
   validateAccountDirectoryPublication,
   validateAccountDirectoryRemovalPublication,
   validateCrossShardAccountCursor,
   type AccountDirectoryPublication,
   type AccountDirectoryRemovalPublication,
+  type AccountRouteSource,
   type CrossShardAccountCursor,
+  type DatabaseSource,
   type Env,
   type LookupIdentifierKind,
   type ResolvedTenantDatabaseSource,
@@ -24,6 +26,7 @@ import {
   accountDeletionId,
 } from '@authrim/ar-lib-core/services/account-lifecycle/deletion-plan';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
+import { accountStoreResolverFromEnv, noRetryDatabaseAdapter } from './account-store-resolver';
 import { AdminContactReadBatch } from './admin-contact-read-batch';
 
 const MAX_SHARDS = 32;
@@ -32,7 +35,6 @@ const FANOUT_CONCURRENCY = 4;
 const CURSOR_TTL_SECONDS = 15 * 60;
 const CURSOR_TYPE = 'authrim-cross-shard-account-list+jws';
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
-const SAFE_BINDING_REF = /^[A-Z][A-Z0-9_]{0,127}$/u;
 
 export interface CrossShardAccountListInput {
   tenantId: string;
@@ -266,11 +268,12 @@ interface ActiveAccountShard {
   shardId: string;
   bindingRef: string;
   routeGeneration: number;
-  source: D1Database;
+  /** D1 (validated as a D1 binding) or a runtime port's adapter. */
+  source: DatabaseSource;
 }
 
 function validateRouteSources(
-  value: ResolvedTenantDatabaseSource[],
+  value: AccountRouteSource[],
   dataRole: ActiveAccountShard['dataRole']
 ): Map<string, ActiveAccountShard> {
   if (value.length > MAX_SHARDS) throw new Error('cross_shard_account_fanout_limit_exceeded');
@@ -281,8 +284,8 @@ function validateRouteSources(
       residencyPartition: resolved.residencyPartition,
       shardId: resolved.shardId,
       bindingRef: resolved.bindingRef,
-      routeGeneration: resolved.bindingRouteGeneration,
-      source: d1Source(resolved.source),
+      routeGeneration: resolved.routeGeneration,
+      source: isDatabaseAdapter(resolved.store) ? resolved.store : d1Source(resolved.store),
     };
     if (
       resolved.dataRole !== dataRole ||
@@ -306,21 +309,11 @@ async function activeRouteSources(
   core: Map<string, ActiveAccountShard>;
   pii: Map<string, ActiveAccountShard>;
 }> {
+  // Workers: the registry, MAX_SHARDS stores at FANOUT_CONCURRENCY (account-store-resolver.ts).
+  const stores = accountStoreResolverFromEnv(env);
   const [core, pii] = await Promise.all([
-    resolveTenantAssignedDatabaseSourcesFromRegistry(env, {
-      tenantId,
-      role: 'tenant_core',
-      dataRole: 'tenant_core/users',
-      maxStores: MAX_SHARDS,
-      concurrency: FANOUT_CONCURRENCY,
-    }),
-    resolveTenantAssignedDatabaseSourcesFromRegistry(env, {
-      tenantId,
-      role: 'tenant_pii',
-      dataRole: 'tenant_pii',
-      maxStores: MAX_SHARDS,
-      concurrency: FANOUT_CONCURRENCY,
-    }),
+    stores.activeSources(tenantId, 'tenant_core/users'),
+    stores.activeSources(tenantId, 'tenant_pii'),
   ]);
   return {
     core: validateRouteSources(core, 'tenant_core/users'),
@@ -473,7 +466,7 @@ export class CrossShardAccountListService {
     }
     const pages = await mapConcurrent(sortedShards, FANOUT_CONCURRENCY, async (shard) => {
       const position = localCursor(positions.get(shard.shardId) ?? null);
-      const session = shard.source.withSession('first-unconstrained');
+      const session = d1Source(shard.source).withSession('first-unconstrained');
       const clauses = [
         `account.tenant_id = ?`,
         lifecycleStateClause(lifecycleStates),
@@ -598,7 +591,7 @@ export class CrossShardAccountListService {
           `account.directory_publication_state = 'active'`,
           ...(accountType ? [`account.account_type = ?`] : []),
         ];
-        const row = await shard.source
+        const row = await d1Source(shard.source)
           .withSession('first-unconstrained')
           .prepare(
             `SELECT COUNT(*) AS total
@@ -643,7 +636,7 @@ export class CrossShardAccountListService {
       [...sources.core.values()],
       FANOUT_CONCURRENCY,
       async (shard) => {
-        const session = shard.source.withSession('first-unconstrained');
+        const session = d1Source(shard.source).withSession('first-unconstrained');
         const accountRow = await session
           .prepare(
             `SELECT COUNT(*) AS total_users,
@@ -712,7 +705,7 @@ export class CrossShardAccountListService {
       [...sources.core.values()],
       FANOUT_CONCURRENCY,
       async (shard) => {
-        const response = await shard.source
+        const response = await d1Source(shard.source)
           .withSession('first-unconstrained')
           .prepare(
             `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
@@ -846,17 +839,15 @@ function creationOutboxStatusClause(purpose: ExactAccountSearchPurpose): string 
 
 /** The PII owner check of a resolved account (none for `account_delete`). */
 async function verifyPiiOwner(
-  source: D1Database,
+  source: DatabaseSource,
   purpose: ExactAccountSearchPurpose,
   tenantId: string,
   userId: string
 ): Promise<boolean> {
   if (purpose === 'account_delete') return true;
-  const row = await source
-    .withSession('first-primary')
-    .prepare(exactAccountPiiOwnerSql(purpose))
-    .bind(tenantId, userId)
-    .first<{ owner_id: string }>();
+  const row = await noRetryDatabaseAdapter(source, 'cross-shard-account-pii').queryOne<{
+    owner_id: string;
+  }>(exactAccountPiiOwnerSql(purpose), [tenantId, userId]);
   return row?.owner_id === userId;
 }
 
@@ -890,10 +881,11 @@ async function findAccountLifecycleByFanout(input: {
   const sources = await activeRouteSources(input.env, input.tenantId);
   const candidates = (
     await mapConcurrent([...sources.core.values()], FANOUT_CONCURRENCY, async (shard) => {
-      const row = await shard.source
-        .withSession('first-primary')
-        .prepare(
-          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
+      const row = await noRetryDatabaseAdapter(
+        shard.source,
+        'cross-shard-account-core'
+      ).queryOne<ExactAccountRow>(
+        `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                   account.lifecycle_state, account.display_label, account.created_at,
                   account.account_route_generation, account.directory_publication_state,
                   outbox.payload_json
@@ -908,10 +900,9 @@ async function findAccountLifecycleByFanout(input: {
             WHERE account.tenant_id = ?
               AND (account.id = ? OR account.user_id = ?)
               ${exactAccountStateClause(input.purpose)}
-            LIMIT 1`
-        )
-        .bind(input.tenantId, input.accountId, input.legacyUserId)
-        .first<ExactAccountRow>();
+            LIMIT 1`,
+        [input.tenantId, input.accountId, input.legacyUserId]
+      );
       return row ? { row, shard } : null;
     })
   ).filter(
@@ -975,10 +966,11 @@ async function findRestoredDeletionByAcceptRow(input: {
   const deletionId = await accountDeletionId(input.tenantId, input.accountId);
   const candidates = (
     await mapConcurrent([...input.sources.core.values()], FANOUT_CONCURRENCY, async (shard) => {
-      const row = await shard.source
-        .withSession('first-primary')
-        .prepare(
-          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
+      const row = await noRetryDatabaseAdapter(
+        shard.source,
+        'cross-shard-account-core'
+      ).queryOne<ExactAccountRow>(
+        `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                   account.lifecycle_state, account.display_label, account.created_at,
                   account.account_route_generation, account.directory_publication_state,
                   outbox.payload_json
@@ -993,15 +985,14 @@ async function findRestoredDeletionByAcceptRow(input: {
             WHERE account.tenant_id = ?
               AND (account.id = ? OR account.user_id = ?)
               AND account.lifecycle_state IN ('deleting', 'deleted')
-            LIMIT 1`
-        )
-        .bind(
+            LIMIT 1`,
+        [
           accountDeletionAcceptRowId(deletionId),
           input.tenantId,
           input.accountId,
-          input.legacyUserId
-        )
-        .first<ExactAccountRow>();
+          input.legacyUserId,
+        ]
+      );
       return row ? { row, shard } : null;
     })
   ).filter(
@@ -1047,30 +1038,31 @@ async function findAccountLifecycleAcrossBoundShards(input: {
   legacyUserId: string;
   purpose: Exclude<ExactAccountSearchPurpose, 'active_search'>;
 }): Promise<CrossShardAccountListItem[]> {
+  // Workers: the bound D1 bindings (SAFE_BINDING_REF, at most MAX_SHARDS * 4); none elsewhere.
+  const bound = (await accountStoreResolverFromEnv(input.env).boundCoreSources?.()) ?? [];
   const boundCoreCandidates = await mapConcurrent(
-    Object.entries(input.env as unknown as Record<string, unknown>)
-      .filter(([bindingRef]) => SAFE_BINDING_REF.test(bindingRef))
-      .slice(0, MAX_SHARDS * 4),
+    bound,
     FANOUT_CONCURRENCY,
-    async ([bindingRef, value]) => {
+    async ({ bindingRef, store }) => {
       try {
-        const source = d1Source(value as ResolvedTenantDatabaseSource['source']);
+        const source = isDatabaseAdapter(store) ? store : d1Source(store);
         const coreMetaQuery = buildReadShardMetadataQuery('tenant_core/users');
-        const rawCoreMetadata = await source
-          .withSession('first-primary')
-          .prepare(coreMetaQuery.sql)
-          .bind(...coreMetaQuery.params)
-          .first<Record<string, unknown>>();
+        // Each read in its own primary session, as before.
+        const rawCoreMetadata = await noRetryDatabaseAdapter(
+          source,
+          'cross-shard-account-bound-core'
+        ).queryOne<Record<string, unknown>>(coreMetaQuery.sql, coreMetaQuery.params);
         const metadata = coreMetaQuery.consolidated
           ? parseShardMetadataCoordinationRow(rawCoreMetadata)
           : (rawCoreMetadata as BoundShardMetadataRow | null);
         if (metadata?.binding_ref !== bindingRef || metadata.data_role !== 'tenant_core/users') {
           return null;
         }
-        const row = await source
-          .withSession('first-primary')
-          .prepare(
-            `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
+        const row = await noRetryDatabaseAdapter(
+          source,
+          'cross-shard-account-bound-core'
+        ).queryOne<ExactAccountRow>(
+          `SELECT account.id, account.user_id, account.tenant_id, account.account_type,
                     account.lifecycle_state, account.display_label, account.created_at,
                     account.account_route_generation, account.directory_publication_state,
                     outbox.payload_json
@@ -1085,10 +1077,9 @@ async function findAccountLifecycleAcrossBoundShards(input: {
               WHERE account.tenant_id = ?
                 AND (account.id = ? OR account.user_id = ?)
                 ${exactAccountStateClause(input.purpose)}
-              LIMIT 1`
-          )
-          .bind(input.tenantId, input.accountId, input.legacyUserId)
-          .first<ExactAccountRow>();
+              LIMIT 1`,
+          [input.tenantId, input.accountId, input.legacyUserId]
+        );
         return row ? { bindingRef, metadata, row, source } : null;
       } catch {
         return null;
@@ -1102,7 +1093,7 @@ async function findAccountLifecycleAcrossBoundShards(input: {
       bindingRef: string;
       metadata: BoundShardMetadataRow;
       row: ExactAccountRow;
-      source: D1Database;
+      source: DatabaseSource;
     } => !!candidate
   );
   if (matches.length === 0) return [];
@@ -1143,11 +1134,10 @@ async function findAccountLifecycleAcrossBoundShards(input: {
   const piiValue = (input.env as unknown as Record<string, unknown>)[piiTarget.bindingRef];
   const piiSource = d1Source(piiValue as ResolvedTenantDatabaseSource['source']);
   const piiMetaQuery = buildReadShardMetadataQuery('tenant_pii');
-  const rawPiiMetadata = await piiSource
-    .withSession('first-primary')
-    .prepare(piiMetaQuery.sql)
-    .bind(...piiMetaQuery.params)
-    .first<Record<string, unknown>>();
+  const rawPiiMetadata = await noRetryDatabaseAdapter(
+    piiSource,
+    'cross-shard-account-bound-pii'
+  ).queryOne<Record<string, unknown>>(piiMetaQuery.sql, piiMetaQuery.params);
   const piiMetadata = piiMetaQuery.consolidated
     ? parseShardMetadataCoordinationRow(rawPiiMetadata)
     : (rawPiiMetadata as BoundShardMetadataRow | null);
@@ -1335,15 +1325,18 @@ export class CrossShardAccountExactSearchService {
     if (!SAFE_ID.test(input.tenantId) || input.identifier.length > 320) {
       throw new Error('invalid_cross_shard_account_search');
     }
-    const environmentId = this.env.AUTHRIM_ENVIRONMENT_NAME;
-    if (
-      !environmentId ||
-      !SAFE_ID.test(environmentId) ||
-      !this.env.TENANT_RUNTIME_REGISTRY ||
-      !this.env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS
-    ) {
-      throw new Error('cross_shard_account_lookup_registry_unavailable');
-    }
+    const lookupRegistry = () => {
+      const environmentId = this.env.AUTHRIM_ENVIRONMENT_NAME;
+      const store = this.env.TENANT_RUNTIME_REGISTRY;
+      const publicJwks = this.env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS;
+      if (!environmentId || !SAFE_ID.test(environmentId) || !store || !publicJwks) {
+        throw new Error('cross_shard_account_lookup_registry_unavailable');
+      }
+      return { environmentId, store, publicJwks };
+    };
+    // Workers checks the registry before anything else, as it always did. A runtime with an
+    // account store port has no registry: only the Lookup path below needs one there.
+    if (!this.env.ACCOUNT_STORES) lookupRegistry();
     const identifier = input.identifier.trim();
     const purpose = input.purpose ?? 'active_search';
     const indexKind = input.indexKind ?? (identifier.includes('@') ? 'email_exact' : 'account_id');
@@ -1368,15 +1361,16 @@ export class CrossShardAccountExactSearchService {
         purpose,
       });
     }
+    const registry = lookupRegistry();
     const indexes = await createLookupBlindIndexes(
       indexKind,
       indexValue,
       (await loadLookupHmacRuntimeKeys(this.env)).readKeys
     );
     const assignments = await loadVerifiedLookupBucketAssignmentProvider({
-      store: this.env.TENANT_RUNTIME_REGISTRY,
-      environmentId,
-      publicJwks: this.env.TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS,
+      store: registry.store,
+      environmentId: registry.environmentId,
+      publicJwks: registry.publicJwks,
     });
     const resolver = new LookupRouteResolver(
       this.env as unknown as { [bindingRef: string]: unknown },
@@ -1501,7 +1495,7 @@ export async function findAccountDeletionStateOnTenantShards(
   const sources = await activeRouteSources(env, tenantId);
   const found = (
     await mapConcurrent([...sources.core.values()], FANOUT_CONCURRENCY, async (shard) => {
-      const session = shard.source.withSession('first-primary');
+      const session = d1Source(shard.source).withSession('first-primary');
       const account = await session
         .prepare('SELECT lifecycle_state FROM identity_accounts WHERE tenant_id = ? AND id = ?')
         .bind(tenantId, accountId)

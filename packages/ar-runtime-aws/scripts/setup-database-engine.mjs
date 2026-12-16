@@ -18,6 +18,14 @@ export const AURORA_ROLES_STACK = 'auroraRoles';
 export const AURORA_ROLES_TEMPLATE = 'saml-idp-bootstrap-roles-aurora.yaml';
 /** Its record in the setup state: part of the bootstrap stage, which completes only after it. */
 export const AURORA_ROLES_RECORD = 'bootstrap-aurora';
+/**
+ * The bootstrap-administrator stack of every new environment that holds the admin task's schedule
+ * role and the workload service role's right to manage that one schedule (the bootstrap roles
+ * template has no room for them). Created in the bootstrap stage after the bootstrap roles stack.
+ */
+export const ADMIN_TASK_ROLES_STACK = 'adminTaskRoles';
+export const ADMIN_TASK_ROLES_TEMPLATE = 'saml-idp-admin-task-roles.yaml';
+export const ADMIN_TASK_ROLES_RECORD = 'bootstrap-admin-task';
 export const AURORA_COLD_RESUME_WARNING =
   'aws_setup_aurora_auto_pause: AuroraMinCapacity is 0, so the Aurora writer pauses when idle. ' +
   'Resuming takes about 15 seconds (30 seconds or more after a day paused), longer than the ' +

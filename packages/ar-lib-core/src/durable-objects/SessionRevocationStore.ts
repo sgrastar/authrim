@@ -1,5 +1,8 @@
 import { runSamlDrCoveredOperation } from '../services/tenant-portability/saml-dr-writer';
-import { adoptCoreLifecycle } from '../services/account-lifecycle/adopt';
+import {
+  ACCOUNT_LIFECYCLE_OPERATION_ID,
+  adoptCoreLifecycle,
+} from '../services/account-lifecycle/adopt';
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../types/env';
 import {
@@ -728,7 +731,7 @@ export class SessionRevocationStore extends DurableObject<Env> {
       const validatedLifecycle = this.#validateLifecycle(lifecycle);
       const version = this.#validateTimestamp(coreVersionMs, 'account_auth_state');
       const now = this.#validateTimestamp(nowMs, 'session_list');
-      if (operationId !== null && !SAFE_CREDENTIAL_ID.test(operationId)) {
+      if (operationId !== null && !ACCOUNT_LIFECYCLE_OPERATION_ID.test(operationId)) {
         throw new Error('account_authentication_operation_id_invalid');
       }
       return this.ctx.storage.transaction(async (storage) => {
@@ -767,6 +770,9 @@ export class SessionRevocationStore extends DurableObject<Env> {
   ): Promise<SupportOpsSessionReceiptLease & { currentState: AccountAuthenticationSnapshot }> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
       if (!SAFE_CREDENTIAL_ID.test(owner)) throw new Error('support_ops_receipt_owner_invalid');
+      // A Support Ops operation id keys its receipt: the credential id rule, not the lifecycle one.
+      if (!SAFE_CREDENTIAL_ID.test(operationId))
+        throw new Error('account_authentication_operation_id_invalid');
       const result = await this.#applyAccountLifecycle(
         tenantId,
         userId,
@@ -889,7 +895,7 @@ export class SessionRevocationStore extends DurableObject<Env> {
     const identity = this.#validateIdentity(tenantId, userId, accountId);
     const validatedLifecycle = this.#validateLifecycle(lifecycle);
     const version = this.#validateTimestamp(sourceVersionMs, 'account_auth_state');
-    if (!SAFE_CREDENTIAL_ID.test(operationId)) {
+    if (!ACCOUNT_LIFECYCLE_OPERATION_ID.test(operationId)) {
       throw new Error('account_authentication_operation_id_invalid');
     }
     return this.ctx.storage.transaction(async (storage) => {

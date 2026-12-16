@@ -4,6 +4,15 @@ import { normalizeSetupAdminDatabase } from './setup-admin-database.mjs';
 import { normalizeSetupControlDatabase } from './setup-control-database.mjs';
 import { normalizeSetupAdminAudit } from './setup-admin-audit.mjs';
 
+/** The mode with no restored backup (setup-execution-plan.mjs NEW_ENVIRONMENT_MODE). */
+const NEW_ENVIRONMENT = 'new-environment';
+/**
+ * The refusal of the `users` write set anywhere but in a new environment set up with it in mind:
+ * a restored environment, and (by the executor and the database job) a new environment whose
+ * bootstrap stage or runtime secret predates it.
+ */
+export const SETUP_USERS_REQUIRES_NEW_ENVIRONMENT = 'aws_setup_users_requires_new_environment';
+
 const refuse = (code) => {
   throw new AwsSetupError(`aws_setup_admin_api_${code}`);
 };
@@ -15,6 +24,7 @@ const WRITE_SETS = {
   administration: 'm2_admin',
   directory: 'm3_directory',
   clients: 'm4_clients',
+  users: 'm5_users',
 };
 
 /**
@@ -46,7 +56,9 @@ export function sharesSetupAdminHost(adminOrigin, issuerUrl) {
  * client update and client secret rotation in the Core database (`m3_directory`), `clients` that
  * plus the client create and delete with their discovery aliases in the Lookup database
  * (`m4_clients`; an environment whose bootstrap secret predates the Lookup database cannot take
- * it). It goes with the Admin database's grant
+ * it), `users` that plus the user create and delete with their PII, Lookup routes and scheduled
+ * admin task (`m5_users`; a new environment only, SETUP_USERS_REQUIRES_NEW_ENVIRONMENT otherwise).
+ * It goes with the Admin database's grant
  * profile of the same name (both directions), needs the Control database and the admin audit store (the
  * save's audit is co-committed in the Admin database), and excludes an open enrolment: the setup
  * grant is withdrawn before any write is possible. An admin audit store without `writes` is
@@ -76,6 +88,8 @@ export function normalizeSetupAdminApi(config) {
   const open = value.setupEnrolment === 'open';
   const writes = value.writes !== undefined;
   if (writes) {
+    if (value.writes === 'users' && config.mode !== NEW_ENVIRONMENT)
+      throw new AwsSetupError(SETUP_USERS_REQUIRES_NEW_ENVIRONMENT);
     if (database.profile !== value.writes) refuse(`writes_requires_${value.writes}_profile`);
     if (open) refuse('writes_require_closed_enrolment');
     if (normalizeSetupControlDatabase(config) === undefined)

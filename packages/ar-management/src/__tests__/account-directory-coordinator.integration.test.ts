@@ -11,6 +11,8 @@ import {
   accountCreatedWebhookEventId,
 } from '../account-created-events';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
+import { withLostResponse } from './helpers/lost-response-d1';
+import { countingSessions } from './helpers/session-count-d1';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -133,7 +135,9 @@ class SqliteD1 {
   }
 }
 
-async function buildPublication(): Promise<AccountDirectoryPublication> {
+async function buildPublication(
+  email = 'person@example.com'
+): Promise<AccountDirectoryPublication> {
   return {
     operationId: 'operation-account-a',
     tenantId: 'tenant-a',
@@ -162,7 +166,7 @@ async function buildPublication(): Promise<AccountDirectoryPublication> {
     },
     indexes: [
       await createLookupBlindIndex('account_id', 'account-a', KEY),
-      await createLookupBlindIndex('email_exact', 'person@example.com', KEY),
+      await createLookupBlindIndex('email_exact', email, KEY),
     ],
   };
 }
@@ -676,5 +680,115 @@ describe('AccountDirectoryCoordinator', () => {
       });
       expect(events()).toEqual([]);
     });
+  });
+
+  it('opens a primary session per Lookup use, also for two indexes in one bucket', async () => {
+    // This address shares account-a's virtual bucket under the test key.
+    const sameBucket = await buildPublication('person2069@example.com');
+    expect(new Set(sameBucket.indexes.map((index) => index.virtualBucket)).size).toBe(1);
+    tenantDatabase
+      .prepare(
+        `UPDATE core_event_outbox SET payload_json = ? WHERE outbox_kind = 'account_routing'`
+      )
+      .run(JSON.stringify(sameBucket));
+    await reservations().reserve(sameBucket);
+    const tenantCount = countingSessions(tenant.binding);
+    const lookupCount = countingSessions(lookup.binding);
+    await expect(
+      new AccountDirectoryCoordinator({
+        tenantCore: tenantCount.binding,
+        lookupForBucket: async () => lookupCount.binding,
+        now: () => 100,
+      }).publish(sameBucket)
+    ).resolves.toMatchObject({ status: 201 });
+    // As before the store port: one Core session for the publication; on Lookup one for the
+    // reservation check (the email), then one per index for the route write and one per index for
+    // the activation.
+    expect(tenantCount.sessions()).toBe(1);
+    expect(lookupCount.sessions()).toBe(5);
+  });
+
+  describe('a write whose response is lost is not run again here', () => {
+    const failures = [
+      ['a transient error', () => new Error('D1_ERROR: Network connection lost')],
+      ['a mirrored read mismatch', () => new Error('lookup_write_reflection_mismatch')],
+      [
+        'a UNIQUE constraint error',
+        () => new Error('D1_ERROR: UNIQUE constraint failed: identity_accounts.id'),
+      ],
+    ] as const;
+
+    it.each(failures)(
+      'surfaces %s from the activation as it is, after one commit',
+      async (_name, make) => {
+        await reservations().reserve(publication);
+        const failure = make();
+        const losing = withLostResponse(
+          tenant.binding,
+          "SET directory_publication_state = 'active'",
+          failure
+        );
+        const publish = new AccountDirectoryCoordinator({
+          tenantCore: losing.binding,
+          lookupForBucket: async () => lookup.binding,
+          now: () => 100,
+        }).publish(publication);
+        await expect(publish).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+      }
+    );
+
+    it.each(failures)(
+      'surfaces %s from a Lookup index write as it is, after one commit',
+      async (_name, make) => {
+        await reservations().reserve(publication);
+        const failure = make();
+        const losing = withLostResponse(
+          lookup.binding,
+          'INSERT INTO lookup_identifiers (',
+          failure
+        );
+        const publish = new AccountDirectoryCoordinator({
+          tenantCore: tenant.binding,
+          lookupForBucket: async () => losing.binding,
+          now: () => 100,
+        }).publish(publication);
+        await expect(publish).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+      }
+    );
+
+    it.each(failures)(
+      'surfaces %s from a reservation release as it is, after one commit',
+      async (_name, make) => {
+        await reservations().reserve(publication);
+        const failure = make();
+        const losing = withLostResponse(lookup.binding, "SET claim_state = 'released'", failure);
+        const release = new InitialAccountIdentifierReservationService({
+          lookupForBucket: async () => losing.binding,
+          now: () => 90,
+        }).release(publication);
+        await expect(release).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+      }
+    );
+
+    it.each(failures)(
+      'surfaces %s from a reservation write as it is, after one commit',
+      async (_name, make) => {
+        const failure = make();
+        const losing = withLostResponse(
+          lookup.binding,
+          'INSERT INTO lookup_identifier_claims (',
+          failure
+        );
+        const reserve = new InitialAccountIdentifierReservationService({
+          lookupForBucket: async () => losing.binding,
+          now: () => 90,
+        }).reserve(publication);
+        await expect(reserve).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+      }
+    );
   });
 });

@@ -11,6 +11,8 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountDirectoryRemovalCoordinator } from '../account-directory-removal';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
+import { withLostResponse } from './helpers/lost-response-d1';
+import { countingSessions } from './helpers/session-count-d1';
 
 type SqlValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -95,9 +97,9 @@ class SqliteD1 {
   }
 }
 
-async function removal(scope: 'account' | 'identifier' = 'account') {
+async function removal(scope: 'account' | 'identifier' = 'account', email = 'person@example.com') {
   const accountIndex = await createLookupBlindIndex('account_id', 'account-a', KEY);
-  const emailIndex = await createLookupBlindIndex('email_exact', 'person@example.com', KEY);
+  const emailIndex = await createLookupBlindIndex('email_exact', email, KEY);
   const publication: AccountDirectoryRemovalPublication = {
     operationId: `remove-${scope}`,
     tenantId: 'tenant-a',
@@ -436,5 +438,85 @@ describe('AccountDirectoryRemovalCoordinator', () => {
         })
       ).resolves.toEqual({ reservedCount: 1 });
     });
+  });
+
+  it('opens a primary session per Lookup use, also for two indexes in one bucket', async () => {
+    // This address shares account-a's virtual bucket under the test key.
+    const input = await removal('account', 'person2069@example.com');
+    expect(new Set(input.publication.indexes.map((index) => index.virtualBucket)).size).toBe(1);
+    await seed(input);
+    const tenantCount = countingSessions(tenant.binding);
+    const lookupCount = countingSessions(lookup.binding);
+    await expect(
+      new AccountDirectoryRemovalCoordinator({
+        tenantCore: tenantCount.binding,
+        lookupForBucket: async () => lookupCount.binding,
+        now: () => 100,
+      }).remove(input.publication)
+    ).resolves.toMatchObject({ status: 201 });
+    // As before the store port: one Core session for the removal, one Lookup session per index.
+    expect(tenantCount.sessions()).toBe(1);
+    expect(lookupCount.sessions()).toBe(2);
+  });
+
+  describe('a write whose response is lost is not run again here', () => {
+    const failures = [
+      ['a transient error', () => new Error('D1_ERROR: Network connection lost')],
+      ['a mirrored read mismatch', () => new Error('lookup_write_reflection_mismatch')],
+      [
+        'a UNIQUE constraint error',
+        () => new Error('D1_ERROR: UNIQUE constraint failed: lookup_identifiers.digest'),
+      ],
+    ] as const;
+
+    it.each(failures)(
+      'surfaces %s from a Lookup retirement batch as it is, after one commit',
+      async (_name, make) => {
+        const input = await removal();
+        await seed(input);
+        const failure = make();
+        // The batch that retires the route (counter and route row): its counter statement.
+        const losing = withLostResponse(lookup.binding, 'UPDATE lookup_bucket_counters', failure);
+        const remove = new AccountDirectoryRemovalCoordinator({
+          tenantCore: tenant.binding,
+          lookupForBucket: async () => losing.binding,
+          now: () => 100,
+        }).remove(input.publication);
+        await expect(remove).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+        // The batch committed: the first index's route is retired, and no reservation released.
+        expect(
+          lookupDatabase
+            .prepare(
+              `SELECT COUNT(*) AS retired FROM lookup_identifiers WHERE lifecycle_state = 'disabled'`
+            )
+            .get()
+        ).toEqual({ retired: 1 });
+        expect(
+          lookupDatabase
+            .prepare(
+              `SELECT claim_state FROM lookup_identifier_claims WHERE claim_kind = 'reservation'`
+            )
+            .get()
+        ).not.toEqual({ claim_state: 'released' });
+      }
+    );
+
+    it.each(failures)(
+      'surfaces %s from the outbox completion as it is, after one commit',
+      async (_name, make) => {
+        const input = await removal();
+        await seed(input);
+        const failure = make();
+        const losing = withLostResponse(tenant.binding, "SET status = 'succeeded'", failure);
+        const remove = new AccountDirectoryRemovalCoordinator({
+          tenantCore: losing.binding,
+          lookupForBucket: async () => lookup.binding,
+          now: () => 100,
+        }).remove(input.publication);
+        await expect(remove).rejects.toBe(failure);
+        expect(losing.commits()).toBe(1);
+      }
+    );
   });
 });

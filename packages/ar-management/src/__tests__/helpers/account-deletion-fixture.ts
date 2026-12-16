@@ -6,6 +6,7 @@
  */
 import { vi } from 'vitest';
 import {
+  ACCOUNT_LIFECYCLE_OPERATION_ID,
   accountIdentifierWriteBanStatement,
   adoptCoreLifecycle,
   createLookupBlindIndexes,
@@ -71,6 +72,16 @@ function store(family: string, name: string): Store {
   return { db, adapter: ensureDatabaseAdapter(d1OverSqlite(db), name) };
 }
 
+/**
+ * The operation id rule every runtime's authentication state store applies to a lifecycle
+ * operation (SessionRevocationStore, the AWS state store): a fake that skipped it hid a finalize
+ * id the stores refused.
+ */
+function requireLifecycleOperationId(operationId: string | null): void {
+  if (operationId !== null && !ACCOUNT_LIFECYCLE_OPERATION_ID.test(operationId))
+    throw new Error('account_authentication_operation_id_invalid');
+}
+
 /** The authentication state, following the shared adopt rule. */
 export function followerFake(): AccountAuthStateFollower {
   let state: AccountAuthenticationSnapshot = {
@@ -82,6 +93,7 @@ export function followerFake(): AccountAuthStateFollower {
   };
   return {
     async adopt(input) {
+      requireLifecycleOperationId(input.operationId);
       const next = adoptCoreLifecycle(state, input);
       if (next) state = next;
       return { state, endedSessionIds: [] };
@@ -128,7 +140,10 @@ export function deletionFixture(options: { sameMetadataDb?: boolean } = {}): Del
   const metadata = options.sameMetadataDb ? core : store('core', 'test-metadata');
   const now = { ms: 1_800_000_000_000 };
   const auditStore = createMemoryAccountLifecycleAuditStore();
-  const endSessions = vi.fn(async () => undefined);
+  // Ends sessions as the state store's lifecycle transition does: its operation id rule first.
+  const endSessions = vi.fn(async (input: { operationId: string }) => {
+    requireLifecycleOperationId(input.operationId);
+  });
   const sessionsEnded = vi.fn(async () => undefined);
   const attemptImmediate = vi.fn(async () => undefined);
   const currentUser = { id: 'user-a' };

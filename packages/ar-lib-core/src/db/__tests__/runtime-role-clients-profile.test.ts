@@ -49,7 +49,7 @@ describe('the Admin API Core writer role at the clients level', () => {
     CORE_RUNTIME_PERMISSION_MANIFEST,
     CORE_WRITER,
     true,
-    true
+    'clients'
   );
 
   it('is the directory grant set plus INSERT and DELETE on oauth_clients, and nothing else', () => {
@@ -57,7 +57,7 @@ describe('the Admin API Core writer role at the clients level', () => {
     expect(clients.slice(directory.length)).toEqual([
       `GRANT INSERT, DELETE ON TABLE "oauth_clients" TO "${CORE_WRITER}"`,
     ]);
-    const privileges = adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, true);
+    const privileges = adminDirectoryWriterPrivileges(CORE_RUNTIME_PERMISSION_MANIFEST, 'clients');
     expect(privileges.slice(-2)).toEqual([
       { table: 'oauth_clients', privilege: 'INSERT' },
       { table: 'oauth_clients', privilege: 'DELETE' },
@@ -72,7 +72,7 @@ describe('the Admin API Core writer role at the clients level', () => {
       CORE_RUNTIME_PERMISSION_MANIFEST,
       CORE_WRITER,
       false,
-      true
+      'clients'
     );
     expect(disabled.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(false);
   });
@@ -83,7 +83,7 @@ describe('the Admin API Lookup writer role', () => {
     LOOKUP_RUNTIME_PERMISSION_MANIFEST,
     LOOKUP_WRITER,
     true,
-    true
+    'clients'
   );
   const reader = buildPostgresSelectOnlyGrantStatements(
     {
@@ -102,7 +102,7 @@ describe('the Admin API Lookup writer role', () => {
       /lookup_identifiers|lookup_identifier_claims|lookup_discovery_otp_challenges|lookup_coordination_state/u
     );
     expect(
-      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, true)
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients')
         .filter((item) => item.privilege === 'SELECT')
         .map((item) => item.table)
     ).toEqual(['lookup_bucket_counters', 'lookup_tenant_aliases']);
@@ -122,7 +122,7 @@ describe('the Admin API Lookup writer role', () => {
       LOOKUP_RUNTIME_PERMISSION_MANIFEST,
       LOOKUP_WRITER,
       false,
-      true
+      'clients'
     );
     expect(disabled).toEqual(reader.filter((sql) => !sql.startsWith('GRANT SELECT ')));
     expect(disabled.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(false);
@@ -140,7 +140,7 @@ describe('the Admin API Lookup writer role', () => {
     const set = (sql: string) =>
       [...sql.matchAll(/(?:SET|,)\s+([a-z_]+)\s*=/gu)].map((match) => match[1]);
     const granted = (table: string) =>
-      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, true)
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients')
         .filter((item) => item.table === table && item.privilege === 'UPDATE')
         .map((item) => item.column)
         .sort();
@@ -163,7 +163,7 @@ describe('the Admin API Lookup writer role', () => {
 
   it('reads with the alias directory statements only the tables it may SELECT', () => {
     const readable = new Set(
-      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, true)
+      adminDirectoryWriterPrivileges(LOOKUP_RUNTIME_PERMISSION_MANIFEST, 'clients')
         .filter((item) => item.privilege === 'SELECT')
         .map((item) => item.table)
     );

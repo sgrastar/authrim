@@ -4,7 +4,10 @@ import type {
   AccountAuthenticationLifecycle,
   AccountAuthenticationSnapshot,
 } from '@authrim/ar-lib-core';
-import { adoptCoreLifecycle } from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
+import {
+  ACCOUNT_LIFECYCLE_OPERATION_ID,
+  adoptCoreLifecycle,
+} from '@authrim/ar-lib-core/services/account-lifecycle/adopt';
 import type { PostgresQueryClient } from './postgres-transient-state';
 
 type AccountRow = {
@@ -155,7 +158,7 @@ export class PostgresAccountAuthStateStore {
     assertPositiveTimestamp(nowMs, 'session_list');
     if (!LIFECYCLES.has(lifecycle)) throw new Error('account_authentication_lifecycle_invalid');
     assertPositiveTimestamp(coreVersionMs, 'account_auth_state');
-    if (operationId !== null && !SAFE_CREDENTIAL_ID.test(operationId)) {
+    if (operationId !== null && !ACCOUNT_LIFECYCLE_OPERATION_ID.test(operationId)) {
       throw new Error('account_authentication_operation_id_invalid');
     }
     for (let attempt = 0; attempt < 3; attempt += 1) {

@@ -1,13 +1,17 @@
-import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
+import type { D1DatabaseSession } from '@cloudflare/workers-types';
 import {
   IDENTIFIER_REMOVAL_ACCOUNT_LIFECYCLE_STATES,
   accountDirectoryRemovalOutboxId,
   validateAccountDirectoryRemovalPublication,
   type AccountDirectoryPublishResult,
   type AccountDirectoryRemovalPublication,
+  type DatabaseAdapter,
+  type DatabaseSource,
   type LookupBlindIndex,
+  type PreparedStatement,
 } from '@authrim/ar-lib-core';
 import type { AccountDirectoryOutboxClaim } from './account-directory-coordinator';
+import { noRetryDatabaseAdapter } from './account-store-resolver';
 
 interface AccountStateRow {
   lifecycle_state: string;
@@ -31,25 +35,10 @@ interface ReservationRow {
 }
 
 export interface AccountDirectoryRemovalCoordinatorDependencies {
-  tenantCore: D1Database;
-  lookupForBucket(virtualBucket: number): Promise<D1Database>;
+  /** D1 runs without retry, as the raw D1 calls did; an adapter is used as given. */
+  tenantCore: DatabaseSource;
+  lookupForBucket(virtualBucket: number): Promise<DatabaseSource>;
   now: () => number;
-}
-
-function primary(database: D1Database): D1DatabaseSession {
-  if (typeof database.withSession !== 'function') throw new Error('d1_sessions_api_required');
-  return database.withSession('first-primary');
-}
-
-async function first<T>(
-  session: D1DatabaseSession,
-  sql: string,
-  params: unknown[]
-): Promise<T | null> {
-  return session
-    .prepare(sql)
-    .bind(...params)
-    .first<T>();
 }
 
 function indexParams(index: LookupBlindIndex): unknown[] {
@@ -109,10 +98,22 @@ export function retireAccountIndex(
   retiredAt: number,
   now: number
 ) {
+  const statement = retireAccountIndexStatement(publication, index, retiredAt, now);
+  return lookup.prepare(statement.sql).bind(...(statement.params ?? []));
+}
+
+function retireAccountIndexStatement(
+  publication: Pick<
+    AccountDirectoryRemovalPublication,
+    'tenantId' | 'accountId' | 'routeProjection'
+  >,
+  index: LookupBlindIndex,
+  retiredAt: number,
+  now: number
+): PreparedStatement {
   const projection = publication.routeProjection;
-  return lookup
-    .prepare(
-      `INSERT INTO lookup_identifiers (
+  return {
+    sql: `INSERT INTO lookup_identifiers (
          virtual_bucket, index_kind, normalization_version, hmac_key_generation,
          identifier_blind_digest, tenant_id, account_id, route_schema_version,
          account_route_generation, required_binding_route_generation, residency_policy_id,
@@ -127,9 +128,8 @@ export function retireAccountIndex(
          runtime_route_status = 'disabled',
          disabled_at = ${earliestTime('disabled_at')},
          retired_at = ${earliestTime('retired_at')},
-         updated_at = excluded.updated_at`
-    )
-    .bind(
+         updated_at = excluded.updated_at`,
+    params: [
       ...indexParams(index),
       publication.tenantId,
       publication.accountId,
@@ -141,8 +141,9 @@ export function retireAccountIndex(
       retiredAt,
       now,
       retiredAt,
-      retiredAt
-    );
+      retiredAt,
+    ],
+  };
 }
 
 /** The earlier of the stored and the written time (portable: no two-argument MIN). */
@@ -160,9 +161,8 @@ export class AccountDirectoryRemovalCoordinator {
     claim?: AccountDirectoryOutboxClaim
   ): Promise<AccountDirectoryPublishResult> {
     const publication = await validateAccountDirectoryRemovalPublication(input);
-    const tenant = primary(this.dependencies.tenantCore);
-    const account = await first<AccountStateRow>(
-      tenant,
+    const tenant = noRetryDatabaseAdapter(this.dependencies.tenantCore, 'account-directory-core');
+    const account = await tenant.queryOne<AccountStateRow>(
       `SELECT lifecycle_state, directory_publication_state, account_route_generation
          FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
       [publication.tenantId, publication.accountId]
@@ -181,8 +181,7 @@ export class AccountDirectoryRemovalCoordinator {
     }
 
     const outboxId = accountDirectoryRemovalOutboxId(publication.operationId);
-    const outbox = await first<RemovalOutboxRow>(
-      tenant,
+    const outbox = await tenant.queryOne<RemovalOutboxRow>(
       `SELECT created_at, payload_json, status, attempt_count, lease_owner, event_type AS event_kind
          FROM core_event_outbox
         WHERE id = ? AND tenant_id = ? AND outbox_kind = 'account_routing' AND subject_id = ?`,
@@ -225,18 +224,19 @@ export class AccountDirectoryRemovalCoordinator {
     // account id is never added again.
     const preparedAt = integer(outbox.created_at, 'directory_removal_outbox_time_invalid');
     const fence = publication.scope === 'identifier' ? preparedAt : Number.MAX_SAFE_INTEGER;
-    const lookupByBucket = new Map<number, Promise<D1Database>>();
-    const lookupForBucket = (virtualBucket: number): Promise<D1Database> => {
+    // The store is kept per bucket; each use opens its own primary session, as before.
+    const lookupByBucket = new Map<number, Promise<DatabaseSource>>();
+    const lookupForBucket = async (virtualBucket: number): Promise<DatabaseAdapter> => {
       let lookup = lookupByBucket.get(virtualBucket);
       if (!lookup) {
         lookup = this.dependencies.lookupForBucket(virtualBucket);
         lookupByBucket.set(virtualBucket, lookup);
       }
-      return lookup;
+      return noRetryDatabaseAdapter(await lookup, 'account-directory-lookup');
     };
 
     for (const index of publication.indexes) {
-      const lookup = primary(await lookupForBucket(index.virtualBucket));
+      const lookup = await lookupForBucket(index.virtualBucket);
       const reservationKey = [
         index.virtualBucket,
         publication.tenantId,
@@ -248,8 +248,7 @@ export class AccountDirectoryRemovalCoordinator {
       let newerAdd = false;
       let foreignReservation = false;
       if (index.indexKind !== 'account_id') {
-        const reservation = await first<ReservationRow>(
-          lookup,
+        const reservation = await lookup.queryOne<ReservationRow>(
           `SELECT account_id, claim_state, created_at
              FROM lookup_identifier_claims
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
@@ -272,9 +271,8 @@ export class AccountDirectoryRemovalCoordinator {
       // The route row is disabled unless the account's own reservation of the identifier is newer
       // than the removal (a later add of the same account).
       await lookup.batch([
-        lookup
-          .prepare(
-            `UPDATE lookup_bucket_counters
+        {
+          sql: `UPDATE lookup_bucket_counters
                 SET estimated_active_identifier_count = CASE
                       WHEN estimated_active_identifier_count > 0
                       THEN estimated_active_identifier_count - 1
@@ -302,21 +300,20 @@ export class AccountDirectoryRemovalCoordinator {
                           AND reservation.account_id = lookup_identifiers.account_id
                           AND reservation.created_at > ?
                      )
-                )`
-          )
-          .bind(
+                )`,
+          params: [
             now,
             index.virtualBucket,
             ...indexParams(index),
             publication.tenantId,
             publication.accountId,
-            fence
-          ),
+            fence,
+          ],
+        },
         publication.scope === 'account'
-          ? retireAccountIndex(lookup, publication, index, preparedAt, now)
-          : lookup
-              .prepare(
-                `UPDATE lookup_identifiers
+          ? retireAccountIndexStatement(publication, index, preparedAt, now)
+          : {
+              sql: `UPDATE lookup_identifiers
                     SET lifecycle_state = 'disabled', runtime_route_status = 'disabled',
                         disabled_at = COALESCE(disabled_at, ?), updated_at = ?
                   WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
@@ -334,19 +331,18 @@ export class AccountDirectoryRemovalCoordinator {
                          AND reservation.claim_id = ''
                          AND reservation.account_id = lookup_identifiers.account_id
                          AND reservation.created_at > ?
-                    )`
-              )
-              .bind(
+                    )`,
+              params: [
                 now,
                 now,
                 ...indexParams(index),
                 publication.tenantId,
                 publication.accountId,
-                fence
-              ),
+                fence,
+              ],
+            },
       ]);
-      const active = await first<{ count: number | string }>(
-        lookup,
+      const active = await lookup.queryOne<{ count: number | string }>(
         `SELECT COUNT(*) AS count FROM lookup_identifiers
           WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
             AND hmac_key_generation = ? AND identifier_blind_digest = ?
@@ -359,8 +355,7 @@ export class AccountDirectoryRemovalCoordinator {
       if (publication.scope === 'account') {
         // T3: the routed shard holds the retired row (a T1 that lost its write would leave the
         // index revivable).
-        const retired = await first<{ retired_at: number | string | null }>(
-          lookup,
+        const retired = await lookup.queryOne<{ retired_at: number | string | null }>(
           `SELECT retired_at FROM lookup_identifiers
             WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
               AND hmac_key_generation = ? AND identifier_blind_digest = ?
@@ -373,21 +368,18 @@ export class AccountDirectoryRemovalCoordinator {
       }
 
       if (index.indexKind !== 'account_id' && !newerAdd && !foreignReservation) {
-        await lookup
-          .prepare(
-            `UPDATE lookup_identifier_claims
+        await lookup.execute(
+          `UPDATE lookup_identifier_claims
                 SET claim_state = 'released', lease_expires_at = NULL,
                     released_at = COALESCE(released_at, ?), updated_at = ?
               WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
                 AND index_kind = ? AND normalization_version = ? AND hmac_key_generation = ?
                 AND identifier_blind_digest = ? AND claim_id = ''
                 AND account_id = ? AND created_at <= ?
-                AND claim_state IN ('reserved', 'committed', 'releasing', 'repair_required')`
-          )
-          .bind(now, now, ...reservationKey, publication.accountId, fence)
-          .run();
-        const reservation = await first<ReservationRow>(
-          lookup,
+                AND claim_state IN ('reserved', 'committed', 'releasing', 'repair_required')`,
+          [now, now, ...reservationKey, publication.accountId, fence]
+        );
+        const reservation = await lookup.queryOne<ReservationRow>(
           `SELECT account_id, claim_state, created_at
              FROM lookup_identifier_claims
             WHERE claim_kind = 'reservation' AND virtual_bucket = ? AND tenant_id = ?
@@ -423,11 +415,16 @@ export class AccountDirectoryRemovalCoordinator {
                   last_error_code = NULL, updated_at = ?
             WHERE id = ? AND outbox_kind = 'account_routing'
               AND status IN ('pending', 'leased', 'retry')`;
-      const completion = tenant.prepare(completionSql);
       const completed = claim
-        ? await completion.bind(now, now, outboxId, claim.ownerId, claim.fencingToken).run()
-        : await completion.bind(now, now, outboxId).run();
-      if ((completed.meta.changes ?? 0) !== 1) {
+        ? await tenant.execute(completionSql, [
+            now,
+            now,
+            outboxId,
+            claim.ownerId,
+            claim.fencingToken,
+          ])
+        : await tenant.execute(completionSql, [now, now, outboxId]);
+      if (completed.rowsAffected !== 1) {
         throw new Error('directory_removal_outbox_completion_failed');
       }
     }

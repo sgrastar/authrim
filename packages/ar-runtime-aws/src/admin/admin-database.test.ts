@@ -23,6 +23,7 @@ vi.mock('pg', async (importOriginal) => {
 import { boundedClient } from '../startup/load-activated-tenant';
 import {
   AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
+  AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
   createAwsAdminDatabaseAdapter,
   createAwsAdminTypeParsers,
 } from './admin-database';
@@ -88,6 +89,26 @@ describe('connections', () => {
     await adapter.queryOne('SELECT 1');
     expect(queries).toEqual([AWS_ADMIN_TRANSACTION_TIMEOUT_SQL, 'SELECT 1']);
     await adapter.close();
+  });
+
+  it('bounds each statement too when asked (the m5_users writer connections), after the transaction bound', async () => {
+    expect(AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS).toBe(6875);
+    const adapter = createAwsAdminDatabaseAdapter('postgres://u:p@h/db?sslmode=verify-full', {
+      statementTimeoutMs: AWS_ADMIN_USERS_STATEMENT_TIMEOUT_MS,
+    });
+    await adapter.queryOne('SELECT 1');
+    expect(queries).toEqual([
+      AWS_ADMIN_TRANSACTION_TIMEOUT_SQL,
+      'SET statement_timeout = 6875',
+      'SELECT 1',
+    ]);
+    await adapter.close();
+    for (const statementTimeoutMs of [0, -1, 1.5, Number.NaN])
+      expect(() =>
+        createAwsAdminDatabaseAdapter('postgres://u:p@h/db?sslmode=verify-full', {
+          statementTimeoutMs,
+        })
+      ).toThrow('admin_database_statement_timeout_invalid');
   });
 
   it('only the admin factory gets its own type parsers; the existing path keeps strings', async () => {

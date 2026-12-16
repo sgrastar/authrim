@@ -27,6 +27,8 @@ import {
   verifyExecutionPlan,
 } from './setup-execution-plan.mjs';
 import {
+  ADMIN_TASK_ROLES_RECORD,
+  ADMIN_TASK_ROLES_STACK,
   AURORA_ROLES_RECORD,
   AURORA_ROLES_STACK,
   planDatabaseEngine,
@@ -197,6 +199,28 @@ export function maintenanceReceipt(value, action, expected) {
   return JSON.parse(canonicalSetupJson(receipt));
 }
 
+/** The database job's refusal of `users` in an environment whose runtime secret predates it. */
+export const DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT =
+  'aws_db_bootstrap_users_requires_new_environment';
+// The job names the stage it stopped in (`read_runtime_secret` for this refusal); any stage name
+// is accepted, the code must be exactly this one.
+const USERS_REFUSED_MESSAGE = new RegExp(
+  `^aws_database_maintenance_failed:[a-z_-]{1,40}:${DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT}$`,
+  'u'
+);
+
+/** Whether a failed initialize answered exactly that refusal (an unreadable answer is not). */
+async function usersRefused(response) {
+  try {
+    const value = await readSetupJson(response, { privateFile: true });
+    return (
+      typeof value?.errorMessage === 'string' && USERS_REFUSED_MESSAGE.test(value.errorMessage)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export async function executeSetupMaintenance({
   aws,
   state,
@@ -251,8 +275,13 @@ export async function executeSetupMaintenance({
       { FunctionName: functionArn, InvocationType: 'RequestResponse', LogType: 'None' },
       { payload, response }
     );
-    if (metadata.StatusCode !== 200 || metadata.FunctionError)
+    if (metadata.StatusCode !== 200 || metadata.FunctionError) {
+      // The one refusal setup names a remedy for (an environment older than the users write set);
+      // any other failure text is never read.
+      if (metadata.FunctionError && (await usersRefused(response)))
+        throw new AwsSetupError(DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT);
       fail('maintenance_invocation_failed');
+    }
     const result = maintenanceReceipt(
       await readSetupJson(response, { privateFile: true }),
       action,
@@ -369,11 +398,17 @@ export async function executeAwsSetup(
     // Signing-key store: the bootstrap stage also creates the KMS key (its own stack, recorded as
     // SIGNING_KEY_RECORD), whose ARN the access stage and the database stack then bind.
     const signingKeys = normalizeSetupSigningKeyStore(config) !== undefined;
+    // Configured for every new environment since the admin task exists (an older one has none).
+    const taskRoles = config.stacks[ADMIN_TASK_ROLES_STACK] !== undefined;
+    // A new environment: the bootstrap stage also creates the admin task's schedule role (its own
+    // stack, recorded as ADMIN_TASK_ROLES_RECORD), whose ARN the workload stage passes when the
+    // Admin API writes users.
     const stageComplete = (stage) =>
       state.stages[stage]?.status === 'complete' &&
       (stage !== 'bootstrap' ||
         ((!aurora || state.stages[AURORA_ROLES_RECORD]?.status === 'complete') &&
-          (!signingKeys || state.stages[SIGNING_KEY_RECORD]?.status === 'complete')));
+          (!signingKeys || state.stages[SIGNING_KEY_RECORD]?.status === 'complete') &&
+          (!taskRoles || state.stages[ADMIN_TASK_ROLES_RECORD]?.status === 'complete')));
     const consoleOrigin = () => normalizeSetupAdminApi(config).origin;
     const publicHost = () => (fresh ? new URL(consoleOrigin()).hostname : config.issuer.host);
     const directory = `${resolve(statePath)}.assets`;
@@ -407,6 +442,14 @@ export async function executeAwsSetup(
         ? { DynamoDbGatewayPrefixListId: foundation('DynamoDbGatewayPrefixListId') }
         : {};
     const boot = (key) => output('bootstrap', key);
+    // A state without the schedule role predates the admin task: it cannot take `users`, refused
+    // at the database stage (before the phase's first stack update) and again at the workload.
+    const adminTaskParams = () => {
+      if (!fresh || normalizeSetupAdminApi(config)?.profile !== 'm5_users') return {};
+      const roleArn = state.stages[ADMIN_TASK_ROLES_RECORD]?.outputs?.AdminTaskScheduleRoleArn;
+      if (typeof roleArn !== 'string' || roleArn === '') fail('users_requires_new_environment');
+      return { AdminTaskEnabled: 'true', AdminTaskScheduleRoleArn: roleArn };
+    };
     const signingKeyArn = () => output(SIGNING_KEY_RECORD, SIGNING_KEY_ARN_OUTPUT);
     const access = (key) => output('access-bind', key);
     const origin = () =>
@@ -503,6 +546,18 @@ export async function executeAwsSetup(
           );
           if (auroraRoles.status !== 'complete') return auroraRoles;
         }
+        if (taskRoles) {
+          const taskStack = await stack(
+            ADMIN_TASK_ROLES_RECORD,
+            ADMIN_TASK_ROLES_STACK,
+            {
+              WorkloadStackName: config.stacks.workload.name,
+              WorkloadCfnServiceRoleName: boot('WorkloadCfnServiceRoleArn').split('/').at(-1),
+            },
+            'bootstrap'
+          );
+          if (taskStack.status !== 'complete') return taskStack;
+        }
         if (signingKeys) {
           // Depends on nothing but its name; the bootstrap identity creates it.
           const key = await stack(SIGNING_KEY_RECORD, SIGNING_KEY_STACK, {}, 'bootstrap');
@@ -587,6 +642,9 @@ export async function executeAwsSetup(
           }),
         };
       if (stage === 'database') {
+        // `users` without the schedule role is refused before the first stack update of the
+        // phase that grants it (the database stack's profile), not only at the workload.
+        adminTaskParams();
         const pin = state.stages.upload.receipt.fixture;
         // The restored kind passes the fixture pin, as before; the fresh kind names itself and
         // leaves the three Fixture parameters at their empty defaults (the template's rules).
@@ -771,6 +829,9 @@ export async function executeAwsSetup(
             // A new environment's workload serves the console host only (see the template's
             // DeploymentKind); a restored tenant's parameters are unchanged.
             ...(fresh ? { DeploymentKind: 'fresh_environment' } : {}),
+            // Admin API user writes: the scheduled admin task, invoked with the schedule role the
+            // bootstrap stage created. Other profiles keep the template defaults (no task).
+            ...adminTaskParams(),
             IssuerHost: publicHost(),
             CertificateArn: fresh
               ? config.freshEnvironment.certificateArn

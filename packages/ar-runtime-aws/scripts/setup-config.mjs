@@ -5,7 +5,11 @@ import {
   NEW_ENVIRONMENT_MODE,
   normalizeExecutionConfig,
 } from './setup-execution-plan.mjs';
-import { AURORA_ROLES_STACK, databaseEngineInputParameters } from './setup-database-engine.mjs';
+import {
+  ADMIN_TASK_ROLES_STACK,
+  AURORA_ROLES_STACK,
+  databaseEngineInputParameters,
+} from './setup-database-engine.mjs';
 import { SIGNING_KEY_STACK } from './setup-signing-key-store.mjs';
 
 const fail = () => {
@@ -145,6 +149,10 @@ export function createSetupConfiguration(input, outputPath) {
       // Aurora only: the foundation service role's Aurora rights, before the foundation stage.
       ...(engineParameters.DatabaseEngine === 'aurora-postgresql'
         ? { [AURORA_ROLES_STACK]: { name: `${bootstrap}-aurora`, disposition: 'create' } }
+        : {}),
+      // A new environment: the admin task's schedule role, created by the bootstrap administrator.
+      ...(fresh
+        ? { [ADMIN_TASK_ROLES_STACK]: { name: `${bootstrap}-task`, disposition: 'create' } }
         : {}),
       // Signing-key store only: the KMS key, created by the bootstrap administrator.
       ...(fresh && input.signingKeyStore !== undefined

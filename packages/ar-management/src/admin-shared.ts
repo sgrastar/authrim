@@ -334,6 +334,15 @@ export async function writeAdminAuditRowOrThrow(env: Env, row: AdminAuditRow): P
     requireAdminDatabaseAdapter(env, 'admin-shared'),
     env
   );
+  // A deployment whose admin audit log store lives in the Admin database (AWS,
+  // `ADMIN_SETTINGS_AUDIT_CO_COMMIT=enabled`) commits the record with its receipt in one batch,
+  // with no Control call; it has no Control admission permit to take for a log store write.
+  // Read as admin-audited-mutation.ts adminAuditCoCommitEnabled reads it (not imported: that
+  // module imports this one).
+  const coCommit = env.ADMIN_SETTINGS_AUDIT_CO_COMMIT;
+  if (coCommit !== undefined && coCommit !== 'enabled')
+    throw new Error('settings_audit_co_commit_invalid');
+  if (coCommit === 'enabled') return auditRepo.commitAuditLogWithReceipt(row);
   await auditRepo.createAuditLog(row);
   return row.id;
 }

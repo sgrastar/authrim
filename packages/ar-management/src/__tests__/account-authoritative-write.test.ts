@@ -6,14 +6,13 @@ const state = vi.hoisted(() => ({
   reflectedPayload: null as string | null,
   createFromRuntimeUser: vi.fn(),
   syncFromRuntimeUser: vi.fn(),
+  findAccount: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', () => ({
   accountDirectoryOutboxId: (operationId: string) => `account-directory:${operationId}`,
   CanonicalIdentityRepository: class {
-    async findAccountByLegacyUserId() {
-      return state.existing;
-    }
+    findAccountByLegacyUserId = state.findAccount;
     recordInitialAssurance = state.recordInitialAssurance;
   },
   InitialAssuranceRecordError: class extends Error {
@@ -94,6 +93,7 @@ describe('writeCanonicalAccountAuthoritative', () => {
       .mockReset()
       .mockResolvedValue({ created: true, graph: { subject: { id: 'subject:user-a' } } });
     state.syncFromRuntimeUser.mockReset().mockResolvedValue({ created: false });
+    state.findAccount.mockReset().mockImplementation(async () => state.existing);
   });
 
   it('creates the canonical account and prepared directory outbox atomically on the first write', async () => {
@@ -153,6 +153,67 @@ describe('writeCanonicalAccountAuthoritative', () => {
 
     expect(state.createFromRuntimeUser).not.toHaveBeenCalled();
     expect(state.syncFromRuntimeUser).not.toHaveBeenCalled();
+  });
+
+  describe('two runs of one operation at once', () => {
+    it('adopts the account the other run wrote when its own graph batch fails', async () => {
+      const unique = new Error('UNIQUE constraint failed: identity_accounts.id');
+      state.createFromRuntimeUser.mockImplementationOnce(async () => {
+        // The other run committed its graph first; this batch rolled back whole.
+        state.existing = { id: publication.accountId, primary_subject_id: 'subject:user-a' };
+        state.reflectedPayload = JSON.stringify(publication);
+        throw unique;
+      });
+
+      await expect(
+        writeCanonicalAccountAuthoritative({
+          publication,
+          tenantCoreUsers: adapter(),
+          tenantPii: adapter(),
+          runtimeUser,
+        })
+      ).resolves.toEqual({ userId: 'user-a' });
+
+      expect(state.findAccount).toHaveBeenCalledTimes(2);
+      expect(state.syncFromRuntimeUser).toHaveBeenCalledWith({
+        ...runtimeUser,
+        userId: 'user-a',
+        tenantId: 'tenant-a',
+      });
+    });
+
+    it('rethrows the failure when no account was written by anyone', async () => {
+      const failure = new Error('core_batch_failed');
+      state.createFromRuntimeUser.mockRejectedValueOnce(failure);
+
+      await expect(
+        writeCanonicalAccountAuthoritative({
+          publication,
+          tenantCoreUsers: adapter(),
+          tenantPii: adapter(),
+          runtimeUser,
+        })
+      ).rejects.toBe(failure);
+      expect(state.syncFromRuntimeUser).not.toHaveBeenCalled();
+    });
+
+    it("still refuses an account found afterwards whose routing row is another operation's", async () => {
+      state.createFromRuntimeUser.mockImplementationOnce(async () => {
+        state.existing = { id: publication.accountId };
+        state.reflectedPayload = JSON.stringify({ ...publication, operationId: 'operation-b' });
+        throw new Error('UNIQUE constraint failed');
+      });
+
+      await expect(
+        writeCanonicalAccountAuthoritative({
+          publication,
+          tenantCoreUsers: adapter(),
+          tenantPii: adapter(),
+          runtimeUser,
+        })
+      ).rejects.toThrow('account_creation_authoritative_state_conflict');
+      expect(state.syncFromRuntimeUser).not.toHaveBeenCalled();
+    });
   });
 
   describe('initial assurance', () => {

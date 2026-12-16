@@ -23,6 +23,11 @@ import type { EventRuntimePorts } from './event-runtime-ports';
 import type { VcRuntimePorts } from './vc-runtime-ports';
 import type { KeyRuntimePorts } from './key-runtime-ports';
 import type {
+  AccountEventTargetResolver,
+  AccountStoreResolver,
+  LookupHmacKeyProvider,
+} from './account-stores';
+import type {
   AdminCredentialEligibilityServiceBinding,
   VCIssuerServiceBinding,
 } from './vc-service';
@@ -488,6 +493,12 @@ export interface Env extends LogIcebergSettingsEnv {
   VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */
   KEY_RUNTIME_PORTS?: KeyRuntimePorts;
+  /** Optional account store resolution for non-Worker runtimes (absent on Cloudflare). */
+  ACCOUNT_STORES?: AccountStoreResolver;
+  /** Optional Lookup HMAC key provider for non-Worker runtimes (absent on Cloudflare). */
+  LOOKUP_HMAC_KEYS?: LookupHmacKeyProvider;
+  /** Optional account lifecycle event targets without a plugin runner (absent on Cloudflare). */
+  ACCOUNT_EVENT_TARGETS?: AccountEventTargetResolver;
   /** Setup-generated binding identity metadata; not a user-configurable backup option. */
   AUTHRIM_FIXED_DATABASE_IDS?: string;
   // D1 Databases

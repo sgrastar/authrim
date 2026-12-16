@@ -11,9 +11,9 @@ import {
   type AccountDirectoryPublishResult,
   type AccountDirectoryServiceBinding,
   type DatabaseAdapter,
+  type DatabaseSource,
   type Env,
 } from '@authrim/ar-lib-core';
-import type { D1Database } from '@cloudflare/workers-types';
 import {
   AccountCreationOperationRepository,
   type AccountCreationOperation,
@@ -29,8 +29,17 @@ import {
   type PreviousAccountStateReader,
 } from './account-creation-generation';
 import { InitialAccountIdentifierReservationService } from './account-directory-reservation';
-import { ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE } from './account-directory-errors';
-import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
+import {
+  ACCOUNT_CREATION_REREGISTRATION_BLOCKED,
+  ACCOUNT_DIRECTORY_PUBLISH_DEADLINE,
+  ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE,
+  ACCOUNT_REGISTRATION_CHECK_UNAVAILABLE,
+} from './account-directory-errors';
+import {
+  accountStoreByBindingRef,
+  accountStoreResolverFromEnv,
+  lookupWriteRouteFromEnv,
+} from './account-store-resolver';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 
 const log = createLogger().module('ACCOUNT-DIRECTORY-PRODUCER');
@@ -55,8 +64,8 @@ export interface InitialAccountDirectoryPublicationInput {
 }
 
 export interface InitialAccountDirectoryWriteTargets {
-  tenantCoreUsers: D1Database;
-  tenantPii: D1Database;
+  tenantCoreUsers: DatabaseSource;
+  tenantPii: DatabaseSource;
   residencyPartition: string;
 }
 
@@ -71,7 +80,7 @@ export interface InitialAccountDirectoryWriteDependencies {
   writeAuthoritative(context: InitialAccountDirectoryWriteContext): Promise<void>;
   reserveIdentifiers?: (publication: AccountDirectoryPublication) => Promise<void>;
   releaseIdentifiers?: (publication: AccountDirectoryPublication) => Promise<void>;
-  lookupForBucket?: (virtualBucket: number) => Promise<D1Database>;
+  lookupForBucket?: (virtualBucket: number) => Promise<DatabaseSource>;
   now?: () => number;
 }
 
@@ -105,7 +114,20 @@ export interface DurableInitialAccountDirectoryWriteDependencies extends Initial
   operationRepository: AccountCreationOperationRepository;
   /** How a generation's account is read (the tenant's current core shards when absent). */
   readPreviousAccount?: PreviousAccountStateReader;
+  /**
+   * Asked again on every run that reserved its identifiers, right after the reservation and before
+   * anything is written: whether the address may be registered now. A deleted account's address is
+   * released only after its tombstone is committed, so a reservation that took it from a deletion
+   * sees the tombstone here (the early check of the request ran before it).
+   */
+  recheckRegistrationAfterReservation?: () => Promise<'allowed' | 'blocked' | 'unavailable'>;
 }
+
+/** The blocked outcomes a re-send answers with the reservation conflict (409). */
+const CONFLICT_OUTCOMES: ReadonlySet<string> = new Set([
+  'directory_identifier_reservation_conflict',
+  ACCOUNT_CREATION_REREGISTRATION_BLOCKED,
+]);
 
 export interface DurableInitialAccountDirectoryWriteResult extends InitialAccountDirectoryWriteResult {
   operation: AccountCreationOperation;
@@ -216,22 +238,6 @@ async function allocateAccountRouteWithElasticCapacity(
   }
 }
 
-function d1Binding(env: Env, bindingRef: string): D1Database {
-  const value = (env as unknown as Record<string, unknown>)[bindingRef];
-  if (!value || typeof value !== 'object') {
-    throw new Error(ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE);
-  }
-  const binding = value as Partial<D1Database>;
-  if (
-    typeof binding.prepare !== 'function' ||
-    typeof binding.batch !== 'function' ||
-    typeof binding.withSession !== 'function'
-  ) {
-    throw new Error(ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE);
-  }
-  return value as D1Database;
-}
-
 export async function resolveInitialAccountDirectoryWriteTargets(
   env: Env,
   value: AccountDirectoryPublication
@@ -255,9 +261,18 @@ export async function resolveInitialAccountDirectoryWriteTargets(
   ) {
     throw new Error('account_directory_write_route_invalid');
   }
+  const stores = accountStoreResolverFromEnv(env);
   return {
-    tenantCoreUsers: d1Binding(env, coreTargets[0].bindingRef),
-    tenantPii: d1Binding(env, piiTargets[0].bindingRef),
+    tenantCoreUsers: accountStoreByBindingRef(
+      stores,
+      coreTargets[0].bindingRef,
+      ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE
+    ),
+    tenantPii: accountStoreByBindingRef(
+      stores,
+      piiTargets[0].bindingRef,
+      ACCOUNT_DIRECTORY_WRITE_BINDING_UNAVAILABLE
+    ),
     residencyPartition: coreTargets[0].residencyPartition,
   };
 }
@@ -311,8 +326,8 @@ export async function buildInitialAccountDirectoryPublication(
 
 async function lookupResolverFromEnvironment(
   env: Env
-): Promise<(virtualBucket: number) => Promise<D1Database>> {
-  return createLookupBucketWriteResolver(env);
+): Promise<(virtualBucket: number) => Promise<DatabaseSource>> {
+  return lookupWriteRouteFromEnv(env);
 }
 
 async function reserveInitialIdentifiers(
@@ -450,6 +465,28 @@ async function rollbackInitialReservations(
 ): Promise<void> {
   await releaseInitialIdentifiers(env, publication, dependencies, now);
   await releaseInitialAccountRouteAllocation(env, publication);
+}
+
+/**
+ * The rollback of a creation refused with a conflict. Its outcome is already recorded, so a failed
+ * rollback does not change the answer: it is logged, and a re-send of the operation repeats it
+ * (each release is idempotent; a claim never released lapses with its lease).
+ */
+async function rollbackAfterConflict(
+  env: Env,
+  publication: AccountDirectoryPublication,
+  dependencies: InitialAccountDirectoryWriteDependencies,
+  now: number
+): Promise<void> {
+  try {
+    await rollbackInitialReservations(env, publication, dependencies, now);
+  } catch (error) {
+    log.warn(
+      'Account creation conflict rollback failed; a re-send repeats it',
+      { stage: 'conflict_rollback' },
+      error instanceof Error ? error : new Error('unknown_rollback_failure')
+    );
+  }
 }
 
 export async function executeInitialAccountDirectoryWrite(
@@ -598,10 +635,10 @@ export async function executeDurableInitialAccountDirectoryWrite(
   if (operation.status === 'blocked' || operation.status === 'canceled') {
     if (
       operation.status === 'blocked' &&
-      operation.lastErrorCode === 'directory_identifier_reservation_conflict' &&
+      CONFLICT_OUTCOMES.has(operation.lastErrorCode ?? '') &&
       operation.publication
     ) {
-      await rollbackInitialReservations(env, operation.publication, dependencies, now);
+      await rollbackAfterConflict(env, operation.publication, dependencies, now);
       throw new Error('directory_identifier_reservation_conflict');
     }
     throw new Error(`account_creation_operation_${operation.status}`);
@@ -686,9 +723,27 @@ export async function executeDurableInitialAccountDirectoryWrite(
           now,
           errorCode: 'directory_identifier_reservation_conflict',
         });
-        await rollbackInitialReservations(env, publication, dependencies, now);
+        await rollbackAfterConflict(env, publication, dependencies, now);
       }
       throw error;
+    }
+    // This run holds every claim now (the reservation read them back). The address is checked
+    // again before anything is written: a deletion may have released it since the early check.
+    if (dependencies.recheckRegistrationAfterReservation) {
+      const registration = await dependencies.recheckRegistrationAfterReservation();
+      if (registration === 'unavailable') throw new Error(ACCOUNT_REGISTRATION_CHECK_UNAVAILABLE);
+      if (registration === 'blocked') {
+        // The decision first, so it is final whatever happens to the rollback.
+        await dependencies.operationRepository.recordDirectoryOutcome({
+          publication,
+          outcome: 'blocked',
+          now,
+          errorCode: ACCOUNT_CREATION_REREGISTRATION_BLOCKED,
+        });
+        await rollbackAfterConflict(env, publication, dependencies, now);
+        throw new Error('directory_identifier_reservation_conflict');
+      }
+      if (registration !== 'allowed') throw new Error(ACCOUNT_REGISTRATION_CHECK_UNAVAILABLE);
     }
   }
   if (operation.status === 'preparing') {
@@ -749,9 +804,11 @@ export async function attemptImmediateAccountDirectoryPublication(
           return result;
         }
         break;
-      } catch {
+      } catch (error) {
         // A publication is fenced by its operation ID and safe to retry once. The prepared outbox
-        // remains the durable retry boundary if both immediate attempts lose their response.
+        // remains the durable retry boundary if both immediate attempts lose their response. A
+        // binding out of request time (an in-process one, not Cloudflare's) is not tried again.
+        if (error instanceof Error && error.message === ACCOUNT_DIRECTORY_PUBLISH_DEADLINE) break;
       }
     }
   }
