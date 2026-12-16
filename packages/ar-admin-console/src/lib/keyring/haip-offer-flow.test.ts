@@ -11,8 +11,6 @@ const URI = 'haip-vci://?credential_offer=%7B%7D';
 
 function setup(createHaipOffer?: WalletCredentialsClient['createHaipOffer']) {
 	const client: WalletCredentialsClient = {
-		createOffer: vi.fn(),
-		getOfferStatus: vi.fn(),
 		...(createHaipOffer ? { createHaipOffer } : {})
 	};
 	return { client, flow: new HaipOfferFlow({ client }) };

@@ -13,7 +13,7 @@ import {
 
 import { DurableObject } from 'cloudflare:workers';
 import type { SqlStorageValue } from '@cloudflare/workers-types';
-import { createLogger } from '@authrim/ar-lib-core';
+import { createLogger, HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS } from '@authrim/ar-lib-core';
 import type { Env } from '../../types';
 
 const log = createLogger().module('VCI-COORDINATOR');
@@ -25,22 +25,6 @@ const ISSUANCE_LEASE_MS = 60_000;
 export type CredentialOfferStatus = 'pending' | 'processing' | 'consumed' | 'locked' | 'expired';
 export type CredentialOfferSubjectKind = 'end_user' | 'admin';
 export type CredentialOfferIssuanceStatus = 'issuing' | 'issued' | 'failed';
-export type AdminOfferProgressState =
-  | 'pending'
-  | 'fetched'
-  | 'token_issued'
-  | 'issued'
-  | 'failed'
-  | 'expired'
-  | 'locked';
-
-export interface AdminOfferProgress {
-  offerId: string;
-  state: AdminOfferProgressState;
-  expiresAt: number;
-  holderKeyThumbprint?: string;
-}
-
 export interface CredentialOfferRecord {
   id: string;
   tenantId: string;
@@ -100,6 +84,7 @@ export type ReserveCredentialOfferResult =
         | 'not_found'
         | 'invalid_code'
         | 'invalid_tx_code'
+        | 'haip_only'
         | 'tx_code_required'
         | 'tx_code_not_expected'
         | 'unavailable';
@@ -151,18 +136,6 @@ interface OfferRow {
   expires_at: number;
   subject_kind: CredentialOfferSubjectKind;
   fetched_at: number | null;
-}
-
-interface IssuanceRow {
-  [key: string]: SqlStorageValue;
-  offer_id: string;
-  tenant_id: string;
-  status: CredentialOfferIssuanceStatus;
-  access_token_jti: string;
-  holder_jkt: string | null;
-  lease_expires_at: number;
-  created_at: number;
-  updated_at: number;
 }
 
 interface NonceRow {
@@ -309,6 +282,12 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
     const tenantId = required(input.tenantId, 'tenant_id');
     const row = this.getOfferRow(id, tenantId);
     if (!row) return { reserved: false, reason: 'not_found' };
+    // An offer for a HAIP-only configuration (identity, administrator) is never exchanged. It is
+    // refused before anything else, so the row is never written (no lease reset, expiry, attempt
+    // or reservation); the cleanup alarm expires it.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(row.credential_configuration_id)) {
+      return { reserved: false, reason: 'haip_only' };
+    }
 
     if (row.status === 'processing' && row.lease_expires_at && row.lease_expires_at <= input.now) {
       this.ctx.storage.sql.exec(
@@ -428,23 +407,6 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
     return updated === 1;
   }
 
-  /** Records the first successful offer fetch only; later fetches keep the original time. */
-  markOfferFetchedRpc(input: { id: string; tenantId: string; now: number }): boolean {
-    return (
-      this.ctx.storage.sql
-        .exec<{ id: string }>(
-          `UPDATE credential_offers SET fetched_at = ?
-           WHERE id = ? AND tenant_id = ? AND fetched_at IS NULL AND status = 'pending'
-           AND expires_at > ? RETURNING id`,
-          input.now,
-          required(input.id, 'offer_id'),
-          required(input.tenantId, 'tenant_id'),
-          input.now
-        )
-        .toArray().length === 1
-    );
-  }
-
   /**
    * Starts the single issuance of a consumed offer. The insert succeeds only while the offer is
    * `consumed` and unexpired and no issuance row exists, so exactly one caller can ever win; every
@@ -527,48 +489,6 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
         )
         .toArray().length === 1
     );
-  }
-
-  /**
-   * Progress of an admin offer for its owner. Null unless the offer is an admin offer of exactly
-   * this tenant and admin; nothing else about the offer is revealed.
-   */
-  getAdminOfferProgressRpc(input: {
-    id: string;
-    tenantId: string;
-    userId: string;
-    now: number;
-  }): AdminOfferProgress | null {
-    const id = required(input.id, 'offer_id');
-    const tenantId = required(input.tenantId, 'tenant_id');
-    const row = this.getOfferRow(id, tenantId);
-    if (!row || row.subject_kind !== 'admin' || row.user_id !== input.userId) return null;
-
-    this.expireStaleIssuances(input.now);
-    const issuance = this.ctx.storage.sql
-      .exec<IssuanceRow>(
-        `SELECT * FROM credential_offer_issuances WHERE offer_id = ? AND tenant_id = ?`,
-        id,
-        tenantId
-      )
-      .toArray()[0];
-    const progress = (state: AdminOfferProgressState): AdminOfferProgress => ({
-      offerId: id,
-      state,
-      expiresAt: row.expires_at,
-    });
-
-    if (issuance) {
-      if (issuance.status === 'issued' && issuance.holder_jkt) {
-        return { ...progress('issued'), holderKeyThumbprint: issuance.holder_jkt };
-      }
-      return progress(issuance.status === 'failed' ? 'failed' : 'token_issued');
-    }
-    if (row.status === 'locked') return progress('locked');
-    if (row.status === 'expired' || row.expires_at <= input.now) return progress('expired');
-    if (row.status === 'consumed') return progress('token_issued');
-    // `processing` is a token exchange in flight: the wallet has necessarily fetched the offer.
-    return progress(row.fetched_at !== null || row.status === 'processing' ? 'fetched' : 'pending');
   }
 
   private expireStaleIssuances(now: number): void {
@@ -795,8 +715,6 @@ export class CredentialOfferStoreV2 extends DurableObject<Env> {
           return Response.json({ completed: this.completeOfferRpc(body as never) });
         case '/release':
           return Response.json({ released: this.releaseOfferRpc(body as never) });
-        case '/offer/fetched':
-          return Response.json({ marked: this.markOfferFetchedRpc(body as never) });
         case '/issuance/claim':
           return Response.json({ claimed: this.claimIssuanceRpc(body as never) });
         case '/issuance/complete':

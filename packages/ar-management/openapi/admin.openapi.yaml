@@ -35025,133 +35025,6 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
-  /api/admin/me/wallet-credentials/offers:
-    post:
-      tags:
-        - Admin Wallet Credentials
-      operationId: postApiAdminMeWalletCredentialsOffers
-      summary: Create an admin credential offer.
-      description: >-
-        Create a one-time OpenID4VCI offer of the signed-in Admin's own admin credential. Requires a
-        fresh human session (MFA verified, authenticated within 5 minutes); otherwise 403
-        wallet_credential_fresh_auth_required. The session must be the Admin's own home-tenant
-        session, not a tenant-switched one. The Admin must be eligible (active, unlocked, with a
-        role assignment effective in the home tenant). The selected tenant and X-Tenant-Id do not
-        change the issuance or idempotency storage tenant. If the Admin is not eligible, the API
-        returns 403 wallet_credential_not_eligible.
-        The response is never cached; a replay of the same Idempotency-Key returns it without the
-        offer URI and transaction code.
-      x-authrim-route-coverage: inferred-from-source
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          schema:
-            type: string
-      responses:
-        '201':
-          description: Offer created.
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                enum:
-                  - no-store
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                  - offerId
-                  - credentialOffer
-                  - transactionCode
-                  - expiresAt
-                properties:
-                  offerId:
-                    type: string
-                  credentialOffer:
-                    type: string
-                    description: >-
-                      openid-credential-offer:// URI carrying credential_offer_uri. When the Admin
-                      has active Keyring second factors, it also carries authrim_renew_holder_jkt
-                      (comma-separated RFC 7638 thumbprints): Keyring then renews with a key it
-                      already holds for this issuer, so the second factor carries over to the new
-                      credential. Other wallets ignore the parameter.
-                  transactionCode:
-                    type: string
-                    description: One-time code the wallet asks for; shown only after the wallet fetched the offer.
-                  expiresAt:
-                    type: integer
-                    description: Expiry in epoch milliseconds.
-        '403':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-        - adminBearer: []
-        - adminSessionCookie: []
-  '/api/admin/me/wallet-credentials/offers/{offerId}':
-    get:
-      tags:
-        - Admin Wallet Credentials
-      operationId: getApiAdminMeWalletCredentialsOffersByOfferId
-      summary: Get admin credential offer progress.
-      description: >-
-        Progress of an offer created by the signed-in Admin, for the console's polling. 404 for an
-        unknown offer or one owned by another Admin. The response is never cached.
-      x-authrim-route-coverage: inferred-from-source
-      parameters:
-        - name: offerId
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Offer progress.
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                enum:
-                  - no-store
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                  - offerId
-                  - state
-                  - expiresAt
-                properties:
-                  offerId:
-                    type: string
-                  state:
-                    type: string
-                    enum:
-                      - pending
-                      - fetched
-                      - token_issued
-                      - issued
-                      - failed
-                      - expired
-                      - locked
-                  expiresAt:
-                    type: integer
-                  holderKeyThumbprint:
-                    type: string
-                    description: RFC 7638 thumbprint of the issued credential's cnf.jwk, once issued.
-        '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-        - adminBearer: []
-        - adminSessionCookie: []
   /api/admin/me/reauth/passkey/options:
     post:
       tags:
@@ -39830,6 +39703,12 @@ paths:
       tags: [Verifiable Credentials]
       operationId: createCredentialOfferFromProfile
       summary: Create a one-time credential offer from canonical user data
+      description: >-
+        Pre-authorized offers only. Refused with 409 for a HAIP-only configuration
+        (`AuthrimIdentityCredential`, `AuthrimAdminCredential`) and while the tenant has
+        pre-authorized issuance off (the default); both are checked before the idempotency key,
+        so a stored answer is not replayed once the offer is no longer allowed. 503 when the
+        setting cannot be read.
       requestBody:
         required: true
         content:
@@ -39845,7 +39724,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialOfferResult' }
-        '409': { description: Published profile or pinned mapping could not be applied. }
+        '404':
+          description: Published credential profile was not found.
+        '409':
+          description: >-
+            Published profile or pinned mapping could not be applied, HAIP-only configuration, or
+            pre-authorized issuance off.
+        '503':
+          description: Credential profile or issuance settings are temporarily unavailable.
   /api/admin/service-groups:
     get:
       tags: [Service Groups]

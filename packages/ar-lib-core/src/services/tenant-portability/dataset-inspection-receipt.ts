@@ -90,6 +90,8 @@ export async function finalizeSqliteDatasetInspection(
     rows: number;
     sourceCursor: string | null;
     version: number;
+    /** Schema generation of the rows, kept by input validation (see validate-sqlite-input-step). */
+    era?: 'legacy' | 'current';
   };
   try {
     cursor = JSON.parse(operation.cursor_json ?? 'null') as typeof cursor;
@@ -98,8 +100,11 @@ export async function finalizeSqliteDatasetInspection(
   }
   if (
     !cursor ||
-    Object.keys(cursor).sort().join(',') !==
-      'bundleId,datasetId,rows,sessionId,sourceCursor,version' ||
+    ![
+      'bundleId,datasetId,rows,sessionId,sourceCursor,version',
+      'bundleId,datasetId,era,rows,sessionId,sourceCursor,version',
+    ].includes(Object.keys(cursor).sort().join(',')) ||
+    (cursor.era !== undefined && cursor.era !== 'legacy' && cursor.era !== 'current') ||
     cursor.version !== 1 ||
     cursor.bundleId !== input.manifest.bundleId ||
     cursor.datasetId !== input.policy.dataset.id ||
@@ -152,8 +157,8 @@ export async function finalizeSqliteDatasetInspection(
   await input.database.queryOne(
     `INSERT INTO tenant_backup_operation_datasets
       (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,dataset_id,
-       digest_sha256,secondary_digest_sha256,ordinal,created_at)
-    SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?
+       digest_sha256,secondary_digest_sha256,ordinal,state,created_at)
+    SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?,?
     WHERE EXISTS (
       SELECT 1 FROM tenant_backup_operations o
       WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
@@ -177,6 +182,7 @@ export async function finalizeSqliteDatasetInspection(
       manifestSha256,
       policySha256,
       cursor.rows,
+      cursor.era ?? null,
       timestamp,
       lease.operationId,
       lease.tenantId,
@@ -207,9 +213,10 @@ export async function finalizeSqliteDatasetInspection(
     manifest_sha256: string;
     policy_sha256: string;
     record_count: number;
+    state: string | null;
   }>(
     `SELECT digest_sha256 AS manifest_sha256,secondary_digest_sha256 AS policy_sha256,
-            ordinal AS record_count
+            ordinal AS record_count,state
      FROM tenant_backup_operation_datasets
      WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=?
        AND bundle_id=? AND dataset_id=?`,
@@ -219,7 +226,9 @@ export async function finalizeSqliteDatasetInspection(
     !saved ||
     saved.manifest_sha256 !== manifestSha256 ||
     saved.policy_sha256 !== policySha256 ||
-    Number(saved.record_count) !== cursor.rows
+    Number(saved.record_count) !== cursor.rows ||
+    // A receipt that already existed (DO NOTHING) must carry the era just determined.
+    (saved.state ?? null) !== (cursor.era ?? null)
   )
     fail();
   await input.assertPinnedInput();
@@ -233,7 +242,11 @@ export async function finalizeSqliteDatasetBatchInspections(
   input: {
     database: Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute' | 'batch'>;
     manifest: TenantBundleManifest;
-    datasets: readonly { policy: SqliteDatasetInspectionPolicy; recordCount: number }[];
+    datasets: readonly {
+      policy: SqliteDatasetInspectionPolicy;
+      recordCount: number;
+      era: 'legacy' | 'current' | null;
+    }[];
     sessionId: string;
     now: () => number;
     assertPinnedInput: () => Promise<void>;
@@ -255,7 +268,7 @@ export async function finalizeSqliteDatasetBatchInspections(
     fail();
   const manifestSha256 = await hash(encodeTenantBundleManifest(input.manifest, input.manifest));
   const entries = await Promise.all(
-    input.datasets.map(async ({ policy, recordCount }) => {
+    input.datasets.map(async ({ policy, recordCount, era }) => {
       const dataset = input.manifest.datasets.find((item) => item.id === policy.dataset.id);
       if (
         !dataset ||
@@ -270,6 +283,7 @@ export async function finalizeSqliteDatasetBatchInspections(
       return {
         datasetId: dataset.id,
         recordCount,
+        era,
         policySha256: await hash(
           new TextEncoder().encode(JSON.stringify(sqliteDatasetInspectionPolicyDescriptor(policy)))
         ),
@@ -302,11 +316,11 @@ export async function finalizeSqliteDatasetBatchInspections(
     timestamp,
   });
   const results = await input.database.batch(
-    entries.map(({ datasetId, policySha256, recordCount }) => ({
+    entries.map(({ datasetId, policySha256, recordCount, era }) => ({
       sql: `INSERT INTO tenant_backup_operation_datasets
         (id,tenant_id,operation_id,entry_kind,session_or_attempt_id,bundle_id,dataset_id,
-         digest_sha256,secondary_digest_sha256,ordinal,created_at)
-        SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?
+         digest_sha256,secondary_digest_sha256,ordinal,state,created_at)
+        SELECT ?,?,?,'dataset_inspection',?,?,?,?,?,?,?,?
         WHERE EXISTS (
           SELECT 1 FROM tenant_backup_operations o
           WHERE o.id=? AND o.tenant_id=? AND o.kind='import' AND o.state='running'
@@ -330,6 +344,7 @@ export async function finalizeSqliteDatasetBatchInspections(
         manifestSha256,
         policySha256,
         recordCount,
+        era,
         timestamp,
         lease.operationId,
         lease.tenantId,
@@ -362,8 +377,9 @@ export async function finalizeSqliteDatasetBatchInspections(
     dataset_id: string;
     policy_sha256: string;
     record_count: number;
+    state: string | null;
   }>(
-    `SELECT dataset_id,secondary_digest_sha256 AS policy_sha256,ordinal AS record_count
+    `SELECT dataset_id,secondary_digest_sha256 AS policy_sha256,ordinal AS record_count,state
      FROM tenant_backup_operation_datasets
      WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=? AND bundle_id=?`,
     [input.sessionId, lease.tenantId, input.manifest.bundleId]
@@ -373,11 +389,40 @@ export async function finalizeSqliteDatasetBatchInspections(
     entries.some((entry) => {
       const row = byId.get(entry.datasetId);
       return (
-        row?.policy_sha256 !== entry.policySha256 || Number(row.record_count) !== entry.recordCount
+        row?.policy_sha256 !== entry.policySha256 ||
+        Number(row.record_count) !== entry.recordCount ||
+        (row.state ?? null) !== entry.era
       );
     })
   )
     fail();
   await input.assertPinnedInput();
   signal.throwIfAborted();
+}
+
+/**
+ * The schema generation input validation recorded per dataset of one bundle ('legacy': a backup
+ * from before core migration 010; absent where it does not matter). Validation may have run in
+ * several sessions over the same immutable input; they must agree.
+ */
+export async function loadSqliteDatasetInspectionEras(
+  database: Pick<DatabaseAdapter, 'query'>,
+  input: { tenantId: string; operationId: string; bundleId: string }
+): Promise<ReadonlyMap<string, 'legacy' | 'current'>> {
+  const rows = await database.query<{ dataset_id: string; state: string | null }>(
+    `SELECT dataset_id,state FROM tenant_backup_operation_datasets
+     WHERE entry_kind='dataset_inspection' AND tenant_id=? AND operation_id=? AND bundle_id=?
+     LIMIT 8192`,
+    [input.tenantId, input.operationId, input.bundleId]
+  );
+  const eras = new Map<string, 'legacy' | 'current'>();
+  const seen = new Set<string>();
+  for (const { dataset_id, state } of rows) {
+    if (state !== null && state !== 'legacy' && state !== 'current') fail();
+    const known = eras.get(dataset_id);
+    if (seen.has(dataset_id) && known !== (state ?? undefined)) fail();
+    seen.add(dataset_id);
+    if (state) eras.set(dataset_id, state);
+  }
+  return eras;
 }

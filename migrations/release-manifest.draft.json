@@ -51,6 +51,10 @@
             {
               "path": "010_end_user_credential_issuance.sql",
               "checksum": "b68c92ee5bfa4edc2233824e03248873ac3e0bf7e8f35416c1c67ca1d01edbff"
+            },
+            {
+              "path": "011_admin_haip_status_list_backfill.sql",
+              "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
             }
           ]
         },
@@ -224,6 +228,10 @@
             {
               "path": "010_end_user_credential_issuance.sql",
               "checksum": "862841dc05548c05976d4d0961842fe2bcba5ccc63cb54d41ec63f19544ae9dd"
+            },
+            {
+              "path": "011_admin_haip_status_list_backfill.sql",
+              "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
             }
           ]
         },
@@ -511,6 +519,10 @@
         {
           "path": "010_end_user_credential_issuance.sql",
           "checksum": "b68c92ee5bfa4edc2233824e03248873ac3e0bf7e8f35416c1c67ca1d01edbff"
+        },
+        {
+          "path": "011_admin_haip_status_list_backfill.sql",
+          "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
         }
       ]
     },
@@ -980,6 +992,10 @@
         {
           "path": "010_end_user_credential_issuance.sql",
           "checksum": "862841dc05548c05976d4d0961842fe2bcba5ccc63cb54d41ec63f19544ae9dd"
+        },
+        {
+          "path": "011_admin_haip_status_list_backfill.sql",
+          "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
         }
       ]
     },

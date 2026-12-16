@@ -42,8 +42,3 @@ export function keyConfirmationCode(thumbprint: string): string | null {
 	if (head.length < 8) return null;
 	return `${head.slice(0, 4)}-${head.slice(4)}`;
 }
-
-/** `123 456` for a 6-digit transaction code; anything else is returned unchanged. */
-export function groupTransactionCode(code: string): string {
-	return /^\d{6}$/.test(code) ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
-}

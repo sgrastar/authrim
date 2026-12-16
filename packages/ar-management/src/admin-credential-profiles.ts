@@ -20,6 +20,11 @@ import {
   resolveRuntimeIdentityMappingBinding,
   executeServerFlow,
   ADMIN_CREDENTIAL_CONFIGURATION_ID,
+  HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
+  ensureDatabaseAdapter,
+  loadPreAuthorizedIssuanceEnabled,
+  markIdempotentResponseRetryable,
+  resolveTenantMetadataContext,
 } from '@authrim/ar-lib-core';
 import type { SourceValueEnvelope } from '@authrim/ar-lib-field-mapping/contract';
 import { getCanonicalTenantBaseUrlAsync } from './request-issuer';
@@ -93,12 +98,121 @@ function coreDb(c: AdminContext, tenantId: string): DatabaseAdapter {
   return createAuthContextFromHono(c, tenantId).coreAdapter;
 }
 
+/** The tenant's pre-authorized (`/vci`) issuance switch, read where the issuer reads it. */
+async function preAuthorizedIssuanceEnabled(c: AdminContext, tenantId: string): Promise<boolean> {
+  const metadata = await resolveTenantMetadataContext(c.env, tenantId);
+  return loadPreAuthorizedIssuanceEnabled(
+    ensureDatabaseAdapter(metadata.coreDb, 'credential-issuance-settings'),
+    tenantId
+  );
+}
+
 function actorId(c: AdminContext): string | null {
   return (c as unknown as AdminVariableContext).get('adminAuth')?.userId ?? null;
 }
 
 function pathId(c: AdminContext, name: 'id' | 'versionId'): string {
   return c.req.param(name) ?? '';
+}
+
+function settingsUnavailable(c: AdminContext) {
+  // Nothing was created. The mark lets a reserved idempotency key be retried; the profile offer
+  // route does not reserve keys (a reservation race is an SQL failure the replication writer
+  // keeps as unconfirmed), so there a 503 after the pre-idempotency gate is stored like any answer.
+  markIdempotentResponseRetryable(c);
+  c.header('Retry-After', '5');
+  c.header('Cache-Control', 'no-store');
+  return c.json(
+    {
+      error: 'temporarily_unavailable',
+      error_description: 'Credential issuance settings are temporarily unavailable',
+    },
+    503
+  );
+}
+
+/**
+ * Why a profile offer may not be created now: a HAIP-only configuration (identity, administrator)
+ * has no pre-authorized offer, and the tenant may have the pre-authorized flow off. An unreadable
+ * setting is a retryable 503, not a refusal.
+ */
+async function offerIssuanceRefusal(
+  c: AdminContext,
+  tenantId: string,
+  credentialConfigurationId: string
+): Promise<Response | null> {
+  if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(credentialConfigurationId))
+    return invalid(c, 'This credential configuration is issued over HAIP only', 409);
+  let enabled: boolean;
+  try {
+    enabled = await preAuthorizedIssuanceEnabled(c, tenantId);
+  } catch (error) {
+    getLogger(c)
+      .module('VC-PROFILES')
+      .warn('Credential issuance settings could not be read', {}, error as Error);
+    return settingsUnavailable(c);
+  }
+  return enabled
+    ? null
+    : invalid(c, 'Pre-authorized credential issuance is disabled for this tenant', 409);
+}
+
+type PublishedOfferVersion = VersionRow & {
+  snapshot_hash: string;
+  issuance_flow_version_id: string;
+  issuance_mapping_version_id: string;
+  issuance_mapping_snapshot_hash: string;
+};
+
+/**
+ * The published profile an offer is created from, with the same checks ahead of the idempotency
+ * middleware and in the handler: missing or unpublished = 404, an inconsistent published version
+ * = 409, a configuration or tenant switch that refuses the offer = 409, and anything that could
+ * not be read = a retryable 503.
+ */
+async function loadPublishedOfferProfile(
+  c: AdminContext
+): Promise<{ profile: ProfileRow; version: PublishedOfferVersion } | { response: Response }> {
+  let profile: ProfileRow | null;
+  let version: VersionRow | null = null;
+  try {
+    profile = await loadProfile(c, pathId(c, 'id'));
+    if (profile?.current_published_version_id && profile.lifecycle_state === 'published')
+      version = await loadVersion(c, profile.id, profile.current_published_version_id);
+  } catch (error) {
+    getLogger(c)
+      .module('VC-PROFILES')
+      .warn('Credential profile could not be read for an offer', {}, error as Error);
+    return { response: settingsUnavailable(c) };
+  }
+  if (!profile?.current_published_version_id || profile.lifecycle_state !== 'published')
+    return { response: invalid(c, 'Published credential profile was not found', 404) };
+  if (
+    !version ||
+    version.lifecycle_state !== 'published' ||
+    !version.snapshot_hash ||
+    !version.issuance_flow_version_id ||
+    !version.issuance_mapping_version_id ||
+    !version.issuance_mapping_snapshot_hash
+  )
+    return { response: invalid(c, 'Published credential profile version is not usable', 409) };
+  const refusal = await offerIssuanceRefusal(
+    c,
+    profile.tenant_id,
+    version.credential_configuration_id
+  );
+  if (refusal) return { response: refusal };
+  return { profile, version: version as PublishedOfferVersion };
+}
+
+/**
+ * Runs before the idempotency middleware, so a stored answer is never replayed once the profile,
+ * its configuration or the tenant switch no longer allows an offer.
+ */
+export async function adminCredentialOfferIssuanceGate(c: AdminContext, next: () => Promise<void>) {
+  const published = await loadPublishedOfferProfile(c);
+  if ('response' in published) return published.response;
+  await next();
 }
 
 function invalid(c: AdminContext, description: string, status: 400 | 404 | 409 = 400) {
@@ -301,6 +415,8 @@ export async function adminCredentialProfileVersionCreateHandler(c: AdminContext
     );
     if (configurationId === ADMIN_CREDENTIAL_CONFIGURATION_ID)
       return invalid(c, 'This credential configuration is issued only to administrators', 400);
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(configurationId))
+      return invalid(c, 'This credential configuration is issued over HAIP only', 400);
     const issuanceFlowId = requireKey(body.issuance_flow_id, 'issuance_flow_id');
     const issuanceMappingSetId = requireKey(
       body.issuance_mapping_set_id,
@@ -443,7 +559,7 @@ export async function adminCredentialProfilePublishHandler(c: AdminContext) {
     if (
       !configuration ||
       configuration.is_active !== 1 ||
-      version.credential_configuration_id === ADMIN_CREDENTIAL_CONFIGURATION_ID
+      HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(version.credential_configuration_id)
     )
       throw new Error('credential_configuration_not_active');
     const issuanceFlowVersionId = await requirePublishedFlow(
@@ -655,18 +771,10 @@ async function assertCredentialIssuanceFlowPlan(
 
 export async function adminCredentialOfferCreateHandler(c: AdminContext) {
   try {
-    const profile = await loadProfile(c, pathId(c, 'id'));
-    if (!profile?.current_published_version_id || profile.lifecycle_state !== 'published')
-      return invalid(c, 'Published credential profile was not found', 404);
-    const version = await loadVersion(c, profile.id, profile.current_published_version_id);
-    if (
-      !version ||
-      version.lifecycle_state !== 'published' ||
-      !version.snapshot_hash ||
-      !version.issuance_mapping_version_id ||
-      !version.issuance_mapping_snapshot_hash
-    )
-      throw new Error('published_profile_corrupt');
+    // The same checks as ahead of the idempotency middleware, read again now.
+    const published = await loadPublishedOfferProfile(c);
+    if ('response' in published) return published.response;
+    const { profile, version } = published;
     const body = await c.req.json<{ user_id?: string }>();
     const userId = requireKey(body.user_id, 'user_id');
     const tenantId = profile.tenant_id;
@@ -771,6 +879,8 @@ export async function adminCredentialOfferCreateHandler(c: AdminContext) {
     getLogger(c)
       .module('VC-PROFILES')
       .error('Credential offer creation failed', {}, error as Error);
+    if (error instanceof Error && error.message === 'credential_issuance_settings_unavailable')
+      return settingsUnavailable(c);
     return invalid(c, 'Credential offer could not be created', 409);
   }
 }

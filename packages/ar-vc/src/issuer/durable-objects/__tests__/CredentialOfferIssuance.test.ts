@@ -20,7 +20,7 @@ function offerInput(
     credentialProfileId: 'admin',
     credentialProfileVersion: 1,
     credentialProfileSnapshotHash: 'snapshot-hash',
-    credentialConfigurationId: 'AuthrimAdminCredential',
+    credentialConfigurationId: 'AuthrimAgeVerification',
     mappingVersionId: 'admin',
     mappingSnapshotHash: 'mapping-hash',
     claimManifestHash: 'manifest-hash',
@@ -235,8 +235,15 @@ describe('CredentialOfferStore issuance state machine', () => {
       })
     ).toBe(false);
     expect(
-      store.getAdminOfferProgressRpc({ id: 'offer-a', tenantId: TENANT, userId: ADMIN, now })
-    ).toMatchObject({ state: 'issued', holderKeyThumbprint: 'thumb' });
+      db
+        .prepare(
+          `SELECT status, holder_jkt FROM credential_offer_issuances WHERE offer_id = 'offer-a'`
+        )
+        .get()
+    ).toEqual({
+      status: 'issued',
+      holder_jkt: 'thumb',
+    });
   });
 
   it('fails issuing → failed and never becomes claimable again', () => {
@@ -249,8 +256,12 @@ describe('CredentialOfferStore issuance state machine', () => {
     expect(claim('jti-1', now + 1)).toBe(false);
     expect(claim('jti-2', now + 1)).toBe(false);
     expect(
-      store.getAdminOfferProgressRpc({ id: 'offer-a', tenantId: TENANT, userId: ADMIN, now })
-    ).toMatchObject({ state: 'failed' });
+      db
+        .prepare(
+          `SELECT status, holder_jkt FROM credential_offer_issuances WHERE offer_id = 'offer-a'`
+        )
+        .get()
+    ).toMatchObject({ status: 'failed' });
   });
 
   it('turns a stale issuing lease into failed, not back into claimable', () => {
@@ -258,9 +269,6 @@ describe('CredentialOfferStore issuance state machine', () => {
     const now = Date.now();
     expect(claim('jti-1', now)).toBe(true);
     const later = now + 61_000;
-    expect(
-      store.getAdminOfferProgressRpc({ id: 'offer-a', tenantId: TENANT, userId: ADMIN, now: later })
-    ).toMatchObject({ state: 'failed' });
     expect(
       store.completeIssuanceRpc({
         id: 'offer-a',
@@ -297,8 +305,12 @@ describe('CredentialOfferStore issuance state machine', () => {
       db.prepare(`SELECT status FROM credential_offer_issuances WHERE offer_id = 'offer-a'`).get()
     ).toEqual({ status: 'failed' });
     expect(
-      store.getAdminOfferProgressRpc({ id: 'offer-a', tenantId: TENANT, userId: ADMIN, now })
-    ).toMatchObject({ state: 'failed' });
+      db
+        .prepare(
+          `SELECT status, holder_jkt FROM credential_offer_issuances WHERE offer_id = 'offer-a'`
+        )
+        .get()
+    ).toMatchObject({ status: 'failed' });
   });
 
   it('drops nonces that expired unused at expiry and keeps used ones for retention', async () => {
@@ -357,68 +369,5 @@ describe('CredentialOfferStore issuance state machine', () => {
       { id: 'nonce-live', status: 'issued' },
       { id: 'nonce-used', status: 'consumed' },
     ]);
-  });
-
-  it('records the first fetch only', () => {
-    expect(store.markOfferFetchedRpc({ id: 'offer-a', tenantId: TENANT, now: NOW + 10 })).toBe(
-      true
-    );
-    expect(store.markOfferFetchedRpc({ id: 'offer-a', tenantId: TENANT, now: NOW + 20 })).toBe(
-      false
-    );
-    expect(
-      db.prepare(`SELECT fetched_at FROM credential_offers WHERE id = 'offer-a'`).get()
-    ).toEqual({ fetched_at: NOW + 10 });
-  });
-});
-
-describe('CredentialOfferStore admin offer progress', () => {
-  let store: CredentialOfferStore;
-
-  beforeEach(async () => {
-    const harness = newStore();
-    await harness.ready();
-    store = harness.store;
-    store.createOfferRpc(offerInput('offer-a'));
-  });
-
-  const progress = (
-    overrides: Partial<{ tenantId: string; userId: string; id: string; now: number }> = {}
-  ) =>
-    store.getAdminOfferProgressRpc({
-      id: 'offer-a',
-      tenantId: TENANT,
-      userId: ADMIN,
-      now: NOW + 1,
-      ...overrides,
-    });
-
-  it('maps pending, fetched and token_issued', () => {
-    expect(progress()).toEqual({ offerId: 'offer-a', state: 'pending', expiresAt: NOW + 300_000 });
-    store.markOfferFetchedRpc({ id: 'offer-a', tenantId: TENANT, now: NOW + 2 });
-    expect(progress()?.state).toBe('fetched');
-    consume(store, 'offer-a');
-    expect(progress()?.state).toBe('token_issued');
-  });
-
-  it('reports expired and locked', () => {
-    expect(progress({ now: NOW + 301_000 })?.state).toBe('expired');
-    store.createOfferRpc(offerInput('offer-b', { maxAttempts: 1 }));
-    store.reserveOfferRpc({
-      id: 'offer-b',
-      tenantId: TENANT,
-      preAuthorizedCodeHash: 'code-offer-b',
-      txCodeHash: 'wrong',
-      now: NOW + 5,
-    });
-    expect(progress({ id: 'offer-b' })?.state).toBe('locked');
-  });
-
-  it('returns null for another admin, another tenant, an unknown offer or an end-user offer', () => {
-    expect(progress({ userId: 'admin-2' })).toBeNull();
-    expect(progress({ tenantId: 'tenant-b' })).toBeNull();
-    expect(progress({ id: 'missing' })).toBeNull();
-    store.createOfferRpc(offerInput('offer-user', { subjectKind: 'end_user', userId: ADMIN }));
-    expect(progress({ id: 'offer-user' })).toBeNull();
   });
 });

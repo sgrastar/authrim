@@ -6,8 +6,7 @@
 		WalletCredentialError,
 		type WalletCredential,
 		type WalletCredentialManager,
-		type WalletCredentialsClient,
-		type WalletOfferStatus
+		type WalletCredentialsClient
 	} from '#lib/api/wallet-credentials.js';
 	import type { WalletRefusalClient, WalletRefusalLog } from '#lib/api/wallet-refusals.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
@@ -25,7 +24,7 @@
 			docs: {
 				description: {
 					component:
-						'Account → Authrim Keyring. Step 1 shows only the QR code; once the app has fetched the offer the QR is replaced by the 6-digit transaction code; after issuance the admin compares the key confirmation code with the one Keyring shows. The mocked client steps through the states every few seconds.'
+						'Account → Authrim Keyring. The administrator credential is issued only through the HAIP flow: open the wallet on this phone or scan the QR code with another one. Where the tenant has no allowlisted HAIP wallet the page says so. Below are the credential list and the record of refused wallets.'
 				}
 			}
 		}
@@ -91,9 +90,6 @@
 		};
 	}
 
-	const OFFER_URI =
-		'openid-credential-offer://?credential_offer_uri=https%3A%2F%2Fexample.test%2Foffer';
-
 	const HAIP_URI =
 		'haip-vci://?credential_offer=%7B%22credential_issuer%22%3A%22https%3A%2F%2Fexample.test%22%7D';
 
@@ -139,11 +135,9 @@
 		}
 	];
 
-	/** A client that moves through `states` on each status check, ending on the last one. */
+	/** A client whose HAIP offer and credential list behave as `options` say. */
 	function client(
-		states: Array<WalletOfferStatus['state']>,
 		options: {
-			failCreate?: string;
 			credentials?: WalletCredential[];
 			failRevoke?: string;
 			failList?: boolean;
@@ -151,7 +145,6 @@
 			failHaip?: string;
 		} = {}
 	): WalletCredentialsClient & WalletCredentialManager {
-		let index = 0;
 		let credentials = (options.credentials ?? []).map((credential) => ({ ...credential }));
 		return {
 			async listCredentials() {
@@ -167,40 +160,6 @@
 			async createHaipOffer() {
 				if (options.failHaip) throw new WalletCredentialError(options.failHaip, 409);
 				return { credentialOffer: HAIP_URI };
-			},
-			async createOffer() {
-				if (options.failCreate) throw new WalletCredentialError(options.failCreate, 403);
-				return {
-					offerId: 'off_story',
-					credentialOffer: OFFER_URI,
-					transactionCode: '482915',
-					expiresAt: Date.now() + 5 * 60_000
-				};
-			},
-			async getOfferStatus(offerId) {
-				const state = states[Math.min(index++, states.length - 1)];
-				if (
-					state === 'issued' &&
-					!credentials.some((credential) => credential.id === 'cred_story')
-				) {
-					credentials = [
-						{
-							id: 'cred_story',
-							status: 'active',
-							issuedAt: Date.now(),
-							expiresAt: Date.now() + 365 * DAY,
-							holderKeyThumbprint: THUMBPRINT,
-							secondFactor: true
-						},
-						...credentials
-					];
-				}
-				return {
-					offerId,
-					state,
-					expiresAt: Date.now() + 5 * 60_000,
-					...(state === 'issued' ? { holderKeyThumbprint: THUMBPRINT } : {})
-				};
 			}
 		};
 	}
@@ -210,25 +169,11 @@
 	name="Ready"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		await canvas.findByRole('button', { name: t('keyring.start.button') });
+		await canvas.findByRole('button', { name: t('keyring.haip.button') });
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} />
-	{/snippet}
-</Story>
-
-<Story
-	name="QR code"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
-		await canvas.findByRole('img', { name: t('keyring.qr.alt') });
-		expect(canvas.queryByText('482 915')).toBeNull();
-	}}
->
-	{#snippet template()}
-		<Keyring client={client(['pending'])} />
+		<Keyring client={client()} />
 	{/snippet}
 </Story>
 
@@ -244,7 +189,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} />
+		<Keyring client={client()} />
 	{/snippet}
 </Story>
 
@@ -265,7 +210,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} refusals={refusals()} />
+		<Keyring client={client()} refusals={refusals()} />
 	{/snippet}
 </Story>
 
@@ -282,7 +227,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} refusals={refusals({ quiet: true })} />
+		<Keyring client={client()} refusals={refusals({ quiet: true })} />
 	{/snippet}
 </Story>
 
@@ -303,7 +248,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} refusals={refusals({ readOnly: true })} />
+		<Keyring client={client()} refusals={refusals({ readOnly: true })} />
 	{/snippet}
 </Story>
 
@@ -316,7 +261,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} refusals={refusals({ forbidden: true })} />
+		<Keyring client={client()} refusals={refusals({ forbidden: true })} />
 	{/snippet}
 </Story>
 
@@ -330,7 +275,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { failHaip: 'wallet_credential_haip_not_configured' })} />
+		<Keyring client={client({ failHaip: 'wallet_credential_haip_not_configured' })} />
 	{/snippet}
 </Story>
 
@@ -351,52 +296,9 @@
 >
 	{#snippet template()}
 		<Keyring
-			client={client(['pending'], { failHaip: 'wallet_credential_haip_not_configured' })}
+			client={client({ failHaip: 'wallet_credential_haip_not_configured' })}
 			refusals={refusals()}
 		/>
-	{/snippet}
-</Story>
-
-<Story
-	name="Transaction code"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
-		await canvas.findByText('482 915', {}, { timeout: 5000 });
-		expect(canvas.queryByRole('img', { name: t('keyring.qr.alt') })).toBeNull();
-	}}
->
-	{#snippet template()}
-		<Keyring client={client(['fetched'])} />
-	{/snippet}
-</Story>
-
-<Story
-	name="Issued"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
-		// The title is also announced by the live region, so look for the heading itself.
-		await canvas.findByRole('heading', { name: t('keyring.issued.title') }, { timeout: 5000 });
-		await canvas.findAllByText('MZXW-6YTB');
-	}}
->
-	{#snippet template()}
-		<Keyring client={client(['issued'])} />
-	{/snippet}
-</Story>
-
-<Story
-	name="Locked"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
-		await canvas.findByRole('heading', { name: t('keyring.ended.locked') }, { timeout: 5000 });
-		await canvas.findByRole('button', { name: t('keyring.again') });
-	}}
->
-	{#snippet template()}
-		<Keyring client={client(['locked'])} />
 	{/snippet}
 </Story>
 
@@ -404,12 +306,12 @@
 	name="Sign in again required"
 	play={async ({ canvasElement }) => {
 		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
+		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.haip.button') }));
 		await canvas.findByRole('button', { name: t('keyring.reauth.button') });
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { failCreate: FRESH_AUTH_REQUIRED })} />
+		<Keyring client={client({ failHaip: FRESH_AUTH_REQUIRED })} />
 	{/snippet}
 </Story>
 
@@ -428,7 +330,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { credentials: CREDENTIALS })} />
+		<Keyring client={client({ credentials: CREDENTIALS })} />
 	{/snippet}
 </Story>
 
@@ -447,7 +349,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { credentials: CREDENTIALS })} />
+		<Keyring client={client({ credentials: CREDENTIALS })} />
 	{/snippet}
 </Story>
 
@@ -468,7 +370,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { credentials: RENEWED })} />
+		<Keyring client={client({ credentials: RENEWED })} />
 	{/snippet}
 </Story>
 
@@ -480,7 +382,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'])} />
+		<Keyring client={client()} />
 	{/snippet}
 </Story>
 
@@ -493,7 +395,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { failList: true })} />
+		<Keyring client={client({ failList: true })} />
 	{/snippet}
 </Story>
 
@@ -521,7 +423,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring client={client(['pending'], { credentials: CREDENTIALS })} />
+		<Keyring client={client({ credentials: CREDENTIALS })} />
 	{/snippet}
 </Story>
 
@@ -541,24 +443,7 @@
 	}}
 >
 	{#snippet template()}
-		<Keyring
-			client={client(['pending'], { credentials: CREDENTIALS, failRevoke: FRESH_AUTH_REQUIRED })}
-		/>
-	{/snippet}
-</Story>
-
-<Story
-	name="Issued adds the credential to the list"
-	play={async ({ canvasElement }) => {
-		const canvas = within(canvasElement);
-		await userEvent.click(await canvas.findByRole('button', { name: t('keyring.start.button') }));
-		await canvas.findByRole('heading', { name: t('keyring.issued.title') }, { timeout: 5000 });
-		// The confirmation code of the new key is in the issuance result and in the list.
-		await waitFor(() => expect(canvas.getAllByText('MZXW-6YTB').length).toBeGreaterThanOrEqual(2));
-	}}
->
-	{#snippet template()}
-		<Keyring client={client(['issued'])} />
+		<Keyring client={client({ credentials: CREDENTIALS, failRevoke: FRESH_AUTH_REQUIRED })} />
 	{/snippet}
 </Story>
 
@@ -584,7 +469,7 @@
 	{#snippet template()}
 		<div style="max-width:880px;padding:24px">
 			<KeyringCredentials
-				client={client(['pending'], { credentials: CREDENTIALS })}
+				client={client({ credentials: CREDENTIALS })}
 				returnPath="/admin/me/keyring"
 				title={t('me.keyring')}
 				description={t('me.keyringDesc')}

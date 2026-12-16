@@ -504,7 +504,7 @@ run(
           purpose: t('revocation'),
           encoded_list: t('eJwDAAAAAAE'),
           capacity: i(8),
-          used_count: i(1),
+          used_count: i(id === 'admin-list' ? 1 : 0),
           version: i(0),
           format: t('ietf_tsl_v1'),
           bits: i(2),
@@ -540,7 +540,8 @@ run(
         targetId,
         connectionString,
       });
-      // A list from an older backup is restored as HAIP (x5c kept).
+      // A list from an older backup is marked as migration 010 does: HAIP only for the list an
+      // administrator credential references.
       expect(
         (
           await client.query<{ public_id: string; haip_signing_required: string }>(
@@ -549,7 +550,7 @@ run(
         ).rows.map((entry) => [entry.public_id, Number(entry.haip_signing_required)])
       ).toEqual([
         ['admin-list', 1],
-        ['other-list', 1],
+        ['other-list', 0],
       ]);
 
       // The receipt stored before migration 010, then the migration's own values on that database.

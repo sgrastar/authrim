@@ -441,9 +441,10 @@ describe('fetch protocol', () => {
     expect(
       await json(await post('/complete', { ...base, claimsExpiresAt: NOW + 9 * MIN }))
     ).toEqual({ completed: false });
-    expect(
-      await json(await post('/offer/fetched', { id: 'o1', tenantId: T, now: NOW + 1500 }))
-    ).toEqual({ marked: true });
+    // The administrator offer progress route is gone.
+    expect((await post('/offer/fetched', { id: 'o1', tenantId: T, now: NOW + 1500 })).status).toBe(
+      404
+    );
   });
 
   it('drives issuance and nonces over fetch', async () => {
@@ -600,5 +601,67 @@ describe('offer store extras', () => {
     );
     await flush();
     expect(harness.setAlarm).toHaveBeenCalledWith(NOW + 2 * MIN);
+  });
+});
+
+describe('HAIP-only offers', () => {
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
+    'refuses %s before the tx_code is checked, leaving the offer untouched',
+    (credentialConfigurationId) => {
+      store.createOfferRpc(
+        offerInput({
+          id: 'haip',
+          preAuthorizedCodeHash: 'h',
+          txCodeHash: 'right',
+          credentialConfigurationId,
+        })
+      );
+      const before = row(
+        "SELECT status, failed_attempts, reservation_id FROM credential_offers WHERE id = 'haip'"
+      );
+      for (const txCodeHash of [undefined, 'wrong']) {
+        expect(
+          store.reserveOfferRpc({
+            id: 'haip',
+            tenantId: T,
+            preAuthorizedCodeHash: 'h',
+            txCodeHash,
+            now: NOW + 1000,
+          })
+        ).toEqual({ reserved: false, reason: 'haip_only' });
+      }
+      expect(
+        row(
+          "SELECT status, failed_attempts, reservation_id FROM credential_offers WHERE id = 'haip'"
+        )
+      ).toEqual(before);
+      expect(before?.status).toBe('pending');
+    }
+  );
+
+  it('leaves an expired or lapsed-lease HAIP-only offer as it is', () => {
+    store.createOfferRpc(
+      offerInput({
+        id: 'haip-old',
+        preAuthorizedCodeHash: 'h',
+        credentialConfigurationId: 'AuthrimIdentityCredential',
+        expiresAt: NOW + 1000,
+      })
+    );
+    harness.db
+      .prepare(
+        "UPDATE credential_offers SET status = 'processing', reservation_id = 'r', lease_expires_at = ? WHERE id = 'haip-old'"
+      )
+      .run(NOW + 500);
+    const before = row("SELECT * FROM credential_offers WHERE id = 'haip-old'");
+    expect(
+      store.reserveOfferRpc({
+        id: 'haip-old',
+        tenantId: T,
+        preAuthorizedCodeHash: 'h',
+        now: NOW + 2000,
+      })
+    ).toEqual({ reserved: false, reason: 'haip_only' });
+    expect(row("SELECT * FROM credential_offers WHERE id = 'haip-old'")).toEqual(before);
   });
 });

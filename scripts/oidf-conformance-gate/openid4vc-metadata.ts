@@ -41,7 +41,9 @@ export function evaluateOpenID4VCMetadata(input: {
   credentialConfigurationId?: string;
 }): OpenID4VCMetadataCheck[] {
   const origin = normalizeOpenID4VCTargetOrigin(input.targetOrigin);
-  const configurationId = input.credentialConfigurationId || 'AuthrimIdentityCredential';
+  // Phase 1A: the identity credential is not advertised yet; the administrator credential is the
+  // HAIP configuration a deployment serves. Pass another id once it is issued over HAIP.
+  const configurationId = input.credentialConfigurationId || 'AuthrimAdminCredential';
   const configuration = object(
     object(input.credentialIssuer.credential_configurations_supported)[configurationId]
   );

@@ -586,6 +586,7 @@ import {
   adminCredentialProfileVersionCreateHandler,
   adminCredentialProfilePublishHandler,
   adminCredentialOfferCreateHandler,
+  adminCredentialOfferIssuanceGate,
 } from './admin-credential-profiles';
 import {
   adminScreenCreateHandler,
@@ -2726,6 +2727,7 @@ app.post(
 );
 app.post(
   '/api/admin/credential-profiles/:id/offers',
+  adminCredentialOfferIssuanceGate,
   requiredIdempotencyMiddleware({ ttlSeconds: 900 }),
   adminCredentialOfferCreateHandler
 );

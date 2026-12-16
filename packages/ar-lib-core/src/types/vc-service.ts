@@ -33,50 +33,6 @@ export interface CreateCredentialOfferServiceResult {
   transactionCode?: string;
 }
 
-/** Offer of the admin credential for an administrator's own wallet (design D4). */
-export interface CreateAdminCredentialOfferServiceInput {
-  /** The admin's home tenant (`admin_users.tenant_id`). */
-  tenantId: string;
-  adminUserId: string;
-  /** https origin of the home tenant: the Credential Issuer. */
-  credentialIssuer: string;
-}
-
-export interface CreateAdminCredentialOfferServiceResult {
-  offerId: string;
-  credentialOfferUri: string;
-  credentialOffer: string;
-  expiresAt: number;
-  /** Always present: admin offers require a transaction code. */
-  transactionCode: string;
-}
-
-/**
- * Progress of an admin credential offer, for the console's polling (design D5).
- * - `pending`: not fetched by any wallet yet
- * - `fetched`: a wallet resolved the offer URI; the console may now show the transaction code
- * - `token_issued`: the pre-authorized code was exchanged
- * - `issued`: the credential was signed and returned; `holderKeyThumbprint` is set
- * - `failed`: issuance started and did not complete; a new offer is needed
- * - `expired` / `locked`: unusable
- */
-export type AdminCredentialOfferState =
-  | 'pending'
-  | 'fetched'
-  | 'token_issued'
-  | 'issued'
-  | 'failed'
-  | 'expired'
-  | 'locked';
-
-export interface AdminCredentialOfferStatus {
-  offerId: string;
-  state: AdminCredentialOfferState;
-  expiresAt: number;
-  /** RFC 7638 thumbprint of the issued credential's `cnf.jwk` (base64url), once issued. */
-  holderKeyThumbprint?: string;
-}
-
 /** Why an administrator presentation is asked for. */
 export type AdminPresentationPurpose = 'step_up' | 'enroll';
 
@@ -234,15 +190,6 @@ export interface VCIssuerServiceBinding {
   createCredentialOffer(
     input: CreateCredentialOfferServiceInput
   ): Promise<CreateCredentialOfferServiceResult>;
-  createAdminCredentialOffer(
-    input: CreateAdminCredentialOfferServiceInput
-  ): Promise<CreateAdminCredentialOfferServiceResult>;
-  /** Null when the offer does not exist or belongs to another admin or tenant. */
-  getAdminCredentialOfferStatus(input: {
-    tenantId: string;
-    adminUserId: string;
-    offerId: string;
-  }): Promise<AdminCredentialOfferStatus | null>;
 }
 
 /** ar-vc → ar-management: issuance-time re-check of an admin's eligibility (design D4). */

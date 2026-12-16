@@ -962,37 +962,7 @@ export const de = {
 	'keyring.page.title': 'Administrator-Berechtigung ausstellen',
 	'keyring.page.desc': 'Stellen Sie Ihre Administrator-Berechtigung für eine Wallet-App aus.',
 	'keyring.back': 'Zurück zum Konto',
-	'keyring.start.title': 'Berechtigung ausstellen',
-	'keyring.start.body':
-		'Mit der Schaltfläche zeigen Sie einen QR-Code an, den Sie mit Authrim Keyring auf Ihrem iPhone scannen. Der Bestätigungscode erscheint, nachdem Keyring den QR-Code gescannt hat. Der QR-Code ist nur kurz gültig und kann nur einmal verwendet werden.',
-	'keyring.start.button': 'Zu Keyring hinzufügen',
 	'keyring.creating': 'QR-Code wird erstellt…',
-	'keyring.step1.title': 'Schritt 1: QR-Code scannen',
-	'keyring.step1.body':
-		'Öffnen Sie Authrim Keyring auf Ihrem iPhone und scannen Sie diesen QR-Code. Zeigen Sie diesen Bildschirm niemandem und lassen Sie ihn nicht fotografieren.',
-	'keyring.qr.alt': 'QR-Code zum Hinzufügen Ihrer Administrator-Berechtigung zu Authrim Keyring',
-	'keyring.expiresIn': 'Läuft ab in {time}',
-	'keyring.step2.title': 'Schritt 2: Code in Keyring eingeben',
-	'keyring.step2.body':
-		'Keyring hat den QR-Code gescannt. Geben Sie diesen 6-stelligen Code in Keyring ein.',
-	'keyring.code.label': 'Transaktionscode (6 Ziffern)',
-	'keyring.issued.title': 'Berechtigung ausgestellt',
-	'keyring.issued.body':
-		'Prüfen Sie den Schlüssel der Berechtigung, die zu Keyring hinzugefügt wurde.',
-	'keyring.confirm.label': 'Schlüssel-Bestätigungscode',
-	'keyring.confirm.check':
-		'Prüfen Sie, ob der in Keyring angezeigte Schlüssel-Bestätigungscode mit dem hier angezeigten Code übereinstimmt.',
-	'keyring.confirm.mismatch':
-		'Weichen die Codes ab oder hat Keyring keine Berechtigung erhalten, hat möglicherweise jemand anderes den QR-Code verwendet. Widerrufen Sie die Berechtigung unten und erstellen Sie einen neuen Code.',
-	'keyring.ended.failed': 'Ausstellung fehlgeschlagen',
-	'keyring.ended.failedBody':
-		'Die Berechtigung konnte nicht ausgestellt werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
-	'keyring.ended.expired': 'Der Code ist abgelaufen',
-	'keyring.ended.expiredBody': 'Der QR-Code ist abgelaufen. Erstellen Sie einen neuen Code.',
-	'keyring.ended.locked': 'Der Code ist gesperrt',
-	'keyring.ended.lockedBody':
-		'Es wurden zu oft falsche Codes eingegeben, daher kann dieser QR-Code nicht mehr verwendet werden. Erstellen Sie einen neuen Code.',
-	'keyring.again': 'Neuen Code erstellen',
 	'keyring.reauth.button': 'Erneut anmelden',
 	'keyring.error.freshAuth':
 		'Dafür ist eine aktuelle Anmeldung nötig. Melden Sie sich erneut an und versuchen Sie es dann noch einmal.',
@@ -1002,11 +972,9 @@ export const de = {
 		'Das Ausstellen von Berechtigungen ist in dieser Umgebung nicht aktiviert.',
 	'keyring.error.generic':
 		'Die Aktion konnte nicht abgeschlossen werden. Versuchen Sie es gleich noch einmal.',
-	'keyring.error.polling':
-		'Der Status konnte nicht geprüft werden. Erstellen Sie einen neuen Code und versuchen Sie es erneut.',
 	'keyring.haip.title': 'Zu einer HAIP-Wallet hinzufügen',
 	'keyring.haip.body':
-		'Verwenden Sie statt Authrim Keyring eine HAIP-konforme Wallet auf diesem Gerät. Zum Öffnen der Wallet sind weder ein QR-Code noch ein Transaktionscode nötig.',
+		'Fügen Sie Ihre Administratorberechtigung einer HAIP-konformen Wallet auf diesem Gerät hinzu, etwa Authrim Keyring. Zum Öffnen der Wallet sind weder ein QR-Code noch ein Transaktionscode nötig.',
 	'keyring.haip.button': 'Zu einer HAIP-Wallet auf diesem Gerät hinzufügen',
 	'keyring.haip.creating': 'Wallet-Link wird vorbereitet…',
 	'keyring.haip.ready.title': 'Wallet öffnen',
@@ -1054,7 +1022,7 @@ export const de = {
 	'keyring.refusals.certificate.ca': 'Zertifizierungsstelle',
 	'keyring.credentials.title': 'Ihre Berechtigungen',
 	'keyring.credentials.desc':
-		'Für Authrim Keyring an Sie ausgestellte Berechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',
+		'An Sie ausgestellte Administratorberechtigungen. Widerrufen Sie eine Berechtigung, die Sie nicht mehr nutzen oder nicht kennen.',
 	'keyring.credentials.empty': 'Es wurde noch keine Berechtigung ausgestellt.',
 	'keyring.credentials.loadFailed': 'Die Berechtigungen konnten nicht geladen werden.',
 	'keyring.credentials.noCode': 'Kein Schlüsselcode',
@@ -1066,8 +1034,6 @@ export const de = {
 	'keyring.credentials.noExpiry': 'Nicht festgelegt',
 	'keyring.credentials.revoke': 'Widerrufen',
 	'keyring.credentials.revokeTitle': 'Berechtigung {code} widerrufen?',
-	'keyring.issued.factorNote':
-		'Hat Keyring Ihren Nachweis erneuert, bleibt der Bestätigungscode des Schlüssels gleich und Ihr zweiter Faktor funktioniert weiter. Hat sich der Code geändert, ist dies ein neuer Schlüssel: Fügen Sie Keyring unter „Mein Konto“ als zweiten Faktor hinzu.',
 	'keyring.credentials.secondFactor': 'Zweiter Faktor',
 	'keyring.credentials.revokeRemovesFactor':
 		'Der Schlüssel dieses Nachweises ist als zweiter Faktor registriert. Wenn Sie ihn widerrufen, wird dieser zweite Faktor für alle Nachweise mit demselben Schlüssel entfernt (auch erneuerte). Ein alter Nachweis wird mit seinem Ablauf ungültig, auch wenn Sie ihn nicht widerrufen.',

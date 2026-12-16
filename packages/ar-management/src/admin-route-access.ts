@@ -403,14 +403,9 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
   authenticated('/api/admin/me/agent-consents', 'current admin Agent consent management'),
   authenticated('/api/admin/me/agent-consents/*', 'current admin Agent consent management'),
   authenticated('/api/admin/me/wallet-credentials', 'current admin wallet credential list'),
-  authenticated('/api/admin/me/wallet-credentials/offers', 'current admin wallet credential offer'),
   authenticated(
     '/api/admin/me/wallet-credentials/haip-offer',
     'current admin wallet credential HAIP offer'
-  ),
-  authenticated(
-    '/api/admin/me/wallet-credentials/offers/*',
-    'current admin wallet credential offer progress'
   ),
   // Before the catch-all below (the first matching rule decides): the record of wallets the
   // tenant refused is tenant configuration data, not the administrator's own.

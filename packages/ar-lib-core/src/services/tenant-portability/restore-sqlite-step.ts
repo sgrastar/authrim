@@ -1,5 +1,6 @@
 import type { TenantBackupStepContext, TenantBackupStepResult } from './operation-executor';
 import type { TenantBundleManifest } from './bundle-manifest';
+import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import {
   cloneSqliteDatasetInspectionPolicy,
   TENANT_BACKUP_RESTORE_AUTHORITY_REQUIRED,
@@ -67,6 +68,18 @@ async function runStep(
   input: RestoreStepInput,
   mode: 'write' | 'defer' | 'verify'
 ): Promise<TenantBackupStepResult> {
+  // Rows from before a column-adding migration get that column's legacy value before any use.
+  const readSource = input.readNextValidatedRow;
+  const datasetId = input.policy.dataset.id;
+  input = {
+    ...input,
+    readNextValidatedRow: async (request) => {
+      const row = await readSource(request);
+      return row && typeof row.rowJson === 'string'
+        ? { ...row, rowJson: upgradeLegacySqliteRowJson(datasetId, row.rowJson) }
+        : row;
+    },
+  };
   const prepareRows = input.policy.restoreTransform?.prepareRows?.bind(
     input.policy.restoreTransform
   );
