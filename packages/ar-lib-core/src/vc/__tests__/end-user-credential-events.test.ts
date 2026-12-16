@@ -174,17 +174,22 @@ describe('end-user credential user events (real Core schema)', () => {
 
     it('treats a saved setting that cannot be parsed as configured', async () => {
       seedCredential('c1', 'u1');
-      db.prepare(
-        `INSERT INTO credential_issuance_settings (tenant_id, setting_kind, revision, document_json, created_at, updated_at)
-         VALUES (?, 'end_user_haip', 1, '{not json', 1, 1)`
-      ).run(TENANT);
+      // The schema refuses malformed rows, so the unreadable row is served by the adapter.
+      const malformed = {
+        ...adapter,
+        execute: adapter.execute.bind(adapter),
+        queryOne: async (sql: string, params: unknown[]) =>
+          sql.includes('credential_issuance_settings')
+            ? { revision: 'x', document_json: '{}', updated_at: 1, updated_by: null }
+            : adapter.queryOne(sql, params),
+      } as unknown as DatabaseAdapter;
       const { isIssuanceConfigured: _omit, ...withDefault } = deps;
       expect(
         (
           await enqueueEndUserCredentialForceRevoke(
             env,
             { tenantId: TENANT, userId: 'u1', lifecycle: 'locked', versionMs: 1 },
-            withDefault
+            { ...withDefault, resolveMetadataAdapter: async () => malformed }
           )
         ).enqueued
       ).toBe(true);
