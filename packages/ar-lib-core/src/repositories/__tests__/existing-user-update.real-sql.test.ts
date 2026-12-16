@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  d1Binding,
   hooked,
   pause,
   twoConnectionStores,
@@ -20,6 +21,7 @@ import {
   PROFILE_UPDATE_LEASE_MS,
   type ExistingUserProfileChanges,
 } from '../identity';
+import { ensureDatabaseAdapter } from '../../db/adapter-source';
 import {
   updateExistingUserProfile,
   type ExistingUserUpdateCopyStep,
@@ -813,6 +815,114 @@ describe('updateExistingUserProfile on two connections', () => {
         metadata: expect.objectContaining({ error_code: 'user_update_partial' }) as unknown,
       });
       expect(lease()).toBeUndefined();
+    });
+
+    /**
+     * The real D1 adapter over a binding whose next statement (or batch) matching `match`
+     * commits, then loses its acknowledgement (the adapter's own retry would re-run a single
+     * statement it sent outside a no-retry batch).
+     */
+    const lossyAdapter = (connection: { db: unknown }, match: RegExp) => {
+      const raw = d1Binding(connection.db as never) as {
+        prepare(sql: string): { bind(...values: unknown[]): { run(): Promise<unknown> } };
+      };
+      let armed = true;
+      const prepare = raw.prepare.bind(raw);
+      raw.prepare = (sql: string) => {
+        const statement = prepare(sql);
+        const bind = statement.bind.bind(statement);
+        statement.bind = (...values: unknown[]) => {
+          const bound = bind(...values);
+          const run = bound.run.bind(bound);
+          bound.run = async () => {
+            const result = await run();
+            if (armed && match.test(sql)) {
+              armed = false;
+              throw new Error('network_error');
+            }
+            return result;
+          };
+          return bound;
+        };
+        return statement;
+      };
+      // A batch through the binding loses it the same way.
+      const rawBatch = (raw as unknown as { batch(statements: unknown[]): Promise<unknown> }).batch;
+      (raw as unknown as { batch(statements: unknown[]): Promise<unknown> }).batch = async (
+        statements: unknown[]
+      ) => {
+        const result = await rawBatch(statements);
+        if (
+          armed &&
+          statements.some((statement) =>
+            match.test(String(Reflect.get(statement as object, 'sql')))
+          )
+        ) {
+          armed = false;
+          throw new Error('network_error');
+        }
+        return result;
+      };
+      return ensureDatabaseAdapter(raw as never, 'test-lossy');
+    };
+
+    it('reports a lost acknowledgement of the fenced PII write as unknown, never a miss (G3)', async () => {
+      const version = Number(record().version);
+      const adapter = lossyAdapter(stores.pii(), /UPDATE account_pii_records/);
+      await expect(
+        mutateAccountPiiRecord(adapter, {
+          tenantId: TENANT,
+          userId: USER,
+          setCustomAttributes: { phone_copy: 'copied' },
+          expectedVersion: version,
+        })
+      ).rejects.not.toBeInstanceOf(AccountPiiRecordVersionMissError);
+      // It did commit, once.
+      expect(JSON.parse(customAttributes() ?? '{}')).toMatchObject({ phone_copy: 'copied' });
+      expect(Number(record().version)).toBe(version + 1);
+    });
+
+    it('reports a lost acknowledgement of the fenced PII insert as unknown, never a miss (G3)', async () => {
+      seedPii.db.prepare('DELETE FROM account_pii_records WHERE user_id = ?').run(USER);
+      const adapter = lossyAdapter(stores.pii(), /INSERT INTO account_pii_records/);
+      await expect(
+        mutateAccountPiiRecord(adapter, {
+          tenantId: TENANT,
+          userId: USER,
+          setCustomAttributes: { phone_copy: 'copied' },
+          expectedVersion: 0,
+        })
+      ).rejects.not.toBeInstanceOf(AccountPiiRecordVersionMissError);
+      expect(JSON.parse(customAttributes() ?? '{}')).toMatchObject({ phone_copy: 'copied' });
+    });
+
+    it('reports a lost acknowledgement of the fenced Core write as unknown, never re-written (G3)', async () => {
+      // This request's lease (the fence reads it); an unpublished account (no webhook statement,
+      // so the write is a lone statement).
+      seedCore.db
+        .prepare(
+          `UPDATE identity_accounts SET metadata_json = ?, directory_publication_state = 'pending'
+            WHERE id = 'account:user-1'`
+        )
+        .run(
+          JSON.stringify({
+            profile_update_lease: { operation_id: 'mine', until_ms: Date.now() + 60_000 },
+          })
+        );
+      const adapter = lossyAdapter(
+        stores.core(),
+        /UPDATE identity_accounts\s+SET custom_fields_json/
+      );
+      await expect(
+        mutateUserCustomFields({
+          adapter,
+          tenantId: TENANT,
+          userId: USER,
+          set: { phone_copy: { value: 'copied', type: 'string' } },
+          leaseFence: (text) => text.includes('"mine"'),
+        })
+      ).rejects.toThrow('network_error');
+      expect(JSON.parse(customFields() ?? '{}')).toMatchObject({ phone_copy: { value: 'copied' } });
     });
 
     it('keeps the lease when the step throws (not known): copies unknown', async () => {

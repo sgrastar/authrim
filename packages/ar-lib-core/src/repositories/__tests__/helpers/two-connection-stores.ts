@@ -74,6 +74,11 @@ class Statement {
   }
 }
 
+/** A D1-like binding over one connection (for a test that wraps it before the adapter). */
+export function d1Binding(db: Sqlite): unknown {
+  return binding(db);
+}
+
 function binding(db: Sqlite): unknown {
   return {
     prepare: (sql: string) => new Statement(db, sql),

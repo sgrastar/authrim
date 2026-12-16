@@ -288,8 +288,13 @@ export async function mutateUserCustomFields(
           };
 
     try {
-      if (webhookStatement && typeof adapter.batch === 'function') {
-        const results = await adapter.batch([updateStatement, webhookStatement], { retry: false });
+      // Under a lease: never replayed by the adapter (a replay after a lost acknowledgement
+      // would miss and hide that the write applied); a lost one propagates as unknown.
+      if ((webhookStatement || params.leaseFence) && typeof adapter.batch === 'function') {
+        const results = await adapter.batch(
+          webhookStatement ? [updateStatement, webhookStatement] : [updateStatement],
+          { retry: false }
+        );
         if ((results[0]?.rowsAffected ?? 0) === 1) {
           return changed;
         }

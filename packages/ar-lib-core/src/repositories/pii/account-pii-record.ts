@@ -450,7 +450,9 @@ export async function mutateAccountPiiRecord(
         expectedRowsAffected: 1,
       };
       try {
-        if (extraStatements.length > 0) {
+        // Fenced: never replayed by the adapter (a replay after a lost acknowledgement would
+        // miss and report a write that applied as not made); a lost one propagates as unknown.
+        if (extraStatements.length > 0 || fenced) {
           const results = await pii.batch([insertStmt, ...extraStatements], { retry: false });
           if ((results[0]?.rowsAffected ?? 0) === 1) {
             return {
@@ -555,7 +557,8 @@ export async function mutateAccountPiiRecord(
     };
 
     try {
-      if (extraStatements.length > 0) {
+      // Fenced: one attempt, never replayed by the adapter (see the insert above).
+      if (extraStatements.length > 0 || fenced) {
         const results = await pii.batch([updateStmt, ...extraStatements], { retry: false });
         if ((results[0]?.rowsAffected ?? 0) === 1) {
           return {

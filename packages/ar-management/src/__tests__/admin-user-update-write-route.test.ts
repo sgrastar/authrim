@@ -26,6 +26,8 @@ const harness = vi.hoisted(() => ({
   audit: vi.fn(),
   /** Runs when an intent (`<action>.requested`) is committed; a throw fails that commit. */
   onIntent: null as null | ((action: string) => void),
+  /** Fails the lifecycle follow-up after the update (syncUserLifecycleState). */
+  lifecycleSyncFails: false,
 }));
 
 vi.mock('../account-lifecycle-audit', async () => {
@@ -57,6 +59,12 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     ...actual,
     getTenantIdFromContext: () => TENANT,
     invalidateUserCache: vi.fn(async () => {}),
+    syncUserLifecycleState: async (
+      ...args: Parameters<typeof actual.syncUserLifecycleState>
+    ): ReturnType<typeof actual.syncUserLifecycleState> => {
+      if (harness.lifecycleSyncFails) throw new Error('account_lifecycle_audit_unavailable');
+      return actual.syncUserLifecycleState(...args);
+    },
     publishEvent: vi.fn(async () => {}),
     // The ordinary route (Lookup, then Core's destination check): active accounts only, refusing
     // any other with the error the destination check raises.
@@ -101,7 +109,13 @@ import { adminUserUpdateHandler } from '../admin-users';
  * A hook on the next batch through a route's binding whose statements match: `before` runs first;
  * `lose_ack` commits the batch, then throws (the acknowledgement lost).
  */
-const batchHooks: Array<{ match: RegExp; before?: () => void; mode?: 'lose_ack' | 'fail' }> = [];
+const batchHooks: Array<{
+  match: RegExp;
+  before?: () => void;
+  /** Runs after the batch committed (before its acknowledgement). */
+  after?: () => void;
+  mode?: 'lose_ack' | 'fail';
+}> = [];
 
 /** A D1 binding with sessions, as Workers binds one (a session reads the same database). */
 function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
@@ -116,6 +130,7 @@ function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
     hook.before?.();
     if (hook.mode === 'fail') throw new Error('network_error');
     const result = await batch(statements);
+    hook.after?.();
     if (hook.mode === 'lose_ack') throw new Error('network_error');
     return result;
   };
@@ -185,6 +200,7 @@ beforeEach(() => {
   harness.routed = [];
   harness.audit.mockReset();
   harness.onIntent = null;
+  harness.lifecycleSyncFails = false;
   batchHooks.length = 0;
   env = {
     // Present as on Workers (the search checks them first); an account id search reads the
@@ -419,6 +435,66 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
       );
     });
 
+    it('copies the stored profile, not the read before the lease: another update meanwhile (G1)', async () => {
+      // B reads the profile (name "Person A") and builds its request; then A changes the name
+      // (record and copies) and completes, on its own connection, before B takes the lease.
+      harness.onIntent = () => {
+        fixture.pii.db
+          .prepare(
+            `UPDATE account_pii_records SET display_name = 'New', custom_attributes_json = ?,
+                    version = version + 1`
+          )
+          .run(JSON.stringify({ x: 1, display_name: 'New' }));
+      };
+      const { status } = await update('user-a', { nickname: 'nick' });
+      expect(status).toBe(200);
+      // B's copy is the stored name (A's), never the one B read before its lease.
+      expect(pii('user-a')?.display_name).toBe('New');
+      expect(JSON.parse(copies().pii ?? '{}')).toMatchObject({ display_name: 'New' });
+    });
+
+    it('writes no copy from a record another writer changed after U2: copies failed', async () => {
+      const before = copies();
+      batchHooks.push({
+        match: PII_WRITE,
+        // A writer outside the lease (a sign-in sync) changes the record right after U2.
+        after: () =>
+          fixture.pii.db
+            .prepare(
+              "UPDATE account_pii_records SET preferred_username = 'synced', version = version + 1"
+            )
+            .run(),
+      });
+      const { status, body } = await update('user-a', { name: 'Renamed', email_verified: false });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({ error: 'user_update_partial', phases: { copies: 'failed' } });
+      // Neither copy written (the Core one included): they would mix two versions of the record.
+      expect(copies()).toEqual(before);
+    });
+
+    it('answers the lifecycle follow-up apart: the update stays applied and recorded (G2)', async () => {
+      const core = await import('@authrim/ar-lib-core');
+      vi.mocked(core.invalidateUserCache).mockClear();
+      harness.lifecycleSyncFails = true;
+      const { status, body } = await update('user-a', { name: 'Renamed' });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({
+        error: 'user_update_lifecycle_unconfirmed',
+        operation_id: expect.any(String) as unknown,
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed', copies: 'applied' },
+        lifecycle_follow_up: 'unconfirmed',
+      });
+      // The update applied: its value stored, its lease released, its caches dropped, its
+      // history recorded as a success.
+      expect(pii('user-a')?.display_name).toBe('Renamed');
+      expect(lease()).toBeUndefined();
+      expect(vi.mocked(core.invalidateUserCache)).toHaveBeenCalled();
+      expect(harness.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'user.updated', result: 'success' })
+      );
+    });
+
     it('writes no copy when the intent cannot be recorded (503, nothing changed)', async () => {
       const before = copies();
       harness.onIntent = () => {
@@ -477,6 +553,25 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
       expect(body).toMatchObject({
         error: 'user_update_outcome_pending',
         phases: { core: 'applied', copies: 'unknown', references: 'not_attempted' },
+      });
+      expect(lease()).toBeDefined();
+      // It did commit: a lost acknowledgement is never replayed into a reported miss (G3).
+      expect(JSON.parse(copies().pii ?? '{}')).toMatchObject({ display_name: 'Renamed' });
+    });
+
+    it("answers 503 pending when the Core copy's acknowledgement is lost, never a miss", async () => {
+      batchHooks.push({
+        match: /UPDATE identity_accounts\s+SET custom_fields_json = \?/,
+        mode: 'lose_ack',
+      });
+      const { status, body } = await update('user-a', { email_verified: false });
+      expect(status).toBe(503);
+      expect(body).toMatchObject({
+        error: 'user_update_outcome_pending',
+        phases: { core: 'applied', copies: 'unknown' },
+      });
+      expect(JSON.parse(copies().core ?? '{}')).toMatchObject({
+        email_verified: { value: 'false' },
       });
       expect(lease()).toBeDefined();
     });

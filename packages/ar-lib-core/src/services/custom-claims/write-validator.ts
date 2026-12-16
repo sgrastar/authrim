@@ -510,17 +510,35 @@ export async function persistCustomClaimWrite(
 /**
  * The admin profile update's copy step (existing-user-update.ts): this write, run by the update
  * under its lease after its own PII write, fenced by it (the Core write gated on the lease-bearing
- * metadata text, the PII write ONE compare-and-set at the version the update left). `failed` when
- * it is known not to have been (wholly) written; a throw when that is not known.
+ * metadata text, the PII write ONE compare-and-set at the version the update left).
+ *
+ * `prepare` builds what is written from the state read when the step runs (under the lease, after
+ * the update's own writes, the PII record at `fence.piiVersion`), never from a read made before
+ * the lease: a copy built earlier could write back a value another update replaced meanwhile.
+ * `null` (or a throw) from it: nothing is written. `failed` when it is known not to have been (wholly) written; a throw when that is not
+ * known.
  */
 export function customClaimCopyStep(
-  params: Omit<PersistCustomClaimWriteParams, 'fence'>
+  params: Omit<PersistCustomClaimWriteParams, 'fence' | 'validation'> & {
+    prepare: (
+      fence: Parameters<ExistingUserUpdateCopyStep>[0]
+    ) => Promise<ValidatedCustomClaimWriteResult | null>;
+  }
 ): ExistingUserUpdateCopyStep {
-  const v = params.validation;
-  const piiChanges = Object.keys(v.piiValues).length > 0 || v.piiKeysToDelete.length > 0;
+  const { prepare, ...write } = params;
   return async (fence) => {
+    let validation: ValidatedCustomClaimWriteResult | null;
     try {
-      await persistCustomClaimWrite({ ...params, fence });
+      validation = await prepare(fence);
+    } catch {
+      // Nothing was written.
+      return { status: 'failed' };
+    }
+    if (!validation) return { status: 'failed' };
+    const piiChanges =
+      Object.keys(validation.piiValues).length > 0 || validation.piiKeysToDelete.length > 0;
+    try {
+      await persistCustomClaimWrite({ ...write, validation, fence });
       return { status: 'applied', piiWritten: piiChanges };
     } catch (error) {
       if (isDefinitiveCopyRefusal(error)) return { status: 'failed' };

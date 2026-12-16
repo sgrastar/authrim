@@ -42,6 +42,8 @@ import {
   validateCustomClaimWrite,
   persistCustomClaimWrite,
   customClaimCopyStep,
+  readAccountPiiRecord,
+  extractSensitiveFieldFromPiiRecord,
   toStoredUserCustomFieldRows,
   withGroupInputWrite,
   withGroupInputWriteReporting,
@@ -1925,6 +1927,13 @@ function userUpdateDataSettled(phases: ExistingUserUpdatePhases): boolean {
  * applied (cache, outcome record, the user's history, the event, the read back) are logged when
  * they fail and never change the answer.
  */
+/**
+ * The account lifecycle change that follows an admin profile update (required fields complete or
+ * not): not needed (no copies written), applied, or unconfirmed (attempted; it failed or its
+ * result is not known).
+ */
+type AdminUserLifecycleFollowUp = 'not_needed' | 'applied' | 'unconfirmed';
+
 async function answerAdminUserUpdate(
   c: Context<{ Bindings: Env }>,
   input: {
@@ -1938,6 +1947,8 @@ async function answerAdminUserUpdate(
     changedFields: string[];
     accountCore: DatabaseAdapter;
     projectionRepository: CanonicalRuntimeUserProjectionRepository;
+    /** The lifecycle follow-up after the update (never part of the update's own outcome). */
+    lifecycleFollowUp?: AdminUserLifecycleFollowUp;
   }
 ): Promise<Response> {
   const log = getLogger(c).module('ADMIN-USER');
@@ -2059,6 +2070,19 @@ async function answerAdminUserUpdate(
         operation_id: operationId,
         phases,
         group_boundary: boundary,
+      },
+      500
+    );
+  if (input.lifecycleFollowUp === 'unconfirmed')
+    return c.json(
+      {
+        error: 'user_update_lifecycle_unconfirmed',
+        error_description:
+          'The update was stored, but the account lifecycle change that follows it was not confirmed; read the user before changing it again',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+        lifecycle_follow_up: input.lifecycleFollowUp,
       },
       500
     );
@@ -2314,25 +2338,6 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       });
       if (changed) body.email_verified = false;
     }
-    // The schema-managed copies of the verification flags follow the request; a phone that
-    // differs from the value read here is copied as unverified unless the request verifies it.
-    // (The update itself decides on the values it reads under its lease.)
-    const phoneDiffersAtRead =
-      body.phone_number !== undefined && body.phone_number !== existingProjection.phone_number;
-    const copiedFlags: Record<string, unknown> = {
-      email_verified: body.email_verified,
-      phone_number_verified:
-        phoneDiffersAtRead && body.phone_number_verified !== true
-          ? false
-          : body.phone_number_verified,
-    };
-    for (const key of ['email_verified', 'phone_number_verified']) {
-      if (typeof copiedFlags[key] !== 'boolean') continue;
-      const value = copiedFlags[key] ? 'true' : 'false';
-      if (key in customFieldValidation.nonPiiValues)
-        customFieldValidation.nonPiiValues[key] = value;
-      if (key in customFieldValidation.piiValues) customFieldValidation.piiValues[key] = value;
-    }
     // Only the submitted fields (no fill-in from the read above); the email value is the
     // replacement's above, never this update's.
     const fields: Partial<Record<ExistingUserUpdateField, string | null>> = {};
@@ -2355,6 +2360,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       registration_state: existingProjection.registration_state,
       changed_fields: changedFields,
     });
+    // The lifecycle follow-up (after the update): reported apart from the update's own outcome.
+    let lifecycleFollowUp: AdminUserLifecycleFollowUp = 'not_needed';
     const { result: update, boundary } = await withGroupInputWriteReporting(
       accountCore,
       tenantId,
@@ -2376,23 +2383,74 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
                   schemaDb: customClaimSources.schemaDb,
                   tenantId,
                   userId,
-                  validation: customFieldValidation,
+                  // Built when the step runs, under the lease and after the update's writes,
+                  // from the PII record at the version the copy's compare-and-set will be at and
+                  // the account's stored flags, never from the read above; only the tenant's own
+                  // custom values come from the request.
+                  prepare: async (fence) => {
+                    const record = await readAccountPiiRecord(accountPii, tenantId, userId);
+                    if (Number(record?.version ?? 0) !== fence.piiVersion) return null;
+                    const flags = await accountCore.queryOne<{
+                      email_verified: number | string;
+                      phone_number_verified: number | string;
+                    }>(
+                      `SELECT email_verified, phone_number_verified FROM identity_accounts
+                        WHERE tenant_id = ? AND user_id = ?`,
+                      [tenantId, userId],
+                      { consistencyClass: 'primary_required' }
+                    );
+                    if (!flags) return null;
+                    const stored: Record<string, unknown> = {
+                      email_verified: Number(flags.email_verified) === 1,
+                      phone_number_verified: Number(flags.phone_number_verified) === 1,
+                    };
+                    for (const key of PROFILE_STRING_FIELDS)
+                      stored[key] = extractSensitiveFieldFromPiiRecord(record, key);
+                    const copied = await validateCustomClaimWrite({
+                      db: customClaimSources.nonPiiDb,
+                      dbPii: customClaimSources.piiDb,
+                      schemaDb: customClaimSources.schemaDb,
+                      tenantId,
+                      userId,
+                      submitted: {
+                        ...customFieldInput,
+                        ...canonicalProfileValues(profileSchemas, stored, {}),
+                      },
+                      requireCompleteRecord: true,
+                    });
+                    return copied.ok ? copied : null;
+                  },
                 }),
               }
             : {}),
         });
-        // The lifecycle follows the copies written (required fields complete or not).
-        if (update.status === 'ran' && update.phases.copies === 'applied')
-          await syncUserLifecycleState({
-            db: customClaimSources.nonPiiDb,
-            dbPii: customClaimSources.piiDb,
-            schemaDb: customClaimSources.schemaDb,
-            stateDb: accountCore,
-            tenantId,
-            userId,
-            accountAuthenticationEnv: c.env,
-            lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
-          });
+        // The lifecycle follows the copies written (required fields complete or not). The update
+        // has committed by now: a failure here never makes it "not made" (its outcome is still
+        // recorded and the caches invalidated); it is answered as the follow-up's own.
+        if (update.status === 'ran' && update.phases.copies === 'applied') {
+          try {
+            await syncUserLifecycleState({
+              db: customClaimSources.nonPiiDb,
+              dbPii: customClaimSources.piiDb,
+              schemaDb: customClaimSources.schemaDb,
+              stateDb: accountCore,
+              tenantId,
+              userId,
+              accountAuthenticationEnv: c.env,
+              lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
+            });
+            lifecycleFollowUp = 'applied';
+          } catch (error) {
+            lifecycleFollowUp = 'unconfirmed';
+            getLogger(c)
+              .module('ADMIN-USER')
+              .error(
+                'User lifecycle follow-up after the update not confirmed',
+                { action: 'user.lifecycle_changed' },
+                error as Error
+              );
+          }
+        }
         return update;
       },
       (result) =>
@@ -2413,6 +2471,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       changedFields,
       accountCore,
       projectionRepository,
+      lifecycleFollowUp,
     });
   } catch (error) {
     const code = error instanceof Error ? error.message : '';

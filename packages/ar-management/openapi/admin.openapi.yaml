@@ -1217,7 +1217,9 @@ paths:
             the update was stored but group membership evaluation was not released for it.
             `user_update_references_unconfirmed`: the update was stored but its profile references
             (and the release of its update lease) were not confirmed; read the user before changing
-            it again.
+            it again. `user_update_lifecycle_unconfirmed`: the update was stored and recorded, but
+            the account lifecycle change that follows it (required fields complete or not) was not
+            confirmed (`lifecycle_follow_up`); read the user before changing it again.
           content:
             application/json:
               schema:
@@ -59136,6 +59138,7 @@ components:
             - user_update_partial
             - user_update_boundary_unsettled
             - user_update_references_unconfirmed
+            - user_update_lifecycle_unconfirmed
             - user_update_outcome_pending
         error_description:
           type: string
@@ -59173,6 +59176,13 @@ components:
         group_boundary:
           type: string
           enum: [completed, failed, unknown]
+        lifecycle_follow_up:
+          type: string
+          description: >-
+            The account lifecycle change that follows the update (500
+            user_update_lifecycle_unconfirmed): unconfirmed means it was attempted and failed or
+            its result is not known; the update itself was stored.
+          enum: [unconfirmed]
         resend_fields:
           type: array
           description: >-
