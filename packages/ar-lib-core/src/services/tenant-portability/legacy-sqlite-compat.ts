@@ -19,6 +19,14 @@ interface AddedColumnGroup {
 
 const NULL_VALUE: TaggedValue = ['null', null];
 
+/**
+ * An old-schema status list is filled with 1 (HAIP, the conservative value) written as a REAL
+ * `1`. SQLite stores it as the integer 1 in the INTEGER column, so the target holds an ordinary 1.
+ * The REAL tag only lets readback tell a filled-in value (which the re-mark may lower, see
+ * `remarkLegacyStatusListHaip`) from a 1 the backup itself carried, which must match exactly.
+ */
+export const LEGACY_HAIP_MARKER: TaggedValue = ['real', '1'];
+
 export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
   {
     // Core migration 010: how an issued credential was issued (legacy rows say nothing).
@@ -41,7 +49,7 @@ export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
   {
     // Core migration 010: a list from an older backup may hold HAIP credentials, so keep x5c (1).
     datasetId: 'core.status_lists',
-    columns: [{ column: 'haip_signing_required', legacy: ['integer', '1'] }],
+    columns: [{ column: 'haip_signing_required', legacy: LEGACY_HAIP_MARKER }],
   },
 ];
 

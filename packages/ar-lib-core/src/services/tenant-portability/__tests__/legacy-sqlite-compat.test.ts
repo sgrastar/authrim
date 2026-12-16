@@ -46,7 +46,7 @@ describe('pre-migration-010 row compatibility', () => {
   it('gives an older status list the conservative haip_signing_required = 1', () => {
     const upgraded = upgradeLegacySqliteRowJson('core.status_lists', json(oldListRow));
     expect((JSON.parse(upgraded) as Record<string, unknown>).haip_signing_required).toEqual([
-      'integer',
+      'real',
       '1',
     ]);
     const db = new DatabaseSync(':memory:');

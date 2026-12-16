@@ -222,6 +222,12 @@ const tenantRecovery = {
 		registryDigestPinned: false,
 		leaseActive: false
 	},
+	deletionReassert: {
+		reassertCursor: { afterCreatedAt: 0, afterId: '' },
+		reassertedAccounts: 0,
+		deletionsReassertedAt: null,
+		leaseActive: false
+	},
 	bindingSmokeVerifiedAt: null,
 	reactivatedRuntimeGeneration: null,
 	reactivatedAt: null,

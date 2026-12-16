@@ -110,9 +110,17 @@ describe('storage-admin', () => {
       processedUsers: 2,
       failedUsers: 0,
     });
+    // A CAS on the value read, refused for an account being deleted or deleted.
     expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('UPDATE identity_accounts'),
-      [JSON.stringify({ title: { value: 'Lead', type: 'string' } }), 'tenant-1', 'account:u1']
+      expect.stringMatching(
+        /UPDATE identity_accounts[\s\S]*custom_fields_json = \?[\s\S]*AND custom_fields_json = \?[\s\S]*lifecycle_state NOT IN \('deleting', 'deleted'\)/
+      ),
+      [
+        JSON.stringify({ title: { value: 'Lead', type: 'string' } }),
+        'tenant-1',
+        'account:u1',
+        JSON.stringify({ department: 'Sales', title: 'Lead' }),
+      ]
     );
   });
 

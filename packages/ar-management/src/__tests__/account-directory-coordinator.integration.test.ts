@@ -6,6 +6,10 @@ import { createLookupBlindIndex, type AccountDirectoryPublication } from '@authr
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { AccountDirectoryCoordinator } from '../account-directory-coordinator';
+import {
+  accountCreatedLifecycleEvent,
+  accountCreatedWebhookEventId,
+} from '../account-created-events';
 import { InitialAccountIdentifierReservationService } from '../account-directory-reservation';
 
 type SqlValue = string | number | null | Uint8Array;
@@ -574,5 +578,103 @@ describe('AccountDirectoryCoordinator', () => {
     expect(
       lookupDatabase.prepare(`SELECT COUNT(*) AS count FROM lookup_identifiers`).get()
     ).toEqual({ count: 0 });
+  });
+
+  describe('activation batch (spec §8)', () => {
+    const events = () =>
+      tenantDatabase
+        .prepare(
+          `SELECT id, outbox_kind, event_type, subject_id, operation_id, payload_json
+             FROM core_event_outbox
+            WHERE outbox_kind IN ('account_webhook', 'account_lifecycle') ORDER BY outbox_kind`
+        )
+        .all() as Array<Record<string, unknown>>;
+    const accountState = () =>
+      tenantDatabase
+        .prepare(
+          `SELECT directory_publication_state, lifecycle_state FROM identity_accounts
+            WHERE id = 'account-a'`
+        )
+        .get();
+    const asUser = () =>
+      tenantDatabase.exec(
+        `UPDATE identity_accounts SET account_type = 'user', user_id = 'user-a' WHERE id = 'account-a'`
+      );
+
+    it('activates a user account with both events under ids derived from the creation operation', async () => {
+      asUser();
+      await reservations().reserve(publication);
+      await coordinator().publish(publication);
+      const lifecycle = await accountCreatedLifecycleEvent({
+        tenantId: 'tenant-a',
+        accountId: 'account-a',
+        userId: 'user-a',
+        operationId: 'operation-account-a',
+      });
+      expect(accountState()).toEqual({
+        directory_publication_state: 'active',
+        lifecycle_state: 'active',
+      });
+      expect(events()).toEqual([
+        {
+          id: lifecycle.id,
+          outbox_kind: 'account_lifecycle',
+          event_type: 'account.created',
+          subject_id: 'account-a',
+          operation_id: 'operation-account-a',
+          payload_json: lifecycle.payload,
+        },
+        {
+          id: await accountCreatedWebhookEventId('tenant-a', 'operation-account-a'),
+          outbox_kind: 'account_webhook',
+          event_type: 'account.created',
+          subject_id: 'user-a',
+          operation_id: null,
+          payload_json: expect.stringContaining('"registration_state":"registered"') as unknown,
+        },
+      ]);
+      expect(lifecycle.id).toMatch(/^account-event:[0-9a-f]{64}$/u);
+      expect(events()[1].id).toMatch(/^evt_[0-9a-f]{32}$/u);
+    });
+
+    it('a replay after the activation inserts no event again', async () => {
+      asUser();
+      await reservations().reserve(publication);
+      tenant.failOnceFor = "SET status = 'succeeded'";
+      await expect(coordinator().publish(publication)).rejects.toThrow('simulated_response_loss');
+      const first = events();
+      expect(first).toHaveLength(2);
+      await expect(coordinator().publish(publication)).resolves.toMatchObject({ status: 201 });
+      expect(events()).toEqual(first);
+    });
+
+    it('a deletion accepted before the activation leaves the account and both events unwritten', async () => {
+      asUser();
+      await reservations().reserve(publication);
+      tenant.failOnceFor = "SET directory_publication_state = 'active'";
+      await expect(coordinator().publish(publication)).rejects.toThrow('simulated_response_loss');
+      tenantDatabase.exec(
+        `UPDATE identity_accounts SET lifecycle_state = 'deleting' WHERE id = 'account-a'`
+      );
+
+      await expect(coordinator().publish(publication)).rejects.toThrow(
+        'directory_account_activation_failed'
+      );
+      expect(accountState()).toEqual({
+        directory_publication_state: 'active_pending_directory',
+        lifecycle_state: 'deleting',
+      });
+      expect(events()).toEqual([]);
+    });
+
+    it('activates an account of another type without the user events', async () => {
+      await reservations().reserve(publication);
+      await coordinator().publish(publication);
+      expect(accountState()).toEqual({
+        directory_publication_state: 'active',
+        lifecycle_state: 'active',
+      });
+      expect(events()).toEqual([]);
+    });
   });
 });

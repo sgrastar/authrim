@@ -24,6 +24,7 @@ import {
 import { refreshTenantDatabaseStats } from './tenant-database-stats-jobs';
 import { processPendingTenantDiscoveryReindexJobs } from './tenant-discovery-reindex-jobs';
 import { processPendingUserImportJobs } from './user-import-jobs';
+import { processAccountDeletionRecovery } from './account-deletion-recovery';
 
 interface ScheduledJobLogger {
   info: (message: string, meta?: Record<string, unknown>) => void;
@@ -95,6 +96,19 @@ export async function processInteractiveAdminJobQueues(
       });
   } catch (jobsError) {
     log.error('Account lifecycle intent sweep failed', {}, jobsError as Error);
+  }
+
+  try {
+    // Account deletions whose removal rows are still only prepared (not yet verified): run again
+    // from their stored plan, a bounded page per run.
+    const recovered = await processAccountDeletionRecovery(env, log);
+    if (recovered.attempted > 0)
+      log.info('Account deletions recovered', {
+        attempted: recovered.attempted,
+        failed: recovered.failed,
+      });
+  } catch (jobsError) {
+    log.error('Account deletion recovery failed', {}, jobsError as Error);
   }
 
   const supportOpsBudget = { remaining: 600 };

@@ -275,12 +275,32 @@ async function reconcileGeneratedRestoreRows(
   }
 }
 
+/** Every row of a validated dataset, as the source holds it (before any legacy fill-in). */
+async function readRawRows(loaded: Source, job: Job, planDigest: string): Promise<string[]> {
+  const rows: string[] = [];
+  let sourceCursor: string | null = null;
+  for (;;) {
+    const next = await loaded.readNextValidatedRow({
+      datasetId: job.datasetId,
+      sourceCursor,
+      planDigest,
+    });
+    if (next === null) return rows;
+    if (!next.nextCursor || next.nextCursor === sourceCursor || rows.length >= 1_000_000)
+      throw fail();
+    rows.push(next.rowJson);
+    sourceCursor = next.nextCursor;
+  }
+}
+
 /**
- * A backup from before migration 010 restores its status lists as HAIP (1). With its
- * issued_credentials restored alongside, lower the lists no administrator credential references,
- * as the migration does. Without issued_credentials the conservative 1 stays.
+ * Status lists and the credentials that reference them are restored: set the HAIP flag the way
+ * migrations 010 and 011 do (see `remarkStatusListHaip`). Whether the lists came from a backup
+ * before migration 010 is read from every validated row, not from the first. Without
+ * issued_credentials in the restore nothing is known about references and the flag stays as
+ * restored (1 for an old backup).
  */
-async function remarkLegacyStatusLists(
+async function remarkStatusLists(
   context: TenantBackupStepContext,
   input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
   jobs: readonly Job[],
@@ -298,21 +318,29 @@ async function remarkLegacyStatusLists(
     )
       continue;
     const loaded = await input.loadValidatedDataset(structuredClone(job));
-    // The inspector rejected a dataset mixing schemas, so the first row decides for all of them.
-    const first = await loaded.readNextValidatedRow({
-      datasetId: job.datasetId,
-      sourceCursor: null,
-      planDigest,
-    });
-    if (!first || legacySchemaEra(job.datasetId, first.rowJson) !== 'legacy') continue;
+    const eras = new Set(
+      (await readRawRows(loaded, job, planDigest)).map((row) => legacySchemaEra(job.datasetId, row))
+    );
+    if (eras.has('partial') || (eras.has('legacy') && eras.has('current'))) throw fail();
     const target = await openPlannedSqliteRestoreTarget({
       ...input,
       context,
       targetId: job.targetId,
       ordinal: job.targetOrdinal,
     });
-    await target.remarkLegacyStatusListHaip(loaded.policy);
+    await target.remarkStatusListHaip(loaded.policy, { legacy: eras.has('legacy') });
   }
+}
+
+/** The one completion of the sequence, for the batch and the per-dataset path alike. */
+async function completeRestoreSequence(
+  context: TenantBackupStepContext,
+  input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
+  jobs: readonly Job[],
+  planDigest: string
+): Promise<void> {
+  await reconcileGeneratedRestoreRows(context, input, jobs, planDigest);
+  await remarkStatusLists(context, input, jobs, planDigest);
 }
 
 function isJob(value: unknown): value is Job {
@@ -728,8 +756,7 @@ export async function runSqliteRestoreSequenceStep(
   }
   if (index === jobs.length) {
     if (!starting && context.operation.phase !== 'advance_restore_dataset') throw fail();
-    await reconcileGeneratedRestoreRows(context, input, registeredJobs, head.chain_digest);
-    await remarkLegacyStatusLists(context, input, registeredJobs, head.chain_digest);
+    await completeRestoreSequence(context, input, registeredJobs, head.chain_digest);
     return { phase: 'restore_other_stores', cursor: envelope(null), disposition: 'continue' };
   }
   let job = jobs[index];
@@ -823,7 +850,7 @@ export async function runSqliteRestoreSequenceStep(
       index += batch.length;
       datasetCursor = null;
       if (index === jobs.length) {
-        await reconcileGeneratedRestoreRows(context, input, registeredJobs, head.chain_digest);
+        await completeRestoreSequence(context, input, registeredJobs, head.chain_digest);
         return { phase: 'restore_other_stores', cursor: envelope(null), disposition: 'continue' };
       }
       job = jobs[index];

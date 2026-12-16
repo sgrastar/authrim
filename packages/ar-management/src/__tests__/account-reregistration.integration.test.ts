@@ -4,13 +4,16 @@
  * key; it must reach a new operation and a new account, not the deleted one, while the same
  * request sent again (or two at once) still makes one account.
  *
- * Real SQL on the tenant core baseline (operations, accounts and their routing outbox). The
- * deletion is the shared saga (account-deletion.ts) the administrator's delete, SCIM's delete and
- * the clean-up of unfinished sign-ups all run, with its own lifecycle moves and outbox writes; only
- * the steps outside this database (Lookup, PII, sessions, tombstones) are stubbed.
+ * Real SQL on the tenant core baseline (operations, accounts and their routing outbox). Every
+ * deletion (the administrator's, SCIM's, the clean-up of unfinished sign-ups) runs the one
+ * deletion runner (account-deletion-runner.ts, covered over the real schemas by its own tests);
+ * here the account is left as the runner leaves it in this database: `deleted`, its directory
+ * publication disabled, and its accept row (an `account_deleted` routing row the directory worker
+ * completes).
  */
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import {
+  accountDeletionId,
   accountDirectoryRemovalOutboxId,
   CanonicalIdentityRepository,
   createLookupBlindIndex,
@@ -28,63 +31,15 @@ interface TestState {
   coreShards: Array<{ bindingRef: string; shardId: string; source: unknown }>;
   /** What the immediate attempt of a directory removal does: succeed, or leave it to the worker. */
   removalOutcome: 'succeeded' | 'pending';
-  removalCount: number;
 }
 const state = vi.hoisted(
   (): TestState => ({
     core: undefined,
     coreShards: [],
     removalOutcome: 'succeeded',
-    removalCount: 0,
   })
 );
 
-// No Admin database here: the identifier material it holds is erased through this one call.
-vi.mock('../account-identifier-erasure', () => ({
-  eraseAccountIdentifierValues: async () => undefined,
-}));
-vi.mock('../account-legal-hold-guard', () => ({ findActiveAccountLegalHold: async () => null }));
-vi.mock('../account-tombstone-write', () => ({
-  prepareAccountTombstone: async () => ({}),
-  writeAccountTombstone: async () => undefined,
-}));
-vi.mock('../session-end-logout', () => ({ transitionEndingSessions: async () => undefined }));
-vi.mock('../account-directory-removal-producer', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../account-directory-removal-producer')>();
-  const { CanonicalIdentityRepository: Repository } = await import('@authrim/ar-lib-core');
-  return {
-    ...actual,
-    // The hold-checked move to `deleting` and a prepared account_deleted row, as the real one.
-    prepareAccountDirectoryRemoval: async (
-      _env: Env,
-      input: { tenantId: string; userId: string; core: DatabaseAdapter }
-    ) => {
-      const accountId = `account:${input.userId}`;
-      await new Repository(input.core, input.tenantId).transitionAccountLifecycle(
-        accountId,
-        'deleting'
-      );
-      const operationId = `removal-${++state.removalCount}`;
-      await input.core.execute(
-        `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type, subject_type,
-           subject_id, route_generation, route_schema_version, hmac_key_generation, payload_json,
-           status, created_at, updated_at)
-         VALUES (?, ?, 'account_routing', 'account.routing', 'account_deleted', 'account', ?, 1, 1, 1,
-           '{}', 'prepared', 100, 100)`,
-        [accountDirectoryRemovalOutboxId(operationId), input.tenantId, accountId]
-      );
-      return [{ operationId }];
-    },
-    eraseAccountPiiAfterDirectoryRemovalPrepared: async () => undefined,
-    attemptImmediateAccountDirectoryRemovals: async (
-      _binding: unknown,
-      removals: Array<{ operationId: string }>
-    ) => {
-      if (state.removalOutcome !== 'succeeded') return;
-      for (const removal of removals) await succeedRemoval(removal.operationId);
-    },
-  };
-});
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
@@ -104,19 +59,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
             source: shard.source,
           }))
         : [],
-    // The runtime user's removal ends in the account's move to `deleted` (its core trigger).
-    CanonicalRuntimeUserWriter: class {
-      constructor(
-        private readonly repository: InstanceType<typeof actual.CanonicalIdentityRepository>
-      ) {}
-      async deleteRuntimeUser(userId: string) {
-        await this.repository.transitionAccountLifecycle(`account:${userId}`, 'deleted');
-      }
-    },
   };
 });
 
-const { deleteAccount } = await import('../account-deletion');
 const { AccountCreationOperationRepository } = await import('../account-creation-operation');
 const {
   ACCOUNT_CREATION_GENERATIONS_EXHAUSTED,
@@ -277,44 +222,33 @@ async function signUp(candidate: string) {
   return operation;
 }
 
-// The three deletion paths, as each calls the shared saga (their tombstones and session-end
-// wrappers differ; what the saga leaves in the core database does not).
-const DELETION_PATHS = [
-  {
-    name: "the administrator's delete",
-    email: 'person@example.com' as string | null,
-    tombstone: { deletedBy: 'admin', reason: 'admin_action', metadata: { source: 'admin_api' } },
-    erasedAtSeconds: undefined as number | undefined,
-  },
-  {
-    name: "SCIM's delete",
-    email: 'person@example.com' as string | null,
-    tombstone: { deletedBy: 'scim_api', reason: 'scim_delete', metadata: { source: 'scim_api' } },
-    erasedAtSeconds: 100 as number | undefined,
-  },
-  {
-    name: 'the clean-up of unfinished sign-ups (#789)',
-    email: null,
-    tombstone: {
-      deletedBy: 'system',
-      reason: 'registration_abandoned',
-      metadata: { source: 'registration_cleanup', flow: 'email_code' },
+/**
+ * The account as the deletion runner leaves it in the core database once its steps ran: deleted,
+ * its directory publication disabled, and its accept row, which the directory worker completes
+ * (here at once, unless the test leaves it pending). Returns the accept row's operation id.
+ */
+async function deleteVia(userId: string): Promise<string> {
+  const accountId = `account:${userId}`;
+  const operationId = `${await accountDeletionId(TENANT, accountId)}:accept`;
+  await core.batch([
+    {
+      sql: `UPDATE identity_accounts
+               SET lifecycle_state = 'deleted', directory_publication_state = 'disabled',
+                   deleted_at = 100
+             WHERE tenant_id = ? AND id = ?`,
+      params: [TENANT, accountId],
     },
-    erasedAtSeconds: undefined as number | undefined,
-  },
-];
-
-function deleteVia(path: (typeof DELETION_PATHS)[number], userId: string) {
-  return deleteAccount({ ACCOUNT_DIRECTORY: {} } as unknown as Env, {
-    tenantId: TENANT,
-    userId,
-    core,
-    pii: core,
-    email: path.email,
-    tombstone: path.tombstone,
-    ...(path.erasedAtSeconds === undefined ? {} : { erasedAtSeconds: path.erasedAtSeconds }),
-    endSessions: async (_operationId, work) => work([]),
-  });
+    {
+      sql: `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type,
+              subject_type, subject_id, route_generation, route_schema_version,
+              hmac_key_generation, payload_json, status, created_at, updated_at)
+            VALUES (?, ?, 'account_routing', 'account.routing', 'account_deleted', 'account', ?,
+              1, 1, 1, '{}', 'prepared', 100, 100)`,
+      params: [accountDirectoryRemovalOutboxId(operationId), TENANT, accountId],
+    },
+  ]);
+  if (state.removalOutcome === 'succeeded') await succeedRemoval(operationId);
+  return operationId;
 }
 
 function operationCount(): number {
@@ -336,17 +270,16 @@ beforeEach(() => {
   state.core = core;
   state.coreShards = [{ bindingRef: 'TDB_USERS_1', shardId: 'users-1', source: d1Over(database) }];
   state.removalOutcome = 'succeeded';
-  state.removalCount = 0;
   repository = new AccountCreationOperationRepository(core);
 });
 
 afterEach(() => database.close());
 
 describe('signing up again after the account was deleted', () => {
-  it.each(DELETION_PATHS)('makes a new account after $name', async (path) => {
+  it('makes a new account after the deletion', async () => {
     const first = await signUp('user-first');
     expect(first.idempotencyKey).toBe(KEY);
-    await expect(deleteVia(path, first.userId)).resolves.toEqual({ status: 'deleted' });
+    await deleteVia(first.userId);
 
     const second = await signUp('user-second');
 
@@ -359,7 +292,7 @@ describe('signing up again after the account was deleted', () => {
 
   it('sends the same sign-up again to the same new account, not a third one', async () => {
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[0], first.userId);
+    await deleteVia(first.userId);
     const second = await signUp('user-second');
 
     // A retry of the same request (a new candidate each time, as ar-auth sends) and a resume
@@ -375,7 +308,7 @@ describe('signing up again after the account was deleted', () => {
 
   it('keeps an unfinished new generation for the request that resumes it', async () => {
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[1], first.userId);
+    await deleteVia(first.userId);
     // Acquired, not yet written (a 202 whose resume token is still out).
     const pending = await acquireSignUp('user-second');
     expect(pending.status).toBe('preparing');
@@ -389,7 +322,7 @@ describe('signing up again after the account was deleted', () => {
 
   it('makes one new generation for two sign-ups at once; the loser gets the winner', async () => {
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[2], first.userId);
+    await deleteVia(first.userId);
 
     // Both read the generations before either acquires: both choose generation 1.
     const resolve = () =>
@@ -449,7 +382,7 @@ describe('signing up again after the account was deleted', () => {
   it('refuses until the directory removal of the deleted account has succeeded', async () => {
     state.removalOutcome = 'pending';
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[0], first.userId);
+    const removal = await deleteVia(first.userId);
     expect(
       database
         .prepare(`SELECT lifecycle_state FROM identity_accounts WHERE id = ?`)
@@ -476,7 +409,7 @@ describe('signing up again after the account was deleted', () => {
     }
     expect(operationCount()).toBe(1);
 
-    await succeedRemoval('removal-1');
+    await succeedRemoval(removal);
     const second = await signUp('user-second');
     expect(second.idempotencyKey).toBe(accountCreationGenerationKey(KEY, 1));
   });
@@ -486,7 +419,7 @@ describe('signing up again after the account was deleted', () => {
     async (status) => {
       state.removalOutcome = 'pending';
       const first = await signUp('user-first');
-      await deleteVia(DELETION_PATHS[1], first.userId);
+      await deleteVia(first.userId);
       database
         .prepare(
           `UPDATE core_event_outbox SET status = 'leased', lease_owner = 'worker',
@@ -513,7 +446,7 @@ describe('signing up again after the account was deleted', () => {
     for (let generation = 0; generation < MAX_ACCOUNT_CREATION_GENERATIONS; generation++) {
       const operation = await signUp(`user-${generation}`);
       expect(operation.idempotencyKey).toBe(accountCreationGenerationKey(KEY, generation));
-      await deleteVia(DELETION_PATHS[generation % DELETION_PATHS.length], operation.userId);
+      await deleteVia(operation.userId);
     }
 
     await expect(acquireSignUp('user-over')).rejects.toThrow(
@@ -563,7 +496,7 @@ describe('signing up again after the account was deleted', () => {
 
   it('takes a deleted account whose removals were not carried over (a restore) as removed', async () => {
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[0], first.userId);
+    await deleteVia(first.userId);
     database
       .prepare(
         `DELETE FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
@@ -617,7 +550,7 @@ describe('signing up again after the account was deleted', () => {
 
   it('leaves another flow and another request on their own keys', async () => {
     const first = await signUp('user-first');
-    await deleteVia(DELETION_PATHS[0], first.userId);
+    await deleteVia(first.userId);
 
     // Another actor's operation of the same key text is not a generation of this one.
     const other = await repository.acquire({

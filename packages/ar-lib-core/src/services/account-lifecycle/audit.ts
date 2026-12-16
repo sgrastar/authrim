@@ -37,7 +37,11 @@ export type AccountLifecycleAuditAction =
   | 'user.suspended'
   | 'user.locked'
   | 'user.activated'
-  | 'user.lifecycle_changed';
+  | 'user.lifecycle_changed'
+  /** An account deletion (acceptance and finalize; the runner's attempts). */
+  | 'user.deleted'
+  /** An account anonymization (the same runner, kind `anonymize`). */
+  | 'user.anonymized';
 
 export const ACCOUNT_LIFECYCLE_INTENT_PREFIX = 'account-lifecycle-intent:';
 export const ACCOUNT_LIFECYCLE_OUTCOME_PREFIX = 'account-lifecycle-outcome:';

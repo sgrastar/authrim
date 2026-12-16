@@ -43,6 +43,13 @@ const RECOVERY = {
     registryDigestPinned: true,
     leaseActive: true,
   },
+  // The deletion reassert ran before the Lookup reprojection (the record Control returns has it).
+  deletionReassert: {
+    reassertCursor: { afterCreatedAt: 1_800_000_050, afterId: 'account:user-9' },
+    reassertedAccounts: 3,
+    deletionsReassertedAt: 1_800_001_915,
+    leaseActive: false,
+  },
   bindingSmokeVerifiedAt: null,
   reactivatedRuntimeGeneration: null,
   reactivatedAt: null,

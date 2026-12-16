@@ -608,6 +608,7 @@ export async function restoreVerifiedPostgresFamily(
           expected: Map<string, NormalizedValue[]>;
           sourceSha256: string;
           returnedNames: string[];
+          legacy: boolean;
         }
       | undefined;
     for (const spec of insertionOrder(specs)) {
@@ -725,11 +726,16 @@ export async function restoreVerifiedPostgresFamily(
       if (targetDigest !== expectedDigest) invalid();
       if (
         spec.table === 'status_lists' &&
-        datasetSchema === 'legacy' &&
         specs.some((other) => other.table === 'issued_credentials')
       ) {
         // The receipt for these lists is written once their HAIP flag has been set (below).
-        legacyLists = { spec, expected, sourceSha256: sourceHash.digest('hex'), returnedNames };
+        legacyLists = {
+          spec,
+          expected,
+          sourceSha256: sourceHash.digest('hex'),
+          returnedNames,
+          legacy: datasetSchema === 'legacy',
+        };
         continue;
       }
       tableReceipts.set(spec.datasetId, {
@@ -740,20 +746,37 @@ export async function restoreVerifiedPostgresFamily(
       });
     }
     if (legacyLists) {
-      // Lists restored from a backup that predates the HAIP flag were all written as HAIP (1, the
-      // conservative value). Mark them the way migrations 010 and 011 do: 1 only for a list that
-      // an administrator credential references, so a tenant without HAIP certificates keeps
-      // signing its other lists without x5c.
-      const { spec, expected, sourceSha256, returnedNames } = legacyLists;
+      // Set the HAIP flag the way migrations 010 and 011 do, so that a tenant without HAIP
+      // certificates keeps signing its other lists without x5c:
+      // - a list an administrator credential references is 1 (a 0 is corrected, whatever the
+      //   backup's schema);
+      // - for a backup from before the flag, lists were all written as HAIP (1, the conservative
+      //   value); one drops to 0 only when no administrator credential references it and its
+      //   credential data is provably complete (used_count equals the restored credentials that
+      //   reference it). Anything else keeps 1.
+      const { spec, expected, sourceSha256, returnedNames, legacy } = legacyLists;
       await client.query(
-        `UPDATE status_lists s SET haip_signing_required = 0
-          WHERE s.tenant_id = $1 AND s.haip_signing_required = 1
-            AND NOT EXISTS (
+        `UPDATE status_lists s SET haip_signing_required = 1
+          WHERE s.tenant_id = $1 AND s.haip_signing_required = 0
+            AND EXISTS (
               SELECT 1 FROM issued_credentials c
                WHERE c.tenant_id = s.tenant_id AND c.status_list_internal_id = s.internal_id
                  AND c.credential_type = $2)`,
         [tenantId, ADMIN_CREDENTIAL_TYPE]
       );
+      if (legacy)
+        await client.query(
+          `UPDATE status_lists s SET haip_signing_required = 0
+            WHERE s.tenant_id = $1 AND s.haip_signing_required = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM issued_credentials c
+                 WHERE c.tenant_id = s.tenant_id AND c.status_list_internal_id = s.internal_id
+                   AND c.credential_type = $2)
+              AND s.used_count = (
+                SELECT count(*) FROM issued_credentials c
+                 WHERE c.tenant_id = s.tenant_id AND c.status_list_internal_id = s.internal_id)`,
+          [tenantId, ADMIN_CREDENTIAL_TYPE]
+        );
       const selected = await client.query<Record<string, unknown>>(
         `SELECT ${returnedNames.join(',')} FROM ${identifier(spec.table)} WHERE ${identifier(spec.tenantColumn)} = $1`,
         [tenantId]

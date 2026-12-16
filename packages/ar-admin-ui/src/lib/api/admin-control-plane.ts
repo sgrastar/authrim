@@ -314,6 +314,7 @@ export type TenantDisasterRecoveryState =
 	| 'draining'
 	| 'operator_restore_required'
 	| 'verifying_restore'
+	| 'reasserting_deletions'
 	| 'reprojecting_lookup'
 	| 'smoke_verifying'
 	| 'ready_for_reactivation'
@@ -322,8 +323,23 @@ export type TenantDisasterRecoveryState =
 	| 'blocked'
 	| 'canceled';
 
+/** The re-run of the restored deletions (state `reasserting_deletions`). */
+export interface TenantDisasterRecoveryDeletionReassert {
+	reassertCursor: { afterCreatedAt: number; afterId: string };
+	reassertedAccounts: number;
+	deletionsReassertedAt: number | null;
+	leaseActive: boolean;
+}
+
 export interface TenantDisasterRecoveryLookupProgress {
-	stage: 'cleanup' | 'account_id' | 'email_exact' | 'external_core' | 'external_pii' | 'verify';
+	stage:
+		| 'cleanup'
+		| 'retire_deleted'
+		| 'account_id'
+		| 'email_exact'
+		| 'external_core'
+		| 'external_pii'
+		| 'verify';
 	targetIndex: number;
 	afterCreatedAt: number;
 	afterId: string;
@@ -366,6 +382,7 @@ export interface TenantDisasterRecovery {
 	migrationVerifiedAt: number | null;
 	lookupReprojectedAt: number | null;
 	lookupReprojection: TenantDisasterRecoveryLookupProgress;
+	deletionReassert: TenantDisasterRecoveryDeletionReassert;
 	bindingSmokeVerifiedAt: number | null;
 	reactivatedRuntimeGeneration: number | null;
 	reactivatedAt: number | null;
@@ -502,6 +519,7 @@ const TENANT_DR_KEYS = new Set([
 	'migrationVerifiedAt',
 	'lookupReprojectedAt',
 	'lookupReprojection',
+	'deletionReassert',
 	'bindingSmokeVerifiedAt',
 	'reactivatedRuntimeGeneration',
 	'reactivatedAt',
@@ -514,6 +532,13 @@ const TENANT_DR_KEYS = new Set([
 	'createdAt',
 	'updatedAt'
 ]);
+const TENANT_DR_REASSERT_KEYS = new Set([
+	'reassertCursor',
+	'reassertedAccounts',
+	'deletionsReassertedAt',
+	'leaseActive'
+]);
+const TENANT_DR_REASSERT_CURSOR_KEYS = new Set(['afterCreatedAt', 'afterId']);
 const TENANT_DR_LOOKUP_KEYS = new Set([
 	'stage',
 	'targetIndex',
@@ -546,6 +571,7 @@ const TENANT_DR_STATES = new Set([
 	'draining',
 	'operator_restore_required',
 	'verifying_restore',
+	'reasserting_deletions',
 	'reprojecting_lookup',
 	'smoke_verifying',
 	'ready_for_reactivation',
@@ -556,6 +582,7 @@ const TENANT_DR_STATES = new Set([
 ]);
 const TENANT_DR_LOOKUP_STAGES = new Set([
 	'cleanup',
+	'retire_deleted',
 	'account_id',
 	'email_exact',
 	'external_core',
@@ -1159,6 +1186,20 @@ function parseTenantDisasterRecovery(
 	if (!isExactRecord(value, TENANT_DR_KEYS)) invalidResponse();
 	if (!isExactRecord(value.lookupReprojection, TENANT_DR_LOOKUP_KEYS)) invalidResponse();
 	const lookup = value.lookupReprojection;
+	if (!isExactRecord(value.deletionReassert, TENANT_DR_REASSERT_KEYS)) invalidResponse();
+	const reassert = value.deletionReassert;
+	if (!isExactRecord(reassert.reassertCursor, TENANT_DR_REASSERT_CURSOR_KEYS)) invalidResponse();
+	const reassertCursor = reassert.reassertCursor;
+	if (
+		!isNonNegativeSafeInteger(reassertCursor.afterCreatedAt) ||
+		typeof reassertCursor.afterId !== 'string' ||
+		reassertCursor.afterId.length > 256 ||
+		!isNonNegativeSafeInteger(reassert.reassertedAccounts) ||
+		!isSafeEpoch(reassert.deletionsReassertedAt, true) ||
+		typeof reassert.leaseActive !== 'boolean'
+	) {
+		invalidResponse();
+	}
 	if (
 		typeof value.operationId !== 'string' ||
 		!SAFE_ID.test(value.operationId) ||
@@ -1240,8 +1281,12 @@ function parseTenantDisasterRecovery(
 	});
 	if (new Set(targets.map((target) => target.shardId)).size !== targets.length) invalidResponse();
 	return {
-		...(value as unknown as Omit<TenantDisasterRecovery, 'lookupReprojection' | 'targets'>),
+		...(value as unknown as Omit<
+			TenantDisasterRecovery,
+			'lookupReprojection' | 'deletionReassert' | 'targets'
+		>),
 		lookupReprojection: lookup as unknown as TenantDisasterRecoveryLookupProgress,
+		deletionReassert: reassert as unknown as TenantDisasterRecoveryDeletionReassert,
 		targets
 	};
 }

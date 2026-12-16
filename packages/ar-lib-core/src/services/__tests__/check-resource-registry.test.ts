@@ -5,7 +5,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
+import { seedSubjectAccount, sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { ReBACService } from '../../rebac/rebac-service';
 import type { IStorageAdapter } from '../../storage/interfaces';
 import { createUnifiedCheckService, parsePermission } from '../unified-check-service';
@@ -376,6 +376,8 @@ describe('self-contract checks resolved from the registry (real SQL)', () => {
       });
       tuple('u1', ['group', group, 'member'], 'viewer');
       expect((await self()).allowed).toBe(false);
+      // K3: memberships are written only for a subject with a live Core row.
+      seedSubjectAccount(db, TENANT, USER);
       await upsertGroupMembership(
         { metadata: fixture.adapter, account: fixture.adapter },
         TENANT,

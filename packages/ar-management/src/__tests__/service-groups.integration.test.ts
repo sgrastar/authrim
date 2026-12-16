@@ -808,6 +808,12 @@ describe.each(['scheduled', 'pipeline'] as const)('service group log storage (%s
                VALUES (?, 't', 'japan', ?, 'dynamic', 'r', 9999999999, 1, 1)`
             )
             .run(`m-${subject}`, subject);
+        // K3: the pending marks are written only for live subjects; 'v' lives on the other shard.
+        other.db
+          .prepare(
+            `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state, registration_state, directory_publication_state, created_at, updated_at) VALUES ('account:t:v', 't', 'v', 'user', 'active', 'registered', 'active', 1, 1)`
+          )
+          .run();
         const staleAfter = () =>
           [core, other].map(
             (db) =>

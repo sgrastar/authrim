@@ -98,8 +98,10 @@ export async function finalizeSqliteDatasetInspection(
   }
   if (
     !cursor ||
-    Object.keys(cursor).sort().join(',') !==
-      'bundleId,datasetId,rows,sessionId,sourceCursor,version' ||
+    ![
+      'bundleId,datasetId,rows,sessionId,sourceCursor,version',
+      'bundleId,datasetId,era,rows,sessionId,sourceCursor,version',
+    ].includes(Object.keys(cursor).sort().join(',')) ||
     cursor.version !== 1 ||
     cursor.bundleId !== input.manifest.bundleId ||
     cursor.datasetId !== input.policy.dataset.id ||

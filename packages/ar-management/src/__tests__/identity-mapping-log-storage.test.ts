@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 import { IdentityMappingControlPlaneRepository } from '../identity-mapping-control-plane';
 import type { Env } from '@authrim/ar-lib-core';
-import { openCoreStore } from './helpers/core-schema-sqlite';
+import { openCoreStore, seedSubjectAccount } from './helpers/core-schema-sqlite';
 const close: (() => void)[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -17,6 +17,8 @@ async function fixture(mode: 'scheduled' | 'pipeline') {
   // Memberships are on the subject's account database, another database than tenant Core.
   const shard = openCoreStore('tenant-a');
   close.push(() => shard.db.close());
+  // K3: memberships are written only for a subject with a live Core row on its shard.
+  seedSubjectAccount(shard.db, 'tenant-a', 'subject');
   const repo = new IdentityMappingControlPlaneRepository(
     f.adminAdapter,
     () => f.now,

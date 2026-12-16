@@ -287,7 +287,9 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       rp_id: 'login.example.com',
     });
     mocks.tenantExecute.mockResolvedValue({ success: true, rowsAffected: 1 });
+    // A PII batch opens with the account's PII anchor (K1), then its statements.
     mocks.tenantBatch.mockResolvedValue([
+      { success: true, rowsAffected: 1 },
       { success: true, rowsAffected: 1 },
       { success: true, rowsAffected: 1 },
     ]);
@@ -311,6 +313,7 @@ describe('AuthAccountProvisioningEntrypoint', () => {
         tenantPii: {
           execute: mocks.tenantExecute,
           queryOne: mocks.tenantQuery,
+          batch: mocks.tenantBatch,
         },
       });
       return {
@@ -428,15 +431,25 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       }),
       expect.anything()
     );
-    expect(mocks.tenantExecute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT OR IGNORE INTO linked_identities'),
-      expect.arrayContaining([
-        request.externalIdentity?.id,
-        'tenant-a',
-        'user-a',
-        'provider-a',
-        'provider-user-a',
-      ])
+    // K1: the pending authority row is written in one batch after the account's PII anchor.
+    expect(mocks.tenantBatch).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+        }),
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO linked_identities') as unknown,
+          params: expect.arrayContaining([
+            request.externalIdentity?.id,
+            'tenant-a',
+            'account:user-a',
+            'user-a',
+            'provider-a',
+            'provider-user-a',
+          ]) as unknown,
+        }),
+      ],
+      { retry: false }
     );
 
     await expect(worker().provisionExternalIdpAccount(request)).rejects.toThrow(
@@ -981,6 +994,9 @@ describe('AuthAccountProvisioningEntrypoint', () => {
       accountId: request.accountId,
     });
     expect(mocks.tenantBatch).toHaveBeenCalledWith([
+      expect.objectContaining({
+        sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+      }),
       expect.objectContaining({
         sql: expect.stringContaining('INSERT INTO pii_identity_operations'),
       }),

@@ -504,7 +504,7 @@ run(
           purpose: t('revocation'),
           encoded_list: t('eJwDAAAAAAE'),
           capacity: i(8),
-          used_count: i(1),
+          used_count: i(id === 'admin-list' ? 1 : 0),
           version: i(0),
           format: t('ietf_tsl_v1'),
           bits: i(2),

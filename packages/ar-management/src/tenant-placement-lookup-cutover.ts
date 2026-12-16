@@ -428,7 +428,7 @@ export async function processTenantPlacementLookupCutoverPage(
                     AND hmac_key_generation = ? AND identifier_blind_digest = ?
                     AND tenant_id = ? AND account_id = ?
                     AND account_route_generation = ?
-                    AND lifecycle_state IN ('active', 'pending')`
+                    AND lifecycle_state IN ('active', 'pending') AND retired_at IS NULL`
               )
               .bind(
                 Math.max(
@@ -475,7 +475,8 @@ export async function processTenantPlacementLookupCutoverPage(
                   AND hmac_key_generation = ? AND identifier_blind_digest = ?
                   AND tenant_id = ? AND account_id = ?
                   AND account_route_generation = ?
-                  AND route_projection_json = ? AND lifecycle_state IN ('pending', 'active')`
+                  AND route_projection_json = ? AND lifecycle_state IN ('pending', 'active')
+                  AND retired_at IS NULL`
             )
             .bind(now, ...pkParams, projection.accountRouteGeneration, projectionJson),
         ];

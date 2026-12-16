@@ -6,6 +6,10 @@ import {
   type AccountDirectoryPublishResult,
   type LookupBlindIndex,
 } from '@authrim/ar-lib-core';
+import {
+  accountCreatedLifecycleEvent,
+  accountCreatedWebhookEventId,
+} from './account-created-events';
 
 interface AccountRow {
   directory_publication_state: string;
@@ -113,6 +117,179 @@ const OWNS_RESERVATION_SQL = `EXISTS (
      AND reservation.operation_id = ?
      AND reservation.claim_state IN ('reserved', 'committed')
 )`;
+
+/**
+ * Brings a route row the removal disabled back to the state a fresh insert has, but only in the
+ * same statement that proves THIS operation owns the identifier's reservation, only from a
+ * disabled row, and never from a retired one (an account deletion's, spec §4 T): a row that is
+ * pending or active (a replay of this operation) is not touched, and neither is a row of another
+ * account (its key differs by account_id).
+ */
+export function reviveRemovedIdentifierStatement(
+  lookup: D1DatabaseSession,
+  publication: AccountDirectoryPublication,
+  index: LookupBlindIndex,
+  now: number
+) {
+  return lookup
+    .prepare(
+      `UPDATE lookup_identifiers
+          SET route_schema_version = ?, account_route_generation = ?,
+              required_binding_route_generation = ?, residency_policy_id = ?,
+              route_projection_json = ?, tenant_lifecycle_state = 'active',
+              runtime_route_status = 'active', lifecycle_state = 'pending',
+              disabled_at = NULL, updated_at = ?
+        WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
+          AND hmac_key_generation = ? AND identifier_blind_digest = ?
+          AND tenant_id = ? AND account_id = ?
+          AND lifecycle_state = 'disabled' AND tenant_lifecycle_state = 'active'
+          AND retired_at IS NULL
+          AND ${OWNS_RESERVATION_SQL}`
+    )
+    .bind(
+      publication.routeProjection.schemaVersion,
+      publication.routeProjection.accountRouteGeneration,
+      Math.max(
+        ...publication.routeProjection.targets.map(
+          (target) => target.requiredBindingRouteGeneration
+        )
+      ),
+      publication.routeProjection.residencyPolicyId,
+      exactProjection(publication),
+      now,
+      ...indexParams(index),
+      publication.tenantId,
+      publication.accountId,
+      publication.operationId
+    );
+}
+
+/**
+ * The activation batch of an account creation (spec §8), replacing the earlier webhook-then-update
+ * pair: S0 activates the account row, S1 the `account.created` webhook, S2 the lifecycle
+ * `account.created` event.
+ */
+export async function accountActivationStatements(
+  tenant: D1DatabaseSession,
+  publication: AccountDirectoryPublication,
+  now: number
+) {
+  const occurredAtMs = now < 100_000_000_000 ? now * 1000 : now;
+  const subject = await first<{ user_id: string | null }>(
+    tenant,
+    `SELECT user_id FROM identity_accounts WHERE tenant_id = ? AND id = ?`,
+    [publication.tenantId, publication.accountId]
+  );
+  const userId = subject?.user_id ?? null;
+  const webhookEventId = await accountCreatedWebhookEventId(
+    publication.tenantId,
+    publication.operationId
+  );
+  const guestWebhookPayload = JSON.stringify({
+    event_type: 'account.created',
+    registration_state: 'guest',
+    previous_registration_state: null,
+    changed_field: null,
+    occurred_at: occurredAtMs,
+  });
+  const registeredWebhookPayload = JSON.stringify({
+    event_type: 'account.created',
+    registration_state: 'registered',
+    previous_registration_state: null,
+    changed_field: null,
+    occurred_at: occurredAtMs,
+  });
+  // Spec §8. S0 takes the account row first (the row lock on PostgreSQL) and activates it
+  // from its pre-state only; both events are written only when the row is in the post-state
+  // (active, a user, not being deleted), so a deletion accepted first leaves all three at
+  // 0 rows. The ids are derived from the creation operation: a replay inserts nothing new.
+  // S0 itself is not limited to `user` accounts: admin-created `admin`/`service_account`
+  // accounts are published through the same path and are activated as before, without the
+  // two events (which only `user` accounts ever had).
+  const postState = `account.tenant_id = ? AND account.id = ?
+            AND account.account_route_generation = ?
+            AND account.directory_publication_state = 'active'
+            AND account.account_type = 'user'
+            AND account.user_id IS NOT NULL
+            AND account.deleted_at IS NULL
+            AND account.lifecycle_state NOT IN ('deleting', 'deleted')`;
+  const postStateParams = [
+    publication.tenantId,
+    publication.accountId,
+    publication.routeProjection.accountRouteGeneration,
+  ];
+  const statements = [
+    tenant
+      .prepare(
+        `UPDATE identity_accounts SET directory_publication_state = 'active'
+          WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
+            AND directory_publication_state = 'active_pending_directory'
+            AND deleted_at IS NULL
+            AND lifecycle_state NOT IN ('deleting', 'deleted')`
+      )
+      .bind(
+        publication.tenantId,
+        publication.accountId,
+        publication.routeProjection.accountRouteGeneration
+      ),
+    tenant
+      .prepare(
+        `INSERT INTO core_event_outbox (
+           id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+           status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+         )
+         SELECT ?, account.tenant_id, 'account_webhook', 'account.webhook', 'account.created',
+                'user', account.user_id, 'pending', 0, 0,
+                CASE WHEN account.registration_state = 'guest' THEN ? ELSE ? END,
+                CAST(? AS BIGINT), CAST(? AS BIGINT)
+           FROM identity_accounts account
+          WHERE ${postState}
+         ON CONFLICT (id) DO NOTHING`
+      )
+      .bind(
+        webhookEventId,
+        guestWebhookPayload,
+        registeredWebhookPayload,
+        occurredAtMs,
+        occurredAtMs,
+        ...postStateParams
+      ),
+  ];
+  if (userId !== null) {
+    const lifecycleEvent = await accountCreatedLifecycleEvent({
+      tenantId: publication.tenantId,
+      accountId: publication.accountId,
+      userId,
+      operationId: publication.operationId,
+    });
+    statements.push(
+      tenant
+        .prepare(
+          `INSERT INTO core_event_outbox (
+             id, tenant_id, outbox_kind, topic, event_type, event_version,
+             subject_type, subject_id, operation_id, payload_json,
+             status, attempt_count, created_at, updated_at
+           )
+           SELECT ?, account.tenant_id, 'account_lifecycle', 'account.lifecycle',
+                  'account.created', 1, 'account', account.id, ?, ?, 'pending', 0,
+                  CAST(? AS BIGINT), CAST(? AS BIGINT)
+             FROM identity_accounts account
+            WHERE ${postState} AND account.user_id = ?
+           ON CONFLICT (id) DO NOTHING`
+        )
+        .bind(
+          lifecycleEvent.id,
+          publication.operationId,
+          lifecycleEvent.payload,
+          now,
+          now,
+          ...postStateParams,
+          userId
+        )
+    );
+  }
+  return statements;
+}
 
 export class AccountDirectoryCoordinator {
   constructor(private readonly dependencies: AccountDirectoryCoordinatorDependencies) {}
@@ -287,42 +464,8 @@ export class AccountDirectoryCoordinator {
         .run();
       if (index.indexKind !== 'account_id') {
         // An identifier that was removed from this account earlier leaves its (disabled) route
-        // row behind, and the insert above leaves that row alone. The row is brought back to the
-        // state a fresh insert has, but only in the same statement that proves THIS operation
-        // owns the identifier's reservation, and only from a row the removal disabled: a row that
-        // is pending or active (a replay of this operation) is not touched, and neither is a row
-        // of another account (its key differs by account_id).
-        await lookup
-          .prepare(
-            `UPDATE lookup_identifiers
-                SET route_schema_version = ?, account_route_generation = ?,
-                    required_binding_route_generation = ?, residency_policy_id = ?,
-                    route_projection_json = ?, tenant_lifecycle_state = 'active',
-                    runtime_route_status = 'active', lifecycle_state = 'pending',
-                    disabled_at = NULL, updated_at = ?
-              WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
-                AND hmac_key_generation = ? AND identifier_blind_digest = ?
-                AND tenant_id = ? AND account_id = ?
-                AND lifecycle_state = 'disabled' AND tenant_lifecycle_state = 'active'
-                AND ${OWNS_RESERVATION_SQL}`
-          )
-          .bind(
-            publication.routeProjection.schemaVersion,
-            publication.routeProjection.accountRouteGeneration,
-            Math.max(
-              ...publication.routeProjection.targets.map(
-                (target) => target.requiredBindingRouteGeneration
-              )
-            ),
-            publication.routeProjection.residencyPolicyId,
-            projection,
-            now,
-            ...indexParams(index),
-            publication.tenantId,
-            publication.accountId,
-            publication.operationId
-          )
-          .run();
+        // row behind, and the insert above leaves that row alone (see the statement's rules).
+        await reviveRemovedIdentifierStatement(lookup, publication, index, now).run();
       }
       const reflected = await first<LookupRow>(
         lookup,
@@ -451,7 +594,7 @@ export class AccountDirectoryCoordinator {
               WHERE virtual_bucket = ? AND index_kind = ? AND normalization_version = ?
                 AND hmac_key_generation = ? AND identifier_blind_digest = ?
                 AND tenant_id = ? AND account_id = ? AND route_projection_json = ?
-                AND lifecycle_state IN ('pending', 'active')${ownership}`
+                AND lifecycle_state IN ('pending', 'active') AND retired_at IS NULL${ownership}`
           )
           .bind(
             now,
@@ -534,66 +677,10 @@ export class AccountDirectoryCoordinator {
     }
 
     if (accountCreation) {
-      const occurredAtMs = now < 100_000_000_000 ? now * 1000 : now;
-      const webhookEventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;
-      const guestWebhookPayload = JSON.stringify({
-        event_type: 'account.created',
-        registration_state: 'guest',
-        previous_registration_state: null,
-        changed_field: null,
-        occurred_at: occurredAtMs,
-      });
-      const registeredWebhookPayload = JSON.stringify({
-        event_type: 'account.created',
-        registration_state: 'registered',
-        previous_registration_state: null,
-        changed_field: null,
-        occurred_at: occurredAtMs,
-      });
-      const activationBatch = await tenant.batch([
-        tenant
-          .prepare(
-            `INSERT INTO core_event_outbox (
-               id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
-               status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
-             )
-             SELECT ?, account.tenant_id, 'account_webhook', 'account.webhook', 'account.created',
-                    'user', account.user_id, 'pending', 0, 0,
-                    CASE WHEN account.registration_state = 'guest' THEN ? ELSE ? END,
-                    ?, ?
-               FROM identity_accounts account
-              WHERE account.tenant_id = ? AND account.id = ?
-                AND account.account_route_generation = ?
-                AND account.directory_publication_state = 'active_pending_directory'
-                AND account.account_type = 'user'
-                AND account.user_id IS NOT NULL
-                AND account.deleted_at IS NULL
-                AND account.lifecycle_state <> 'deleted'
-             ON CONFLICT (id) DO NOTHING`
-          )
-          .bind(
-            webhookEventId,
-            guestWebhookPayload,
-            registeredWebhookPayload,
-            occurredAtMs,
-            occurredAtMs,
-            publication.tenantId,
-            publication.accountId,
-            publication.routeProjection.accountRouteGeneration
-          ),
-        tenant
-          .prepare(
-            `UPDATE identity_accounts SET directory_publication_state = 'active'
-              WHERE tenant_id = ? AND id = ? AND account_route_generation = ?
-                AND directory_publication_state IN ('active_pending_directory', 'active')`
-          )
-          .bind(
-            publication.tenantId,
-            publication.accountId,
-            publication.routeProjection.accountRouteGeneration
-          ),
-      ]);
-      const completed = activationBatch[1];
+      const activationBatch = await tenant.batch(
+        await accountActivationStatements(tenant, publication, now)
+      );
+      const completed = activationBatch[0];
       const activated = await first<AccountRow>(
         tenant,
         `SELECT directory_publication_state, account_route_generation

@@ -1,6 +1,7 @@
 import { vi } from 'vitest';
 import type { SQLInputValue } from '../test-sqlite';
 import { openCoreStore } from './core-schema-sqlite';
+import { ensureFixtureSubjectRow, isLiveSubjectLock } from './live-subject-fixture';
 
 const CANONICAL_GROUP_SQL = /"groups"|\bgroup_memberships\b|\bgroup_role_assignments\b/u;
 
@@ -42,7 +43,9 @@ export function installCanonicalGroupFixture(
   const prepareOriginal = prepare.getMockImplementation();
   if (!prepareOriginal) throw new Error('core_prepare_fixture_missing');
   prepare.mockImplementation((sql) => {
-    if (!CANONICAL_GROUP_SQL.test(sql)) return prepareOriginal.call(binding, sql);
+    // The K3 lock (S0) is routed here with the membership rows it gates.
+    if (!CANONICAL_GROUP_SQL.test(sql) && !isLiveSubjectLock(sql))
+      return prepareOriginal.call(binding, sql);
     const statement = (params: unknown[] = []): D1PreparedStatement => {
       const values = params.map((value): SQLInputValue => {
         if (value === undefined) throw new Error(`D1_TYPE_ERROR: undefined bind value for ${sql}`);
@@ -56,15 +59,36 @@ export function installCanonicalGroupFixture(
         if (typeof value === 'boolean') return value ? 1 : 0;
         throw new Error('canonical_group_fixture_parameter_invalid');
       });
+      // The harness's users live in its mock: a subject a K3 statement names is live here
+      // unless the test wrote its Core row itself.
+      const ensureSubject = () =>
+        ensureFixtureSubjectRow(
+          db,
+          sql,
+          values,
+          `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+             registration_state, directory_publication_state, created_at, updated_at)
+           SELECT 'account:' || ?1 || ':' || ?2, ?1, ?2, 'user', 'active', 'registered', 'active', 0, 0
+           WHERE NOT EXISTS (SELECT 1 FROM identity_accounts WHERE tenant_id = ?1 AND user_id = ?2)`
+        );
       return {
         bind: (...next: unknown[]) => statement(next),
-        first: async () => db.prepare(sql).get(...values) ?? null,
-        all: async () => ({ success: true, results: db.prepare(sql).all(...values) }),
-        run: async () => ({
-          success: true,
-          results: [],
-          meta: { changes: Number(db.prepare(sql).run(...values).changes) },
-        }),
+        first: async () => {
+          ensureSubject();
+          return db.prepare(sql).get(...values) ?? null;
+        },
+        all: async () => {
+          ensureSubject();
+          return { success: true, results: db.prepare(sql).all(...values) };
+        },
+        run: async () => {
+          ensureSubject();
+          return {
+            success: true,
+            results: [],
+            meta: { changes: Number(db.prepare(sql).run(...values).changes) },
+          };
+        },
       } as unknown as D1PreparedStatement;
     };
     return statement();

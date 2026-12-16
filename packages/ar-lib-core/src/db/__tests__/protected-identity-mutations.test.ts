@@ -164,8 +164,9 @@ describe('shared protected last-login operation with native D1 effects', () => {
         return 'saved';
       })
     ).toBe('saved');
+    // [S0 (K3 lock), boundary insert, revision bump]: the boundary insert wrote one row.
     expect(
-      ((await batch.mock.results[0].value) as Array<{ success: boolean; rowsAffected: number }>)[0]
+      ((await batch.mock.results[0].value) as Array<{ success: boolean; rowsAffected: number }>)[1]
     ).toMatchObject({
       success: true,
       rowsAffected: 1,
@@ -187,7 +188,9 @@ describe('shared protected last-login operation with native D1 effects', () => {
   });
 
   it('does not call the writer when D1 reports zero boundary changes', async () => {
+    // [S0 (K3 lock: the subject is live), boundary insert (no change), revision bump].
     vi.spyOn(adapter, 'batch').mockResolvedValueOnce([
+      { success: true, rowsAffected: 1 },
       { success: true, rowsAffected: 0 },
       { success: true, rowsAffected: 1 },
     ]);

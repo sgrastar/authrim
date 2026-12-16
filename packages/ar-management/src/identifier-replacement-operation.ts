@@ -1,5 +1,6 @@
 import type { DatabaseAdapter } from '@authrim/ar-lib-core';
 import type { LookupBlindIndex } from '@authrim/ar-lib-core';
+import { ensureActiveAccountPiiAnchorStatement } from '@authrim/ar-lib-core';
 import { LOOKUP_MAX_VIRTUAL_BUCKET } from '@authrim/ar-lib-core/services/lookup-directory/contract';
 
 const SAFE_ID = /^[a-zA-Z0-9_-][a-zA-Z0-9._:-]{0,127}$/u;
@@ -242,6 +243,11 @@ export class IdentifierReplacementOperationRepository {
     const initialState = input.canceledAs ? 'canceled' : 'directory_pending';
     const initialOutboxStatus = input.canceledAs ? 'blocked' : 'pending';
     const statements = [
+      // K1: the operation, its history and its outbox row commit only while the account's PII
+      // anchor is active; once the account is frozen for deletion the anchor refuses and the
+      // whole batch rolls back.
+      // (The anchor's updated_at is in milliseconds, like its other writers; `now` is seconds.)
+      ensureActiveAccountPiiAnchorStatement({ tenantId: input.tenantId, userId: normalizedUserId }),
       {
         sql: `INSERT INTO pii_identity_operations (
                 operation_id, tenant_id, operation_kind, account_id, user_id, state,

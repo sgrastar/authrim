@@ -171,6 +171,16 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
           email_verified: 0,
           created_at: new Date().toISOString(),
         };
+        // The account row the real writer creates on the core database: writes for the account
+        // (its group-input boundary) are made only for a live account.
+        const now = Date.now();
+        await (world.db as DatabaseAdapter).execute(
+          `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+             registration_state, directory_publication_state, created_at, updated_at)
+           SELECT ?, ?, ?, 'user', 'active', 'registered', 'active', ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM identity_accounts WHERE id = ?)`,
+          [`account:${input.userId}`, TENANT, input.userId, now, now, `account:${input.userId}`]
+        );
       }
       async updateProfileFields(_userId: string, values: { email?: string }) {
         if (world.createdUser && values.email) world.createdUser.email = values.email;

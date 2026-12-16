@@ -619,7 +619,17 @@ describe('saved connection-v1 mappings at signed protocol receiver boundaries', 
       legacyUserId: 'synthetic-user',
       accountId: 'account:synthetic-user',
       coreDb: { ...t.core.adapter, execute: seams.accountWrite },
-      piiDb: { ...t.core.adapter, execute: seams.accountWrite },
+      piiDb: {
+        ...t.core.adapter,
+        execute: seams.accountWrite,
+        // The account's PII writes are observed through the same seam, a batch's in order.
+        batch: async (statements) => {
+          const results = [];
+          for (const { sql, params } of statements)
+            results.push(await seams.accountWrite(sql, params ?? []));
+          return results;
+        },
+      },
     };
     seams.accountLookup.mockImplementation(async () => {
       if (seams.provisionSAML.mock.calls.length === 0)

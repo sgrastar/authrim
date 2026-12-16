@@ -23,6 +23,8 @@ import {
   type GuestDeletionReceiptV2,
   type LookupBlindIndex,
   type LookupBlindIndexKey,
+  type PreparedStatement,
+  accountPiiOperationErasureStatement,
 } from '@authrim/ar-lib-core';
 import { loadLookupHmacRuntimeKeys } from './lookup-hmac-runtime';
 import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
@@ -412,50 +414,36 @@ async function runErasureBatch(
   }
 }
 
-export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
-  pii: DatabaseAdapter,
-  input: { tenantId: string; userId: string; core: DatabaseAdapter },
-  now = Math.floor(Date.now() / 1000)
-): Promise<void> {
-  if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
-  const account = await new CanonicalIdentityRepository(
-    input.core,
-    input.tenantId
-  ).findAccountByLegacyUserId(input.userId, {
-    includeInactive: true,
-    consistencyClass: 'primary_required',
-  });
-  if (account) await captureAccountDeletionSnapshot(pii, account);
-  const accountId = `account:${input.userId}`;
-  // The identifier change tables name the account by its user id (self-service, SCIM) or by its
-  // account id: both are matched.
-  const accountIds = [input.userId, accountId];
-  const statements = [
-    {
-      // The fence, in the batch that erases: from here no write puts a value back for the account
-      // (account_pii_records moves to 'deleted' and pii_erasure_tombstones records 'account_marker').
-      sql: `INSERT INTO pii_erasure_tombstones (
-          tenant_id, erasure_kind, record_id, user_id, erasure_state, created_at, updated_at
-        ) VALUES (?, 'account_marker', ?, ?, 'deleted', ?, ?)
-        ON CONFLICT (tenant_id, erasure_kind, record_id) DO NOTHING`,
-      params: [input.tenantId, input.userId, input.userId, now, now],
-    },
-    {
-      sql: `UPDATE pii_identity_operations
-          SET state = CASE WHEN state = 'completed' THEN state ELSE 'canceled' END,
-              raw_payload_json = NULL, projections_json = NULL, challenge_verifier = NULL,
-              raw_values_erased_at = COALESCE(raw_values_erased_at, ?),
-              lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
-        WHERE operation_kind = 'guest_upgrade' AND tenant_id = ? AND user_id = ?`,
-      params: [now, now, input.tenantId, input.userId],
-    },
+/** The account's PII freeze marker (F1): from here no write puts a value back for the account. */
+function accountMarkerStatement(tenantId: string, userId: string, now: number): PreparedStatement {
+  return {
+    sql: `INSERT INTO pii_erasure_tombstones (
+        tenant_id, erasure_kind, record_id, user_id, erasure_state, created_at, updated_at
+      ) VALUES (?, 'account_marker', ?, ?, 'deleted', ?, ?)
+      ON CONFLICT (tenant_id, erasure_kind, record_id) DO NOTHING`,
+    params: [tenantId, userId, userId, now, now],
+  };
+}
+
+/**
+ * F3 and F4: the account's unfinished identifier replacements canceled, and their outbox rows
+ * blocked. The identifier change tables name the account by its user id (self-service, SCIM) or
+ * by its account id: both are matched.
+ */
+function replacementCancelStatements(
+  tenantId: string,
+  userId: string,
+  now: number
+): PreparedStatement[] {
+  const accountIds = [userId, `account:${userId}`];
+  return [
     {
       sql: `UPDATE pii_identity_operations
           SET state = 'canceled', error_code = 'account_deleted', lease_owner = NULL,
               lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
         WHERE operation_kind = 'identifier_replacement'
           AND tenant_id = ? AND account_id IN (?, ?) AND state NOT IN ('completed', 'canceled')`,
-      params: [now, input.tenantId, ...accountIds],
+      params: [now, tenantId, ...accountIds],
     },
     {
       sql: `UPDATE pii_event_outbox
@@ -468,8 +456,57 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
                AND tenant_id = ? AND account_id IN (?, ?)
           )
           AND status IN ('pending', 'processing', 'retry')`,
-      params: [now, input.tenantId, input.tenantId, ...accountIds],
+      params: [now, tenantId, tenantId, ...accountIds],
     },
+  ];
+}
+
+/**
+ * The deletion's PII freeze (spec §4 F), one PII batch with no expected counts: the marker (F1),
+ * the replacements canceled (F3) and their outbox rows blocked (F4), then the anchor moved to
+ * `erasing` (F2; created for an account that has none, values kept). Idempotent.
+ */
+export function accountPiiFreezeStatements(
+  input: { tenantId: string; userId: string; subjectId: string | null },
+  now: number
+): PreparedStatement[] {
+  return [
+    accountMarkerStatement(input.tenantId, input.userId, now),
+    ...replacementCancelStatements(input.tenantId, input.userId, now),
+    {
+      sql: `INSERT INTO account_pii_records (
+          tenant_id, account_id, user_id, subject_id, lifecycle_state, claims_json,
+          custom_attributes_json, version, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, 'erasing', '{}', '{}', 1, ?, ?)
+        ON CONFLICT (tenant_id, account_id) DO UPDATE SET
+          lifecycle_state = CASE WHEN account_pii_records.lifecycle_state = 'active'
+            THEN 'erasing' ELSE account_pii_records.lifecycle_state END,
+          version = account_pii_records.version + 1,
+          updated_at = excluded.updated_at`,
+      params: [
+        input.tenantId,
+        `account:${input.userId}`,
+        input.userId,
+        input.subjectId ?? input.userId,
+        now,
+        now,
+      ],
+    },
+  ];
+}
+
+/**
+ * The account's PII erasure without the freeze: the replacement history scrubbed, every identity
+ * operation neutralised (pii-operation-neutralisation.ts), linked identities, screen responses
+ * and subject identifiers deleted, the anchor's values cleared (it moves to `deleted`), the audit
+ * pseudonym deleted. Converges when repeated.
+ */
+export function accountPiiErasureStatements(
+  input: { tenantId: string; userId: string },
+  now: number
+): PreparedStatement[] {
+  const accountIds = [input.userId, `account:${input.userId}`];
+  return [
     {
       sql: `UPDATE pii_audit_events
           SET old_value_json = NULL, new_value_json = NULL, raw_values_erased_at = ?
@@ -482,22 +519,7 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
           )`,
       params: [now, input.tenantId, ...accountIds],
     },
-    {
-      sql: `UPDATE pii_identity_operations
-          SET raw_payload_json = 'null', raw_values_erased_at = ?, updated_at = ?
-        WHERE operation_kind = 'identifier_challenge'
-          AND tenant_id = ? AND account_id IN (?, ?) AND raw_values_erased_at IS NULL`,
-      params: [now, now, input.tenantId, ...accountIds],
-    },
-    {
-      sql: `UPDATE pii_identity_operations
-          SET state = 'blocked', raw_payload_json = NULL,
-              raw_values_erased_at = ?, error_code = 'account_deleted',
-              lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL, updated_at = ?
-        WHERE operation_kind = 'external_unlink'
-          AND tenant_id = ? AND account_id IN (?, ?) AND state <> 'completed'`,
-      params: [now, now, input.tenantId, ...accountIds],
-    },
+    accountPiiOperationErasureStatement({ tenantId: input.tenantId, userId: input.userId, now }),
     {
       sql: 'DELETE FROM linked_identities WHERE tenant_id = ? AND user_id = ?',
       params: [input.tenantId, input.userId],
@@ -525,6 +547,15 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
     // late audit write does not create the mapping again.
     deleteAnonymizationMappingStatement(input.tenantId, input.userId),
   ];
+}
+
+/** Runs a PII batch of the deletion (freeze or erasure) with the PostgreSQL guest epoch bump. */
+export async function runAccountPiiDeletionBatch(
+  pii: DatabaseAdapter,
+  input: PreparedStatement[],
+  now: number
+): Promise<void> {
+  const statements = [...input];
   if (pii.getType() === 'postgres') {
     statements.unshift({
       sql: `UPDATE pii_coordination_state
@@ -537,16 +568,51 @@ export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
   if (results.length !== statements.length || results.some((result) => !result.success)) {
     throw new Error('account_pii_erasure_batch_failed');
   }
-  forgetCachedAnonymizedUserId(input.tenantId, input.userId);
-  // The account's custom attributes, in its core database. No trigger guards them there (it would
-  // break restoring a backup taken mid-deletion): upsertUserCustomFieldValue refuses an account
-  // being deleted, whose lifecycle never goes back. Re-run whole when a deletion is retried.
-  await input.core.execute(
+}
+
+/** The account's custom attributes in its Core row (the erasure's Core half). */
+export async function eraseAccountCoreCustomFields(
+  core: DatabaseAdapter,
+  input: { tenantId: string; userId: string }
+): Promise<void> {
+  // No trigger guards them there (it would break restoring a backup taken mid-deletion):
+  // upsertUserCustomFieldValue refuses an account being deleted, whose lifecycle never goes back.
+  // Re-run whole when a deletion is retried.
+  await core.execute(
     `UPDATE identity_accounts
         SET custom_fields_json = '{}'
       WHERE tenant_id = ? AND user_id = ? AND custom_fields_json != '{}'`,
     [input.tenantId, input.userId]
   );
+}
+
+export async function eraseAccountPiiAfterDirectoryRemovalPrepared(
+  pii: DatabaseAdapter,
+  input: { tenantId: string; userId: string; core: DatabaseAdapter },
+  now = Math.floor(Date.now() / 1000)
+): Promise<void> {
+  if (!Number.isSafeInteger(now) || now < 1) throw new Error('invalid_directory_removal_time');
+  const account = await new CanonicalIdentityRepository(
+    input.core,
+    input.tenantId
+  ).findAccountByLegacyUserId(input.userId, {
+    includeInactive: true,
+    consistencyClass: 'primary_required',
+  });
+  if (account) await captureAccountDeletionSnapshot(pii, account);
+  // The fence, in the batch that erases: from here no write puts a value back for the account
+  // (account_pii_records moves to 'deleted' and pii_erasure_tombstones records 'account_marker').
+  await runAccountPiiDeletionBatch(
+    pii,
+    [
+      accountMarkerStatement(input.tenantId, input.userId, now),
+      ...replacementCancelStatements(input.tenantId, input.userId, now),
+      ...accountPiiErasureStatements(input, now),
+    ],
+    now
+  );
+  forgetCachedAnonymizedUserId(input.tenantId, input.userId);
+  await eraseAccountCoreCustomFields(input.core, input);
 }
 
 export async function attemptImmediateAccountDirectoryRemovals(

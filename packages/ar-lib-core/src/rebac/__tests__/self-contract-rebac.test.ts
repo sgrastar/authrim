@@ -6,7 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { DatabaseSync } from 'node:sqlite';
-import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
+import { seedSubjectAccount, sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import { ReBACService } from '../rebac-service';
 import type { IStorageAdapter } from '../../storage/interfaces';
 import { createUnifiedCheckService } from '../../services/unified-check-service';
@@ -72,6 +72,8 @@ describe('self contract ReBAC on real SQL', () => {
   beforeEach(() => {
     fixture = sqliteAdapter('core');
     db = fixture.db;
+    // K3: memberships are written only for a subject with a live Core row.
+    seedSubjectAccount(db, TENANT, USER);
   });
   afterEach(() => db.close());
 

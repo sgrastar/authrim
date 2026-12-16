@@ -35,6 +35,7 @@ import {
   resolveAccountDataContext,
   resolveAccountDataContextFromHono,
   hasMalformedPercentEscape,
+  isSubjectRemovedError,
 } from '@authrim/ar-lib-core';
 import {
   type DatabaseAdapter,
@@ -62,6 +63,7 @@ import {
 import { logScimAudit } from '@authrim/ar-lib-scim';
 import { canonicalProjectionToScimInternalUser } from './identity-canonical-runtime';
 import { deleteAccount } from './account-deletion';
+import type { AccountDeletionRunResult } from './account-deletion-runner';
 import {
   AccountCreationOperationRepository,
   hashAccountCreationRequest,
@@ -80,10 +82,6 @@ import {
   isLookupRegistryGenerationPropagating,
 } from './account-directory-errors';
 import { writeCanonicalAccountAuthoritative } from './account-authoritative-write';
-import {
-  hasUnfinishedAccountDeletion,
-  AccountDeletionHeldError,
-} from './account-directory-removal-producer';
 import {
   CrossShardAccountExactSearchService,
   CrossShardAccountListService,
@@ -111,7 +109,6 @@ import {
 } from './scim-groups';
 import { getScimInboundSettings } from './scim-settings';
 import { syncScimIdentifierReplacements } from './scim-identifier-replacement';
-import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { withAdminSessionEndLogout } from './admin-session-end';
 import { endedSessionsOf } from './session-end-logout';
 import {
@@ -166,7 +163,7 @@ function adaptersFromAccountRoute(
   };
 }
 
-type ScimAccountSearchPurpose = 'active_search' | 'account_lifecycle' | 'account_delete_retry';
+type ScimAccountSearchPurpose = 'active_search' | 'account_lifecycle' | 'account_delete';
 
 async function resolveScimAccountAdaptersFromContext(
   c: Context<{ Bindings: Env }>,
@@ -433,10 +430,9 @@ async function maybeSyncCanonicalRuntimeUser(
 }
 
 /**
- * Deletes a SCIM user's account, as `DELETE /Users/:id` and a Bulk `DELETE` operation both do: the
- * tombstone, the account's PII (linked identities, response records, subject identifiers, ...),
- * the runtime user, and its Lookup directory routes. A retried deletion finds what the first
- * attempt wrote.
+ * Deletes a SCIM user's account, as `DELETE /Users/:id` and a Bulk `DELETE` operation both do,
+ * through the shared deletion runner (account-deletion.ts): the plan is decided at acceptance and
+ * a retry adopts it. Returns the runner's result for the caller to map (spec S6 PR 2a §7).
  */
 async function deleteScimAccount(
   c: Context<{ Bindings: Env }>,
@@ -445,40 +441,39 @@ async function deleteScimAccount(
     piiAdapter: DatabaseAdapter;
     tenantId: string;
     userId: string;
-    existingUser: { email?: string | null; tenant_id?: string | null };
+    existingUser: { email?: string | null } | null;
   }
-): Promise<void> {
-  const { coreAdapter, piiAdapter, tenantId, userId, existingUser } = input;
-  // The shared saga (account-deletion.ts), in the administrator's delete's order: the sessions
-  // are ended (and their downstream logout started) before the directory removal is prepared.
-  const actorId = await scimActorRef(c);
-  const deleted = await deleteAccount(c.env, {
+): Promise<AccountDeletionRunResult> {
+  const { coreAdapter, piiAdapter, tenantId, userId } = input;
+  return deleteAccount(c.env, {
     tenantId,
     userId,
     core: coreAdapter,
     pii: piiAdapter,
-    email: existingUser.email,
-    tombstoneTenantId: existingUser.tenant_id || tenantId,
+    kind: 'delete',
+    source: 'scim_delete',
+    email: input.existingUser?.email,
     tombstone: {
       deletedBy: 'scim_api',
       reason: 'scim_delete',
       metadata: { source: 'scim_api' },
     },
-    erasedAtSeconds: Math.floor(Date.now() / 1000),
-    endSessions: (operationId, work) =>
-      withAdminSessionEndLogout(
-        c,
-        {
-          tenantId,
-          trigger: { action: 'scim.user.delete', operationId, actorId },
-          audit: 'tenant',
-        },
-        work
-      ),
+    actor: (await accountLifecycleAuditFromContext(c, 'user.deleted', { source: 'scim' })).actor,
+    // The request's time, taken first (a Bulk request's operations share it).
+    requestedAtMs: scimRequestedAtMs(c),
+    newRequest: true,
+    logoutTrigger: { action: 'scim.user.delete', actorId: await scimActorRef(c) },
   });
-  // A hold placed since the handler's own check: refused as the handler refuses it.
-  if (deleted.status === 'held') throw new AccountDeletionHeldError();
 }
+
+/** The SCIM detail of a refused deletion (409; spec S6 PR 2a §7). */
+const SCIM_DELETION_REFUSALS: Record<string, string> = {
+  superseded: 'A later lifecycle request for this user was already recorded',
+  held: 'User is under legal hold and cannot be deleted',
+  creation_in_flight: 'The user is still being created; try again later',
+  deletion_in_progress: 'Another kind of deletion of this user is in progress',
+  not_deletable: 'The user cannot be deleted in its current state',
+};
 
 /**
  * Fetch user from both Core and PII databases and merge into InternalUser
@@ -3198,7 +3193,8 @@ app.delete('/Users/:id', async (c) => {
   try {
     const userId = c.req.param('id');
     const tenantId = getTenantIdFromContext(c);
-    const adapters = await resolveScimAccountAdaptersFromContext(c, userId, 'account_delete_retry');
+    // Any lifecycle: a deletion under way (or one a restore brought back) is adopted.
+    const adapters = await resolveScimAccountAdaptersFromContext(c, userId, 'account_delete');
     if (!adapters) {
       return scimError(c, 404, 'The requested resource was not found');
     }
@@ -3210,40 +3206,15 @@ app.delete('/Users/:id', async (c) => {
     );
 
     // Deactivated users remain addressable so a subsequent DELETE can complete deprovisioning.
+    // A deleted (or erased) one is not read back: the runner adopts its deletion.
     const existingUser = await fetchUserWithPII(userId, {
       canonicalProjectionRepository,
       includeInactive: true,
     });
 
-    if (!existingUser) {
-      // A deletion that stopped after the user could no longer be read is finished now.
-      if (await hasUnfinishedAccountDeletion(coreAdapter, { tenantId, userId })) {
-        // The same gate as a first attempt: a hold stops it (the fence refuses one too).
-        if (await findActiveAccountLegalHold(coreAdapter, tenantId, userId)) {
-          return scimError(c, 409, 'User is under legal hold and cannot be deleted');
-        }
-        await deleteScimAccount(c, {
-          coreAdapter,
-          piiAdapter,
-          tenantId,
-          userId,
-          existingUser: { email: null, tenant_id: tenantId },
-        });
-        // The deletion is complete now: recorded as one (the first attempt never got this far).
-        logScimAudit(c, 'scim.user.delete', 'scim_user', userId, { resumed: true }, 'warning');
-        return c.body(null, 204);
-      }
-      return scimError(c, 404, 'The requested resource was not found');
-    }
-
-    const legalHold = await findActiveAccountLegalHold(coreAdapter, tenantId, userId);
-    if (legalHold) {
-      return scimError(c, 409, 'User is under legal hold and cannot be deleted');
-    }
-
     // Check ETag if If-Match header is present
     const ifMatch = c.req.header('If-Match');
-    if (ifMatch) {
+    if (ifMatch && existingUser) {
       const currentEtag = generateEtag(existingUser);
       const requestEtag = parseEtag(ifMatch);
       if (requestEtag !== currentEtag.replace(/^W\/"|"$/g, '')) {
@@ -3251,7 +3222,20 @@ app.delete('/Users/:id', async (c) => {
       }
     }
 
-    await deleteScimAccount(c, { coreAdapter, piiAdapter, tenantId, userId, existingUser });
+    const result = await deleteScimAccount(c, {
+      coreAdapter,
+      piiAdapter,
+      tenantId,
+      userId,
+      existingUser,
+    });
+    if (result.outcome !== 'completed' && result.outcome !== 'accepted') {
+      // A user no longer readable that no deletion holds: gone already.
+      if (!existingUser && result.outcome === 'not_deletable') {
+        return scimError(c, 404, 'The requested resource was not found');
+      }
+      return scimError(c, 409, SCIM_DELETION_REFUSALS[result.outcome]);
+    }
 
     // Audit log (non-blocking) - severity: warning for deletion
     logScimAudit(
@@ -3260,17 +3244,16 @@ app.delete('/Users/:id', async (c) => {
       'scim_user',
       userId,
       {
-        externalId: existingUser.external_id,
+        ...(existingUser ? { externalId: existingUser.external_id } : { resumed: true }),
+        deletion_id: result.deletionId,
+        deletion_status: result.outcome,
       },
       'warning'
     );
 
-    return c.body(null, 204); // No Content
+    // Accepted: durable, finishing in the background (202, no body).
+    return c.body(null, result.outcome === 'accepted' ? 202 : 204);
   } catch (error) {
-    // A hold placed after the check above: the deletion stopped before anything was erased.
-    if (error instanceof AccountDeletionHeldError) {
-      return scimError(c, 409, 'User is under legal hold and cannot be deleted');
-    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM delete user error', { action: 'delete_user' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3539,6 +3522,11 @@ app.post('/Groups', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM create group error', { action: 'create_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3647,6 +3635,11 @@ app.put('/Groups/:id', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM replace group error', { action: 'replace_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3771,6 +3764,11 @@ app.patch('/Groups/:id', async (c) => {
   } catch (error) {
     // The shared membership writer refused a member add (a race past the pre-check).
     if (isRoleTierBelowWildcardError(error)) return scimError(c, 409, SCIM_MEMBER_TIER_REFUSAL);
+    // K3: a member deleted after the member check (a race past it) is refused as the check
+    // refuses a member that does not exist.
+    if (isSubjectRemovedError(error)) {
+      return scimError(c, 400, 'Group member does not exist in this tenant', 'invalidValue');
+    }
     const log = getLogger(c).module('SCIM');
     log.error('SCIM patch group error', { action: 'patch_group' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -4194,6 +4192,7 @@ async function processOperation(
       error as Error
     );
     if (isRoleTierBelowWildcardError(error)) return memberTierRefusalBulkResponse(method, bulkId);
+    if (isSubjectRemovedError(error)) return invalidGroupMemberBulkResponse(method, bulkId);
     if (error instanceof ScimIalCeilingError || error instanceof ScimMaxIALUnavailableError) {
       const refused = error instanceof ScimIalCeilingError;
       const status = refused ? '400' : '503';
@@ -4878,88 +4877,36 @@ async function processUserOperation(
     }
 
     case 'DELETE': {
+      const notFound: ScimBulkOperationResponse = {
+        method: 'DELETE',
+        status: '404',
+        response: {
+          schemas: [SCIM_SCHEMAS.ERROR],
+          status: '404',
+          detail: 'Resource not found',
+        },
+      };
+      // Any lifecycle: a deletion under way is adopted (as DELETE /Users/:id does).
       const adapters = await resolveScimAccountAdapters(
         c.env,
         tenantId,
         resourceId!,
-        'account_delete_retry'
+        'account_delete'
       );
-      if (!adapters) {
-        return {
-          method: 'DELETE',
-          status: '404',
-          response: {
-            schemas: [SCIM_SCHEMAS.ERROR],
-            status: '404',
-            detail: 'Resource not found',
-          },
-        };
-      }
+      if (!adapters) return notFound;
       const { coreAdapter, piiAdapter } = adapters;
       const canonicalProjectionRepository = createCanonicalProjectionRepository(
         coreAdapter,
         piiAdapter,
         tenantId
       );
-      // Delete user
       const existingUser = await fetchUserWithPII(resourceId!, {
         canonicalProjectionRepository,
         includeInactive: true,
       });
-      if (!existingUser) {
-        // A deletion that stopped after the user could no longer be read is finished now.
-        if (await hasUnfinishedAccountDeletion(coreAdapter, { tenantId, userId: resourceId! })) {
-          const held: ScimBulkOperationResponse = {
-            method: 'DELETE',
-            status: '409',
-            response: {
-              schemas: [SCIM_SCHEMAS.ERROR],
-              status: '409',
-              detail: 'User is under legal hold and cannot be deleted',
-            },
-          };
-          // The same gate as a first attempt: a hold stops it (the fence refuses one too).
-          if (await findActiveAccountLegalHold(coreAdapter, tenantId, resourceId!)) return held;
-          try {
-            await deleteScimAccount(c, {
-              coreAdapter,
-              piiAdapter,
-              tenantId,
-              userId: resourceId!,
-              existingUser: { email: null, tenant_id: tenantId },
-            });
-          } catch (error) {
-            if (!(error instanceof AccountDeletionHeldError)) throw error;
-            return held;
-          }
-          return { method: 'DELETE', status: '204' };
-        }
-        return {
-          method: 'DELETE',
-          status: '404',
-          response: {
-            schemas: [SCIM_SCHEMAS.ERROR],
-            status: '404',
-            detail: 'Resource not found',
-          },
-        };
-      }
-
-      const legalHold = await findActiveAccountLegalHold(coreAdapter, tenantId, resourceId!);
-      if (legalHold) {
-        return {
-          method: 'DELETE',
-          status: '409',
-          response: {
-            schemas: [SCIM_SCHEMAS.ERROR],
-            status: '409',
-            detail: 'User is under legal hold and cannot be deleted',
-          },
-        };
-      }
 
       // Check ETag if version provided
-      if (version) {
+      if (version && existingUser) {
         const currentEtag = generateEtag(existingUser);
         if (version !== currentEtag.replace(/^W\/"|"$/g, '')) {
           return {
@@ -4975,33 +4922,25 @@ async function processUserOperation(
         }
       }
 
-      // The whole deletion, as DELETE /Users/:id does (it used to delete the runtime user only,
-      // leaving its tombstone, PII and directory routes behind).
-      try {
-        await deleteScimAccount(c, {
-          coreAdapter,
-          piiAdapter,
-          tenantId,
-          userId: resourceId!,
-          existingUser,
-        });
-      } catch (error) {
-        // A hold placed after the check above: the deletion stopped before anything was erased.
-        if (!(error instanceof AccountDeletionHeldError)) throw error;
-        return {
-          method: 'DELETE',
-          status: '409',
-          response: {
-            schemas: [SCIM_SCHEMAS.ERROR],
-            status: '409',
-            detail: 'User is under legal hold and cannot be deleted',
-          },
-        };
-      }
-
+      // The whole deletion, as DELETE /Users/:id does.
+      const result = await deleteScimAccount(c, {
+        coreAdapter,
+        piiAdapter,
+        tenantId,
+        userId: resourceId!,
+        existingUser,
+      });
+      if (result.outcome === 'completed') return { method: 'DELETE', status: '204' };
+      if (result.outcome === 'accepted') return { method: 'DELETE', status: '202' };
+      if (!existingUser && result.outcome === 'not_deletable') return notFound;
       return {
         method: 'DELETE',
-        status: '204',
+        status: '409',
+        response: {
+          schemas: [SCIM_SCHEMAS.ERROR],
+          status: '409',
+          detail: SCIM_DELETION_REFUSALS[result.outcome],
+        },
       };
     }
 

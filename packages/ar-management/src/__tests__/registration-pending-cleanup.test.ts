@@ -1,8 +1,11 @@
 /**
  * The clean-up of unfinished sign-ups (registration-pending-cleanup.ts), over a real Core store
  * with the migrations applied: an expired mark's account checked again, then deleted by the shared
- * saga (no address fingerprint, system audit without PII), kept when proven, postponed when held,
- * unpublished or failed, and bounded by the tenant's switch and per-run limits.
+ * deletion runner (no address fingerprint, system audit without PII), kept when proven, postponed
+ * when held, unpublished or failed, and bounded by the tenant's switch and per-run limits. The
+ * runner's result is taken as spec S6 PR 2a §7 says: completed → audit and mark dropped; accepted →
+ * mark kept; superseded or a creation in flight → postponed; held → postponed (24 h); another
+ * deletion under way or not deletable → mark dropped.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter, Env, Logger } from '@authrim/ar-lib-core';
@@ -43,6 +46,12 @@ const { processRegistrationPendingCleanup } = await import('../registration-pend
 
 const TENANT = 'tenant-a';
 const NOW = 2_000_000_000_000;
+const result = (outcome: string) => ({
+  outcome,
+  deletionId: 'account-delete:x',
+  retentionDays: 30,
+});
+const COMPLETED = result('completed');
 const NOW_SECONDS = NOW / 1000;
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger;
 
@@ -120,6 +129,16 @@ function marks() {
     .all() as Array<{ user_id: string; expires_at: number }>;
 }
 
+function pendingMark(userId: string) {
+  return core.db
+    .prepare(
+      `SELECT registration_pending_created_at AS created_at,
+              registration_pending_expires_at AS expires_at
+         FROM identity_accounts WHERE user_id = ?`
+    )
+    .get(userId);
+}
+
 const run = () =>
   processRegistrationPendingCleanup(
     env,
@@ -143,26 +162,17 @@ beforeEach(() => {
       lifecycleState: 'active',
     },
   ]);
-  mocks.deleteAccount.mockResolvedValue({ status: 'deleted' });
+  mocks.deleteAccount.mockResolvedValue(COMPLETED);
 });
 
 describe('the clean-up of unfinished sign-ups', () => {
   it('finishes a deletion that failed after the core moved, and writes a lost audit', async () => {
-    // Deleted in the core, its directory removal not yet made ready: resumed.
-    // A deletion this clean-up began (its mark's created_at 0), stopped after the core moved.
-    account('user-resume', { lifecycle: 'deleted' });
+    // A deletion this clean-up began (its mark's created_at 0), stopped after the core moved:
+    // resumed through the runner (which adopts it from its stored plan).
+    account('user-resume', { lifecycle: 'deleting' });
     mark('user-resume', NOW_SECONDS - 2, 'email_code', 0);
-    core.db
-      .prepare(
-        `INSERT INTO core_event_outbox (id, tenant_id, outbox_kind, topic, event_type,
-           subject_type, subject_id, route_generation, route_schema_version, hmac_key_generation,
-           payload_json, status, attempt_count, created_at, updated_at)
-         VALUES ('ob-1', ?, 'account_routing', 'account.routing', 'account_deleted',
-           'account', 'account:user-resume', 1, 1, 1, '{}', 'prepared', 0, 1, 1)`
-      )
-      .run(TENANT);
-    // Deleted by this clean-up before, its audit lost: written now; one an administrator
-    // deleted keeps its own record.
+    // Deleted by this clean-up before, its audit lost: the runner finds it complete, the audit is
+    // written now; one an administrator deleted keeps its own record.
     account('user-audit', { lifecycle: 'deleted' });
     mark('user-audit', NOW_SECONDS - 100, 'email_code', 0);
     // Deleted (or being deleted) by an administrator: never taken over, never audited here.
@@ -170,11 +180,12 @@ describe('the clean-up of unfinished sign-ups', () => {
     mark('user-admin', NOW_SECONDS - 1);
 
     await expect(run()).resolves.toMatchObject({ deleted: 2, already_deleted: 1 });
-    expect(mocks.deleteAccount).toHaveBeenCalledTimes(1);
-    expect(mocks.deleteAccount).toHaveBeenCalledWith(
-      env,
-      expect.objectContaining({ userId: 'user-resume' })
-    );
+    expect(mocks.deleteAccount).toHaveBeenCalledTimes(2);
+    expect(
+      (mocks.deleteAccount.mock.calls as unknown as Array<[Env, { userId: string }]>)
+        .map((call) => call[1].userId)
+        .sort()
+    ).toEqual(['user-audit', 'user-resume']);
     expect(
       (
         mocks.createAuditLog.mock.calls as unknown as Array<
@@ -229,7 +240,7 @@ describe('the clean-up of unfinished sign-ups', () => {
     mocks.deleteAccount.mockImplementation(async (_env: Env, input: { userId: string }) => {
       if (input.userId.startsWith('user-own-'))
         throw new Error('account_directory_removal_route_missing');
-      return { status: 'deleted' };
+      return COMPLETED;
     });
     await expect(run()).resolves.toMatchObject({ deleted: 1, failed: 5 });
     expect(marks().map((row) => row.user_id)).not.toContain('user-next');
@@ -243,7 +254,7 @@ describe('the clean-up of unfinished sign-ups', () => {
     mocks.deleteAccount.mockImplementation(async (_env: Env, input: { userId: string }) => {
       if (input.userId.startsWith('user-own-'))
         throw new Error('account_directory_removal_route_missing');
-      return { status: 'deleted' };
+      return COMPLETED;
     });
     // One shard: the sixth begun deletion still comes round (one further on every other run).
     await run();
@@ -308,7 +319,7 @@ describe('the clean-up of unfinished sign-ups', () => {
     mocks.deleteAccount.mockImplementation(async (_env: Env, input: { userId: string }) => {
       if (input.userId.startsWith('user-own-'))
         throw new Error('account_directory_removal_route_missing');
-      return { status: 'deleted' };
+      return COMPLETED;
     });
     mocks.settings = { 'account-lifecycle.registration.cleanup_max_per_run': 1 };
     const twoShards = () =>
@@ -426,10 +437,9 @@ describe('the clean-up of unfinished sign-ups', () => {
   });
 
   it('counts a hold placed after the first check as held', async () => {
-    const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
     account('user-held');
     mark('user-held');
-    mocks.deleteAccount.mockRejectedValueOnce(new AccountDeletionHeldError());
+    mocks.deleteAccount.mockResolvedValueOnce(result('held'));
     await expect(run()).resolves.toMatchObject({ held: 1, failed: 0 });
     expect(marks()).toEqual([{ user_id: 'user-held', expires_at: NOW_SECONDS + 24 * 3600 }]);
   });
@@ -451,14 +461,20 @@ describe('the clean-up of unfinished sign-ups', () => {
         userId: 'user-a',
         core: core.adapter,
         pii,
+        kind: 'delete',
+        source: 'registration_cleanup',
         email: null,
         tombstone: {
           deletedBy: 'system',
           reason: 'registration_abandoned',
           metadata: { source: 'registration_cleanup', flow: 'email_code' },
         },
+        actor: expect.objectContaining({ admin_user_id: 'system' }) as unknown,
+        requestedAtMs: NOW,
       })
     );
+    // Not a new request of its own: a later administrator's request is never superseded by it.
+    expect(mocks.deleteAccount.mock.calls[0][1]).not.toHaveProperty('newRequest');
     expect(marks().map((row) => row.user_id)).toEqual(['user-b']);
     expect(mocks.createAuditLog).toHaveBeenCalledWith(
       env,
@@ -523,7 +539,7 @@ describe('the clean-up of unfinished sign-ups', () => {
     account('user-fail');
     mark('user-fail', NOW_SECONDS - 1);
     mocks.deleteAccount.mockImplementation(async (_env: Env, input: { userId: string }) => {
-      if (input.userId === 'user-held') return { status: 'held', holdId: 'hold-1' };
+      if (input.userId === 'user-held') return result('held');
       throw new Error('account_directory_removal_route_missing');
     });
 
@@ -571,5 +587,65 @@ describe('the clean-up of unfinished sign-ups', () => {
     mocks.settings = { 'account-lifecycle.registration.cleanup_max_per_run': 1 };
     await expect(run()).resolves.toMatchObject({ deleted: 1 });
     expect(marks().map((row) => row.user_id)).toEqual(['user-b']);
+  });
+  it('keeps the mark of an accepted deletion as its own, and audits it once it completes', async () => {
+    account('user-a');
+    mark('user-a', NOW_SECONDS - 5);
+    mocks.deleteAccount.mockResolvedValueOnce(result('accepted'));
+    await expect(run()).resolves.toMatchObject({ deletion_accepted: 1, deleted: 0 });
+    // This clean-up's now (created_at 0, its decision time kept); no audit yet.
+    expect(pendingMark('user-a')).toEqual({ created_at: 0, expires_at: NOW_SECONDS });
+    expect(mocks.createAuditLog).not.toHaveBeenCalled();
+    // The runner moved it to deleting; the next run resumes it and the runner completes it.
+    core.db
+      .prepare("UPDATE identity_accounts SET lifecycle_state = 'deleting' WHERE user_id = 'user-a'")
+      .run();
+    await expect(run()).resolves.toMatchObject({ deleted: 1 });
+    expect(mocks.createAuditLog).toHaveBeenCalledTimes(1);
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      env,
+      expect.objectContaining({ resourceId: 'user-a', createdAt: NOW_SECONDS * 1000 })
+    );
+    expect(marks()).toEqual([]);
+  });
+
+  it.each(['superseded', 'creation_in_flight'])(
+    'postpones a deletion the runner refused for now (%s)',
+    async (outcome) => {
+      account('user-a');
+      mark('user-a', NOW_SECONDS - 5);
+      mocks.deleteAccount.mockResolvedValueOnce(result(outcome));
+      await expect(run()).resolves.toMatchObject({ deletion_postponed: 1, deleted: 0 });
+      // No longer this clean-up's: moved later (24 h).
+      expect(pendingMark('user-a')).toEqual({
+        created_at: NOW_SECONDS,
+        expires_at: NOW_SECONDS + 24 * 3600,
+      });
+      expect(mocks.createAuditLog).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each(['deletion_in_progress', 'not_deletable'])(
+    'drops the mark of a deletion the runner refused for good (%s)',
+    async (outcome) => {
+      account('user-a');
+      mark('user-a', NOW_SECONDS - 5);
+      mocks.deleteAccount.mockResolvedValueOnce(result(outcome));
+      await expect(run()).resolves.toMatchObject({ deletion_skipped: 1, deleted: 0 });
+      expect(marks()).toEqual([]);
+      expect(mocks.createAuditLog).not.toHaveBeenCalled();
+    }
+  );
+
+  it('takes its own deletion an earlier saga finished as completed (not deletable any more)', async () => {
+    account('user-old', { lifecycle: 'deleted' });
+    mark('user-old', NOW_SECONDS - 7, 'email_code', 0);
+    mocks.deleteAccount.mockResolvedValueOnce(result('not_deletable'));
+    await expect(run()).resolves.toMatchObject({ deleted: 1 });
+    expect(mocks.createAuditLog).toHaveBeenCalledWith(
+      env,
+      expect.objectContaining({ resourceId: 'user-old', createdAt: (NOW_SECONDS - 7) * 1000 })
+    );
+    expect(marks()).toEqual([]);
   });
 });

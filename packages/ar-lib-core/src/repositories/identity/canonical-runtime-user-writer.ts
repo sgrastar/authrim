@@ -11,6 +11,7 @@ import { getCurrentTimestamp } from '../base';
 import { createLogger } from '../../utils/logger';
 import {
   mutateAccountPiiRecord,
+  serializeAccountWebhookSnapshots,
   tombstoneAccountPiiRecordStatement,
   type AccountWebhookSnapshotEntry,
 } from '../pii/account-pii-record';
@@ -812,7 +813,7 @@ export class CanonicalRuntimeUserWriter {
       accountId,
       subjectId,
       ...(nextEmail === null ? { removeFields: ['email'] } : { setFields: { email: nextEmail } }),
-      extraBatchStatements: ({ previous, nextWebhookSnapshots, now }) => {
+      extraBatchStatements: ({ previous, nextWebhookSnapshots, now, rowAccountId }) => {
         if (!shouldNotify || !snapshotOwner?.user_id) {
           return {};
         }
@@ -846,6 +847,10 @@ export class CanonicalRuntimeUserWriter {
               registrationState: snapshotOwner.registration_state,
               changedField: 'email',
               occurredAt: now,
+              attemptSnapshot: {
+                accountId: rowAccountId,
+                webhookSnapshotJson: serializeAccountWebhookSnapshots(updatedSnapshots) ?? '',
+              },
             }),
           ],
         };

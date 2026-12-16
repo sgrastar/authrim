@@ -38,7 +38,7 @@ interface ConsolidatedAuditArg {
 function auditArgOf(mock: { mock: { calls: unknown[][] } }, call = 0): ConsolidatedAuditArg {
   return mock.mock.calls[call][2] as ConsolidatedAuditArg;
 }
-function makeDb(over: Partial<FakeState> = {}) {
+function makeDb(over: Partial<FakeState> = {}, rowStatus = 'pending') {
   const state: FakeState = {
     catalogRow: { revision: 3, plan_json: JSON.stringify(plan) },
     resultRow: null,
@@ -62,6 +62,8 @@ function makeDb(over: Partial<FakeState> = {}) {
         return state.writeToken === null ? null : { write_token: state.writeToken };
       }
       if (sql.startsWith('SELECT * FROM dynamic_group_evaluations')) return state.resultRow;
+      if (sql.startsWith('SELECT status FROM dynamic_group_evaluations'))
+        return { status: rowStatus };
       if (sql.startsWith('SELECT iceberg_state AS state FROM core_audit_events')) {
         return state.publicationState === null ? null : { state: state.publicationState };
       }
@@ -83,9 +85,10 @@ function makeDb(over: Partial<FakeState> = {}) {
 }
 
 const INSERT_SQL = `INSERT INTO dynamic_group_evaluations(tenant_id, eval_kind, eval_key, user_id, input_revision) VALUES (?, 'user_evaluation', ?, ?, 0) ON CONFLICT(tenant_id, eval_kind, eval_key) DO NOTHING`;
-const CLAIM_SQL = `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ?`;
+const CLAIM_SQL = `UPDATE dynamic_group_evaluations SET lease_token = ?, lease_until = ?, attempts = attempts + 1 WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_until <= ? AND status <> 'erased'`;
 const ERROR_SQL =
-  "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ?";
+  "UPDATE dynamic_group_evaluations SET lease_until = 0, error_code = ? WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ? AND lease_token = ? AND status <> 'erased'";
+const STATUS_SQL = `SELECT status FROM dynamic_group_evaluations WHERE tenant_id = ? AND eval_kind = 'user_evaluation' AND eval_key = ?`;
 const input = { attributes: { email_domain: 'example.com' }, sources: {} };
 const expectedEvaluation = evaluateGroups(plan, input);
 
@@ -142,8 +145,23 @@ describe('evaluate', () => {
       expect(state.calls).toEqual([
         { kind: 'execute', sql: INSERT_SQL, params: [TENANT, USER, USER] },
         { kind: 'execute', sql: CLAIM_SQL, params: ['uuid-1', NOW + 60_000, TENANT, USER, NOW] },
+        { kind: 'queryOne', sql: STATUS_SQL, params: [TENANT, USER], options: undefined },
       ]);
     }
+  });
+
+  it("refuses the claim of a deleted subject's tombstone as group_subject_erased (K6m)", async () => {
+    const { db, state } = makeDb({ claimRows: 0 }, 'erased');
+    const { reader } = makeReader([V]);
+    await expect(
+      new DynamicGroupStore(db, TENANT, publication).evaluate(USER, reader)
+    ).rejects.toThrow('group_subject_erased');
+    // Nothing after the refused claim: no load, no lease release.
+    expect(state.calls).toEqual([
+      { kind: 'execute', sql: INSERT_SQL, params: [TENANT, USER, USER] },
+      { kind: 'execute', sql: CLAIM_SQL, params: ['uuid-1', NOW + 60_000, TENANT, USER, NOW] },
+      { kind: 'queryOne', sql: STATUS_SQL, params: [TENANT, USER], options: undefined },
+    ]);
   });
 
   it('records group_catalog_missing on the lease when no catalog exists', async () => {

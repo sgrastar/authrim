@@ -1,6 +1,7 @@
 import {
   getTenantIdFromContext,
   requireDedicatedAdminDatabaseAdapter,
+  writeIdentifierImportBatch,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import {
@@ -217,6 +218,7 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
   let foreign = 0;
   const now = Date.now();
   const written: Array<{ row: ImportRow; old: string | undefined }> = [];
+  let refusedAccounts = new Set<string>();
   for (const row of rows) {
     const current = existing.get(row.accountId);
     const holder = takenBy.get(row.value);
@@ -254,7 +256,11 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
     // The batch checks at write time what it read: the value is not retired, the account still
     // holds the value being replaced (or none), and the replaced one is retired in the same batch.
     // Any check failing rolls the whole batch back: 409, retry.
-    const statements: Array<{ sql: string; params: unknown[] }> = [];
+    // The statements of each written row, so a retry without some rows can be built.
+    const rowStatements = new Map<
+      (typeof written)[number]['row'],
+      Array<{ sql: string; params: unknown[] }>
+    >();
     try {
       const oldMade = await hmacScopedValues(
         c.env,
@@ -265,6 +271,8 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
       );
       let oldIndex = 0;
       for (const { row, old } of written) {
+        const statements: Array<{ sql: string; params: unknown[] }> = [];
+        rowStatements.set(row, statements);
         const holds = [tenantId, source, row.accountId];
         const rowId = `source:${tenantId}:${source}:${row.accountId}`;
         statements.push(
@@ -317,7 +325,22 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
       return retiredValuesFailure(c, error);
     }
     try {
-      await adapter.batch(statements);
+      // K6: an account being deleted refuses the rows written for it; they are dropped and the
+      // rest written.
+      const outcome = await writeIdentifierImportBatch({
+        db: adapter,
+        tenantId,
+        rows: written,
+        accountIdOf: ({ row }) => row.accountId,
+        statementsFor: (rows) => rows.flatMap(({ row }) => rowStatements.get(row) ?? []),
+        now: () => now,
+      });
+      for (const { old } of outcome.refused) {
+        if (old === undefined) created--;
+        else replaced--;
+      }
+      refusedAccounts = new Set(outcome.refused.map(({ row }) => row.accountId));
+      written.splice(0, written.length, ...outcome.written);
     } catch {
       // A concurrent import took an account or a value, or changed what was read: nothing of this
       // one was written.
@@ -380,15 +403,21 @@ export async function adminIdentifierSourceImportHandler(c: AdminContext): Promi
       metadata: { created, replaced, unchanged },
       severity: 'warning',
     });
-    if (gone.size > 0) {
+    if (gone.size > 0 || refusedAccounts.size > 0) {
       return c.json(
         {
           error: 'invalid_request',
           error_description:
             'Some accounts were deleted during the import; the rows for them were removed',
+          // `account_deleted`: the account's deletion refused the row (K6);
+          // `unknown_account`: the account was gone by the re-check after the write.
           row_errors: records
-            .filter(({ fields }) => gone.has(fields[0]))
-            .map(({ line }) => ({ row: line, column: 'account', code: 'unknown_account' })),
+            .filter(({ fields }) => gone.has(fields[0]) || refusedAccounts.has(fields[0]))
+            .map(({ line, fields }) => ({
+              row: line,
+              column: 'account',
+              code: refusedAccounts.has(fields[0]) ? 'account_deleted' : 'unknown_account',
+            })),
           created,
           replaced,
           unchanged,

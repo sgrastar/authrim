@@ -2,9 +2,11 @@
  * The clean-up of an unfinished sign-up whose account route was never published
  * (registration-pending-cleanup.ts, cleanUpUnpublished), over a real Core store: taken only once
  * its creation has stood still (so a provisioning token's resume, #772, and a re-send that moved
- * it keep it), its operation given up first, its removal prepared on its creation's route with
- * the move to `deleting` and its publication blocked, its reserved Control allocation released
- * and a committed one counted.
+ * it keep it), its operation given up first, then deleted by the real deletion runner on its
+ * creation's route (the move to `deleting` with its publication blocked and its accept row, over
+ * the real Core, PII and Admin schemas of account-deletion-fixture), its reserved Control
+ * allocation released and a committed one counted. The directory worker is played by the runner's
+ * immediate attempt, which completes the account's removal rows.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -14,7 +16,8 @@ import {
   type Env,
   type Logger,
 } from '@authrim/ar-lib-core';
-import { openCoreStore } from './helpers/core-schema-sqlite';
+import type { AccountDeletionPorts } from '../account-deletion-runner';
+import { deletionFixture, type DeletionFixture } from './helpers/account-deletion-fixture';
 
 const LOOKUP_KEY = { generation: 1, secret: '0123456789abcdef0123456789abcdef' };
 
@@ -28,7 +31,14 @@ const mocks = vi.hoisted(() => ({
   kv: new Map<string, string>(),
 }));
 
-vi.mock('../account-deletion', () => ({ deleteAccount: mocks.deleteAccount }));
+vi.mock('../account-deletion', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-deletion')>()),
+  deleteAccount: mocks.deleteAccount,
+}));
+vi.mock('../account-tombstone-write', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-tombstone-write')>()),
+  prepareAccountTombstone: async () => ({ emailBlindIndex: null, retentionDays: 30 }),
+}));
 vi.mock('../account-legal-hold-guard', () => ({ findActiveAccountLegalHold: mocks.hold }));
 vi.mock('../cross-shard-account-list', () => ({
   CrossShardAccountExactSearchService: class {
@@ -46,8 +56,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     createAuditLog: mocks.createAuditLog,
-    isDatabaseSource: (source: unknown) => source !== undefined && source !== null,
-    ensureDatabaseAdapter: (source: unknown) => source,
     // The operations are in the same Core store here.
     resolveAuthCorePersistenceAdapterFromEnv: async () => mocks.operationsAdapter,
     resolveEffectiveSettings: vi.fn(async () => ({
@@ -59,6 +67,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 
 const { processRegistrationPendingCleanup } = await import('../registration-pending-cleanup');
+const { deleteAccount: runDeletion } =
+  await vi.importActual<typeof import('../account-deletion')>('../account-deletion');
 
 const TENANT = 'tenant-a';
 const NOW = 2_000_000_000_000;
@@ -67,15 +77,13 @@ const USER = 'user-unpublished';
 const ACCOUNT = `account:${USER}`;
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as unknown as Logger;
 
-let db: ReturnType<typeof openCoreStore>['db'];
+let fixture: DeletionFixture;
+let db: DeletionFixture['core']['db'];
 let core: DatabaseAdapter;
-const piiQueryOne = vi.fn(async (): Promise<unknown> => null);
-const pii = {
-  queryOne: piiQueryOne,
-  query: vi.fn(async () => []),
-} as unknown as DatabaseAdapter;
+/** Per test: the runner's ports changed (a failure injected). */
+let portOverrides: Partial<AccountDeletionPorts> = {};
 const env = {
-  TDB_PII_1: pii,
+  TDB_PII_1: null as unknown,
   CONTROL: { releaseAccountRoute: mocks.releaseAccountRoute },
   AUTHRIM_CONFIG: {
     get: async (key: string) => mocks.kv.get(key) ?? null,
@@ -196,39 +204,52 @@ const run = () =>
 const one = <T>(sql: string, ...params: Array<string | number>) =>
   db.prepare(sql).get(...params) as T;
 
+/** The real deletion runner, over the fixture's stores. */
+async function viaRunner(callEnv: Env, input: Parameters<typeof runDeletion>[1]) {
+  return runDeletion(callEnv, {
+    ...input,
+    ports: fixture.ports(
+      {
+        stores: {
+          core: input.core,
+          pii: input.pii,
+          admin: fixture.admin.adapter,
+          metadata: fixture.metadata.adapter,
+        },
+        attemptImmediate: directoryCompletes,
+        ...portOverrides,
+      },
+      input.userId
+    ),
+  });
+}
+
+/** The directory worker: every removal row of the account succeeds. */
+async function directoryCompletes(): Promise<void> {
+  db.prepare(
+    `UPDATE core_event_outbox SET status = 'succeeded', completed_at = ?
+      WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'
+        AND subject_id = ? AND status <> 'succeeded'`
+  ).run(NOW_SECONDS, ACCOUNT);
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.kv.clear();
-  const store = openCoreStore(TENANT);
-  db = store.db;
-  // As D1: the removal's prepare runs as one batch.
-  core = { ...store.adapter, getType: () => 'd1' };
+  fixture?.close();
+  fixture = deletionFixture();
+  fixture.now.ms = NOW;
+  db = fixture.core.db;
+  core = fixture.core.adapter;
+  (env as unknown as Record<string, unknown>).TDB_PII_1 = fixture.pii.adapter;
+  portOverrides = {};
   mocks.operationsAdapter = core;
   // The account was written, so its allocation is committed (Control never releases one).
   mocks.releaseAccountRoute.mockRejectedValue(
     new Error('control_account_allocation_release_committed')
   );
-  // The shared saga, as far as this store: its removal prepared through the job's hook.
-  mocks.deleteAccount.mockImplementation(
-    async (
-      _env: Env,
-      input: {
-        tenantId: string;
-        userId: string;
-        core: DatabaseAdapter;
-        pii: DatabaseAdapter;
-        prepareRemoval?: (removal: object) => Promise<unknown>;
-      }
-    ) => {
-      await input.prepareRemoval?.({
-        tenantId: input.tenantId,
-        userId: input.userId,
-        core: input.core,
-        pii: input.pii,
-      });
-      return { status: 'deleted' };
-    }
-  );
+  // The real runner, over the fixture's stores (the env's are the same databases).
+  mocks.deleteAccount.mockImplementation(viaRunner);
 });
 
 describe('the clean-up of an unfinished sign-up whose route was never published', () => {
@@ -244,14 +265,14 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
-    // Moved to deleting (publication disabled), its publication blocked, its removal prepared
-    // with what the creation reserved (account id and address).
+    // Deleted (publication disabled), its publication blocked, its removal made of what the
+    // creation reserved (account id and address) and completed by the directory.
     expect(
       one(
         'SELECT lifecycle_state, directory_publication_state FROM identity_accounts WHERE id = ?',
         ACCOUNT
       )
-    ).toEqual({ lifecycle_state: 'deleting', directory_publication_state: 'disabled' });
+    ).toEqual({ lifecycle_state: 'deleted', directory_publication_state: 'disabled' });
     expect(
       one(
         `SELECT status, last_error_code FROM core_event_outbox
@@ -259,31 +280,37 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
         ACCOUNT
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
-    const removal = one<{ status: string; payload_json: string }>(
-      `SELECT status, payload_json FROM core_event_outbox
-        WHERE outbox_kind = 'account_routing' AND subject_id = ? AND event_type = 'account_deleted'`,
-      ACCOUNT
+    const removals = db
+      .prepare(
+        `SELECT id, status, payload_json FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND subject_id = ? AND event_type = 'account_deleted'`
+      )
+      .all(ACCOUNT) as Array<{ id: string; status: string; payload_json: string }>;
+    expect(removals.filter((row) => row.id.endsWith(':accept'))).toHaveLength(1);
+    expect(removals.every((row) => row.status === 'succeeded')).toBe(true);
+    const payloads = removals.map(
+      (row) =>
+        JSON.parse(row.payload_json) as {
+          indexes: Array<{ indexKind: string }>;
+          routeProjection: { targets: Array<{ bindingRef: string }> };
+        }
     );
-    expect(removal.status).toBe('prepared');
-    const payload = JSON.parse(removal.payload_json) as {
-      scope: string;
-      indexes: Array<{ indexKind: string }>;
-      routeProjection: { targets: Array<{ bindingRef: string }> };
-    };
-    expect(payload.scope).toBe('account');
-    expect(payload.indexes.map((index) => index.indexKind).sort()).toEqual([
-      'account_id',
-      'email_exact',
-    ]);
-    expect(payload.routeProjection.targets.map((target) => target.bindingRef)).toEqual([
-      'TDB_CORE_1',
-      'TDB_PII_1',
-    ]);
-    // The deletion is the shared saga's, with the unfinished sign-up's tombstone and no address.
+    expect(
+      [...new Set(payloads.flatMap((p) => p.indexes.map((index) => index.indexKind)))].sort()
+    ).toEqual(['account_id', 'email_exact']);
+    for (const payload of payloads) {
+      expect(payload.routeProjection.targets.map((target) => target.bindingRef)).toEqual([
+        'TDB_CORE_1',
+        'TDB_PII_1',
+      ]);
+    }
+    // The deletion is the runner's, with the unfinished sign-up's tombstone and no address.
     expect(mocks.deleteAccount).toHaveBeenCalledWith(
       env,
       expect.objectContaining({
         userId: USER,
+        kind: 'delete',
+        source: 'registration_cleanup',
         email: null,
         tombstone: expect.objectContaining({ reason: 'registration_abandoned' }) as unknown,
       })
@@ -384,21 +411,20 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
   it('changes nothing when a publication succeeds between the check and the removal', async () => {
     await unpublished();
     mocks.deleteAccount.mockImplementationOnce(
-      async (
-        _env: Env,
-        input: { prepareRemoval: (removal: object) => Promise<unknown> } & object
-      ) => {
+      async (callEnv: Env, input: Parameters<typeof runDeletion>[1]) => {
         // The worker published it meanwhile.
         db.prepare(
           `UPDATE core_event_outbox SET status = 'succeeded', completed_at = 1
             WHERE outbox_kind = 'account_routing' AND event_type = 'account_created'`
         ).run();
-        await input.prepareRemoval({ ...input });
-        return { status: 'deleted' };
+        return viaRunner(callEnv, input);
       }
     );
 
-    await expect(run()).resolves.toMatchObject({ failed: 1 });
+    // The runner's acceptance is refused (its unpublished guard no longer holds): nothing deleted.
+    const counts = await run();
+    expect(counts.deleted_unpublished).toBe(0);
+    expect(counts.deletion_accepted).toBe(0);
     expect(
       one(
         'SELECT lifecycle_state, directory_publication_state FROM identity_accounts WHERE id = ?',
@@ -414,17 +440,19 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
 
   it('resumes its own unpublished deletion that stopped after the account moved', async () => {
     await unpublished();
-    // The first attempt stops after its removal was prepared (the account moved to deleting).
-    mocks.deleteAccount.mockImplementationOnce(
-      async (
-        _env: Env,
-        input: { prepareRemoval: (removal: object) => Promise<unknown> } & object
-      ) => {
-        await input.prepareRemoval({ ...input });
-        throw new Error('account_pii_erasure_batch_failed');
-      }
-    );
-    await expect(run()).resolves.toMatchObject({ failed: 1 });
+    // The first attempt stops after its acceptance (the account moved to deleting): the
+    // deletion holds the account, so it is accepted (finishing later), its mark this clean-up's.
+    portOverrides = {
+      eraseIdentifierValues: async () => {
+        throw new Error('identifier_store_down');
+      },
+    };
+    await expect(run()).resolves.toMatchObject({ deletion_accepted: 1, failed: 0 });
+    expect(one('SELECT lifecycle_state FROM identity_accounts WHERE id = ?', ACCOUNT)).toEqual({
+      lifecycle_state: 'deleting',
+    });
+    expect(mocks.createAuditLog).not.toHaveBeenCalled();
+    portOverrides = {};
     expect(
       one<{ created_at: number }>(
         'SELECT registration_pending_created_at AS created_at FROM identity_accounts WHERE id = ?',
@@ -432,14 +460,27 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       )
     ).toEqual({ created_at: 0 });
 
-    // The next run resumes it as it is (nothing checked again), adopting the prepared removal.
+    // The next run resumes it as it is (nothing checked again): the runner adopts its plan.
     await expect(run()).resolves.toMatchObject({ deleted_unpublished: 1 });
     expect(mocks.deleteAccount).toHaveBeenCalledTimes(2);
+    expect(one('SELECT lifecycle_state FROM identity_accounts WHERE id = ?', ACCOUNT)).toEqual({
+      lifecycle_state: 'deleted',
+    });
+    // One accept row (the same deletion both times), every removal row completed.
     expect(
       one(
-        `SELECT COUNT(*) AS n FROM core_event_outbox WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'`
+        `SELECT COUNT(*) AS n FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'
+            AND id LIKE '%:accept'`
       )
     ).toEqual({ n: 1 });
+    expect(
+      one(
+        `SELECT COUNT(*) AS n FROM core_event_outbox
+          WHERE outbox_kind = 'account_routing' AND event_type = 'account_deleted'
+            AND status <> 'succeeded'`
+      )
+    ).toEqual({ n: 0 });
     expect(mocks.createAuditLog).toHaveBeenCalledOnce();
     expect(mocks.createAuditLog).toHaveBeenCalledWith(
       env,
@@ -460,20 +501,19 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
     const repository = new AccountCreationOperationRepository(core);
     const execute = core.execute.bind(core);
     let resumed = false;
-    core = {
-      ...core,
-      execute: async (sql: string, params?: unknown[]) => {
-        if (
-          !resumed &&
-          sql.includes("SET status = 'blocked', last_error_code = 'registration_abandoned'")
-        ) {
-          resumed = true;
-          const found = await repository.findByAccountId({ tenantId: TENANT, accountId: ACCOUNT });
-          await repository.touch(found!.operation, NOW_SECONDS);
-        }
-        return execute(sql, params);
-      },
+    const wrapped = Object.create(core) as DatabaseAdapter;
+    wrapped.execute = async (sql: string, params?: unknown[]) => {
+      if (
+        !resumed &&
+        sql.includes("SET status = 'blocked', last_error_code = 'registration_abandoned'")
+      ) {
+        resumed = true;
+        const found = await repository.findByAccountId({ tenantId: TENANT, accountId: ACCOUNT });
+        await repository.touch(found!.operation, NOW_SECONDS);
+      }
+      return execute(sql, params);
     };
+    core = wrapped;
     mocks.operationsAdapter = core;
 
     await expect(run()).resolves.toMatchObject({ route_unpublished: 1, deleted_unpublished: 0 });
@@ -532,7 +572,16 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
 
   it('keeps the account under a hold placed meanwhile, its creation given up', async () => {
     await unpublished();
-    mocks.deleteAccount.mockResolvedValueOnce({ status: 'held', holdId: 'hold-1' });
+    // A hold placed between the clean-up's own check and the runner's acceptance.
+    mocks.deleteAccount.mockImplementationOnce(
+      async (callEnv: Env, input: Parameters<typeof runDeletion>[1]) => {
+        db.prepare(
+          `UPDATE identity_accounts SET legal_hold_state = 'active', legal_hold_active = 1,
+              active_legal_hold_id = 'hold-1' WHERE id = ?`
+        ).run(ACCOUNT);
+        return viaRunner(callEnv, input);
+      }
+    );
 
     await expect(run()).resolves.toMatchObject({ held: 1 });
     // A creation under a hold is not resumed; nothing of the account is released.
@@ -565,7 +614,7 @@ describe('the clean-up of an unfinished sign-up whose route was never published'
       )
     ).toEqual({ status: 'blocked', last_error_code: 'registration_abandoned' });
     expect(one('SELECT lifecycle_state FROM identity_accounts WHERE id = ?', ACCOUNT)).toEqual({
-      lifecycle_state: 'deleting',
+      lifecycle_state: 'deleted',
     });
   });
 

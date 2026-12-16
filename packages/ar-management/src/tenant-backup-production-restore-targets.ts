@@ -5,6 +5,8 @@ import {
   type Env,
 } from '@authrim/ar-lib-core';
 import { resolveBackupTenantDatabaseResources } from '@authrim/ar-lib-core/services/tenant-portability/database-resources';
+import { resolveTenantAssignedDatabaseSourcesFromRegistry } from '@authrim/ar-lib-core/services/tenant-database-resolver';
+import type { AccountDeletionReassertTarget } from './account-deletion-reassert';
 import { resolveFixedBackupDatabaseResources } from '@authrim/ar-lib-core/services/tenant-portability/fixed-database-resources';
 import {
   phase8SqliteRestoreTargetRole,
@@ -264,6 +266,56 @@ export function createProductionTenantBackupRestoreTargets(input: { env: Env; te
     },
     async databaseForRole(context: TenantBackupStepContext, role: Phase8SqliteRestoreTargetRole) {
       return (await resolve(context)).get(role)?.database ?? invalid();
+    },
+    /**
+     * The restore's explicit stores and route for the deletion reassert (the target set this
+     * restore writes, never env routing: the tenant is unpublished). The route targets and the
+     * residency policy come from the same signed registry assignments.
+     */
+    async reassertTarget(context: TenantBackupStepContext): Promise<AccountDeletionReassertTarget> {
+      const targets = await resolve(context);
+      const routed: AccountDeletionReassertTarget['targets'] = [];
+      const policies = new Set<string>();
+      for (const role of ['tenant_core', 'tenant_pii'] as const) {
+        context.signal.throwIfAborted();
+        const stores = await resolveTenantAssignedDatabaseSourcesFromRegistry(env, {
+          tenantId: context.lease.tenantId,
+          role,
+          maxStores: 64,
+          concurrency: 4,
+        });
+        for (const store of stores) {
+          if (store.dataRole !== 'tenant_core/users' && store.dataRole !== 'tenant_pii') continue;
+          policies.add(store.residencyPolicyId);
+          routed.push({
+            dataRole: store.dataRole,
+            residencyPartition: store.residencyPartition,
+            shardId: store.shardId,
+            bindingRef: store.bindingRef,
+            requiredBindingRouteGeneration: store.bindingRouteGeneration,
+          });
+        }
+      }
+      const [residencyPolicyId] = [...policies];
+      if (
+        policies.size !== 1 ||
+        !residencyPolicyId ||
+        routed.length !== 2 ||
+        new Set(routed.map((entry) => entry.dataRole)).size !== 2
+      )
+        invalid();
+      const database = (role: Phase8SqliteRestoreTargetRole) =>
+        targets.get(role)?.database ?? invalid();
+      return {
+        stores: {
+          core: database('tenant_core/users'),
+          pii: database('tenant_pii'),
+          admin: database('admin'),
+          metadata: database('tenant_core/default'),
+        },
+        residencyPolicyId,
+        targets: routed,
+      };
     },
   };
 }

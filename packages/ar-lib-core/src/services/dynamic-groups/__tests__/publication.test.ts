@@ -15,6 +15,7 @@ import { compileGroups } from '../engine';
 import { BUILTIN_GROUP_FIELDS, type Evaluation, type ServiceGroup } from '../model';
 import { DynamicGroupStore, type GroupInputReader, type InputVersion } from '../store';
 import { SavedGroupInputReader } from '../inputs';
+import { SubjectRemovedError } from '../../account-lifecycle/live-subject-guard';
 import {
   DYNAMIC_MEMBERSHIP_FRESHNESS_SECONDS,
   dynamicFreshnessWindow,
@@ -475,7 +476,10 @@ describe('dynamic membership publication', () => {
   it('publishes nothing for an account that is not active', async () => {
     account.db.exec(`UPDATE identity_accounts SET lifecycle_state = 'deleting'`);
     commit(1, { A: { member: true, dynamic: true } });
-    await publishDynamicMemberships(store, reader, account.adapter);
+    // K3: a deleting subject is refused with SubjectRemovedError (a job skips and counts it).
+    await expect(publishDynamicMemberships(store, reader, account.adapter)).rejects.toBeInstanceOf(
+      SubjectRemovedError
+    );
     expect(rows()).toEqual([]);
   });
 
@@ -1201,6 +1205,15 @@ describe('SCIM link input from SCIM memberships', () => {
        VALUES ('scim-1', '${TENANT}', 'scim:scim-1', 'Engineers', 'scim', 1, 1)`
     );
     const dbs = { metadata: meta.adapter, account: core.adapter };
+    // K3: memberships and revisions are written only for live subjects.
+    for (const user of ['a', 'b'])
+      core.db
+        .prepare(
+          `INSERT INTO identity_accounts(id, tenant_id, user_id, account_type, lifecycle_state,
+            registration_state, directory_publication_state, created_at, updated_at)
+           VALUES (?, ?, ?, 'user', 'active', 'registered', 'active', 1, 1)`
+        )
+        .run(`acc-${user}`, TENANT, user);
     const revision = (user: string) =>
       (
         core.db

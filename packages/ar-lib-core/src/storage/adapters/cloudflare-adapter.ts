@@ -43,6 +43,11 @@ import {
   isRegionShardedSessionId,
 } from '../../utils/session-helper';
 import { storeRefreshToken } from '../../utils/refresh-token-store';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  SubjectRemovedError,
+} from '../../services/account-lifecycle/live-subject-guard';
 
 const log = createLogger().module('CloudflareStorageAdapter');
 
@@ -1031,26 +1036,38 @@ export class PasskeyStore implements IPasskeyStore {
       last_used_at: passkey.last_used_at,
     };
 
-    await this.adapter.execute(
-      `INSERT INTO passkeys (
-        id, tenant_id, user_id, credential_id, rp_id, public_key, counter, transports,
-        device_name, aaguid, created_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    // K3: only for a live subject (S0 lock, then the insert gated on the subject's row).
+    const [inserted] = await batchForLiveSubjects(
+      { batch: (statements) => this.adapter.batchCore(statements) },
+      tenantId,
+      [newPasskey.user_id],
       [
-        newPasskey.id,
-        tenantId,
-        newPasskey.user_id,
-        newPasskey.credential_id,
-        newPasskey.rp_id ?? null,
-        newPasskey.public_key,
-        newPasskey.counter,
-        newPasskey.transports ? JSON.stringify(newPasskey.transports) : null,
-        newPasskey.device_name,
-        newPasskey.aaguid,
-        newPasskey.created_at,
-        newPasskey.last_used_at,
+        {
+          sql: `INSERT INTO passkeys (
+            id, tenant_id, user_id, credential_id, rp_id, public_key, counter, transports,
+            device_name, aaguid, created_at, last_used_at
+          ) SELECT ?, ?, ?, ?, ?, ?, CAST(? AS BIGINT), ?, ?, ?, CAST(? AS BIGINT), CAST(? AS BIGINT)
+          WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+          params: [
+            newPasskey.id,
+            tenantId,
+            newPasskey.user_id,
+            newPasskey.credential_id,
+            newPasskey.rp_id ?? null,
+            newPasskey.public_key,
+            newPasskey.counter,
+            newPasskey.transports ? JSON.stringify(newPasskey.transports) : null,
+            newPasskey.device_name ?? null,
+            newPasskey.aaguid ?? null,
+            newPasskey.created_at,
+            newPasskey.last_used_at ?? null,
+            tenantId,
+            newPasskey.user_id,
+          ],
+        },
       ]
     );
+    if ((inserted?.rowsAffected ?? 0) !== 1) throw new SubjectRemovedError();
 
     return newPasskey;
   }

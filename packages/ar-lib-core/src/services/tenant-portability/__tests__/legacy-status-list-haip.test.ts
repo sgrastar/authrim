@@ -30,7 +30,7 @@ const listPolicy: SqliteDatasetInspectionPolicy = {
   dataset: dataset('core.status_lists', 'credentials', 'settings'),
   schema: {
     table: 'status_lists',
-    columns: ['id', 'tenant_id', 'internal_id', 'haip_signing_required'],
+    columns: ['id', 'tenant_id', 'internal_id', 'used_count', 'haip_signing_required'],
     primaryKey: ['id'],
     uniqueKeys: [],
     tenantColumn: 'tenant_id',
@@ -72,7 +72,12 @@ const manifest: TenantBundleManifest = {
 const text = (value: string) => ['text', value];
 // Rows exactly as a pre-migration-010 backup wrote them: no added columns.
 const oldList = (id: string) =>
-  JSON.stringify({ id: text(id), tenant_id: text('a'), internal_id: text('i-' + id) });
+  JSON.stringify({
+    id: text(id),
+    tenant_id: text('a'),
+    internal_id: text('i-' + id),
+    used_count: ['integer', '1'],
+  });
 const oldCredential = (id: string, list: string, type: string) =>
   JSON.stringify({
     id: text(id),
@@ -139,7 +144,7 @@ beforeEach(async () => {
     )
   );
   db.exec(
-    `CREATE TABLE status_lists(id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, internal_id TEXT NOT NULL, haip_signing_required INTEGER NOT NULL);
+    `CREATE TABLE status_lists(id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, internal_id TEXT NOT NULL, used_count INTEGER NOT NULL, haip_signing_required INTEGER NOT NULL);
      CREATE TABLE issued_credentials(id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, status_list_internal_id TEXT, credential_type TEXT NOT NULL, ${ADDED.map((c) => `${c} TEXT`).join(', ')})`
   );
   identity.seedFingerprint = await readSqliteRestoreSeedFingerprint(
@@ -165,7 +170,7 @@ it('restores an old non-HAIP tenant with 0 and a list holding an admin credentia
     { id: 'admin', haip: 1 },
     { id: 'plain', haip: 1 },
   ]);
-  await target.remarkLegacyStatusListHaip(listPolicy);
+  await target.remarkStatusListHaip(listPolicy, { legacy: true });
   expect(lists()).toEqual([
     { id: 'admin', haip: 1 },
     { id: 'plain', haip: 0 },

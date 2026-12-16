@@ -31,6 +31,7 @@ import {
   subtreeHasSelfWritableDynamicGroup,
   groupRoleGrantConflictsWithDenyRules,
   invalidateSubjectRBACCache,
+  isSubjectRemovedError,
   isUniqueConstraintError,
   listGroupMembersPage,
   loadTenantRoles,
@@ -110,6 +111,9 @@ function serverError(c: GroupContext, action: string, error: unknown, descriptio
 /** Errors the delegation guards and the shared writers throw, as responses. */
 function knownGroupError(c: GroupContext, error: unknown) {
   if (error instanceof MergedPageTooDeepError) return pageTooDeep(c);
+  // K3: the subject was deleted (or is being deleted) while the request ran.
+  if (isSubjectRemovedError(error))
+    return failure(c, 404, 'user_not_found', 'The user was not found');
   const message = error instanceof Error ? error.message : '';
   switch (message) {
     case 'role_delegation_denied':

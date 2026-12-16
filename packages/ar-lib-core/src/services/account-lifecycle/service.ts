@@ -29,6 +29,7 @@ import {
   lifecycleHoldGate,
   readCoreLifecycleSnapshot,
   type CoreLifecycleCommitGate,
+  type LifecycleCasPredicate,
 } from './core-store';
 import { isAuthStateSettledWithCore } from './adopt';
 import {
@@ -67,12 +68,37 @@ export interface AccountLifecycleServiceDeps {
   now?: () => number;
 }
 
-export interface AccountLifecycleTransitionInput extends LifecycleTransitionRequest {
+export interface AccountLifecycleTransitionInput extends Omit<
+  LifecycleTransitionRequest,
+  'deletionPlan'
+> {
   tenantId: string;
   userId: string;
   expectedAccountId?: string;
-  /** Statements committed in the CAS batch besides the audit marker; each must read `gate`. */
-  coCommit?: (gate: CoreLifecycleCommitGate) => PreparedStatement[];
+  /**
+   * Statements committed in the CAS batch besides the audit marker; each must read `gate`. Built
+   * per attempt, from the snapshot that attempt's CAS compares against.
+   */
+  coCommit?: (
+    gate: CoreLifecycleCommitGate,
+    snapshot: CoreLifecycleSnapshot
+  ) => PreparedStatement[];
+  /**
+   * An extra condition on the CAS statement itself (an account deletion's acceptance predicate),
+   * built per attempt from its snapshot. A miss is a CAS miss: the attempt restarts from a fresh
+   * read and runs `precondition` again.
+   */
+  casPredicate?: (snapshot: CoreLifecycleSnapshot) => LifecycleCasPredicate;
+  /**
+   * Judged on every attempt's own snapshot, before anything is written: a non-null answer stops
+   * the transition with outcome `refused` (and that reason), nothing written in Core. Given with
+   * `casPredicate` or `deletionPlan`, the snapshot carries the deletion columns.
+   */
+  precondition?: (snapshot: CoreLifecycleSnapshot) => Promise<string | null> | string | null;
+  /** The deletion plan (decide.ts `deletionPlan`), or how to build it from the attempt's snapshot. */
+  deletionPlan?:
+    | Record<string, unknown>
+    | ((snapshot: CoreLifecycleSnapshot) => Record<string, unknown>);
   /**
    * The audit every lifecycle change co-commits (audit.ts): required, on both runtimes. Its
    * intent commits before any Core write (or the transition is refused), its marker in the CAS
@@ -93,7 +119,9 @@ export interface AccountLifecycleTransitionInput extends LifecycleTransitionRequ
 }
 
 export interface AccountLifecycleTransitionResult {
-  outcome: 'taken' | 'already_applied' | 'superseded';
+  outcome: 'taken' | 'already_applied' | 'superseded' | 'refused';
+  /** Why `precondition` refused (outcome `refused` only). */
+  refusal?: string;
   /** The version the account now records for this operation (null when superseded). */
   versionMs: number | null;
   /** Sessions the follower (or settle) ended during this call. */
@@ -194,7 +222,7 @@ export async function transitionAccountLifecycleOnCore(
       result = await runTransition(
         deps,
         input,
-        (gate) => [run.coCommit(gate), ...(input.coCommit?.(gate) ?? [])],
+        (gate, snapshot) => [run.coCommit(gate), ...(input.coCommit?.(gate, snapshot) ?? [])],
         () => run.isFenced()
       );
     } catch (error) {
@@ -262,14 +290,27 @@ function needsNoOrderingUpdate(
 async function runTransition(
   deps: AccountLifecycleServiceDeps,
   input: AccountLifecycleTransitionInput,
-  coCommit: (gate: CoreLifecycleCommitGate) => PreparedStatement[],
+  coCommit: (gate: CoreLifecycleCommitGate, snapshot: CoreLifecycleSnapshot) => PreparedStatement[],
   isFenced: () => Promise<boolean> = async () => false
 ): Promise<AccountLifecycleTransitionResult & { converged?: boolean }> {
   const now = deps.now ?? Date.now;
   const ended: string[] = [];
+  const deletion =
+    input.precondition !== undefined ||
+    input.casPredicate !== undefined ||
+    input.deletionPlan !== undefined;
   for (let attempt = 0; attempt < ACCOUNT_LIFECYCLE_MAX_ATTEMPTS; attempt += 1) {
-    const snapshot = await readCoreLifecycleSnapshot(deps.core, input);
+    const snapshot = await readCoreLifecycleSnapshot(deps.core, input, { deletion });
     if (!snapshot) throw new AccountLifecycleError('account_not_found');
+    const refusal = input.precondition ? await input.precondition(snapshot) : null;
+    if (refusal !== null)
+      return {
+        outcome: 'refused',
+        refusal,
+        versionMs: null,
+        endedSessionIds: ended,
+        snapshot,
+      };
     const settled = await settleSnapshot(deps, snapshot);
     if (settled === 'restart') continue;
     ended.push(...settled.endedSessionIds);
@@ -291,7 +332,20 @@ async function runTransition(
       snapshot.versionMs,
       settled.state.lifecycleVersionMs
     );
-    const decision = decideLifecycleTransition(snapshot, input, versionMs);
+    const { deletionPlan, ...request } = input;
+    const decision = decideLifecycleTransition(
+      snapshot,
+      {
+        ...request,
+        ...(deletionPlan !== undefined
+          ? {
+              deletionPlan:
+                typeof deletionPlan === 'function' ? deletionPlan(snapshot) : deletionPlan,
+            }
+          : {}),
+      },
+      versionMs
+    );
     if (decision.kind === 'superseded') {
       return { outcome: 'superseded', versionMs: null, endedSessionIds: ended, snapshot };
     }
@@ -307,8 +361,9 @@ async function runTransition(
     const gate = lifecycleCommitGate(snapshot, decision);
     try {
       await deps.core.batch(
-        buildLifecycleCasStatements(snapshot, decision, coCommit(gate), {
+        buildLifecycleCasStatements(snapshot, decision, coCommit(gate, snapshot), {
           accountOnly: input.accountOnly === true,
+          ...(input.casPredicate ? { casPredicate: input.casPredicate(snapshot) } : {}),
         }),
         { retry: false }
       );

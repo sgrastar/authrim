@@ -20,6 +20,7 @@ import type { Context } from 'hono';
 import { getCookie } from 'hono/cookie';
 import type { Env, Session } from '@authrim/ar-lib-core';
 import {
+  ensureActiveAccountPiiAnchorStatement,
   getChallengeStoreByDID,
   getSessionStoreBySessionId,
   getTenantIdFromContext,
@@ -724,7 +725,10 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
       // The operation is created only for the exact link row it names, in the same batch that
       // deletes that row. If the link was replaced after it was read here (unlinked and linked
       // again by someone else), neither statement matches and no operation is left behind.
+      // K1: the anchor goes first, so no operation is created once the account's PII is frozen
+      // for deletion (the anchor refuses and the batch rolls back).
       const results = await adapter.batch([
+        ensureActiveAccountPiiAnchorStatement({ tenantId, userId, now }),
         {
           sql: `INSERT INTO pii_identity_operations (
              operation_id, tenant_id, operation_kind, account_id, user_id, state,
@@ -768,10 +772,10 @@ export async function didUnlinkHandler(c: Context<{ Bindings: Env }>): Promise<R
           params: [link.id, tenantId, userId, did],
         },
       ]);
-      if (results[0]?.rowsAffected === 0 && results[1]?.rowsAffected === 0) {
+      if (results[1]?.rowsAffected === 0 && results[2]?.rowsAffected === 0) {
         return unlinkStillFinishing(c);
       }
-      if (results[0]?.rowsAffected !== 1 || results[1]?.rowsAffected !== 1) {
+      if (results[1]?.rowsAffected !== 1 || results[2]?.rowsAffected !== 1) {
         throw new Error('identifier_unlink_delete_conflict');
       }
     }

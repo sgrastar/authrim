@@ -4,6 +4,7 @@ import {
   type AccountDirectoryPublication,
   type DatabaseAdapter,
 } from '@authrim/ar-lib-core';
+import { accountCreatedLifecycleEvent } from './account-created-events';
 
 const SAFE_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
 const REQUEST_HASH = /^[a-f0-9]{64}$/u;
@@ -388,15 +389,13 @@ export class AccountCreationOperationRepository {
       );
     }
 
-    const eventId = `account-event:${await sha256(
-      `${operation.tenantId}\0${operation.operationId}\0account.created`
-    )}`;
-    const payload = JSON.stringify({
+    // The same event the activation batch writes (gated on the account's post-state); this
+    // write is a no-op then, and the check below holds either way.
+    const { id: eventId, payload } = await accountCreatedLifecycleEvent({
       tenantId: operation.tenantId,
       accountId: operation.accountId,
       userId: operation.userId,
-      eventType: 'account.created',
-      eventVersion: 1,
+      operationId: operation.operationId,
     });
     const transition = await this.adapter.execute(
       `UPDATE identity_onboarding_operations

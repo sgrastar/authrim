@@ -339,6 +339,8 @@ export const TENANT_DATASET_ROW_PARTITIONS: readonly TenantDatasetRowPartition[]
       { value: 'runtime_cache_generation', kind: 'tenant_state' },
       { value: 'operational_notification', kind: 'admin' },
       { value: 'settings_legacy_import', kind: 'external' },
+      // The account deletion's identifier write ban; restored with the tenant's accounts.
+      { value: 'account_identifier_write', kind: 'users' },
       { value: 'runtime_probe', kind: 'ephemeral' },
       { value: 'shard_metadata', kind: 'rebuild' },
       { value: 'audit_coverage', kind: 'rebuild' },

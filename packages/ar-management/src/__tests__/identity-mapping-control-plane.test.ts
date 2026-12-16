@@ -135,6 +135,8 @@ function createAdapter(options: {
   queryOneRows?: Array<Record<string, unknown> | null>;
   /** Rows each write reports (1 unless said otherwise). */
   rowsAffected?: number;
+  /** Rows a given write reports instead, when the database's answer depends on the statement. */
+  rowsAffectedFor?: (sql: string) => number | undefined;
 }): DatabaseAdapter & {
   executes: RecordedExecute[];
   queries: RecordedQuery[];
@@ -164,7 +166,8 @@ function createAdapter(options: {
     },
     async execute(sql: string, params: unknown[] = []): Promise<ExecuteResult> {
       executes.push({ sql, params });
-      return executeResult;
+      const rowsAffected = options.rowsAffectedFor?.(sql);
+      return rowsAffected === undefined ? executeResult : { ...executeResult, rowsAffected };
     },
     async transaction<T>(fn: (tx: TransactionContext) => Promise<T>): Promise<T> {
       return fn(this);
@@ -4459,15 +4462,15 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
           }),
           priority: 10,
         },
+        // The membership the batch's insert made, read back (the adapter has no batchWithResults).
+        { id: 'membership-1', updated_at: 1 },
         null,
       ],
-      // The group definition, the roles it carries (none below their wildcard tier), then the
-      // membership the INSERT ... RETURNING made.
-      queryRowSets: [
-        [{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }],
-        [],
-        [{ id: 'membership-1', updated_at: 1 }],
-      ],
+      // The subject has no inactive membership: the reactivation changes no row.
+      rowsAffectedFor: (sql) =>
+        sql.trimStart().startsWith('UPDATE group_memberships') ? 0 : undefined,
+      // The group definition and the roles it carries (none below their wildcard tier).
+      queryRowSets: [[{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }], []],
     });
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
 
@@ -4493,15 +4496,25 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
       targetType: 'group',
       targetId: 'group-1',
     });
-    // The membership write (account database, RETURNING), then the guarded ownership batch.
-    expect(adapter.queries.map((item) => item.sql)).toContainEqual(
-      expect.stringContaining('INSERT INTO group_memberships')
-    );
+    // ONE batch on the account database: the subject's K3 lock (S0), the gated membership insert
+    // and the gated reactivation; then the guarded ownership batch.
+    const lock = expect.stringContaining('UPDATE identity_accounts SET updated_at = updated_at');
+    const membershipInsert = expect.stringContaining('INSERT INTO group_memberships');
+    const membershipReactivate = expect.stringContaining('UPDATE group_memberships');
+    expect(adapter.queries.map((item) => item.sql)).not.toContainEqual(membershipInsert);
     expect(adapter.executes.map((item) => item.sql)).toEqual([
+      lock,
+      membershipInsert,
+      membershipReactivate,
       expect.stringContaining('INSERT INTO role_assignments'),
     ]);
-    expect(adapter.batches).toHaveLength(1);
+    expect(adapter.batches).toHaveLength(2);
     expect(adapter.batches[0]?.map((item) => item.sql)).toEqual([
+      lock,
+      membershipInsert,
+      membershipReactivate,
+    ]);
+    expect(adapter.batches[1]?.map((item) => item.sql)).toEqual([
       expect.stringContaining('INSERT INTO role_assignments'),
     ]);
   });
@@ -4648,15 +4661,15 @@ describe('IdentityMappingControlPlaneRepository provisioning assignment operatio
           }),
           priority: 10,
         },
+        // The membership the batch's insert made, read back (the adapter has no batchWithResults).
+        { id: 'membership-1', updated_at: 1 },
         null,
       ],
-      // The group definition, the roles it carries (none below their wildcard tier), then the
-      // membership the INSERT ... RETURNING made.
-      queryRowSets: [
-        [{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }],
-        [],
-        [{ id: 'membership-1', updated_at: 1 }],
-      ],
+      // The subject has no inactive membership: the reactivation changes no row.
+      rowsAffectedFor: (sql) =>
+        sql.trimStart().startsWith('UPDATE group_memberships') ? 0 : undefined,
+      // The group definition and the roles it carries (none below their wildcard tier).
+      queryRowSets: [[{ id: 'group-1', parent_group_id: null, lifecycle_state: 'active' }], []],
     });
     const repository = new IdentityMappingControlPlaneRepository(adapter, () => 1000);
 

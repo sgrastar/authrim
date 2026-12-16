@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { openCoreStore } from './helpers/core-schema-sqlite';
+import { openCoreStore, seedSubjectAccount } from './helpers/core-schema-sqlite';
 import {
   createGroup,
   assignGroupRole,
@@ -20,6 +20,8 @@ import { IdentityMappingControlPlaneRepository } from '../identity-mapping-contr
 it('enforces the same grant ceiling on direct grants, group grants, membership and reparenting', async () => {
   const { db, adapter } = openCoreStore('test');
   try {
+    // K3: memberships are written only for a subject with a live Core row.
+    seedSubjectAccount(db, 'test', 'subject');
     const tenant = 'test';
     const admin = {
       maxGrantTier: 1,
@@ -108,6 +110,8 @@ it('reads delegation through the transaction that writes the group', async () =>
 it('files a SCIM membership written without a reference under the shared SCIM domain', async () => {
   const { db, adapter } = openCoreStore('test');
   try {
+    // K3: memberships are written only for a subject with a live Core row.
+    seedSubjectAccount(db, 'test', 'user');
     const repo = new IdentityMappingControlPlaneRepository(
       adapter,
       Date.now,
@@ -193,6 +197,8 @@ it('treats a resource permission granted to a group or its ancestor as authoriza
 it('treats a ReBAC group userset on a group or its ancestor as authorization the group carries', async () => {
   const { db, adapter } = openCoreStore('test');
   try {
+    // K3: memberships are written only for a subject with a live Core row.
+    seedSubjectAccount(db, 'test', 'subject');
     const tenant = 'test';
     const root = await createGroup(adapter, tenant, { groupKey: 'root', displayName: 'Root' });
     const child = await createGroup(adapter, tenant, {

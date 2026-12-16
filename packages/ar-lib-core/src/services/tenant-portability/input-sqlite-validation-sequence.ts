@@ -19,6 +19,7 @@ import { runSqliteInputValidationStep } from './validate-sqlite-input-step';
 import { runTenantBackupReferenceValidationStep } from './validate-references-step';
 import { DatabaseTenantBundleReferenceIndex } from './validation-index';
 import { inspectSqliteInputRow } from './sqlite-input-inspection';
+import { legacySchemaEra } from './legacy-sqlite-compat';
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute' | 'batch'>;
 interface PositionCursor {
@@ -295,6 +296,9 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
         cursor = row.nextCursor;
       }
       if (batchRows + rows.length > VALIDATION_BATCH_ROWS) break;
+      // A dataset is wholly old or wholly current schema; the chunked path keeps the same rule.
+      const eras = new Set(rows.map((row) => legacySchemaEra(candidate.id, row)));
+      if (eras.has('partial') || (eras.has('legacy') && eras.has('current'))) fail();
       const activeIndex = index;
       if (!activeIndex) fail();
       const recordCount = batchRecords.length;

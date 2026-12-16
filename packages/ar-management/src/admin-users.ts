@@ -101,6 +101,11 @@ import {
   type CrossShardAccountListItem,
 } from './cross-shard-account-list';
 import { deleteAccount, deleteAccountAuthorizationRows } from './account-deletion';
+import {
+  accountDeletionAcceptedBody,
+  afterAccountDeletionTaken,
+  accountDeletionRefusalResponse,
+} from './account-deletion-http';
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { isInactiveAccountRouteError } from './account-route-errors';
@@ -2310,6 +2315,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
  * DELETE /admin/users/:id
  */
 export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
+  // The request time, before anything else (request order; spec S6 PR 2a §7).
+  const requestedAtMs = Date.now();
   try {
     const userId = c.req.param('id')!;
     const tenantId = getTenantIdFromContext(c);
@@ -2317,7 +2324,7 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
       const routes = await new CrossShardAccountExactSearchService(c.env).find({
         tenantId,
         identifier: userId,
-        purpose: 'account_delete_retry',
+        purpose: 'account_delete',
       });
       if (routes.length === 0) {
         return c.json(
@@ -2339,66 +2346,63 @@ export async function adminUserDeleteHandler(c: Context<{ Bindings: Env }>) {
         tenantId,
         new CanonicalSensitiveValueResolver(pii)
       ).findByAccountId(route.id, { includeInactive: true });
-      const retryingAfterProjectionErasure =
-        !projection && (route.lifecycleState === 'deleting' || route.lifecycleState === 'deleted');
-      if (
-        (!projection && !retryingAfterProjectionErasure) ||
-        (projection && (projection.id !== userId || projection.tenant_id !== tenantId))
-      ) {
+      // A deletion already under way may have erased the projection: the runner adopts it.
+      if (projection && (projection.id !== userId || projection.tenant_id !== tenantId)) {
         throw new Error('admin_user_route_projection_invalid');
       }
-      // The shared saga (account-deletion.ts). A retry after the projection was erased has no
-      // address left; its tombstone, if any, was written by the first attempt.
-      const deleted = await deleteAccount(c.env, {
+      // The shared runner (account-deletion.ts); a retry or a deletion in progress is adopted
+      // from its stored plan.
+      const result = await deleteAccount(c.env, {
         tenantId,
         userId,
         core,
         pii,
+        kind: 'delete',
+        source: 'admin_user_delete',
         email: projection?.email,
         tombstone: {
           deletedBy: 'admin',
           reason: 'admin_action',
           metadata: { source: 'admin_api' },
         },
-        endSessions: (operationId, work) =>
-          withAdminSessionEndLogout(
-            c,
-            {
-              tenantId,
-              trigger: {
-                action: 'user.deleted',
-                operationId,
-                actorId: adminActorIdFromContext(c),
-              },
-            },
-            work
-          ),
+        actor: (await accountLifecycleAuditFromContext(c, 'user.deleted')).actor,
+        requestedAtMs,
+        newRequest: true,
+        logoutTrigger: { action: 'user.deleted', actorId: adminActorIdFromContext(c) },
       });
-      if (deleted.status === 'held') {
-        return c.json(
-          {
-            error: 'legal_hold_active',
-            error_description: 'User is under legal hold and cannot be deleted',
-            hold_id: deleted.holdId,
+      const refused = accountDeletionRefusalResponse(c, result);
+      if (refused) return refused;
+      // Taken: from here on nothing turns the answer into a 500 (afterAccountDeletionTaken). The
+      // authoritative record is the `user.deleted` lifecycle audit co-committed with the
+      // acceptance; this operation audit and the cache invalidation are best effort (a failure
+      // of either cannot undo the deletion, so it is logged instead of answered as a 500).
+      await afterAccountDeletionTaken(c, 'delete_user_cache', () =>
+        invalidateUserCache(c.env, tenantId, userId)
+      );
+      await afterAccountDeletionTaken(c, 'delete_admin_audit', () =>
+        recordAdminOperationAudit(c, {
+          action: 'user.deleted',
+          resourceType: 'user',
+          resourceId: userId,
+          metadata: {
+            registration_state: projection?.registration_state,
+            deletion_id: result.deletionId,
+            deletion_status: result.outcome,
           },
-          409
-        );
-      }
-      await invalidateUserCache(c.env, tenantId, userId);
-      await recordAdminOperationAudit(c, {
-        action: 'user.deleted',
-        resourceType: 'user',
-        resourceId: userId,
-        metadata: {
-          registration_state: projection?.registration_state,
-        },
-        endUser: { userId: userId },
-      });
+          endUser: { userId: userId },
+        })
+      );
+      if (result.outcome === 'accepted') return c.json(accountDeletionAcceptedBody(result), 202);
       return c.json({
         success: true,
         message: 'User deleted successfully',
       });
     }
+    // A tenant without routed accounts (spec §9): the legacy delete on its default databases. NOT
+    // the shared deletion contract: no permanent identifier ban and no identifier-value erasure
+    // run here, and there is no stored plan or recovery. Those need the account directory and the
+    // identifier stores of a routed tenant, which a single-database tenant does not have; do not
+    // read this branch as equivalent to the routed one.
     const authCtx = createAuthContextFromHono(c, tenantId);
     const projectionRepository = createCanonicalRuntimeUserProjectionRepository(
       c,

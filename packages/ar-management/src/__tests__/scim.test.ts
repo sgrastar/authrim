@@ -244,6 +244,17 @@ vi.mock('../cross-shard-account-list', () => ({
 vi.mock('../account-identifier-erasure', () => ({
   eraseAccountIdentifierValues: vi.fn(async () => undefined),
 }));
+// The deletion is the shared runner's (account-deletion.ts, covered over the real schemas by its
+// own tests): played here, with the tombstone it would prepare (the real preparation).
+const scimDeletion = vi.hoisted(() => ({
+  run: vi.fn(),
+  outcome: 'completed',
+  prepared: [] as unknown[],
+}));
+vi.mock('../account-deletion', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../account-deletion')>()),
+  deleteAccount: scimDeletion.run,
+}));
 vi.mock('../account-directory-removal-producer', () => ({
   prepareAccountDirectoryRemoval: accountRemovalState.prepare,
   markAccountDirectoryRemovalsReady: accountRemovalState.ready,
@@ -771,6 +782,30 @@ describe('SCIM 2.0 Endpoints', () => {
     activeLegalHolds = new Map();
     sessionRevocationStates = new Map();
     endedSessionsOnTransition = [];
+    scimDeletion.outcome = 'completed';
+    scimDeletion.prepared = [];
+    scimDeletion.run.mockReset();
+    scimDeletion.run.mockImplementation(
+      async (env: Env, input: { tenantId: string; userId: string; email?: string | null }) => {
+        const { prepareAccountTombstone } = await import('../account-tombstone-write');
+        const prepared = await prepareAccountTombstone(env, {
+          tenantId: input.tenantId,
+          email: input.email,
+        });
+        scimDeletion.prepared.push(prepared);
+        const user = canonicalRuntimeState.users.get(input.userId) as
+          | { lifecycle_state?: string }
+          | undefined;
+        if (user && ['completed', 'accepted'].includes(scimDeletion.outcome)) {
+          user.lifecycle_state = 'deleted';
+        }
+        return {
+          outcome: scimDeletion.outcome,
+          deletionId: `account-delete:${'0'.repeat(32)}`,
+          retentionDays: prepared.retentionDays,
+        };
+      }
+    );
 
     // Seed some test data (timestamps as Unix seconds, matching D1 database format)
     const jan15 = Math.floor(new Date('2024-01-15T10:00:00Z').getTime() / 1000);
@@ -2359,8 +2394,10 @@ describe('SCIM 2.0 Endpoints', () => {
   });
 
   describe('DELETE /scim/v2/Users/:id - Delete User', () => {
-    it('blocks deletion when the account has an active legal hold', async () => {
-      activeLegalHolds.set('user-001', 'legal-hold:scim-held');
+    // The deletion is the shared runner's (spec S6 PR 2a §7), played here by scimDeletion: SCIM
+    // maps its result (completed 204, accepted 202 with no body, refusals 409).
+    it('answers 409 when the runner refuses a held account, the user kept', async () => {
+      scimDeletion.outcome = 'held';
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
         mockEnv
@@ -2371,36 +2408,49 @@ describe('SCIM 2.0 Endpoints', () => {
         status: '409',
         detail: 'User is under legal hold and cannot be deleted',
       });
-      expect(accountRemovalState.prepare).not.toHaveBeenCalled();
       expect(mockUsers.get('user-001')).toMatchObject({ active: 1 });
     });
 
-    it('stops before erasing anything when a hold is placed during the deletion', async () => {
-      const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
-      scimTombstoneInserts.length = 0;
-      accountRemovalState.fence.mockRejectedValueOnce(new AccountDeletionHeldError());
-
+    it.each([
+      ['superseded', 'A later lifecycle request for this user was already recorded'],
+      ['creation_in_flight', 'The user is still being created; try again later'],
+      ['deletion_in_progress', 'Another kind of deletion of this user is in progress'],
+      ['not_deletable', 'The user cannot be deleted in its current state'],
+    ])('answers 409 for a deletion the runner refuses (%s)', async (outcome, detail) => {
+      scimDeletion.outcome = outcome;
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
         mockEnv
       );
-
       expect(res.status).toBe(409);
-      expect(accountRemovalState.fence).toHaveBeenCalledWith(expect.anything(), {
-        tenantId: 'default',
-        userId: 'user-001',
-      });
-      expect(scimTombstoneInserts).toHaveLength(0);
-      expect(accountRemovalState.erase).not.toHaveBeenCalled();
-      expect(accountRemovalState.ready).not.toHaveBeenCalled();
+      await expect(res.json()).resolves.toMatchObject({ status: '409', detail });
+    });
+
+    it('answers 202 with no body for a deletion accepted and finishing in the background', async () => {
+      scimDeletion.outcome = 'accepted';
+      const res = await app.fetch(
+        createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+        mockEnv
+      );
+      expect(res.status).toBe(202);
+      await expect(res.text()).resolves.toBe('');
+      const { logScimAudit } = await import('@authrim/ar-lib-scim');
+      expect(vi.mocked(logScimAudit)).toHaveBeenCalledWith(
+        expect.anything(),
+        'scim.user.delete',
+        'scim_user',
+        'user-001',
+        expect.objectContaining({ deletion_status: 'accepted' }),
+        'warning'
+      );
     });
 
     it('finishes a deletion that stopped after the user could no longer be read', async () => {
-      // The runtime user was deleted (it no longer reads) while its removal is still prepared.
+      // The runtime user was deleted (it no longer reads) while its deletion is unfinished: the
+      // runner adopts it from its stored plan.
       (
         canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
       ).lifecycle_state = 'deleted';
-      accountRemovalState.unfinished.mockResolvedValueOnce(true);
 
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
@@ -2408,10 +2458,10 @@ describe('SCIM 2.0 Endpoints', () => {
       );
 
       expect(res.status).toBe(204);
-      expect(accountRemovalState.unfinished).toHaveBeenCalledWith(expect.anything(), {
-        tenantId: 'default',
-        userId: 'user-001',
-      });
+      expect(scimDeletion.run).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ userId: 'user-001', email: undefined })
+      );
       // The deletion is recorded as completed (the first attempt stopped before its audit).
       const { logScimAudit } = await import('@authrim/ar-lib-scim');
       expect(vi.mocked(logScimAudit)).toHaveBeenCalledWith(
@@ -2419,78 +2469,89 @@ describe('SCIM 2.0 Endpoints', () => {
         'scim.user.delete',
         'scim_user',
         'user-001',
-        { resumed: true },
+        expect.objectContaining({ resumed: true, deletion_status: 'completed' }),
         'warning'
       );
-      expect(accountRemovalState.erase).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ userId: 'user-001' }),
-        expect.any(Number)
+    });
+
+    it('answers 404 for a user no longer readable that no deletion holds', async () => {
+      (
+        canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
+      ).lifecycle_state = 'deleted';
+      scimDeletion.outcome = 'not_deletable';
+      const res = await app.fetch(
+        createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+        mockEnv
       );
-      expect(accountRemovalState.ready).toHaveBeenCalled();
+      expect(res.status).toBe(404);
     });
 
     it('should delete user', async () => {
-      scimTombstoneInserts.length = 0;
+      const before = Date.now();
       const req = createRequest('/scim/v2/Users/user-001', {
         method: 'DELETE',
       });
       const res = await app.fetch(req, mockEnv);
 
       expect(res.status).toBe(204);
+      // The runner's request: the plan of a SCIM delete, a new request at the request's time.
+      expect(scimDeletion.run).toHaveBeenCalledTimes(1);
+      const input = scimDeletion.run.mock.calls[0][1] as {
+        requestedAtMs: number;
+        logoutTrigger: { action: string; actorId: string };
+      };
+      expect(input).toEqual(
+        expect.objectContaining({
+          tenantId: 'default',
+          userId: 'user-001',
+          kind: 'delete',
+          source: 'scim_delete',
+          email: 'john.doe@example.com',
+          tombstone: {
+            deletedBy: 'scim_api',
+            reason: 'scim_delete',
+            metadata: { source: 'scim_api' },
+          },
+          newRequest: true,
+        })
+      );
+      expect(input.requestedAtMs).toBeGreaterThanOrEqual(before);
+      expect(input.requestedAtMs).toBeLessThanOrEqual(Date.now());
       // The deletion record keeps the address only as its keyed index, for the default 90 days.
       const { createTombstoneEmailIndex } =
         await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
-      expect(scimTombstoneInserts).toHaveLength(1);
-      const [insert] = scimTombstoneInserts;
-      expect(insert[3]).toBe(
-        await createTombstoneEmailIndex('john.doe@example.com', SCIM_TOMBSTONE_KEY)
-      );
-      expect((insert[7] as number) - (insert[4] as number)).toBe(90 * 24 * 60 * 60 * 1000);
-      const namespace = mockEnv.SESSION_REVOCATION_STORE as unknown as {
-        get: ReturnType<typeof vi.fn>;
-      };
-      expect(namespace.get).toHaveBeenCalledTimes(2);
-      expect(
-        namespace.get.mock.results.map(
-          (result) =>
-            (result.value as { setAccountLifecycleEndingSessionsRpc: ReturnType<typeof vi.fn> })
-              .setAccountLifecycleEndingSessionsRpc.mock.calls[0][3]
-        )
-      ).toEqual(['deleting', 'deleted']);
+      expect(scimDeletion.prepared).toEqual([
+        {
+          emailBlindIndex: await createTombstoneEmailIndex(
+            'john.doe@example.com',
+            SCIM_TOMBSTONE_KEY
+          ),
+          retentionDays: 90,
+        },
+      ]);
 
       const getAfterDelete = await app.fetch(createRequest('/scim/v2/Users/user-001'), mockEnv);
       expect(getAfterDelete.status).toBe(404);
     });
 
-    it('tells the relying parties of the sessions a deletion ends', async () => {
-      sessionEndLogout.enqueued.length = 0;
-      sessionEndLogout.audited.length = 0;
-      endedSessionsOnTransition.push({ sessionId: 'session-1' }, { sessionId: 'session-2' });
-
+    it('names the SCIM client in the logout of the sessions a deletion ends', async () => {
       const res = await app.fetch(
         createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
         mockEnv
       );
 
       expect(res.status).toBe(204);
-      const started = {
-        tenantId: 'default',
-        sessions: [
-          { userId: 'user-001', sessionId: 'session-1' },
-          { userId: 'user-001', sessionId: 'session-2' },
-        ],
-        trigger: {
-          action: 'scim.user.delete',
-          operationId: expect.any(String),
-          actorId: expect.stringMatching(/^scim-token:[0-9a-f]{64}$/u),
-        },
-      };
-      expect(sessionEndLogout.enqueued).toEqual([started]);
-      // No admin acts here: the start is recorded in the tenant audit, with the job.
-      expect(sessionEndLogout.audited).toEqual([
-        expect.objectContaining({ ...started, jobIds: ['job-1'] }),
-      ]);
+      // The runner's ports start the relying parties' logout with this trigger (the sessions it
+      // ends: account-deletion-session-logout.test.ts).
+      expect(scimDeletion.run).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          logoutTrigger: {
+            action: 'scim.user.delete',
+            actorId: expect.stringMatching(/^scim-token:[0-9a-f]{64}$/u),
+          },
+        })
+      );
     });
 
     it('tells the relying parties of the sessions a deactivation ends', async () => {
@@ -2638,8 +2699,8 @@ describe('SCIM 2.0 Endpoints', () => {
   });
 
   describe('SCIM Bulk Operations (RFC 7644 Section 3.7)', () => {
-    it('blocks a bulk user deletion when the account has an active legal hold', async () => {
-      activeLegalHolds.set('user-001', 'legal-hold:scim-bulk-held');
+    it('blocks a bulk user deletion the runner refuses for a legal hold', async () => {
+      scimDeletion.outcome = 'held';
       const res = await app.fetch(
         createRequest('/scim/v2/Bulk', {
           method: 'POST',
@@ -2664,7 +2725,6 @@ describe('SCIM 2.0 Endpoints', () => {
           },
         ],
       });
-      expect(accountRemovalState.prepare).not.toHaveBeenCalled();
       expect(mockUsers.get('user-001')).toMatchObject({ active: 1 });
     });
 
@@ -3234,34 +3294,28 @@ describe('SCIM 2.0 Endpoints', () => {
 
       expect(body.Operations.length).toBe(1);
       expect(body.Operations[0].status).toBe('204');
-      // The whole deletion, as DELETE /Users/:id does: the account's PII and its directory routes
-      // too, not only the runtime user.
-      expect(accountRemovalState.prepare).toHaveBeenCalledWith(
+      // The whole deletion, as DELETE /Users/:id does: the runner with a SCIM delete's plan.
+      expect(scimDeletion.run).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ userId: 'user-001' })
-      );
-      expect(accountRemovalState.erase).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ userId: 'user-001' }),
-        expect.any(Number)
-      );
-      expect(accountRemovalState.ready).toHaveBeenCalled();
-      expect(accountRemovalState.attempt).toHaveBeenCalled();
-      expect(accountRemovalState.prepare.mock.invocationCallOrder[0]).toBeLessThan(
-        accountRemovalState.erase.mock.invocationCallOrder[0]
-      );
-      // Holds are fenced off after the removal is prepared and before anything is erased.
-      expect(accountRemovalState.prepare.mock.invocationCallOrder[0]).toBeLessThan(
-        accountRemovalState.fence.mock.invocationCallOrder[0]
-      );
-      expect(accountRemovalState.fence.mock.invocationCallOrder[0]).toBeLessThan(
-        accountRemovalState.erase.mock.invocationCallOrder[0]
+        expect.objectContaining({
+          userId: 'user-001',
+          kind: 'delete',
+          source: 'scim_delete',
+          email: 'john.doe@example.com',
+          newRequest: true,
+        })
       );
     });
 
-    it('answers 409 for a bulk deletion a hold reaches during it, erasing nothing', async () => {
-      const { AccountDeletionHeldError } = await import('../account-directory-removal-producer');
-      accountRemovalState.fence.mockRejectedValueOnce(new AccountDeletionHeldError());
+    it.each([
+      ['accepted', '202'],
+      ['held', '409'],
+      ['superseded', '409'],
+      ['creation_in_flight', '409'],
+      ['deletion_in_progress', '409'],
+      ['not_deletable', '409'],
+    ])('maps the runner result %s of a bulk deletion to %s', async (outcome, status) => {
+      scimDeletion.outcome = outcome;
       const res = await app.fetch(
         createRequest('/scim/v2/Bulk', {
           method: 'POST',
@@ -3273,47 +3327,38 @@ describe('SCIM 2.0 Endpoints', () => {
         mockEnv
       );
       const body = await res.json<{ Operations: Array<{ status: string }> }>();
-
       expect(res.status).toBe(200);
-      expect(body.Operations[0].status).toBe('409');
-      expect(accountRemovalState.erase).not.toHaveBeenCalled();
+      expect(body.Operations[0].status).toBe(status);
     });
 
     it('does not resume a deletion a legal hold now stands on', async () => {
       (
         canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
       ).lifecycle_state = 'deleted';
-      activeLegalHolds.set('user-001', 'legal-hold:scim-resume-held');
-      accountRemovalState.unfinished.mockResolvedValue(true);
-      try {
-        const single = await app.fetch(
-          createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
-          mockEnv
-        );
-        expect(single.status).toBe(409);
-        const bulk = await app.fetch(
-          createRequest('/scim/v2/Bulk', {
-            method: 'POST',
-            body: JSON.stringify({
-              schemas: ['urn:ietf:params:scim:api:messages:2.0:BulkRequest'],
-              Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
-            }),
+      scimDeletion.outcome = 'held';
+      const single = await app.fetch(
+        createRequest('/scim/v2/Users/user-001', { method: 'DELETE' }),
+        mockEnv
+      );
+      expect(single.status).toBe(409);
+      const bulk = await app.fetch(
+        createRequest('/scim/v2/Bulk', {
+          method: 'POST',
+          body: JSON.stringify({
+            schemas: ['urn:ietf:params:scim:api:messages:2.0:BulkRequest'],
+            Operations: [{ method: 'DELETE', path: '/Users/user-001' }],
           }),
-          mockEnv
-        );
-        const body = await bulk.json<{ Operations: Array<{ status: string }> }>();
-        expect(body.Operations[0].status).toBe('409');
-        expect(accountRemovalState.erase).not.toHaveBeenCalled();
-      } finally {
-        accountRemovalState.unfinished.mockResolvedValue(false);
-      }
+        }),
+        mockEnv
+      );
+      const body = await bulk.json<{ Operations: Array<{ status: string }> }>();
+      expect(body.Operations[0].status).toBe('409');
     });
 
     it('finishes a bulk deletion that stopped after the user could no longer be read', async () => {
       (
         canonicalRuntimeState.users.get('user-001') as { lifecycle_state?: string }
       ).lifecycle_state = 'deleted';
-      accountRemovalState.unfinished.mockResolvedValueOnce(true);
       const res = await app.fetch(
         createRequest('/scim/v2/Bulk', {
           method: 'POST',
@@ -3327,10 +3372,9 @@ describe('SCIM 2.0 Endpoints', () => {
       const body = await res.json<{ Operations: Array<{ status: string }> }>();
 
       expect(body.Operations[0].status).toBe('204');
-      expect(accountRemovalState.erase).toHaveBeenCalledWith(
+      expect(scimDeletion.run).toHaveBeenCalledWith(
         expect.anything(),
-        expect.objectContaining({ userId: 'user-001' }),
-        expect.any(Number)
+        expect.objectContaining({ userId: 'user-001' })
       );
     });
 

@@ -19,8 +19,8 @@ const selection = {
 
 describe('Phase 8 SQLite modules', () => {
   it('pins the reviewed selectable SQL inventory without duplicates', () => {
-    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(81);
-    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(133);
+    expect(PHASE8_SQLITE_DATASET_REGISTRATIONS).toHaveLength(82);
+    expect(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS).toHaveLength(134);
     expect(
       new Set(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(({ dataset }) => dataset.id)).size
     ).toBe(PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.length);
@@ -31,8 +31,8 @@ describe('Phase 8 SQLite modules', () => {
       .update(JSON.stringify(PHASE8_SQLITE_DATASET_REGISTRATIONS))
       .digest('hex');
     expect([cumulativeDigest, phase8Digest]).toEqual([
-      'db0d165eb081104bff65639399e20279f67002ecf9d32ce2766f5d1c056b7132',
-      '986ce0845062dc400436c73c3fd1d1399d4e821879fb3d52787ceeeb30728db0',
+      '58c800ab34575914c2af63fcf439aba7f973e82108111b17db90b61c10441496',
+      '0d49c4ec71ba28c584ded0bd482d9617260faf2364181af60ea7816df17d72ce',
     ]);
   });
 

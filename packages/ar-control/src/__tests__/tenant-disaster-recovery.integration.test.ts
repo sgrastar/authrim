@@ -6,7 +6,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { TenantDefaultAllocationService } from '../tenant-default-allocation';
 import { TenantDisasterRecoveryService } from '../tenant-disaster-recovery';
-import { seedTenantDr } from './support/tenant-dr-fixtures';
+import { completeDeletionReassert, seedTenantDr } from './support/tenant-dr-fixtures';
 
 type SqliteValue = string | number | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -210,6 +210,8 @@ describe('tenant disaster recovery', () => {
       pinnedRouteGeneration: 7,
       targets: evidence(recovery),
     });
+    expect(recovery.state).toBe('reasserting_deletions');
+    recovery = await completeDeletionReassert(service);
     const registryDigest = 'c'.repeat(64);
     let work = await service.claimLookupReprojection('env-test', {
       operationId: recovery.operationId,
@@ -250,7 +252,7 @@ describe('tenant disaster recovery', () => {
       registryDigest,
       lookupShardCount: 1,
       stage: 'cleanup',
-      nextStage: 'account_id',
+      nextStage: 'retire_deleted',
       targetIndex: 0,
       afterCreatedAt: 0,
       afterId: '',
@@ -259,6 +261,7 @@ describe('tenant disaster recovery', () => {
       verifiedRowsDelta: 0,
     });
     for (const [stage, nextStage, projectedRowsDelta] of [
+      ['retire_deleted', 'account_id', 0],
       ['account_id', 'email_exact', 2],
       ['email_exact', 'external_core', 0],
       ['external_core', 'external_pii', 0],

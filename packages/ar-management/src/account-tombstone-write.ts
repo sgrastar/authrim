@@ -53,6 +53,11 @@ export interface AccountTombstoneWrite {
   deletedBy: string;
   reason: string;
   metadata: Record<string, unknown>;
+  /**
+   * When the retention period starts (the account deletion runner's base, spec §5 step 6: Core
+   * `deleted_at`, or the legacy fallbacks); omitted: now.
+   */
+  retentionBaseMs?: number;
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -81,7 +86,7 @@ export async function writeAccountTombstone(
 ): Promise<Tombstone> {
   const now = Date.now();
   const index = input.prepared.emailBlindIndex;
-  const retentionUntil = now + input.prepared.retentionDays * DAY_MS;
+  const retentionUntil = (input.retentionBaseMs ?? now) + input.prepared.retentionDays * DAY_MS;
   const metadata = JSON.stringify(input.metadata);
   const statements: PreparedStatement[] = [];
   if (index) {

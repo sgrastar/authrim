@@ -424,7 +424,11 @@ describe('optional admin database family', () => {
       'lookup',
       new URL('../../../../', import.meta.url)
     );
-    expect(schema.files).toEqual(['001_lookup_directory.sql', '002_consolidate_lookup_schema.sql']);
+    expect(schema.files).toEqual([
+      '001_lookup_directory.sql',
+      '002_consolidate_lookup_schema.sql',
+      '003_lookup_identifier_retired_at.sql',
+    ]);
     expect(schema.sql).toContain('lookup_tenant_aliases');
     expect(schema.sql).toContain('lookup_bucket_counters');
     expect(schema.sql).not.toContain('__AUTHRIM_NOW_EPOCH_SECONDS__');
@@ -443,6 +447,7 @@ describe('optional admin database family', () => {
       '004_consolidate_mapping_federation_vault.sql',
       '005_consolidate_admin_schema.sql',
       '006_log_iceberg_outbox_neighbours_index.sql',
+      '007_admin_coordination_identifier_write_ban.sql',
     ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     expect(schema.sql).toContain('CREATE TABLE admin_users');

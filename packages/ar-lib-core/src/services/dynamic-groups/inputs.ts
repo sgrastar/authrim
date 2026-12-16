@@ -4,6 +4,7 @@ import {
   settleGroupBoundaryStatement,
   settleGroupInputBoundary,
 } from '../../db/group-input-mutations';
+import { liveSubjectGuard } from '../account-lifecycle/live-subject-guard';
 import { parseStoredCustomFieldsJson } from '../custom-claims/non-pii-storage';
 import { BUILTIN_GROUP_FIELDS, type EvaluationInput, type Field, type GroupPlan } from './model';
 import type { GroupInputReader, InputVersion } from './store';
@@ -255,15 +256,17 @@ export class SavedGroupInputReader implements GroupInputReader {
     }
     if (this.core.getType() === 'aurora-dsql')
       throw new Error('group_boundary_capability_required');
-    await this.core.batch(
-      ids.flatMap((id) => {
+    // S0 first (K3): the revision re-inserts are gated on a live subject.
+    await this.core.batch([
+      liveSubjectGuard(this.tenantId, this.userId).lockStatement,
+      ...ids.flatMap((id) => {
         const scope = { id, tenantId: this.tenantId, userId: this.userId };
         return [
           conditionalBumpForBoundarySettleStatement(scope, 'accepted', at),
           settleGroupBoundaryStatement(scope, 'accepted'),
         ];
-      })
-    );
+      }),
+    ]);
   }
   async version(): Promise<InputVersion> {
     await this.route?.verify();

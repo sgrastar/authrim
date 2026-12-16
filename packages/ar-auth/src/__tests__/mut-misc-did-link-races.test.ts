@@ -218,7 +218,10 @@ beforeEach(() => {
   mockLinkedIdentityRepo.findByUserId.mockReset();
   mockLinkedIdentityRepo.createLinkedIdentity.mockReset();
   mockPiiAdapter.queryOne.mockReset().mockResolvedValue(null);
-  mockPiiAdapter.batch.mockReset().mockResolvedValue([{ rowsAffected: 1 }, { rowsAffected: 1 }]);
+  mockPiiAdapter.batch
+    .mockReset()
+    // The PII anchor (K1), the unlink operation, the link delete.
+    .mockResolvedValue([{ rowsAffected: 1 }, { rowsAffected: 1 }, { rowsAffected: 1 }]);
   mockPiiAdapter.execute.mockReset().mockResolvedValue({ rowsAffected: 1 });
   mockProvisioner.publishAuthDidRoute
     .mockReset()
@@ -346,7 +349,12 @@ describe('DID list and unlink edge cases', () => {
     ],
     [
       'only one statement of the batch applied',
-      () => mockPiiAdapter.batch.mockResolvedValue([{ rowsAffected: 1 }, { rowsAffected: 0 }]),
+      () =>
+        mockPiiAdapter.batch.mockResolvedValue([
+          { rowsAffected: 1 },
+          { rowsAffected: 1 },
+          { rowsAffected: 0 },
+        ]),
     ],
   ])('answers server_error when %s', async (_label, arrange) => {
     mockLinkedIdentityRepo.findByProviderUser.mockResolvedValue({

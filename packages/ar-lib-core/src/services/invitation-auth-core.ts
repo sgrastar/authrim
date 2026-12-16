@@ -1,6 +1,11 @@
 import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseSource } from '../db';
 import { ensureDatabaseAdapter } from '../db';
+import {
+  batchForLiveSubjects,
+  LIVE_SUBJECT_EXISTS_SQL,
+  SubjectRemovedError,
+} from './account-lifecycle/live-subject-guard';
 import { upsertGroupMembership } from './group-membership';
 import { findTenantRole, type TenantRBACDatabases } from './tenant-rbac';
 import { ROLE_TIER_BELOW_WILDCARD, roleTierCoversWildcards } from '../utils/permission-grammar';
@@ -404,11 +409,21 @@ export async function assignTenantRoleToUser(
     };
   }
 
-  await adapter.execute(
-    `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'global', '', ?, ?)`,
-    [assignmentId, tenantId, userId, roleId, now, now]
+  // K3: only for a live subject (S0 lock, then the insert gated on the subject's row); an absent,
+  // deleting or deleted subject gets `SubjectRemovedError`.
+  const [inserted] = await batchForLiveSubjects(
+    adapter,
+    tenantId,
+    [userId],
+    [
+      {
+        sql: `INSERT INTO role_assignments (id, tenant_id, subject_id, role_id, scope_type, scope_target, created_at, updated_at)
+       SELECT ?, ?, ?, ?, 'global', '', CAST(? AS BIGINT), CAST(? AS BIGINT) WHERE ${LIVE_SUBJECT_EXISTS_SQL}`,
+        params: [assignmentId, tenantId, userId, roleId, now, now, tenantId, userId],
+      },
+    ]
   );
+  if ((inserted?.rowsAffected ?? 0) !== 1) throw new SubjectRemovedError();
 
   return {
     success: true,

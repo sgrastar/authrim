@@ -192,3 +192,50 @@ it('finalizes a batch of only empty datasets without writing index entries', asy
   expect(mocks.finalizeBatch).toHaveBeenCalledTimes(1);
   expect(JSON.parse(result.cursor ?? 'null')).toMatchObject({ datasetIndex: 1 });
 });
+
+it('rejects a dataset mixing old and current schema rows in the combined batch path', async () => {
+  const statusLists = { ...datasets[0], id: 'core.status_lists', module: 'credentials' as const };
+  mocks.loadPlanned.mockResolvedValue({
+    identity: { key: 'input', version: 'v1', etag: 'etag', size: 1000 },
+    limits: { maxFrames: 100, maxTotalBytes: 1000 },
+    manifest: { ...manifest, datasets: [statusLists] },
+  });
+  const old = '{"id":["text","1"],"tenant_id":["text","tenant"]}';
+  const current =
+    '{"id":["text","2"],"tenant_id":["text","tenant"],"haip_signing_required":["integer","1"]}';
+  const runMixed = (lines: string[]) => {
+    const bytes = new TextEncoder().encode(lines.join('\n') + '\n');
+    return runTenantBackupSqliteInputValidationSequenceStep(context, {
+      database: {} as never,
+      inventory,
+      now: () => 100,
+      loadInput: async () => ({
+        expected: {
+          bundleId,
+          source: manifest.source,
+          selection: manifest.selection,
+          datasets: [statusLists],
+        } as never,
+        session: { envelope: new Uint8Array(93), contentKey: {} as CryptoKey },
+        loadPolicy: async () =>
+          ({ dataset: statusLists, schema: { table: 'status_lists' } }) as never,
+        loadPolicies: async () =>
+          [{ dataset: statusLists, schema: { table: 'status_lists' } }] as never,
+        openDataset: async (id: string) => ({
+          id,
+          rows: lines.length,
+          bytes: bytes.length,
+          readAll: async () => bytes,
+          canReadAll: true,
+          readNextRow: async (cursor: string | null) =>
+            readNextTenantBackupContainerRow(bytes, cursor),
+        }),
+        assertAuthorized: async () => {},
+      }),
+    });
+  };
+  await expect(runMixed([old, current])).rejects.toThrow();
+  await expect(runMixed([current, old])).rejects.toThrow();
+  mocks.referencesPerRow = 0;
+  await expect(runMixed([old, old.replace('"1"', '"3"')])).resolves.toBeDefined();
+});

@@ -1,4 +1,3 @@
-import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
@@ -11,6 +10,7 @@ import type {
 } from '@authrim/ar-lib-core';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { processTenantPlacementLookupCutoverPage } from '../tenant-placement-lookup-cutover';
+import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 
 type SqliteValue = string | number | bigint | null | Uint8Array;
 const REPO_ROOT = fileURLToPath(new URL('../../../../', import.meta.url));
@@ -157,11 +157,14 @@ describe('tenant placement Lookup cutover', () => {
 
   beforeEach(() => {
     database = new DatabaseSync(':memory:');
-    database.exec(
-      readFileSync(resolve(REPO_ROOT, 'migrations/lookup/d1/001_0_4_0_lookup_baseline.sql'), 'utf8')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
-        .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
-    );
+    // The current lookup schema (the cutover's guards read `retired_at`).
+    for (const sql of readCurrentStreamSql(resolve(REPO_ROOT, 'migrations/lookup/d1'))) {
+      database.exec(
+        sql
+          .replaceAll('__AUTHRIM_NOW_EPOCH_MILLISECONDS__', '(unixepoch() * 1000)')
+          .replaceAll('__AUTHRIM_NOW_EPOCH_SECONDS__', 'unixepoch()')
+      );
+    }
     lookup = d1(database);
     for (const [index, tenantId] of ['tenant-a', 'tenant-b', 'tenant-a'].entries()) {
       database

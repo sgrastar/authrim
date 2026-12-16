@@ -159,6 +159,54 @@ describeScimTestHarness('SCIM Groups on canonical groups', (harness) => {
       expect(scimMembers()).toEqual(['user-001', 'user-002', 'user-003']);
     });
 
+    // K3: a member whose deletion was accepted after the member check (still routed, so the
+    // check passes) is refused at write time the way the check refuses a missing member.
+    const acceptDeletion = (userId: string) =>
+      harness.canonicalGroups.db
+        .prepare(
+          `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+             registration_state, directory_publication_state, created_at, updated_at)
+           VALUES (?, 'default', ?, 'user', 'deleting', 'registered', 'active', 1, 1)`
+        )
+        .run(`account:${userId}`, userId);
+
+    it('refuses a member being deleted with 400 invalidValue, writing no row for it (K3)', async () => {
+      seedA();
+      acceptDeletion('user-002');
+      const res = await send(
+        'PATCH',
+        '/scim/v2/Groups/group-001',
+        patchOps([{ op: 'add', path: 'members', value: [{ value: 'user-002' }] }])
+      );
+      expect(res.status).toBe(400);
+      expect(await res.json<any>()).toMatchObject({
+        scimType: 'invalidValue',
+        detail: 'Group member does not exist in this tenant',
+      });
+      expect(scimMembers()).toEqual(['user-001']);
+      expect(rows('group-001').some((row) => row[0] === 'user-002')).toBe(false);
+    });
+
+    it('refuses the same in a Bulk operation, as that operation 400 (K3)', async () => {
+      seedA();
+      acceptDeletion('user-002');
+      const res = await bulk([
+        {
+          method: 'PATCH',
+          path: '/Groups/group-001',
+          data: patchOps([{ op: 'add', path: 'members', value: [{ value: 'user-002' }] }]),
+        },
+      ]);
+      expect(res.status).toBe(200);
+      const operation = (await res.json<any>()).Operations[0];
+      expect(operation.status).toBe('400');
+      expect(operation.response).toMatchObject({
+        scimType: 'invalidValue',
+        detail: 'Group member does not exist in this tenant',
+      });
+      expect(rows('group-001').some((row) => row[0] === 'user-002')).toBe(false);
+    });
+
     it('replaces the members with replace, and removes the given ones with remove', async () => {
       seedA();
       await send(

@@ -41,6 +41,9 @@ import {
   type ControlTenantDisasterRecoveryLookupClaimRequest,
   type ControlTenantDisasterRecoveryLookupClaimNextRequest,
   type ControlTenantDisasterRecoveryLookupCompleteRequest,
+  type ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest,
+  type ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest,
+  type ControlTenantDisasterRecoveryDeletionReassertCompleteRequest,
   type ControlTenantDisasterRecoveryReactivationObservationRequest,
   type ControlTenantDisasterRecoveryReactivationRequest,
   type ControlTenantDisasterRecoveryRestoreConfirmationRequest,
@@ -771,6 +774,39 @@ function tenantDrLookupComplete(
   };
 }
 
+function tenantDrReassertClaimNext(
+  input: unknown
+): ControlTenantDisasterRecoveryDeletionReassertClaimNextRequest {
+  const value = exactInput(input, ['ownerId'], 'invalid_tenant_disaster_recovery_request');
+  return { ownerId: provisioningOperationId(value.ownerId) };
+}
+
+function tenantDrReassertCheckpoint(
+  input: unknown
+): ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest {
+  const value = exactInput(
+    input,
+    ['operationId', 'ownerId', 'fencingToken', 'afterCreatedAt', 'afterId', 'reassertedDelta'],
+    'invalid_tenant_disaster_recovery_request'
+  );
+  return value as unknown as ControlTenantDisasterRecoveryDeletionReassertCheckpointRequest;
+}
+
+function tenantDrReassertComplete(
+  input: unknown
+): ControlTenantDisasterRecoveryDeletionReassertCompleteRequest {
+  const value = exactInput(
+    input,
+    ['operationId', 'ownerId', 'fencingToken'],
+    'invalid_tenant_disaster_recovery_request'
+  );
+  return {
+    operationId: provisioningOperationId(value.operationId),
+    ownerId: provisioningOperationId(value.ownerId),
+    fencingToken: value.fencingToken as number,
+  };
+}
+
 function tenantDrReactivation(input: unknown): ControlTenantDisasterRecoveryReactivationRequest {
   const value = exactInput(
     input,
@@ -1177,6 +1213,9 @@ export const SAML_DR_CONTROL_SURFACE = {
     'claimNextTenantDisasterRecoveryLookupReprojection',
     'checkpointTenantDisasterRecoveryLookupReprojection',
     'completeTenantDisasterRecoveryLookupReprojection',
+    'claimNextTenantDisasterRecoveryDeletionReassert',
+    'checkpointTenantDisasterRecoveryDeletionReassert',
+    'completeTenantDisasterRecoveryDeletionReassert',
     'requestTenantDisasterRecoveryReactivation',
     'completeTenantDisasterRecoveryReactivation',
     'cancelTenantDisasterRecovery',
@@ -2107,6 +2146,39 @@ export default class ControlWorker extends WorkerEntrypoint<ControlEnv, ControlR
       const result = await new TenantDisasterRecoveryService(
         env.CONTROL_DB
       ).completeLookupReprojection(caller.environmentId, tenantDrLookupComplete(input));
+      assertControlPlaneRecordIsSecretFree(result);
+      return result;
+    });
+  }
+
+  claimNextTenantDisasterRecoveryDeletionReassert(input: unknown) {
+    return this.#mutation(async (env) => {
+      const caller = authorizedCaller(this.ctx.props);
+      const result = await new TenantDisasterRecoveryService(
+        env.CONTROL_DB
+      ).claimNextDeletionReassert(caller.environmentId, tenantDrReassertClaimNext(input));
+      if (result) assertControlPlaneRecordIsSecretFree(result);
+      return result;
+    });
+  }
+
+  checkpointTenantDisasterRecoveryDeletionReassert(input: unknown) {
+    return this.#mutation(async (env) => {
+      const caller = authorizedCaller(this.ctx.props);
+      const result = await new TenantDisasterRecoveryService(
+        env.CONTROL_DB
+      ).checkpointDeletionReassert(caller.environmentId, tenantDrReassertCheckpoint(input));
+      assertControlPlaneRecordIsSecretFree(result);
+      return result;
+    });
+  }
+
+  completeTenantDisasterRecoveryDeletionReassert(input: unknown) {
+    return this.#mutation(async (env) => {
+      const caller = authorizedCaller(this.ctx.props);
+      const result = await new TenantDisasterRecoveryService(
+        env.CONTROL_DB
+      ).completeDeletionReassert(caller.environmentId, tenantDrReassertComplete(input));
       assertControlPlaneRecordIsSecretFree(result);
       return result;
     });

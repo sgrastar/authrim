@@ -152,6 +152,7 @@ describe('the Control runtime role grants', () => {
       '001_control_rollout_status.sql',
       '002_consolidate_control_backup_boundaries.sql',
       '003_consolidate_control_schema.sql',
+      '004_control_dr_reassert_deletions.sql',
     ]);
     expect(schema.digest).toMatch(/^[a-f0-9]{64}$/u);
     for (const table of CONTROL_ROLLOUT_READER_TABLES)

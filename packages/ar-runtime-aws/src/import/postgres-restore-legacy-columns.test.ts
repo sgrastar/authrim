@@ -56,7 +56,7 @@ function portable(datasetId: string, values: Record<string, string>, omit: strin
     )
   );
 }
-const list = (id: string, omit: string[] = ['haip_signing_required'], haip = '1') =>
+const list = (id: string, omit: string[] = ['haip_signing_required'], haip = '1', used = '1') =>
   portable(
     'core.status_lists',
     {
@@ -66,7 +66,7 @@ const list = (id: string, omit: string[] = ['haip_signing_required'], haip = '1'
       purpose: 'revocation',
       encoded_list: 'eJwDAAAAAAE',
       capacity: '8',
-      used_count: '1',
+      used_count: used,
       version: '0',
       format: 'ietf_tsl_v1',
       bits: '2',
@@ -166,16 +166,20 @@ class FakePg {
       return ok(this.journal.filter((entry) => entry.target_id === values[0]));
     if (text.startsWith('UPDATE status_lists')) {
       const credentials = this.tables.get('issued_credentials') ?? [];
+      const raise = text.includes('SET haip_signing_required = 1');
       for (const entry of this.tables.get('status_lists') ?? []) {
+        const referencing = credentials.filter(
+          (c) => c.tenant_id === entry.tenant_id && c.status_list_internal_id === entry.internal_id
+        );
+        const admin = referencing.some((c) => c.credential_type === values[1]);
+        if (entry.tenant_id !== values[0]) continue;
+        if (raise && entry.haip_signing_required === '0' && admin)
+          entry.haip_signing_required = '1';
         if (
-          entry.tenant_id === values[0] &&
+          !raise &&
           entry.haip_signing_required === '1' &&
-          !credentials.some(
-            (c) =>
-              c.tenant_id === entry.tenant_id &&
-              c.status_list_internal_id === entry.internal_id &&
-              c.credential_type === values[1]
-          )
+          !admin &&
+          entry.used_count === String(referencing.length)
         )
           entry.haip_signing_required = '0';
       }
@@ -231,14 +235,20 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
   it('marks only a list holding an admin credential for HAIP and verifies afterwards', async () => {
     const fake = new FakePg();
     const extension = {
-      'core.status_lists': [list('admin-list'), list('other-list')],
+      'core.status_lists': [
+        list('admin-list'),
+        list('other-list'),
+        // 5 slots were issued but only one credential was backed up: not provably complete.
+        list('partial-list', ['haip_signing_required'], '1', '5'),
+      ],
       'core.issued_credentials': [
         credential('c1', 'admin-list', ADMIN),
         credential('c2', 'other-list', 'https://example.test/other'),
+        credential('c3', 'partial-list', 'https://example.test/other'),
       ],
     };
     const receipt = await restore(fake, extension);
-    expect(haip(fake)).toEqual({ 'admin-list': '1', 'other-list': '0' });
+    expect(haip(fake)).toEqual({ 'admin-list': '1', 'other-list': '0', 'partial-list': '1' });
     await expect(verify(fake)).resolves.toEqual(receipt);
     // The receipt covers the final flag: lowering it again after the restore is detected.
     fake.tables
@@ -254,13 +264,22 @@ describe('restoring a PostgreSQL backup from before core migration 010', () => {
     await expect(verify(fake)).resolves.toBeDefined();
   });
 
-  it('leaves the flag of a current-schema backup exactly as written', async () => {
+  it('leaves the flag of a current-schema backup as written, except an unmarked admin list', async () => {
     const fake = new FakePg();
-    await restore(fake, {
-      'core.status_lists': [list('plain', [], '1')],
-      'core.issued_credentials': [credential('c2', 'plain', 'https://example.test/other', [])],
+    const receipt = await restore(fake, {
+      'core.status_lists': [
+        list('plain', [], '1'),
+        list('admin-list', [], '0'),
+        list('zero', [], '0'),
+      ],
+      'core.issued_credentials': [
+        credential('c2', 'plain', 'https://example.test/other', []),
+        credential('c1', 'admin-list', ADMIN, []),
+      ],
     });
-    expect(haip(fake)).toEqual({ plain: '1' });
+    // 'plain' stays 1 and 'zero' stays 0, but a list holding an admin credential is never 0.
+    expect(haip(fake)).toEqual({ plain: '1', 'admin-list': '1', zero: '0' });
+    await expect(verify(fake)).resolves.toEqual(receipt);
   });
 
   it('rejects a partial set of the added issued_credentials columns', async () => {

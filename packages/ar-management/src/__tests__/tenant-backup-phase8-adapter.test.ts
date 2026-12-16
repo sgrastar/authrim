@@ -212,6 +212,39 @@ it('installs the complete Core, PII, and Admin Phase 8 SQL adapter', () => {
   expect(adapter.export.datasets(all).map(({ id }) => id)).toContain('logs.archive_object_bodies');
 });
 
+it('reasserts restored deletions only after the validated unpublished plan check', async () => {
+  const installedPorts = ports();
+  const reassertDeletions = vi.fn(async () => ({
+    cursor: { afterCreatedAt: 0, afterId: '' },
+    done: true,
+  }));
+  installedPorts.import = { ...installedPorts.import, reassertDeletions };
+  const adapter = createPhase8TenantBackupInstalledAdapter({
+    env: {
+      DB_ADMIN: database(),
+      PII_ENCRYPTION_KEY: '11'.repeat(32),
+      OBJECT_ENCRYPTION_ROOT_KEY: '22'.repeat(32),
+      EXPORT_ARTIFACTS: {} as R2Bucket,
+    } as unknown as Env,
+    planned: planned(),
+    ports: installedPorts,
+  });
+  expect(adapter.import.reassertDeletions).toBeTypeOf('function');
+  // No prepared import for this operation: the plan check refuses, the stage never runs.
+  await expect(
+    adapter.import.reassertDeletions?.(
+      {
+        operation: { id: 'operation-a', tenant_id: 'tenant-a' },
+        lease: { operationId: 'operation-a', tenantId: 'tenant-a', owner: 'w', fencingToken: 1 },
+        signal: new AbortController().signal,
+      } as never,
+      'ab'.repeat(32),
+      { afterCreatedAt: 0, afterId: '' }
+    )
+  ).rejects.toThrow();
+  expect(reassertDeletions).not.toHaveBeenCalled();
+});
+
 it('includes user avatars without settings assets for a users-only backup', () => {
   const adapter = createPhase8TenantBackupInstalledAdapter({
     env: {

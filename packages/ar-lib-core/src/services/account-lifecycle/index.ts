@@ -5,3 +5,5 @@ export * from './service';
 export * from './gate-reader';
 export * from './audit';
 export * from './audit-memory';
+export * from './deletion-plan';
+export * from './deletion-steps';

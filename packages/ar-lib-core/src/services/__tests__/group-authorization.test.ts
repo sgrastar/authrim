@@ -1,7 +1,7 @@
 import { createUnifiedCheckService } from '../unified-check-service';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { KVNamespace } from '@cloudflare/workers-types';
-import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
+import { seedSubjectAccount, sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   getAccessTokenRBACClaims,
   getCompositeRBACCache,
@@ -47,6 +47,8 @@ describe('end-user group authorization across two databases', () => {
     vi.setSystemTime(now * 1000);
     meta = sqliteAdapter();
     account = sqliteAdapter();
+    // K3: memberships are written only for a subject with a live Core row.
+    seedSubjectAccount(account.db, tenant, user);
     meta.db.exec(`INSERT INTO roles (id,tenant_id,name,permissions_json,created_at)
       VALUES ('reader','tenant-a','Reader','["reports:read"]',1),('writer','tenant-a','Writer','["reports:write"]',1)`);
   });

@@ -32,6 +32,14 @@ function setup(groupState = 'active') {
        VALUES ('inv-1', 'token-1', 'tenant-a', NULL, 'admin-1', NULL, 'group-1', 1, 0, ?, ?, ?)`
     )
     .run(NOW + 86_400, NOW, NOW);
+  // The account the sign-up created (K3: a membership is written only for a live account).
+  account.raw
+    .prepare(
+      `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+         registration_state, directory_publication_state, created_at, updated_at)
+       VALUES ('account:user-new', 'tenant-a', 'user-new', 'user', 'active', 'registered', 'active', ?, ?)`
+    )
+    .run(NOW, NOW);
   const puts: string[] = [];
   const cache = {
     put: vi.fn(async (key: string) => {

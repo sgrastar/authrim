@@ -55,6 +55,15 @@ export class World {
     for (const fixture of [this.meta, this.account]) {
       for (const table of RESET_TABLES) fixture.db.exec(`DELETE FROM ${table}`);
     }
+    // The subject's live account: a membership or role is written only for one (K3).
+    this.account.db
+      .prepare(
+        `INSERT INTO identity_accounts (id, tenant_id, user_id, account_type, lifecycle_state,
+           registration_state, directory_publication_state, created_at, updated_at)
+         VALUES (?, ?, ?, 'user', 'active', 'registered', 'active', 1, 1)
+         ON CONFLICT (id) DO NOTHING`
+      )
+      .run(`account:${USER}`, TENANT, USER);
   }
 
   end(): void {

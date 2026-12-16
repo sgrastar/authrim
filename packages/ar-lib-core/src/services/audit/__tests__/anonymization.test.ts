@@ -32,15 +32,25 @@ describe('AnonymizationService', () => {
     vi.mocked(adapter.queryOne)
       .mockResolvedValueOnce(null)
       .mockResolvedValueOnce({ anonymized_user_id: 'anon-raced' });
-    vi.mocked(adapter.execute).mockRejectedValueOnce(new Error('UNIQUE constraint failed'));
+    // The mapping is written in one batch with the PII anchor (K1).
+    vi.mocked(adapter.batch).mockRejectedValueOnce(new Error('UNIQUE constraint failed'));
 
     const service = new AnonymizationService(adapter);
     const result = await service.getAnonymizedUserId('tenant-1', 'user-2');
 
     expect(result).toBe('anon-raced');
-    expect(adapter.execute).toHaveBeenCalledWith(
-      expect.stringContaining('INSERT INTO pii_erasure_tombstones'),
-      expect.arrayContaining(['tenant-1', 'user-2'])
+    expect(adapter.batch).toHaveBeenCalledWith(
+      [
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO account_pii_records') as unknown,
+        }),
+        expect.objectContaining({
+          sql: expect.stringContaining('INSERT INTO pii_erasure_tombstones') as unknown,
+          params: expect.arrayContaining(['tenant-1', 'user-2']) as unknown,
+        }),
+      ],
+      { retry: false }
     );
+    expect(adapter.execute).not.toHaveBeenCalled();
   });
 });
