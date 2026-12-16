@@ -94,8 +94,16 @@ function jitter(attempt: number): Promise<void> {
  * collision on the audit row's id is a different thing (a reused audit id): it is thrown, not
  * retried, so the credential is never changed under a wrong audit trail.
  */
-function isActiveWalletConflict(error: unknown): boolean {
-  const { message } = (error ?? {}) as { message?: unknown };
+export function isActiveWalletConflict(error: unknown): boolean {
+  const { message, code, constraint } = (error ?? {}) as {
+    message?: unknown;
+    code?: unknown;
+    constraint?: unknown;
+  };
+  // PostgreSQL: by SQLSTATE and constraint name, because the message text is localised.
+  if (code === '23505' && typeof constraint === 'string') {
+    return /issued_credentials/i.test(constraint);
+  }
   const text = typeof message === 'string' ? message : String(error);
   return (
     /UNIQUE constraint failed|duplicate key value violates unique constraint/i.test(text) &&
