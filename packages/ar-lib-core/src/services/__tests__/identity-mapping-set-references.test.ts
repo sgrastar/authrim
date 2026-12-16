@@ -471,7 +471,11 @@ describe('findMappingSetReferences', () => {
     it('reads no more tenants at the same time than the concurrency it is given', async () => {
       const w = world();
       const tenants = ['t1', 't2', 't3', 't4', 't5', 't6'];
-      for (const id of tenants) w.cores.set(id, openCoreDatabase());
+      // The six tenants read one database: only how many are read at once is counted here, and
+      // a database of its own for each would run every Core migration six more times (which
+      // took this test past its timeout on a loaded machine).
+      const shared = w.cores.get('tenant-b') as DatabaseSync;
+      for (const id of tenants) w.cores.set(id, shared);
       let running = 0;
       let peak = 0;
       const resolveCoreAdapter = async (tenantId: string) => {
@@ -493,7 +497,7 @@ describe('findMappingSetReferences', () => {
       peak = 0;
       await findMappingSetReferences(w.input({ ...platform, limits: { concurrency: 6 } }));
       expect(peak).toBeGreaterThan(2);
-    }, 20_000);
+    });
 
     it('uses the default for a limit that is not a positive whole number (it goes into SQL)', async () => {
       const w = world();
