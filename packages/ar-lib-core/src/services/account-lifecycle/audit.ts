@@ -12,7 +12,11 @@
  * 4. Reconciliation: an intent without an outcome is settled from the account's Core. The settler
  *    inserts a `rejected` fence under the marker's ID (ON CONFLICT DO NOTHING) and reads that ID:
  *    the marker means the change committed; the fence means it did not and never will (a late
- *    batch now fails on the marker's primary key).
+ *    batch now fails on the marker's primary key). The outcome keeps the intent's action
+ *    (reconciledOutcomeAction), `user.lifecycle_changed` only when nothing names it. For a
+ *    two-phase action (`user.updated`: Core, then PII) the marker proves the Core phase only, so
+ *    its settled outcome is a failure with the PII phase unknown (settledOutcomeFromCore); such
+ *    an action records its own outcome with `finishWithResult`.
  *
  * Intent IDs name the account (`account-lifecycle-intent:<userId>:<uuid>`), so the intents of one
  * account are found by prefix and settled against that account's Core: before every audited
@@ -52,7 +56,12 @@ export type AccountLifecycleAuditAction =
   /** An account anonymization's acceptance (the same runner, kind `anonymize`). */
   | 'user.anonymized'
   /** A deletion's finalize (`user.deleted.finalized`, `user.anonymized.finalized`). */
-  | AccountDeletionFinalizeAuditAction;
+  | AccountDeletionFinalizeAuditAction
+  /**
+   * An administrator's update of an existing user's profile (CanonicalRuntimeUserWriter
+   * `updateExistingUser`): two phases under one operation, Core first (the marker), then PII.
+   */
+  | 'user.updated';
 
 export const ACCOUNT_LIFECYCLE_OUTCOME_PREFIX = 'account-lifecycle-outcome:';
 const MARKER_PREFIX = '__authrim_internal_account_lifecycle_write_v1__:';
@@ -103,7 +112,8 @@ export interface AccountLifecycleAuditStore {
   exists(id: string): Promise<boolean>;
   /**
    * The intents (ID range `[from, to)`, and past `after` when given) created before `before`,
-   * without an outcome, in ID order.
+   * without an outcome, in ID order. `action` is the intent's own (`<action>.requested`) where the
+   * store can read it; a store or row without it leaves it out.
    */
   pendingIntents(input: {
     from: string;
@@ -111,7 +121,15 @@ export interface AccountLifecycleAuditStore {
     to: string;
     before: number;
     limit: number;
-  }): Promise<Array<{ id: string; tenant_id: string }>>;
+  }): Promise<AccountLifecyclePendingIntent[]>;
+}
+
+/** An intent without an outcome, as a store lists it. */
+export interface AccountLifecyclePendingIntent {
+  id: string;
+  tenant_id: string;
+  /** The intent's action (`<action>.requested`); absent when the store cannot read it. */
+  action?: string | null;
 }
 
 /**
@@ -193,9 +211,19 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
       );
       return row?.id === id;
     },
+    // Only the receipts are in this table (action `audit.receipt`); the record itself, with the
+    // intent's action, is in the log store: its action is read from there (readIntentAction).
     async pendingIntents(input) {
-      return open().admin.query<{ id: string; tenant_id: string }>(
-        `SELECT i.id AS id, i.tenant_id AS tenant_id FROM admin_audit_log i
+      const { admin } = open();
+      const rows = await admin.query<{
+        id: string;
+        tenant_id: string;
+        receipt_hmac: string | null;
+        created_at: number | string;
+      }>(
+        `SELECT i.id AS id, i.tenant_id AS tenant_id, i.receipt_hmac AS receipt_hmac,
+                i.created_at AS created_at
+           FROM admin_audit_log i
           WHERE i.event_kind = 'receipt' AND i.id >= ? AND i.id < ? AND i.created_at < ?
             AND i.id > ?
             AND NOT EXISTS (
@@ -206,8 +234,58 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
         [input.from, input.to, input.before, input.after ?? '', input.limit],
         { consistencyClass: 'primary_required' }
       );
+      const intents: AccountLifecyclePendingIntent[] = [];
+      for (const row of rows)
+        intents.push({
+          id: row.id,
+          tenant_id: row.tenant_id,
+          action: await readIntentAction(admin, row),
+        });
+      return intents;
     },
   };
+}
+
+/**
+ * The action an intent record names (`<action>.requested`), read from its log store record in the
+ * Admin database: the one the receipt names (same ID, tenant, time and payload HMAC), from the
+ * record's plaintext header (the overview the HMAC'd record carries). Null when it cannot be read
+ * here (a log store in another service, a record already moved out, an unreadable header): the
+ * settled outcome then takes the Core marker's action, else the fallback.
+ */
+async function readIntentAction(
+  admin: DatabaseAdapter,
+  receipt: {
+    id: string;
+    tenant_id: string;
+    receipt_hmac: string | null;
+    created_at: number | string;
+  }
+): Promise<string | null> {
+  if (!receipt.receipt_hmac) return null;
+  try {
+    const rows = await admin.query<{ header_json: string | null; payload_hmac: string | null }>(
+      `SELECT header_json, payload_hmac FROM log_iceberg_records
+        WHERE record_kind = 'record' AND tenant_id = ? AND source_dataset = 'admin.admin_audit_log'
+          AND event_at = ? AND event_id = ?
+        LIMIT 2`,
+      [receipt.tenant_id, Number(receipt.created_at), receipt.id],
+      { consistencyClass: 'primary_required' }
+    );
+    const matching = rows.filter((row) => row.payload_hmac === receipt.receipt_hmac);
+    if (matching.length !== 1 || typeof matching[0].header_json !== 'string') return null;
+    const header = JSON.parse(matching[0].header_json) as Record<string, unknown> | null;
+    if (
+      !header ||
+      header.event_id !== receipt.id ||
+      header.payload_hmac !== receipt.receipt_hmac ||
+      typeof header.action !== 'string'
+    )
+      return null;
+    return header.action;
+  } catch {
+    return null;
+  }
 }
 
 function requireUserId(userId: string): void {
@@ -301,7 +379,11 @@ function markerStatement(input: {
 export async function settleAccountLifecycleIntent(
   core: DatabaseAdapter,
   input: { tenantId: string; userId: string; uuid: string; now?: number }
-): Promise<{ applied: boolean }> {
+): Promise<{
+  applied: boolean;
+  /** The action the applied change's marker names (an audited action), when it is one. */
+  action?: AccountLifecycleAuditAction;
+}> {
   const id = markerId(input.uuid);
   const nowSeconds = Math.floor((input.now ?? Date.now()) / 1000);
   const body = '{}';
@@ -358,7 +440,107 @@ export async function settleAccountLifecycleIntent(
     parseAccountLifecycleIntentId(marker.intentId)?.uuid !== input.uuid
   )
     throw new Error(ACCOUNT_LIFECYCLE_MARKER_INVALID);
-  return { applied: true };
+  // An action this code does not know (a later release's) is not refused: it is left out.
+  return isAccountLifecycleAuditAction(marker.action)
+    ? { applied: true, action: marker.action }
+    : { applied: true };
+}
+
+/** Every audited action, once (the compiler checks the list against the type). */
+const AUDIT_ACTIONS: Readonly<Record<AccountLifecycleAuditAction, true>> = {
+  'user.suspended': true,
+  'user.locked': true,
+  'user.activated': true,
+  'user.lifecycle_changed': true,
+  'user.deleted': true,
+  'user.anonymized': true,
+  'user.deleted.finalized': true,
+  'user.anonymized.finalized': true,
+  'user.updated': true,
+};
+
+/**
+ * What an action's Core marker proves: the whole change (`whole_change`), or only its first,
+ * Core phase of a two-phase operation (`core_phase`: the PII phase that follows is not proven by
+ * it). The compiler checks every action is classified.
+ */
+const MARKER_PROVES: Readonly<Record<AccountLifecycleAuditAction, 'whole_change' | 'core_phase'>> =
+  {
+    'user.suspended': 'whole_change',
+    'user.locked': 'whole_change',
+    'user.activated': 'whole_change',
+    'user.lifecycle_changed': 'whole_change',
+    'user.deleted': 'whole_change',
+    'user.anonymized': 'whole_change',
+    'user.deleted.finalized': 'whole_change',
+    'user.anonymized.finalized': 'whole_change',
+    'user.updated': 'core_phase',
+  };
+
+/**
+ * The outcome a settlement from Core records for an action: the marker of a whole change proves a
+ * success; the marker of a Core phase proves only that phase, so the outcome is a failure whose
+ * PII phase is unknown (`outcome_unrecorded`). Without the marker nothing was applied.
+ */
+export function settledOutcomeFromCore(
+  action: AccountLifecycleAuditAction,
+  applied: boolean
+): { result: 'success' | 'failure'; metadata: Record<string, unknown> } {
+  const corePhase = MARKER_PROVES[action] === 'core_phase';
+  if (!applied)
+    return {
+      result: 'failure',
+      metadata: {
+        reason: 'not_applied',
+        ...(corePhase
+          ? {
+              phases: {
+                core: 'not_applied',
+                pii: 'not_attempted',
+                references: 'not_attempted',
+                copies: 'not_attempted',
+              },
+            }
+          : {}),
+      },
+    };
+  return corePhase
+    ? {
+        result: 'failure',
+        metadata: {
+          error_code: 'outcome_unrecorded',
+          phases: { core: 'applied', pii: 'unknown', references: 'unconfirmed', copies: 'unknown' },
+        },
+      }
+    : { result: 'success', metadata: {} };
+}
+
+function isAccountLifecycleAuditAction(value: unknown): value is AccountLifecycleAuditAction {
+  return typeof value === 'string' && Object.hasOwn(AUDIT_ACTIONS, value);
+}
+
+/** The outcome action when neither the intent nor its marker names one this code knows. */
+const RECONCILED_FALLBACK_ACTION: AccountLifecycleAuditAction = 'user.lifecycle_changed';
+
+/**
+ * The action a reconciled outcome is recorded under: the intent's own (`<action>` of
+ * `<action>.requested`, as the store lists it), else the one the applied change's Core marker
+ * names (the same action, co-committed with the change), else `user.lifecycle_changed`. Two
+ * sources that disagree name neither.
+ */
+export function reconciledOutcomeAction(input: {
+  intentAction?: string | null;
+  markerAction?: AccountLifecycleAuditAction;
+}): AccountLifecycleAuditAction {
+  const suffix = '.requested';
+  const fromIntent =
+    typeof input.intentAction === 'string' && input.intentAction.endsWith(suffix)
+      ? input.intentAction.slice(0, -suffix.length)
+      : null;
+  const intent = isAccountLifecycleAuditAction(fromIntent) ? fromIntent : null;
+  const marker = input.markerAction ?? null;
+  if (intent && marker) return intent === marker ? intent : RECONCILED_FALLBACK_ACTION;
+  return intent ?? marker ?? RECONCILED_FALLBACK_ACTION;
 }
 
 async function acknowledgeMarker(core: DatabaseAdapter, uuid: string, now: number): Promise<void> {
@@ -387,7 +569,7 @@ function accountIntentRange(userId: string): { from: string; to: string } {
 async function settleIntentRecord(input: {
   store: AccountLifecycleAuditStore;
   core: DatabaseAdapter;
-  intent: { id: string; tenant_id: string };
+  intent: AccountLifecyclePendingIntent;
   now: number;
 }): Promise<boolean> {
   const parsed = parseAccountLifecycleIntentId(input.intent.id);
@@ -404,22 +586,29 @@ async function settleIntentRecord(input: {
     admin_actor_id: RECONCILE_ACTOR,
     admin_auth_method: 'deferred',
   };
+  // The intent's action, so its outcome is the one record the change has under it (a
+  // deletion's finalize stays out of the default view as its own outcome would).
+  const action = reconciledOutcomeAction({
+    intentAction: input.intent.action,
+    markerAction: result.action,
+  });
+  const outcome = settledOutcomeFromCore(action, result.applied);
   try {
     await input.store.commit({
       id: outcomeId,
       tenant_id: input.intent.tenant_id,
       admin_user_id: 'system',
-      action: 'user.lifecycle_changed',
+      action,
       resource_type: 'user',
       resource_id: parsed.userId,
-      result: result.applied ? 'success' : 'failure',
-      severity: result.applied ? 'info' : 'warn',
+      result: outcome.result,
+      severity: outcome.result === 'success' ? 'info' : 'warn',
       ip_address: 'internal',
       user_agent: 'internal',
       metadata: {
         intent_id: input.intent.id,
         reconciled: true,
-        ...(result.applied ? {} : { reason: 'not_applied' }),
+        ...outcome.metadata,
         ...actor,
       },
       inline_metadata: actor,
@@ -549,6 +738,20 @@ export interface AccountLifecycleAuditRun {
   }): Promise<void>;
   /** Whether a reconciler fenced this intent (its marker ID holds a rejection). */
   isFenced(): Promise<boolean>;
+  /**
+   * Whether the change's Core batch committed, made final: fences the marker's ID (a batch still
+   * in flight can then never commit) and reads it. Throws when Core cannot be read.
+   */
+  resolveCore(): Promise<boolean>;
+  /**
+   * Records the outcome the caller proved (a two-phase operation: the marker proves its Core
+   * phase only, so a failure can be recorded although it exists). Never throws: false when the
+   * outcome could not be recorded (the intent is then settled by reconciliation).
+   */
+  finishWithResult(input: {
+    result: 'success' | 'failure';
+    metadata?: Record<string, unknown>;
+  }): Promise<boolean>;
   /** The change threw: settle it from Core (fence), record the outcome, never throw. */
   abandon(): Promise<void>;
 }
@@ -669,9 +872,54 @@ export async function beginAccountLifecycleAudit(input: {
         // The change is what it is; its intent is settled by the next reconciliation.
       }
     },
+    async resolveCore() {
+      return (await settleAccountLifecycleIntent(core, { tenantId, userId, uuid })).applied;
+    },
+    async finishWithResult({ result, metadata }) {
+      try {
+        await audit.store.commit({
+          ...base,
+          id: accountLifecycleOutcomeId(intentId),
+          action: audit.action,
+          result,
+          ...(result === 'success' ? {} : { severity: 'warn' }),
+          metadata: {
+            ...(audit.metadata ?? {}),
+            ...(metadata ?? {}),
+            intent_id: intentId,
+            lifecycle_operation_id: input.operationId,
+          },
+        });
+      } catch {
+        return false;
+      }
+      // A marker left by the Core phase is settled by this outcome (a no-op without one).
+      await acknowledgeMarker(core, uuid, now()).catch(() => {});
+      return true;
+    },
     async abandon() {
       try {
         const settled = await settleAccountLifecycleIntent(core, { tenantId, userId, uuid });
+        if (MARKER_PROVES[audit.action] === 'core_phase') {
+          // The marker proves the Core phase only: recorded as reconciliation would.
+          const settledOutcome = settledOutcomeFromCore(audit.action, settled.applied);
+          await audit.store.commit({
+            ...base,
+            id: accountLifecycleOutcomeId(intentId),
+            action: audit.action,
+            result: settledOutcome.result,
+            severity: 'warn',
+            metadata: {
+              ...(audit.metadata ?? {}),
+              ...settledOutcome.metadata,
+              settled_after_error: true,
+              intent_id: intentId,
+              lifecycle_operation_id: input.operationId,
+            },
+          });
+          if (settled.applied) await acknowledgeMarker(core, uuid, now()).catch(() => {});
+          return;
+        }
         await outcome(settled.applied, settled.applied ? { settled_after_error: true } : {});
       } catch {
         // Left for reconciliation.

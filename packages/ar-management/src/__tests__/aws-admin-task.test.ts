@@ -7,11 +7,14 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '@authrim/ar-lib-core';
+import type { AccountLifecycleAuditStore } from '@authrim/ar-lib-core';
 import {
   AWS_ADMIN_TASK_BOUNDS_MS,
+  AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY,
   AWS_ADMIN_TASK_UNIT_KEY,
   isAwsAdminTaskEvent,
   runAwsAdminTaskTick,
+  settleAccountLifecycleIntentsUntil,
   type AwsAdminTaskStages,
 } from '../aws-admin-task';
 
@@ -37,12 +40,14 @@ function simulation(input: {
   pruneRows: number;
   recoveryItems: number;
   routingRows: number;
+  /** Lifecycle intents without an outcome (0 when not given). */
+  settlementIntents?: number;
 }) {
   let now = START;
   const clock = () => now;
   const s = input.statementMs;
-  const backlog = { ...input };
-  const done = { prune: 0, recovery: 0, routing: 0 };
+  const backlog = { ...input, settlementIntents: input.settlementIntents ?? 0 };
+  const done = { prune: 0, recovery: 0, routing: 0, settlement: 0 };
   let events_ = 1;
   const calls: Array<{ stage: string; startedAt: number; deadlineMs: number }> = [];
   const stages: AwsAdminTaskStages = {
@@ -98,6 +103,18 @@ function simulation(input: {
       // As the production stage: a call that did anything may have left more.
       return { units, failed: 0, more: units > 0 };
     },
+    async settlement({ deadlineMs }) {
+      calls.push({ stage: 'settlement', startedAt: now - START, deadlineMs: deadlineMs - START });
+      let units = 0;
+      while (backlog.settlementIntents > 0 && now < deadlineMs) {
+        now += 13 * s; // ≈ 13 statements of one intent, the cursor write included
+        backlog.settlementIntents -= 1;
+        units += 1;
+      }
+      if (backlog.settlementIntents === 0) now += s; // the empty page read
+      done.settlement += units;
+      return { units, failed: 0, more: now >= deadlineMs && backlog.settlementIntents > 0 };
+    },
     position: async (stage) => `${stage}:${String(done[stage])}`,
   };
   return { stages, clock, done, calls, now: () => now - START };
@@ -139,8 +156,14 @@ describe('the AWS admin task event', () => {
 });
 
 describe('one AWS admin task tick', () => {
-  it('runs prune, recovery and routing in that order with absolute deadlines from its start', async () => {
-    const sim = simulation({ statementMs: 10, pruneRows: 3, recoveryItems: 1, routingRows: 2 });
+  it('runs prune, recovery, routing and settlement in that order with absolute deadlines from its start', async () => {
+    const sim = simulation({
+      statementMs: 10,
+      pruneRows: 3,
+      recoveryItems: 1,
+      routingRows: 2,
+      settlementIntents: 2,
+    });
     const result = await tick(sim.stages, sim.clock);
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
       ['prune', AWS_ADMIN_TASK_BOUNDS_MS.pruneRows],
@@ -150,12 +173,14 @@ describe('one AWS admin task tick', () => {
       // call finds none left.
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
+      ['settlement', AWS_ADMIN_TASK_BOUNDS_MS.settlementItems],
     ]);
-    expect(sim.done).toEqual({ prune: 3, recovery: 1, routing: 2 });
+    expect(sim.done).toEqual({ prune: 3, recovery: 1, routing: 2, settlement: 2 });
     expect(result).toMatchObject({
       prune: { units: 3, skipped_for_time: false },
       recovery: { units: 1, skipped_for_time: false },
       routing: { skipped_for_time: false },
+      settlement: { units: 2, skipped_for_time: false },
       unfinished_repeats: 0,
     });
   });
@@ -166,31 +191,36 @@ describe('one AWS admin task tick', () => {
   ])(
     'with a backlog in every stage and %s, completes at least one unit of each and ends by 840 s',
     async (_name, statementMs) => {
-      // Test (d)/(g): 1,000 expired snapshots, 50 deletions, 500 publication rows.
+      // Test (d)/(g): 1,000 expired snapshots, 50 deletions, 500 publication rows, and 200
+      // lifecycle intents without an outcome.
       const sim = simulation({
         statementMs,
         pruneRows: 1_000,
         recoveryItems: 50,
         routingRows: 500,
+        settlementIntents: 200,
       });
       const result = await tick(sim.stages, sim.clock);
       expect(sim.done.prune).toBeGreaterThanOrEqual(1);
       expect(sim.done.recovery).toBeGreaterThanOrEqual(1);
       expect(sim.done.routing).toBeGreaterThanOrEqual(1);
+      expect(sim.done.settlement).toBeGreaterThanOrEqual(1);
       expect(sim.now()).toBeLessThanOrEqual(AWS_ADMIN_TASK_BOUNDS_MS.tick);
       // Every stage was cut short with work left.
       expect(result.prune.skipped_for_time).toBe(true);
       expect(result.recovery.skipped_for_time).toBe(true);
       expect(result.routing.skipped_for_time).toBe(true);
+      expect(result.settlement.skipped_for_time).toBe(true);
       // Each stage started its first call before its bound.
       const first = (stage: string) => sim.calls.find((call) => call.stage === stage);
       expect(first('prune')?.startedAt).toBeLessThan(7 * S);
       expect(first('recovery')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems);
       expect(first('routing')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.routingStart);
+      expect(first('settlement')?.startedAt).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.settlementStart);
     }
   );
 
-  it('gives leftover time to routing, then recovery, then prune', async () => {
+  it('gives leftover time to routing, then (after settlement) recovery, then prune', async () => {
     // Fast statements: every stage's first call ends early, with work left only in prune (one page
     // of 100 rows per call).
     const sim = simulation({ statementMs: 1, pruneRows: 250, recoveryItems: 0, routingRows: 0 });
@@ -199,20 +229,21 @@ describe('one AWS admin task tick', () => {
       'prune',
       'recovery',
       'routing',
-      // Leftover: routing again (its call found one lifecycle event), no recovery left, then
-      // prune takes pages until its pass ends.
+      // Leftover: routing again (its call found one lifecycle event), settlement's first chance,
+      // no recovery left, then prune takes pages until its pass ends.
       'routing',
+      'settlement',
       'prune',
       'prune',
     ]);
-    expect(sim.calls.slice(4).map((call) => call.deadlineMs)).toEqual([
+    expect(sim.calls.slice(5).map((call) => call.deadlineMs)).toEqual([
       AWS_ADMIN_TASK_BOUNDS_MS.leftoverPruneRows,
       AWS_ADMIN_TASK_BOUNDS_MS.leftoverPruneRows,
     ]);
     expect(sim.done.prune).toBe(250);
   });
 
-  it('gives recovery the time routing left, up to 489 s', async () => {
+  it('gives recovery the time routing and settlement left, up to 489 s', async () => {
     const sim = simulation({ statementMs: 1_000, pruneRows: 0, recoveryItems: 50, routingRows: 0 });
     const result = await tick(sim.stages, sim.clock);
     expect(sim.calls.map((call) => [call.stage, call.deadlineMs])).toEqual([
@@ -220,16 +251,17 @@ describe('one AWS admin task tick', () => {
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.recoveryItems],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
       ['routing', AWS_ADMIN_TASK_BOUNDS_MS.routingRows],
+      ['settlement', AWS_ADMIN_TASK_BOUNDS_MS.settlementItems],
       ['recovery', AWS_ADMIN_TASK_BOUNDS_MS.leftoverRecoveryItems],
     ]);
-    // The first call's items (≈ 51 s each) started before 220 s; the leftover call added more,
+    // The first call's items (≈ 51 s each) started before 116 s; the leftover call added more,
     // each started before 489 s.
-    expect(sim.done.recovery).toBeGreaterThan(Math.ceil(220 / 51));
+    expect(sim.done.recovery).toBeGreaterThan(Math.ceil(116 / 51));
     expect(sim.now()).toBeLessThan(AWS_ADMIN_TASK_BOUNDS_MS.leftoverRecoveryItems + 51 * S);
     expect(result.recovery.skipped_for_time).toBe(true);
   });
 
-  it('does not start routing at or after 571 s, and marks it skipped for time', async () => {
+  it('does not start routing at or after 467 s, and marks it skipped for time', async () => {
     let now = START;
     const routing = vi.fn();
     const stages: AwsAdminTaskStages = {
@@ -239,11 +271,30 @@ describe('one AWS admin task tick', () => {
         return { units: 1, failed: 0, more: false };
       },
       routing,
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => '',
     };
     const result = await tick(stages, () => now);
     expect(routing).not.toHaveBeenCalled();
     expect(result.routing.skipped_for_time).toBe(true);
+  });
+
+  it('does not start settlement at or after 736 s, and marks it skipped for time', async () => {
+    let now = START;
+    const settlement = vi.fn();
+    const stages: AwsAdminTaskStages = {
+      prune: async () => ({ units: 0, failed: 0, more: false }),
+      recovery: async () => ({ units: 0, failed: 0, more: false }),
+      routing: async () => {
+        now = START + AWS_ADMIN_TASK_BOUNDS_MS.settlementStart;
+        return { units: 1, failed: 0, more: false };
+      },
+      settlement,
+      position: async () => '',
+    };
+    const result = await tick(stages, () => now);
+    expect(settlement).not.toHaveBeenCalled();
+    expect(result.settlement.skipped_for_time).toBe(true);
   });
 
   it('goes on with the later stages when one throws, and names only its error code', async () => {
@@ -259,13 +310,19 @@ describe('one AWS admin task tick', () => {
       },
       routing: async () => {
         order.push('routing');
-        return { units: 0, failed: 0, more: false };
+        throw new Error('directory_routing_unavailable');
+      },
+      settlement: async () => {
+        order.push('settlement');
+        return { units: 1, failed: 0, more: false };
       },
       position: async () => '',
     };
     const state = memoryState();
     const result = await tick(stages, () => START, state);
-    expect(order).toEqual(['prune', 'recovery', 'routing']);
+    expect(order).toEqual(['prune', 'recovery', 'routing', 'settlement']);
+    expect(result.routing.error).toBe('directory_routing_unavailable');
+    expect(result.settlement).toMatchObject({ units: 1 });
     expect(result.prune.error).toBe('admin_task_stage_failed');
     expect(result.recovery.error).toBe('account_deletion_recovery_binding_unavailable');
     expect(JSON.stringify(result)).not.toContain('example.com');
@@ -280,6 +337,7 @@ describe('one AWS admin task tick', () => {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: () => never,
       routing: async () => ({ units: 0, failed: 0, more: false }),
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async (stage) => (stage === 'recovery' ? 'cursor-at-item-7' : ''),
     };
     // The first tick is killed inside its recovery item: the record stays.
@@ -317,6 +375,7 @@ describe('one AWS admin task tick', () => {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: () => new Promise<never>(() => undefined),
       routing: async () => ({ units: 0, failed: 0, more: false }),
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async (stage) => (stage === 'recovery' ? position : ''),
     };
     void tick(stages, () => START, state);
@@ -352,6 +411,7 @@ describe('one AWS admin task tick', () => {
       prune: ok('prune'),
       recovery: ok('recovery'),
       routing: ok('routing'),
+      settlement: ok('settlement'),
       position: async (stage) => {
         if (stage === 'prune') throw new Error('aws_state_statement_timeout');
         return '';
@@ -376,7 +436,7 @@ describe('one AWS admin task tick', () => {
       nowMs: () => START,
       stages,
     });
-    expect(order).toEqual(['recovery']);
+    expect(order).toEqual(['recovery', 'settlement']);
     expect(result.prune).toMatchObject({ units: 0, error: 'aws_state_statement_timeout' });
     expect(result.recovery).toMatchObject({ units: 1 });
     expect(result.recovery.error).toBeUndefined();
@@ -393,6 +453,7 @@ describe('one AWS admin task tick', () => {
       prune: async () => ({ units: 0, failed: 0, more: false }),
       recovery: async () => ({ units: 0, failed: 0, more: false }),
       routing: () => new Promise<never>(() => undefined),
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => '',
     };
     void tick(hanging, () => START, state);
@@ -428,6 +489,7 @@ describe('one AWS admin task tick', () => {
       },
       recovery: async () => ({ units: 0, failed: 0, more: false }),
       routing: async () => ({ units: 0, failed: 0, more: false }),
+      settlement: async () => ({ units: 0, failed: 0, more: false }),
       position: async () => {
         now += 6_500; // a slow position read
         return '';
@@ -446,5 +508,106 @@ describe('one AWS admin task tick', () => {
     expect(order).toEqual([]);
     expect(result.prune.skipped_for_time).toBe(true);
     expect(state.values.get(AWS_ADMIN_TASK_UNIT_KEY)).toBe('');
+  });
+});
+
+describe('the settlement stage loop', () => {
+  const UUID = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+  const intent = (user: string, n: number) => `account-lifecycle-intent:${user}:${UUID(n)}`;
+  /** Intents without an outcome (created long ago), listed as the Admin store lists them. */
+  function store(ids: string[]) {
+    const sorted = [...ids].sort();
+    const result = {
+      commit: vi.fn(),
+      exists: vi.fn(async () => false),
+      pendingIntents: vi.fn(async (input: { after?: string; limit: number }) => {
+        return sorted
+          .filter((id) => id > (input.after ?? ''))
+          .slice(0, input.limit)
+          .map((id) => ({ id, tenant_id: 'default' }));
+      }),
+    };
+    return result satisfies AccountLifecycleAuditStore;
+  }
+
+  it('takes one intent per unit, saves the cursor after each, and clears it at the end', async () => {
+    const ids = [intent('user-a', 1), intent('user-b', 2), intent('user-c', 3)];
+    const audit = store(ids);
+    const state = memoryState();
+    const cursors: string[] = [];
+    state.put.mockImplementation(async (key: string, value: string) => {
+      if (key === AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY) cursors.push(value);
+      state.values.set(key, value);
+    });
+    const resolveCore = vi.fn(async (_tenant: string, user: string) => {
+      // One account no store holds (passed over), one whose Core fails (counted as failed).
+      if (user === 'user-b') throw new Error('rbac_account_store_ambiguous');
+      return null;
+    });
+    const run = await settleAccountLifecycleIntentsUntil({
+      store: audit,
+      resolveCore,
+      state,
+      deadlineMs: START + 60 * S,
+      clock: () => START,
+    });
+    expect(run).toEqual({ units: 3, failed: 1, more: false });
+    // One page of one intent per unit, plus the empty page that ends the pass.
+    expect(audit.pendingIntents).toHaveBeenCalledTimes(4);
+    expect(audit.pendingIntents.mock.calls.map(([input]) => input.limit)).toEqual([1, 1, 1, 1]);
+    expect(resolveCore.mock.calls.map(([, user]) => user)).toEqual(['user-a', 'user-b', 'user-c']);
+    expect(cursors).toEqual([...ids, '']);
+  });
+
+  it('checks its deadline before each unit and resumes from the saved cursor', async () => {
+    const ids = [intent('user-a', 1), intent('user-b', 2), intent('user-c', 3)];
+    const audit = store(ids);
+    const state = memoryState();
+    let now = START;
+    const resolveCore = vi.fn(async () => {
+      now += 30 * S; // a slow unit
+      return null;
+    });
+    const first = await settleAccountLifecycleIntentsUntil({
+      store: audit,
+      resolveCore,
+      state,
+      deadlineMs: START + 40 * S,
+      clock: () => now,
+    });
+    // The first unit started before the deadline, the second too (at 30 s), the third not.
+    expect(first).toEqual({ units: 2, failed: 0, more: true });
+    expect(state.values.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)).toBe(ids[1]);
+    const second = await settleAccountLifecycleIntentsUntil({
+      store: audit,
+      resolveCore,
+      state,
+      deadlineMs: now + 60 * S,
+      clock: () => now,
+    });
+    expect(second).toEqual({ units: 1, failed: 0, more: false });
+    expect(resolveCore).toHaveBeenCalledTimes(3);
+    expect(state.values.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)).toBe('');
+  });
+
+  it('does nothing past its deadline and leaves an empty pass without a cursor write', async () => {
+    const state = memoryState();
+    const late = await settleAccountLifecycleIntentsUntil({
+      store: store([intent('user-a', 1)]),
+      resolveCore: vi.fn(),
+      state,
+      deadlineMs: START,
+      clock: () => START,
+    });
+    expect(late).toEqual({ units: 0, failed: 0, more: true });
+    const empty = await settleAccountLifecycleIntentsUntil({
+      store: store([]),
+      resolveCore: vi.fn(),
+      state,
+      deadlineMs: START + S,
+      clock: () => START,
+    });
+    expect(empty).toEqual({ units: 0, failed: 0, more: false });
+    expect(state.put).not.toHaveBeenCalled();
   });
 });

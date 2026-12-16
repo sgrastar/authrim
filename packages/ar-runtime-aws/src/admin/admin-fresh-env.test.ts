@@ -570,6 +570,9 @@ describe('the Core writer grant check at the users level', () => {
     ['identity_accounts', 'UPDATE', 'directory_publication_state'],
     ['core_event_outbox', 'UPDATE', 'dead_lettered_at'],
     ['dynamic_group_evaluations', 'DELETE', undefined],
+    // The admin user update (S6 PR 3): the group-input boundary and the schema-managed copies.
+    ['dynamic_group_evaluations', 'UPDATE', 'input_revision'],
+    ['identity_accounts', 'UPDATE', 'version'],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
     const held = writerGrants(CORE_RUNTIME_PERMISSION_MANIFEST, 'users');
     held.delete(key(table, privilege, column));
@@ -660,6 +663,8 @@ describe('the PII writer grant check', () => {
     ['pii_erasure_tombstones', 'DELETE', undefined],
     ['pii_coordination_state', 'UPDATE', 'epoch_or_version'],
     ['account_pii_records', 'SELECT', undefined],
+    // The admin user update's `account.updated` row (S6 PR 3).
+    ['pii_event_outbox', 'INSERT', undefined],
   ] as const)('refuses a role without %s %s %s', async (table, privilege, column) => {
     const held = PII();
     held.delete(key(table, privilege, column));
@@ -671,7 +676,7 @@ describe('the PII writer grant check', () => {
   it.each([
     ['account_pii_records', 'DELETE', undefined],
     ['account_pii_records', 'UPDATE', 'tenant_id'],
-    ['pii_event_outbox', 'INSERT', undefined],
+    ['pii_event_outbox', 'DELETE', undefined],
     ['pii_erasure_tombstones', 'TRUNCATE', undefined],
     ['unlisted_table', 'INSERT', undefined],
     ['role', 'member', undefined],

@@ -70,6 +70,24 @@ export {
 } from './canonical-runtime-user-writer';
 
 export {
+  isExistingUserUpdateField,
+  PROFILE_UPDATE_LEASE_MS,
+  readProfileUpdateLeaseConflict,
+  type ExistingUserProfileChanges,
+  type ExistingUserUpdateCorePhase,
+  type ExistingUserUpdateField,
+  type ExistingUserUpdatePhases,
+  type ExistingUserUpdateReferencesPhase,
+  type ExistingUserUpdateCopiesPhase,
+  type ExistingUserUpdateCopyFence,
+  type ExistingUserUpdateCopyStep,
+  type ExistingUserUpdatePiiPhase,
+  type ExistingUserUpdateResult,
+  type ExistingUserUpdateStop,
+} from './existing-user-update';
+export { PROFILE_UPDATE_LEASE_KEY } from './canonical-identity';
+
+export {
   CanonicalRuntimeUserStore,
   findCanonicalAccountAuthenticationState,
   markOtpLoginEmailVerified,

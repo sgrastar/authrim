@@ -347,6 +347,10 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['POST', '/api/admin/users'],
     ['DELETE', '/api/admin/users/user-1'],
     ['GET', '/api/admin/users/operations/account-create-1'],
+    ['PUT', '/api/admin/users/user-1'],
+    ['POST', '/api/admin/users/user-1/suspend'],
+    ['POST', '/api/admin/users/user-1/lock'],
+    ['POST', '/api/admin/users/user-1/activate'],
   ];
 
   it.each(USERS)('reaches %s %s under m5_users only', (method, path) => {
@@ -361,8 +365,17 @@ describe('AWS Admin API M5 (users) surface', () => {
     ['DELETE', '/api/admin/users/user-1/pii'],
     ['DELETE', '/api/admin/users/user-1/sessions'],
     ['POST', '/api/admin/users/user-1/anonymize'],
-    ['POST', '/api/admin/users/user-1/suspend'],
-    ['PUT', '/api/admin/users/user-1'],
+    ['POST', '/api/admin/users/user-1/unlock'],
+    ['POST', '/api/admin/users/user-1/resume'],
+    ['POST', '/api/admin/users/user-1/suspend/'],
+    ['PUT', '/api/admin/users/user-1/'],
+    ['PUT', '/api/admin/users'],
+    ['PUT', '/api/admin/users/operations'],
+    ['PUT', '/api/admin/users/user%2D1'],
+    ['POST', '/api/admin/users/operations/suspend'],
+    ['POST', '/api/admin/users/operations/lock'],
+    ['POST', '/api/admin/users/operations/activate'],
+    ['GET', '/api/admin/users/user-1/suspend'],
     ['PATCH', '/api/admin/users/user-1'],
     ['POST', '/api/admin/users/'],
     ['GET', '/api/admin/users/operations/'],
@@ -473,5 +486,119 @@ describe('AWS Admin API M5 requests', () => {
     const read = request('GET', '/api/admin/users');
     await fetchAwsAdminApi(read, env, execution, 'm4_clients');
     expect(worker.fetch).toHaveBeenCalledWith(read, env, execution);
+  });
+});
+
+describe('AWS Admin API M5 user update and lifecycle requests', () => {
+  const directoryEnv = { ACCOUNT_STORES: { byBindingRef: () => null } } as unknown as Env;
+
+  beforeEach(() => vi.mocked(worker.fetch).mockReset().mockResolvedValue(new Response('{}')));
+
+  function send(method: string, path: string, body: unknown) {
+    return fetchAwsAdminApi(
+      new Request(`https://admin.example.test${path}`, {
+        method,
+        headers: { 'content-type': 'application/json' },
+        body: typeof body === 'string' ? body : JSON.stringify(body),
+      }),
+      env,
+      execution,
+      'm5_users',
+      { accountDirectoryEnv: directoryEnv }
+    );
+  }
+
+  const update = (body: unknown) => send('PUT', '/api/admin/users/user-1', body);
+
+  it.each([
+    ['a custom claim field', { name: 'A', department: 'sales' }],
+    ['a custom claim field set to null', { department: null }],
+    ['a standard claim only a schema stores', { middle_name: 'B' }],
+    ['an address part', { address_locality: 'Tokyo' }],
+    ['a locale', { locale: 'ja' }],
+    ['a prototype key', JSON.parse('{"name":"A","__proto__":{"x":1}}')],
+  ])('refuses an update with %s before the handler', async (_label, body) => {
+    const response = await update(body);
+    expect({ status: response.status, body: await response.json() }).toEqual({
+      status: 400,
+      body: {
+        error: 'invalid_request',
+        error_description: 'aws_admin_user_custom_fields_unsupported',
+      },
+    });
+    expect(worker.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([['end_user'], ['admin'], [null]])(
+    'refuses an update carrying user_type %s before the handler',
+    async (userType) => {
+      const response = await update({ name: 'A', user_type: userType });
+      expect({ status: response.status, body: await response.json() }).toEqual({
+        status: 400,
+        body: { error: 'invalid_request', error_description: 'aws_admin_user_type_unsupported' },
+      });
+      expect(worker.fetch).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    ['built-in fields and flags', { name: 'A', phone_number: '+15550100', email_verified: true }],
+    ['the aliases', { display_name: 'A', picture_url: 'https://example.test/a.png' }],
+    ['an e-mail (compared after authentication)', { email: 'a@example.com' }],
+    ['registration_state (the handler refuses it)', { registration_state: 'registered' }],
+    ['a body that is not JSON (the handler refuses it)', '{not json'],
+    ['a body that is not an object (the handler refuses it)', ['name']],
+  ])('hands an update with %s to the handler, with the restrictions on', async (_l, body) => {
+    await update(body);
+    expect(worker.fetch).toHaveBeenCalledTimes(1);
+    const [, requestEnv] = vi.mocked(worker.fetch).mock.calls[0] as [Request, Env];
+    expect(requestEnv.ADMIN_USER_UPDATE_RESTRICTIONS).toBe('aws_m5_users');
+    // The shared Env is not changed.
+    expect(env.ADMIN_USER_UPDATE_RESTRICTIONS).toBeUndefined();
+  });
+
+  it('applies the update refusals to the user update only, not to the other PUT routes', async () => {
+    await send('PUT', '/api/admin/clients/client-1', { department: 'x', user_type: 'x' });
+    expect(worker.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([['suspend'], ['lock'], ['activate']])(
+    'drops reason_detail from a %s and says it was not stored',
+    async (action) => {
+      vi.mocked(worker.fetch).mockResolvedValue(
+        Response.json({ user_id: 'user-1', status: 'x' }, { headers: { 'x-kept': '1' } })
+      );
+      const response = await send('POST', `/api/admin/users/user-1/${action}`, {
+        reason_code: 'policy_violation',
+        reason_detail: 'free text with user@example.com',
+        duration_hours: 24,
+      });
+      const [forwarded] = vi.mocked(worker.fetch).mock.calls[0] as [Request, Env];
+      expect(await forwarded.json()).toEqual({
+        reason_code: 'policy_violation',
+        duration_hours: 24,
+      });
+      expect(forwarded.headers.get('content-type')).toBe('application/json');
+      expect(response.status).toBe(200);
+      expect(response.headers.get('x-kept')).toBe('1');
+      expect(await response.json()).toEqual({
+        user_id: 'user-1',
+        status: 'x',
+        reason_detail_stored: false,
+      });
+    }
+  );
+
+  it('passes a refused transition and a body that is not JSON through unchanged', async () => {
+    const refusedAnswer = Response.json({ error: 'lifecycle_conflict' }, { status: 409 });
+    vi.mocked(worker.fetch).mockResolvedValueOnce(refusedAnswer);
+    const refused = await send('POST', '/api/admin/users/user-1/suspend', {
+      reason_code: 'x',
+      reason_detail: 'y',
+    });
+    expect(refused).toBe(refusedAnswer);
+    await send('POST', '/api/admin/users/user-1/lock', '{not json');
+    const [forwarded] = vi.mocked(worker.fetch).mock.calls[1] as [Request, Env];
+    expect(await forwarded.text()).toBe('{not json');
   });
 });

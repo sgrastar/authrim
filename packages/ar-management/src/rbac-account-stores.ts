@@ -83,11 +83,55 @@ export async function runtimeDirectoryRBACReadStores(
   };
 }
 
+/** tenantCoreStores' bound (32 user stores and the default one), for a runtime's port too. */
+const MAX_ACCOUNT_STORES = 64;
+
+/**
+ * The tenant's account Core stores (`tenant_core/users`), each database once: through the
+ * runtime's account store port when it sets one (not Cloudflare), else the registry as
+ * tenantCoreStores reads it. A port answer that could not be such a set fails closed.
+ */
+async function tenantAccountCoreStores(
+  env: Env,
+  tenantId: string
+): Promise<Array<{ bindingRef: string; adapter: DatabaseAdapter }>> {
+  const port = env.ACCOUNT_STORES;
+  if (!port) {
+    return tenantCoreStores(env, tenantId, {
+      accountsOfRoutedTenant: true,
+      purpose: 'rbac-account-store',
+    });
+  }
+  const sources = await port.activeSources(tenantId, 'tenant_core/users');
+  if (!Array.isArray(sources) || sources.length === 0 || sources.length > MAX_ACCOUNT_STORES)
+    throw new Error('rbac_account_stores_unavailable');
+  // Two routes may name the same database: read it once, as tenantCoreStores does.
+  const seen = new Set<string>();
+  const stores: Array<{ bindingRef: string; adapter: DatabaseAdapter }> = [];
+  for (const source of sources) {
+    if (
+      source?.dataRole !== 'tenant_core/users' ||
+      typeof source.bindingRef !== 'string' ||
+      !source.bindingRef ||
+      !isDatabaseSource(source.store)
+    )
+      throw new Error('rbac_account_stores_unavailable');
+    if (seen.has(source.bindingRef)) continue;
+    seen.add(source.bindingRef);
+    stores.push({
+      bindingRef: source.bindingRef,
+      adapter: ensureDatabaseAdapter(source.store, `rbac-account-store:${source.bindingRef}`),
+    });
+  }
+  return stores;
+}
+
 /**
  * The one user store of the tenant that holds the account (in any state but deleted), found by
  * reading each of them: for an account its route refuses (suspended, locked, being deleted),
  * whatever its type. Null when none holds it. Core audit views may explicitly include deleted
- * identities; ordinary callers keep the same non-deleted lookup.
+ * identities; ordinary callers keep the same non-deleted lookup. The stores are the tenant's
+ * own (the port is asked for this tenant only) and each row is read for this tenant.
  */
 export async function accountStoreHolding(
   env: Env,
@@ -95,10 +139,7 @@ export async function accountStoreHolding(
   userId: string,
   options: { includeDeleted?: boolean } = {}
 ): Promise<DatabaseAdapter | null> {
-  const stores = await tenantCoreStores(env, tenantId, {
-    accountsOfRoutedTenant: true,
-    purpose: 'rbac-account-store',
-  });
+  const stores = await tenantAccountCoreStores(env, tenantId);
   const holding = (
     await Promise.all(
       stores.map(async ({ adapter }) =>

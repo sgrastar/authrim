@@ -9,6 +9,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hono } from 'hono';
 import {
+  CanonicalIdentityRepository,
+  CanonicalRuntimeUserWriter,
+  reconcileAccountLifecycleIntents,
   systemLifecycleAuditActor,
   type AccountLifecycleAuditActor,
   type Env,
@@ -388,12 +391,13 @@ describe("a deletion whose acceptance record did not land as the request's", () 
     const commit = store.commit.bind(store);
     store.commit = async (row) => {
       if (!isAcceptanceOutcome(row)) return commit(row);
-      // The reconciler wrote its outcome under this ID first; the receipt is recovered for that
-      // record (D1's recover-on-existing-id), and this row's content is not stored.
+      // The reconciler wrote its outcome under this ID first (under the intent's own action, a
+      // success, by the system, without the operation); the receipt is recovered for that record
+      // (D1's recover-on-existing-id), and this row's content is not stored.
       await commit({
         ...row,
-        action: 'user.lifecycle_changed',
-        admin_user_id: undefined,
+        admin_user_id: 'system',
+        metadata: { intent_id: row.metadata?.intent_id, reconciled: true },
         inline_metadata: {
           admin_actor_type: 'system',
           admin_actor_id: 'system:account-lifecycle-reconcile',
@@ -402,5 +406,155 @@ describe("a deletion whose acceptance record did not land as the request's", () 
       return { stored: 'existing' };
     };
     await runDeletion('user-c', ADMIN, 'admin_user_delete', false);
+  });
+});
+
+describe('a deletion whose outcomes the reconciler records', () => {
+  const isOutcome = (row: { id?: string }) => !!row.id?.startsWith('account-lifecycle-outcome:');
+
+  /** The rows of one account: the default view's, and every record's. */
+  async function rowsOf(userId: string) {
+    archive.rows = toRows();
+    archive.newestFirst = true;
+    const pick = (items: Item[]) =>
+      items
+        .filter((item) => item.resource_id === userId)
+        .map((item) => [item.action, item.actor_id]);
+    return {
+      shown: pick((await get('?limit=50')).body.items),
+      all: pick((await get('?limit=50&include_internal=true')).body.items),
+    };
+  }
+
+  /** Settles the account's intents left without an outcome, as the next transition or sweep. */
+  async function reconcile(userId: string, listsAction: boolean) {
+    const store = fixture.auditStore;
+    await reconcileAccountLifecycleIntents({
+      store: listsAction
+        ? store
+        : {
+            commit: (row) => store.commit(row),
+            exists: (id) => store.exists(id),
+            // The Admin database lists receipts only: no action.
+            pendingIntents: async (input) =>
+              (await store.pendingIntents(input)).map(({ id, tenant_id }) => ({ id, tenant_id })),
+          },
+      core: fixture.core.adapter,
+      tenantId: TENANT,
+      userId,
+      now: fixture.now.ms,
+    });
+  }
+
+  /** Makes the outcome commits `lost` names fail (the request ended before them). */
+  function loseOutcomes(lost: (row: { action: string; resource_id?: string }) => boolean) {
+    const store = fixture.auditStore;
+    const commit = store.commit.bind(store);
+    store.commit = async (row) => {
+      if (isOutcome(row) && row.resource_id === 'user-c' && lost(row))
+        throw new Error('admin_audit_unavailable');
+      return commit(row);
+    };
+    return () => {
+      store.commit = commit;
+    };
+  }
+
+  it.each([
+    ['listed with its intent', true],
+    ["read from the account's Core marker", false],
+  ] as const)(
+    'keeps a lost finalize outcome hidden: the acceptance stays the one row (action %s)',
+    async (_label, listsAction) => {
+      const restore = loseOutcomes((row) => row.action === 'user.deleted.finalized');
+      await runDeletion('user-c', ADMIN, 'admin_user_delete');
+      restore();
+      expect((await rowsOf('user-c')).shown).toEqual([['user.deleted', 'admin-1']]);
+      await reconcile('user-c', listsAction);
+      const rows = await rowsOf('user-c');
+      // Not a second visible row (the reconciled `user.lifecycle_changed` it was before).
+      expect(rows.shown).toEqual([['user.deleted', 'admin-1']]);
+      expect(rows.all).toContainEqual([
+        'user.deleted.finalized',
+        'system:account-lifecycle-reconcile',
+      ]);
+      expect(rows.all.map(([action]) => action)).not.toContain('user.lifecycle_changed');
+    }
+  );
+
+  it.each([
+    ['listed with its intent', true],
+    ["read from the account's Core marker", false],
+  ] as const)(
+    'never leaves a deletion without a visible row when every outcome was lost (action %s)',
+    async (_label, listsAction) => {
+      const restore = loseOutcomes(() => true);
+      await runDeletion('user-c', ADMIN, 'admin_user_delete', false);
+      restore();
+      // No outcome landed: the acceptance's intent was still open when the finalize ran, so the
+      // finalize took the acceptance's (visible) action (fail visible).
+      expect((await rowsOf('user-c')).shown).toEqual([]);
+      await reconcile('user-c', listsAction);
+      expect((await rowsOf('user-c')).shown).toEqual([
+        ['user.deleted', 'system:account-lifecycle-reconcile'],
+        ['user.deleted', 'system:account-lifecycle-reconcile'],
+      ]);
+    }
+  );
+});
+
+describe('an admin profile update', () => {
+  async function updateProfile(userId: string, settleOutcome: boolean) {
+    await fixture.seedAccount(userId);
+    fixture.seedPersonalData(userId, { email: `${userId}@example.com` });
+    const writer = new CanonicalRuntimeUserWriter(
+      new CanonicalIdentityRepository(fixture.core.adapter, TENANT),
+      fixture.pii.adapter
+    );
+    const result = await writer.updateExistingUser({
+      userId,
+      tenantId: TENANT,
+      changes: { fields: { name: 'Renamed' } },
+      audit: {
+        store: fixture.auditStore,
+        action: 'user.updated',
+        actor: ADMIN,
+        metadata: { changed_fields: ['name'] },
+      },
+    });
+    expect(result).toMatchObject({ status: 'ran', phases: { core: 'applied' } });
+    if (settleOutcome && result.status === 'ran') await result.recordOutcome();
+    fixture.now.ms += 1_000;
+  }
+
+  async function shown(userId: string) {
+    archive.rows = toRows();
+    archive.newestFirst = true;
+    const { body } = await get('?limit=50');
+    return body.items
+      .filter((item) => item.resource_id === userId)
+      .map((item) => [item.action, item.result, item.actor_type, item.actor_id]);
+  }
+
+  it('reads as one entry, by the administrator', async () => {
+    await updateProfile('user-u', true);
+    expect(await shown('user-u')).toEqual([['user.updated', 'success', 'admin_user', 'admin-1']]);
+  });
+
+  it('reads as one entry when reconciliation records its outcome', async () => {
+    await updateProfile('user-v', false);
+    fixture.now.ms += 10 * 60_000;
+    await reconcileAccountLifecycleIntents({
+      store: fixture.auditStore,
+      core: fixture.core.adapter,
+      tenantId: TENANT,
+      userId: 'user-v',
+      now: fixture.now.ms,
+      olderThanMs: 60_000,
+    });
+    // Recorded by the reconciler (as every reconciled outcome is), still one entry.
+    expect(await shown('user-v')).toEqual([
+      ['user.updated', 'failure', 'system', 'system:account-lifecycle-reconcile'],
+    ]);
   });
 });
