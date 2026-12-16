@@ -27,6 +27,22 @@ export interface MutateUserCustomFieldsParams {
   set?: Record<string, StoredCustomFieldEntry>;
   remove?: readonly string[];
   clearAll?: boolean;
+  /**
+   * A writer running under the admin profile update's lease (existing-user-update.ts): whether
+   * the account's `metadata_json` text, as read, still carries that lease. The write is then
+   * gated on that exact text (and its `account.updated` row on the write having applied), so it
+   * never lands for an operation whose lease was taken over; CustomFieldWriteFencedError when the
+   * lease is not this operation's.
+   */
+  leaseFence?: (metadataJson: string | null) => boolean;
+}
+
+/** The writer's lease (MutateUserCustomFieldsParams.leaseFence) is no longer its own. */
+export class CustomFieldWriteFencedError extends Error {
+  constructor() {
+    super('custom_field_write_fenced');
+    this.name = 'CustomFieldWriteFencedError';
+  }
 }
 
 /** Raised instead of writing a custom attribute of an account being deleted, or deleted. */
@@ -45,6 +61,7 @@ interface AccountCustomFieldsStateRow {
   directory_publication_state: string;
   custom_fields_json: string | null;
   version: number | string | null;
+  metadata_json?: string | null;
 }
 
 const MAX_CAS_ATTEMPTS = 5;
@@ -129,7 +146,7 @@ export async function mutateUserCustomFields(
   for (let attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt += 1) {
     const account = await adapter.queryOne<AccountCustomFieldsStateRow>(
       `SELECT id, account_type, lifecycle_state, registration_state,
-              directory_publication_state, custom_fields_json, version
+              directory_publication_state, custom_fields_json, version, metadata_json
          FROM identity_accounts
         WHERE tenant_id = ? AND user_id = ?
         LIMIT 1`,
@@ -159,6 +176,12 @@ export async function mutateUserCustomFields(
       }
       throw new CustomFieldAccountRemovedError();
     }
+    const leaseText = account.metadata_json ?? null;
+    if (params.leaseFence && (leaseText === null || !params.leaseFence(leaseText)))
+      throw new CustomFieldWriteFencedError();
+    // Under a lease: the exact text read (a lease taken over, or released, changes it).
+    const leaseGate = params.leaseFence ? ' AND metadata_json = ?' : '';
+    const leaseParams = params.leaseFence ? [leaseText] : [];
 
     const previousEntries = parseStoredCustomFieldsJson(account.custom_fields_json);
     const previousSerialized = serializeStoredCustomFieldsJson(previousEntries);
@@ -187,8 +210,15 @@ export async function mutateUserCustomFields(
                  WHERE tenant_id = ?
                    AND id = ?
                    AND version = ?
-                   AND lifecycle_state NOT IN ('deleting', 'deleted')`,
-          params: [nextSerialized, currentVersion + 1, tenantId, account.id, currentVersion],
+                   AND lifecycle_state NOT IN ('deleting', 'deleted')${leaseGate}`,
+          params: [
+            nextSerialized,
+            currentVersion + 1,
+            tenantId,
+            account.id,
+            currentVersion,
+            ...leaseParams,
+          ],
           expectedRowsAffected: 1,
         }
       : {
@@ -197,8 +227,8 @@ export async function mutateUserCustomFields(
                        version = ?
                  WHERE tenant_id = ?
                    AND id = ?
-                   AND lifecycle_state NOT IN ('deleting', 'deleted')`,
-          params: [nextSerialized, currentVersion + 1, tenantId, account.id],
+                   AND lifecycle_state NOT IN ('deleting', 'deleted')${leaseGate}`,
+          params: [nextSerialized, currentVersion + 1, tenantId, account.id, ...leaseParams],
           expectedRowsAffected: 1,
         };
 
@@ -207,30 +237,55 @@ export async function mutateUserCustomFields(
       account.account_type === 'user' &&
       account.directory_publication_state === 'active';
 
-    const webhookStatement: PreparedStatement | null = shouldEmitWebhook
-      ? {
-          sql: `INSERT INTO core_event_outbox (
+    const webhookParams = [
+      `evt_${crypto.randomUUID().replace(/-/g, '')}`,
+      tenantId,
+      userId,
+      JSON.stringify({
+        user_id: userId,
+        event_type: 'account.updated',
+        registration_state: account.registration_state,
+        previous_registration_state: null,
+        changed_field: 'custom_profile',
+        occurred_at: now,
+      }),
+      now,
+      now,
+    ];
+    const webhookStatement: PreparedStatement | null = !shouldEmitWebhook
+      ? null
+      : params.leaseFence
+        ? {
+            // Under a lease: only with the write above (the row as it leaves it), so a write the
+            // lease gate refused leaves no event either (D1 checks row counts after commit).
+            sql: `INSERT INTO core_event_outbox (
+                  id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
+                  status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
+                )
+                SELECT CAST(? AS TEXT), CAST(? AS TEXT), 'account_webhook', 'account.webhook',
+                  'account.updated', 'user', CAST(? AS TEXT), 'pending', 0, 0, CAST(? AS TEXT),
+                  CAST(? AS BIGINT), CAST(? AS BIGINT)
+                  FROM identity_accounts
+                 WHERE tenant_id = ? AND id = ? AND version = ? AND custom_fields_json = ?
+                   AND metadata_json = ?
+                ON CONFLICT (id) DO NOTHING`,
+            params: [
+              ...webhookParams,
+              tenantId,
+              account.id,
+              currentVersion + 1,
+              nextSerialized,
+              leaseText,
+            ],
+          }
+        : {
+            sql: `INSERT INTO core_event_outbox (
                   id, tenant_id, outbox_kind, topic, event_type, subject_type, subject_id,
                   status, attempt_count, next_attempt_at, payload_json, created_at, updated_at
                 ) VALUES (?, ?, 'account_webhook', 'account.webhook', 'account.updated', 'user', ?, 'pending', 0, 0, ?, ?, ?)
                 ON CONFLICT (id) DO NOTHING`,
-          params: [
-            `evt_${crypto.randomUUID().replace(/-/g, '')}`,
-            tenantId,
-            userId,
-            JSON.stringify({
-              user_id: userId,
-              event_type: 'account.updated',
-              registration_state: account.registration_state,
-              previous_registration_state: null,
-              changed_field: 'custom_profile',
-              occurred_at: now,
-            }),
-            now,
-            now,
-          ],
-        }
-      : null;
+            params: webhookParams,
+          };
 
     try {
       if (webhookStatement && typeof adapter.batch === 'function') {
@@ -251,6 +306,14 @@ export async function mutateUserCustomFields(
       if (error instanceof Error && error.message.includes('CAS mismatch')) {
         continue;
       }
+      // Under a lease: the gated write's row count (checked by the adapter) is a miss; the next
+      // attempt reads again and stops if the lease is no longer this writer's.
+      if (
+        params.leaseFence &&
+        error instanceof Error &&
+        error.message === 'database_batch_rows_affected_mismatch'
+      )
+        continue;
       throw error;
     }
   }

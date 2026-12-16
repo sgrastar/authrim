@@ -20,7 +20,18 @@ import {
   PROFILE_UPDATE_LEASE_MS,
   type ExistingUserProfileChanges,
 } from '../identity';
-import { updateExistingUserProfile } from '../identity/existing-user-update';
+import {
+  updateExistingUserProfile,
+  type ExistingUserUpdateCopyStep,
+} from '../identity/existing-user-update';
+import {
+  AccountPiiRecordVersionMissError,
+  mutateAccountPiiRecord,
+} from '../pii/account-pii-record';
+import {
+  CustomFieldWriteFencedError,
+  mutateUserCustomFields,
+} from '../../services/custom-claims/non-pii-storage';
 import {
   createMemoryAccountLifecycleAuditStore,
   type MemoryAccountLifecycleAuditStore,
@@ -83,10 +94,21 @@ function request() {
   return {
     core,
     pii,
-    update: (changes: ExistingUserProfileChanges, now?: () => number) =>
+    update: (
+      changes: ExistingUserProfileChanges,
+      now?: () => number,
+      copies?: ExistingUserUpdateCopyStep
+    ) =>
       updateExistingUserProfile(
         { core: core.adapter, pii: pii.adapter },
-        { userId: USER, tenantId: TENANT, changes, audit: audit(), ...(now ? { now } : {}) }
+        {
+          userId: USER,
+          tenantId: TENANT,
+          changes,
+          audit: audit(),
+          ...(now ? { now } : {}),
+          ...(copies ? { copies } : {}),
+        }
       ),
   };
 }
@@ -306,7 +328,7 @@ describe('updateExistingUserProfile on two connections', () => {
       result: 'failure',
       metadata: expect.objectContaining({
         error_code: 'outcome_unrecorded',
-        phases: { core: 'applied', pii: 'unknown' },
+        phases: { core: 'applied', pii: 'unknown', references: 'unconfirmed', copies: 'unknown' },
       }) as unknown,
     });
   });
@@ -331,7 +353,12 @@ describe('updateExistingUserProfile on two connections', () => {
       result: 'failure',
       metadata: expect.objectContaining({
         reason: 'not_applied',
-        phases: { core: 'not_applied', pii: 'not_attempted' },
+        phases: {
+          core: 'not_applied',
+          pii: 'not_attempted',
+          references: 'not_attempted',
+          copies: 'not_attempted',
+        },
       }) as unknown,
     });
     // The fenced marker can no longer commit.
@@ -668,6 +695,160 @@ describe('updateExistingUserProfile on two connections', () => {
     expect(piiKeys()).toEqual(expect.arrayContaining(['address', 'nickname']));
   });
 
+  describe('the copy step (F-A): after U2, under the lease', () => {
+    const customFields = () =>
+      (
+        seedCore.db
+          .prepare("SELECT custom_fields_json FROM identity_accounts WHERE id = 'account:user-1'")
+          .get() as { custom_fields_json: string | null }
+      ).custom_fields_json;
+    const customAttributes = () =>
+      (
+        seedPii.db
+          .prepare('SELECT custom_attributes_json FROM account_pii_records WHERE user_id = ?')
+          .get(USER) as { custom_attributes_json: string | null }
+      ).custom_attributes_json;
+    /** The copies' two writes, fenced as customClaimCopyStep fences them. */
+    const write = async (fence: Parameters<ExistingUserUpdateCopyStep>[0]) => {
+      await mutateUserCustomFields({
+        adapter: stores.core().adapter,
+        tenantId: TENANT,
+        userId: USER,
+        set: { phone_copy: { value: 'copied', type: 'string' } },
+        leaseFence: fence.ownsLease,
+      });
+      await mutateAccountPiiRecord(stores.pii().adapter, {
+        tenantId: TENANT,
+        userId: USER,
+        setCustomAttributes: { phone_copy: 'copied' },
+        expectedVersion: fence.piiVersion,
+      });
+    };
+
+    it('runs once U2 applied, at the version U2 left; a verified phone stays verified', async () => {
+      const order: string[] = [];
+      const r = request();
+      r.pii.on({ when: unit.piiWrite, after: () => void order.push('u2') });
+      const result = await settle(
+        await r.update(
+          { phoneNumberVerified: true, fields: { phone_number: '+810000000002' } },
+          undefined,
+          async (fence) => {
+            order.push('copies');
+            expect(lease()).toBeDefined();
+            expect(fence.ownsLease(account().metadata_json)).toBe(true);
+            expect(fence.piiVersion).toBe(Number(record().version));
+            await write(fence);
+            return { status: 'applied', piiWritten: true };
+          }
+        )
+      );
+      expect(order).toEqual(['u2', 'copies']);
+      expect(result).toMatchObject({
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed', copies: 'applied' },
+      });
+      expect(JSON.parse(customFields() ?? '{}')).toMatchObject({ phone_copy: { value: 'copied' } });
+      expect(JSON.parse(customAttributes() ?? '{}')).toMatchObject({ phone_copy: 'copied' });
+      // The verification is bound to the version the copy's write left (U2's plus one).
+      expect(account().phone_number_verified).toBe(1);
+      expect(contact('phone').verification_state).toBe('verified');
+      expect(lease()).toBeUndefined();
+    });
+
+    it('writes nothing for an owner whose lease was taken over: copies failed', async () => {
+      const before = { core: customFields(), pii: customAttributes() };
+      const r = request();
+      let refused: unknown[] = [];
+      const result = await settle(
+        await r.update({ fields: { name: 'New' } }, undefined, async (fence) => {
+          // Another operation takes the lease over (its PII version bump first).
+          seedPii.db
+            .prepare('UPDATE account_pii_records SET version = version + 1 WHERE user_id = ?')
+            .run(USER);
+          seedCore.db
+            .prepare("UPDATE identity_accounts SET metadata_json = ? WHERE id = 'account:user-1'")
+            .run(
+              JSON.stringify({
+                profile_update_lease: { operation_id: 'taker', until_ms: Date.now() + 60_000 },
+              })
+            );
+          refused = await Promise.all([
+            mutateUserCustomFields({
+              adapter: stores.core().adapter,
+              tenantId: TENANT,
+              userId: USER,
+              set: { phone_copy: { value: 'copied', type: 'string' } },
+              leaseFence: fence.ownsLease,
+            }).catch((error: unknown) => error),
+            mutateAccountPiiRecord(stores.pii().adapter, {
+              tenantId: TENANT,
+              userId: USER,
+              setCustomAttributes: { phone_copy: 'copied' },
+              expectedVersion: fence.piiVersion,
+            }).catch((error: unknown) => error),
+          ]);
+          return { status: 'failed' };
+        })
+      );
+      expect(refused[0]).toBeInstanceOf(CustomFieldWriteFencedError);
+      expect(refused[1]).toBeInstanceOf(AccountPiiRecordVersionMissError);
+      expect({ core: customFields(), pii: customAttributes() }).toEqual(before);
+      expect(result).toMatchObject({ phases: { core: 'applied', copies: 'failed' } });
+      expect(outcomes()[0]).toMatchObject({
+        result: 'failure',
+        metadata: expect.objectContaining({ error_code: 'user_update_partial' }) as unknown,
+      });
+    });
+
+    it('records a failure when the step did not complete, though the rest did', async () => {
+      const r = request();
+      const result = await settle(
+        await r.update({ fields: { name: 'New' } }, undefined, async () => ({ status: 'failed' }))
+      );
+      expect(result).toMatchObject({
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed', copies: 'failed' },
+      });
+      expect(outcomes()[0]).toMatchObject({
+        result: 'failure',
+        metadata: expect.objectContaining({ error_code: 'user_update_partial' }) as unknown,
+      });
+      expect(lease()).toBeUndefined();
+    });
+
+    it('keeps the lease when the step throws (not known): copies unknown', async () => {
+      const r = request();
+      const result = await settle(
+        await r.update({ fields: { name: 'New' } }, undefined, async () => {
+          throw new Error('network_error');
+        })
+      );
+      expect(result).toMatchObject({
+        phases: { core: 'applied', references: 'not_attempted', copies: 'unknown' },
+      });
+      expect(lease()).toBeDefined();
+    });
+
+    it('is not run when U2 missed: copies not_attempted', async () => {
+      const r = request();
+      r.pii.on({
+        when: unit.piiWrite,
+        before: () =>
+          void seedPii.db
+            .prepare('UPDATE account_pii_records SET version = version + 1 WHERE user_id = ?')
+            .run(USER),
+      });
+      let ran = false;
+      const result = await settle(
+        await r.update({ fields: { name: 'New' } }, undefined, async () => {
+          ran = true;
+          return { status: 'applied', piiWritten: false };
+        })
+      );
+      expect(ran).toBe(false);
+      expect(result).toMatchObject({ phases: { pii: 'failed', copies: 'not_attempted' } });
+    });
+  });
+
   it('verifies only the phone its own write stored (R1)', async () => {
     const r = request();
     r.pii.on({
@@ -721,7 +902,12 @@ describe('updateExistingUserProfile on two connections', () => {
       result: 'failure',
       metadata: expect.objectContaining({
         stop_reason: 'read_failed',
-        phases: { core: 'not_applied', pii: 'not_attempted', references: 'confirmed' },
+        phases: {
+          core: 'not_applied',
+          pii: 'not_attempted',
+          references: 'confirmed',
+          copies: 'not_needed',
+        },
       }) as unknown,
     });
     expect(record().display_name).toBe('Old');

@@ -212,11 +212,18 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
       return row?.id === id;
     },
     // Only the receipts are in this table (action `audit.receipt`); the record itself, with the
-    // intent's action, is in the log store. No action is listed: a settled outcome takes the
-    // action from the account's Core marker instead (settleIntentRecord).
+    // intent's action, is in the log store: its action is read from there (readIntentAction).
     async pendingIntents(input) {
-      return open().admin.query<{ id: string; tenant_id: string }>(
-        `SELECT i.id AS id, i.tenant_id AS tenant_id FROM admin_audit_log i
+      const { admin } = open();
+      const rows = await admin.query<{
+        id: string;
+        tenant_id: string;
+        receipt_hmac: string | null;
+        created_at: number | string;
+      }>(
+        `SELECT i.id AS id, i.tenant_id AS tenant_id, i.receipt_hmac AS receipt_hmac,
+                i.created_at AS created_at
+           FROM admin_audit_log i
           WHERE i.event_kind = 'receipt' AND i.id >= ? AND i.id < ? AND i.created_at < ?
             AND i.id > ?
             AND NOT EXISTS (
@@ -227,8 +234,58 @@ export function accountLifecycleAuditStore(env: AuditEnv): AccountLifecycleAudit
         [input.from, input.to, input.before, input.after ?? '', input.limit],
         { consistencyClass: 'primary_required' }
       );
+      const intents: AccountLifecyclePendingIntent[] = [];
+      for (const row of rows)
+        intents.push({
+          id: row.id,
+          tenant_id: row.tenant_id,
+          action: await readIntentAction(admin, row),
+        });
+      return intents;
     },
   };
+}
+
+/**
+ * The action an intent record names (`<action>.requested`), read from its log store record in the
+ * Admin database: the one the receipt names (same ID, tenant, time and payload HMAC), from the
+ * record's plaintext header (the overview the HMAC'd record carries). Null when it cannot be read
+ * here (a log store in another service, a record already moved out, an unreadable header): the
+ * settled outcome then takes the Core marker's action, else the fallback.
+ */
+async function readIntentAction(
+  admin: DatabaseAdapter,
+  receipt: {
+    id: string;
+    tenant_id: string;
+    receipt_hmac: string | null;
+    created_at: number | string;
+  }
+): Promise<string | null> {
+  if (!receipt.receipt_hmac) return null;
+  try {
+    const rows = await admin.query<{ header_json: string | null; payload_hmac: string | null }>(
+      `SELECT header_json, payload_hmac FROM log_iceberg_records
+        WHERE record_kind = 'record' AND tenant_id = ? AND source_dataset = 'admin.admin_audit_log'
+          AND event_at = ? AND event_id = ?
+        LIMIT 2`,
+      [receipt.tenant_id, Number(receipt.created_at), receipt.id],
+      { consistencyClass: 'primary_required' }
+    );
+    const matching = rows.filter((row) => row.payload_hmac === receipt.receipt_hmac);
+    if (matching.length !== 1 || typeof matching[0].header_json !== 'string') return null;
+    const header = JSON.parse(matching[0].header_json) as Record<string, unknown> | null;
+    if (
+      !header ||
+      header.event_id !== receipt.id ||
+      header.payload_hmac !== receipt.receipt_hmac ||
+      typeof header.action !== 'string'
+    )
+      return null;
+    return header.action;
+  } catch {
+    return null;
+  }
 }
 
 function requireUserId(userId: string): void {
@@ -435,13 +492,25 @@ export function settledOutcomeFromCore(
       result: 'failure',
       metadata: {
         reason: 'not_applied',
-        ...(corePhase ? { phases: { core: 'not_applied', pii: 'not_attempted' } } : {}),
+        ...(corePhase
+          ? {
+              phases: {
+                core: 'not_applied',
+                pii: 'not_attempted',
+                references: 'not_attempted',
+                copies: 'not_attempted',
+              },
+            }
+          : {}),
       },
     };
   return corePhase
     ? {
         result: 'failure',
-        metadata: { error_code: 'outcome_unrecorded', phases: { core: 'applied', pii: 'unknown' } },
+        metadata: {
+          error_code: 'outcome_unrecorded',
+          phases: { core: 'applied', pii: 'unknown', references: 'unconfirmed', copies: 'unknown' },
+        },
       }
     : { result: 'success', metadata: {} };
 }

@@ -41,7 +41,14 @@ import {
 import { freshInstallMigrationFiles } from '../migrations/fresh-install-files';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
-import { generateAwsAdminAuditLogStore } from './admin-audit-store';
+import { SqlLogIcebergRecordStore } from '@authrim/ar-lib-core/services/log-iceberg-store';
+import { decryptLogIcebergRecord } from '@authrim/ar-lib-core/services/log-iceberg-record';
+import {
+  decodeLogIcebergRow,
+  decryptProtectedLogIcebergDetail,
+} from '@authrim/ar-lib-core/services/log-iceberg-row-codec';
+import { createLogIcebergKeyResolver } from '@authrim/ar-lib-core/services/log-iceberg-keys';
+import { awsAdminAuditLogStoreEnv, generateAwsAdminAuditLogStore } from './admin-audit-store';
 import { createAwsAdminDatabaseAdapter, type AwsAdminDatabaseOptions } from './admin-database';
 import { createAwsFreshAdminRuntime } from './admin-fresh-env';
 import {
@@ -555,6 +562,52 @@ const int = (value: unknown) => (value === null || value === undefined ? null : 
       };
     }
 
+    /**
+     * The full metadata of one admin audit record, from its protected detail in the log store (the
+     * AWS profile has no detail route; the list shows the inline actor fields only).
+     */
+    async function auditDetailMetadata(eventId: string): Promise<Record<string, unknown> | null> {
+      const head = (
+        await owners.admin.query<{ tenant_id: string; tenant_key: string }>(
+          `SELECT tenant_id, tenant_key FROM log_iceberg_records
+            WHERE record_kind = 'record' AND source_dataset = 'admin.admin_audit_log' AND event_id = $1`,
+          [eventId]
+        )
+      ).rows[0];
+      if (!head) return null;
+      const adapter = createAwsAdminDatabaseAdapter(realUrl(URLS.admin));
+      try {
+        const scope = {
+          tenantId: head.tenant_id,
+          tenantKey: head.tenant_key,
+          sourceDataset: 'admin.admin_audit_log',
+        };
+        const [record] = await new SqlLogIcebergRecordStore(adapter).readTenant({
+          ...scope,
+          now: Date.now(),
+          eventId,
+        });
+        if (!record) return null;
+        const resolveKeys = createLogIcebergKeyResolver(awsAdminAuditLogStoreEnv(store));
+        const body = await decryptLogIcebergRecord(
+          record,
+          { tenantKey: scope.tenantKey, sourceDataset: scope.sourceDataset, eventId },
+          async (version) => resolveKeys(version)
+        );
+        decodeLogIcebergRow(body, scope.tenantId, eventId);
+        const detail = await decryptProtectedLogIcebergDetail({
+          record,
+          body,
+          resolveKeys: async (version) => resolveKeys(version),
+        });
+        return typeof detail?.metadata_json === 'string'
+          ? (JSON.parse(detail.metadata_json) as Record<string, unknown>)
+          : null;
+      } finally {
+        await adapter.close();
+      }
+    }
+
     /** The admin audit records of one account, as the audit list shows them. */
     async function auditRecords(userId: string) {
       const list = await send('/api/admin/admin-audit-log?limit=100&include_internal=true');
@@ -635,8 +688,8 @@ const int = (value: unknown) => (value === null || value === undefined ? null : 
       const after = await account(userId);
       expect(after?.email_verified).toBe(1);
       expect(after?.metadata).not.toHaveProperty('profile_update_lease');
-      // The profile values are as they were. (The handler refreshes the schema-managed copies of
-      // the built-in profile values on every update, so the record's version moves by one.)
+      // The profile values are as they were. (The update refreshes the schema-managed copies of
+      // the built-in profile values under its lease, so the record's version moves by one.)
       expect(await profileValues(userId)).toEqual(profileOf(before));
       expect((await pii(userId))?.version).toBe((before?.version ?? 0) + 1);
       const recorded = await lifecycleAudit(userId);
@@ -654,7 +707,8 @@ const int = (value: unknown) => (value === null || value === undefined ? null : 
       const response = await update(userId, { name: 'Changed Name', nickname: 'nick' });
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       const after = await pii(userId);
-      // Two writes of the record: the schema-managed copies, then U2's one compare-and-set.
+      // Two writes of the record: U2's one compare-and-set, then the schema-managed copies' one
+      // compare-and-set at the version U2 left (under the update's lease, after its intent).
       expect(after?.version).toBe((before?.version ?? 0) + 2);
       expect(after?.text).toContain('Changed Name');
       expect(after?.text).toContain('nick');
@@ -827,6 +881,25 @@ const int = (value: unknown) => (value === null || value === undefined ? null : 
           (item) => item.action === 'user.updated' && item.result === 'success'
         )
       ).toEqual([]);
+      // The tick's outcome keeps the intent's own action (read from its log store record), with
+      // the update's phases: nothing after Core was attempted.
+      const settledOutcome = (await auditRecords(userId)).find(
+        (item) => item.id === recorded.outcomes[0]
+      );
+      expect(settledOutcome, JSON.stringify(await auditRecords(userId))).toMatchObject({
+        action: 'user.updated',
+        result: 'failure',
+      });
+      // Its phases are in the record's protected detail (the list shows the inline fields only).
+      expect(await auditDetailMetadata(String(recorded.outcomes[0]))).toMatchObject({
+        reconciled: true,
+        phases: {
+          core: 'not_applied',
+          pii: 'not_attempted',
+          references: 'not_attempted',
+          copies: 'not_attempted',
+        },
+      });
     }, 120_000);
 
     it('settles a deletion whose outcome was never recorded, from its Core after its routing was retired', async () => {

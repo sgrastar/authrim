@@ -30,6 +30,7 @@ import {
   PROFILE_FIELD_TO_CATALOG_ID as PROFILE_CATALOG_IDS,
   updateExistingUserProfile,
   type ExistingUserProfileChanges,
+  type ExistingUserUpdateCopyStep,
   type ExistingUserUpdateResult,
 } from './existing-user-update';
 import {
@@ -291,6 +292,7 @@ export class CanonicalRuntimeUserWriter {
     tenantId: string;
     changes: ExistingUserProfileChanges;
     audit: AccountLifecycleAudit;
+    copies?: ExistingUserUpdateCopyStep;
     now?: () => number;
   }): Promise<ExistingUserUpdateResult> {
     if (input.tenantId !== this.repository.boundTenantId)

@@ -1211,8 +1211,9 @@ paths:
                   - $ref: '#/components/schemas/Error'
         '500':
           description: >-
-            `user_update_partial`: the account flags were stored but the profile values were not
-            all stored; read the user, then re-send `resend_fields`. `user_update_boundary_unsettled`:
+            `user_update_partial`: the account flags were stored but the profile values (or their
+            schema-managed copies and the custom fields sent, `phases.copies` failed) were not all
+            stored; read the user, then re-send `resend_fields`. `user_update_boundary_unsettled`:
             the update was stored but group membership evaluation was not released for it.
             `user_update_references_unconfirmed`: the update was stored but its profile references
             (and the release of its update lease) were not confirmed; read the user before changing
@@ -1227,8 +1228,8 @@ paths:
           description: >-
             A pending email replacement (Error, with Retry-After), `account_lifecycle_audit_unavailable`
             (the update cannot be audited now, so it was not made), or `user_update_outcome_pending`
-            (whether the update, or its profile values, were stored is not known yet; read the user
-            before changing it again; no Retry-After).
+            (whether the update, its profile values or their schema-managed copies were stored is
+            not known yet; read the user before changing it again; no Retry-After).
           content:
             application/json:
               schema:
@@ -59147,7 +59148,7 @@ components:
         phases:
           type: object
           additionalProperties: false
-          required: [core, pii, references]
+          required: [core, pii, references, copies]
           properties:
             core:
               type: string
@@ -59161,12 +59162,21 @@ components:
                 The profile references recomputed from the stored values and the update lease
                 released: confirmed, unconfirmed (attempted, not proven), or not_attempted.
               enum: [confirmed, unconfirmed, not_attempted]
+            copies:
+              type: string
+              description: >-
+                The schema-managed copies of the profile values and the custom fields sent,
+                written after the profile values while the update holds its lease: applied,
+                failed (not all written), unknown (not known yet), not_attempted (the update
+                stopped before them), or not_needed (nothing to copy).
+              enum: [not_needed, applied, failed, unknown, not_attempted]
         group_boundary:
           type: string
           enum: [completed, failed, unknown]
         resend_fields:
           type: array
-          description: The submitted profile field names to re-send (500 user_update_partial).
+          description: >-
+            The submitted profile and custom field names to re-send (500 user_update_partial).
           items:
             type: string
     AdminUserCreationPendingResponse:

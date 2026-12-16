@@ -24,11 +24,32 @@ const harness = vi.hoisted(() => ({
   /** The ordinary route's resolutions, by account. */
   routed: [] as string[],
   audit: vi.fn(),
+  /** Runs when an intent (`<action>.requested`) is committed; a throw fails that commit. */
+  onIntent: null as null | ((action: string) => void),
 }));
 
-vi.mock('../account-lifecycle-audit', async () =>
-  (await import('./helpers/test-lifecycle-audit')).lifecycleAuditModuleMock()
-);
+vi.mock('../account-lifecycle-audit', async () => {
+  const { testLifecycleAudit } = await import('./helpers/test-lifecycle-audit');
+  const withIntentHook = (action: Parameters<typeof testLifecycleAudit>[0]) => {
+    const audit = testLifecycleAudit(action);
+    const commit = audit.store.commit.bind(audit.store);
+    audit.store.commit = async (row) => {
+      if (String(row.action).endsWith('.requested')) harness.onIntent?.(String(row.action));
+      return commit(row);
+    };
+    return audit;
+  };
+  return {
+    accountLifecycleAuditFromContext: async (
+      _c: unknown,
+      action: Parameters<typeof testLifecycleAudit>[0]
+    ) => withIntentHook(action),
+    accountLifecycleAuditFromJob: (
+      _env: unknown,
+      action: Parameters<typeof testLifecycleAudit>[0]
+    ) => withIntentHook(action),
+  };
+});
 vi.mock('../admin-operation-audit', () => ({ recordAdminOperationAudit: harness.audit }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -98,6 +119,34 @@ function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
     if (hook.mode === 'lose_ack') throw new Error('network_error');
     return result;
   };
+  // A single statement run outside a batch (`execute`) meets the same hooks.
+  const prepare = binding.prepare as (sql: string) => object;
+  const hooked = (statement: object, sql: string): object =>
+    new Proxy(statement, {
+      get(target, property) {
+        if (property === 'bind')
+          return (...values: unknown[]) =>
+            hooked(
+              (Reflect.get(target, 'bind') as (...v: unknown[]) => object).apply(target, values),
+              sql
+            );
+        if (property === 'run')
+          return async () => {
+            const run = () => (Reflect.get(target, 'run') as () => Promise<unknown>).call(target);
+            const index = batchHooks.findIndex((hook) => hook.match.test(sql));
+            if (index < 0) return run();
+            const [hook] = batchHooks.splice(index, 1);
+            hook.before?.();
+            if (hook.mode === 'fail') throw new Error('network_error');
+            const result = await run();
+            if (hook.mode === 'lose_ack') throw new Error('network_error');
+            return result;
+          };
+        const value = Reflect.get(target, property) as unknown;
+        return typeof value === 'function' ? (value as () => unknown).bind(target) : value;
+      },
+    });
+  binding.prepare = (sql: string) => hooked(prepare(sql), sql);
   return Object.assign(binding, { withSession: () => binding });
 }
 
@@ -135,6 +184,7 @@ beforeEach(() => {
   harness.fixture = fixture;
   harness.routed = [];
   harness.audit.mockReset();
+  harness.onIntent = null;
   batchHooks.length = 0;
   env = {
     // Present as on Workers (the search checks them first); an account id search reads the
@@ -306,6 +356,129 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
       expect(status).toBe(200);
       expect(pii('user-a')?.display_name).toBe('Renamed');
       expect(harness.audit).toHaveBeenCalled();
+    });
+  });
+
+  // F-A: the schema-managed copies of the built-in values (seeded for every tenant) are written
+  // by the update itself, after its intent and under its lease, never before.
+  describe('the schema-managed copies (the copy step)', () => {
+    /** The tenant's built-in schema rows, as every tenant starts with them. */
+    function seedBuiltInSchemas() {
+      fixture.metadata.db
+        .prepare("UPDATE custom_claim_schemas SET tenant_id = ? WHERE tenant_id = 'default'")
+        .run(TENANT);
+    }
+    const copies = () => ({
+      core: (
+        fixture.core.db.prepare('SELECT custom_fields_json FROM identity_accounts').get() as {
+          custom_fields_json: string | null;
+        }
+      ).custom_fields_json,
+      pii: (
+        fixture.pii.db.prepare('SELECT custom_attributes_json FROM account_pii_records').get() as {
+          custom_attributes_json: string | null;
+        }
+      ).custom_attributes_json,
+    });
+    const lease = () =>
+      (
+        JSON.parse(
+          (
+            fixture.core.db.prepare('SELECT metadata_json FROM identity_accounts').get() as {
+              metadata_json: string | null;
+            }
+          ).metadata_json ?? '{}'
+        ) as { profile_update_lease?: unknown }
+      ).profile_update_lease;
+    /** The copy step's PII write (mutateAccountPiiRecord's compare-and-set). */
+    const COPY_PII_WRITE = /UPDATE account_pii_records\s+SET subject_id = \?/;
+
+    beforeEach(async () => {
+      seedBuiltInSchemas();
+      // Through the write route, whose bindings carry the statement hooks.
+      await seed('user-a', 'suspended');
+    });
+
+    it('writes them after the intent, under the lease: phases.copies applied', async () => {
+      const { status } = await update('user-a', { name: 'Renamed', email_verified: false });
+      expect(status).toBe(200);
+      expect(JSON.parse(copies().pii ?? '{}')).toMatchObject({ display_name: 'Renamed' });
+      expect(JSON.parse(copies().core ?? '{}')).toMatchObject({
+        email_verified: { value: 'false' },
+      });
+      expect(lease()).toBeUndefined();
+      expect(harness.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({
+          action: 'user.updated',
+          result: 'success',
+          metadata: expect.objectContaining({
+            phases: expect.objectContaining({ copies: 'applied' }) as unknown,
+          }) as unknown,
+        })
+      );
+    });
+
+    it('writes no copy when the intent cannot be recorded (503, nothing changed)', async () => {
+      const before = copies();
+      harness.onIntent = () => {
+        throw new Error('account_lifecycle_audit_unavailable');
+      };
+      const { status, body } = await update('user-a', { name: 'Renamed', email_verified: false });
+      expect(status).toBe(503);
+      expect(body.error).toBe('account_lifecycle_audit_unavailable');
+      expect(copies()).toEqual(before);
+      expect(pii('user-a')?.display_name).toBe('Person A');
+    });
+
+    it('writes no copy when another update takes the lease after the check (409)', async () => {
+      const before = copies();
+      // Another operation's lease lands between the handler's check and this update's lease.
+      harness.onIntent = () =>
+        fixture.core.db.prepare('UPDATE identity_accounts SET metadata_json = ?').run(
+          JSON.stringify({
+            profile_update_lease: { operation_id: 'other', until_ms: Date.now() + 30_000 },
+          })
+        );
+      const { status, body } = await update('user-a', { name: 'Renamed', email_verified: false });
+      expect(status).toBe(409);
+      expect(body.error).toBe('user_update_in_progress');
+      expect(copies()).toEqual(before);
+      expect(pii('user-a')?.display_name).toBe('Person A');
+    });
+
+    it('answers 500 partial with truthful phases when the copy misses after U1 and U2', async () => {
+      // Another write of the PII record lands just before the copy's compare-and-set.
+      batchHooks.push({
+        match: COPY_PII_WRITE,
+        before: () =>
+          fixture.pii.db.prepare('UPDATE account_pii_records SET version = version + 1').run(),
+      });
+      const { status, body } = await update('user-a', { name: 'Renamed' });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({
+        error: 'user_update_partial',
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed', copies: 'failed' },
+      });
+      // The update's own value is stored; its copy is not; the lease is released.
+      expect(pii('user-a')?.display_name).toBe('Renamed');
+      expect(JSON.parse(copies().pii ?? '{}')).not.toMatchObject({ display_name: 'Renamed' });
+      expect(lease()).toBeUndefined();
+      expect(harness.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'user.updated', result: 'failure' })
+      );
+    });
+
+    it('answers 503 pending, lease kept, when the copy write is not acknowledged', async () => {
+      batchHooks.push({ match: COPY_PII_WRITE, mode: 'lose_ack' });
+      const { status, body } = await update('user-a', { name: 'Renamed' });
+      expect(status).toBe(503);
+      expect(body).toMatchObject({
+        error: 'user_update_outcome_pending',
+        phases: { core: 'applied', copies: 'unknown', references: 'not_attempted' },
+      });
+      expect(lease()).toBeDefined();
     });
   });
 

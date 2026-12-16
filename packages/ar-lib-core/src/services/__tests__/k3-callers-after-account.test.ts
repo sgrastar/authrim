@@ -16,7 +16,7 @@ import { describe, expect, it } from 'vitest';
 const PACKAGES_DIR = fileURLToPath(new URL('../../../../', import.meta.url));
 
 const CALL =
-  /\b(withGroupInputWrite|withGroupInputWriteReporting|beginGroupInputBoundary|persistCustomClaimWrite|applyInvitationAssignments|completeSignupInvitation|assignScopedRoleToUser|assignTenantRoleToUser|joinInvitationGroup|upsertGroupMembership|adminUpsertGroupMembership|writeGroupMembership|replaceSourceMemberships|createRoleAssignment)\(|\b(?:passkey|passkeys|passkeyRepo)\.create\(/g;
+  /\b(withGroupInputWrite|withGroupInputWriteReporting|beginGroupInputBoundary|persistCustomClaimWrite|customClaimCopyStep|applyInvitationAssignments|completeSignupInvitation|assignScopedRoleToUser|assignTenantRoleToUser|joinInvitationGroup|upsertGroupMembership|adminUpsertGroupMembership|writeGroupMembership|replaceSourceMemberships|createRoleAssignment)\(|\b(?:passkey|passkeys|passkeyRepo)\.create\(/g;
 
 type Classification = { after: RegExp } | 'existing' | 'helper';
 
@@ -77,8 +77,7 @@ const CALLERS: Record<string, Classification> = {
   },
   'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: withGroupInputWriteReporting':
     'existing',
-  'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: persistCustomClaimWrite':
-    'existing',
+  'ar-management/src/admin-users.ts :: adminUserUpdateHandler :: customClaimCopyStep': 'existing',
   'ar-management/src/admin-users.ts :: adminUserDeletePiiHandler :: withGroupInputWrite':
     'existing',
   // SCIM create (and Bulk create, through the same writer), then updates of a resolved resource.
@@ -124,6 +123,10 @@ const CALLERS: Record<string, Classification> = {
   'ar-lib-core/src/services/dynamic-groups/write-boundary.ts :: withGroupInputWriteReporting :: beginGroupInputBoundary':
     'helper',
   'ar-lib-core/src/services/custom-claims/write-validator.ts :: persistCustomClaimWrite :: withGroupInputWrite':
+    'helper',
+  // The update's copy step (run by updateExistingUserProfile under its lease, on the account the
+  // update holds).
+  'ar-lib-core/src/services/custom-claims/write-validator.ts :: customClaimCopyStep :: persistCustomClaimWrite':
     'helper',
 };
 

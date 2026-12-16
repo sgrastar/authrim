@@ -39,6 +39,8 @@ export interface AccountPiiRecordRow {
 }
 
 const MAX_PII_CAS_ATTEMPTS = 6;
+/** The adapters' error for a batch statement whose row count was not the expected one. */
+const ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
 
 export function toCanonicalAccountId(userId: string): string {
   return userId.startsWith('account:') ? userId : `account:${userId}`;
@@ -270,6 +272,21 @@ export interface MutateAccountPiiRecordInput {
     skipFieldWrite?: boolean;
   };
   now?: number;
+  /**
+   * ONE compare-and-set at this version (0: no record yet), no re-read and no retry: a record at
+   * another version, or a miss, throws AccountPiiRecordVersionMissError with nothing written. For
+   * a writer that runs under another operation's fence (the admin profile update's lease), whose
+   * write must never land after that version moved on.
+   */
+  expectedVersion?: number;
+}
+
+/** The record was not at `expectedVersion` (or changed before the write): nothing was written. */
+export class AccountPiiRecordVersionMissError extends Error {
+  constructor() {
+    super('account_pii_record_version_miss');
+    this.name = 'AccountPiiRecordVersionMissError';
+  }
 }
 
 function toNullableString(value: unknown): string | null {
@@ -292,7 +309,8 @@ export async function mutateAccountPiiRecord(
     : input.userId;
   const accountId = input.accountId ?? toCanonicalAccountId(userId);
 
-  for (let attempt = 0; attempt < MAX_PII_CAS_ATTEMPTS; attempt += 1) {
+  const fenced = input.expectedVersion !== undefined;
+  for (let attempt = 0; attempt < (fenced ? 1 : MAX_PII_CAS_ATTEMPTS); attempt += 1) {
     const now = input.now ?? getCurrentTimestamp();
     const current = await readAccountPiiRecord(pii, input.tenantId, userId, {
       includeInactive: true,
@@ -301,6 +319,9 @@ export async function mutateAccountPiiRecord(
 
     if (current && current.lifecycle_state !== 'active') {
       throw new CanonicalAccountRemovedError();
+    }
+    if (fenced && Number(current?.version ?? 0) !== input.expectedVersion) {
+      throw new AccountPiiRecordVersionMissError();
     }
 
     const subjectId = toCanonicalSubjectId(userId, input.subjectId ?? current?.subject_id);
@@ -481,6 +502,8 @@ export async function mutateAccountPiiRecord(
         ) {
           continue;
         }
+        if (fenced && error instanceof Error && error.message === ROWS_AFFECTED_MISMATCH)
+          throw new AccountPiiRecordVersionMissError();
         throw error;
       }
       continue;
@@ -571,10 +594,14 @@ export async function mutateAccountPiiRecord(
       if (error instanceof Error && error.message.includes('CAS mismatch')) {
         continue;
       }
+      // Fenced: the compare-and-set's own row count (checked by the adapter) is a miss.
+      if (fenced && error instanceof Error && error.message === ROWS_AFFECTED_MISMATCH)
+        throw new AccountPiiRecordVersionMissError();
       throw error;
     }
   }
 
+  if (fenced) throw new AccountPiiRecordVersionMissError();
   throw new Error('account_pii_record_cas_conflict');
 }
 

@@ -502,6 +502,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
             core: 'applied',
             pii: fields.length > 0 ? 'applied' : 'not_needed',
             references: 'confirmed',
+            copies: input.copies ? 'applied' : 'not_needed',
           },
           piiFieldsChanged: fields.map(([field]) => field),
           recordOutcome: async () => true,

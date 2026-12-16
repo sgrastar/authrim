@@ -1153,7 +1153,8 @@ describe("a reconciled outcome keeps its intent's action", () => {
     ).toBe('user.lifecycle_changed');
   });
 
-  it('the Admin database store lists its intents (receipts) over real SQL, with no action', async () => {
+  /** The Admin database (D1 migrations) behind the production store, read-only. */
+  function adminDatabase() {
     const admin = new DatabaseSync(':memory:') as Sqlite;
     open.push(admin);
     for (const sql of readCurrentStreamSql(ADMIN_MIGRATIONS))
@@ -1176,6 +1177,99 @@ describe("a reconciled outcome keeps its intent's action", () => {
       close: async () => undefined,
       getType: () => 'sqlite',
     } as unknown as DatabaseAdapter;
+    return { admin, adapter };
+  }
+  /** An intent's receipt and its log store record (its plaintext header names the action). */
+  function storedIntent(
+    admin: Sqlite,
+    intentId: string,
+    input: { action: string; recordHmac?: string }
+  ) {
+    const hmac = 'a'.repeat(64);
+    admin
+      .prepare(
+        `INSERT INTO admin_audit_log (id, tenant_id, event_kind, action, result, receipt_hmac, created_at)
+         VALUES (?, ?, 'receipt', 'audit.receipt', 'recorded', ?, 1000)`
+      )
+      .run(intentId, TENANT, hmac);
+    const recordHmac = input.recordHmac ?? hmac;
+    admin
+      .prepare(
+        `INSERT INTO log_iceberg_records (id, record_kind, tenant_id, tenant_key, source_dataset,
+           event_id, state, event_at, payload_hmac, header_json, created_at)
+         VALUES (?, 'record', ?, 'tk', 'admin.admin_audit_log', ?, 'staged', 1000, ?, ?, 1000)`
+      )
+      .run(
+        `rec-${intentId}`,
+        TENANT,
+        intentId,
+        recordHmac,
+        JSON.stringify({
+          event_id: intentId,
+          source_dataset: 'admin.admin_audit_log',
+          event_at: 1000,
+          payload_hmac: recordHmac,
+          action: input.action,
+          result: 'pending',
+        })
+      );
+  }
+  const allIntents = {
+    from: 'account-lifecycle-intent:',
+    to: 'account-lifecycle-intent;',
+    before: 2000,
+    limit: 20,
+  };
+
+  it("lists the intent's action from its log store record; a fenced update settles as user.updated", async () => {
+    const { admin, adapter } = adminDatabase();
+    const intentId = accountLifecycleIntentId(USER, '0f8fad5b-d9cb-469f-a165-70867728950e');
+    storedIntent(admin, intentId, { action: 'user.updated.requested' });
+    const store = accountLifecycleAuditStore({ DB_ADMIN: adapter });
+    expect(await store.pendingIntents(allIntents)).toEqual([
+      { id: intentId, tenant_id: TENANT, action: 'user.updated.requested' },
+    ]);
+    // Settled from Core with no marker (fenced before its Core unit): the update's own action,
+    // a failure whose every phase after Core was not attempted.
+    const committed: Parameters<AccountLifecycleAudit['store']['commit']>[0][] = [];
+    const settling: AccountLifecycleAudit['store'] = {
+      pendingIntents: (input) => store.pendingIntents(input),
+      commit: async (row) => {
+        committed.push(row);
+      },
+      exists: async () => false,
+    };
+    const db = core();
+    await reconcileAccountLifecycleIntents({
+      store: settling,
+      core: db.adapter,
+      tenantId: TENANT,
+      userId: USER,
+    });
+    expect(committed.map((row) => [row.action, row.result])).toEqual([['user.updated', 'failure']]);
+    expect(committed[0].metadata).toMatchObject({
+      reconciled: true,
+      phases: {
+        core: 'not_applied',
+        pii: 'not_attempted',
+        references: 'not_attempted',
+        copies: 'not_attempted',
+      },
+    });
+  });
+
+  it('lists no action for a record that is not the one the receipt names', async () => {
+    const { admin, adapter } = adminDatabase();
+    const intentId = accountLifecycleIntentId(USER, '0f8fad5b-d9cb-469f-a165-70867728950e');
+    storedIntent(admin, intentId, { action: 'user.updated.requested', recordHmac: 'b'.repeat(64) });
+    const store = accountLifecycleAuditStore({ DB_ADMIN: adapter });
+    expect(await store.pendingIntents(allIntents)).toEqual([
+      { id: intentId, tenant_id: TENANT, action: null },
+    ]);
+  });
+
+  it('the Admin database store lists its intents (receipts) over real SQL, with no action', async () => {
+    const { admin, adapter } = adminDatabase();
     const intentId = accountLifecycleIntentId(USER, '0f8fad5b-d9cb-469f-a165-70867728950e');
     // The receipt adminAuditReceiptStatement writes for the intent's record.
     admin
@@ -1191,7 +1285,8 @@ describe("a reconciled outcome keeps its intent's action", () => {
       before: 2000,
       limit: 20,
     });
-    expect(listed).toEqual([{ id: intentId, tenant_id: TENANT }]);
+    // Without its log store record here (a log store elsewhere): no action.
+    expect(listed).toEqual([{ id: intentId, tenant_id: TENANT, action: null }]);
     // So a reconciled outcome's action comes from the marker (above), never `audit.receipt`.
     expect(reconciledOutcomeAction({ intentAction: listed[0].action })).toBe(
       'user.lifecycle_changed'

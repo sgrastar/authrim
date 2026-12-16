@@ -3,9 +3,15 @@ import type { KVNamespace } from '@cloudflare/workers-types';
 import type { DatabaseSource } from '../../db';
 import { ensureDatabaseAdapter, ensureOptionalDatabaseAdapter } from '../../db';
 import {
+  AccountPiiRecordVersionMissError,
   mutateAccountPiiRecord,
   serializeAccountWebhookSnapshots,
 } from '../../repositories/pii/account-pii-record';
+import { CanonicalAccountRemovedError } from '../../repositories/identity/account-removed-error';
+import type {
+  ExistingUserUpdateCopyFence,
+  ExistingUserUpdateCopyStep,
+} from '../../repositories/identity/existing-user-update';
 import {
   ACCOUNT_UPDATED_SNAPSHOT_SLOT,
   ACCOUNT_WEBHOOK_SNAPSHOT_RETENTION_MS,
@@ -14,7 +20,12 @@ import {
 import type { CustomClaimSchema } from './resolver';
 import { SchemaLoader } from './schema-loader';
 import { UserCustomDataFetcher } from './data-fetcher';
-import { mutateUserCustomFields, type StoredCustomFieldEntry } from './non-pii-storage';
+import {
+  CustomFieldAccountRemovedError,
+  CustomFieldWriteFencedError,
+  mutateUserCustomFields,
+  type StoredCustomFieldEntry,
+} from './non-pii-storage';
 
 export interface ValidateCustomClaimWriteParams {
   db: DatabaseSource;
@@ -57,6 +68,8 @@ export interface PersistCustomClaimWriteParams {
   tenantId: string;
   userId: string;
   validation: ValidatedCustomClaimWriteResult;
+  /** Run under the admin profile update's lease (customClaimCopyStep). */
+  fence?: ExistingUserUpdateCopyFence;
 }
 
 export interface MissingRequiredCustomClaim {
@@ -494,6 +507,45 @@ export async function persistCustomClaimWrite(
   );
 }
 
+/**
+ * The admin profile update's copy step (existing-user-update.ts): this write, run by the update
+ * under its lease after its own PII write, fenced by it (the Core write gated on the lease-bearing
+ * metadata text, the PII write ONE compare-and-set at the version the update left). `failed` when
+ * it is known not to have been (wholly) written; a throw when that is not known.
+ */
+export function customClaimCopyStep(
+  params: Omit<PersistCustomClaimWriteParams, 'fence'>
+): ExistingUserUpdateCopyStep {
+  const v = params.validation;
+  const piiChanges = Object.keys(v.piiValues).length > 0 || v.piiKeysToDelete.length > 0;
+  return async (fence) => {
+    try {
+      await persistCustomClaimWrite({ ...params, fence });
+      return { status: 'applied', piiWritten: piiChanges };
+    } catch (error) {
+      if (isDefinitiveCopyRefusal(error)) return { status: 'failed' };
+      throw error;
+    }
+  };
+}
+
+/** Refusals that are known to leave the PII write undone (the Core write may have applied). */
+function isDefinitiveCopyRefusal(error: unknown): boolean {
+  if (
+    error instanceof AccountPiiRecordVersionMissError ||
+    error instanceof CustomFieldWriteFencedError ||
+    error instanceof CustomFieldAccountRemovedError ||
+    error instanceof CanonicalAccountRemovedError
+  )
+    return true;
+  const message = error instanceof Error ? error.message : '';
+  return (
+    message === 'custom_field_cas_conflict' ||
+    message === 'custom_field_account_not_found' ||
+    message.startsWith('custom_claim_schema_changed_during_write:')
+  );
+}
+
 async function persistCustomClaimWriteInternal(
   params: PersistCustomClaimWriteParams
 ): Promise<void> {
@@ -519,6 +571,7 @@ async function persistCustomClaimWriteInternal(
       tenantId,
       set: nonPiiEntries,
       remove: validation.nonPiiKeysToDelete,
+      ...(params.fence ? { leaseFence: params.fence.ownsLease } : {}),
     });
   }
 
@@ -555,6 +608,7 @@ async function persistCustomClaimWriteInternal(
     setCustomAttributes: validation.piiValues,
     removeCustomAttributeKeys: validation.piiKeysToDelete,
     now,
+    ...(params.fence ? { expectedVersion: params.fence.piiVersion } : {}),
     extraBatchStatements: ({ now: commitNow, nextWebhookSnapshots, rowAccountId }) => {
       if (!account) return { statements: [] };
       const eventId = `evt_${crypto.randomUUID().replace(/-/g, '')}`;

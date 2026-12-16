@@ -41,6 +41,7 @@ import {
   type UserEventData,
   validateCustomClaimWrite,
   persistCustomClaimWrite,
+  customClaimCopyStep,
   toStoredUserCustomFieldRows,
   withGroupInputWrite,
   withGroupInputWriteReporting,
@@ -1914,7 +1915,8 @@ function userUpdateDataSettled(phases: ExistingUserUpdatePhases): boolean {
     phases.core !== 'unknown' &&
     phases.pii !== 'unknown' &&
     phases.pii !== 'partially_applied' &&
-    phases.references !== 'unconfirmed'
+    phases.references !== 'unconfirmed' &&
+    phases.copies !== 'unknown'
   );
 }
 
@@ -1989,7 +1991,9 @@ async function answerAdminUserUpdate(
     );
   }
 
-  const valuesStored = phases.pii === 'applied' || phases.pii === 'not_needed';
+  const valuesStored =
+    (phases.pii === 'applied' || phases.pii === 'not_needed') &&
+    (phases.copies === 'applied' || phases.copies === 'not_needed');
   // Never more than proven: success needs the references unit confirmed too.
   const fullyApplied = valuesStored && phases.references === 'confirmed';
   await logged('Failed to invalidate user cache', 'invalidate_cache', () =>
@@ -2021,7 +2025,7 @@ async function answerAdminUserUpdate(
     })
   );
 
-  if (phases.pii === 'unknown')
+  if (phases.pii === 'unknown' || phases.copies === 'unknown')
     return c.json(
       {
         error: 'user_update_outcome_pending',
@@ -2357,15 +2361,28 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       userId,
       'admin:user-update',
       async () => {
-        if (hasCustomFieldChanges) {
-          await persistCustomClaimWrite({
-            db: customClaimSources.nonPiiDb,
-            dbPii: customClaimSources.piiDb,
-            schemaDb: customClaimSources.schemaDb,
-            tenantId,
-            userId,
-            validation: customFieldValidation,
-          });
+        // The schema-managed copies (and the tenant's own custom fields sent with them) are
+        // written by the update itself, after its intent, under its lease (the copy step).
+        const update = await writer.updateExistingUser({
+          userId,
+          tenantId,
+          changes,
+          audit,
+          ...(hasCustomFieldChanges
+            ? {
+                copies: customClaimCopyStep({
+                  db: customClaimSources.nonPiiDb,
+                  dbPii: customClaimSources.piiDb,
+                  schemaDb: customClaimSources.schemaDb,
+                  tenantId,
+                  userId,
+                  validation: customFieldValidation,
+                }),
+              }
+            : {}),
+        });
+        // The lifecycle follows the copies written (required fields complete or not).
+        if (update.status === 'ran' && update.phases.copies === 'applied')
           await syncUserLifecycleState({
             db: customClaimSources.nonPiiDb,
             dbPii: customClaimSources.piiDb,
@@ -2376,8 +2393,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
             accountAuthenticationEnv: c.env,
             lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
           });
-        }
-        return writer.updateExistingUser({ userId, tenantId, changes, audit });
+        return update;
       },
       (result) =>
         result.status === 'in_progress' || userUpdateDataSettled(result.phases)
@@ -2391,7 +2407,8 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       userId,
       update,
       boundary,
-      resendFields: Object.keys(fields).sort(),
+      // With the custom fields sent (their copy step may be what did not complete).
+      resendFields: [...new Set([...Object.keys(fields), ...Object.keys(customFieldInput)])].sort(),
       registrationState: existingProjection.registration_state,
       changedFields,
       accountCore,

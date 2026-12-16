@@ -15,6 +15,11 @@
  *   value changes made unverified, `updated_at`, the `account.updated` event and the audit marker,
  *   all gated on the lease-bearing text (a superseded owner's batch can no longer match it).
  * - U2 (PII): ONE compare-and-set at the version read under the lease (mutateAccountPiiRecordAt).
+ * - Copies (optional, the caller's step): the schema-managed copies of the profile values (and the
+ *   tenant's own custom fields sent with them), written after U2 and before U3, while this
+ *   operation owns the lease: their Core write gated on the lease-bearing text, their PII write ONE
+ *   compare-and-set at the version U2 left (so U2's own compare-and-set at the version read under
+ *   the lease is never disturbed, and U3 reads the record they leave). Never before the intent.
  * - U3 (Core, one batch): the references recomputed from the PII record read just before it (the
  *   subject's profile document, `pii_field_keys_json`, the phone contact), and the lease removed;
  *   gated on the lease-bearing text. It runs whenever U0 applied, except when U2's result is
@@ -120,11 +125,40 @@ export type ExistingUserUpdatePiiPhase =
  */
 export type ExistingUserUpdateReferencesPhase = 'confirmed' | 'unconfirmed' | 'not_attempted';
 
+/**
+ * The caller's copy step: `applied`, `failed` (known not to be wholly written), `unknown` (it
+ * threw: not known), `not_attempted` (the update stopped before it), `not_needed` (no step).
+ */
+export type ExistingUserUpdateCopiesPhase =
+  | 'not_needed'
+  | 'applied'
+  | 'failed'
+  | 'unknown'
+  | 'not_attempted';
+
 export interface ExistingUserUpdatePhases {
   core: ExistingUserUpdateCorePhase;
   pii: ExistingUserUpdatePiiPhase;
   references: ExistingUserUpdateReferencesPhase;
+  copies: ExistingUserUpdateCopiesPhase;
 }
+
+/** What the copy step is given: the update's fence. */
+export interface ExistingUserUpdateCopyFence {
+  /** Whether an `identity_accounts.metadata_json` text, as read, carries this operation's lease. */
+  ownsLease: (metadataJson: string | null) => boolean;
+  /** The PII record version its ONE PII compare-and-set must find (0: no record). */
+  piiVersion: number;
+}
+
+/**
+ * A write the update runs under its lease after U2 (see the module comment). Resolves `applied`
+ * (with whether it wrote the PII record: it then advanced its version by one) or `failed` (known
+ * not to be wholly written); throws when that is not known.
+ */
+export type ExistingUserUpdateCopyStep = (
+  fence: ExistingUserUpdateCopyFence
+) => Promise<{ status: 'applied'; piiWritten: boolean } | { status: 'failed' }>;
 
 /** Why an update stopped without its Core unit. */
 export type ExistingUserUpdateStop =
@@ -629,6 +663,8 @@ function outcomeOf(phases: ExistingUserUpdatePhases): {
   if (phases.core === 'applied') {
     if (phases.pii !== 'applied' && phases.pii !== 'not_needed')
       return { result: 'failure', errorCode: 'user_update_partial' };
+    if (phases.copies !== 'applied' && phases.copies !== 'not_needed')
+      return { result: 'failure', errorCode: 'user_update_partial' };
     // Never more than proven: the references unit must have committed too.
     return phases.references === 'confirmed'
       ? { result: 'success' }
@@ -645,6 +681,8 @@ export async function updateExistingUserProfile(
     tenantId: string;
     changes: ExistingUserProfileChanges;
     audit: AccountLifecycleAudit;
+    /** The copy step, run under the lease after U2 (never before the intent). */
+    copies?: ExistingUserUpdateCopyStep;
     now?: () => number;
   }
 ): Promise<ExistingUserUpdateResult> {
@@ -678,7 +716,21 @@ export async function updateExistingUserProfile(
     now,
   });
   let piiFieldsChanged: ExistingUserUpdateField[] = [];
+  /** Phases without `copies` did not reach the copy step. */
+  type StepPhases = Omit<ExistingUserUpdatePhases, 'copies'> & {
+    copies?: ExistingUserUpdateCopiesPhase;
+  };
+  const copiesPending: ExistingUserUpdateCopiesPhase = input.copies
+    ? 'not_attempted'
+    : 'not_needed';
   const finish = (
+    stepPhases: StepPhases,
+    stopped?: ExistingUserUpdateStop
+  ): Extract<ExistingUserUpdateResult, { status: 'ran' }> => {
+    const phases: ExistingUserUpdatePhases = { copies: copiesPending, ...stepPhases };
+    return ranResult(phases, stopped);
+  };
+  const ranResult = (
     phases: ExistingUserUpdatePhases,
     stopped?: ExistingUserUpdateStop
   ): Extract<ExistingUserUpdateResult, { status: 'ran' }> => ({
@@ -740,7 +792,7 @@ export async function updateExistingUserProfile(
   let piiAttempted = false;
   let finished = false;
   const done = (
-    phases: ExistingUserUpdatePhases,
+    phases: StepPhases,
     stopped?: ExistingUserUpdateStop
   ): Extract<ExistingUserUpdateResult, { status: 'ran' }> => {
     finished = true;
@@ -912,14 +964,42 @@ export async function updateExistingUserProfile(
         verifyPhone = { version: record ? Number(record.version) + 1 : 1, phone };
       }
     }
+    const piiPhase = (references: ExistingUserUpdateReferencesPhase): ExistingUserUpdatePiiPhase =>
+      !piiNeeded ? 'not_needed' : references === 'confirmed' ? 'applied' : 'partially_applied';
+
+    // Copies: after U2 (its compare-and-set stays at the version read under the lease), before U3
+    // (which reads the record they leave), fenced by this lease and the version U2 left.
+    let copies: ExistingUserUpdateCopiesPhase = 'not_needed';
+    if (input.copies) {
+      const recordVersion = record ? Number(record.version) : 0;
+      const piiVersion = piiNeeded ? (record ? recordVersion + 1 : 1) : recordVersion;
+      let copied: Awaited<ReturnType<ExistingUserUpdateCopyStep>>;
+      try {
+        copied = await input.copies({
+          ownsLease: (metadataJson) => {
+            const lease = readLease(parseAccountMetadata(metadataJson));
+            return lease !== null && lease !== 'malformed' && lease.operationId === operationId;
+          },
+          piiVersion,
+        });
+      } catch {
+        // Not known whether it was written: the lease is kept (no U3), so the next owner's
+        // takeover fences it (the PII version bump, a new lease text).
+        return done({
+          core: 'applied',
+          pii: piiPhase('not_attempted'),
+          references: 'not_attempted',
+          copies: 'unknown',
+        });
+      }
+      copies = copied.status;
+      // Its PII write advanced the version by one: the phone verification is bound to that.
+      if (copied.status === 'applied' && copied.piiWritten && verifyPhone)
+        verifyPhone = { ...verifyPhone, version: verifyPhone.version + 1 };
+    }
 
     // U3
     const references = await release(verifyPhone);
-    if (!piiNeeded) return done({ core: 'applied', pii: 'not_needed', references });
-    return done({
-      core: 'applied',
-      pii: references === 'confirmed' ? 'applied' : 'partially_applied',
-      references,
-    });
+    return done({ core: 'applied', pii: piiPhase(references), references, copies });
   }
 }
