@@ -83,6 +83,16 @@ describe('guided AWS setup: shared steps', () => {
     expect(resolveFinalizeWrites(progress({ writes: 'administration' }))).toBe('administration');
     expect(readGuidedProgress({ writes: 'clients' }).writes).toBe('clients');
     expect(readGuidedProgress({ writes: 'directory' }).writes).toBe('directory');
+    // The choice saved at configure: after one already started and an explicit one, before the
+    // default.
+    const saved = readGuidedProgress({ requestedWrites: 'users' });
+    expect(saved.requestedWrites).toBe('users');
+    expect(resolveFinalizeWrites(saved)).toBe('users');
+    expect(resolveFinalizeWrites(saved, 'clients')).toBe('clients');
+    expect(resolveFinalizeWrites({ ...saved, writes: 'settings' }, 'clients')).toBe('settings');
+    expect(readGuidedProgress({ requestedWrites: 'everything' })).not.toHaveProperty(
+      'requestedWrites'
+    );
   });
 
   it('builds the derive arguments, the answers and the DNS facts', () => {
@@ -160,6 +170,20 @@ describe('guided AWS setup: shared steps', () => {
     expect(guidedBlockedGroup('aws_setup_login_required')).toBe('login');
     expect(guidedBlockedGroup('aws_setup_guided_interrupted_forced')).toBe('staleLock');
     expect(guidedBlockedGroup('aws_setup_new_code')).toBeUndefined();
+  });
+
+  it('names the users refusals: an older environment, and narrowing after users', () => {
+    for (const code of [
+      'aws_setup_users_requires_new_environment',
+      'aws_db_bootstrap_users_requires_new_environment',
+    ])
+      expect(guidedBlockedGroup(code)).toBe('usersNewEnvironment');
+    expect(guidedBlockedGroup('aws_setup_guided_writes_downgrade_unsupported')).toBe(
+      'writesDowngrade'
+    );
+    for (const messages of [en, ja])
+      for (const group of ['usersNewEnvironment', 'writesDowngrade'])
+        expect(messages).toHaveProperty([`awsGuided.blocked.${group}`]);
   });
 
   it('describes the summary as translatable lines, including nested keys', () => {

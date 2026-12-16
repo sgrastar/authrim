@@ -14,7 +14,8 @@ export type AwsAdminApiProfileName =
   | 'm1_settings'
   | 'm2_admin'
   | 'm3_directory'
-  | 'm4_clients';
+  | 'm4_clients'
+  | 'm5_users';
 
 export declare const DEFAULT_AWS_ADMIN_API_PROFILE: AwsAdminApiProfileName;
 
@@ -24,9 +25,74 @@ export declare function isAwsAdminApiRoute(
   profileName?: AwsAdminApiProfileName
 ): boolean;
 
+export declare const AWS_ADMIN_ACCOUNT_DIRECTORY_BUDGET_MS: number;
+
+export interface AwsAdminApiRequestOptions {
+  accountDirectoryEnv?: Env;
+  startedAtMs?: number;
+  nowMs?: () => number;
+}
+
 export declare function fetchAwsAdminApi(
   request: Request,
   env: Env,
   context: ExecutionContext,
-  profileName?: AwsAdminApiProfileName
+  profileName?: AwsAdminApiProfileName,
+  options?: AwsAdminApiRequestOptions
 ): Response | Promise<Response>;
+
+/** The scheduled task's one event (`{"authrimTask":"admin-recovery","version":1}`). */
+export declare const AWS_ADMIN_TASK_EVENT: Readonly<{ authrimTask: 'admin-recovery'; version: 1 }>;
+
+export declare function isAwsAdminTaskEvent(event: unknown): boolean;
+
+export declare const AWS_ADMIN_TASK_BOUNDS_MS: Readonly<{
+  tick: number;
+  pruneRows: number;
+  recoveryItems: number;
+  routingStart: number;
+  routingRows: number;
+  leftoverRecoveryItems: number;
+  leftoverPrunePage: number;
+  leftoverPruneRows: number;
+}>;
+
+export declare const AWS_ADMIN_TASK_UNIT_KEY: string;
+
+export interface AwsAdminTaskStateStore {
+  get(key: string): Promise<string | null>;
+  put(key: string, value: string): Promise<void>;
+}
+
+export interface AwsAdminTaskLogger {
+  info(message: string, context?: Record<string, unknown>): void;
+  warn(message: string, context?: Record<string, unknown>): void;
+  error(message: string, context?: Record<string, unknown>, error?: Error): void;
+}
+
+export interface AwsAdminTaskTickInput {
+  env: Env;
+  tenantId: string;
+  state: AwsAdminTaskStateStore;
+  log: AwsAdminTaskLogger;
+  startedAtMs?: number;
+  nowMs?: () => number;
+}
+
+export interface AwsAdminTaskStageResult {
+  units: number;
+  failed: number;
+  skipped_for_time: boolean;
+  error?: string;
+}
+
+export interface AwsAdminTaskTickResult {
+  prune: AwsAdminTaskStageResult;
+  recovery: AwsAdminTaskStageResult;
+  routing: AwsAdminTaskStageResult;
+  unfinished_repeats: number;
+}
+
+export declare function runAwsAdminTaskTick(
+  input: AwsAdminTaskTickInput
+): Promise<AwsAdminTaskTickResult>;

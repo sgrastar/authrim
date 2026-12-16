@@ -243,12 +243,13 @@ export function parseMaintenanceConfiguration(
     ![undefined, '', 'enabled'].includes(environment.AUTHRIM_AWS_ADMIN_AUDIT_STORE) ||
     // The audit store's records live in the Admin database of a fresh environment.
     (value.adminAuditStore && (!fresh || !value.adminDatabase)) ||
-    // The settings, administration, directory and clients grants serve writes that commit only
-    // with their audit record and pass the release rollout fence: both families must be there.
+    // The settings, administration, directory, clients and users grants serve writes that commit
+    // only with their audit record and pass the release rollout fence: both families must be there.
     ((value.adminDatabaseProfile === 'settings' ||
       value.adminDatabaseProfile === 'administration' ||
       value.adminDatabaseProfile === 'directory' ||
-      value.adminDatabaseProfile === 'clients') &&
+      value.adminDatabaseProfile === 'clients' ||
+      value.adminDatabaseProfile === 'users') &&
       (!value.adminAuditStore || !value.controlDatabase)) ||
     // The signing-key store serves the fresh environment's own tenant only, with a key of this
     // account and Region.
@@ -494,6 +495,12 @@ function databases(
       Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') ||
     (Object.hasOwn(secret, 'lookupDatabaseOwnerUrl') &&
       !Object.hasOwn(secret, 'adminCoreWriterDatabaseUrl')) ||
+    // The PII writer and the tombstone keyring of user deletions are generated together, beside
+    // the Lookup writer, in a fresh environment only, or not at all.
+    Object.hasOwn(secret, 'adminPiiWriterDatabaseUrl') !==
+      Object.hasOwn(secret, 'tombstoneHmacKeyring') ||
+    (Object.hasOwn(secret, 'adminPiiWriterDatabaseUrl') &&
+      (!Object.hasOwn(secret, 'adminLookupWriterDatabaseUrl') || !config.freshEnvironment)) ||
     // The ingress secret exists exactly in a fresh environment's runtime secret.
     Boolean(config.freshEnvironment) !== Object.hasOwn(secret, 'adminIngressVerifySecret')
   )
@@ -641,6 +648,42 @@ function adminLookupWriterRole(
   }
   if (!config.adminDatabase || !config.adminAuditStore) invalid();
   const name = `${config.databasePrefix}_lookup`;
+  const url = new URL(connectionString);
+  if (
+    url.hostname !== config.host ||
+    Number(url.port) !== config.port ||
+    url.pathname !== `/${name}` ||
+    decodeURIComponent(url.username) !== `${name}_admin_writer` ||
+    !/^[A-Za-z0-9_-]{43}$/u.test(decodeURIComponent(url.password))
+  )
+    invalid();
+  return {
+    user: `${name}_admin_writer`,
+    password: decodeURIComponent(url.password),
+    connectionString,
+  };
+}
+/** The refusal of the `users` profile for a runtime secret written before it existed. */
+export const AWS_DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT =
+  'aws_db_bootstrap_users_requires_new_environment';
+/**
+ * The Admin API's PII writer role stored as adminPiiWriterDatabaseUrl: the tenant's PII database,
+ * `<database>_admin_writer` user. Required by the `users` profile: a runtime secret written before
+ * it existed has none (nor the tombstone keyring beside it), and is refused with
+ * AWS_DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT before anything is granted.
+ */
+function adminPiiWriterRole(
+  config: MaintenanceConfiguration,
+  secret: AwsSamlDeploymentSecrets
+): MaintenanceReaderRole | undefined {
+  const connectionString = secret.adminPiiWriterDatabaseUrl;
+  if (connectionString === undefined) {
+    if (config.adminDatabaseProfile === 'users')
+      throw new Error(AWS_DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT);
+    return undefined;
+  }
+  if (!config.adminDatabase || !config.adminAuditStore || !config.freshEnvironment) invalid();
+  const name = `${config.databasePrefix}_pii`;
   const url = new URL(connectionString);
   if (
     url.hostname !== config.host ||
@@ -817,6 +860,7 @@ export async function handler(event: unknown) {
             ? [
                 `${config.databasePrefix}_core_admin_writer`,
                 `${config.databasePrefix}_lookup_admin_writer`,
+                `${config.databasePrefix}_pii_admin_writer`,
               ]
             : []),
           ...(config.controlDatabase ? [`${config.databasePrefix}_control_runtime`] : []),
@@ -925,6 +969,24 @@ export async function handler(event: unknown) {
                     username: `${config.databasePrefix}_lookup_admin_writer`,
                     password: password(),
                   }),
+                  // The Admin API's PII writer (granted writes only while the Admin database is at
+                  // the `users` profile) and the keyring of deleted accounts' email fingerprints
+                  // (TOMBSTONE_HMAC_KEYRING): one generation of 256 random bits.
+                  ...(config.freshEnvironment
+                    ? {
+                        adminPiiWriterDatabaseUrl: maintenanceDatabaseUrl({
+                          host: config.host,
+                          port: config.port,
+                          database: `${config.databasePrefix}_pii`,
+                          username: `${config.databasePrefix}_pii_admin_writer`,
+                          password: password(),
+                        }),
+                        tombstoneHmacKeyring: JSON.stringify({
+                          current: 1,
+                          keys: { '1': password() },
+                        }),
+                      }
+                    : {}),
                 }
               : {}),
             ...('awsAdminIngressVerifySecret' in seed
@@ -951,6 +1013,7 @@ export async function handler(event: unknown) {
       const adminReaders = adminReaderRoles(config, runtime);
       const adminCoreWriter = adminCoreWriterRole(config, runtime);
       const adminLookupWriter = adminLookupWriterRole(config, runtime);
+      const adminPiiWriter = adminPiiWriterRole(config, runtime);
       const controlRuntime = controlRuntimeRole(config, runtime);
       if (
         action.action === 'inspect-audit-session-ids' ||
@@ -1064,6 +1127,7 @@ export async function handler(event: unknown) {
           ...(adminReaders ? { adminReaders } : {}),
           ...(adminCoreWriter ? { adminCoreWriter } : {}),
           ...(adminLookupWriter ? { adminLookupWriter } : {}),
+          ...(adminPiiWriter ? { adminPiiWriter } : {}),
           ...(controlRuntime ? { controlRuntime } : {}),
         });
         // The profile actually granted (`read_only` instead of the configured `setup` once setup
@@ -1248,6 +1312,9 @@ export async function handler(event: unknown) {
     ) {
       throw new Error(`aws_database_maintenance_failed:${stage}:${error.message}`);
     }
+    // A fixed code with no secret in it: setup names the remedy (a new environment).
+    if (error instanceof Error && error.message === AWS_DB_BOOTSTRAP_USERS_REQUIRES_NEW_ENVIRONMENT)
+      throw new Error(`aws_database_maintenance_failed:${stage}:${error.message}`);
     const signingKeyFailure = SIGNING_KEY_ACTION_SET.has(stage)
       ? signingKeyFailureName(error)
       : undefined;

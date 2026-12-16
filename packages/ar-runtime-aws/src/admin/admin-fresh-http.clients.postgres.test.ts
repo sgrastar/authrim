@@ -443,7 +443,7 @@ const newClient = (name: string) => ({
         assertAwsFreshLookupWriterGrantsReady(adapters[LOOKUP])
       ).resolves.toBeUndefined();
       await expect(
-        assertAwsFreshCoreWriterGrantsReady(adapters[WRITER], true)
+        assertAwsFreshCoreWriterGrantsReady(adapters[WRITER], 'clients')
       ).resolves.toBeUndefined();
       const asWriter = new Client({ connectionString: urlOf(lookupName, lookupWriterRole) });
       await asWriter.connect();

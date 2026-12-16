@@ -10,19 +10,23 @@ import {
   type AccountDirectoryPublication,
   type AccountDirectoryRemovalPublication,
   type DatabaseAdapter,
+  type DatabaseSource,
   type Env,
   type PreparedStatement,
   USER_EVENTS,
 } from '@authrim/ar-lib-core';
 import { LOOKUP_VIRTUAL_BUCKET_COUNT } from '@authrim/ar-lib-core/services/lookup-directory/contract';
-import type { D1Database, D1DatabaseSession } from '@cloudflare/workers-types';
 import { getRunnerExternalGate, reconcileRunnerExternalGate } from './external-plugin-gate-sync';
 import { sweepExternalPluginGates } from './external-plugin-gate-sweep';
 import { AccountDirectoryCoordinator } from './account-directory-coordinator';
 import { activatePublishedAccountAuthenticationState } from './account-authentication-activation';
 import { AccountDirectoryRemovalCoordinator } from './account-directory-removal';
 import { AccountCreationOperationRepository } from './account-creation-operation';
-import { createLookupBucketWriteResolver } from './lookup-bucket-write-route';
+import {
+  accountStoreByBindingRef,
+  accountStoreResolverFromEnv,
+  noRetryDatabaseAdapter,
+} from './account-store-resolver';
 import { createLookupHmacReindexProcessor } from './lookup-hmac-reindex';
 
 export const DIRECTORY_SCHEDULED_CRON = '*/2 * * * *';
@@ -56,6 +60,12 @@ export interface DirectoryJobProcessorInput {
   ownerId: string;
   fencingToken: number;
   nowMs: () => number;
+  /**
+   * routing_outbox only: how many lifecycle events are claimed and completed between two checks
+   * of `deadlineMs` (8 when absent). A caller whose statements can each take seconds passes 1, so
+   * the time after the deadline is one event's, not eight events'.
+   */
+  lifecycleBatchSize?: number;
 }
 
 export interface DirectoryJobProcessorResult {
@@ -350,6 +360,8 @@ type AccountLifecycleTargetCache = Map<string, Promise<readonly AccountLifecycle
 
 const ROUTING_OUTBOX_LEASE_SECONDS = 120;
 const ROUTING_OUTBOX_RETRY_BUDGET_SECONDS = 2 * 60 * 60;
+/** The id prefix of an account deletion's removal rows (account-deletion-removal-set.ts). */
+const ACCOUNT_DELETION_REMOVAL_OUTBOX_PREFIX = 'account-routing-removal:account-delete:';
 const ACCOUNT_EVENT_LEASE_SECONDS = 120;
 const ACCOUNT_EVENT_RETRY_BUDGET_SECONDS = 2 * 60 * 60;
 const SAFE_RUNTIME_ID = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,255}$/u;
@@ -411,7 +423,7 @@ function extractLifecyclePluginTargetsJson(metadataJson: string | null | undefin
 }
 
 async function claimAccountLifecycleEvent(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   ownerId: string,
   now: number
 ): Promise<AccountLifecycleEventClaimRow | null> {
@@ -427,20 +439,18 @@ async function claimAccountLifecycleEvent(
     [now, now]
   );
   if (!candidate || !SAFE_RUNTIME_ID.test(candidate.event_id)) return null;
-  const claimed = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const claimed = await session.execute(
+    `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_lifecycle' AND (
           (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
           OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-        )`
-    )
-    .bind(ownerId, now + ACCOUNT_EVENT_LEASE_SECONDS, now, candidate.event_id, now, now)
-    .run();
-  if ((claimed.meta.changes ?? 0) !== 1) return null;
+        )`,
+    [ownerId, now + ACCOUNT_EVENT_LEASE_SECONDS, now, candidate.event_id, now, now]
+  );
+  if (claimed.rowsAffected !== 1) return null;
   const row = await firstSession<
     Omit<AccountLifecycleEventClaimRow, 'plugin_targets_json'> & { metadata_json: string | null }
   >(
@@ -460,7 +470,7 @@ async function claimAccountLifecycleEvent(
 }
 
 async function claimAccountLifecycleEventByOperation(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   tenantId: string,
   operationId: string,
   ownerId: string,
@@ -480,9 +490,8 @@ async function claimAccountLifecycleEventByOperation(
     [tenantId, operationId, now, now]
   );
   if (!candidate || !SAFE_RUNTIME_ID.test(candidate.event_id)) return null;
-  const claimed = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const claimed = await session.execute(
+    `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
@@ -490,9 +499,8 @@ async function claimAccountLifecycleEventByOperation(
           AND operation_id = ? AND (
             (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
             OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-          )`
-    )
-    .bind(
+          )`,
+    [
       ownerId,
       now + ACCOUNT_EVENT_LEASE_SECONDS,
       now,
@@ -500,10 +508,10 @@ async function claimAccountLifecycleEventByOperation(
       tenantId,
       operationId,
       now,
-      now
-    )
-    .run();
-  if ((claimed.meta.changes ?? 0) !== 1) return null;
+      now,
+    ]
+  );
+  if (claimed.rowsAffected !== 1) return null;
   const row = await firstSession<
     Omit<AccountLifecycleEventClaimRow, 'plugin_targets_json'> & { metadata_json: string | null }
   >(
@@ -558,17 +566,28 @@ function pluginTargets(value: string): AccountLifecyclePluginTarget[] {
 
 async function snapshotAccountEventTargets(
   env: Env,
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   claim: AccountLifecycleEventClaimRow,
   ownerId: string,
   now: number,
   targetCache: AccountLifecycleTargetCache
 ) {
   if (claim.plugin_targets_json !== null) return pluginTargets(claim.plugin_targets_json);
-  if (!env.PLUGIN_RUNNER) throw new Error('account_lifecycle_plugin_runner_unavailable');
+  const eventTargets = env.ACCOUNT_EVENT_TARGETS;
+  if (!eventTargets && !env.PLUGIN_RUNNER) {
+    throw new Error('account_lifecycle_plugin_runner_unavailable');
+  }
   let targetPromise = targetCache.get(claim.tenant_id);
+  if (!targetPromise && eventTargets) {
+    // A runtime without a plugin runner names the targets itself; they are stored and validated
+    // as the runner's are.
+    targetPromise = eventTargets
+      .resolve(claim.tenant_id)
+      .then((resolved) => pluginTargets(JSON.stringify(resolved)));
+    targetCache.set(claim.tenant_id, targetPromise);
+  }
   if (!targetPromise) {
-    const runner = env.PLUGIN_RUNNER;
+    const runner = env.PLUGIN_RUNNER!;
     // Only external (dynamic worker) plugins hook account events. A tenant that does not allow
     // external plugin code (`plugin.enabled`, off by default) gets no target at all: that is a
     // decision, so the empty list is the snapshot of this event and turning the setting on later
@@ -601,16 +620,14 @@ async function snapshotAccountEventTargets(
   const resolvedTargets = await targetPromise;
   const encoded = JSON.stringify(resolvedTargets);
   const metadataJson = JSON.stringify({ plugin_targets: resolvedTargets });
-  const updated = await session
-    .prepare(
-      `UPDATE core_event_outbox SET metadata_json = ?, updated_at = ?
+  const updated = await session.execute(
+    `UPDATE core_event_outbox SET metadata_json = ?, updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_lifecycle'
           AND status = 'leased' AND lease_owner = ?
-          AND attempt_count = ? AND metadata_json IS NULL`
-    )
-    .bind(metadataJson, now, claim.event_id, ownerId, claim.attempt_count)
-    .run();
-  if ((updated.meta.changes ?? 0) !== 1) {
+          AND attempt_count = ? AND metadata_json IS NULL`,
+    [metadataJson, now, claim.event_id, ownerId, claim.attempt_count]
+  );
+  if (updated.rowsAffected !== 1) {
     throw new Error('account_lifecycle_event_stale_lease');
   }
   return pluginTargets(encoded);
@@ -618,8 +635,8 @@ async function snapshotAccountEventTargets(
 
 async function completeAccountLifecycleEvent(
   env: Env,
-  tenantCore: D1Database,
-  session: D1DatabaseSession,
+  tenantCore: DatabaseAdapter,
+  session: DatabaseAdapter,
   claim: AccountLifecycleEventClaimRow,
   ownerId: string,
   now: number,
@@ -656,29 +673,26 @@ async function completeAccountLifecycleEvent(
       payload_class: 'reference_v1',
     });
     await tenantCore.batch(
-      prepared.map((target) =>
-        tenantCore
-          .prepare(
-            `INSERT INTO core_event_outbox (
+      prepared.map((target) => ({
+        sql: `INSERT INTO core_event_outbox (
                id, tenant_id, outbox_kind, topic, plugin_installation_id, event_type,
                event_version, subject_type, subject_id, dedupe_key,
                payload_json, metadata_json, status, attempt_count, created_at, updated_at
              ) VALUES (?, ?, 'plugin_hook', 'hook.account.lifecycle', ?, 'account.created',
                        1, 'account', ?, ?, ?, ?, 'queued', 0, ?, ?)
-             ON CONFLICT (id) DO NOTHING`
-          )
-          .bind(
-            target.outboxId,
-            payload.tenantId,
-            target.installationId,
-            payload.accountId,
-            `${target.installationId}\0hook.account.lifecycle\0${claim.event_id}`,
-            target.payload,
-            hookMetadataJson,
-            now,
-            now
-          )
-      )
+             ON CONFLICT (id) DO NOTHING`,
+        params: [
+          target.outboxId,
+          payload.tenantId,
+          target.installationId,
+          payload.accountId,
+          `${target.installationId}\0hook.account.lifecycle\0${claim.event_id}`,
+          target.payload,
+          hookMetadataJson,
+          now,
+          now,
+        ],
+      }))
     );
     for (const target of prepared) {
       const reflected = await firstSession<{
@@ -718,24 +732,22 @@ async function completeAccountLifecycleEvent(
       }
     }
   }
-  const completed = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const completed = await session.execute(
+    `UPDATE core_event_outbox
           SET status = 'succeeded', completed_at = COALESCE(completed_at, ?),
               lease_owner = NULL, lease_expires_at = NULL, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_lifecycle'
-          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
-    )
-    .bind(now, now, claim.event_id, ownerId, claim.attempt_count)
-    .run();
-  if ((completed.meta.changes ?? 0) !== 1) {
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`,
+    [now, now, claim.event_id, ownerId, claim.attempt_count]
+  );
+  if (completed.rowsAffected !== 1) {
     throw new Error('account_lifecycle_event_stale_lease');
   }
 }
 
 async function releaseAccountLifecycleEventFailure(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   claim: AccountLifecycleEventClaimRow,
   ownerId: string,
   now: number
@@ -746,17 +758,15 @@ async function releaseAccountLifecycleEventFailure(
   );
   const createdAt = strictNonNegativeInteger(claim.created_at, 'account_lifecycle_event_invalid');
   const deadLetter = now - createdAt >= ACCOUNT_EVENT_RETRY_BUDGET_SECONDS;
-  const result = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const result = await session.execute(
+    `UPDATE core_event_outbox
           SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
               next_attempt_at = ?, last_error_code = ?,
               dead_lettered_at = CASE WHEN ? = 'dead_letter' THEN COALESCE(dead_lettered_at, ?) ELSE dead_lettered_at END,
               updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_lifecycle'
-          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
-    )
-    .bind(
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`,
+    [
       deadLetter ? 'dead_letter' : 'retry',
       deadLetter ? null : now + retryDelaySeconds(claim.event_id, attemptCount),
       deadLetter ? 'account_lifecycle_retry_budget_exhausted' : 'account_lifecycle_retryable',
@@ -765,20 +775,20 @@ async function releaseAccountLifecycleEventFailure(
       now,
       claim.event_id,
       ownerId,
-      attemptCount
-    )
-    .run();
-  if ((result.meta.changes ?? 0) !== 1) throw new Error('account_lifecycle_event_stale_lease');
+      attemptCount,
+    ]
+  );
+  if (result.rowsAffected !== 1) throw new Error('account_lifecycle_event_stale_lease');
 }
 
 export async function processAccountLifecycleEventForOperation(
   env: Env,
-  tenantCore: D1Database,
+  tenantCore: DatabaseSource,
   input: { tenantId: string; operationId: string; now?: number }
 ): Promise<boolean> {
   const now = input.now ?? Math.floor(Date.now() / 1000);
   const ownerId = `account-event-${crypto.randomUUID()}`;
-  const session = tenantCore.withSession('first-primary');
+  const session = noRetryDatabaseAdapter(tenantCore, 'account-lifecycle-event-core');
   const claim = await claimAccountLifecycleEventByOperation(
     session,
     input.tenantId,
@@ -793,7 +803,7 @@ export async function processAccountLifecycleEventForOperation(
     });
     await completeAccountLifecycleEvent(
       env,
-      tenantCore,
+      noRetryDatabaseAdapter(tenantCore, 'account-lifecycle-event-core', { session: false }),
       session,
       claim,
       ownerId,
@@ -806,20 +816,6 @@ export async function processAccountLifecycleEventForOperation(
     await releaseAccountLifecycleEventFailure(session, claim, ownerId, now);
     return false;
   }
-}
-
-function d1Binding(env: Env, bindingRef: string, errorCode: string): D1Database {
-  const binding = (env as unknown as Record<string, unknown>)[bindingRef];
-  if (!binding || typeof binding !== 'object') throw new Error(errorCode);
-  const candidate = binding as Partial<D1Database>;
-  if (
-    typeof candidate.prepare !== 'function' ||
-    typeof candidate.batch !== 'function' ||
-    typeof candidate.withSession !== 'function'
-  ) {
-    throw new Error(errorCode);
-  }
-  return binding as D1Database;
 }
 
 function routingCursor(value: Record<string, unknown>): string | null {
@@ -835,18 +831,15 @@ function routingCursor(value: Record<string, unknown>): string | null {
 }
 
 async function firstSession<T>(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   sql: string,
   params: unknown[]
 ): Promise<T | null> {
-  return session
-    .prepare(sql)
-    .bind(...params)
-    .first<T>();
+  return session.queryOne<T>(sql, params);
 }
 
 async function claimRoutingOutboxRow(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   ownerId: string,
   nowSeconds: number
 ): Promise<RoutingOutboxClaimRow | null> {
@@ -865,27 +858,25 @@ async function claimRoutingOutboxRow(
     [nowSeconds, nowSeconds]
   );
   if (!candidate) return null;
-  const claimed = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const claimed = await session.execute(
+    `UPDATE core_event_outbox
           SET status = 'leased', attempt_count = attempt_count + 1,
               lease_owner = ?, lease_expires_at = ?, next_attempt_at = NULL,
               last_error_code = NULL, updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_routing' AND (
           (status IN ('pending', 'retry') AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
           OR (status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?)
-        )`
-    )
-    .bind(
+        )`,
+    [
       ownerId,
       nowSeconds + ROUTING_OUTBOX_LEASE_SECONDS,
       nowSeconds,
       candidate.outbox_id,
       nowSeconds,
-      nowSeconds
-    )
-    .run();
-  if ((claimed.meta.changes ?? 0) !== 1) return null;
+      nowSeconds,
+    ]
+  );
+  if (claimed.rowsAffected !== 1) return null;
   return firstSession<RoutingOutboxClaimRow>(
     session,
     `SELECT id AS outbox_id, tenant_id, subject_id AS account_id,
@@ -898,7 +889,7 @@ async function claimRoutingOutboxRow(
 }
 
 async function hasRunnableRoutingOutboxRow(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   nowSeconds: number
 ): Promise<boolean> {
   const candidate = await firstSession<{ outbox_id: string }>(
@@ -940,15 +931,35 @@ function routingFailureCode(error: unknown): { code: string; permanent: boolean 
   return { code: 'directory_routing_retryable', permanent: false };
 }
 
+/**
+ * An account deletion's removal row: retried without an age limit (spec S6 PR 2b 5.3). Its
+ * `created_at` is the deletion's acceptance, so a removal armed or failing for more than the retry
+ * budget after it would otherwise be blocked without a removal attempt and leave the account's
+ * Lookup rows live. A removal only disables routes, so retrying it is always safe; a permanent
+ * failure still blocks it. Creation and identifier rows keep the budget.
+ */
+function exemptFromRoutingRetryBudget(claim: RoutingOutboxClaimRow): boolean {
+  return (
+    claim.event_kind === 'account_deleted' &&
+    claim.outbox_id.startsWith(ACCOUNT_DELETION_REMOVAL_OUTBOX_PREFIX)
+  );
+}
+
+function routingRetryBudgetExhausted(claim: RoutingOutboxClaimRow, nowSeconds: number): boolean {
+  const createdAt = strictNonNegativeInteger(claim.created_at, 'directory_routing_claim_invalid');
+  return (
+    !exemptFromRoutingRetryBudget(claim) &&
+    nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS
+  );
+}
+
 function routingFailureOutcome(
   claim: RoutingOutboxClaimRow,
   nowSeconds: number,
   error: unknown
 ): { code: string; blocked: boolean } {
-  const createdAt = strictNonNegativeInteger(claim.created_at, 'directory_routing_claim_invalid');
   const failure = routingFailureCode(error);
-  const blocked =
-    failure.permanent || nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS;
+  const blocked = failure.permanent || routingRetryBudgetExhausted(claim, nowSeconds);
   return {
     blocked,
     code: blocked && !failure.permanent ? 'directory_routing_retry_budget_exhausted' : failure.code,
@@ -956,7 +967,7 @@ function routingFailureOutcome(
 }
 
 async function releaseRoutingOutboxFailure(
-  session: D1DatabaseSession,
+  session: DatabaseAdapter,
   claim: RoutingOutboxClaimRow,
   ownerId: string,
   nowSeconds: number,
@@ -967,25 +978,23 @@ async function releaseRoutingOutboxFailure(
     'directory_routing_claim_invalid'
   );
   const { blocked, code } = routingFailureOutcome(claim, nowSeconds, error);
-  const result = await session
-    .prepare(
-      `UPDATE core_event_outbox
+  const result = await session.execute(
+    `UPDATE core_event_outbox
           SET status = ?, lease_owner = NULL, lease_expires_at = NULL,
               next_attempt_at = ?, last_error_code = ?, updated_at = ?
         WHERE id = ? AND outbox_kind = 'account_routing'
-          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`
-    )
-    .bind(
+          AND status = 'leased' AND lease_owner = ? AND attempt_count = ?`,
+    [
       blocked ? 'blocked' : 'retry',
       blocked ? null : nowSeconds + retryDelaySeconds(claim.outbox_id, attemptCount),
       code,
       nowSeconds,
       claim.outbox_id,
       ownerId,
-      attemptCount
-    )
-    .run();
-  if ((result.meta.changes ?? 0) !== 1) throw new Error('directory_routing_outbox_stale_lease');
+      attemptCount,
+    ]
+  );
+  if (result.rowsAffected !== 1) throw new Error('directory_routing_outbox_stale_lease');
   return { blocked, errorCode: code };
 }
 
@@ -1039,19 +1048,16 @@ export function createRoutingOutboxProcessor(
     ) {
       throw new Error('directory_routing_source_page_invalid');
     }
-    const tenantCore = d1Binding(
-      env,
+    const stores = accountStoreResolverFromEnv(env);
+    const tenantCore = accountStoreByBindingRef(
+      stores,
       shard.bindingRef,
       'directory_routing_source_binding_unavailable'
     );
-    const sourceSession = tenantCore.withSession('first-primary');
-    let lookupResolver: Awaited<ReturnType<typeof createLookupBucketWriteResolver>> | null = null;
+    const sourceSession = noRetryDatabaseAdapter(tenantCore, 'directory-routing-source');
     const coordinator = new AccountDirectoryCoordinator({
       tenantCore,
-      lookupForBucket: async (bucket) => {
-        lookupResolver ??= await createLookupBucketWriteResolver(env);
-        return lookupResolver(bucket);
-      },
+      lookupForBucket: (bucket) => stores.lookupForBucket(bucket),
       now: () => Math.floor(input.nowMs() / 1000),
       onAccountActivated: async (publication, now) => {
         await activatePublishedAccountAuthenticationState(env, tenantCore, publication, now);
@@ -1070,10 +1076,7 @@ export function createRoutingOutboxProcessor(
     });
     const removalCoordinator = new AccountDirectoryRemovalCoordinator({
       tenantCore,
-      lookupForBucket: async (bucket) => {
-        lookupResolver ??= await createLookupBucketWriteResolver(env);
-        return lookupResolver(bucket);
-      },
+      lookupForBucket: (bucket) => stores.lookupForBucket(bucket),
       now: () => Math.floor(input.nowMs() / 1000),
     });
     let processedRows = 0;
@@ -1090,7 +1093,7 @@ export function createRoutingOutboxProcessor(
     let lifecycleDispatcher: Awaited<ReturnType<typeof createEventDispatcherFromEnv>> | null = null;
     while (processedRows < lifecycleRowLimit && input.nowMs() < input.deadlineMs) {
       const events: AccountLifecycleEventClaimRow[] = [];
-      const batchSize = Math.min(8, lifecycleRowLimit - processedRows);
+      const batchSize = Math.min(input.lifecycleBatchSize ?? 8, lifecycleRowLimit - processedRows);
       for (let index = 0; index < batchSize; index += 1) {
         const event = await claimAccountLifecycleEvent(
           sourceSession,
@@ -1109,7 +1112,7 @@ export function createRoutingOutboxProcessor(
         await samlDrAll(
           events.map((event) =>
             releaseAccountLifecycleEventFailure(
-              tenantCore.withSession('first-primary'),
+              noRetryDatabaseAdapter(tenantCore, 'account-lifecycle-event-core'),
               event,
               input.ownerId,
               Math.floor(input.nowMs() / 1000)
@@ -1121,12 +1124,14 @@ export function createRoutingOutboxProcessor(
       }
       await samlDrAll(
         events.map(async (event) => {
-          const eventSession = tenantCore.withSession('first-primary');
+          const eventSession = noRetryDatabaseAdapter(tenantCore, 'account-lifecycle-event-core');
           const nowSeconds = Math.floor(input.nowMs() / 1000);
           try {
             await completeAccountLifecycleEvent(
               env,
-              tenantCore,
+              noRetryDatabaseAdapter(tenantCore, 'account-lifecycle-event-core', {
+                session: false,
+              }),
               eventSession,
               event,
               input.ownerId,
@@ -1154,11 +1159,7 @@ export function createRoutingOutboxProcessor(
         claim.attempt_count,
         'directory_routing_claim_invalid'
       );
-      const createdAt = strictNonNegativeInteger(
-        claim.created_at,
-        'directory_routing_claim_invalid'
-      );
-      if (nowSeconds - createdAt >= ROUTING_OUTBOX_RETRY_BUDGET_SECONDS) {
+      if (routingRetryBudgetExhausted(claim, nowSeconds)) {
         if (claim.event_kind === 'account_created') {
           let publication: AccountDirectoryPublication | null = null;
           try {

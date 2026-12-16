@@ -177,6 +177,26 @@ export function getAwsGuidedMarkup(): string {
             </label>
           </div>
         </div>
+      </section>
+      <section class="row">
+        <div class="rowlabel"><h2 id="aws-writes-label" ${i18n('awsWeb.writes.title')}</h2></div>
+        <div class="rowbody">
+          <div class="radiocards" role="radiogroup" aria-labelledby="aws-writes-label" aria-describedby="aws-writes-help">
+            <label class="radiocard">
+              <input type="radio" name="aws-writes" value="clients" checked>
+              <span class="dot" aria-hidden="true"></span>
+              <span class="nm"><span ${i18n('awsWeb.writes.option.clients')}</span></span>
+              <span class="st"></span>
+            </label>
+            <label class="radiocard">
+              <input type="radio" name="aws-writes" value="users">
+              <span class="dot" aria-hidden="true"></span>
+              <span class="nm"><span ${i18n('awsWeb.writes.option.users')}</span></span>
+              <span class="st"></span>
+            </label>
+          </div>
+          <p class="f-help" id="aws-writes-help" ${i18n('awsWeb.writes.help')}</p>
+        </div>
       </section>`,
       `${back('btn-aws-database-back')}
         ${next('btn-aws-database-next')}`
@@ -564,6 +584,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         name: awsGuided.name, profile: awsGuided.profile, region: awsGuided.region, host: awsGuided.host,
         database: document.querySelector('input[name="aws-database"]:checked')?.value === 'aurora-postgresql' ? 'aurora-postgresql' : 'postgresql',
         email,
+        writes: document.querySelector('input[name="aws-writes"]:checked')?.value === 'users' ? 'users' : 'clients',
       };
       awsGuided.confirmed = false;
       awsGoTo(7);
@@ -957,6 +978,7 @@ export const AWS_GUIDED_SCRIPT = String.raw`
       return valid ? {
         name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host,
         database: inputs.database, email: inputs.email,
+        ...(inputs.writes === 'users' ? { writes: 'users' } : {}),
       } : null;
     }
     /**
@@ -985,6 +1007,8 @@ export const AWS_GUIDED_SCRIPT = String.raw`
         Object.assign(awsGuided, { name: inputs.name, profile: inputs.profile, region: inputs.region, host: inputs.host, checkedHost: inputs.host });
         [['aws-name', inputs.name], ['aws-profile', inputs.profile], ['aws-region', inputs.region], ['aws-host', inputs.host], ['aws-email', inputs.email], ['aws-admin-email', inputs.email]]
           .forEach(([id, value]) => { const element = awsEl(id); if (element) element.value = value; });
+        const writesInput = document.querySelector('input[name="aws-writes"][value="' + (inputs.writes === 'users' ? 'users' : 'clients') + '"]');
+        if (writesInput) writesInput.checked = true;
         awsGuided.confirmed = false;
         stopAwsGuidedPolling();
         awsGoTo(7);

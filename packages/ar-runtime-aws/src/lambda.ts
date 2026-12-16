@@ -8,40 +8,96 @@ import {
   parseAwsSamlDeploymentLocation,
 } from './startup/deployment-config';
 import { createLazyAwsSamlLambdaHandler } from './startup/lazy-lambda-handler';
+import { loadAwsFreshEnvironment } from './startup/load-fresh-environment';
+import {
+  createAwsAdminTaskDatabase,
+  createAwsAdminTaskHandler,
+  createAwsAdminTaskStateDb,
+  createAwsLambdaEntry,
+} from './admin/admin-task';
 import {
   createReplicatedAwsSamlLambdaHandler,
   hasReplicationDiscoveryConfiguration,
 } from './startup/replicated-lambda-handler';
 
 const reader = createAwsSdkAssetReader(process.env.AWS_REGION);
-// AUTHRIM_AWS_DEPLOYMENT_KIND set: a fresh environment (console only). Any value other than
-// `fresh_environment`, an issuer origin or a replication configuration beside it is refused when
-// the first request loads the deployment; the restored-tenant parser refuses the variable too.
-const lambda =
-  process.env.AUTHRIM_AWS_DEPLOYMENT_KIND !== undefined
-    ? createLazyAwsSamlLambdaHandler({
-        async loadTenants() {
-          if (hasReplicationDiscoveryConfiguration(process.env))
-            throw new Error('aws_deployment_config_invalid');
-          const loaded = await loadAwsFreshEnvironmentDeployment({
-            location: parseAwsFreshEnvironmentLocation(process.env),
-            reader,
-          });
-          return { tenants: [], platformAdmin: loaded.platformAdmin, close: () => loaded.close() };
-        },
-      })
-    : hasReplicationDiscoveryConfiguration(process.env)
-      ? createReplicatedAwsSamlLambdaHandler({ environment: process.env, reader })
-      : createLazyAwsSamlLambdaHandler({
-          async loadTenants() {
-            const loaded = await loadAwsSamlDeployment({
-              location: parseAwsSamlDeploymentLocation(process.env),
-              reader,
-              startupReadiness: 'serving',
-            });
-            return { tenants: [loaded.runtime], close: () => loaded.close() };
-          },
-        });
 
-/** API Gateway HTTP API v2 entrypoint; no migrations, imports, or Cloudflare calls. */
-export const handler = lambda.handler;
+/** The API function's handler (API Gateway HTTP API v2 events only). */
+function apiHandler() {
+  // AUTHRIM_AWS_DEPLOYMENT_KIND set: a fresh environment (console only). Any value other than
+  // `fresh_environment`, an issuer origin or a replication configuration beside it is refused when
+  // the first request loads the deployment; the restored-tenant parser refuses the variable too.
+  const lambda =
+    process.env.AUTHRIM_AWS_DEPLOYMENT_KIND !== undefined
+      ? createLazyAwsSamlLambdaHandler({
+          async loadTenants() {
+            if (hasReplicationDiscoveryConfiguration(process.env))
+              throw new Error('aws_deployment_config_invalid');
+            const loaded = await loadAwsFreshEnvironmentDeployment({
+              location: parseAwsFreshEnvironmentLocation(process.env),
+              reader,
+            });
+            return {
+              tenants: [],
+              platformAdmin: loaded.platformAdmin,
+              close: () => loaded.close(),
+            };
+          },
+        })
+      : hasReplicationDiscoveryConfiguration(process.env)
+        ? createReplicatedAwsSamlLambdaHandler({ environment: process.env, reader })
+        : createLazyAwsSamlLambdaHandler({
+            async loadTenants() {
+              const loaded = await loadAwsSamlDeployment({
+                location: parseAwsSamlDeploymentLocation(process.env),
+                reader,
+                startupReadiness: 'serving',
+              });
+              return { tenants: [loaded.runtime], close: () => loaded.close() };
+            },
+          });
+  return lambda.handler;
+}
+
+/**
+ * The admin task function's handler: the fresh environment's deployment is loaded for each tick,
+ * every connection bounded per statement, and closed after it.
+ */
+function adminTaskHandler() {
+  return createAwsAdminTaskHandler({
+    deploymentKind: process.env.AUTHRIM_AWS_DEPLOYMENT_KIND,
+    async load() {
+      if (hasReplicationDiscoveryConfiguration(process.env))
+        throw new Error('aws_deployment_config_invalid');
+      const loaded = await loadAwsFreshEnvironmentDeployment({
+        location: parseAwsFreshEnvironmentLocation(process.env),
+        reader,
+        loadEnvironment: (input) =>
+          loadAwsFreshEnvironment(input, {
+            createDatabase: createAwsAdminTaskDatabase,
+            createStateDb: createAwsAdminTaskStateDb,
+          }),
+      });
+      if (!loaded.transientState) {
+        await loaded.close();
+        throw new Error('aws_admin_task_state_unavailable');
+      }
+      return {
+        tenantId: loaded.platformAdmin.tenantId,
+        admin: loaded.platformAdmin.admin,
+        state: loaded.transientState,
+        close: () => loaded.close(),
+      };
+    },
+  });
+}
+
+/**
+ * API Gateway HTTP API v2 entrypoint (no migrations, imports, or Cloudflare calls), or, where
+ * `AUTHRIM_AWS_TASK_FUNCTION=admin-task`, the admin task function's (the schedule's one event).
+ */
+export const handler = createAwsLambdaEntry({
+  taskFunction: process.env.AUTHRIM_AWS_TASK_FUNCTION,
+  api: apiHandler,
+  task: adminTaskHandler,
+});

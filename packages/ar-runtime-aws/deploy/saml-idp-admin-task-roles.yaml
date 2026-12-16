@@ -1,0 +1,97 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Admin task schedule of a new Authrim environment: the role EventBridge Scheduler uses to invoke
+  the workload's admin task function, and the workload CloudFormation service role's right to
+  manage that one schedule. Deployed by the bootstrap administrator with the bootstrap stage.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: One schedule role and one customer managed policy attached to the existing workload service role.
+    must:
+      - The schedule role may invoke only the workload's admin task function.
+      - The workload service role may manage only the admin task schedule and pass only this role, to Scheduler only.
+      - A managed policy, not inline - the bootstrap roles template is at its size limit.
+
+Parameters:
+  WorkloadStackName:
+    Type: String
+    # 49 + '-admin-schedule' is the 64-character role name limit.
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,48}$'
+    Description: Workload stack name; the task function, schedule and role names are derived from it.
+  WorkloadCfnServiceRoleName:
+    Type: String
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9-]{0,54}-workload-cfn$'
+    Description: Name of the bootstrap stack's workload CloudFormation service role.
+
+Resources:
+  AdminTaskScheduleRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: EventBridge Scheduler assumes it to start one admin task tick every 15 minutes.
+        must:
+          - Created by the bootstrap administrator; the workload service role cannot edit it, so it has no boundary.
+          - Invoke of the one task function name only.
+    Properties:
+      RoleName: !Sub '${WorkloadStackName}-admin-schedule'
+      Path: /authrim-dr/workload/
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnEquals:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule-group/default'
+      Policies:
+        - PolicyName: InvokeAdminTaskFunction
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: InvokeOnlyAdminTaskFunction
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${WorkloadStackName}-admin-task'
+
+  WorkloadSchedulePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Lets the workload service role create, update and delete the admin task schedule.
+        must:
+          - The one schedule name in the default group; no other scheduler right.
+          - PassRole of the schedule role only, to Scheduler only.
+    Properties:
+      ManagedPolicyName: !Sub '${AWS::StackName}'
+      Path: /authrim-dr/cfn/
+      Description: The admin task schedule of the named workload only.
+      Roles:
+        - !Ref WorkloadCfnServiceRoleName
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ManageOnlyAdminTaskSchedule
+            Effect: Allow
+            # prettier-ignore
+            Action:
+              [scheduler:CreateSchedule, scheduler:GetSchedule, scheduler:UpdateSchedule,
+               scheduler:DeleteSchedule]
+            Resource: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${WorkloadStackName}-admin-task'
+          - Sid: PassOnlyScheduleRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt AdminTaskScheduleRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: scheduler.amazonaws.com
+
+Outputs:
+  AdminTaskScheduleRoleArn:
+    Description: Role the admin task schedule invokes the task function with.
+    Value: !GetAtt AdminTaskScheduleRole.Arn

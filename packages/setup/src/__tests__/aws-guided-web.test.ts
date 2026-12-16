@@ -79,6 +79,8 @@ function fakeEngine(
   let enrolmentChecks = 0;
   let pendingChecks = setup.pendingChecks ?? 0;
   let writes: string | undefined;
+  /** The write set configure saved in the guided record (the engine's `requestedWrites`). */
+  let requestedWrites: string | undefined;
   const ok = (value: Record<string, unknown>): GuidedEngineResult => ({ ok: true, value });
   const blocked = (code: string): GuidedEngineResult => ({ ok: false, code });
   const clock = { now: 1_800_000_000_000 };
@@ -123,6 +125,7 @@ function fakeEngine(
           ? ok({
               status: 'status',
               ...(writes ? { writes } : {}),
+              ...(requestedWrites ? { requestedWrites } : {}),
               ...setup.status,
               steps: { ...steps, domain: dns },
             })
@@ -130,6 +133,7 @@ function fakeEngine(
       case 'configure': {
         const answers = JSON.parse(await readFile(args[1] as string, 'utf8'));
         await writeFile(join(root, 'saved-answers.json'), JSON.stringify(answers));
+        if (args.includes('--writes')) requestedWrites = args[args.indexOf('--writes') + 1];
         steps.configured = true;
         return ok({ status: 'configured' });
       }
@@ -310,7 +314,7 @@ function client(
   const json = async (path: string, value: unknown = {}) =>
     (await (await request(path, value)).json()) as Record<string, unknown>;
   /** The browser's order: the review pins what /start may build. */
-  const start = async (input: typeof NEW = NEW) => {
+  const start = async (input: typeof NEW & { writes?: string } = NEW) => {
     await request('/review', input);
     return request('/start', input);
   };
@@ -406,6 +410,22 @@ describe('AWS web API boundary', () => {
     expect(response.headers.get('Cache-Control')).toBe('no-store');
   });
 
+  it('takes the write set a new environment finishes with: clients or users only', async () => {
+    const runner = fakeRunner();
+    const { request } = client(runner);
+    for (const writes of ['directory', 'none', 'USERS', 1]) {
+      const response = await request('/start', { ...NEW, writes });
+      expect(response.status, String(writes)).toBe(400);
+      expect(await response.json()).toMatchObject({
+        code: 'aws_web_input_invalid',
+        field: 'writes',
+      });
+    }
+    expect(runner.startNew).not.toHaveBeenCalled();
+    expect((await request('/start', { ...NEW, writes: 'users' })).status).toBe(202);
+    expect(runner.startNew).toHaveBeenCalledWith({ ...NEW, writes: 'users' });
+  });
+
   it('answers with stable codes only, never a thrown message', async () => {
     const runner = fakeRunner();
     runner.status.mockRejectedValueOnce(new Error('password=PRIVATE_SENTINEL'));
@@ -437,6 +457,38 @@ describe('AWS web runner with a fake engine', () => {
     await rm(root, { recursive: true, force: true });
   });
   const logged = () => JSON.stringify(logs.map((spy) => spy.mock.calls));
+
+  it('finishes a new environment with the users write set it was reviewed and started with', async () => {
+    const fake = fakeEngine(root);
+    const { json, request, settle } = client(setupRunner(root, fake));
+    const USERS = { ...NEW, writes: 'users' };
+    await json('/derive', { profile: 'admin', region: 'ap-northeast-1', host: NEW.host });
+    const review = await json('/review', USERS);
+    expect(JSON.stringify(review)).toContain(
+      '{"label":"awsWeb.summary.writes","valueKey":"awsGuided.final.writes.users"}'
+    );
+    // Started with another write set than the review showed: a new review first.
+    const other = await request('/start', NEW);
+    expect(await other.json()).toMatchObject({ code: 'aws_web_review_required' });
+    expect((await request('/start', USERS)).status).toBe(202);
+    expect(await settle()).toMatchObject({ phase: 'awaiting-admin' });
+    expect(fake.calls.find((call) => call.sub === 'configure')?.args.slice(-2)).toEqual([
+      '--writes',
+      'users',
+    ]);
+    // The wizard restarts before the passkey: a new runner knows nothing of the choice but what
+    // the engine saved; its resume summary and its finalize both take it.
+    const restarted = client(setupRunner(root, fake));
+    await restarted.request('/issue-admin', { name: 'prod', email: NEW.email });
+    const done = await restarted.settle((snapshot) => snapshot.phase === 'complete');
+    expect(done).toMatchObject({ state: 'done', phase: 'complete', writes: 'users' });
+    expect(fake.calls.find((call) => call.sub === 'finalize')?.args).toEqual([
+      '--name',
+      'prod',
+      '--writes',
+      'users',
+    ]);
+  });
 
   it('builds a new environment in the terminal order and shows the link only once', async () => {
     const fake = fakeEngine(root);
@@ -627,6 +679,42 @@ describe('AWS web runner with a fake engine', () => {
     expect(JSON.stringify(status.summary)).toContain('awsWeb.summary.account');
     await request('/continue', { name: 'prod', confirmed: true });
     expect(await settle()).toMatchObject({ state: 'done', phase: 'awaiting-admin' });
+  });
+
+  it('the saved summary shows the write set saved at configure, the default without one', async () => {
+    const row = (writes: string) =>
+      `{"label":"awsWeb.summary.writes","valueKey":"awsGuided.final.writes.${writes}"}`;
+    const saved = fakeEngine(root, {
+      steps: { configured: true },
+      status: { requestedWrites: 'users' },
+    });
+    const status = await client(setupRunner(root, saved)).json('/status', { name: 'prod' });
+    expect(JSON.stringify(status.summary)).toContain(row('users'));
+    const older = fakeEngine(root, { steps: { configured: true } });
+    const before = await client(setupRunner(root, older)).json('/status', { name: 'prod' });
+    expect(JSON.stringify(before.summary)).toContain(row('clients'));
+  });
+
+  it('a started environment saved with another write set than the review is refused', async () => {
+    const fake = fakeEngine(root, {
+      steps: { configured: true },
+      status: { requestedWrites: 'clients' },
+    });
+    const { start, settle } = client(setupRunner(root, fake));
+    await start({ ...NEW, writes: 'users' });
+    expect(await settle()).toMatchObject({ state: 'blocked', code: 'aws_web_environment_differs' });
+  });
+
+  it('a finalize already started with another write set than the one saved at configure wins', async () => {
+    // configure saved clients; a terminal finalize --writes users stopped part way (plan-2).
+    const status = { requestedWrites: 'clients', writes: 'users' };
+    const fake = fakeEngine(root, { steps: { configured: true }, status });
+    const shown = await client(setupRunner(root, fake)).json('/status', { name: 'prod' });
+    expect(JSON.stringify(shown.summary)).toContain('"valueKey":"awsGuided.final.writes.users"');
+    const { start, settle } = client(setupRunner(root, fake));
+    await start(NEW);
+    expect(await settle()).toMatchObject({ state: 'blocked', code: 'aws_web_environment_differs' });
+    expect(fake.subs()).not.toContain('finalize');
   });
 
   it('a new environment refuses a name saved with other inputs', async () => {

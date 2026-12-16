@@ -1,8 +1,8 @@
 /**
  * Local API of the web wizard's AWS path (mounted at /api/aws). Every route, status reads
  * included, needs the setup session token, a same-origin loopback request and POST with an exact
- * JSON body. The browser sends names, a Region, a host, a database engine and an e-mail address:
- * never a secret. Every response is `Cache-Control: no-store`; the one-time setup URL appears only
+ * JSON body. The browser sends names, a Region, a host, a database engine, an e-mail address and
+ * the write set to finish with: never a secret. Every response is `Cache-Control: no-store`; the one-time setup URL appears only
  * in the single response of /issue-admin. A refusal is written to the server's own output as its
  * route and code only (never a value), so a later error does not erase the trace of an earlier one.
  */
@@ -10,12 +10,14 @@ import { timingSafeEqual } from 'node:crypto';
 import { Hono, type Context } from 'hono';
 import {
   AWS_GUIDED_DATABASES,
+  AWS_WEB_GUIDED_WRITES,
   GUIDED_EMAIL,
   GUIDED_ENVIRONMENT_NAME,
   GUIDED_HOST,
   GUIDED_PROFILE,
   GUIDED_REGION,
   type AwsGuidedDatabase,
+  type AwsGuidedWrites,
 } from '../core/aws-guided-steps.js';
 import {
   AwsGuidedWebError,
@@ -139,7 +141,16 @@ function database(input: Record<string, unknown>): AwsGuidedDatabase {
   return input.database as AwsGuidedDatabase;
 }
 
+/** The write set finalize enables (absent: the default); the wizard offers only these. */
+function writes(input: Record<string, unknown>): { writes?: AwsGuidedWrites } {
+  if (input.writes === undefined) return {};
+  if (!AWS_WEB_GUIDED_WRITES.includes(input.writes as AwsGuidedWrites))
+    fail('aws_web_input_invalid', 'writes');
+  return { writes: input.writes as AwsGuidedWrites };
+}
+
 const NEW_ENVIRONMENT_FIELDS = ['name', 'profile', 'region', 'host', 'database', 'email'];
+const NEW_ENVIRONMENT_OPTIONAL = ['writes'];
 const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => ({
   name: name(input),
   profile: profile(input),
@@ -147,6 +158,7 @@ const newEnvironment = (input: Record<string, unknown>): NewEnvironmentInput => 
   host: host(input),
   database: database(input),
   email: email(input),
+  ...writes(input),
 });
 
 /** The AWS setup routes never reach Cloudflare, so they need no Cloudflare session. */
@@ -246,11 +258,19 @@ export function createAwsGuidedApi(options: AwsGuidedApiOptions): Hono {
     return c.json(await runner.status(name(input)));
   });
   api.post('/review', async (c) => {
-    const input = await body(c, NEW_ENVIRONMENT_FIELDS);
+    const input = await body(
+      c,
+      [...NEW_ENVIRONMENT_FIELDS, ...NEW_ENVIRONMENT_OPTIONAL],
+      NEW_ENVIRONMENT_FIELDS
+    );
     return c.json(await runner.review(newEnvironment(input)));
   });
   api.post('/start', async (c) => {
-    const input = await body(c, NEW_ENVIRONMENT_FIELDS);
+    const input = await body(
+      c,
+      [...NEW_ENVIRONMENT_FIELDS, ...NEW_ENVIRONMENT_OPTIONAL],
+      NEW_ENVIRONMENT_FIELDS
+    );
     return c.json(runner.startNew(newEnvironment(input)), 202);
   });
   api.post('/continue', async (c) => {

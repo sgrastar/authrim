@@ -293,6 +293,129 @@ describe('loadAwsFreshEnvironmentDeployment with the Lookup writer role', () => 
   });
 });
 
+describe('loadAwsFreshEnvironmentDeployment with the PII writer role', () => {
+  const clients = { profile: 'm4_clients', mode: 'read_write', origin: ADMIN } as const;
+  const coreWriter = url('authrim_core_admin_writer', 'authrim_core');
+  const lookupOwner = url('authrim_lookup', 'authrim_lookup');
+  const lookupWriter = url('authrim_lookup_admin_writer', 'authrim_lookup');
+  const writer = url('authrim_pii_admin_writer', 'authrim_pii');
+  const keyring = JSON.stringify({ current: 1, keys: { '1': 'K'.repeat(43) } });
+  const writing = () => ({
+    ...withControl,
+    adminAuditLogStore: generateAwsAdminAuditLogStore(),
+    adminCoreWriterDatabaseUrl: coreWriter,
+    lookupDatabaseOwnerUrl: lookupOwner,
+    adminLookupWriterDatabaseUrl: lookupWriter,
+  });
+
+  it('accepts a secret that has them, and hands neither on to a profile that does not write PII', async () => {
+    const value = assets(
+      { ...writing(), adminPiiWriterDatabaseUrl: writer, tombstoneHmacKeyring: keyring },
+      clients
+    );
+    await value.load();
+    const input = value.loadEnvironment.mock.calls[0][0];
+    expect(input.adminApi).not.toHaveProperty('adminPiiWriterDatabaseUrl');
+    expect(input.adminApi).not.toHaveProperty('tombstoneHmacKeyring');
+    expect(input.adminApi.adminPiiDatabaseUrl).toBe(base.adminPiiDatabaseUrl);
+  });
+
+  // Each case changes one complete secret (undefined drops a field).
+  it.each([
+    ['a writer without the keyring', { tombstoneHmacKeyring: undefined }],
+    ['a keyring without the writer', { adminPiiWriterDatabaseUrl: undefined }],
+    [
+      'a writer without the Lookup writer',
+      { lookupDatabaseOwnerUrl: undefined, adminLookupWriterDatabaseUrl: undefined },
+    ],
+    ['the PII owner as writer', { adminPiiWriterDatabaseUrl: base.piiDatabaseUrl }],
+    ['the PII reader as writer', { adminPiiWriterDatabaseUrl: base.adminPiiDatabaseUrl }],
+    [
+      'the Core writer as PII writer',
+      { adminPiiWriterDatabaseUrl: url('authrim_core_admin_writer', 'authrim_pii') },
+    ],
+    [
+      'the Lookup writer as PII writer',
+      { adminPiiWriterDatabaseUrl: url('authrim_lookup_admin_writer', 'authrim_pii') },
+    ],
+    [
+      'the Admin runtime role as PII writer',
+      { adminPiiWriterDatabaseUrl: url('authrim_admin_runtime', 'authrim_pii') },
+    ],
+    [
+      'a writer on another database',
+      { adminPiiWriterDatabaseUrl: url('authrim_pii_admin_writer', 'authrim_core') },
+    ],
+    ['a malformed keyring', { tombstoneHmacKeyring: '{"current":1}' }],
+  ])('refuses %s', async (_name, change) => {
+    const secretValue = {
+      ...writing(),
+      adminPiiWriterDatabaseUrl: writer,
+      tombstoneHmacKeyring: keyring,
+      ...change,
+    };
+    const value = assets(JSON.parse(JSON.stringify(secretValue)), clients);
+    await expect(value.load()).rejects.toThrow('aws_deployment_load_failed');
+    expect(value.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  const users = { profile: 'm5_users', mode: 'read_write', origin: ADMIN } as const;
+
+  it('hands the writer and the keyring on to m5_users', async () => {
+    const value = assets(
+      { ...writing(), adminPiiWriterDatabaseUrl: writer, tombstoneHmacKeyring: keyring },
+      users
+    );
+    await value.load();
+    const input = value.loadEnvironment.mock.calls[0][0];
+    expect(input.adminApi.adminPiiWriterDatabaseUrl).toBe(writer);
+    expect(input.adminApi.tombstoneHmacKeyring).toBe(keyring);
+    expect(input.lookupReadKeys).toHaveLength(1);
+  });
+
+  it('refuses m5_users without the PII writer, by name', async () => {
+    const value = assets(writing(), users);
+    await expect(value.load()).rejects.toThrow('aws_admin_api_pii_writer_database_url_required');
+    expect(value.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  // The secret holds at most two keys (current and previous); two is the case to refuse.
+  it('refuses m5_users with two Lookup keys at start-up, by name', async () => {
+    const lookupReadKeys = Array.from({ length: 2 }, (_unused, index) => ({
+      generation: index + 1,
+      secret: `synthetic-lookup-key-${index}-with-at-least-32-bytes`,
+    }));
+    const value = assets(
+      {
+        ...writing(),
+        lookupReadKeys,
+        adminPiiWriterDatabaseUrl: writer,
+        tombstoneHmacKeyring: keyring,
+      },
+      users
+    );
+    await expect(value.load()).rejects.toThrow(
+      'aws_admin_api_users_lookup_key_rotation_unsupported'
+    );
+    expect(value.loadEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('keeps accepting two Lookup keys under a profile that writes no account', async () => {
+    const value = assets(
+      {
+        ...writing(),
+        lookupReadKeys: [
+          { generation: 1, secret: 'synthetic-lookup-key-0-with-at-least-32-bytes' },
+          { generation: 2, secret: 'synthetic-lookup-key-1-with-at-least-32-bytes' },
+        ],
+      },
+      clients
+    );
+    await value.load();
+    expect(value.loadEnvironment).toHaveBeenCalledOnce();
+  });
+});
+
 function loaderHarness(controlFails = false) {
   const opened: Array<
     DatabaseAdapter & {

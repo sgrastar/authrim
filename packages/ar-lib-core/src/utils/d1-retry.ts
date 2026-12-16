@@ -29,6 +29,12 @@ export interface RetryConfig {
   maxElapsedMs?: number; // Stop scheduling retries after this deadline (default: unlimited)
   shouldRetry?: (error: Error) => boolean; // Optional error classifier
   throwOnExhausted?: boolean; // Preserve the final cause for request-serving adapters
+  /**
+   * When the attempts are exhausted, throw the last error exactly as the operation threw it: not
+   * wrapped, and without the exhausted-retries error log (the caller logs). For callers that must
+   * behave exactly as a raw database call would (no retry: `maxRetries: 0`).
+   */
+  rethrowLastError?: boolean;
 }
 
 /**
@@ -43,6 +49,7 @@ const DEFAULT_RETRY_CONFIG = {
   maxElapsedMs: Number.POSITIVE_INFINITY,
   shouldRetry: () => true,
   throwOnExhausted: false,
+  rethrowLastError: false,
 };
 
 export class D1OperationError extends Error {
@@ -137,6 +144,7 @@ export async function retryD1Operation<T>(
 ): Promise<T | null> {
   const cfg = { ...DEFAULT_RETRY_CONFIG, ...config };
   let lastError: Error | null = null;
+  let lastThrown: unknown = undefined;
   const startedAt = Date.now();
   let attempts = 0;
 
@@ -146,6 +154,7 @@ export async function retryD1Operation<T>(
       // Execute the operation
       return await operation();
     } catch (error) {
+      lastThrown = error;
       lastError = error instanceof Error ? error : new Error(String(error));
 
       // This is an intentional application fence. Retrying inside D1 only hides the
@@ -177,6 +186,8 @@ export async function retryD1Operation<T>(
   }
 
   // All retries exhausted
+  if (cfg.rethrowLastError && lastError) throw lastThrown;
+
   log.error(
     `${operationName}: All ${attempts} attempts failed`,
     {

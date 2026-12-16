@@ -297,3 +297,118 @@ describe('checkEmailRegistration', () => {
     ).resolves.toBe('allowed');
   });
 });
+
+describe('checkEmailRegistration through an account store port (ACCOUNT_STORES)', () => {
+  const portEnv = (stores: Env['ACCOUNT_STORES']) =>
+    ({
+      SETTINGS: settingsKv({ 'account-lifecycle.deletion.block_reregistration': true }),
+      ACCOUNT_STORES: stores,
+    }) as unknown as Env;
+  const piiRoute = (store: DatabaseAdapter) => ({
+    dataRole: 'tenant_pii' as const,
+    residencyPartition: 'default',
+    shardId: 'pii-1',
+    bindingRef: 'TDB_PII_1',
+    routeGeneration: 1,
+    store,
+  });
+
+  it("reads the PII routes from the port, even while the tenant's Core route is unavailable", async () => {
+    const store = piiStore();
+    await tombstone(store, { id: 'user-old', email: 'person@example.com' });
+    const activeSources = vi.fn(async (_tenantId: string, dataRole: string) => {
+      if (dataRole !== 'tenant_pii') throw new Error('account_core_route_unavailable');
+      return [piiRoute(store)];
+    });
+    const stores = {
+      byBindingRef: () => null,
+      activeSources,
+      lookupForBucket: async () => {
+        throw new Error('lookup_unavailable');
+      },
+    } as unknown as Env['ACCOUNT_STORES'];
+    const deps = { loadKeys: keys([KEY_1]) };
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'person@example.com' },
+        deps
+      )
+    ).resolves.toBe('blocked');
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'other@example.com' },
+        deps
+      )
+    ).resolves.toBe('allowed');
+    expect(activeSources.mock.calls.every(([, role]) => role === 'tenant_pii')).toBe(true);
+    expect(activeSources).toHaveBeenCalledWith('tenant-a', 'tenant_pii');
+  });
+
+  it('takes the port before the registry, and an injected resolver before the port', async () => {
+    const store = piiStore();
+    const activeSources = vi.fn(async () => [piiRoute(store)]);
+    const stores = {
+      byBindingRef: () => null,
+      activeSources,
+      lookupForBucket: async () => store,
+    } as unknown as Env['ACCOUNT_STORES'];
+    // No registry in this environment: only the port can answer.
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'person@example.com' },
+        { loadKeys: keys([KEY_1]) }
+      )
+    ).resolves.toBe('allowed');
+    expect(activeSources).toHaveBeenCalledTimes(1);
+
+    const resolvePiiStores = vi.fn(async () => [piiStore()]);
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'person@example.com' },
+        { loadKeys: keys([KEY_1]), resolvePiiStores }
+      )
+    ).resolves.toBe('allowed');
+    expect(resolvePiiStores).toHaveBeenCalledTimes(1);
+    expect(activeSources).toHaveBeenCalledTimes(1);
+  });
+
+  it('is unavailable when the port gives no PII route at all', async () => {
+    const stores = {
+      byBindingRef: () => null,
+      activeSources: async () => [],
+      lookupForBucket: async () => {
+        throw new Error('lookup_unavailable');
+      },
+    } as unknown as Env['ACCOUNT_STORES'];
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'person@example.com' },
+        { loadKeys: keys([KEY_1]) }
+      )
+    ).resolves.toBe('unavailable');
+  });
+
+  it('is unavailable when the port cannot give the PII routes', async () => {
+    const stores = {
+      byBindingRef: () => null,
+      activeSources: async () => {
+        throw new Error('account_pii_route_unavailable');
+      },
+      lookupForBucket: async () => {
+        throw new Error('lookup_unavailable');
+      },
+    } as unknown as Env['ACCOUNT_STORES'];
+    await expect(
+      checkEmailRegistration(
+        portEnv(stores),
+        { tenantId: 'tenant-a', email: 'person@example.com' },
+        { loadKeys: keys([KEY_1]) }
+      )
+    ).resolves.toBe('unavailable');
+  });
+});

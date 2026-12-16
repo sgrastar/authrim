@@ -341,3 +341,137 @@ describe('AWS Admin API M4 (clients) surface', () => {
     expect(isAwsAdminApiRoute(method, path, 'm4_clients')).toBe(false);
   });
 });
+
+describe('AWS Admin API M5 (users) surface', () => {
+  const USERS: ReadonlyArray<[string, string]> = [
+    ['POST', '/api/admin/users'],
+    ['DELETE', '/api/admin/users/user-1'],
+    ['GET', '/api/admin/users/operations/account-create-1'],
+  ];
+
+  it.each(USERS)('reaches %s %s under m5_users only', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm5_users')).toBe(true);
+    for (const profile of ['m0', 'm1_settings', 'm2_admin', 'm3_directory', 'm4_clients'] as const)
+      expect(isAwsAdminApiRoute(method, path, profile)).toBe(false);
+  });
+
+  it.each([
+    ['DELETE', '/api/admin/users'],
+    ['DELETE', '/api/admin/users/user-1/'],
+    ['DELETE', '/api/admin/users/user-1/pii'],
+    ['DELETE', '/api/admin/users/user-1/sessions'],
+    ['POST', '/api/admin/users/user-1/anonymize'],
+    ['POST', '/api/admin/users/user-1/suspend'],
+    ['PUT', '/api/admin/users/user-1'],
+    ['PATCH', '/api/admin/users/user-1'],
+    ['POST', '/api/admin/users/'],
+    ['GET', '/api/admin/users/operations/'],
+    ['GET', '/api/admin/users/operations/a/b'],
+    ['DELETE', '/api/admin/users/operations/account-create-1'],
+  ])('refuses %s %s under m5_users', (method, path) => {
+    expect(isAwsAdminApiRoute(method, path, 'm5_users')).toBe(false);
+  });
+});
+
+describe('AWS Admin API M5 requests', () => {
+  const directoryEnv = { ACCOUNT_STORES: { byBindingRef: () => null } } as unknown as Env;
+
+  beforeEach(() => vi.mocked(worker.fetch).mockReset().mockResolvedValue(new Response('{}')));
+
+  function create(body: unknown): Request {
+    return new Request('https://admin.example.test/api/admin/users', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: typeof body === 'string' ? body : JSON.stringify(body),
+    });
+  }
+
+  async function refusal(body: unknown) {
+    const response = await fetchAwsAdminApi(create(body), env, execution, 'm5_users', {
+      accountDirectoryEnv: directoryEnv,
+    });
+    return { status: response.status, body: await response.json<Record<string, unknown>>() };
+  }
+
+  it.each([
+    ['a value', { email: 'a@example.com', department: 'sales' }],
+    ['an empty string (a delete of the field)', { email: 'a@example.com', department: '' }],
+    ['null', { email: 'a@example.com', department: null }],
+    ['a read-only key', { email: 'a@example.com', registration_state: 'active' }],
+    ['a prototype key', JSON.parse('{"email":"a@example.com","__proto__":{"x":1}}')],
+  ])('refuses a custom claim field key with %s before the handler', async (_label, body) => {
+    expect(await refusal(body)).toEqual({
+      status: 400,
+      body: {
+        error: 'invalid_request',
+        error_description: 'aws_admin_user_custom_fields_unsupported',
+      },
+    });
+    expect(worker.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['admin', 'admin'],
+    ['m2m', 'm2m'],
+    ['anonymous', 'anonymous'],
+    ['null', null],
+    ['an empty string', ''],
+    ['a number', 1],
+  ])('refuses user_type %s before the handler', async (_label, userType) => {
+    expect(await refusal({ email: 'a@example.com', user_type: userType })).toEqual({
+      status: 400,
+      body: { error: 'invalid_request', error_description: 'aws_admin_user_type_unsupported' },
+    });
+    expect(worker.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['without user_type', { email: 'a@example.com', name: 'A', phone_number: '+15550100' }],
+    ['with user_type end_user', { email: 'a@example.com', user_type: 'end_user' }],
+    ['that is not JSON (the handler refuses it)', '{not json'],
+    ['that is not an object (the handler refuses it)', ['a@example.com']],
+  ])('hands a create %s to the handler with the in-process directory', async (_label, body) => {
+    const sent = create(body);
+    await fetchAwsAdminApi(sent, env, execution, 'm5_users', { accountDirectoryEnv: directoryEnv });
+    expect(worker.fetch).toHaveBeenCalledTimes(1);
+    const [forwarded, requestEnv] = vi.mocked(worker.fetch).mock.calls[0] as [Request, Env];
+    expect(forwarded).toBe(sent);
+    expect(typeof requestEnv.ACCOUNT_DIRECTORY?.publishAccountDirectory).toBe('function');
+    expect(typeof requestEnv.ACCOUNT_DIRECTORY?.removeAccountDirectory).toBe('function');
+    // The shared Env is not changed: the binding is this request's own.
+    expect(env.ACCOUNT_DIRECTORY).toBeUndefined();
+  });
+
+  it('builds a directory per request and refuses to serve without its Env', async () => {
+    await fetchAwsAdminApi(
+      request('DELETE', '/api/admin/users/user-1'),
+      env,
+      execution,
+      'm5_users',
+      { accountDirectoryEnv: directoryEnv }
+    );
+    await fetchAwsAdminApi(
+      request('DELETE', '/api/admin/users/user-1'),
+      env,
+      execution,
+      'm5_users',
+      { accountDirectoryEnv: directoryEnv }
+    );
+    const [first, second] = vi
+      .mocked(worker.fetch)
+      .mock.calls.map((call) => call[1].ACCOUNT_DIRECTORY);
+    expect(first).not.toBe(second);
+    await expect(
+      fetchAwsAdminApi(request('DELETE', '/api/admin/users/user-1'), env, execution, 'm5_users')
+    ).rejects.toThrow('aws_admin_api_account_directory_unavailable');
+  });
+
+  it('passes other profiles through unchanged, with no directory', async () => {
+    const sent = create({ email: 'a@example.com', department: 'x' });
+    const response = await fetchAwsAdminApi(sent, env, execution, 'm4_clients');
+    expect(response.status).toBe(404);
+    const read = request('GET', '/api/admin/users');
+    await fetchAwsAdminApi(read, env, execution, 'm4_clients');
+    expect(worker.fetch).toHaveBeenCalledWith(read, env, execution);
+  });
+});

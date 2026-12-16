@@ -11,6 +11,7 @@ import {
   adminReaderGrantStatements,
   adminCoreWriterGrantStatements,
   adminLookupWriterGrantStatements,
+  adminPiiWriterGrantStatements,
   adminRuntimeGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
@@ -1070,6 +1071,157 @@ describe('optional admin database family', () => {
               ...input,
             })
           ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('the Admin API PII writer role', () => {
+      const coreWriter = {
+        user: 'test_core_admin_writer',
+        password: 'e'.repeat(43),
+        connectionString:
+          'postgresql://test_core_admin_writer:password@db.example/core?sslmode=verify-full',
+      };
+      const lookupDb = {
+        name: 'test_lookup',
+        user: 'test_lookup',
+        password: 'a'.repeat(43),
+        connectionString: 'postgresql://test_lookup:password@db.example/lookup?sslmode=verify-full',
+      };
+      const lookupMigration = {
+        files: ['001_lookup_directory.sql'],
+        digest: 'lookup-digest',
+        sql: 'CREATE TABLE lookup_tenant_aliases(id text)',
+      };
+      const lookupWriter = {
+        user: 'test_lookup_admin_writer',
+        password: 'f'.repeat(43),
+        connectionString:
+          'postgresql://test_lookup_admin_writer:password@db.example/lookup?sslmode=verify-full',
+      };
+      const writer = {
+        user: 'test_pii_admin_writer',
+        password: 'g'.repeat(43),
+        connectionString:
+          'postgresql://test_pii_admin_writer:password@db.example/pii?sslmode=verify-full',
+      };
+      const FIVE = [...FOUR, 'lookup'] as const;
+      const withLookup = {
+        databases: { ...withAdmin, lookup: lookupDb },
+        migrations: { ...migrationsWithAdmin, lookup: lookupMigration },
+      };
+      const runWriter = async (profile: string) => {
+        const master = masterOf();
+        const clients = FIVE.map((family) => targetFor(family));
+        await initializeMaintenanceDatabases({
+          master,
+          initializationId,
+          ...withLookup,
+          adminRuntime: { ...adminRuntime, profile } as typeof adminRuntime,
+          adminReaders,
+          adminCoreWriter: coreWriter,
+          adminLookupWriter: lookupWriter,
+          adminPiiWriter: writer,
+          clientFactory: (url: string) =>
+            clients[FIVE.findIndex((family) => url.includes(`/${family}?`))],
+          now: () => 1_700_000_000_000,
+        });
+        const queries = (index: number) =>
+          vi.mocked(clients[index].query).mock.calls.map(([sql]) => sql);
+        return { master: vi.mocked(master.query).mock.calls.map(([sql]) => sql), queries };
+      };
+      const lastGrants = (queries: string[]) =>
+        queries.slice(queries.lastIndexOf('BEGIN') + 1, queries.lastIndexOf('COMMIT'));
+      const PII = FIVE.indexOf('pii');
+
+      it('creates the role and grants it the user writes at the users profile, the others theirs', async () => {
+        const { master, queries } = await runWriter('users');
+        expect(master).toContain(
+          `CREATE ROLE "test_pii_admin_writer" LOGIN PASSWORD '${'g'.repeat(43)}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS`
+        );
+        expect(master).toContain('GRANT CONNECT ON DATABASE "test_pii" TO "test_pii_admin_writer"');
+        // The PII connection also carries the reader's grants; the writer's come last.
+        expect(lastGrants(queries(PII))).toEqual(
+          adminPiiWriterGrantStatements('test_pii_admin_writer', 'users')
+        );
+        expect(lastGrants(queries(PII))).toContain(
+          'GRANT INSERT ON TABLE "account_pii_records" TO "test_pii_admin_writer"'
+        );
+        expect(lastGrants(queries(FIVE.indexOf('core')))).toEqual(
+          adminCoreWriterGrantStatements('test_core_admin_writer', 'users')
+        );
+        expect(lastGrants(queries(FIVE.indexOf('lookup')))).toEqual(
+          adminLookupWriterGrantStatements('test_lookup_admin_writer', 'users')
+        );
+      });
+
+      it('holds no table right at any other profile', async () => {
+        for (const profile of ['read_only', 'settings', 'administration', 'directory', 'clients']) {
+          const grants = lastGrants((await runWriter(profile)).queries(PII));
+          expect(grants).toEqual(
+            adminPiiWriterGrantStatements('test_pii_admin_writer', profile as never)
+          );
+          expect(grants.some((sql) => /^GRANT (?!USAGE)/u.test(sql))).toBe(false);
+          expect(grants).toContain(
+            'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_pii_admin_writer"'
+          );
+        }
+      });
+
+      it.each([
+        ['a writer that is not <pii>_admin_writer', { user: 'test_pii_writer' }],
+        ['the PII reader as PII writer', { user: 'test_pii_reader' }],
+        ['the Core writer as PII writer', { user: 'test_core_admin_writer' }],
+        ['the Lookup writer as PII writer', { user: 'test_lookup_admin_writer' }],
+        ['the Admin runtime role as PII writer', { user: 'test_admin_runtime' }],
+        ['the PII owner as PII writer', { user: 'test_pii' }],
+        ['a short writer password', { password: 'g'.repeat(42) }],
+      ])('refuses %s before any query', async (_label, change) => {
+        const master = masterOf();
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            ...withLookup,
+            adminRuntime: { ...adminRuntime, profile: 'users' },
+            adminReaders,
+            adminCoreWriter: coreWriter,
+            adminLookupWriter: lookupWriter,
+            adminPiiWriter: { ...writer, ...change },
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
+        expect(master.query).not.toHaveBeenCalled();
+      });
+
+      it('refuses the users profile without any of the three writers, and the PII writer without the Lookup writer', async () => {
+        const master = masterOf();
+        for (const input of [
+          { adminCoreWriter: coreWriter, adminLookupWriter: lookupWriter },
+          { adminCoreWriter: coreWriter, adminPiiWriter: writer },
+          { adminLookupWriter: lookupWriter, adminPiiWriter: writer },
+        ])
+          await expect(
+            initializeMaintenanceDatabases({
+              master,
+              initializationId,
+              ...withLookup,
+              adminRuntime: { ...adminRuntime, profile: 'users' },
+              adminReaders,
+              ...input,
+            })
+          ).rejects.toThrow('aws_database_initialization_invalid');
+        await expect(
+          initializeMaintenanceDatabases({
+            master,
+            initializationId,
+            databases: withAdmin,
+            migrations: migrationsWithAdmin,
+            adminRuntime: { ...adminRuntime, profile: 'clients' },
+            adminReaders,
+            adminCoreWriter: coreWriter,
+            adminPiiWriter: writer,
+          })
+        ).rejects.toThrow('aws_database_initialization_invalid');
         expect(master.query).not.toHaveBeenCalled();
       });
     });

@@ -49,6 +49,12 @@ export interface AwsTenantAdminApiInput {
   adminCoreWriterDatabaseUrl?: string;
   /** A fresh environment only: the Lookup writer role, used by `m4_clients` alone. */
   adminLookupWriterDatabaseUrl?: string;
+  /**
+   * A fresh environment only, given together to a profile that writes the PII database: the PII
+   * writer role and the keyring of deleted accounts' email fingerprints (TOMBSTONE_HMAC_KEYRING).
+   */
+  adminPiiWriterDatabaseUrl?: string;
+  tombstoneHmacKeyring?: string;
   loggingCursorHmacSecret: string;
 }
 
