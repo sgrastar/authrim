@@ -16,12 +16,14 @@ import {
   accountDeletedWebhookAfterFinalizeStatement,
   accountDeletedWebhookId,
   accountDeletionAuditAction,
+  accountDeletionFinalizeAuditAction,
   accountDeletionFinalizeOperationId,
   accountDeletionId,
   accountDeletionPublication,
   captureAccountDeletionSnapshot,
   executeAccountDeletionSteps,
   forgetCachedAnonymizedUserId,
+  hasUnsettledAccountLifecycleIntents,
   holdsAccountDeletion,
   markAccountDirectoryRemovalReady,
   readAccountDeletionRetentionBase,
@@ -88,6 +90,12 @@ export interface AccountDeletionRequest {
   requestedVersionMs: number;
   /** A new request (an administrator's): on a recorded later request it is superseded. */
   newRequest?: boolean;
+  /**
+   * What the acceptance's lifecycle audit records besides the runner's own fields (a reason code,
+   * a pseudonym): the caller's details of its request, so that record is the request's one
+   * record. No secrets, no free text.
+   */
+  auditMetadata?: Record<string, unknown>;
 }
 
 /** The runtime pieces the runner needs (Workers env in production, fakes in tests). */
@@ -468,7 +476,7 @@ async function runWithPorts(
       Math.floor(now() / 1000)
     );
     if (refusal === null && input.request) {
-      const accepted = await accept(ports, rows, input.request, lifecycleDeps);
+      const accepted = await accept(ports, rows, input.request, lifecycleDeps, snapshot);
       if (accepted !== 'adopt') return { outcome: accepted, deletionId };
     } else if (refusal !== 'adopt') {
       return { outcome: refusal ?? 'not_deletable', deletionId };
@@ -503,7 +511,9 @@ async function accept(
   ports: AccountDeletionPorts,
   rows: AccountDeletionRowsInput,
   request: AccountDeletionRequest,
-  lifecycleDeps: { core: DatabaseAdapter; authState: AccountAuthStateFollower; now: () => number }
+  lifecycleDeps: { core: DatabaseAdapter; authState: AccountAuthStateFollower; now: () => number },
+  /** The snapshot the precondition was read on (what the audit records of the account). */
+  snapshot: CoreLifecycleSnapshot
 ): Promise<Exclude<AccountDeletionOutcome, 'completed' | 'accepted'> | 'adopt'> {
   const { core } = ports.stores;
   const now = lifecycleDeps.now;
@@ -551,7 +561,13 @@ async function accept(
         store: ports.auditStore,
         action: accountDeletionAuditAction(request.kind),
         actor: request.actor,
-        metadata: { deletion_kind: request.kind, source: request.source },
+        metadata: {
+          ...request.auditMetadata,
+          deletion_kind: request.kind,
+          source: request.source,
+          deletion_id: rows.deletionId,
+          registration_state: snapshot.registrationState ?? null,
+        },
       },
     });
     if (result.outcome === 'refused') return (refused as Refusal | null) ?? 'not_deletable';
@@ -642,12 +658,28 @@ async function buildContext(
     if (!run.accept) throw new Error('account_deletion_accept_row_missing');
     return run.accept;
   };
-  const audit = (action = accountDeletionAuditAction(plan.kind)) => ({
-    store: ports.auditStore,
-    action,
-    actor: ports.systemActor,
-    metadata: { deletion_kind: plan.kind, source: plan.source },
-  });
+  // The finalize's audit. Its own (hidden) action only when the acceptance is known to be
+  // recorded: a runner acceptance (state A) whose account has no intent left without an outcome,
+  // so the acceptance's outcome (or a reconciler's) is in the log. Otherwise, or when the store
+  // cannot tell, the acceptance's action, by the system: the finalize is then the deletion's
+  // visible record (fail visible). Decided when the finalize runs, so recovery decides it too.
+  const audit = async () => {
+    const recorded =
+      state === 'A' &&
+      !(await hasUnsettledAccountLifecycleIntents({
+        store: ports.auditStore,
+        tenantId: rows.tenantId,
+        userId: rows.userId,
+      }).catch(() => true));
+    return {
+      store: ports.auditStore,
+      action: recorded
+        ? accountDeletionFinalizeAuditAction(plan.kind)
+        : accountDeletionAuditAction(plan.kind),
+      actor: ports.systemActor,
+      metadata: { deletion_kind: plan.kind, source: plan.source, deletion_id: rows.deletionId },
+    };
+  };
 
   ctx.impl = {
     async ensure_accept() {
@@ -820,7 +852,7 @@ async function buildContext(
                 }),
               ]
             : [],
-        audit: audit(),
+        audit: await audit(),
       });
       if (result.outcome !== 'taken' && result.outcome !== 'already_applied')
         throw new Error('account_deletion_finalize_not_applied');

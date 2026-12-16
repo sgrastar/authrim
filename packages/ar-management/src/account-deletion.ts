@@ -10,6 +10,8 @@
  */
 import type { KVNamespace } from '@cloudflare/workers-types';
 import {
+  ACCOUNT_LIFECYCLE_OUTCOME_PREFIX,
+  accountDeletionAuditAction,
   accountDeletionId,
   ensureDatabaseAdapter,
   invalidateSubjectRBACCache,
@@ -55,6 +57,8 @@ export interface DeleteAccountInput {
   newRequest?: boolean;
   /** Who the logout of the sessions the deletion ends names (`system:<source>` when absent). */
   logoutTrigger?: Omit<AdminSessionEndTrigger, 'operationId'>;
+  /** The caller's details for the acceptance's lifecycle audit (AccountDeletionRequest). */
+  auditMetadata?: Record<string, unknown>;
   /** Tests only: the runner's ports instead of the env's. */
   ports?: AccountDeletionPorts;
 }
@@ -86,15 +90,72 @@ export async function deleteAccountAuthorizationRows(
   if (cache) await invalidateSubjectRBACCache(cache, input.tenantId, input.userId);
 }
 
-/** The runner's result, with the tombstone retention the request asked for (for the response). */
-export type DeleteAccountResult = AccountDeletionRunResult & { retentionDays: number };
+/**
+ * The runner's result, with the tombstone retention the request asked for (for the response), and
+ * whether this request's acceptance was recorded as applied by its lifecycle audit: that outcome
+ * (co-committed, naming the request's actor) is then the request's admin record, and the caller
+ * writes no second one. False when this request only adopted a deletion already accepted, or its
+ * outcome record did not land (reconciliation settles it later, as the system).
+ */
+export type DeleteAccountResult = AccountDeletionRunResult & {
+  retentionDays: number;
+  acceptanceAudited: boolean;
+};
+
+/**
+ * The ports with an audit store that notes when this request's acceptance outcome is stored as
+ * this request's own record: an outcome record (never an intent, never a reconciler's
+ * `user.lifecycle_changed`) under the acceptance's action and operation (the deletion id; a
+ * finalize recorded visibly carries `<id>#deleted`), a success, naming the request's actor, and
+ * reported by the store as written with this content. A record the store kept from an earlier
+ * commit under the same ID (`existing`: on D1, a receipt recovered for whatever was stored there,
+ * say a reconciler's outcome), or a store that does not say, is not this request's record.
+ */
+function noteAcceptanceAudit(
+  ports: AccountDeletionPorts,
+  input: {
+    kind: DeleteAccountInput['kind'];
+    actor: DeleteAccountInput['actor'];
+    deletionId: string;
+  }
+): { ports: AccountDeletionPorts; audited: () => boolean } {
+  const store = ports.auditStore;
+  const action = accountDeletionAuditAction(input.kind);
+  const actorId = (actor: DeleteAccountInput['actor']) => actor.inline_metadata?.admin_actor_id;
+  let audited = false;
+  return {
+    ports: {
+      ...ports,
+      auditStore: {
+        exists: (id) => store.exists(id),
+        pendingIntents: (query) => store.pendingIntents(query),
+        async commit(row) {
+          const result = await store.commit(row);
+          if (
+            result?.stored === 'written' &&
+            row.action === action &&
+            row.result === 'success' &&
+            typeof row.id === 'string' &&
+            row.id.startsWith(ACCOUNT_LIFECYCLE_OUTCOME_PREFIX) &&
+            row.metadata?.lifecycle_operation_id === input.deletionId &&
+            row.admin_user_id === input.actor.admin_user_id &&
+            actorId(row) === actorId(input.actor)
+          )
+            audited = true;
+          return result;
+        },
+      },
+    },
+    audited: () => audited,
+  };
+}
 
 export async function deleteAccount(
   env: Env,
   input: DeleteAccountInput
 ): Promise<DeleteAccountResult> {
   const { tenantId, userId } = input;
-  const ports =
+  const basePorts =
     input.ports ??
     accountDeletionPortsFromEnv(env, {
       tenantId,
@@ -111,6 +172,12 @@ export async function deleteAccount(
       source: input.source,
       ...(input.logoutTrigger ? { logoutTrigger: input.logoutTrigger } : {}),
     });
+  const noted = noteAcceptanceAudit(basePorts, {
+    kind: input.kind,
+    actor: input.actor,
+    deletionId: await accountDeletionId(tenantId, `account:${userId}`),
+  });
+  const ports = noted.ports;
   // Decided before anything changes: the address's keyed fingerprint and the tenant's retention.
   const prepared = await prepareAccountTombstone(env, { tenantId, email: input.email });
   const retentionDays = prepared.retentionDays;
@@ -131,13 +198,19 @@ export async function deleteAccount(
         actor: input.actor,
         requestedVersionMs: input.requestedAtMs,
         ...(input.newRequest ? { newRequest: true } : {}),
+        ...(input.auditMetadata ? { auditMetadata: input.auditMetadata } : {}),
       },
     });
-    return { ...result, retentionDays };
+    return { ...result, retentionDays, acceptanceAudited: noted.audited() };
   } catch (error) {
     const deletionId = await accountDeletionId(tenantId, `account:${userId}`);
     if (error instanceof AccountDeletionInProgressError) {
-      return { outcome: 'deletion_in_progress', deletionId, retentionDays };
+      return {
+        outcome: 'deletion_in_progress',
+        deletionId,
+        retentionDays,
+        acceptanceAudited: noted.audited(),
+      };
     }
     // Accepted before it failed: durable, and recovery finishes it.
     const snapshot = await readCoreLifecycleSnapshot(
@@ -155,7 +228,7 @@ export async function deleteAccount(
         deletionId,
       }).catch(() => false));
     if (taken) {
-      return { outcome: 'accepted', deletionId, retentionDays };
+      return { outcome: 'accepted', deletionId, retentionDays, acceptanceAudited: noted.audited() };
     }
     throw error;
   }

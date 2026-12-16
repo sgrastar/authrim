@@ -30,6 +30,7 @@ export function createMemoryAccountLifecycleAuditStore(
       if (failing) throw new Error('admin_audit_unavailable');
       if (!row.id || records.has(row.id)) throw new Error('admin_audit_receipt_conflict');
       records.set(row.id, { ...row, created_at: row.created_at ?? now() });
+      return { stored: 'written' as const };
     },
     async exists(id) {
       return records.has(id);

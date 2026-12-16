@@ -107,6 +107,8 @@ export interface DeletionFixture {
   admin: Store;
   metadata: Store;
   now: { ms: number };
+  /** The lifecycle audit records the runs wrote (intents and outcomes). */
+  auditStore: ReturnType<typeof createMemoryAccountLifecycleAuditStore>;
   endSessions: ReturnType<typeof vi.fn>;
   sessionsEnded: ReturnType<typeof vi.fn>;
   attemptImmediate: ReturnType<typeof vi.fn>;
@@ -155,6 +157,7 @@ export function deletionFixture(options: { sameMetadataDb?: boolean } = {}): Del
     admin,
     metadata,
     now,
+    auditStore,
     endSessions,
     sessionsEnded,
     attemptImmediate,

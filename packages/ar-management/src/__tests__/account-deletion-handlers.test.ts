@@ -22,6 +22,8 @@ const state = vi.hoisted(() => ({
   adminAudits: [] as Array<Record<string, unknown>>,
   /** The handler's admin operation audit write fails. */
   auditFails: false,
+  /** Admin operation audits asked for while auditFails (they throw). */
+  failedAuditAttempts: 0,
   /** The PII database the handler reads through is down. */
   piiDown: false,
   enqueued: [] as Array<Record<string, unknown>>,
@@ -78,7 +80,10 @@ vi.mock('../account-lifecycle-audit', async (importOriginal) => {
 vi.mock('../admin-operation-audit', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../admin-operation-audit')>()),
   recordAdminOperationAudit: async (_c: unknown, entry: Record<string, unknown>) => {
-    if (state.auditFails) throw new Error('admin_audit_unavailable');
+    if (state.auditFails) {
+      state.failedAuditAttempts += 1;
+      throw new Error('admin_audit_unavailable');
+    }
     state.adminAudits.push(entry);
   },
 }));
@@ -214,6 +219,7 @@ beforeEach(async () => {
   state.deletionInputs = [];
   state.adminAudits = [];
   state.auditFails = false;
+  state.failedAuditAttempts = 0;
   state.piiDown = false;
   state.enqueued = [];
   fixture = deletionFixture();
@@ -275,14 +281,104 @@ describe('DELETE /api/admin/users/:id (routed) over the deletion runner', () => 
     };
     expect(tombstone.email_blind_index).toBe('index:a@example.com');
     expect(tombstone.retention_until - tombstone.deleted_at).toBe(30 * 24 * 60 * 60 * 1000);
-    // The administrator's own audit stays, with the deletion it ran.
+    // One admin record: the acceptance's lifecycle outcome, naming the request's actor and the
+    // deletion. The handler writes only the user's history entry (no second admin record).
+    expect(state.adminAudits).toEqual([
+      containing({
+        adminRecordCoCommitted: true,
+        action: 'user.deleted',
+        resourceId: 'user-a',
+        endUser: { userId: 'user-a' },
+        metadata: containing({ deletion_status: 'completed' }),
+      }),
+    ]);
+    const records = [...fixture.auditStore.records.values()];
+    const outcomes = records.filter((row) => row.id?.startsWith('account-lifecycle-outcome:'));
+    expect(outcomes.map((row) => [row.action, row.inline_metadata?.admin_actor_id])).toEqual([
+      ['user.deleted', 'system:test-admin'],
+      ['user.deleted.finalized', 'system:account-deletion-recovery'],
+    ]);
+    expect(outcomes[0].metadata).toEqual(
+      containing({
+        deletion_kind: 'delete',
+        source: 'admin_user_delete',
+        deletion_id: matching(/^account-delete:[0-9a-f]{32}$/),
+        registration_state: 'registered',
+      })
+    );
+    // The finalize keeps its intent and outcome (the protocol), under its own action.
+    expect(records.map((row) => row.action).sort()).toEqual([
+      'user.deleted',
+      'user.deleted.finalized',
+      'user.deleted.finalized.requested',
+      'user.deleted.requested',
+    ]);
+  });
+
+  it('writes its own admin record for a request that only adopted an accepted deletion', async () => {
+    harness.portOverrides = {
+      eraseIdentifierValues: async () => {
+        throw new Error('identifier_store_down');
+      },
+    };
+    expect((await del()).status).toBe(202);
+    harness.portOverrides = {};
+    state.adminAudits = [];
+    clock += 1_000;
+    // The retry adopts the deletion: no acceptance of its own, so its admin record is written.
+    expect((await del()).status).toBe(202);
     expect(state.adminAudits).toEqual([
       containing({
         action: 'user.deleted',
         resourceId: 'user-a',
-        metadata: containing({ deletion_status: 'completed' }),
+        metadata: containing({ deletion_status: 'accepted' }),
       }),
     ]);
+    expect(state.adminAudits[0]).not.toHaveProperty('adminRecordCoCommitted');
+  });
+
+  it('writes its own admin record when the acceptance outcome did not land', async () => {
+    const store = fixture.auditStore;
+    harness.portOverrides = {
+      auditStore: {
+        exists: (id) => store.exists(id),
+        pendingIntents: (input) => store.pendingIntents(input),
+        async commit(row) {
+          // The acceptance's outcome fails to commit (left for reconciliation).
+          if (row.action === 'user.deleted' && row.id?.startsWith('account-lifecycle-outcome:'))
+            throw new Error('admin_audit_unavailable');
+          await store.commit(row);
+        },
+      },
+    };
+    expect((await del()).status).toBe(202);
+    expect(state.adminAudits).toEqual([
+      containing({ action: 'user.deleted', resourceId: 'user-a' }),
+    ]);
+    expect(state.adminAudits[0]).not.toHaveProperty('adminRecordCoCommitted');
+  });
+
+  it('writes its own admin record when the store kept an earlier record under the outcome ID', async () => {
+    const store = fixture.auditStore;
+    harness.portOverrides = {
+      auditStore: {
+        exists: (id) => store.exists(id),
+        pendingIntents: (input) => store.pendingIntents(input),
+        async commit(row) {
+          if (row.action !== 'user.deleted' || !row.id?.startsWith('account-lifecycle-outcome:'))
+            return store.commit(row);
+          // A reconciler's outcome already holds the ID: its receipt is recovered (D1), this
+          // row's content is not stored.
+          await store.commit({ ...row, action: 'user.lifecycle_changed' });
+          return { stored: 'existing' };
+        },
+      },
+    };
+    expect((await del()).status).toBe(202);
+    expect(state.adminAudits).toEqual([
+      containing({ action: 'user.deleted', resourceId: 'user-a' }),
+    ]);
+    expect(state.adminAudits[0]).not.toHaveProperty('adminRecordCoCommitted');
   });
 
   it('answers 202 with the deletion id for a deletion accepted and finishing later', async () => {
@@ -413,10 +509,19 @@ describe('POST /api/admin/users/:id/anonymize (routed) over the deletion runner'
       (fixture.core.db.prepare(sql).get(TENANT, 'user-a') as { n: number }).n;
     expect(count('SELECT COUNT(*) AS n FROM passkeys WHERE tenant_id = ? AND user_id = ?')).toBe(0);
     expect(count('SELECT COUNT(*) AS n FROM sessions WHERE tenant_id = ? AND user_id = ?')).toBe(0);
-    // The admin audit names the user by the hash only.
-    expect(state.adminAudits).toEqual([
-      containing({ action: 'user.anonymized', resourceId: hash }),
+    // The acceptance's lifecycle outcome is the request's one admin record, with its reason and
+    // the hash: the handler writes no second one.
+    expect(state.adminAudits).toEqual([]);
+    const outcomes = [...fixture.auditStore.records.values()].filter((row) =>
+      row.id?.startsWith('account-lifecycle-outcome:')
+    );
+    expect(outcomes.map((row) => row.action)).toEqual([
+      'user.anonymized',
+      'user.anonymized.finalized',
     ]);
+    expect(outcomes[0].metadata).toEqual(
+      containing({ deletion_kind: 'anonymize', reason_code: 'user_request', user_id_hash: hash })
+    );
   });
 
   it('answers 202 with the deletion id and the hash for an accepted anonymization', async () => {
@@ -467,23 +572,50 @@ describe('work after the deletion was taken never answers 500 (it stays 200/202)
       user_id_hash: await userIdHash('user-a'),
     });
     expect(account().lifecycle_state).toBe('deleting');
-    // The handler's audit still ran, with the dates of now + the retention.
+    // The acceptance's record stands for the request; the handler adds none.
+    expect(state.adminAudits).toEqual([]);
+  });
+
+  it('anonymize: a request that only adopted an accepted anonymization gets its own record', async () => {
+    stopAfterAcceptance(() => {
+      state.piiDown = true;
+    });
+    expect((await anonymize()).status).toBe(202);
+    harness.portOverrides = {};
+    stopAfterAcceptance();
+    state.piiDown = false;
+    clock += 1_000;
+    expect((await anonymize()).status).toBe(202);
+    // Dates of now + the retention when the tombstone is unreadable (still written then).
     expect(state.adminAudits).toEqual([
-      containing({ action: 'user.anonymized', metadata: containing({ tombstone_id: null }) }),
+      containing({
+        action: 'user.anonymized',
+        resourceId: await userIdHash('user-a'),
+        metadata: containing({ deletion_status: 'accepted' }),
+      }),
     ]);
   });
 
   it('anonymize: a failed admin audit after a completed deletion still answers 200', async () => {
+    // The first request is accepted and stops; the second adopts it, so it owes its own admin
+    // record (the acceptance's names the first request), and that write fails.
+    stopAfterAcceptance();
+    expect((await anonymize()).status).toBe(202);
+    expect(state.failedAuditAttempts).toBe(0);
+    harness.portOverrides = {};
     harness.directoryCompletes = true;
     state.auditFails = true;
+    clock += 1_000;
     const response = await anonymize();
     expect(response.status).toBe(200);
+    expect(state.failedAuditAttempts).toBe(1);
     expect(account().lifecycle_state).toBe('deleted');
   });
 
   it('delete: a failed admin audit after acceptance still answers 202', async () => {
     state.auditFails = true;
     const response = await del();
+    expect(state.failedAuditAttempts).toBe(1);
     expect(response.status).toBe(202);
     await expect(response.json()).resolves.toMatchObject({ status: 'accepted' });
     // Finalized; the Lookup removal is the directory worker's.
