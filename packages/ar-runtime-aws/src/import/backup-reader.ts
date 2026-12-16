@@ -4,6 +4,7 @@ import { lstat, open, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, join, parse, resolve, sep } from 'node:path';
 import {
   TENANT_BACKUP_CONTAINER_V2_LIMITS,
+  type TenantBackupContainerDatasetV2,
   TENANT_BACKUP_CONTAINER_V2_MAX_DATA_FRAMES,
   TENANT_BACKUP_CONTAINER_V2_MAX_OBJECT_BYTES,
 } from '@authrim/ar-lib-core/services/tenant-portability/backup-container-v2';
@@ -12,6 +13,10 @@ import {
   decodeTenantBundleManifest,
   type TenantBundleManifest,
 } from '@authrim/ar-lib-core/services/tenant-portability/bundle-manifest';
+import {
+  assertContainerDatasetsMatchBackup,
+  completeLegacyContainerManifest,
+} from '@authrim/ar-lib-core/services/tenant-portability/legacy-container-manifest';
 import { TenantBackupContainerFrameReader } from '@authrim/ar-lib-core/services/tenant-portability/container-frame-reader';
 import { parseTenantBackupContainerRowCursor } from '@authrim/ar-lib-core/services/tenant-portability/container-dataset-reader';
 import {
@@ -46,6 +51,11 @@ export interface VerifiedTenantBackupDatasetV2 {
 
 export interface VerifiedTenantBackupV2 {
   readonly manifest: TenantBundleManifest;
+  /**
+   * Datasets the backup lacked (it predates core migration 010) and that were completed as empty.
+   * Rows of the 010 schema in the same backup contradict this and must be refused by the restore.
+   */
+  readonly legacyCompletedDatasetIds?: readonly string[];
   /** Unknown IDs reject; no dataset can be read before the complete artifact has been verified. */
   dataset(id: string): VerifiedTenantBackupDatasetV2;
   close(): Promise<void>;
@@ -339,6 +349,8 @@ export async function openVerifiedTenantBackupV2(
     );
     const frames: TenantBackupInputFrame[] = [];
     let verifiedManifest: TenantBundleManifest | undefined;
+    let completedDatasets: TenantBackupContainerDatasetV2[] | undefined;
+    let legacyCompleted: string[] = [];
     let progress = initialTenantBackupContainerVerificationProgress();
     let complete: Awaited<ReturnType<typeof verifyTenantBackupContainerV2Slice>> | undefined;
     for (let transition = 0; transition < MAX_PARTS * 2 + 4; transition++) {
@@ -354,6 +366,10 @@ export async function openVerifiedTenantBackupV2(
           assertTenantBackupInputFrameChain(frames);
         },
         acceptManifest: (containerManifest) => {
+          // The written lists must agree exactly before an older backup's missing dataset is
+          // completed, in the manifest and in the container together.
+          assertContainerDatasetsMatchBackup(containerManifest.backup, containerManifest.datasets);
+          const completed = completeLegacyContainerManifest(containerManifest, expected);
           const backup = decodeTenantBundleManifest(
             new TextEncoder().encode(JSON.stringify(containerManifest.backup)),
             expected
@@ -363,26 +379,30 @@ export async function openVerifiedTenantBackupV2(
             backup.inventoryDigestSha256 !== receipt.inventoryDigestSha256 ||
             backup.boundaryUnixMs > now + MAX_FUTURE_SKEW_MS ||
             now - backup.boundaryUnixMs > maxSnapshotAgeMs ||
-            containerManifest.datasets.length !== backup.datasets.length ||
-            containerManifest.datasets.some(
-              (dataset, index) => dataset.id !== backup.datasets[index].id
-            )
+            completed.datasets.length !== backup.datasets.length ||
+            completed.datasets.some((dataset, index) => dataset.id !== backup.datasets[index].id)
           )
             invalid();
           verifiedManifest = backup;
+          completedDatasets = completed.datasets;
+          const present = new Set(containerManifest.datasets.map(({ id }) => id));
+          legacyCompleted = completed.datasets
+            .filter(({ id }) => !present.has(id))
+            .map(({ id }) => id);
         },
         signal,
       });
       if (complete.done) break;
       progress = complete.progress;
     }
-    if (!complete?.done || !verifiedManifest) invalid();
+    if (!complete?.done || !verifiedManifest || !completedDatasets) invalid();
+    const containerDatasets: readonly TenantBackupContainerDatasetV2[] = completedDatasets;
     for (const part of parts) if (!sameFile(await noSymlink(part.path), part.stat)) invalid();
     const reader = await TenantBackupContainerFrameReader.open({
       object,
       session,
       frames,
-      datasets: complete.manifest.datasets,
+      datasets: containerDatasets,
       totalBytes: complete.manifest.totalBytes,
     });
     const allowed = new Set(verifiedManifest.datasets.map((dataset) => dataset.id));
@@ -433,12 +453,12 @@ export async function openVerifiedTenantBackupV2(
     }
     return {
       manifest: publicManifest,
+      legacyCompletedDatasetIds: Object.freeze([...legacyCompleted]),
       dataset(id) {
         assertOpen();
         if (!allowed.has(id)) invalid();
         const source = reader.dataset(id);
-        const descriptor =
-          complete.manifest.datasets.find((dataset) => dataset.id === id) ?? invalid();
+        const descriptor = containerDatasets.find((dataset) => dataset.id === id) ?? invalid();
         return {
           id: source.id,
           rows: source.rows,

@@ -421,3 +421,26 @@ export function authzAccess(access: AdminAccess): AuthzAccess {
 		grantCeiling: access.maxGrantTier ?? adminMaxGrantTier(access.roles)
 	};
 }
+
+/**
+ * What the admin can do on the credential issuance settings (Settings → Credential issuance), as
+ * the Admin API checks them: reading takes `admin:settings:read`, saving and revoking the
+ * settings permission to write. Without the write permission the page is read-only.
+ */
+export interface CredentialIssuanceAccess {
+	/** See the settings (`admin:settings:read`). */
+	read: boolean;
+	/** Save the switches and revoke credentials (`admin:settings:write`, with read). */
+	write: boolean;
+	/** List the tenant's roles for the role picker (`admin:roles:read`). */
+	rolesRead: boolean;
+}
+
+export function credentialIssuanceAccess(access: AdminAccess): CredentialIssuanceAccess {
+	const read = hasPermission(access, 'admin:settings:read');
+	return {
+		read,
+		write: read && hasPermission(access, 'admin:settings:write'),
+		rolesRead: hasPermission(access, 'admin:roles:read')
+	};
+}

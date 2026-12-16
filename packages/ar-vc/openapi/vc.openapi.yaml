@@ -292,6 +292,16 @@ paths:
       tags:
         - OpenID4VCI
       summary: Return OpenID4VCI issuer metadata.
+      description: >-
+        `authorization_servers` lists `<issuer>/vci` (the pre-authorized Authorization Server) only
+        while the tenant has pre-authorized issuance on (off by default), and the Authrim OP once
+        the tenant allowlists a wallet with key attestation roots; with neither it is omitted.
+        `deferred_credential_endpoint` is published only with pre-authorized issuance on. A
+        configuration is listed only where a flow can issue it: the HAIP configurations
+        (`AuthrimAdminCredential`) through the OP, the others through the pre-authorized server.
+        `AuthrimIdentityCredential` is HAIP-only and is not listed until end-user HAIP issuance is
+        available. `key_attestations_required.key_storage` lists every accepted level, strongest
+        first.
       responses:
         '200':
           $ref: '#/components/responses/IssuerMetadata'
@@ -307,7 +317,8 @@ paths:
       description: >-
         The Credential Issuer lists `<issuer>/vci` in `authorization_servers`. This AS only supports
         the pre-authorized code grant, so it has no authorization endpoint and omits
-        `response_types_supported`.
+        `response_types_supported`. Published only while the tenant has pre-authorized issuance on
+        (off by default); otherwise, or when the setting cannot be read, 404 not_found.
       responses:
         '200':
           description: Authorization Server metadata.
@@ -315,6 +326,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/VCIAuthorizationServerMetadata'
+        '404':
+          $ref: '#/components/responses/OAuthError'
   /.well-known/jwt-vc-issuer:
     get:
       tags:
@@ -353,6 +366,10 @@ paths:
         wrong tx_code), unsupported_grant_type, and invalid_authorization_details
         (authorization_details is not supported). The token lives at most 300 seconds and no
         authorization_details are returned, so the wallet requests by credential_configuration_id.
+        Pre-authorized issuance is off unless the tenant turned it on: while off, every grant is
+        invalid_grant (503 temporarily_unavailable when the setting cannot be read). An offer for
+        a HAIP-only configuration (`AuthrimIdentityCredential`, `AuthrimAdminCredential`) is never
+        exchanged (invalid_grant).
       requestBody:
         $ref: '#/components/requestBodies/VCIToken'
       responses:
@@ -387,8 +404,10 @@ paths:
       summary: Get a credential offer.
       description: >-
         Referenced by `openid-credential-offer://?credential_offer_uri=...`. Unknown, expired and
-        already used offers all return 404 not_found. The path segment is a bearer secret and is
-        redacted in logs.
+        already used offers all return 404 not_found, as do all offers while the tenant has
+        pre-authorized issuance off and offers of a HAIP-only configuration
+        (`AuthrimIdentityCredential`, `AuthrimAdminCredential`). 503 temporarily_unavailable when
+        the setting cannot be read. The path segment is a bearer secret and is redacted in logs.
       parameters:
         - $ref: '#/components/parameters/Id'
       responses:
@@ -397,6 +416,8 @@ paths:
         '404':
           $ref: '#/components/responses/OAuthError'
         '500':
+          $ref: '#/components/responses/OAuthError'
+        '503':
           $ref: '#/components/responses/OAuthError'
   /vci/credential:
     post:
@@ -412,8 +433,12 @@ paths:
         access token) gets 400 invalid_credential_request, as does a request whose issuance
         cannot be completed (for an administrator credential: the administrator is no longer
         eligible). A failed or interrupted issuance ends the offer; a new offer is needed.
-        Administrator credentials (`AuthrimAdminCredential`) are issued only for offers created
-        through the dedicated admin path and always require a holder key.
+        A Bearer (pre-authorized) token is refused with 401 invalid_token while the tenant has
+        pre-authorized issuance off, and always for a HAIP-only configuration
+        (`AuthrimIdentityCredential`, `AuthrimAdminCredential`), also for a token issued before;
+        503 temporarily_unavailable when the setting cannot be read. Administrator credentials are
+        issued only over HAIP (a DPoP-bound token of the Authrim OP with a wallet attestation and
+        a key attestation) and always require a holder key.
       requestBody:
         $ref: '#/components/requestBodies/CredentialRequest'
       responses:
@@ -425,6 +450,8 @@ paths:
           $ref: '#/components/responses/OAuthError'
         '500':
           $ref: '#/components/responses/OAuthError'
+        '503':
+          $ref: '#/components/responses/OAuthError'
       security:
         - credentialBearer: []
   /vci/deferred:
@@ -432,6 +459,13 @@ paths:
       tags:
         - OpenID4VCI
       summary: Retrieve a deferred credential.
+      description: >-
+        The row's configuration is the one it records; a legacy row maps by vct, only to a
+        configuration that may still be issued pre-authorized (never identity or administrator).
+        The token must be for that configuration. While the tenant has pre-authorized issuance off,
+        401 invalid_token is answered before any "not ready" 202; 503 temporarily_unavailable when
+        the setting cannot be read. A credential is handed out only while its row is still
+        deferred.
       requestBody:
         $ref: '#/components/requestBodies/DeferredCredential'
       responses:
@@ -457,6 +491,8 @@ paths:
         '401':
           $ref: '#/components/responses/OAuthError'
         '500':
+          $ref: '#/components/responses/OAuthError'
+        '503':
           $ref: '#/components/responses/OAuthError'
       security:
         - credentialBearer: []
@@ -1121,10 +1157,10 @@ components:
           additionalProperties:
             $ref: '#/components/schemas/CredentialConfiguration'
           example:
-            AuthrimIdentityCredential:
+            AuthrimAgeVerification:
               format: dc+sd-jwt
-              scope: authrim_identity_credential
-              vct: https://authrim.com/credentials/identity/v1
+              scope: authrim_age_verification
+              vct: https://authrim.com/credentials/age-verification/v1
               cryptographic_binding_methods_supported:
                 - jwk
               credential_signing_alg_values_supported:
@@ -1135,13 +1171,13 @@ components:
                     - ES256
               credential_metadata:
                 display:
-                  - name: Authrim Identity Credential
+                  - name: Age Verification
                     locale: en
                 claims:
                   - path:
-                      - given_name
+                      - age_over_18
                     display:
-                      - name: Given Name
+                      - name: Over 18
                         locale: en
         display:
           type: array
@@ -1159,10 +1195,10 @@ components:
           example: dc+sd-jwt
         scope:
           type: string
-          example: authrim_identity_credential
+          example: authrim_age_verification
         vct:
           type: string
-          example: https://authrim.com/credentials/identity/v1
+          example: https://authrim.com/credentials/age-verification/v1
         cryptographic_binding_methods_supported:
           type: array
           items:
@@ -1294,7 +1330,7 @@ components:
           items:
             type: string
           example:
-            - AuthrimIdentityCredential
+            - AuthrimAgeVerification
         grants:
           $ref: '#/components/schemas/CredentialOfferGrants'
     CredentialOfferGrants:
@@ -1336,7 +1372,7 @@ components:
       properties:
         credential_configuration_id:
           type: string
-          example: AuthrimIdentityCredential
+          example: AuthrimAgeVerification
         proofs:
           $ref: '#/components/schemas/CredentialProofs'
     CredentialProofs:

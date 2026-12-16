@@ -16,6 +16,8 @@ export interface Phase8ValidatedSqliteRestoreDataset {
   policy: SqliteDatasetInspectionPolicy;
   recordCount: number;
   byteCount: number;
+  /** Schema generation input validation found in the dataset's rows; null where moot. */
+  schemaEra?: 'legacy' | 'current' | null;
 }
 
 function invalid(): never {

@@ -78,6 +78,51 @@ describe('credential status transitions', () => {
     }
   );
 
+  it.each(['suspend', 'activate'] as const)(
+    'refuses to %s an end-user credential, which follows its holder and the policy',
+    async (action) => {
+      mocks.queryOne.mockResolvedValueOnce({
+        credential_type: 'vct',
+        issuance_mode: 'end_user_haip',
+      });
+      const response = await call(action);
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({
+        error: 'end_user_credential_not_managed_here',
+      });
+      expect(mocks.transition).not.toHaveBeenCalled();
+    }
+  );
+
+  it('revokes an end-user credential with an audit row naming the administrator', async () => {
+    mocks.queryOne.mockResolvedValueOnce({
+      credential_type: 'vct',
+      issuance_mode: 'end_user_haip',
+    });
+    mocks.transition.mockResolvedValue({ outcome: 'changed', previous: 'active' });
+    const hono = new Hono<{ Bindings: Env; Variables: { tenantId: string } }>();
+    hono.use('*', async (c, next) => {
+      c.set('tenantId', 'tenant-a');
+      (c.set as (key: string, value: unknown) => void)('adminAuth', { userId: 'admin-1' });
+      await next();
+    });
+    hono.post('/credentials/:id/revoke', revokeCredentialHandler);
+    const response = await hono.request('/credentials/cred-1/revoke', { method: 'POST' });
+    expect(response.status).toBe(200);
+    expect((mocks.transition.mock.calls[0][1] as { audit?: unknown }).audit).toMatchObject({
+      eventType: 'credential.revoked.admin',
+      actorType: 'admin',
+      actorId: 'admin-1',
+    });
+  });
+
+  it('adds no audit row for other credentials', async () => {
+    mocks.queryOne.mockResolvedValueOnce({ credential_type: 'vct', issuance_mode: 'admin_haip' });
+    mocks.transition.mockResolvedValue({ outcome: 'changed', previous: 'active' });
+    await call('suspend');
+    expect((mocks.transition.mock.calls[0][1] as { audit?: unknown }).audit).toBeUndefined();
+  });
+
   it('answers 200 with the current status when nothing changed (idempotent)', async () => {
     mocks.transition.mockResolvedValue({ outcome: 'unchanged' });
     const response = await call('revoke');

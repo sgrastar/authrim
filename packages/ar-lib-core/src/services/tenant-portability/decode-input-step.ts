@@ -1,6 +1,10 @@
 import type { DatabaseAdapter } from '../../db/adapter';
 import type { TenantBackupStepContext, TenantBackupStepResult } from './operation-executor';
 import type { TenantBackupContainerManifestV2 } from './backup-container-v2';
+import {
+  assertContainerDatasetsMatchBackup,
+  completeLegacyContainerManifest,
+} from './legacy-container-manifest';
 import { TenantBackupContainerInputStore } from './container-input-store';
 import {
   initialTenantBackupContainerVerificationProgress,
@@ -13,6 +17,7 @@ import { TenantBackupInputFrameStore } from './input-frame-index';
 import type { TenantBackupInputIdentity } from './input-frame-reader';
 import type { TenantBundleKeyEnvelope } from './bundle-key-envelope';
 import {
+  decodeTenantBundleManifest,
   encodeTenantBundleManifest,
   type TenantBundleManifestExpectation,
 } from './bundle-manifest';
@@ -56,20 +61,35 @@ function assertExpectedManifest(
   manifest: TenantBackupContainerManifestV2,
   expected: TenantBundleManifestExpectation
 ): void {
-  const expectedManifest = encodeTenantBundleManifest(manifest.backup, expected);
+  // The manifest as recorded must be canonical (key order, whitespace, representation) before
+  // anything is completed or re-encoded from it; the decoder also accepts the older form.
+  decodeTenantBundleManifest(new TextEncoder().encode(JSON.stringify(manifest.backup)), expected);
+  // A backup from before a migration added a dataset lacks it; validation completes the list.
+  const expectedBytes = encodeTenantBundleManifest(manifest.backup, expected);
+  const completed = JSON.parse(new TextDecoder().decode(expectedBytes)) as typeof manifest.backup;
+  const expectedManifest = expectedBytes;
   if (
     new TextDecoder().decode(expectedManifest) !==
       new TextDecoder().decode(
-        encodeTenantBundleManifest(manifest.backup, {
-          bundleId: manifest.backup.bundleId,
-          source: manifest.backup.source,
-          selection: manifest.backup.selection,
-          datasets: manifest.backup.datasets,
+        encodeTenantBundleManifest(completed, {
+          bundleId: completed.bundleId,
+          source: completed.source,
+          selection: completed.selection,
+          datasets: completed.datasets,
         })
       ) ||
-    manifest.datasets.some((dataset, index) => dataset.id !== manifest.backup.datasets[index]?.id)
+    !sameDatasets(manifest)
   )
     fail();
+}
+
+function sameDatasets(manifest: TenantBackupContainerManifestV2): boolean {
+  try {
+    assertContainerDatasetsMatchBackup(manifest.backup, manifest.datasets);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -133,7 +153,14 @@ export async function runTenantBackupInputDecodeStep(
       disposition: 'continue',
     };
   const store = new TenantBackupContainerInputStore(input.database, lease, input.now);
-  await store.save(bundleId, input.identity, slice.manifest);
+  const completed = completeLegacyContainerManifest(slice.manifest, input.expected);
+  const written = new Set(slice.manifest.datasets.map(({ id }) => id));
+  await store.save(
+    bundleId,
+    input.identity,
+    completed,
+    completed.datasets.filter(({ id }) => !written.has(id)).map(({ id }) => id)
+  );
   await authorize();
   return {
     phase: 'validate_input_modules',

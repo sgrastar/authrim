@@ -29489,6 +29489,8 @@ paths:
         answers 409; an unknown one 404; a concurrent change 503 temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        An end-user credential is refused with 409 end_user_credential_not_managed_here (it can only
+        be revoked).
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -29526,6 +29528,7 @@ paths:
         state 409; a concurrent change 503 temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        A revoked end-user credential writes an audit event naming the administrator.
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -29563,6 +29566,8 @@ paths:
         temporarily_unavailable (retry).
         An admin credential is refused with 409 admin_credential_not_managed_here (use the admin
         wallet credential routes).
+        An end-user credential is refused with 409 end_user_credential_not_managed_here (it can only
+        be revoked).
       responses:
         '200':
           $ref: '#/components/responses/VcCredentialStatusChange'
@@ -35025,6 +35030,306 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user:
+    get:
+      tags: [Settings - Security]
+      operationId: getEndUserCredentialIssuance
+      summary: Read the tenant's end-user identity credential issuance setting.
+      description: >-
+        Requires admin:settings:read. A tenant that never saved the setting returns revision 0,
+        enabled false, an empty allowed_roles list, the default minimum_key_storage and null
+        updated_at and updated_by. A role that no longer exists is listed with a null name.
+        An unreadable setting returns 503.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The end-user issuance setting.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialIssuanceView'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Settings - Security]
+      operationId: replaceEndUserCredentialIssuance
+      summary: Replace the tenant's end-user identity credential issuance setting.
+      description: >-
+        Requires admin:settings:write and an administrator identity. expected_revision must match
+        the current revision (0 when never saved); stale writes return 409. An empty
+        allowed_role_ids list means no role restriction; every id must be a role of this tenant
+        (unknown ids return 400). Disabling revokes the credentials issued before the change;
+        enabling or narrowing re-evaluates them. The end_user_issuance.update operation always
+        requires a signed-in human administrator and L2 step-up, even if platform-wide
+        enforcement is disabled. Verification is bound to the submitted document and the current
+        revision (see AdminStepUpRequired). After completing step-up, repeat the same request
+        with authrim-step-up-receipt. The change, its audit event and its revocation event are
+        written atomically; the response is the saved view.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact end_user_issuance.update operation.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_revision, enabled]
+              properties:
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                enabled:
+                  type: boolean
+                allowed_role_ids:
+                  type: array
+                  maxItems: 100
+                  uniqueItems: true
+                  items: { type: string, minLength: 1, maxLength: 256 }
+                minimum_key_storage:
+                  $ref: '#/components/schemas/CredentialKeyStorageLevel'
+      responses:
+        '200':
+          description: The saved end-user issuance setting.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialIssuanceView'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The revision changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          description: >-
+            The setting was not saved (server_error), or it was saved but cannot be read back
+            (setting_saved_unreadable; the change is in force, reload before retrying). Sent with
+            Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user/wallets:
+    get:
+      tags: [Settings - Security]
+      operationId: listEndUserCredentialWallets
+      summary: List the wallet clients holding live end-user identity credentials.
+      description: >-
+        Requires admin:settings:read. Lists the wallet client ids that hold end-user credentials
+        in the active, suspended or pending status, each with the number of such credentials,
+        sorted by client id and capped at 200 entries. Only credentials created at or before
+        as_of (the server clock at read) are counted; pass as_of back as base_time when revoking.
+        Feeds the bulk revoke by wallet picker.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The wallets with their live credential counts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialWalletList'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/end-user/revoke-by-wallet:
+    post:
+      tags: [Settings - Security]
+      operationId: revokeEndUserCredentialsByWallet
+      summary: Revoke every end-user identity credential issued to one wallet client.
+      description: >-
+        Requires admin:settings:write and an administrator identity. The request is accepted,
+        not performed: the audit row and a wallet.revoke event are written atomically and the
+        credential revocation worker revokes the credentials that are active, suspended or
+        pending and were created at or before base_time, the as_of the administrator saw in the
+        wallets list. base_time must not be in the future (5 seconds of skew allowed) nor older
+        than 15 minutes; otherwise 400 invalid_request (an expired one says to reload).
+        Credentials issued afterwards, other wallets' credentials and other issuance modes are
+        never touched. The result does not depend on the end-user issuance setting. The
+        end_user_credentials.revoke_by_wallet operation always requires a signed-in human
+        administrator and L2 step-up, even if platform-wide enforcement is disabled. Verification
+        is bound to the tenant, client_id and base_time (see AdminStepUpRequired). After completing step-up,
+        repeat the same request with authrim-step-up-receipt. credential_count is the number of
+        live credentials created at or before base_time and is informational.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact end_user_credentials.revoke_by_wallet operation.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [client_id, base_time]
+              additionalProperties: false
+              properties:
+                client_id:
+                  type: string
+                  minLength: 1
+                  maxLength: 256
+                  description: The wallet client id, as listed by the wallets endpoint.
+                base_time:
+                  type: string
+                  format: date-time
+                  description: The as_of of the wallets list the administrator saw.
+      responses:
+        '202':
+          description: The revocation was accepted and will be carried out by the worker.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndUserCredentialWalletRevocationAccepted'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+  /api/admin/credential-issuance/pre-authorized:
+    get:
+      tags: [Settings - Security]
+      operationId: getPreAuthorizedCredentialIssuance
+      summary: Read the tenant's pre-authorized credential issuance switch.
+      description: >-
+        Requires admin:settings:read. A tenant that never saved the setting returns revision 0 and
+        enabled false. An unreadable setting returns 503.
+      security:
+        - adminBearer: []
+        - adminSessionCookie: []
+      responses:
+        '200':
+          description: The pre-authorized issuance switch.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreAuthorizedCredentialIssuanceView'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+    put:
+      tags: [Settings - Security]
+      operationId: replacePreAuthorizedCredentialIssuance
+      summary: Replace the tenant's pre-authorized credential issuance switch.
+      description: >-
+        Requires admin:settings:write and an administrator identity. expected_revision must match
+        the current revision (0 when never saved); stale writes return 409. The
+        pre_authorized_issuance.update operation always requires a signed-in human administrator
+        and L2 step-up, even if platform-wide enforcement is disabled. Verification is bound to
+        the submitted document and the current revision (see AdminStepUpRequired). After
+        completing step-up, repeat the same request with authrim-step-up-receipt.
+      security:
+        - adminSessionCookie: []
+      parameters:
+        - name: authrim-step-up-receipt
+          in: header
+          required: false
+          description: One-time receipt for this exact pre_authorized_issuance.update operation.
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [expected_revision, enabled]
+              properties:
+                expected_revision:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                enabled:
+                  type: boolean
+      responses:
+        '200':
+          description: The saved pre-authorized issuance switch.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PreAuthorizedCredentialIssuanceView'
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          description: >-
+            Not permitted, or admin step-up required. Step-up errors and their fields follow
+            AdminStepUpRequired; complete the indicated verification before retrying.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The revision changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          $ref: '#/components/responses/Error'
+        '500':
+          description: >-
+            The setting was not saved (server_error), or it was saved but cannot be read back
+            (setting_saved_unreadable; the change is in force, reload before retrying). Sent with
+            Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/Error'
   /api/admin/me/wallet-credentials/refusals:
     get:
       tags: [Settings - Security]
@@ -35103,133 +35408,6 @@ paths:
           $ref: '#/components/responses/Error'
         '500':
           $ref: '#/components/responses/Error'
-  /api/admin/me/wallet-credentials/offers:
-    post:
-      tags:
-        - Admin Wallet Credentials
-      operationId: postApiAdminMeWalletCredentialsOffers
-      summary: Create an admin credential offer.
-      description: >-
-        Create a one-time OpenID4VCI offer of the signed-in Admin's own admin credential. Requires a
-        fresh human session (MFA verified, authenticated within 5 minutes); otherwise 403
-        wallet_credential_fresh_auth_required. The session must be the Admin's own home-tenant
-        session, not a tenant-switched one. The Admin must be eligible (active, unlocked, with a
-        role assignment effective in the home tenant). The selected tenant and X-Tenant-Id do not
-        change the issuance or idempotency storage tenant. If the Admin is not eligible, the API
-        returns 403 wallet_credential_not_eligible.
-        The response is never cached; a replay of the same Idempotency-Key returns it without the
-        offer URI and transaction code.
-      x-authrim-route-coverage: inferred-from-source
-      parameters:
-        - name: Idempotency-Key
-          in: header
-          required: true
-          schema:
-            type: string
-      responses:
-        '201':
-          description: Offer created.
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                enum:
-                  - no-store
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                  - offerId
-                  - credentialOffer
-                  - transactionCode
-                  - expiresAt
-                properties:
-                  offerId:
-                    type: string
-                  credentialOffer:
-                    type: string
-                    description: >-
-                      openid-credential-offer:// URI carrying credential_offer_uri. When the Admin
-                      has active Keyring second factors, it also carries authrim_renew_holder_jkt
-                      (comma-separated RFC 7638 thumbprints): Keyring then renews with a key it
-                      already holds for this issuer, so the second factor carries over to the new
-                      credential. Other wallets ignore the parameter.
-                  transactionCode:
-                    type: string
-                    description: One-time code the wallet asks for; shown only after the wallet fetched the offer.
-                  expiresAt:
-                    type: integer
-                    description: Expiry in epoch milliseconds.
-        '403':
-          $ref: '#/components/responses/Error'
-        '503':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-        - adminBearer: []
-        - adminSessionCookie: []
-  '/api/admin/me/wallet-credentials/offers/{offerId}':
-    get:
-      tags:
-        - Admin Wallet Credentials
-      operationId: getApiAdminMeWalletCredentialsOffersByOfferId
-      summary: Get admin credential offer progress.
-      description: >-
-        Progress of an offer created by the signed-in Admin, for the console's polling. 404 for an
-        unknown offer or one owned by another Admin. The response is never cached.
-      x-authrim-route-coverage: inferred-from-source
-      parameters:
-        - name: offerId
-          in: path
-          required: true
-          schema:
-            type: string
-      responses:
-        '200':
-          description: Offer progress.
-          headers:
-            Cache-Control:
-              schema:
-                type: string
-                enum:
-                  - no-store
-          content:
-            application/json:
-              schema:
-                type: object
-                required:
-                  - offerId
-                  - state
-                  - expiresAt
-                properties:
-                  offerId:
-                    type: string
-                  state:
-                    type: string
-                    enum:
-                      - pending
-                      - fetched
-                      - token_issued
-                      - issued
-                      - failed
-                      - expired
-                      - locked
-                  expiresAt:
-                    type: integer
-                  holderKeyThumbprint:
-                    type: string
-                    description: RFC 7638 thumbprint of the issued credential's cnf.jwk, once issued.
-        '403':
-          $ref: '#/components/responses/Error'
-        '404':
-          $ref: '#/components/responses/Error'
-        default:
-          $ref: '#/components/responses/Error'
-      security:
-        - adminBearer: []
-        - adminSessionCookie: []
   /api/admin/me/reauth/passkey/options:
     post:
       tags:
@@ -39908,6 +40086,12 @@ paths:
       tags: [Verifiable Credentials]
       operationId: createCredentialOfferFromProfile
       summary: Create a one-time credential offer from canonical user data
+      description: >-
+        Pre-authorized offers only. Refused with 409 for a HAIP-only configuration
+        (`AuthrimIdentityCredential`, `AuthrimAdminCredential`) and while the tenant has
+        pre-authorized issuance off (the default); both are checked before the idempotency key,
+        so a stored answer is not replayed once the offer is no longer allowed. 503 when the
+        setting cannot be read.
       requestBody:
         required: true
         content:
@@ -39923,7 +40107,14 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/CredentialOfferResult' }
-        '409': { description: Published profile or pinned mapping could not be applied. }
+        '404':
+          description: Published credential profile was not found.
+        '409':
+          description: >-
+            Published profile or pinned mapping could not be applied, HAIP-only configuration, or
+            pre-authorized issuance off.
+        '503':
+          description: Credential profile or issuance settings are temporarily unavailable.
   /api/admin/service-groups:
     get:
       tags: [Service Groups]
@@ -56151,6 +56342,75 @@ components:
                         is_ca: { type: boolean }
                         self_issued: { type: boolean }
                         not_after: { type: integer, description: Epoch seconds. }
+    CredentialKeyStorageLevel:
+      type: string
+      description: Weakest first.
+      enum: [iso_18045_basic, iso_18045_enhanced-basic, iso_18045_moderate, iso_18045_high]
+    EndUserCredentialWalletList:
+      type: object
+      required: [as_of, wallets]
+      properties:
+        as_of:
+          type: string
+          format: date-time
+          description: Server clock at read; only credentials created at or before it are counted.
+        wallets:
+          type: array
+          maxItems: 200
+          items:
+            type: object
+            required: [client_id, credential_count]
+            properties:
+              client_id: { type: string }
+              credential_count: { type: integer, minimum: 1 }
+    EndUserCredentialWalletRevocationAccepted:
+      type: object
+      required: [operation_id, client_id, base_time, credential_count]
+      properties:
+        operation_id: { type: string, format: uuid }
+        client_id: { type: string }
+        base_time:
+          type: string
+          format: date-time
+          description: The accepted base time; credentials created after it are not revoked.
+        credential_count:
+          type: integer
+          minimum: 0
+          description: Live credentials of the wallet created at or before base_time (informational).
+    EndUserCredentialIssuanceView:
+      type: object
+      required:
+        [revision, enabled, allowed_roles, minimum_key_storage, updated_at, updated_by]
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+          description: 0 when the setting was never saved.
+        enabled: { type: boolean }
+        allowed_roles:
+          type: array
+          description: Empty means no role restriction.
+          items:
+            type: object
+            required: [id, name]
+            properties:
+              id: { type: string }
+              name: { type: [string, 'null'], description: Null when the role no longer exists. }
+        minimum_key_storage:
+          $ref: '#/components/schemas/CredentialKeyStorageLevel'
+        updated_at: { type: [integer, 'null'], description: Epoch seconds. }
+        updated_by: { type: [string, 'null'] }
+    PreAuthorizedCredentialIssuanceView:
+      type: object
+      required: [revision, enabled, updated_at, updated_by]
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+          description: 0 when the setting was never saved.
+        enabled: { type: boolean }
+        updated_at: { type: [integer, 'null'], description: Epoch seconds. }
+        updated_by: { type: [string, 'null'] }
     WalletAttestationAllowlistView:
       type: object
       required: [revision, updated_at, entries]

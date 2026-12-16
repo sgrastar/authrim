@@ -1,16 +1,14 @@
 /**
  * The signed-in administrator's own wallet credential (Authrim Keyring).
  *
- *   POST /api/admin/me/wallet-credentials/offers          create an offer (QR + transaction code)
- *   GET  /api/admin/me/wallet-credentials/offers/:offerId its progress, read-only
  *   POST /api/admin/me/wallet-credentials/haip-offer      issuer-initiated offer for a HAIP wallet
  *                                                         (`haip-vci://`, nothing secret, not stored)
  *   GET  /api/admin/me/wallet-credentials                 the admin's own credentials (and which
  *                                                         carry a second-factor key)
  *   POST /api/admin/me/wallet-credentials/:id/revoke      revoke one (fresh sign-in required)
  *
- * The offer and the transaction code are secrets for a few minutes: this module never logs or
- * stores them; the caller keeps them in memory only.
+ * The HAIP offer carries no secret and is not stored; this module never logs it and the caller
+ * keeps it in memory only. (Pre-authorized offers with a transaction code no longer exist.)
  */
 import { isFreshAuthRequired } from '#lib/api/admin-reauth.js';
 import { adminFetch } from '#lib/api/admin-request.js';
@@ -19,43 +17,6 @@ import { ApiError, errorFromResponse, isReleasePauseCode } from '#lib/api/api-er
 import type { MessageKey } from '#lib/i18n/i18n.svelte.js';
 
 const API_BASE_URL = import.meta.env.PUBLIC_API_BASE_URL || '';
-
-export type WalletOfferState =
-	| 'pending'
-	| 'fetched'
-	| 'token_issued'
-	| 'issued'
-	| 'failed'
-	| 'expired'
-	| 'locked';
-
-const OFFER_STATES: ReadonlySet<string> = new Set<WalletOfferState>([
-	'pending',
-	'fetched',
-	'token_issued',
-	'issued',
-	'failed',
-	'expired',
-	'locked'
-]);
-
-export interface WalletOffer {
-	offerId: string;
-	/** `openid-credential-offer://?credential_offer_uri=…`: only ever drawn as a QR code. */
-	credentialOffer: string;
-	/** 6 digits, shown only once the wallet has fetched the offer. */
-	transactionCode: string;
-	/** Milliseconds since the epoch. */
-	expiresAt: number;
-}
-
-export interface WalletOfferStatus {
-	offerId: string;
-	state: WalletOfferState;
-	expiresAt: number;
-	/** base64url RFC 7638 thumbprint of the holder key; present once issued. */
-	holderKeyThumbprint?: string;
-}
 
 /** An issuer-initiated offer for a HAIP wallet. It carries no secret and nothing is stored. */
 export interface HaipOffer {
@@ -109,8 +70,6 @@ export class WalletCredentialError extends Error {
 
 /** What the page needs; the real client and test doubles both implement it. */
 export interface WalletCredentialsClient {
-	createOffer(): Promise<WalletOffer>;
-	getOfferStatus(offerId: string): Promise<WalletOfferStatus>;
 	/** Absent in clients that cannot offer the HAIP flow; the page then does not show it. */
 	createHaipOffer?(): Promise<HaipOffer>;
 }
@@ -135,24 +94,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === 'object' && value !== null;
 }
 
-function parseOffer(body: unknown): WalletOffer {
-	if (
-		!isRecord(body) ||
-		typeof body.offerId !== 'string' ||
-		typeof body.credentialOffer !== 'string' ||
-		typeof body.transactionCode !== 'string' ||
-		typeof body.expiresAt !== 'number'
-	) {
-		throw new WalletCredentialError('invalid_response', 200);
-	}
-	return {
-		offerId: body.offerId,
-		credentialOffer: body.credentialOffer,
-		transactionCode: body.transactionCode,
-		expiresAt: body.expiresAt
-	};
-}
-
 function parseHaipOffer(body: unknown): HaipOffer {
 	if (
 		!isRecord(body) ||
@@ -162,26 +103,6 @@ function parseHaipOffer(body: unknown): HaipOffer {
 		throw new WalletCredentialError('invalid_response', 200);
 	}
 	return { credentialOffer: body.credentialOffer };
-}
-
-function parseStatus(body: unknown): WalletOfferStatus {
-	if (
-		!isRecord(body) ||
-		typeof body.offerId !== 'string' ||
-		typeof body.state !== 'string' ||
-		!OFFER_STATES.has(body.state) ||
-		typeof body.expiresAt !== 'number'
-	) {
-		throw new WalletCredentialError('invalid_response', 200);
-	}
-	return {
-		offerId: body.offerId,
-		state: body.state as WalletOfferState,
-		expiresAt: body.expiresAt,
-		...(typeof body.holderKeyThumbprint === 'string'
-			? { holderKeyThumbprint: body.holderKeyThumbprint }
-			: {})
-	};
 }
 
 function parseCredentials(body: unknown): WalletCredential[] {
@@ -255,16 +176,6 @@ export const httpWalletCredentials: WalletCredentialsClient & WalletCredentialMa
 		}
 	},
 
-	async createOffer() {
-		const response = await adminFetch(`${API_BASE_URL}/api/admin/me/wallet-credentials/offers`, {
-			method: 'POST',
-			credentials: 'include',
-			skipTenantHeader: true
-		});
-		if (!response.ok) throw await errorFrom(response);
-		return parseOffer(await response.json().catch(() => null));
-	},
-
 	async createHaipOffer() {
 		const response = await adminFetch(
 			`${API_BASE_URL}/api/admin/me/wallet-credentials/haip-offer`,
@@ -272,15 +183,6 @@ export const httpWalletCredentials: WalletCredentialsClient & WalletCredentialMa
 		);
 		if (!response.ok) throw await errorFrom(response);
 		return parseHaipOffer(await response.json().catch(() => null));
-	},
-
-	async getOfferStatus(offerId) {
-		const response = await adminFetch(
-			`${API_BASE_URL}/api/admin/me/wallet-credentials/offers/${encodeURIComponent(offerId)}`,
-			{ credentials: 'include', skipTenantHeader: true }
-		);
-		if (!response.ok) throw await errorFrom(response);
-		return parseStatus(await response.json().catch(() => null));
 	}
 };
 

@@ -9,9 +9,15 @@ tags: [oid4vci, haip, conformance]
 
 # OID4VCI Final + HAIP: wallet-initiated SD-JWT VC issuer
 
+> **Not available before phase 1C.** `AuthrimIdentityCredential` is not advertised or issued over HAIP
+> until end-user HAIP issuance ships (phase 1C). Until then this profile cannot run; check the
+> metadata with `OIDF_OPENID4VC_CREDENTIAL_CONFIGURATION_ID=AuthrimAdminCredential`
+> (the default of `pnpm conformance:openid4vc:metadata`).
+
 The target configuration is `AuthrimIdentityCredential` (`authrim_identity_credential` scope,
 `dc+sd-jwt`). The OAuth authorization-code server is the issuer URL; the separate `/vci`
-authorization server remains available for pre-authorized offers. The HAIP issuer suite does not
+authorization server is published only while the tenant has pre-authorized issuance on (off by
+default). The HAIP issuer suite does not
 test the pre-authorized grant.
 
 ## Configure the isolated conformance tenant

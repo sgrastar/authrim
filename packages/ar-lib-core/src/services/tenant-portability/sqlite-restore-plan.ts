@@ -108,6 +108,8 @@ export async function openPlannedSqliteRestoreTarget(input: {
   targetId: string;
   now: () => number;
   mode?: SqliteRestoreTargetMode;
+  /** The HAIP re-mark a readback of core.status_lists must expect (see SqliteRestoreTarget). */
+  statusListHaip?: { legacy: boolean } | null;
   resolve: (
     resourceId: string,
     provisioningId: string
@@ -146,7 +148,7 @@ export async function openPlannedSqliteRestoreTarget(input: {
   await guard();
   const { context } = input;
   if (context.operation.lease_expires_at === null) invalid();
-  return SqliteRestoreTarget.open({
+  const opened = await SqliteRestoreTarget.open({
     database: resolved.database,
     identity: {
       id: target.targetId,
@@ -166,4 +168,6 @@ export async function openPlannedSqliteRestoreTarget(input: {
     readSeedFingerprint: resolved.readSeedFingerprint,
     mode: input.mode,
   });
+  opened.expectStatusListHaip(input.statusListHaip ?? null);
+  return opened;
 }

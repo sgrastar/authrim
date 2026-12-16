@@ -44,6 +44,7 @@ export const SECRET_NAMES = [
   'TOMBSTONE_HMAC_KEYRING',
   'INVESTIGATION_SUBJECT_HMAC_KEYRING',
   'HUMAN_VERIFICATION_POW_HMAC_KEYRING',
+  'VC_CLAIMS_DIGEST_HMAC_KEYRING',
   'CLOUDFLARE_API_TOKEN',
   'CLOUDFLARE_D1_API_TOKEN',
   'CLOUDFLARE_WORKERS_API_TOKEN',
@@ -103,6 +104,7 @@ export const SECRET_KEY_FILES: Partial<Record<SecretName, string>> = {
   TOMBSTONE_HMAC_KEYRING: 'tombstone_hmac_keyring.json',
   INVESTIGATION_SUBJECT_HMAC_KEYRING: 'investigation_subject_hmac_keyring.json',
   HUMAN_VERIFICATION_POW_HMAC_KEYRING: 'human_verification_pow_hmac_keyring.json',
+  VC_CLAIMS_DIGEST_HMAC_KEYRING: 'vc_claims_digest_hmac_keyring.json',
   CLOUDFLARE_API_TOKEN: 'cloudflare_api_token.txt',
   RESEND_API_KEY: 'resend_api_key.txt',
   DOWNSTREAM_GRANT_INTROSPECTION_CLIENT_ID: 'downstream_grant_introspection_client_id.txt',
@@ -203,6 +205,8 @@ export const SECRET_UPLOAD_PLAN: Record<WorkerComponent, readonly SecretName[]> 
     'CONTROL_SMOKE_VERIFYING_PUBLIC_JWKS',
     'TOMBSTONE_HMAC_KEYRING',
     'INVESTIGATION_SUBJECT_HMAC_KEYRING',
+    // The end-user identity credential's claims digest (eligibility and issuance checks).
+    'VC_CLAIMS_DIGEST_HMAC_KEYRING',
   ],
   'ar-agent-access': [
     'AGENT_ELEVATION_ENCRYPTION_KEY',
@@ -258,6 +262,7 @@ export const SECRET_UPLOAD_PLAN: Record<WorkerComponent, readonly SecretName[]> 
     'VC_ISSUING_CA_PRIVATE_KEY_PEM',
     'VC_ISSUING_CA_CERTIFICATE',
     'VC_X5C_ISSUING_CA_SHA256',
+    'VC_CLAIMS_DIGEST_HMAC_KEYRING',
     'TENANT_RUNTIME_REGISTRY_VERIFYING_PUBLIC_JWKS',
     'CONTROL_SMOKE_VERIFYING_PUBLIC_JWKS',
   ],

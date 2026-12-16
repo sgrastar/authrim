@@ -17,6 +17,7 @@ import {
   parsePreAuthorizedCode,
 } from '../../utils/credential-offer-sharding';
 import { getLogger, getTenantIdFromContext } from '@authrim/ar-lib-core';
+import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
 import { getRequestIssuerUrl } from '../../request-identifiers';
 
 interface CredentialOffer {
@@ -86,20 +87,16 @@ export async function credentialOfferRoute(c: Context<{ Bindings: Env }>): Promi
     if (Date.now() >= offer.expiresAt || offer.status !== 'pending') {
       return offerNotFound(c);
     }
-
-    // Progress for the offer's owner (admin console): first successful fetch only. The response
-    // is unchanged, so nothing about the owner or the state leaks to the fetching party.
-    await stub
-      .fetch(
-        new Request('https://internal/offer/fetched', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ id: offerId, tenantId, now: Date.now() }),
-        })
-      )
-      .catch((error: unknown) =>
-        log.warn('Failed to record credential offer fetch', {}, error as Error)
-      );
+    // Pre-authorized issuance off for the tenant, or a HAIP-only configuration: the offer is
+    // gone as far as a wallet can tell.
+    const gate = await readPreAuthorizedGateFor(c.env, tenantId, offer.credentialConfigurationId);
+    if (gate === 'unavailable') {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'temporarily_unavailable' }, 503);
+    }
+    if (gate === 'disabled') {
+      return offerNotFound(c);
+    }
 
     // Build credential offer response
     const credentialOffer: CredentialOffer = {

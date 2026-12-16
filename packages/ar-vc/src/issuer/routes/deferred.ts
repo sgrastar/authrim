@@ -20,7 +20,8 @@ import {
 import { validateVCIAccessToken } from '../services/token-validation';
 import type { JWTPayload } from 'jose';
 import { getRequestIssuerUrl } from '../../request-identifiers';
-import { listCredentialConfigurations } from '../credential-configurations';
+import { getCredentialConfiguration } from '../credential-configurations';
+import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
 import { invalidTokenError } from '../oauth-errors';
 import { extractBearerToken } from '../../utils/bearer';
 
@@ -33,6 +34,14 @@ interface DeferredCredentialRequest {
  *
  * Retrieves a credential that was deferred during initial issuance.
  */
+/**
+ * Legacy deferred rows (no recorded configuration) map by vct, only to the configurations listed
+ * here: never identity or administrator, and a new configuration is never added implicitly.
+ */
+const LEGACY_DEFERRED_CONFIGURATION_BY_VCT: Readonly<Record<string, string>> = Object.freeze({
+  'https://authrim.com/credentials/age-verification/v1': 'AuthrimAgeVerification',
+});
+
 export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Promise<Response> {
   const log = getLogger(c).module('VC-ISSUER');
   const requestIssuerUrl = getRequestIssuerUrl(c);
@@ -83,6 +92,38 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       return deferredError(c, 'invalid_transaction_id');
     }
 
+    // The configuration of the row: by id for rows that record it (an empty id matches nothing);
+    // a legacy row (NULL) maps by vct through the explicit legacy table. The token must be for
+    // that same configuration.
+    const recordedId = result.credential_configuration_id;
+    const configuration =
+      recordedId === null || recordedId === undefined
+        ? getCredentialConfiguration(
+            LEGACY_DEFERRED_CONFIGURATION_BY_VCT[result.credential_type] ?? ''
+          )
+        : getCredentialConfiguration(recordedId);
+    if (
+      !configuration ||
+      configuration.subjectKind !== 'end_user' ||
+      configuration.id !== tokenResult.credentialConfigurationId ||
+      // The row must be what its configuration says: its claims are never signed as another
+      // credential type, and a row issued over HAIP is not a pre-authorized deferral.
+      configuration.vct !== result.credential_type ||
+      result.issuance_mode === 'end_user_haip' ||
+      result.issuance_mode === 'admin_haip'
+    ) {
+      return deferredError(c, 'invalid_transaction_id');
+    }
+    // Decided before "not ready": a refused configuration never polls.
+    const gate = await readPreAuthorizedGateFor(c.env, tokenResult.tenantId, configuration.id);
+    if (gate === 'unavailable') {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'temporarily_unavailable' }, 503);
+    }
+    if (gate === 'disabled') {
+      return invalidTokenError(c);
+    }
+
     // Check if credential is ready (has claims populated)
     const claims = issuedCredentialRepo.parseClaims(result);
     const isReady =
@@ -95,13 +136,6 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       // Final §9.2: still pending is a 202 that repeats the transaction_id with a poll interval.
       c.header('Cache-Control', 'no-store');
       return c.json({ transaction_id: body.transaction_id, interval: 5 }, 202);
-    }
-
-    const configuration = listCredentialConfigurations().find(
-      (candidate) => candidate.vct === result.credential_type
-    );
-    if (!configuration || configuration.subjectKind !== 'end_user') {
-      return deferredError(c, 'invalid_transaction_id');
     }
 
     // Parse holder binding
@@ -124,8 +158,18 @@ export async function deferredCredentialRoute(c: Context<{ Bindings: Env }>): Pr
       options
     );
 
-    // Update status to 'active' using repository
-    await issuedCredentialRepo.updateStatus(tokenResult.tenantId, body.transaction_id, 'active');
+    // deferred -> active only while still deferred: a revocation meanwhile is never overwritten,
+    // and a credential that is no longer deferred is not handed out.
+    if (
+      !(await issuedCredentialRepo.updateStatusIfCurrent(
+        tokenResult.tenantId,
+        body.transaction_id,
+        'deferred',
+        'active'
+      ))
+    ) {
+      return deferredError(c, 'invalid_transaction_id');
+    }
 
     c.header('Cache-Control', 'no-store');
     c.header('Pragma', 'no-cache');

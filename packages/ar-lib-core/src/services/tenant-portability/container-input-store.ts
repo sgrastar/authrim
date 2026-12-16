@@ -47,12 +47,15 @@ export class TenantBackupContainerInputStore {
   async save(
     bundleId: string,
     identity: Readonly<TenantBackupInputIdentity>,
-    manifest: TenantBackupContainerManifestV2
+    manifest: TenantBackupContainerManifestV2,
+    /** Datasets an older backup lacked and that were completed as empty (see legacy-container-manifest). */
+    legacyCompleted: readonly string[] = []
   ): Promise<void> {
     const timestamp = this.now();
     const stats = JSON.stringify({
       formatVersion: 2,
       datasets: manifest.datasets,
+      ...(legacyCompleted.length ? { legacyCompleted: [...legacyCompleted] } : {}),
       registeredDatasets: manifest.backup.datasets.map((dataset) => ({
         id: dataset.id,
         module: dataset.module,
@@ -180,5 +183,21 @@ export class TenantBackupContainerInputStore {
       manifest_sha256: saved.manifest_sha256,
       dataset_stats_json: saved.dataset_stats_json,
     };
+  }
+}
+
+/** The datasets completed for an older backup, from a saved receipt's statistics. */
+export function legacyCompletedDatasetIds(datasetStatsJson: string): string[] {
+  try {
+    const stats = JSON.parse(datasetStatsJson) as { legacyCompleted?: unknown };
+    if (stats.legacyCompleted === undefined) return [];
+    if (
+      !Array.isArray(stats.legacyCompleted) ||
+      stats.legacyCompleted.some((id) => typeof id !== 'string')
+    )
+      return fail();
+    return stats.legacyCompleted as string[];
+  } catch {
+    return fail();
   }
 }

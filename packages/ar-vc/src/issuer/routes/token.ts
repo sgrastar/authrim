@@ -17,7 +17,9 @@ import {
   falRequiresDpop,
   falRequiresSignedPushedRequest,
   type Logger,
+  preAuthorizedIssuanceAllowed,
 } from '@authrim/ar-lib-core';
+import { readPreAuthorizedGate } from '../pre-authorized-gate';
 import { isConfiguredShard, ShardConfigUnavailableError } from '../../utils/configured-shard';
 import {
   getCredentialOfferStoreById,
@@ -139,6 +141,16 @@ async function handlePreAuthorizedCodeGrant(
     );
   }
 
+  // Pre-authorized issuance is off unless the tenant turned it on. Decided before the offer is
+  // reserved.
+  const gate = await readPreAuthorizedGate(c.env, getTenantIdFromContext(c));
+  if (gate === 'unavailable') {
+    return vciError(c, 503, 'temporarily_unavailable');
+  }
+  if (gate === 'disabled') {
+    return vciError(c, 400, 'invalid_grant');
+  }
+
   // Look up the credential offer by pre-authorized code
   // The pre-authorized code contains the offer ID for routing
   const reservation = await reserveOfferByCode(
@@ -160,6 +172,11 @@ async function handlePreAuthorizedCodeGrant(
     return vciError(c, 400, 'invalid_grant');
   }
   const offerInfo = reservation.offer;
+  // The offer store refuses HAIP-only offers before reserving them; this is the second line.
+  if (!preAuthorizedIssuanceAllowed(offerInfo.credentialConfigurationId, true)) {
+    await releaseOfferReservation(c.env, reservation, log);
+    return vciError(c, 400, 'invalid_grant');
+  }
   const expiresIn = resolveAccessTokenTtlSeconds(offerInfo.expiresAt, Date.now());
   let response: VCITokenResponse;
   try {

@@ -5,7 +5,7 @@ import { createTenantBackupValidatedInputPorts } from '../tenant-backup-validate
 import { version } from '../../package.json';
 
 const mocks = vi.hoisted(() => ({
-  database: {},
+  database: { query: vi.fn<(...args: unknown[]) => Promise<unknown[]>>(async () => []) },
   request: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   issuer: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
   keyStore: vi.fn<(...args: unknown[]) => Promise<unknown>>(),
@@ -198,6 +198,7 @@ describe('tenant backup validated input production port', () => {
       policyDigest: 'ef'.repeat(32),
       recordCount: 1,
       byteCount: 25,
+      schemaEra: null,
       reconcilesGeneratedRows: false,
     });
     expect(loaded.policy).toEqual(policy);
@@ -242,6 +243,7 @@ describe('tenant backup validated input production port', () => {
         policyDigest: 'ef'.repeat(32),
         recordCount: 1,
         byteCount: 25,
+        schemaEra: null,
         reconcilesGeneratedRows: false,
       })
     ).rejects.toThrow('backup_validated_input_invalid');
@@ -259,6 +261,7 @@ describe('tenant backup validated input production port', () => {
       policyDigest: 'ef'.repeat(32),
       recordCount: 1,
       byteCount: 25,
+      schemaEra: null,
       reconcilesGeneratedRows: false,
     };
     mocks.executionPage.mockResolvedValueOnce([]);
@@ -391,5 +394,18 @@ describe('tenant backup validated input production port', () => {
     expect(mocks.inputStats).toHaveBeenCalledWith(
       expect.objectContaining({ bundleId, identity: request.inputs[0].identity })
     );
+  });
+
+  it('carries the schema generation recorded by input validation into the plan', async () => {
+    const { value } = ports();
+    mocks.database.query.mockResolvedValueOnce([{ dataset_id: 'core.users', state: 'legacy' }]);
+    const loaded = await value.loadValidatedSqliteDatasets(context);
+    expect(loaded[0]).toMatchObject({ schemaEra: 'legacy' });
+    expect(mocks.database.query).toHaveBeenCalledWith(
+      expect.stringContaining("entry_kind='dataset_inspection'"),
+      [context.lease.tenantId, context.lease.operationId, bundleId]
+    );
+    const again = await value.loadValidatedSqliteDatasets(context);
+    expect(again[0]).toMatchObject({ schemaEra: null });
   });
 });

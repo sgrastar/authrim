@@ -175,6 +175,22 @@ const CONTACT_DERIVED_CLAIMS = [
   'phone_number_verified',
 ] as const;
 
+/**
+ * The contacts a projection reads for an account, out of its subject's contacts (already ordered
+ * primary first, then oldest): the account's own contacts, or when it has none, the subject's
+ * shared ones (no account). Exported so a reader that needs the contacts themselves selects them
+ * the same way.
+ */
+export function selectContactsForAccount<T extends { account_id: string | null }>(
+  subjectContacts: readonly T[],
+  accountId: string
+): T[] {
+  const accountContacts = subjectContacts.filter((contact) => contact.account_id === accountId);
+  return accountContacts.length > 0
+    ? accountContacts
+    : subjectContacts.filter((contact) => contact.account_id === null);
+}
+
 const MAX_PARALLEL_SENSITIVE_VALUE_READS = 4;
 
 async function mapInBoundedBatches<T, R>(
@@ -608,11 +624,7 @@ export class CanonicalRuntimeUserProjectionRepository {
     subjectContacts: ContactPointRow[],
     resolver: CanonicalRuntimeValueResolver = this.valueResolver
   ): Promise<void> {
-    const accountContacts = subjectContacts.filter((contact) => contact.account_id === account.id);
-    const contacts =
-      accountContacts.length > 0
-        ? accountContacts
-        : subjectContacts.filter((contact) => contact.account_id === null);
+    const contacts = selectContactsForAccount(subjectContacts, account.id);
 
     const values = await mapInBoundedBatches(contacts, (contact) =>
       resolver.resolveValue(contact.value_storage_ref, {

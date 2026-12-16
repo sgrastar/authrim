@@ -157,6 +157,21 @@ fi
 echo "📝 Saved to: $INVESTIGATION_SUBJECT_HMAC_KEYRING_PATH"
 echo ""
 
+# Generate the end-user identity credential's claims-digest keyring (ar-vc, ar-management). Same
+# JSON shape and rotation as the tombstone keyring. An existing keyring is kept: a credential's
+# digest generation must stay readable for as long as that credential can be renewed.
+VC_CLAIMS_DIGEST_HMAC_KEYRING_PATH="$KEYS_DIR/vc_claims_digest_hmac_keyring.json"
+if [ ! -f "$VC_CLAIMS_DIGEST_HMAC_KEYRING_PATH" ]; then
+    VC_CLAIMS_DIGEST_HMAC_KEY=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=' | tr -d '\n')
+    printf '{"current":1,"keys":{"1":"%s"}}' "$VC_CLAIMS_DIGEST_HMAC_KEY" > "$VC_CLAIMS_DIGEST_HMAC_KEYRING_PATH"
+    chmod 600 "$VC_CLAIMS_DIGEST_HMAC_KEYRING_PATH"
+    echo -e "${GREEN}✅ VC claims digest HMAC keyring generated${NC}"
+else
+    echo -e "${YELLOW}ℹ️  VC claims digest HMAC keyring kept${NC}"
+fi
+echo "📝 Saved to: $VC_CLAIMS_DIGEST_HMAC_KEYRING_PATH"
+echo ""
+
 # Generate the lite Login UI's proof-of-work keyring (ar-auth only). Same JSON shape and rotation
 # as the tombstone keyring: add a key, deploy, then make it current; keep the old key for at least
 # the challenge lifetime. An existing keyring is kept.

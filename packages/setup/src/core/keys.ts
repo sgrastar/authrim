@@ -85,6 +85,7 @@ export interface KeyMetadata {
     tombstoneHmacKeyring?: string;
     investigationSubjectHmacKeyring?: string;
     humanVerificationPowHmacKeyring?: string;
+    vcClaimsDigestHmacKeyring?: string;
     flowRuntimeHmacSecret?: string;
     vcTransactionCodeHmacSecret?: string;
     vcEvidenceHmacSecret?: string;
@@ -464,6 +465,16 @@ export function isValidInvestigationSubjectHmacKeyring(value: string): boolean {
 }
 
 /**
+ * A new keyring for the end-user identity credential's claims digest
+ * (VC_CLAIMS_DIGEST_HMAC_KEYRING), of the tombstone keyring's shape and rotation: an issued
+ * credential records the generation it was digested under, so keep old generations for as long
+ * as credentials issued under them can be renewed. See ar-lib-core vc/claims-digest.
+ */
+export function generateVcClaimsDigestHmacKeyring(): string {
+  return generateTombstoneHmacKeyring();
+}
+
+/**
  * A new keyring for the lite Login UI's proof of work (HUMAN_VERIFICATION_POW_HMAC_KEYRING), of
  * the tombstone keyring's shape: 256-bit keys by generation. Rotate by adding a key, deploying,
  * then making it current; keep the old key for at least the challenge lifetime. See ar-lib-core
@@ -478,6 +489,10 @@ export function generateHumanVerificationPowHmacKeyring(): string {
  * `{"current", "keys"}` only, 1 to 8 keys, each kid a positive integer, each key base64url of
  * exactly 32 bytes, the current kid among them.
  */
+export function isValidVcClaimsDigestHmacKeyring(value: string): boolean {
+  return isValidTombstoneHmacKeyring(value);
+}
+
 export function isValidHumanVerificationPowHmacKeyring(value: string): boolean {
   try {
     const parsed = JSON.parse(value) as unknown;
@@ -1367,6 +1382,9 @@ export async function saveKeysToDirectory(
       'utf-8'
     );
     await chmod(humanVerificationPowHmacKeyring, SENSITIVE_FILE_MODE);
+    const vcClaimsDigestHmacKeyring = join(stagingDir, 'vc_claims_digest_hmac_keyring.json');
+    await writeFile(vcClaimsDigestHmacKeyring, generateVcClaimsDigestHmacKeyring(), 'utf-8');
+    await chmod(vcClaimsDigestHmacKeyring, SENSITIVE_FILE_MODE);
     await writeFile(paths.flowRuntimeHmacSecret, secrets.flowRuntimeHmacSecret, 'utf-8');
     await chmod(paths.flowRuntimeHmacSecret, SENSITIVE_FILE_MODE);
     await writeFile(
@@ -1877,6 +1895,7 @@ export async function ensureSupplementalKeyFiles(
     tombstoneHmacKeyring: join(keysDir, 'tombstone_hmac_keyring.json'),
     investigationSubjectHmacKeyring: join(keysDir, 'investigation_subject_hmac_keyring.json'),
     humanVerificationPowHmacKeyring: join(keysDir, 'human_verification_pow_hmac_keyring.json'),
+    vcClaimsDigestHmacKeyring: join(keysDir, 'vc_claims_digest_hmac_keyring.json'),
     flowRuntimeHmacSecret: join(keysDir, 'flow_runtime_hmac_secret.txt'),
     vcTransactionCodeHmacSecret: join(keysDir, 'vc_transaction_code_hmac_secret.txt'),
     vcEvidenceHmacSecret: join(keysDir, 'vc_evidence_hmac_secret.txt'),
@@ -1982,6 +2001,14 @@ export async function ensureSupplementalKeyFiles(
     isValidHumanVerificationPowHmacKeyring,
     createdFiles
   );
+  // The end-user identity credential's claims digest (ar-vc, ar-management): kept as it is once
+  // made; rotated by adding keys, and old generations stay while credentials under them live.
+  await ensureSupplementalSecret(
+    paths.vcClaimsDigestHmacKeyring,
+    generateVcClaimsDigestHmacKeyring,
+    isValidVcClaimsDigestHmacKeyring,
+    createdFiles
+  );
   await ensureNotificationPayloadKeySet(
     {
       privateSlotA: paths.notificationPayloadDecryptJwkSlotA,
@@ -2046,6 +2073,7 @@ export async function ensureSupplementalKeyFiles(
     tombstoneHmacKeyring: paths.tombstoneHmacKeyring,
     investigationSubjectHmacKeyring: paths.investigationSubjectHmacKeyring,
     humanVerificationPowHmacKeyring: paths.humanVerificationPowHmacKeyring,
+    vcClaimsDigestHmacKeyring: paths.vcClaimsDigestHmacKeyring,
     flowRuntimeHmacSecret: paths.flowRuntimeHmacSecret,
     vcTransactionCodeHmacSecret: paths.vcTransactionCodeHmacSecret,
     vcEvidenceHmacSecret: paths.vcEvidenceHmacSecret,

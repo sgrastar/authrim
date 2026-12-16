@@ -38,6 +38,15 @@ describe('admin step-up catalog coverage', () => {
     expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('wallet_allowlist.update')).toBe(true);
   });
 
+  it('never switches off or exempts the credential issuance settings changes', () => {
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_issuance.update')).toBe(true);
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('pre_authorized_issuance.update')).toBe(true);
+  });
+
+  it('never switches off or exempts the bulk revoke by wallet', () => {
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_credentials.revoke_by_wallet')).toBe(true);
+  });
+
   const text = SOURCES.flatMap(sources)
     .map((path) => readFileSync(path, 'utf8'))
     .join('\n');

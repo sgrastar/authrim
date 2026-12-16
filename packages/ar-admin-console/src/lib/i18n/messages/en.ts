@@ -25,6 +25,7 @@ import { enStorageTopology } from './storage-topology/en';
 import { enTeam } from './team/en';
 import { enAuthz } from './authz/en';
 import { enIpAllowlist } from './ip-allowlist/en';
+import { enCredentialIssuance } from './credential-issuance/en';
 import { enAccountPages } from './account-pages/en';
 import { enMachineAccess } from './machine-access/en';
 import { enTenants } from './tenants/en';
@@ -77,6 +78,7 @@ export const en = {
 	...enTeam,
 	...enAuthz,
 	...enIpAllowlist,
+	...enCredentialIssuance,
 	...enAccountPages,
 	...enMachineAccess,
 	...enTenants,
@@ -146,6 +148,7 @@ export const en = {
 	'nav.set.general': 'Basics',
 	'nav.set.domains': 'Custom domains',
 	'nav.set.compliance': 'Compliance',
+	'nav.set.credentialIssuance': 'Credential issuance',
 	'nav.set.team': 'Administrators',
 	'nav.set.teamGroups': 'Administrator groups',
 	'nav.set.teamRoles': 'Administrator roles',
@@ -943,44 +946,15 @@ export const en = {
 	'keyring.page.title': 'Issue an administrator credential',
 	'keyring.page.desc': 'Issue your administrator credential to a wallet app.',
 	'keyring.back': 'Back to account',
-	'keyring.start.title': 'Issue a credential',
-	'keyring.start.body':
-		'Press the button to show a QR code, then scan it with Authrim Keyring on your iPhone. The confirmation code appears after Keyring has scanned the QR code. The QR code is valid for a short time and can be used only once.',
-	'keyring.start.button': 'Add to Keyring',
 	'keyring.creating': 'Creating the QR code…',
-	'keyring.step1.title': 'Step 1: Scan the QR code',
-	'keyring.step1.body':
-		'Open Authrim Keyring on your iPhone and scan this QR code. Do not let anyone else see or photograph this screen.',
-	'keyring.qr.alt': 'QR code for adding your administrator credential to Authrim Keyring',
-	'keyring.expiresIn': 'Expires in {time}',
-	'keyring.step2.title': 'Step 2: Enter the code in Keyring',
-	'keyring.step2.body': 'Keyring has scanned the QR code. Enter this 6-digit code in Keyring.',
-	'keyring.code.label': 'Transaction code (6 digits)',
-	'keyring.issued.title': 'Credential issued',
-	'keyring.issued.body': 'Check the key of the credential that was added to Keyring.',
-	'keyring.confirm.label': 'Key confirmation code',
-	'keyring.confirm.check':
-		'Check that the key confirmation code shown in Keyring is the same as the code shown here.',
-	'keyring.confirm.mismatch':
-		'If the codes differ or Keyring did not receive a credential, someone else may have used the QR code. Revoke the credential below and create a new code.',
-	'keyring.ended.failed': 'Issuing failed',
-	'keyring.ended.failedBody':
-		'The credential could not be issued. Create a new code and try again.',
-	'keyring.ended.expired': 'The code has expired',
-	'keyring.ended.expiredBody': 'The QR code has expired. Create a new code.',
-	'keyring.ended.locked': 'The code is locked',
-	'keyring.ended.lockedBody':
-		'Too many wrong codes were entered, so this QR code can no longer be used. Create a new code.',
-	'keyring.again': 'Create a new code',
 	'keyring.reauth.button': 'Sign in again',
 	'keyring.error.freshAuth': 'This action needs a recent sign-in. Sign in again, then retry.',
 	'keyring.error.notEligible': 'This account cannot add a credential to Authrim Keyring.',
 	'keyring.error.unavailable': 'Credential issuing is not enabled in this environment.',
 	'keyring.error.generic': 'The action could not be completed. Try again in a moment.',
-	'keyring.error.polling': 'The status could not be checked. Create a new code and try again.',
 	'keyring.haip.title': 'Add to a HAIP wallet',
 	'keyring.haip.body':
-		'Use a HAIP-compliant wallet on this device instead of Authrim Keyring. Opening the wallet needs no QR code and no transaction code.',
+		'Add your administrator credential to a HAIP-compliant wallet on this device, such as Authrim Keyring. Opening the wallet needs no QR code and no transaction code.',
 	'keyring.haip.button': 'Add to a HAIP wallet on this device',
 	'keyring.haip.creating': 'Preparing the wallet link…',
 	'keyring.haip.ready.title': 'Open your wallet',
@@ -1026,7 +1000,7 @@ export const en = {
 	'keyring.refusals.certificate.ca': 'certificate authority',
 	'keyring.credentials.title': 'Your credentials',
 	'keyring.credentials.desc':
-		'Credentials issued to you for Authrim Keyring. Revoke a credential you no longer use, or one you do not recognize.',
+		'Administrator credentials issued to you. Revoke a credential you no longer use, or one you do not recognize.',
 	'keyring.credentials.empty': 'No credentials have been issued yet.',
 	'keyring.credentials.loadFailed': 'The credentials could not be loaded.',
 	'keyring.credentials.noCode': 'No key code',
@@ -1038,8 +1012,6 @@ export const en = {
 	'keyring.credentials.noExpiry': 'Not set',
 	'keyring.credentials.revoke': 'Revoke',
 	'keyring.credentials.revokeTitle': 'Revoke the credential {code}?',
-	'keyring.issued.factorNote':
-		'If Keyring renewed your credential, the key confirmation code is the same as before and your second factor keeps working. If the code changed, this is a new key: add Keyring as a second factor in My account.',
 	'keyring.credentials.secondFactor': 'Second factor',
 	'keyring.credentials.revokeRemovesFactor':
 		'This credential’s key is registered as a second factor. Revoking it also removes that second factor for every credential using the same key (renewed ones included). An old credential stops working when it expires even if you do not revoke it.',

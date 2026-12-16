@@ -63,8 +63,13 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 });
 
 import { credentialRoute } from '../credential';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
 import { issueCredentialDpopNonce } from '../../services/dpop-nonce';
 import { issuerMetadataRoute } from '../metadata';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 const ISSUER = 'https://authrim.com';
 const CREDENTIAL_ENDPOINT = `${ISSUER}/vci/credential`;
@@ -566,6 +571,18 @@ describe('HAIP credential issuance', () => {
     expect(await endUser.json()).toMatchObject({ error: 'invalid_credential_request' });
   });
 
+  it('refuses the identity credential before any nonce, slot or signature', async () => {
+    const { env, harness } = setup();
+    const response = await call(env, {
+      token: await opToken({ scope: 'authrim_identity_credential' }),
+      configuration: 'AuthrimIdentityCredential',
+    });
+    expect(response.status).toBe(400);
+    expect(harness.offerCalls).toEqual([]);
+    expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+    expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+  });
+
   it('refuses a subject that is not an eligible administrator', async () => {
     const { env, harness } = setup();
     harness.eligibility.mockResolvedValue({ eligible: false });
@@ -583,6 +600,95 @@ describe('HAIP credential issuance', () => {
     expect(response.status).toBe(424);
     expect(await response.json()).toMatchObject({ error: 'temporarily_unavailable' });
     expect(core.transitionCredentialStatus).toHaveBeenCalled();
+  });
+});
+
+describe('HAIP credential issuance: the administrator credential', () => {
+  const claimsOf = async () => {
+    const { createSDJWTVCWithSigner } = await import('@authrim/ar-lib-core');
+    const calls = (createSDJWTVCWithSigner as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    return calls[calls.length - 1] as [
+      Record<string, unknown>,
+      string,
+      unknown,
+      { selectiveDisclosureClaims: string[] },
+    ];
+  };
+
+  it('builds the fixed claims from the eligibility result', async () => {
+    const { env, harness } = setup();
+    harness.eligibility.mockResolvedValue({
+      eligible: true,
+      email: 'ada@example.com',
+      name: 'Ada',
+    });
+    expect((await call(env)).status).toBe(200);
+    const [claims, , , options] = await claimsOf();
+    expect(claims).toEqual({
+      sub: 'admin-1',
+      tenant_id: 'default',
+      email: 'ada@example.com',
+      name: 'Ada',
+    });
+    expect(options.selectiveDisclosureClaims).toEqual(['email', 'name']);
+  });
+
+  it.each([
+    ['empty strings', { email: '', name: '' }],
+    ['non-strings', { email: 5, name: { a: 1 } }],
+    ['nothing', {}],
+  ])('leaves out an email and a name that are %s', async (_name, extra) => {
+    const { env, harness } = setup();
+    harness.eligibility.mockResolvedValue({ eligible: true, ...extra });
+    expect((await call(env)).status).toBe(200);
+    expect((await claimsOf())[0]).toEqual({ sub: 'admin-1', tenant_id: 'default' });
+  });
+
+  it.each(['disabled', 'unavailable'] as const)(
+    'issues the administrator credential while pre-authorized issuance is %s',
+    async (value) => {
+      preAuthorizedGateState.value = value;
+      try {
+        const { env, harness } = setup();
+        expect((await call(env)).status).toBe(200);
+        expect(harness.signSDJWTIssuerRpc).toHaveBeenCalledWith(expect.anything(), {
+          requireX5c: true,
+        });
+        expect(harness.offerCalls).toEqual(['/nonce/reserve', '/nonce/complete']);
+        expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+          expect.anything(),
+          expect.objectContaining({
+            issuance: {
+              credentialConfigurationId: 'AuthrimAdminCredential',
+              issuanceMode: 'admin_haip',
+            },
+          })
+        );
+      } finally {
+        preAuthorizedGateState.value = 'enabled';
+      }
+    }
+  );
+
+  it('reads no end-user claim configuration for the administrator credential', async () => {
+    const { env } = setup();
+    expect((await call(env)).status).toBe(200);
+    const { loadFeatureConfig } = await import('@authrim/ar-lib-core');
+    expect(vi.mocked(loadFeatureConfig)).not.toHaveBeenCalled();
+  });
+
+  it('records the HAIP administrator issuance with the reserved credential (marks the list for x5c)', async () => {
+    const { env } = setup();
+    expect((await call(env)).status).toBe(200);
+    expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        issuance: {
+          credentialConfigurationId: 'AuthrimAdminCredential',
+          issuanceMode: 'admin_haip',
+        },
+      })
+    );
   });
 });
 
@@ -610,14 +716,36 @@ describe('issuer metadata for the HAIP path', () => {
         key_attestations_required: { key_storage: ['iso_18045_high'] },
       },
     });
-    // The end-user configurations are never HAIP configurations.
+    // The end-user configurations are never HAIP configurations here; identity is HAIP-only and
+    // has no end-user HAIP issuance yet, so it is not listed at all.
     expect(
-      on.credential_configurations_supported['AuthrimIdentityCredential'].proof_types_supported
+      on.credential_configurations_supported['AuthrimAgeVerification'].proof_types_supported
     ).toEqual({ jwt: { proof_signing_alg_values_supported: ['ES256'] } });
+    expect(on.credential_configurations_supported['AuthrimIdentityCredential']).toBeUndefined();
+    // Without a HAIP wallet nothing can issue the administrator credential (it has no
+    // pre-authorized path), so it is not listed.
     const off = await metadata(null);
-    expect(off.credential_configurations_supported[CONFIGURATION].proof_types_supported).toEqual({
-      jwt: { proof_signing_alg_values_supported: ['ES256'] },
-    });
+    expect(off.credential_configurations_supported[CONFIGURATION]).toBeUndefined();
+  });
+
+  it('publishes no pre-authorized server, deferred endpoint or pre-authorized configuration while the tenant has the flow off', async () => {
+    for (const value of ['disabled', 'unavailable'] as const) {
+      preAuthorizedGateState.value = value;
+      try {
+        const on = (await metadata(allowlist())) as Record<string, unknown> & {
+          authorization_servers: string[];
+          credential_configurations_supported: Record<string, unknown>;
+        };
+        expect(on.authorization_servers, value).toEqual([ISSUER]);
+        expect(on.deferred_credential_endpoint, value).toBeUndefined();
+        expect(Object.keys(on.credential_configurations_supported), value).toEqual([CONFIGURATION]);
+        const off = (await metadata(null)) as Record<string, unknown>;
+        expect(off.authorization_servers, value).toBeUndefined();
+        expect(off.credential_configurations_supported, value).toEqual({});
+      } finally {
+        preAuthorizedGateState.value = 'enabled';
+      }
+    }
   });
 
   it('lists the OP after the pre-authorized server once a wallet is enabled, and only then', async () => {

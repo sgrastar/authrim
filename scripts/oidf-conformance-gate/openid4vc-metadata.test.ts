@@ -14,9 +14,9 @@ function supportedMetadata() {
     credentialIssuer: {
       credential_issuer: targetOrigin,
       credential_configurations_supported: {
-        AuthrimIdentityCredential: {
+        AuthrimAdminCredential: {
           format: 'dc+sd-jwt',
-          scope: 'AuthrimIdentityCredential',
+          scope: 'AuthrimAdminCredential',
           proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['ES256'] } },
         },
       },
@@ -39,8 +39,7 @@ describe('OpenID4VC metadata gap analyzer', () => {
 
   it('reports the current HAIP and Final interoperability gaps independently', () => {
     const metadata = supportedMetadata();
-    metadata.credentialIssuer.credential_configurations_supported.AuthrimIdentityCredential.scope =
-      '';
+    metadata.credentialIssuer.credential_configurations_supported.AuthrimAdminCredential.scope = '';
     metadata.authorizationServer.token_endpoint_auth_methods_supported = ['private_key_jwt'];
     metadata.verifier.client_id_schemes_supported = ['pre-registered'];
 

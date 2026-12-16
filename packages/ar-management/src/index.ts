@@ -59,6 +59,7 @@ import {
   EXPIRED_IDEMPOTENCY_KEYS_CONDITION,
   IDEMPOTENCY_RESERVATION_RETENTION_SECONDS,
   ensureDatabaseAdapter,
+  resolveTenantMetadataContext,
   type DatabaseAdapter,
   createErrorResponse,
   createTenantPlacementWriteFenceResponse,
@@ -380,6 +381,16 @@ import {
   adminWalletAllowlistGetHandler,
   adminWalletAllowlistPutHandler,
 } from './wallet-allowlist-admin';
+import {
+  adminEndUserIssuanceGetHandler,
+  adminEndUserIssuancePutHandler,
+  adminPreAuthorizedIssuanceGetHandler,
+  adminPreAuthorizedIssuancePutHandler,
+} from './credential-issuance-admin';
+import {
+  adminEndUserRevokeByWalletHandler,
+  adminEndUserWalletsListHandler,
+} from './end-user-wallet-revocation-admin';
 import { revokeHandler, batchRevokeHandler } from './revoke';
 import {
   adminUserAssuranceEvidenceCreateHandler,
@@ -586,6 +597,7 @@ import {
   adminCredentialProfileVersionCreateHandler,
   adminCredentialProfilePublishHandler,
   adminCredentialOfferCreateHandler,
+  adminCredentialOfferIssuanceGate,
 } from './admin-credential-profiles';
 import {
   adminScreenCreateHandler,
@@ -934,6 +946,11 @@ import {
   processStatementConsentReferenceAuditJobs,
 } from './statement-consent-reference-audit';
 import { schedulerErrorMeta } from './scheduler-error-meta';
+import {
+  processScheduledEndUserCredentialRevocation,
+  pruneScheduledEndUserCredentialRevocationEvents,
+} from './end-user-credential-revocation-outbox';
+import { noRetryDatabaseAdapter } from './account-store-resolver';
 import { processStatementConsentProjectionJobs } from './statement-consent-projection-jobs';
 import { processTenantDisasterRecoveryLookupReprojection } from './tenant-disaster-recovery-lookup';
 import { processTenantDisasterRecoveryDeletionReassert } from './tenant-disaster-recovery-reassert';
@@ -2728,6 +2745,7 @@ app.post(
 );
 app.post(
   '/api/admin/credential-profiles/:id/offers',
+  adminCredentialOfferIssuanceGate,
   requiredIdempotencyMiddleware({ ttlSeconds: 900 }),
   adminCredentialOfferCreateHandler
 );
@@ -4063,6 +4081,15 @@ app.delete('/api/admin/consent-statements/:sid/versions/:vid', adminConsentVersi
 // Client/SP trust and sign-in confirmation
 app.get('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistGetHandler);
 app.put('/api/admin/wallet-attestation-allowlist', adminWalletAllowlistPutHandler);
+app.get('/api/admin/credential-issuance/end-user', adminEndUserIssuanceGetHandler);
+app.put('/api/admin/credential-issuance/end-user', adminEndUserIssuancePutHandler);
+app.get('/api/admin/credential-issuance/end-user/wallets', adminEndUserWalletsListHandler);
+app.post(
+  '/api/admin/credential-issuance/end-user/revoke-by-wallet',
+  adminEndUserRevokeByWalletHandler
+);
+app.get('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuanceGetHandler);
+app.put('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuancePutHandler);
 app.get('/api/admin/client-trust-policies', adminClientTrustPoliciesListHandler);
 app.put('/api/admin/client-trust-policies', adminClientTrustPolicyUpsertHandler);
 app.get('/api/admin/sign-in-confirmation-policies', adminSignInConfirmationPoliciesListHandler);
@@ -4277,6 +4304,20 @@ app.onError((err, c) => {
   log.error('Unhandled error', {}, err);
   return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
 });
+
+/** A tenant once, however many tenant_core shards its target lists. */
+function endUserRevocationTenantIds(targets: Array<{ tenantId: string }>): string[] {
+  return [...new Set(targets.map((target) => target.tenantId))];
+}
+
+/** The revocation data (setting, credentials, status lists, outbox) is in the tenant metadata DB. */
+async function resolveEndUserRevocationMetadataAdapter(
+  env: Env,
+  tenantId: string
+): Promise<DatabaseAdapter> {
+  const context = await resolveTenantMetadataContext(env, tenantId);
+  return noRetryDatabaseAdapter(context.coreDb, 'end-user-credential-revocation');
+}
 
 async function listMaintenanceTenantIds(
   env: Env,
@@ -4644,6 +4685,24 @@ async function handleCoveredScheduled(
       });
     }
     try {
+      const page = await listMaintenanceTenantIds(
+        env,
+        log,
+        'jobs:end-user-credential-revocation:tenant-cursor'
+      );
+      await processScheduledEndUserCredentialRevocation(
+        env,
+        endUserRevocationTenantIds(page.targets),
+        (tenantId) => resolveEndUserRevocationMetadataAdapter(env, tenantId),
+        log.module('END-USER-CREDENTIAL-REVOCATION')
+      );
+      await env.AUTHRIM_CONFIG!.put(page.cursorKey, page.nextCursor);
+    } catch (error) {
+      log.warn('End-user credential revocation deferred', {
+        ...schedulerErrorMeta(error),
+      });
+    }
+    try {
       const page = await listMaintenanceTenantIds(env, log, 'jobs:service-groups:tenant-cursor');
       await processScheduledServiceGroups(env, page.targets, log.module('SERVICE-GROUPS'));
       await env.AUTHRIM_CONFIG!.put(page.cursorKey, page.nextCursor);
@@ -4791,6 +4850,13 @@ async function handleCoveredScheduled(
       env,
       maintenanceTargets,
       log.module('SAML-CERTIFICATE-NOTICES')
+    );
+
+    // Completed end-user credential revocation events past their 30 days (tenant metadata DB).
+    await pruneScheduledEndUserCredentialRevocationEvents(
+      endUserRevocationTenantIds(maintenanceTargets),
+      (tenantId) => resolveEndUserRevocationMetadataAdapter(env, tenantId),
+      log.module('END-USER-CREDENTIAL-REVOCATION')
     );
 
     log.info('Scheduled maintenance cleanup completed', {

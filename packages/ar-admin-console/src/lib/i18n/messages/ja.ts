@@ -24,6 +24,7 @@ import { jaStorageTopology } from './storage-topology/ja';
 import { jaTeam } from './team/ja';
 import { jaAuthz } from './authz/ja';
 import { jaIpAllowlist } from './ip-allowlist/ja';
+import { jaCredentialIssuance } from './credential-issuance/ja';
 import { jaAccountPages } from './account-pages/ja';
 import { jaMachineAccess } from './machine-access/ja';
 import { jaTenants } from './tenants/ja';
@@ -79,6 +80,7 @@ export const ja = {
 	...jaTeam,
 	...jaAuthz,
 	...jaIpAllowlist,
+	...jaCredentialIssuance,
 	...jaAccountPages,
 	...jaMachineAccess,
 	...jaTenants,
@@ -148,6 +150,7 @@ export const ja = {
 	'nav.set.general': '基本情報',
 	'nav.set.domains': 'カスタムドメイン',
 	'nav.set.compliance': 'コンプライアンス',
+	'nav.set.credentialIssuance': 'クレデンシャル発行',
 	'nav.set.team': '管理者ユーザー',
 	'nav.set.teamGroups': '管理者グループ',
 	'nav.set.teamRoles': '管理者ロール',
@@ -943,47 +946,16 @@ export const ja = {
 	'keyring.page.title': '管理者資格情報を発行する',
 	'keyring.page.desc': '管理者資格情報をウォレットアプリに発行します。',
 	'keyring.back': '個人設定に戻る',
-	'keyring.start.title': '資格情報を発行する',
-	'keyring.start.body':
-		'ボタンを押すとQRコードが表示されます。iPhoneのAuthrim Keyringで読み取ると、確認コードが表示されます。QRコードは短時間だけ有効で、1回しか使えません。',
-	'keyring.start.button': 'Authrim Keyringに追加',
 	'keyring.creating': 'QRコードを作成しています…',
-	'keyring.step1.title': '手順1: QRコードを読み取る',
-	'keyring.step1.body':
-		'iPhoneでAuthrim Keyringを開き、このQRコードを読み取ってください。画面を他の人に見せたり、撮影させたりしないでください。',
-	'keyring.qr.alt': 'Authrim Keyringに管理者資格情報を追加するためのQRコード',
-	'keyring.expiresIn': '有効期限まで{time}',
-	'keyring.step2.title': '手順2: コードをKeyringに入力する',
-	'keyring.step2.body':
-		'KeyringがQRコードを読み取りました。Keyringの画面に次の6桁のコードを入力してください。',
-	'keyring.code.label': '確認コード（6桁）',
-	'keyring.issued.title': '資格情報を発行しました',
-	'keyring.issued.body': 'Keyringに追加された資格情報の鍵を確認してください。',
-	'keyring.confirm.label': '鍵の確認コード',
-	'keyring.confirm.check':
-		'Keyringに表示されている鍵の確認コードが、ここに表示されているコードと同じであることを確認してください。',
-	'keyring.confirm.mismatch':
-		'コードが異なる場合やKeyringに資格情報が追加されていない場合は、第三者にQRコードを使われた可能性があります。下の一覧から資格情報を取り消し、新しいコードを作成してください。',
-	'keyring.ended.failed': '発行に失敗しました',
-	'keyring.ended.failedBody':
-		'資格情報を発行できませんでした。新しいコードを作成してもう一度お試しください。',
-	'keyring.ended.expired': '有効期限が切れました',
-	'keyring.ended.expiredBody': 'QRコードの有効期限が切れました。新しいコードを作成してください。',
-	'keyring.ended.locked': 'ロックされました',
-	'keyring.ended.lockedBody':
-		'コードの入力を間違えた回数が上限に達したため、このQRコードは使えなくなりました。新しいコードを作成してください。',
-	'keyring.again': '新しいコードを作成',
 	'keyring.reauth.button': 'もう一度ログインする',
 	'keyring.error.freshAuth':
 		'この操作を行うには再ログインが必要です。もう一度ログインしてからやり直してください。',
 	'keyring.error.notEligible': 'このアカウントではAuthrim Keyringに資格情報を追加できません。',
 	'keyring.error.unavailable': 'この環境では資格情報の発行が有効になっていません。',
 	'keyring.error.generic': '操作を完了できませんでした。しばらくしてからもう一度お試しください。',
-	'keyring.error.polling':
-		'状態を確認できませんでした。新しいコードを作成してもう一度お試しください。',
 	'keyring.haip.title': 'HAIPウォレットに追加',
 	'keyring.haip.body':
-		'Authrim Keyringの代わりに、この端末のHAIP準拠ウォレットに管理者資格情報を追加します。QRコードや確認コードは不要で、ウォレットを開くだけで進められます。',
+		'Authrim Keyringなど、この端末のHAIP準拠ウォレットに管理者資格情報を追加します。QRコードや確認コードは不要で、ウォレットを開くだけで進められます。',
 	'keyring.haip.button': 'この端末のHAIPウォレットに追加',
 	'keyring.haip.creating': 'ウォレットを開くリンクを準備しています…',
 	'keyring.haip.ready.title': 'ウォレットを開く',
@@ -1030,7 +1002,7 @@ export const ja = {
 	'keyring.refusals.certificate.ca': '認証局',
 	'keyring.credentials.title': '発行済みの資格情報',
 	'keyring.credentials.desc':
-		'Authrim Keyring用に発行された資格情報です。使わなくなったものや心当たりのないものは取り消してください。',
+		'あなたに発行された管理者資格情報です。使わなくなったものや心当たりのないものは取り消してください。',
 	'keyring.credentials.empty': '発行された資格情報はまだありません。',
 	'keyring.credentials.loadFailed': '資格情報を読み込めませんでした。',
 	'keyring.credentials.noCode': '鍵コードなし',
@@ -1042,8 +1014,6 @@ export const ja = {
 	'keyring.credentials.noExpiry': '設定なし',
 	'keyring.credentials.revoke': '取り消す',
 	'keyring.credentials.revokeTitle': '資格情報{code}を取り消しますか？',
-	'keyring.issued.factorNote':
-		'Keyringが現在の資格情報を更新した場合は、鍵の確認コードは変わらず、第2要素もそのまま使えます。コードが変わった場合は新しい鍵になっているため、個人設定でKeyringを第2要素として追加してください。',
 	'keyring.credentials.secondFactor': '第2要素',
 	'keyring.credentials.revokeRemovesFactor':
 		'この資格情報の鍵は第2要素として登録されています。取り消すと、同じ鍵を使う資格情報（更新したものを含む）でも第2要素として使えなくなります。古い資格情報は、取り消さなくても有効期限が過ぎると使えなくなります。',

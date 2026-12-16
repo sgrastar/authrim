@@ -378,6 +378,13 @@ export const TENANT_AREAS: readonly NavArea[] = [
 				group: 'nav.group.basics'
 			},
 			{
+				id: 'credential-issuance',
+				label: 'nav.set.credentialIssuance',
+				group: 'nav.group.basics',
+				// Whether end users may be issued an identity credential (not the admin credential).
+				requires: { permission: 'admin:settings:read' }
+			},
+			{
 				id: 'team',
 				label: 'nav.set.team',
 				group: 'nav.group.admins',

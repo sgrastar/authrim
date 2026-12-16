@@ -403,6 +403,7 @@ async function environment(
                 policyDigest: digest('5'),
                 recordCount: options.bundleHolds,
                 byteCount: 10,
+                schemaEra: null,
                 reconcilesGeneratedRows: false,
               },
             ]

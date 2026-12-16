@@ -43,8 +43,9 @@ export interface ReserveCredentialStatusSlotInput {
   /** How and for whom the credential is issued (core migration 010); legacy callers omit it */
   issuance?: CredentialIssuanceRecord;
   /**
-   * The credential is a HAIP credential: the list it lands on is marked so its tokens keep x5c
-   * for good (`status_lists.haip_signing_required`, never cleared).
+   * The credential is a HAIP credential: it is reserved only on a list marked
+   * `status_lists.haip_signing_required = 1` (its status list tokens keep x5c); every other
+   * credential is reserved only on an unmarked list. A list's kind is fixed when it is created.
    */
   haipSigning?: boolean;
   now?: number;
@@ -94,14 +95,17 @@ function isUniqueConstraintError(error: unknown): boolean {
 async function findUsableList(
   adapter: DatabaseAdapter,
   tenantId: string,
-  purpose: StatusListPurpose
+  purpose: StatusListPurpose,
+  haipSigning: 0 | 1
 ): Promise<ActiveList | null> {
+  // Two separate kinds of list: a HAIP reservation only ever uses a list marked HAIP, any other
+  // reservation only an unmarked one.
   return adapter.queryOne<ActiveList>(
     `SELECT internal_id, public_id AS id, capacity FROM status_lists
       WHERE tenant_id = ? AND purpose = ? AND state = 'active' AND format = ?
-        AND used_count < capacity / 2
+        AND haip_signing_required = ? AND used_count < capacity / 2
       ORDER BY created_at DESC LIMIT 1`,
-    [tenantId, purpose, IETF_TSL_FORMAT]
+    [tenantId, purpose, IETF_TSL_FORMAT, haipSigning]
   );
 }
 
@@ -179,20 +183,20 @@ export async function reserveCredentialStatusSlot(
   const credentialInternalId = crypto.randomUUID();
   // Validated before any write: an incomplete end-user record never reaches the database.
   const issuanceValues = credentialIssuanceRecordValues(input.issuance);
-  // A HAIP issuance always marks its list (status list tokens then carry x5c); the flag is never
-  // cleared once set.
+  // A HAIP issuance uses only HAIP-marked lists (status list tokens then carry x5c), any other
+  // issuance only unmarked ones. A list's flag is set at creation and never changes.
   const haipSigning =
     input.haipSigning === true ||
     input.issuance?.issuanceMode === 'admin_haip' ||
     input.issuance?.issuanceMode === 'end_user_haip'
       ? 1
-      : 0;
+      : (0 as 0 | 1);
   const manager = new StatusListManager(new D1StatusListRepository(adapter));
 
   let collisions = 0;
   let rollovers = 0;
   const decodedLists = new Map<string, DecodedList>();
-  let list = await findUsableList(adapter, tenantId, purpose);
+  let list = await findUsableList(adapter, tenantId, purpose, haipSigning);
 
   while (true) {
     if (!list) {
@@ -201,10 +205,16 @@ export async function reserveCredentialStatusSlot(
       await adapter.execute(
         `UPDATE status_lists SET state = 'sealed', sealed_at = ?, updated_at = ?
           WHERE tenant_id = ? AND purpose = ? AND state = 'active' AND format = ?
-            AND used_count >= capacity / 2`,
-        [sealedAt, sealedAt, tenantId, purpose, IETF_TSL_FORMAT]
+            AND haip_signing_required = ? AND used_count >= capacity / 2`,
+        [sealedAt, sealedAt, tenantId, purpose, IETF_TSL_FORMAT, haipSigning]
       );
-      const created = await manager.createStatusList(tenantId, purpose);
+      const created = await manager.createStatusList(
+        tenantId,
+        purpose,
+        undefined,
+        undefined,
+        haipSigning === 1
+      );
       list = { internal_id: created.internal_id, id: created.id, capacity: created.capacity };
     }
 
@@ -225,11 +235,10 @@ export async function reserveCredentialStatusSlot(
       results = await adapter.batch([
         {
           sql: `UPDATE status_lists
-                   SET used_count = used_count + 1, last_operation_id = ?, updated_at = ?,
-                       haip_signing_required = CASE WHEN ? = 1 THEN 1 ELSE haip_signing_required END
+                   SET used_count = used_count + 1, last_operation_id = ?, updated_at = ?
                  WHERE internal_id = ? AND tenant_id = ? AND state = 'active' AND format = ?
-                   AND used_count < capacity / 2`,
-          params: [operationId, isoNow, haipSigning, list.internal_id, tenantId, IETF_TSL_FORMAT],
+                   AND haip_signing_required = ? AND used_count < capacity / 2`,
+          params: [operationId, isoNow, list.internal_id, tenantId, IETF_TSL_FORMAT, haipSigning],
         },
         {
           sql: `INSERT INTO issued_credentials (
@@ -306,9 +315,10 @@ export async function reserveCredentialStatusSlot(
     if (++rollovers > MAX_LIST_ROLLOVERS) throw new Error('credential_status_slot_unavailable');
     await adapter.execute(
       `UPDATE status_lists SET state = 'sealed', sealed_at = ?, updated_at = ?
-        WHERE internal_id = ? AND tenant_id = ? AND state = 'active' AND used_count >= capacity / 2`,
-      [isoNow, isoNow, list.internal_id, tenantId]
+        WHERE internal_id = ? AND tenant_id = ? AND state = 'active'
+          AND haip_signing_required = ? AND used_count >= capacity / 2`,
+      [isoNow, isoNow, list.internal_id, tenantId, haipSigning]
     );
-    list = await findUsableList(adapter, tenantId, purpose);
+    list = await findUsableList(adapter, tenantId, purpose, haipSigning);
   }
 }

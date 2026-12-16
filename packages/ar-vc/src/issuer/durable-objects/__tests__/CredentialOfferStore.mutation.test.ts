@@ -359,24 +359,6 @@ describe('completing and releasing a reservation', () => {
       lease_expires_at: null,
     });
   });
-
-  it('records the first fetch of a pending offer only', () => {
-    store.createOfferRpc(offerInput());
-    const input = { id: 'o1', tenantId: T, now: NOW + 2000 };
-    expect(store.markOfferFetchedRpc(input)).toBe(true);
-    expect(store.markOfferFetchedRpc({ ...input, now: NOW + 3000 })).toBe(false);
-    expect(offerRow()?.fetched_at).toBe(NOW + 2000);
-    store.createOfferRpc(offerInput({ id: 'o2', preAuthorizedCodeHash: 'c2' }));
-    expect(store.markOfferFetchedRpc({ id: 'o2', tenantId: T, now: NOW + 10 * MIN })).toBe(false);
-    reserve();
-    store.createOfferRpc(offerInput({ id: 'o4', preAuthorizedCodeHash: 'c4' }));
-    expect(() => store.markOfferFetchedRpc({ id: '', tenantId: T, now: 1 })).toThrow(
-      'vci_missing_offer_id'
-    );
-    expect(() => store.markOfferFetchedRpc({ id: 'o4', tenantId: '', now: 1 })).toThrow(
-      'vci_missing_tenant_id'
-    );
-  });
 });
 
 describe('issuance', () => {
@@ -469,99 +451,5 @@ describe('issuance', () => {
     expect(fail()).toBe(true);
     expect(issuance()).toMatchObject({ status: 'failed', updated_at: NOW + 3000 });
     expect(fail()).toBe(false);
-  });
-
-  describe('progress for the owner', () => {
-    const progress = (now = NOW + 2000, userId = 'admin-1') =>
-      store.getAdminOfferProgressRpc({ id: 'o1', tenantId: T, userId, now });
-
-    it('reveals nothing to another admin or about an end-user offer', () => {
-      expect(progress(NOW + 2000, 'someone-else')).toBeNull();
-      expect(
-        store.getAdminOfferProgressRpc({ id: 'x', tenantId: T, userId: 'admin-1', now: NOW })
-      ).toBeNull();
-      store.createOfferRpc(
-        offerInput({
-          id: 'e1',
-          userId: 'admin-1',
-          preAuthorizedCodeHash: 'e',
-          subjectKind: 'end_user',
-        })
-      );
-      expect(
-        store.getAdminOfferProgressRpc({ id: 'e1', tenantId: T, userId: 'admin-1', now: NOW })
-      ).toBeNull();
-    });
-
-    it('walks pending, fetched, token issued, issued and failed', () => {
-      expect(progress()).toEqual({ offerId: 'o1', state: 'pending', expiresAt: NOW + 10 * MIN });
-      store.markOfferFetchedRpc({ id: 'o1', tenantId: T, now: NOW + 1500 });
-      expect(progress()?.state).toBe('fetched');
-      consume();
-      expect(progress()?.state).toBe('token_issued');
-      claim();
-      expect(progress()?.state).toBe('token_issued');
-      complete({ holderJkt: 'jkt-1' });
-      expect(progress()).toEqual({
-        offerId: 'o1',
-        state: 'issued',
-        expiresAt: NOW + 10 * MIN,
-        holderKeyThumbprint: 'jkt-1',
-      });
-    });
-
-    it('reports an issuance without a holder key as token issued, and a failed one as failed', () => {
-      consume();
-      claim();
-      complete({ holderJkt: null });
-      expect(progress()?.state).toBe('token_issued');
-    });
-
-    it('reports a lapsed issuance lease as failed', () => {
-      consume();
-      claim();
-      expect(progress(NOW + 2000 + MIN - 1)?.state).toBe('token_issued');
-      expect(progress(NOW + 2000 + MIN)?.state).toBe('failed');
-    });
-
-    it('reports a processing token exchange as fetched, a locked or expired offer, and the expiry', () => {
-      reserve();
-      expect(progress()?.state).toBe('fetched');
-      expect(progress(NOW + 10 * MIN)?.state).toBe('expired');
-      store.createOfferRpc(
-        offerInput({
-          id: 'o5',
-          userId: 'admin-1',
-          subjectKind: 'admin',
-          preAuthorizedCodeHash: 'c5',
-          txCodeHash: 'tx',
-          maxAttempts: 1,
-        })
-      );
-      store.reserveOfferRpc({
-        id: 'o5',
-        tenantId: T,
-        preAuthorizedCodeHash: 'c5',
-        txCodeHash: 'bad',
-        now: NOW + 1000,
-      });
-      expect(
-        store.getAdminOfferProgressRpc({
-          id: 'o5',
-          tenantId: T,
-          userId: 'admin-1',
-          now: NOW + 1000,
-        })?.state
-      ).toBe('locked');
-      harness.db.prepare("UPDATE credential_offers SET status = 'expired' WHERE id = 'o5'").run();
-      expect(
-        store.getAdminOfferProgressRpc({
-          id: 'o5',
-          tenantId: T,
-          userId: 'admin-1',
-          now: NOW + 1000,
-        })?.state
-      ).toBe('expired');
-    });
   });
 });

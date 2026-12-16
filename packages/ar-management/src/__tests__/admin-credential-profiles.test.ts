@@ -8,6 +8,8 @@ const mocks = vi.hoisted(() => ({
   coreDb: {} as DatabaseAdapter,
   resolveMapping: vi.fn(),
   audit: vi.fn(),
+  preAuthorized: vi.fn(),
+  resolveMetadata: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -28,6 +30,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     resolveRuntimeIdentityMappingBinding: mocks.resolveMapping,
     createAuditLogFromContext: mocks.audit,
     getLogger: () => ({ module: () => ({ warn: vi.fn(), error: vi.fn() }) }),
+    resolveTenantMetadataContext: mocks.resolveMetadata,
+    ensureDatabaseAdapter: (db: unknown) => db,
+    loadPreAuthorizedIssuanceEnabled: mocks.preAuthorized,
   };
 });
 
@@ -37,6 +42,7 @@ vi.mock('../request-issuer', () => ({
 
 import {
   adminCredentialOfferCreateHandler,
+  adminCredentialOfferIssuanceGate,
   adminCredentialProfilePublishHandler,
 } from '../admin-credential-profiles';
 
@@ -54,6 +60,8 @@ function context(
       param: (name: string) => (name === 'id' ? 'profile-1' : 'version-1'),
     },
     get: () => ({ userId: 'admin-1' }),
+    header: () => undefined,
+    set: vi.fn(),
     json: (body: unknown, status = 200) => Response.json(body, { status }),
   } as unknown as Context<{ Bindings: Env }>;
 }
@@ -84,6 +92,8 @@ describe('credential profile publication', () => {
   beforeEach(() => {
     mocks.audit.mockReset().mockResolvedValue(undefined);
     mocks.resolveMapping.mockReset();
+    mocks.preAuthorized.mockReset().mockResolvedValue(true);
+    mocks.resolveMetadata.mockReset().mockResolvedValue({ coreDb: 'metadata-db' });
     mocks.adminDb = {
       queryOne: vi.fn(async (sql: string) =>
         sql.includes('FROM mapping_profiles WHERE') ? profile : version
@@ -269,5 +279,138 @@ describe('credential profile publication', () => {
     expect(response.status).toBe(409);
     expect(mocks.adminDb.transaction).not.toHaveBeenCalled();
     expect(mocks.audit).not.toHaveBeenCalled();
+  });
+});
+
+describe('credential offers from a profile: pre-authorized gate', () => {
+  const published = (credential_configuration_id: string) => {
+    mocks.adminDb = {
+      queryOne: vi.fn(async (sql: string) =>
+        sql.includes('FROM mapping_profiles WHERE')
+          ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
+          : {
+              ...version,
+              credential_configuration_id,
+              lifecycle_state: 'published',
+              snapshot_hash: 'profile-snapshot',
+              issuance_flow_version_id: 'flow-version-issue',
+              issuance_mapping_version_id: 'mapping-version-issue',
+              issuance_mapping_snapshot_hash: 'mapping-snapshot-issue',
+            }
+      ),
+    } as unknown as DatabaseAdapter;
+  };
+
+  beforeEach(() => {
+    mocks.preAuthorized.mockReset().mockResolvedValue(true);
+    mocks.resolveMetadata.mockReset().mockResolvedValue({ coreDb: 'metadata-db' });
+    mocks.resolveMapping.mockReset();
+  });
+
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
+    'refuses an offer for the HAIP-only configuration %s before any claim is read',
+    async (configurationId) => {
+      published(configurationId);
+      const createCredentialOffer = vi.fn();
+      const response = await adminCredentialOfferCreateHandler(
+        context({ VC_ISSUER: { createCredentialOffer } }, { user_id: 'user-1' })
+      );
+      expect(response.status).toBe(409);
+      expect(mocks.resolveMapping).not.toHaveBeenCalled();
+      expect(createCredentialOffer).not.toHaveBeenCalled();
+    }
+  );
+
+  it('refuses an offer while the tenant has pre-authorized issuance off, read from its metadata database', async () => {
+    published('AgeCredential');
+    mocks.preAuthorized.mockResolvedValue(false);
+    const createCredentialOffer = vi.fn();
+    const response = await adminCredentialOfferCreateHandler(
+      context({ VC_ISSUER: { createCredentialOffer } }, { user_id: 'user-1' })
+    );
+    expect(response.status).toBe(409);
+    expect(mocks.resolveMetadata).toHaveBeenCalledWith(expect.anything(), 'tenant-1');
+    expect(mocks.preAuthorized).toHaveBeenCalledWith('metadata-db', 'tenant-1');
+    expect(mocks.resolveMapping).not.toHaveBeenCalled();
+    expect(createCredentialOffer).not.toHaveBeenCalled();
+  });
+
+  it('answers a retryable 503, not a refusal, when the switch cannot be read', async () => {
+    published('AgeCredential');
+    mocks.preAuthorized.mockRejectedValue(new Error('corrupt'));
+    const createCredentialOffer = vi.fn();
+    const response = await adminCredentialOfferCreateHandler(
+      context({ VC_ISSUER: { createCredentialOffer } }, { user_id: 'user-1' })
+    );
+    expect(response.status).toBe(503);
+    expect(createCredentialOffer).not.toHaveBeenCalled();
+  });
+
+  it('refuses ahead of the idempotency middleware, and lets an allowed offer through', async () => {
+    const next = vi.fn(async () => undefined);
+    published('AuthrimIdentityCredential');
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    published('AgeCredential');
+    mocks.preAuthorized.mockResolvedValue(false);
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    mocks.preAuthorized.mockRejectedValue(new Error('corrupt'));
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      503
+    );
+    expect(next).not.toHaveBeenCalled();
+    mocks.preAuthorized.mockResolvedValue(true);
+    expect(await adminCredentialOfferIssuanceGate(context(), next)).toBeUndefined();
+    expect(next).toHaveBeenCalledOnce();
+  });
+
+  it('lets only a published, allowed profile reach the idempotency key', async () => {
+    const next = vi.fn(async () => undefined);
+    mocks.adminDb = {
+      queryOne: vi.fn(async () => ({ ...profile, lifecycle_state: 'disabled' })),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      404
+    );
+    mocks.adminDb = {
+      queryOne: vi.fn(async () => {
+        throw new Error('db down');
+      }),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      503
+    );
+    mocks.adminDb = {
+      queryOne: vi.fn(async (sql: string) =>
+        sql.includes('FROM mapping_profiles WHERE')
+          ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
+          : null
+      ),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    // A published version without its issuance flow version is not usable either.
+    mocks.adminDb = {
+      queryOne: vi.fn(async (sql: string) =>
+        sql.includes('FROM mapping_profiles WHERE')
+          ? { ...profile, lifecycle_state: 'published', current_published_version_id: version.id }
+          : {
+              ...version,
+              lifecycle_state: 'published',
+              snapshot_hash: 'profile-snapshot',
+              issuance_flow_version_id: null,
+              issuance_mapping_version_id: 'mapping-version-issue',
+              issuance_mapping_snapshot_hash: 'mapping-snapshot-issue',
+            }
+      ),
+    } as unknown as DatabaseAdapter;
+    expect(((await adminCredentialOfferIssuanceGate(context(), next)) as Response).status).toBe(
+      409
+    );
+    expect(next).not.toHaveBeenCalled();
   });
 });

@@ -15,6 +15,7 @@ import {
   reserveCredentialStatusSlot,
   transitionCredentialStatus,
   getLogger,
+  haipIssuanceAvailable,
   loadFeatureConfig,
   createCustomClaimSchemaResolver,
   SchemaLoader,
@@ -31,6 +32,7 @@ import {
   verifyKeyAttestation,
 } from '@authrim/ar-lib-core';
 import { extractBearerToken } from '../../utils/bearer';
+import { readPreAuthorizedGateFor } from '../pre-authorized-gate';
 import { sha256Base64url } from '../../utils/crypto';
 import { calculateJwkThumbprint } from '../../utils/jwk-thumbprint';
 import { createVCConfigManager } from '../../utils/vc-config';
@@ -302,7 +304,11 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
     if (opToken) {
       // The OP flow issues the configurations that declare a HAIP key attestation, to the scope
       // the token was granted.
-      if (!configuration.haipKeyAttestation || !opToken.scopes.includes(configuration.scope)) {
+      if (
+        !configuration.haipKeyAttestation ||
+        !haipIssuanceAvailable(configuration.id) ||
+        !opToken.scopes.includes(configuration.scope)
+      ) {
         return vciError(
           c,
           400,
@@ -317,6 +323,12 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
         'invalid_credential_request',
         'credential_configuration_id is not authorized by the access token'
       );
+    } else {
+      // Pre-authorized (Bearer) path: the tenant switch and the HAIP-only rule, also for a token
+      // issued before either changed.
+      const gate = await readPreAuthorizedGateFor(c.env, tenantId, configuration.id);
+      if (gate === 'unavailable') return vciError(c, 503, 'temporarily_unavailable');
+      if (gate === 'disabled') return invalidTokenError(c);
     }
     // The pre-Final single `proof` parameter is not accepted next to `proofs`.
     if (body.proof !== undefined) {
@@ -577,6 +589,23 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
       format: 'dc+sd-jwt',
       holderBinding,
       expiresAt,
+      // Every new row records how it was issued (NULL stays for legacy rows). The administrator
+      // HAIP record also marks the status list for x5c.
+      ...(opToken && isAdminCredential
+        ? {
+            issuance: {
+              credentialConfigurationId: configuration.id,
+              issuanceMode: 'admin_haip' as const,
+            },
+          }
+        : !opToken
+          ? {
+              issuance: {
+                credentialConfigurationId: configuration.id,
+                issuanceMode: 'pre_authorized' as const,
+              },
+            }
+          : {}),
     });
     pendingCredential = { adapter, tenantId, id: reserved.credentialId };
 

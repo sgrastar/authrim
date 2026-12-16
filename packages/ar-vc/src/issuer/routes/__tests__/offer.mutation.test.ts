@@ -31,6 +31,11 @@ vi.mock('../../../request-identifiers', () => ({
 
 import { ShardConfigUnavailableError } from '../../../utils/configured-shard';
 import { credentialOfferRoute } from '../offer';
+import { preAuthorizedGateState } from '../../__tests__/pre-authorized-gate-mock';
+
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 const NOW_MS = 1_800_000_000_000;
 const GRANT = 'urn:ietf:params:oauth:grant-type:pre-authorized_code';
@@ -38,7 +43,7 @@ let stub: { fetch: ReturnType<typeof vi.fn<(request: Request) => Promise<unknown
 
 const offer = (overrides: Record<string, unknown> = {}) => ({
   id: 'offer-1',
-  credentialConfigurationId: 'AuthrimIdentityCredential',
+  credentialConfigurationId: 'AuthrimAgeVerification',
   txCodeRequired: false,
   status: 'pending',
   expiresAt: NOW_MS + 1000,
@@ -88,7 +93,7 @@ describe('credentialOfferRoute', () => {
     expect(result.status).toBe(200);
     expect(result.body).toEqual({
       credential_issuer: 'https://issuer.example.com',
-      credential_configuration_ids: ['AuthrimIdentityCredential'],
+      credential_configuration_ids: ['AuthrimAgeVerification'],
       grants: { [GRANT]: { 'pre-authorized_code': 'code-1' } },
     });
     expect(result.headers.get('Cache-Control')).toBe('no-store');
@@ -119,25 +124,6 @@ describe('credentialOfferRoute', () => {
     await get();
     const request = stub.fetch.mock.calls[0][0] as Request;
     expect(request.url).toBe('https://internal/get?id=offer%2F1%20x&tenant_id=tenant-1');
-  });
-
-  it('records the first fetch for the owner and still answers when that fails', async () => {
-    await get();
-    const record = stub.fetch.mock.calls[1][0] as Request;
-    expect(new URL(record.url).pathname).toBe('/offer/fetched');
-    expect(record.method).toBe('POST');
-    expect(record.headers.get('Content-Type')).toBe('application/json');
-    expect(await record.json()).toEqual({ id: 'offer-1', tenantId: 'tenant-1', now: NOW_MS });
-    stub.fetch.mockImplementation(async (request: Request) => {
-      if (new URL(request.url).pathname === '/get') return answer(offer());
-      throw new Error('store down');
-    });
-    expect((await get()).status).toBe(200);
-    expect(h.logger.warn).toHaveBeenCalledWith(
-      'Failed to record credential offer fetch',
-      {},
-      expect.objectContaining({ message: 'store down' })
-    );
   });
 
   it('hides offers that are unknown, malformed, foreign to the shard config, used or expired', async () => {
@@ -210,4 +196,44 @@ describe('credentialOfferRoute', () => {
       expect.objectContaining({ message: 'boom' })
     );
   });
+});
+
+describe('credentialOfferRoute: pre-authorized issuance gate', () => {
+  it('hides the offer while the tenant has pre-authorized issuance off', async () => {
+    preAuthorizedGateState.value = 'disabled';
+    try {
+      expect(await get('code-1')).toMatchObject(notFound);
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it('answers 503 when the setting cannot be read', async () => {
+    preAuthorizedGateState.value = 'unavailable';
+    try {
+      expect(await get('code-1')).toMatchObject({
+        status: 503,
+        body: { error: 'temporarily_unavailable' },
+      });
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
+  });
+
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential'])(
+    'hides an existing offer of the HAIP-only configuration %s, and records no fetch',
+    async (credentialConfigurationId) => {
+      stub.fetch.mockImplementation(async (request: Request) =>
+        new URL(request.url).pathname === '/get'
+          ? answer(offer({ credentialConfigurationId }))
+          : answer({ marked: true })
+      );
+      expect(await get('code-1')).toMatchObject(notFound);
+      expect(
+        stub.fetch.mock.calls.filter(
+          (call) => new URL((call[0] as Request).url).pathname === '/offer/fetched'
+        )
+      ).toHaveLength(0);
+    }
+  );
 });

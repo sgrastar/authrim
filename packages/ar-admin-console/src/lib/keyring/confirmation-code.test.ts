@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import {
-	base32Encode,
-	base64UrlToBytes,
-	groupTransactionCode,
-	keyConfirmationCode
-} from './confirmation-code';
+import { base32Encode, base64UrlToBytes, keyConfirmationCode } from './confirmation-code';
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 
@@ -49,12 +44,5 @@ describe('keyConfirmationCode', () => {
 		expect(keyConfirmationCode('')).toBeNull();
 		expect(keyConfirmationCode('Zm9v')).toBeNull(); // 3 bytes -> 5 chars
 		expect(keyConfirmationCode('not base64url!')).toBeNull();
-	});
-});
-
-describe('groupTransactionCode', () => {
-	it('groups six digits 3-3 and leaves anything else alone', () => {
-		expect(groupTransactionCode('123456')).toBe('123 456');
-		expect(groupTransactionCode('12345')).toBe('12345');
 	});
 });

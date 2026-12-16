@@ -263,7 +263,7 @@ describe('CredentialOfferStore security state machine', () => {
     credentialProfileId: 'profile-a',
     credentialProfileVersion: 1,
     credentialProfileSnapshotHash: 'abcdefghijklmnopqrstuvwxyzABCDEFG_1234567890-efgh',
-    credentialConfigurationId: 'AuthrimIdentityCredential',
+    credentialConfigurationId: 'AuthrimAgeVerification',
     mappingVersionId: 'mapping-v1',
     mappingSnapshotHash: 'abcdefghijklmnopqrstuvwxyzABCDEFG_1234567890-abcd',
     claimManifestHash: 'manifest-hash',

@@ -2,14 +2,17 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ExecutionContext } from '@cloudflare/workers-types';
 import type { CreateCredentialOfferServiceInput } from '@authrim/ar-lib-core';
 import { VCIssuerEntrypoint } from '../VCIssuerEntrypoint';
-import { isConfiguredShard } from '../../utils/configured-shard';
+import { preAuthorizedGateState } from '../../issuer/__tests__/pre-authorized-gate-mock';
 import type { Env } from '../../types';
+
+vi.mock('../../issuer/pre-authorized-gate', async () =>
+  (await import('../../issuer/__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
 
 type GetStore =
   (typeof import('../../utils/credential-offer-sharding'))['getCredentialOfferStoreForNewOffer'];
 const mocks = vi.hoisted(() => ({
   createOfferRpc: vi.fn(),
-  getAdminOfferProgressRpc: vi.fn(),
   getStore: vi.fn(),
   getById: vi.fn(),
 }));
@@ -97,7 +100,7 @@ describe('VCIssuerEntrypoint', () => {
   beforeEach(() => {
     createOfferRpc.mockReset().mockResolvedValue({});
     getStore.mockReset().mockResolvedValue({
-      stub: { createOfferRpc, getAdminOfferProgressRpc: mocks.getAdminOfferProgressRpc },
+      stub: { createOfferRpc },
       offerId: 'g1:apac:0:co_12345678-1234-1234-1234-123456789abc',
       resolution: { generation: 1, regionKey: 'apac', shardIndex: 0 },
       instanceName: 'tenant-a:apac:credoffer:0',
@@ -157,116 +160,29 @@ describe('VCIssuerEntrypoint', () => {
     expect(getStore).not.toHaveBeenCalled();
   });
 
-  describe('createAdminCredentialOffer', () => {
-    const adminInput = () => ({
-      tenantId: 'tenant-a',
-      adminUserId: 'admin-1',
-      credentialIssuer: 'https://tenant-a.example.com/',
-    });
+  it.each(['AuthrimIdentityCredential', 'AuthrimAdminCredential', ' AuthrimIdentityCredential '])(
+    'refuses the HAIP-only configuration %j before allocating durable state',
+    async (credentialConfigurationId) => {
+      await expect(
+        createEntrypoint().createCredentialOffer(await signedInput({ credentialConfigurationId }))
+      ).rejects.toThrow('reserved_credential_configuration');
+      expect(getStore).not.toHaveBeenCalled();
+    }
+  );
 
-    it('forces a transaction code, a 300 s lifetime, the reserved configuration and no claims', async () => {
-      const before = Date.now();
-      const result = await createEntrypoint().createAdminCredentialOffer(adminInput());
-
-      expect(result.transactionCode).toMatch(/^\d{6}$/);
-      expect(result.credentialOfferUri).toMatch(
-        /^https:\/\/tenant-a\.example\.com\/vci\/offers\/g1%3Aapac%3A0%3Aco_/
+  it.each([
+    ['disabled', 'pre_authorized_issuance_disabled'],
+    ['unavailable', 'credential_issuance_settings_unavailable'],
+  ] as const)('refuses an offer while the tenant switch is %s', async (value, error) => {
+    preAuthorizedGateState.value = value;
+    try {
+      await expect(createEntrypoint().createCredentialOffer(await signedInput())).rejects.toThrow(
+        error
       );
-      expect(result.credentialOffer).toBe(
-        `openid-credential-offer://?credential_offer_uri=${encodeURIComponent(result.credentialOfferUri)}`
-      );
-      expect(result.expiresAt - before).toBeGreaterThanOrEqual(300_000);
-      expect(result.expiresAt - Date.now()).toBeLessThanOrEqual(300_000);
-
-      const stored = createOfferRpc.mock.calls[0]?.[0] as Record<string, unknown>;
-      expect(stored).toMatchObject({
-        tenantId: 'tenant-a',
-        userId: 'admin-1',
-        subjectKind: 'admin',
-        credentialConfigurationId: 'AuthrimAdminCredential',
-        credentialProfileId: 'admin',
-        credentialProfileVersion: 1,
-        mappingVersionId: 'admin',
-        claims: {},
-      });
-      // No email or name travels with the offer; only hashes of the one-time secrets are stored.
-      expect(JSON.stringify(stored)).not.toMatch(/email|"name"/);
-      expect(stored.txCodeHash).toEqual(expect.any(String));
-      expect(stored.txCodeHash).not.toBe(result.transactionCode);
-      expect(stored.claimManifestHash).toMatch(/^[A-Za-z0-9_-]{43}$/);
-    });
-
-    it('rejects an insecure issuer, a bad tenant or an unsafe admin id before storing anything', async () => {
-      const entrypoint = createEntrypoint();
-      await expect(
-        entrypoint.createAdminCredentialOffer({
-          ...adminInput(),
-          credentialIssuer: 'http://x.example',
-        })
-      ).rejects.toThrow('invalid_credential_issuer');
-      await expect(
-        entrypoint.createAdminCredentialOffer({ ...adminInput(), tenantId: '../etc' })
-      ).rejects.toThrow('invalid_tenant_id');
-      await expect(
-        entrypoint.createAdminCredentialOffer({ ...adminInput(), adminUserId: ' ' })
-      ).rejects.toThrow('invalid_admin_user_id');
-      expect(createOfferRpc).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('getAdminCredentialOfferStatus', () => {
-    const query = {
-      tenantId: 'tenant-a',
-      adminUserId: 'admin-1',
-      offerId: 'g1:apac:0:co_12345678-1234-1234-1234-123456789abc',
-    };
-
-    beforeEach(() => {
-      mocks.getAdminOfferProgressRpc.mockReset();
-      mocks.getById.mockReset().mockReturnValue({
-        stub: { getAdminOfferProgressRpc: mocks.getAdminOfferProgressRpc },
-        resolution: { generation: 1, regionKey: 'apac', shardIndex: 0 },
-      });
-    });
-
-    it('asks the offer store for exactly this tenant and admin and relays the state', async () => {
-      mocks.getAdminOfferProgressRpc.mockResolvedValue({
-        offerId: query.offerId,
-        state: 'issued',
-        expiresAt: 123,
-        holderKeyThumbprint: 'thumb',
-      });
-      await expect(createEntrypoint().getAdminCredentialOfferStatus(query)).resolves.toEqual({
-        offerId: query.offerId,
-        state: 'issued',
-        expiresAt: 123,
-        holderKeyThumbprint: 'thumb',
-      });
-      expect(mocks.getAdminOfferProgressRpc).toHaveBeenCalledWith({
-        id: query.offerId,
-        tenantId: 'tenant-a',
-        userId: 'admin-1',
-        now: expect.any(Number) as number,
-      });
-    });
-
-    it('returns null for an offer id naming an unconfigured shard without calling a store', async () => {
-      vi.mocked(isConfiguredShard).mockResolvedValueOnce(false);
-      await expect(createEntrypoint().getAdminCredentialOfferStatus(query)).resolves.toBeNull();
-      expect(mocks.getAdminOfferProgressRpc).not.toHaveBeenCalled();
-    });
-
-    it('returns null for an offer of another admin or tenant, and for a malformed offer id', async () => {
-      mocks.getAdminOfferProgressRpc.mockResolvedValue(null);
-      await expect(createEntrypoint().getAdminCredentialOfferStatus(query)).resolves.toBeNull();
-
-      mocks.getById.mockImplementation(() => {
-        throw new Error('Invalid region-sharded credential offer ID format');
-      });
-      await expect(
-        createEntrypoint().getAdminCredentialOfferStatus({ ...query, offerId: 'nope' })
-      ).resolves.toBeNull();
-    });
+      expect(getStore).not.toHaveBeenCalled();
+    } finally {
+      preAuthorizedGateState.value = 'enabled';
+    }
   });
 });
 
@@ -276,37 +192,28 @@ describe('VC issuer RPC source guard', () => {
     createOfferRpc.mockClear();
     const entrypoint = new VCIssuerEntrypoint(
       {} as ExecutionContext,
-      { ENABLE_SAML_DR_EXPORT: 'true' } as Env
+      { ENABLE_SAML_DR_EXPORT: 'true', VC_PROFILE_CONTRACT_HMAC_SECRET: CONTRACT_SECRET } as Env
     );
-    await expect(entrypoint.createCredentialOffer(validInput())).rejects.toThrow(
+    await expect(entrypoint.createCredentialOffer(await signedInput())).rejects.toThrow(
       'saml_dr_writer_unavailable'
     );
     expect(getStore).not.toHaveBeenCalled();
     expect(createOfferRpc).not.toHaveBeenCalled();
   });
 
-  it('applies the same admission guard to the admin offer methods', async () => {
-    getStore.mockClear();
-    createOfferRpc.mockClear();
+  it('checks the input before taking the permit', async () => {
+    const acquire = vi.fn();
     const entrypoint = new VCIssuerEntrypoint(
       {} as ExecutionContext,
-      { ENABLE_SAML_DR_EXPORT: 'true' } as Env
+      {
+        ENABLE_SAML_DR_EXPORT: 'true',
+        VC_PROFILE_CONTRACT_HMAC_SECRET: CONTRACT_SECRET,
+        SAML_DR_MUTATION_CONTROL: { acquireEnvironmentBackupMutationPermit: acquire },
+      } as unknown as Env
     );
-    await expect(
-      entrypoint.createAdminCredentialOffer({
-        tenantId: 'tenant-a',
-        adminUserId: 'admin-1',
-        credentialIssuer: 'https://tenant-a.example.com',
-      })
-    ).rejects.toThrow('saml_dr_writer_unavailable');
-    await expect(
-      entrypoint.getAdminCredentialOfferStatus({
-        tenantId: 'tenant-a',
-        adminUserId: 'admin-1',
-        offerId: 'g1:apac:0:co_12345678-1234-1234-1234-123456789abc',
-      })
-    ).rejects.toThrow('saml_dr_writer_unavailable');
-    expect(getStore).not.toHaveBeenCalled();
-    expect(createOfferRpc).not.toHaveBeenCalled();
+    await expect(entrypoint.createCredentialOffer(validInput())).rejects.toThrow(
+      'invalid_credential_profile_contract'
+    );
+    expect(acquire).not.toHaveBeenCalled();
   });
 });

@@ -4,6 +4,7 @@ import type { SqliteDatasetInspectionPolicy } from './sqlite-dataset-inspector';
 import type { TenantBundleManifest } from './bundle-manifest';
 import { DatabaseTenantBundleReferenceIndex } from './validation-index';
 import { inspectSqliteInputRow } from './sqlite-input-inspection';
+import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import {
   assertTenantBackupSqliteRowFits,
   TENANT_BACKUP_CONTAINER_MAX_ROW_BYTES,
@@ -19,6 +20,8 @@ interface Cursor {
   datasetId: string;
   sourceCursor: string | null;
   rows: number;
+  /** Old or current schema of the dataset so far; carried so a resumed run keeps the judgement. */
+  era?: 'legacy' | 'current';
 }
 
 const VALIDATION_BATCH_ROWS = 1000;
@@ -58,8 +61,11 @@ export async function runSqliteInputValidationStep(
   }
   if (
     !cursor ||
-    Object.keys(cursor).sort().join(',') !==
-      'bundleId,datasetId,rows,sessionId,sourceCursor,version' ||
+    ![
+      'bundleId,datasetId,rows,sessionId,sourceCursor,version',
+      'bundleId,datasetId,era,rows,sessionId,sourceCursor,version',
+    ].includes(Object.keys(cursor).sort().join(',')) ||
+    (cursor.era !== undefined && cursor.era !== 'legacy' && cursor.era !== 'current') ||
     cursor.version !== 1 ||
     cursor.sessionId !== input.sessionId ||
     cursor.bundleId !== input.manifest.bundleId ||
@@ -106,6 +112,7 @@ export async function runSqliteInputValidationStep(
   const batched = Boolean(input.database.batch);
   let sourceCursor = cursor.sourceCursor;
   let rows = cursor.rows;
+  let era = cursor.era;
   let bytes = 0;
   let complete = false;
   let prepared: Array<{ rowJson: string; nextCursor: string }> | undefined;
@@ -125,7 +132,12 @@ export async function runSqliteInputValidationStep(
       if (size > TENANT_BACKUP_CONTAINER_MAX_ROW_BYTES)
         throw new Error('backup_sqlite_row_too_large');
       if (prepared.length && preparedBytes + size > VALIDATION_BATCH_BYTES) break;
-      if (input.policy.dataset.store === 'database') assertTenantBackupSqliteRowFits(row.rowJson);
+      // An older row grows by its filled-in columns before restore writes it; check that form too.
+      if (input.policy.dataset.store === 'database') {
+        assertTenantBackupSqliteRowFits(row.rowJson);
+        const upgraded = upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson);
+        if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+      }
       prepared.push(row);
       preparedBytes += size;
       next = row.nextCursor;
@@ -155,8 +167,16 @@ export async function runSqliteInputValidationStep(
     if (rowBytes > TENANT_BACKUP_CONTAINER_MAX_ROW_BYTES)
       throw new Error('backup_sqlite_row_too_large');
     // SQL rows must also fit the restore target, or restore would fail on them much later.
-    if (input.policy.dataset.store === 'database') assertTenantBackupSqliteRowFits(row.rowJson);
+    if (input.policy.dataset.store === 'database') {
+      assertTenantBackupSqliteRowFits(row.rowJson);
+      const upgraded = upgradeLegacySqliteRowJson(input.policy.dataset.id, row.rowJson);
+      if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+    }
     if (count > 0 && bytes + rowBytes > VALIDATION_BATCH_BYTES) break;
+    // A dataset is wholly old or wholly current schema: a mix or a partial column set is refused.
+    const rowEra = legacySchemaEra(input.policy.dataset.id, row.rowJson);
+    if (rowEra === 'partial' || (rowEra && era && rowEra !== era)) fail();
+    era ??= rowEra;
     const recordCount = records.length;
     const referenceCount = references.length;
     await inspectSqliteInputRow({
@@ -183,7 +203,7 @@ export async function runSqliteInputValidationStep(
   await assertPinned();
   return {
     phase: complete ? 'advance_validation_dataset' : 'validate_sqlite_dataset',
-    cursor: JSON.stringify({ ...cursor, rows, sourceCursor }),
+    cursor: JSON.stringify({ ...cursor, rows, sourceCursor, ...(era ? { era } : {}) }),
     disposition: 'continue',
   };
 }

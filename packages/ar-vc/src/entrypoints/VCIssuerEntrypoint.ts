@@ -1,15 +1,11 @@
-import { isConfiguredShard } from '../utils/configured-shard';
 import { runSamlDrCoveredOperation } from '@authrim/ar-lib-core/services/tenant-portability/saml-dr-writer';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import type {
-  AdminCredentialOfferStatus,
   AdminPresentationRef,
   AdminPresentationResult,
   AdminPresentationStatus,
   CreateAdminPresentationInput,
   CreateAdminPresentationResult,
-  CreateAdminCredentialOfferServiceInput,
-  CreateAdminCredentialOfferServiceResult,
   CreateCredentialOfferServiceInput,
   CreateCredentialOfferServiceResult,
   CreateHaipLoginInput,
@@ -17,7 +13,11 @@ import type {
   HaipLoginRef,
   HaipLoginResult,
 } from '@authrim/ar-lib-core';
-import { ADMIN_CREDENTIAL_CONFIGURATION_ID, isValidTenantIdentifier } from '@authrim/ar-lib-core';
+import {
+  HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
+  isValidTenantIdentifier,
+} from '@authrim/ar-lib-core';
+import { readPreAuthorizedGate } from '../issuer/pre-authorized-gate';
 import type { Env } from '../types';
 import {
   consumeAdminPresentation,
@@ -30,13 +30,9 @@ import {
   createHaipLoginRequest,
   getHaipLoginStatus,
 } from '../verifier/haip-login/haip-login-service';
-import type {
-  AdminOfferProgress,
-  CreateCredentialOfferInput,
-} from '../issuer/durable-objects/CredentialOfferStore';
+import type { CreateCredentialOfferInput } from '../issuer/durable-objects/CredentialOfferStore';
 import {
   generatePreAuthorizedCode,
-  getCredentialOfferStoreById,
   getCredentialOfferStoreForNewOffer,
 } from '../utils/credential-offer-sharding';
 import { generateRandomString, hashTransactionCode, sha256Base64url } from '../utils/crypto';
@@ -49,29 +45,8 @@ const MAX_CLAIMS = 128;
 const SAFE_IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/;
 const SNAPSHOT_HASH = /^[A-Za-z0-9_-]{32,128}$/;
 
-/** Admin offers always require a 6-digit transaction code and live five minutes. */
-const ADMIN_OFFER_EXPIRY_SECONDS = 300;
-
-/**
- * Fixed values stored in the offer columns that are NOT NULL for Credential Profile offers
- * (profile, mapping, claim manifest). Admin offers carry no profile and no claims: the credential's
- * claims come from the issuance-time eligibility check. The hashes are digests of constant strings
- * so the columns hold valid-looking, non-secret evidence that can never match a real profile.
- */
-const ADMIN_OFFER_PROFILE_ID = 'admin';
-const ADMIN_OFFER_PROFILE_VERSION = 1;
-const ADMIN_OFFER_MAPPING_VERSION_ID = 'admin';
-const ADMIN_OFFER_SNAPSHOT_CONTRACT = 'authrim:admin-credential-offer-profile:v1';
-const ADMIN_OFFER_MAPPING_CONTRACT = 'authrim:admin-credential-offer-mapping:v1';
-
 type CredentialOfferStoreRpcStub = {
   createOfferRpc(input: CreateCredentialOfferInput): Promise<unknown>;
-  getAdminOfferProgressRpc(input: {
-    id: string;
-    tenantId: string;
-    userId: string;
-    now: number;
-  }): Promise<AdminOfferProgress | null>;
 };
 
 function requireIdentifier(value: string, field: string): string {
@@ -177,160 +152,123 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
   async createCredentialOffer(
     input: CreateCredentialOfferServiceInput
   ): Promise<CreateCredentialOfferServiceResult> {
-    return runSamlDrCoveredOperation(this.env, this.ctx, async (env) => {
-      if (!isValidTenantIdentifier(input.tenantId)) {
-        throw new Error('invalid_tenant_id');
-      }
-      const userId = requireIdentifier(input.userId, 'user_id');
-      const credentialProfileId = requireIdentifier(
-        input.credentialProfileId,
-        'credential_profile_id'
+    // Input checks have no side effect and run before the replication permit: an exception inside
+    // the permit is kept as an unconfirmed write. Inside it, a refusal is returned as a value and
+    // thrown only after the permit completed.
+    if (!isValidTenantIdentifier(input.tenantId)) throw new Error('invalid_tenant_id');
+    const userId = requireIdentifier(input.userId, 'user_id');
+    const credentialProfileId = requireIdentifier(
+      input.credentialProfileId,
+      'credential_profile_id'
+    );
+    const credentialConfigurationId = requireIdentifier(
+      input.credentialConfigurationId,
+      'credential_configuration_id'
+    );
+    // Identity and administrator credentials are issued over HAIP only; Credential Profiles
+    // cannot offer them. Decided on the normalised id that is stored.
+    if (HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS.has(credentialConfigurationId)) {
+      throw new Error('reserved_credential_configuration');
+    }
+    const mappingVersionId = requireIdentifier(input.mappingVersionId, 'mapping_version_id');
+    if (
+      !Number.isSafeInteger(input.credentialProfileVersion) ||
+      input.credentialProfileVersion < 1
+    ) {
+      throw new Error('invalid_credential_profile_version');
+    }
+    if (!SNAPSHOT_HASH.test(input.mappingSnapshotHash)) {
+      throw new Error('invalid_mapping_snapshot_hash');
+    }
+    if (!SNAPSHOT_HASH.test(input.credentialProfileSnapshotHash)) {
+      throw new Error('invalid_credential_profile_snapshot_hash');
+    }
+    const credentialIssuer = normalizeIssuer(input.credentialIssuer);
+    const validated = validateClaims(input.claims, input.claimManifest);
+    if (!(await verifyProfileContract(this.env, input, validated.manifest))) {
+      throw new Error('invalid_credential_profile_contract');
+    }
+    const claimManifestHash = await sha256Base64url(JSON.stringify(validated.manifest));
+    const requestedExpiry = input.expiresInSeconds ?? DEFAULT_EXPIRY_SECONDS;
+    if (!Number.isFinite(requestedExpiry)) {
+      throw new Error('invalid_offer_expiry');
+    }
+    const expiresInSeconds = Math.min(
+      Math.max(Math.trunc(requestedExpiry), MIN_EXPIRY_SECONDS),
+      MAX_EXPIRY_SECONDS
+    );
+
+    // A permit that fails while the setting was being read (a failed read is an unconfirmed write)
+    // created no offer, so the caller may retry; later failures are reported as they are.
+    const progress: { stage: 'admission' | 'settings' | 'offer' } = { stage: 'admission' };
+    let outcome: CreateCredentialOfferServiceResult | { refusal: string };
+    try {
+      outcome = await runSamlDrCoveredOperation(
+        this.env,
+        this.ctx,
+        async (env): Promise<CreateCredentialOfferServiceResult | { refusal: string }> => {
+          progress.stage = 'settings';
+          const gate = await readPreAuthorizedGate(env, input.tenantId);
+          if (gate === 'unavailable')
+            return { refusal: 'credential_issuance_settings_unavailable' };
+          if (gate === 'disabled') return { refusal: 'pre_authorized_issuance_disabled' };
+          progress.stage = 'offer';
+          const createdAt = Date.now();
+          const expiresAt = createdAt + expiresInSeconds * 1000;
+          const { stub, offerId } = await getCredentialOfferStoreForNewOffer(
+            env,
+            input.tenantId,
+            userId,
+            crypto.randomUUID()
+          );
+          const preAuthorizedCode = generatePreAuthorizedCode(offerId, generateRandomString(32));
+          const transactionCode = input.transactionCodeRequired
+            ? generateNumericTransactionCode()
+            : undefined;
+
+          await (stub as unknown as CredentialOfferStoreRpcStub).createOfferRpc({
+            id: offerId,
+            tenantId: input.tenantId,
+            userId,
+            credentialProfileId,
+            credentialProfileVersion: input.credentialProfileVersion,
+            credentialProfileSnapshotHash: input.credentialProfileSnapshotHash,
+            credentialConfigurationId,
+            mappingVersionId,
+            mappingSnapshotHash: input.mappingSnapshotHash,
+            claimManifestHash,
+            claims: JSON.parse(validated.claimsJson) as Record<string, unknown>,
+            preAuthorizedCodeHash: await sha256Base64url(preAuthorizedCode),
+            txCodeHash: transactionCode
+              ? await hashTransactionCode(
+                  env.VC_TRANSACTION_CODE_HMAC_SECRET,
+                  input.tenantId,
+                  offerId,
+                  transactionCode
+                )
+              : undefined,
+            createdAt,
+            expiresAt,
+          });
+
+          const credentialOfferUri = `${credentialIssuer}/vci/offers/${encodeURIComponent(preAuthorizedCode)}`;
+          return {
+            offerId,
+            credentialOfferUri,
+            credentialOffer: toCredentialOfferQrValue(credentialOfferUri),
+            expiresAt,
+            claimManifestHash,
+            ...(transactionCode ? { transactionCode } : {}),
+          };
+        }
       );
-      const credentialConfigurationId = requireIdentifier(
-        input.credentialConfigurationId,
-        'credential_configuration_id'
-      );
-      // Admin credentials have their own issuance path; Credential Profiles cannot offer them.
-      if (credentialConfigurationId === ADMIN_CREDENTIAL_CONFIGURATION_ID) {
-        throw new Error('reserved_credential_configuration');
-      }
-      const mappingVersionId = requireIdentifier(input.mappingVersionId, 'mapping_version_id');
-      if (
-        !Number.isSafeInteger(input.credentialProfileVersion) ||
-        input.credentialProfileVersion < 1
-      ) {
-        throw new Error('invalid_credential_profile_version');
-      }
-      if (!SNAPSHOT_HASH.test(input.mappingSnapshotHash)) {
-        throw new Error('invalid_mapping_snapshot_hash');
-      }
-      if (!SNAPSHOT_HASH.test(input.credentialProfileSnapshotHash)) {
-        throw new Error('invalid_credential_profile_snapshot_hash');
-      }
-      const credentialIssuer = normalizeIssuer(input.credentialIssuer);
-      const validated = validateClaims(input.claims, input.claimManifest);
-      if (!(await verifyProfileContract(env, input, validated.manifest))) {
-        throw new Error('invalid_credential_profile_contract');
-      }
-      const claimManifestHash = await sha256Base64url(JSON.stringify(validated.manifest));
-
-      const requestedExpiry = input.expiresInSeconds ?? DEFAULT_EXPIRY_SECONDS;
-      if (!Number.isFinite(requestedExpiry)) {
-        throw new Error('invalid_offer_expiry');
-      }
-      const expiresInSeconds = Math.min(
-        Math.max(Math.trunc(requestedExpiry), MIN_EXPIRY_SECONDS),
-        MAX_EXPIRY_SECONDS
-      );
-      const createdAt = Date.now();
-      const expiresAt = createdAt + expiresInSeconds * 1000;
-      const { stub, offerId } = await getCredentialOfferStoreForNewOffer(
-        env,
-        input.tenantId,
-        userId,
-        crypto.randomUUID()
-      );
-      const preAuthorizedCode = generatePreAuthorizedCode(offerId, generateRandomString(32));
-      const transactionCode = input.transactionCodeRequired
-        ? generateNumericTransactionCode()
-        : undefined;
-
-      await (stub as unknown as CredentialOfferStoreRpcStub).createOfferRpc({
-        id: offerId,
-        tenantId: input.tenantId,
-        userId,
-        credentialProfileId,
-        credentialProfileVersion: input.credentialProfileVersion,
-        credentialProfileSnapshotHash: input.credentialProfileSnapshotHash,
-        credentialConfigurationId,
-        mappingVersionId,
-        mappingSnapshotHash: input.mappingSnapshotHash,
-        claimManifestHash,
-        claims: JSON.parse(validated.claimsJson) as Record<string, unknown>,
-        preAuthorizedCodeHash: await sha256Base64url(preAuthorizedCode),
-        txCodeHash: transactionCode
-          ? await hashTransactionCode(
-              env.VC_TRANSACTION_CODE_HMAC_SECRET,
-              input.tenantId,
-              offerId,
-              transactionCode
-            )
-          : undefined,
-        createdAt,
-        expiresAt,
-      });
-
-      const credentialOfferUri = `${credentialIssuer}/vci/offers/${encodeURIComponent(preAuthorizedCode)}`;
-      return {
-        offerId,
-        credentialOfferUri,
-        credentialOffer: toCredentialOfferQrValue(credentialOfferUri),
-        expiresAt,
-        claimManifestHash,
-        ...(transactionCode ? { transactionCode } : {}),
-      };
-    });
-  }
-
-  /**
-   * Offer of the admin credential to an administrator's own wallet (design D4). The transaction
-   * code is always required and the offer stores no claims: `email` and `name` come from the
-   * eligibility check at issuance time.
-   */
-  async createAdminCredentialOffer(
-    input: CreateAdminCredentialOfferServiceInput
-  ): Promise<CreateAdminCredentialOfferServiceResult> {
-    return runSamlDrCoveredOperation(this.env, this.ctx, async (env) => {
-      if (!isValidTenantIdentifier(input.tenantId)) {
-        throw new Error('invalid_tenant_id');
-      }
-      const adminUserId = requireIdentifier(input.adminUserId, 'admin_user_id');
-      const credentialIssuer = normalizeIssuer(input.credentialIssuer);
-
-      const createdAt = Date.now();
-      const expiresAt = createdAt + ADMIN_OFFER_EXPIRY_SECONDS * 1000;
-      const { stub, offerId } = await getCredentialOfferStoreForNewOffer(
-        env,
-        input.tenantId,
-        adminUserId,
-        crypto.randomUUID()
-      );
-      const preAuthorizedCode = generatePreAuthorizedCode(offerId, generateRandomString(32));
-      const transactionCode = generateNumericTransactionCode();
-
-      await (stub as unknown as CredentialOfferStoreRpcStub).createOfferRpc({
-        id: offerId,
-        tenantId: input.tenantId,
-        userId: adminUserId,
-        subjectKind: 'admin',
-        credentialProfileId: ADMIN_OFFER_PROFILE_ID,
-        credentialProfileVersion: ADMIN_OFFER_PROFILE_VERSION,
-        credentialProfileSnapshotHash: await sha256Base64url(ADMIN_OFFER_SNAPSHOT_CONTRACT),
-        credentialConfigurationId: ADMIN_CREDENTIAL_CONFIGURATION_ID,
-        mappingVersionId: ADMIN_OFFER_MAPPING_VERSION_ID,
-        mappingSnapshotHash: await sha256Base64url(ADMIN_OFFER_MAPPING_CONTRACT),
-        claimManifestHash: await sha256Base64url(JSON.stringify([])),
-        claims: {},
-        preAuthorizedCodeHash: await sha256Base64url(preAuthorizedCode),
-        txCodeHash: await hashTransactionCode(
-          env.VC_TRANSACTION_CODE_HMAC_SECRET,
-          input.tenantId,
-          offerId,
-          transactionCode
-        ),
-        createdAt,
-        expiresAt,
-      });
-
-      const credentialOfferUri = `${credentialIssuer}/vci/offers/${encodeURIComponent(preAuthorizedCode)}`;
-      return {
-        offerId,
-        credentialOfferUri,
-        credentialOffer: toCredentialOfferQrValue(credentialOfferUri),
-        expiresAt,
-        transactionCode,
-      };
-    });
+    } catch (error) {
+      if (progress.stage === 'settings')
+        throw new Error('credential_issuance_settings_unavailable');
+      throw error;
+    }
+    if ('refusal' in outcome) throw new Error(outcome.refusal);
+    return outcome;
   }
 
   /** Start a login by a HAIP presentation. */
@@ -394,55 +332,14 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
         : { outcome: outcome.kind };
     });
   }
-
-  /** Null unless the offer is an admin offer of exactly this tenant and administrator. */
-  async getAdminCredentialOfferStatus(input: {
-    tenantId: string;
-    adminUserId: string;
-    offerId: string;
-  }): Promise<AdminCredentialOfferStatus | null> {
-    return runSamlDrCoveredOperation(this.env, this.ctx, async (env) => {
-      if (!isValidTenantIdentifier(input.tenantId)) {
-        throw new Error('invalid_tenant_id');
-      }
-      const adminUserId = requireIdentifier(input.adminUserId, 'admin_user_id');
-      let store: ReturnType<typeof getCredentialOfferStoreById>;
-      try {
-        store = getCredentialOfferStoreById(env, input.offerId, input.tenantId);
-      } catch {
-        return null;
-      }
-      // The offer ID comes from the admin console's URL: never address an unconfigured shard.
-      if (!(await isConfiguredShard(env, input.tenantId, store.resolution))) return null;
-      const stub = store.stub as unknown as CredentialOfferStoreRpcStub;
-      const progress = await stub.getAdminOfferProgressRpc({
-        id: input.offerId,
-        tenantId: input.tenantId,
-        userId: adminUserId,
-        now: Date.now(),
-      });
-      return progress
-        ? {
-            offerId: progress.offerId,
-            state: progress.state,
-            expiresAt: progress.expiresAt,
-            ...(progress.holderKeyThumbprint
-              ? { holderKeyThumbprint: progress.holderKeyThumbprint }
-              : {}),
-          }
-        : null;
-    });
-  }
 }
 
 export const SAML_DR_WRITER_SURFACES = [
   'rpc:VCIssuerEntrypoint.consumeAdminPresentation',
   'rpc:VCIssuerEntrypoint.consumeHaipLoginResult',
-  'rpc:VCIssuerEntrypoint.createAdminCredentialOffer',
   'rpc:VCIssuerEntrypoint.createAdminPresentationRequest',
   'rpc:VCIssuerEntrypoint.createCredentialOffer',
   'rpc:VCIssuerEntrypoint.createHaipLoginRequest',
-  'rpc:VCIssuerEntrypoint.getAdminCredentialOfferStatus',
   'rpc:VCIssuerEntrypoint.getAdminPresentationStatus',
   'rpc:VCIssuerEntrypoint.getHaipLoginStatus',
   'rpc:VCIssuerEntrypoint.submitAdminPresentationResponse',

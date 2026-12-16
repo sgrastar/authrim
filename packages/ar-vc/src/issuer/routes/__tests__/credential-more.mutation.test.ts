@@ -89,9 +89,13 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
 
 import { credentialRoute } from '../credential';
 
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
+
 const NOW_MS = 1_800_000_000_000;
 const NOW = NOW_MS / 1000;
-const IDENTITY = 'AuthrimIdentityCredential';
+const IDENTITY = 'AuthrimAgeVerification';
 const HOLDER = { kty: 'EC', crv: 'P-256', x: 'x', y: 'y' };
 
 interface Stub {
@@ -112,7 +116,7 @@ const callsTo = (stub: Stub, path: string) =>
 const offerBody = (overrides: Record<string, unknown> = {}) => ({
   userId: 'user-1',
   credentialConfigurationId: IDENTITY,
-  claims: { given_name: 'Alice' },
+  claims: { age_over_18: true },
   subjectKind: 'end_user',
   status: 'consumed',
   expiresAt: NOW_MS + 1000,
@@ -311,7 +315,7 @@ describe('credentialRoute: token and request parameters', () => {
     ],
     [
       'another configuration than the token grants',
-      { ...defaultBody, credential_configuration_id: 'AuthrimAgeVerification' },
+      { ...defaultBody, credential_configuration_id: 'AuthrimIdentityCredential' },
       'invalid_credential_request',
       'credential_configuration_id is not authorized by the access token',
     ],
@@ -407,56 +411,18 @@ describe('credentialRoute: holder binding', () => {
     expect(await post()).toMatchObject({ status: 400, body: { error: 'invalid_proof' } });
     expect(callsTo(nonceStub, '/nonce/release')).toHaveLength(1);
   });
-
-  it('does not ask the tenant policy for an administrator credential, which is always bound', async () => {
-    asAdmin();
-    // Defensive only: a successful proof validation always returns the holder key.
-    h.validateProof.mockResolvedValue({ valid: true });
-    h.holderRequired.mockResolvedValue(false);
-    expect(await post(adminBody)).toMatchObject({ status: 400, body: { error: 'invalid_proof' } });
-  });
 });
 
-describe('credentialRoute: administrator credentials', () => {
+describe('credentialRoute: administrator credentials on the pre-authorized path', () => {
   beforeEach(asAdmin);
-  const claimsOf = () => h.createSdjwt.mock.calls[0][0] as Record<string, unknown>;
 
-  it('builds the fixed claims from the eligibility result and ignores the offer claims', async () => {
+  // Administrator pre-authorized issuance was removed: HAIP (credential-op.test.ts) is the only
+  // path. A Bearer token for the administrator configuration, also one issued before, is refused.
+  it('refuses the administrator configuration before any state is touched', async () => {
     eligibility.mockResolvedValue({ eligible: true, email: 'ada@example.com', name: 'Ada' });
-    expect((await post(adminBody)).status).toBe(200);
-    expect(eligibility).toHaveBeenCalledWith({ tenantId: 'tenant-1', adminUserId: 'user-1' });
-    expect(claimsOf()).toEqual({
-      sub: 'user-1',
-      tenant_id: 'tenant-1',
-      email: 'ada@example.com',
-      name: 'Ada',
-    });
-    expect(h.featureConfig).not.toHaveBeenCalled();
-    expect(h.createSdjwt.mock.calls[0][3].selectiveDisclosureClaims).toEqual(['email', 'name']);
-  });
-
-  it.each([
-    ['empty strings', { email: '', name: '' }],
-    ['non-strings', { email: 5, name: { a: 1 } }],
-    ['nothing', {}],
-  ])('leaves out an email and a name that are %s', async (_name, extra) => {
-    eligibility.mockResolvedValue({ eligible: true, ...extra });
-    await post(adminBody);
-    expect(claimsOf()).toEqual({ sub: 'user-1', tenant_id: 'tenant-1' });
-  });
-
-  it('refuses an administrator who is no longer eligible, or without the binding', async () => {
-    for (const result of [{ eligible: false }, undefined]) {
-      eligibility.mockResolvedValue(result);
-      expect(await post(adminBody)).toMatchObject({
-        status: 400,
-        body: { error: 'invalid_credential_request' },
-      });
-      expect(h.transition).toHaveBeenCalledTimes(1);
-      h.transition.mockClear();
-    }
-    env = { ...env, ADMIN_CREDENTIAL_ELIGIBILITY: undefined } as unknown as Env;
-    expect((await post(adminBody)).status).toBe(400);
+    expect(await post(adminBody)).toMatchObject({ status: 401, body: { error: 'invalid_token' } });
+    expect(eligibility).not.toHaveBeenCalled();
+    expect(h.createSdjwt).not.toHaveBeenCalled();
   });
 });
 

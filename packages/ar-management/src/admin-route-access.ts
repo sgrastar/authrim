@@ -403,14 +403,9 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
   authenticated('/api/admin/me/agent-consents', 'current admin Agent consent management'),
   authenticated('/api/admin/me/agent-consents/*', 'current admin Agent consent management'),
   authenticated('/api/admin/me/wallet-credentials', 'current admin wallet credential list'),
-  authenticated('/api/admin/me/wallet-credentials/offers', 'current admin wallet credential offer'),
   authenticated(
     '/api/admin/me/wallet-credentials/haip-offer',
     'current admin wallet credential HAIP offer'
-  ),
-  authenticated(
-    '/api/admin/me/wallet-credentials/offers/*',
-    'current admin wallet credential offer progress'
   ),
   // Before the catch-all below (the first matching rule decides): the record of wallets the
   // tenant refused is tenant configuration data, not the administrator's own.
@@ -2708,6 +2703,32 @@ export const ADMIN_ROUTE_ACCESS_RULES: AdminRouteAccessRule[] = [
     ADMIN_PERMISSIONS.SETTINGS_WRITE,
     'wallet attestation allowlist'
   ),
+  ...byMethod(
+    '/api/admin/credential-issuance/end-user',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'end-user credential issuance'
+  ),
+  ...byMethod(
+    '/api/admin/credential-issuance/pre-authorized',
+    ADMIN_PERMISSIONS.SETTINGS_READ,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    ADMIN_PERMISSIONS.SETTINGS_WRITE,
+    'pre-authorized credential issuance'
+  ),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/wallets',
+    methods: READ_METHODS,
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_READ],
+    description: 'end-user credential wallets read',
+  }),
+  rule({
+    pattern: '/api/admin/credential-issuance/end-user/revoke-by-wallet',
+    methods: ['POST'],
+    permissions: [ADMIN_PERMISSIONS.SETTINGS_WRITE],
+    description: 'end-user credential revoke by wallet',
+  }),
   ...byMethod(
     '/api/admin/sign-in-confirmation-policies',
     ADMIN_PERMISSIONS.SETTINGS_READ,

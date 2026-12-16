@@ -25,6 +25,7 @@ import { arStorageTopology } from './storage-topology/ar';
 import { arTeam } from './team/ar';
 import { arAuthz } from './authz/ar';
 import { arIpAllowlist } from './ip-allowlist/ar';
+import { arCredentialIssuance } from './credential-issuance/ar';
 import { arAccountPages } from './account-pages/ar';
 import { arMachineAccess } from './machine-access/ar';
 import { arTenants } from './tenants/ar';
@@ -77,6 +78,7 @@ export const ar = {
 	...arTeam,
 	...arAuthz,
 	...arIpAllowlist,
+	...arCredentialIssuance,
 	...arAccountPages,
 	...arMachineAccess,
 	...arTenants,
@@ -146,6 +148,7 @@ export const ar = {
 	'nav.set.general': 'المعلومات الأساسية',
 	'nav.set.domains': 'النطاقات المخصصة',
 	'nav.set.compliance': 'الامتثال',
+	'nav.set.credentialIssuance': 'إصدار بيانات الاعتماد',
 	'nav.set.team': 'المسؤولون',
 	'nav.set.teamGroups': 'مجموعات المسؤولين',
 	'nav.set.teamRoles': 'أدوار المسؤولين',
@@ -930,43 +933,16 @@ export const ar = {
 	'keyring.page.title': 'إصدار بيانات اعتماد المسؤول',
 	'keyring.page.desc': 'أصدر بيانات اعتماد المسؤول الخاصة بك إلى تطبيق محفظة.',
 	'keyring.back': 'العودة إلى الحساب',
-	'keyring.start.title': 'إصدار بيانات اعتماد',
-	'keyring.start.body':
-		'اضغط الزر لعرض رمز QR، ثم امسحه باستخدام Authrim Keyring على جهاز iPhone. يظهر رمز التأكيد بعد أن يمسح Keyring رمز QR. رمز QR صالح لوقت قصير ويمكن استخدامه مرة واحدة فقط.',
-	'keyring.start.button': 'الإضافة إلى Keyring',
 	'keyring.creating': 'جارٍ إنشاء رمز QR…',
-	'keyring.step1.title': 'الخطوة 1: امسح رمز QR',
-	'keyring.step1.body':
-		'افتح Authrim Keyring على جهاز iPhone وامسح رمز QR هذا. لا تدع أحدًا يرى هذه الشاشة أو يصوّرها.',
-	'keyring.qr.alt': 'رمز QR لإضافة بيانات اعتماد المسؤول الخاصة بك إلى Authrim Keyring',
-	'keyring.expiresIn': 'ينتهي خلال {time}',
-	'keyring.step2.title': 'الخطوة 2: أدخل الرمز في Keyring',
-	'keyring.step2.body': 'مسح Keyring رمز QR. أدخل هذا الرمز المكوّن من 6 أرقام في Keyring.',
-	'keyring.code.label': 'رمز المعاملة (6 أرقام)',
-	'keyring.issued.title': 'تم إصدار بيانات الاعتماد',
-	'keyring.issued.body': 'تحقق من مفتاح بيانات الاعتماد التي أُضيفت إلى Keyring.',
-	'keyring.confirm.label': 'رمز تأكيد المفتاح',
-	'keyring.confirm.check': 'تأكد من أن رمز تأكيد المفتاح المعروض في Keyring هو نفسه المعروض هنا.',
-	'keyring.confirm.mismatch':
-		'إذا اختلف الرمزان أو لم يتلقَّ Keyring بيانات اعتماد، فقد يكون شخص آخر قد استخدم رمز QR. ألغِ بيانات الاعتماد أدناه وأنشئ رمزًا جديدًا.',
-	'keyring.ended.failed': 'فشل الإصدار',
-	'keyring.ended.failedBody': 'تعذّر إصدار بيانات الاعتماد. أنشئ رمزًا جديدًا وحاول مرة أخرى.',
-	'keyring.ended.expired': 'انتهت صلاحية الرمز',
-	'keyring.ended.expiredBody': 'انتهت صلاحية رمز QR. أنشئ رمزًا جديدًا.',
-	'keyring.ended.locked': 'الرمز مقفل',
-	'keyring.ended.lockedBody':
-		'أُدخلت رموز خاطئة مرات كثيرة، لذلك لم يعد بالإمكان استخدام رمز QR هذا. أنشئ رمزًا جديدًا.',
-	'keyring.again': 'إنشاء رمز جديد',
 	'keyring.reauth.button': 'تسجيل الدخول مرة أخرى',
 	'keyring.error.freshAuth':
 		'يتطلب هذا الإجراء تسجيل دخول حديثًا. سجّل الدخول مرة أخرى ثم أعد المحاولة.',
 	'keyring.error.notEligible': 'لا يمكن لهذا الحساب إضافة بيانات اعتماد إلى Authrim Keyring.',
 	'keyring.error.unavailable': 'إصدار بيانات الاعتماد غير مفعّل في هذه البيئة.',
 	'keyring.error.generic': 'تعذّر إكمال الإجراء. حاول مرة أخرى بعد قليل.',
-	'keyring.error.polling': 'تعذّر التحقق من الحالة. أنشئ رمزًا جديدًا وحاول مرة أخرى.',
 	'keyring.haip.title': 'الإضافة إلى محفظة HAIP',
 	'keyring.haip.body':
-		'استخدم محفظة متوافقة مع HAIP على هذا الجهاز بدلًا من Authrim Keyring. فتح المحفظة لا يحتاج إلى رمز QR ولا إلى رمز معاملة.',
+		'أضف بيانات اعتماد المسؤول إلى محفظة متوافقة مع HAIP على هذا الجهاز، مثل Authrim Keyring. فتح المحفظة لا يحتاج إلى رمز QR ولا إلى رمز معاملة.',
 	'keyring.haip.button': 'الإضافة إلى محفظة HAIP على هذا الجهاز',
 	'keyring.haip.creating': 'جارٍ تجهيز رابط المحفظة…',
 	'keyring.haip.ready.title': 'افتح المحفظة',
@@ -1011,7 +987,7 @@ export const ar = {
 	'keyring.refusals.certificate.ca': 'جهة تصديق',
 	'keyring.credentials.title': 'بيانات اعتمادك',
 	'keyring.credentials.desc':
-		'بيانات الاعتماد الصادرة لك من أجل Authrim Keyring. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',
+		'بيانات اعتماد المسؤول الصادرة لك. ألغِ أي بيانات اعتماد لم تعد تستخدمها أو لا تعرفها.',
 	'keyring.credentials.empty': 'لم تصدر أي بيانات اعتماد بعد.',
 	'keyring.credentials.loadFailed': 'تعذّر تحميل بيانات الاعتماد.',
 	'keyring.credentials.noCode': 'لا يوجد رمز مفتاح',
@@ -1023,8 +999,6 @@ export const ar = {
 	'keyring.credentials.noExpiry': 'غير محدد',
 	'keyring.credentials.revoke': 'إلغاء',
 	'keyring.credentials.revokeTitle': 'هل تريد إلغاء بيانات الاعتماد {code}؟',
-	'keyring.issued.factorNote':
-		'إذا جدّد Keyring بيانات اعتمادك، يبقى رمز تأكيد المفتاح كما كان ويستمر العامل الثاني في العمل. وإذا تغيّر الرمز فهذا مفتاح جديد: أضف Keyring كعامل ثانٍ من «حسابي».',
 	'keyring.credentials.secondFactor': 'عامل ثانٍ',
 	'keyring.credentials.revokeRemovesFactor':
 		'مفتاح بيانات الاعتماد هذه مسجّل كعامل ثانٍ. إلغاؤها يزيل هذا العامل الثاني لكل بيانات الاعتماد التي تستخدم المفتاح نفسه (بما فيها المجدّدة). تتوقف بيانات الاعتماد القديمة عن العمل عند انتهاء صلاحيتها حتى لو لم تلغها.',

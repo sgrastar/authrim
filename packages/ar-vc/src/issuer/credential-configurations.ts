@@ -7,7 +7,11 @@
  * @see https://openid.net/specs/openid-4-verifiable-credential-issuance-1_0.html#appendix-A.3
  */
 
-import { ADMIN_CREDENTIAL_CONFIGURATION_ID, type KeyStorageLevel } from '@authrim/ar-lib-core';
+import {
+  ADMIN_CREDENTIAL_CONFIGURATION_ID,
+  KEY_STORAGE_LEVELS,
+  type KeyStorageLevel,
+} from '@authrim/ar-lib-core';
 
 export type CredentialSubjectKind = 'end_user' | 'admin';
 
@@ -174,7 +178,11 @@ export function toCredentialConfigurationMetadata(
         ...(configuration.haipKeyAttestation && options.haip === true
           ? {
               key_attestations_required: {
-                key_storage: [configuration.haipKeyAttestation.requiredKeyStorage],
+                // Every accepted level, strongest first: a wallet whose key is stronger than the
+                // minimum must not read its level as refused.
+                key_storage: acceptedKeyStorageLevels(
+                  configuration.haipKeyAttestation.requiredKeyStorage
+                ),
               },
             }
           : {}),
@@ -185,4 +193,10 @@ export function toCredentialConfigurationMetadata(
       claims: configuration.claims,
     },
   };
+}
+
+/** The key storage levels at or above `minimum`, strongest first. */
+export function acceptedKeyStorageLevels(minimum: KeyStorageLevel): KeyStorageLevel[] {
+  const index = KEY_STORAGE_LEVELS.indexOf(minimum);
+  return KEY_STORAGE_LEVELS.slice(index).reverse();
 }

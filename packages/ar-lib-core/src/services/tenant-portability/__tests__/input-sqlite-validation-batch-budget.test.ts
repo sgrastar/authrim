@@ -192,3 +192,120 @@ it('finalizes a batch of only empty datasets without writing index entries', asy
   expect(mocks.finalizeBatch).toHaveBeenCalledTimes(1);
   expect(JSON.parse(result.cursor ?? 'null')).toMatchObject({ datasetIndex: 1 });
 });
+
+it('rejects a dataset mixing old and current schema rows in the combined batch path', async () => {
+  const statusLists = { ...datasets[0], id: 'core.status_lists', module: 'credentials' as const };
+  mocks.loadPlanned.mockResolvedValue({
+    identity: { key: 'input', version: 'v1', etag: 'etag', size: 1000 },
+    limits: { maxFrames: 100, maxTotalBytes: 1000 },
+    manifest: { ...manifest, datasets: [statusLists] },
+  });
+  const old = '{"id":["text","1"],"tenant_id":["text","tenant"]}';
+  const current =
+    '{"id":["text","2"],"tenant_id":["text","tenant"],"haip_signing_required":["integer","1"]}';
+  const runMixed = (lines: string[]) => {
+    const bytes = new TextEncoder().encode(lines.join('\n') + '\n');
+    return runTenantBackupSqliteInputValidationSequenceStep(context, {
+      database: {} as never,
+      inventory,
+      now: () => 100,
+      loadInput: async () => ({
+        expected: {
+          bundleId,
+          source: manifest.source,
+          selection: manifest.selection,
+          datasets: [statusLists],
+        } as never,
+        session: { envelope: new Uint8Array(93), contentKey: {} as CryptoKey },
+        loadPolicy: async () =>
+          ({ dataset: statusLists, schema: { table: 'status_lists' } }) as never,
+        loadPolicies: async () =>
+          [{ dataset: statusLists, schema: { table: 'status_lists' } }] as never,
+        openDataset: async (id: string) => ({
+          id,
+          rows: lines.length,
+          bytes: bytes.length,
+          readAll: async () => bytes,
+          canReadAll: true,
+          readNextRow: async (cursor: string | null) =>
+            readNextTenantBackupContainerRow(bytes, cursor),
+        }),
+        assertAuthorized: async () => {},
+      }),
+    });
+  };
+  await expect(runMixed([old, current])).rejects.toThrow();
+  await expect(runMixed([current, old])).rejects.toThrow();
+  mocks.referencesPerRow = 0;
+  await expect(runMixed([old, old.replace('"1"', '"3"')])).resolves.toBeDefined();
+  // The receipt keeps the era validation found, for the restore plan.
+  expect(mocks.finalizeBatch).toHaveBeenLastCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      datasets: [expect.objectContaining({ recordCount: 2, era: 'legacy' })],
+    })
+  );
+  await expect(runMixed([current, current.replace('"2"', '"4"')])).resolves.toBeDefined();
+  expect(mocks.finalizeBatch).toHaveBeenLastCalledWith(
+    expect.anything(),
+    expect.objectContaining({ datasets: [expect.objectContaining({ era: 'current' })] })
+  );
+});
+
+it('checks the size of an older row as restore will write it, in the combined batch path', async () => {
+  const credentials = {
+    ...datasets[0],
+    id: 'core.issued_credentials',
+    module: 'credentials' as const,
+  };
+  mocks.loadPlanned.mockResolvedValue({
+    identity: { key: 'input', version: 'v1', etag: 'etag', size: 1000 },
+    limits: { maxFrames: 100, maxTotalBytes: 1000 },
+    manifest: { ...manifest, datasets: [credentials] },
+  });
+  mocks.referencesPerRow = 0;
+  const run1 = (pad: number, spaces = 0) => {
+    const compact = JSON.stringify({
+      id: ['text', 'c'],
+      tenant_id: ['text', 'tenant'],
+      pad: ['text', 'x'.repeat(pad)],
+    });
+    const line = spaces ? `{${' '.repeat(spaces)}${compact.slice(1)}` : compact;
+    const bytes = new TextEncoder().encode(line + '\n');
+    const policy = { dataset: credentials, schema: { table: 'issued_credentials' } } as never;
+    return runTenantBackupSqliteInputValidationSequenceStep(context, {
+      database: {} as never,
+      inventory,
+      now: () => 100,
+      loadInput: async () => ({
+        expected: {
+          bundleId,
+          source: manifest.source,
+          selection: manifest.selection,
+          datasets: [credentials],
+        } as never,
+        session: { envelope: new Uint8Array(93), contentKey: {} as CryptoKey },
+        loadPolicy: async () => policy,
+        loadPolicies: async () => [policy],
+        openDataset: async (id: string) => ({
+          id,
+          rows: 1,
+          bytes: bytes.length,
+          readAll: async () => bytes,
+          canReadAll: true,
+          readNextRow: async (cursor: string | null) =>
+            readNextTenantBackupContainerRow(bytes, cursor),
+        }),
+        assertAuthorized: async () => {},
+      }),
+    });
+  };
+  const base = new TextEncoder().encode(
+    JSON.stringify({ id: ['text', 'c'], tenant_id: ['text', 'tenant'], pad: ['text', ''] })
+  ).length;
+  // 10 bytes under the limit as stored; the 12 columns of migration 010 push it over.
+  await expect(run1(256 * 1024 - 1 - base - 10)).rejects.toThrow('backup_sqlite_row_too_large');
+  await expect(run1(10)).resolves.toBeDefined();
+  // Oversized as stored, small once re-serialized: the stored size is limited as well.
+  await expect(run1(10, 300 * 1024)).rejects.toThrow('backup_sqlite_row_too_large');
+});

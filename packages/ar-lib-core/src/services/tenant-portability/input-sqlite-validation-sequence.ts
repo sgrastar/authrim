@@ -19,6 +19,7 @@ import { runSqliteInputValidationStep } from './validate-sqlite-input-step';
 import { runTenantBackupReferenceValidationStep } from './validate-references-step';
 import { DatabaseTenantBundleReferenceIndex } from './validation-index';
 import { inspectSqliteInputRow } from './sqlite-input-inspection';
+import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 
 type Database = Pick<DatabaseAdapter, 'query' | 'queryOne' | 'execute' | 'batch'>;
 interface PositionCursor {
@@ -234,7 +235,11 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
     const policiesById = installedPolicies
       ? new Map(installedPolicies.map((policy) => [policy.dataset.id, policy]))
       : null;
-    const batch: { policy: SqliteDatasetInspectionPolicy; recordCount: number }[] = [];
+    const batch: {
+      policy: SqliteDatasetInspectionPolicy;
+      recordCount: number;
+      era: 'legacy' | 'current' | null;
+    }[] = [];
     const batchRecords: {
       bundleId: string;
       sourceId: string;
@@ -288,13 +293,20 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
       for (;;) {
         const row = readNextTenantBackupContainerRow(bytes, cursor);
         if (!row) break;
-        if (candidatePolicy.dataset.store === 'database')
+        if (candidatePolicy.dataset.store === 'database') {
+          // Both forms must fit: re-serializing for the upgrade can shrink an oversized row.
           assertTenantBackupSqliteRowFits(row.rowJson);
+          const upgraded = upgradeLegacySqliteRowJson(candidate.id, row.rowJson);
+          if (upgraded !== row.rowJson) assertTenantBackupSqliteRowFits(upgraded);
+        }
         rows.push(row.rowJson);
         if (batchRows + rows.length > VALIDATION_BATCH_ROWS) break;
         cursor = row.nextCursor;
       }
       if (batchRows + rows.length > VALIDATION_BATCH_ROWS) break;
+      // A dataset is wholly old or wholly current schema; the chunked path keeps the same rule.
+      const eras = new Set(rows.map((row) => legacySchemaEra(candidate.id, row)));
+      if (eras.has('partial') || (eras.has('legacy') && eras.has('current'))) fail();
       const activeIndex = index;
       if (!activeIndex) fail();
       const recordCount = batchRecords.length;
@@ -339,7 +351,11 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
         batchReferences.length = referenceCount;
         break;
       }
-      batch.push({ policy: candidatePolicy, recordCount: rows.length });
+      batch.push({
+        policy: candidatePolicy,
+        recordCount: rows.length,
+        era: eras.has('legacy') ? 'legacy' : eras.has('current') ? 'current' : null,
+      });
       batchRows += rows.length;
       batchBytes += bytes.length;
       nextDatasetIndex++;

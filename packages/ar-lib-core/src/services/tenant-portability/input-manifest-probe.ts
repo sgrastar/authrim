@@ -1,5 +1,7 @@
 import type { TenantBundleKeyEnvelope } from './bundle-key-envelope';
 import type { TenantBundleReadLimits } from './bundle-framing';
+import { LEGACY_ABSENT_DATASET_IDS } from './legacy-sqlite-compat';
+import { assertContainerDatasetsMatchBackup } from './legacy-container-manifest';
 import {
   decodeTenantBundleManifest,
   decodeTenantBundleImportManifest,
@@ -80,10 +82,20 @@ export async function probeTenantBackupInputManifest(input: {
       input.selectionMode === 'subset'
         ? decodeTenantBundleImportManifest(encoded, expected)
         : decodeTenantBundleManifest(encoded, expected);
+    // The container and the written bundle manifest must agree exactly. The manifest may then
+    // only differ by a dataset that an older backup lacks in both, completed (empty) at the end.
+    try {
+      assertContainerDatasetsMatchBackup(decoded.manifest.backup, decoded.manifest.datasets);
+    } catch {
+      fail();
+    }
+    const written = new Set(decoded.manifest.backup.datasets.map(({ id }) => id));
+    const stored = manifest.datasets.filter(({ id }) => written.has(id));
     if (
-      decoded.manifest.datasets.length !== manifest.datasets.length ||
-      decoded.manifest.datasets.some(
-        (dataset, index) => dataset.id !== manifest.datasets[index]?.id
+      stored.length !== decoded.manifest.datasets.length ||
+      stored.some((dataset, index) => dataset.id !== decoded.manifest.datasets[index]?.id) ||
+      manifest.datasets.some(
+        ({ id }) => !written.has(id) && !LEGACY_ABSENT_DATASET_IDS.includes(id)
       )
     )
       fail();

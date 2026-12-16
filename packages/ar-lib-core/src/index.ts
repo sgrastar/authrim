@@ -451,11 +451,17 @@ export * from './vc/wallet-allowlist';
 export * from './vc/wallet-refusal-log';
 export * from './vc/key-attestation';
 export * from './vc/haip-offer';
+export * from './vc/credential-issuance-settings';
+export * from './vc/credential-issuance-settings-store';
+export * from './vc/wallet-revocation-request-store';
 export * from './vc/status-list';
 export * from './vc/status-list-manager';
 export * from './vc/status-list-codec';
 export * from './vc/credential-status-transition';
 export * from './vc/credential-status-reservation';
+export * from './vc/end-user-identity-claims';
+export * from './vc/claims-digest';
+export * from './vc/end-user-credential-eligibility';
 
 // Services
 export * from './services/rule-evaluator';

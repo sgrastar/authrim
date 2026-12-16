@@ -1,4 +1,7 @@
-import { TenantBackupContainerInputStore } from './container-input-store';
+import {
+  TenantBackupContainerInputStore,
+  legacyCompletedDatasetIds,
+} from './container-input-store';
 import { encodeTenantBundleManifest, type TenantBundleManifest } from './bundle-manifest';
 import type { TenantBackupInputIdentity } from './input-frame-reader';
 import type { DatabaseAdapter } from '../../db/adapter';
@@ -78,6 +81,10 @@ export async function finalizeTenantBackupInputValidation(
     datasets: string[];
   }
   const inputEntries: InputEntry[] = [];
+  // Bundles whose manifest was completed because they predate core migration 010.
+  const completedBundles = new Set<string>();
+  // Bundles that really hold the settings dataset of migration 010 (selected, not completed).
+  const settingsBundles = new Set<string>();
   const bundleIds = new Set<string>();
   for (let offset = 0; offset < head.item_count; ) {
     const page = await input.inventory.readPage(offset);
@@ -111,6 +118,13 @@ export async function finalizeTenantBackupInputValidation(
         )
       )
         fail();
+      const completedIds = legacyCompletedDatasetIds(decoded.dataset_stats_json);
+      if (completedIds.length) completedBundles.add(value.manifest.bundleId);
+      if (
+        value.manifest.datasets.some((d) => d.id === 'core.credential_issuance_settings') &&
+        !completedIds.includes('core.credential_issuance_settings')
+      )
+        settingsBundles.add(value.manifest.bundleId);
       inputEntries.push({
         ordinal: item.ordinal,
         bundleId: value.manifest.bundleId,
@@ -151,8 +165,9 @@ export async function finalizeTenantBackupInputValidation(
     bundle_id: string;
     dataset_id: string;
     manifest_sha256: string;
+    state: string | null;
   }>(
-    `SELECT bundle_id,dataset_id,digest_sha256 AS manifest_sha256
+    `SELECT bundle_id,dataset_id,digest_sha256 AS manifest_sha256,state
      FROM tenant_backup_operation_datasets
      WHERE entry_kind='dataset_inspection' AND session_or_attempt_id=? AND tenant_id=?`,
     [cursor.sessionId, lease.tenantId]
@@ -165,7 +180,15 @@ export async function finalizeTenantBackupInputValidation(
       !exp ||
       seenDatasets.has(row.dataset_id) ||
       row.bundle_id !== exp.bundleId ||
-      row.manifest_sha256 !== exp.manifestHash
+      row.manifest_sha256 !== exp.manifestHash ||
+      // The manifest was completed on the strength of the backup predating migration 010; rows
+      // that carry the 010 columns contradict that, so the missing datasets are not excused.
+      (row.state === 'current' && completedBundles.has(row.bundle_id)) ||
+      // The reverse: the settings dataset of migration 010 really is in the bundle, so rows in
+      // the old shape contradict it (the status list HAIP mark would be recomputed as legacy).
+      (row.state === 'legacy' &&
+        settingsBundles.has(row.bundle_id) &&
+        (row.dataset_id === 'core.issued_credentials' || row.dataset_id === 'core.status_lists'))
     )
       fail();
     seenDatasets.add(row.dataset_id);

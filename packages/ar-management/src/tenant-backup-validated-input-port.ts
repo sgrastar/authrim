@@ -10,6 +10,7 @@ import type { TenantPortableDataset } from '@authrim/ar-lib-core/services/tenant
 import type { TenantBackupStepContext } from '@authrim/ar-lib-core/services/tenant-portability/operation-executor';
 import { DatabaseTenantBackupRestorePlanInventory } from '@authrim/ar-lib-core/services/tenant-portability/restore-plan-inventory';
 import type { TenantBackupSelection } from '@authrim/ar-lib-core/services/tenant-portability/selection-contract';
+import { loadSqliteDatasetInspectionEras } from '@authrim/ar-lib-core/services/tenant-portability/dataset-inspection-receipt';
 import type { Phase8ValidatedSqliteRestoreDataset } from '@authrim/ar-lib-core/services/tenant-portability/phase8-restore-targets';
 import {
   loadVerifiedTenantBackupInputStats,
@@ -358,6 +359,12 @@ export function createTenantBackupValidatedInputPorts(
           bundleId: planned.manifest.bundleId,
           identity: planned.identity,
         });
+        // The schema generation input validation recorded for each dataset (older backups).
+        const eras = await loadSqliteDatasetInspectionEras(database, {
+          tenantId: context.lease.tenantId,
+          operationId: context.lease.operationId,
+          bundleId: planned.manifest.bundleId,
+        });
         for (const dataset of planned.manifest.datasets.filter(
           ({ id, store }) => store === 'database' && owners.get(id) === planned.manifest.bundleId
         )) {
@@ -377,6 +384,7 @@ export function createTenantBackupValidatedInputPorts(
             policy,
             recordCount: source.rows,
             byteCount: source.bytes,
+            schemaEra: eras.get(dataset.id) ?? null,
           });
         }
       }

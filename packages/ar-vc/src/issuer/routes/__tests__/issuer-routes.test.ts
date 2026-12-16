@@ -14,6 +14,10 @@ import type { Context } from 'hono';
 import { buildPolicyConstrainedRegionShardConfig } from '@authrim/ar-lib-core';
 import type { Env } from '../../../types';
 
+vi.mock('../../pre-authorized-gate', async () =>
+  (await import('../../__tests__/pre-authorized-gate-mock')).preAuthorizedGateModule()
+);
+
 // Shard configuration lives in KV; these tests use IDs of configured shards.
 vi.mock('../../../utils/configured-shard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../utils/configured-shard')>()),
@@ -298,10 +302,10 @@ describe('Issuer Metadata Route', () => {
     };
 
     expect(data.authorization_servers).toEqual(['https://authrim.com/vci']);
+    // Without a HAIP wallet only the pre-authorized configurations are listed: identity and the
+    // administrator credential are issued over HAIP only.
     expect(Object.keys(data.credential_configurations_supported).sort()).toEqual([
-      'AuthrimAdminCredential',
       'AuthrimAgeVerification',
-      'AuthrimIdentityCredential',
     ]);
 
     for (const configuration of Object.values(data.credential_configurations_supported)) {
@@ -319,24 +323,11 @@ describe('Issuer Metadata Route', () => {
       expect(configuration.credential_metadata.display.length).toBeGreaterThan(0);
     }
 
-    const identityCred = data.credential_configurations_supported.AuthrimIdentityCredential;
-    expect(identityCred.vct).toBe('https://authrim.com/credentials/identity/v1');
-    expect(identityCred.credential_metadata.claims.map((claim) => claim.path)).toEqual([
-      ['given_name'],
-      ['family_name'],
-      ['email'],
-      ['birthdate'],
-    ]);
-
     const ageCred = data.credential_configurations_supported.AuthrimAgeVerification;
     expect(ageCred.vct).toBe('https://authrim.com/credentials/age-verification/v1');
     expect(ageCred.credential_metadata.claims).toContainEqual(
       expect.objectContaining({ path: ['age_over_18'], mandatory: true })
     );
-
-    const adminCred = data.credential_configurations_supported.AuthrimAdminCredential;
-    expect(adminCred.vct).toBe('https://authrim.com/credentials/admin/v1');
-    expect(adminCred.scope).toBe('authrim_admin_credential');
   });
 
   it('uses the request host as credential issuer even when ISSUER_IDENTIFIER is configured', async () => {
@@ -418,7 +409,7 @@ describe('Credential Offer Route', () => {
   it('should return credential offer', async () => {
     const offer = {
       id: VALID_OFFER_ID,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       txCodeRequired: false,
       status: 'pending',
       expiresAt: Date.now() + 600000,
@@ -449,14 +440,14 @@ describe('Credential Offer Route', () => {
 
     expect(response.status).toBe(200);
     expect(data.credential_issuer).toBe('https://authrim.com');
-    expect(data.credential_configuration_ids).toContain('AuthrimIdentityCredential');
+    expect(data.credential_configuration_ids).toContain('AuthrimAgeVerification');
     expect(data.grants).toBeDefined();
   });
 
   it('should include pre-authorized code in grants', async () => {
     const offer = {
       id: VALID_OFFER_ID,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       txCodeRequired: false,
       status: 'pending',
       expiresAt: Date.now() + 600000,
@@ -496,7 +487,7 @@ describe('Credential Offer Route', () => {
   it('should include tx_code when PIN is required', async () => {
     const offer = {
       id: VALID_OFFER_ID,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       txCodeRequired: true,
       status: 'pending',
       expiresAt: Date.now() + 600000,
@@ -581,7 +572,7 @@ describe('Credential Offer Route', () => {
   it('should return 404 when offer is expired', async () => {
     const offer = {
       id: VALID_OFFER_ID,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       txCodeRequired: false,
       status: 'pending',
       expiresAt: Date.now() - 100000, // Expired
@@ -614,7 +605,7 @@ describe('Credential Offer Route', () => {
   it('should return 404 when offer is already consumed', async () => {
     const offer = {
       id: VALID_OFFER_ID,
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       txCodeRequired: false,
       status: 'consumed',
       expiresAt: Date.now() + 600000,
@@ -710,7 +701,7 @@ describe('Credential Route', () => {
         header: vi.fn().mockReturnValue('Bearer invalid-token'),
         json: vi.fn().mockResolvedValue({
           format: 'dc+sd-jwt',
-          vct: 'https://authrim.com/credentials/identity/v1',
+          vct: 'https://authrim.com/credentials/age-verification/v1',
         }),
       },
     });
@@ -743,13 +734,13 @@ describe('Credential Route', () => {
     ],
     [
       'a configuration the access token does not authorize',
-      { credential_configuration_id: 'AuthrimAgeVerification', proofs: { jwt: ['proof.jwt'] } },
+      { credential_configuration_id: 'AuthrimIdentityCredential', proofs: { jwt: ['proof.jwt'] } },
       'invalid_credential_request',
     ],
     [
       'the pre-Final single proof parameter',
       {
-        credential_configuration_id: 'AuthrimIdentityCredential',
+        credential_configuration_id: 'AuthrimAgeVerification',
         proof: { proof_type: 'jwt', jwt: 'proof.jwt' },
         proofs: { jwt: ['proof.jwt'] },
       },
@@ -758,7 +749,7 @@ describe('Credential Route', () => {
     [
       'more than one proof',
       {
-        credential_configuration_id: 'AuthrimIdentityCredential',
+        credential_configuration_id: 'AuthrimAgeVerification',
         proofs: { jwt: ['proof-1.jwt', 'proof-2.jwt'] },
       },
       'invalid_proof',
@@ -768,7 +759,7 @@ describe('Credential Route', () => {
       valid: true,
       userId: 'user-123',
       tenantId: 'tenant-1',
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       jti: 'token-jti',
     });
 
@@ -817,7 +808,7 @@ describe('Credential Route', () => {
       valid: true,
       userId: 'user-123',
       tenantId: 'tenant-1',
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       jti: 'token-jti',
       offerId: 'g1:apac:3:co_offer-123',
       claims: {},
@@ -828,7 +819,7 @@ describe('Credential Route', () => {
       req: {
         header: vi.fn().mockReturnValue('Bearer valid-token'),
         json: vi.fn().mockResolvedValue({
-          credential_configuration_id: 'AuthrimIdentityCredential',
+          credential_configuration_id: 'AuthrimAgeVerification',
           proofs: { jwt: ['proof.jwt'] },
         }),
       },
@@ -847,7 +838,7 @@ describe('Credential Route', () => {
       valid: true,
       userId: 'user-123',
       tenantId: 'tenant-1',
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       jti: 'token-jti',
       claims: {},
     });
@@ -859,7 +850,7 @@ describe('Credential Route', () => {
       req: {
         header: vi.fn().mockReturnValue('Bearer valid-token'),
         json: vi.fn().mockResolvedValue({
-          credential_configuration_id: 'AuthrimIdentityCredential',
+          credential_configuration_id: 'AuthrimAgeVerification',
           proofs: { jwt: ['proof.jwt'] },
         }),
       },
@@ -883,7 +874,7 @@ describe('Credential Route', () => {
       valid: true,
       userId: 'user-123',
       tenantId: 'tenant-1',
-      credentialConfigurationId: 'AuthrimIdentityCredential',
+      credentialConfigurationId: 'AuthrimAgeVerification',
       jti: 'token-jti',
       offerId: 'g1:apac:3:co_offer-123',
     });
@@ -903,7 +894,7 @@ describe('Credential Route', () => {
         if (path === '/get') {
           return Response.json({
             userId: 'user-123',
-            credentialConfigurationId: 'AuthrimIdentityCredential',
+            credentialConfigurationId: 'AuthrimAgeVerification',
             claims: { given_name: 'Alice', email: 'alice@example.com' },
             subjectKind: 'end_user',
             status: 'consumed',
@@ -924,7 +915,7 @@ describe('Credential Route', () => {
       req: {
         header: vi.fn().mockReturnValue('Bearer valid-token'),
         json: vi.fn().mockResolvedValue({
-          credential_configuration_id: 'AuthrimIdentityCredential',
+          credential_configuration_id: 'AuthrimAgeVerification',
           proofs: { jwt: ['proof.jwt'] },
         }),
       },
@@ -961,7 +952,7 @@ describe('Credential Route', () => {
       expect.objectContaining({
         tenantId: 'tenant-1',
         userId: 'user-123',
-        credentialType: 'https://authrim.com/credentials/identity/v1',
+        credentialType: 'https://authrim.com/credentials/age-verification/v1',
         format: 'dc+sd-jwt',
         holderBinding: { kty: 'EC', crv: 'P-256', x: 'holder-x', y: 'holder-y' },
       })
@@ -982,6 +973,8 @@ describe('Credential Route', () => {
 describe('Deferred Credential Route', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // The deferred → active compare-and-set wins unless a test says otherwise.
+    routeCoreMocks.updateStatusIfCurrent.mockResolvedValue(true);
     routeCoreMocks.resolveTenantMetadataContext.mockImplementation(
       async (env: Env, tenantId: string) => ({
         tenantId,
@@ -993,7 +986,8 @@ describe('Deferred Credential Route', () => {
       valid: true,
       userId: 'user-123',
       tenantId: 'tenant-1',
-      vct: 'https://authrim.com/credentials/identity/v1',
+      credentialConfigurationId: 'AuthrimAgeVerification',
+      vct: 'https://authrim.com/credentials/age-verification/v1',
       claims: {},
     });
   });
@@ -1079,7 +1073,7 @@ describe('Deferred Credential Route', () => {
       id: 'tx-123',
       tenant_id: 'tenant-1',
       user_id: 'user-123',
-      credential_type: 'https://authrim.com/credentials/identity/v1',
+      credential_type: 'https://authrim.com/credentials/age-verification/v1',
       format: 'dc+sd-jwt',
       claims: 'pending', // Not valid JSON = not ready
       status: 'deferred',
@@ -1108,7 +1102,7 @@ describe('Deferred Credential Route', () => {
       id: 'tx-123',
       tenant_id: 'tenant-1',
       user_id: 'user-123',
-      credential_type: 'https://authrim.com/credentials/identity/v1',
+      credential_type: 'https://authrim.com/credentials/age-verification/v1',
       format: 'dc+sd-jwt',
       claims: JSON.stringify({
         given_name: 'John',

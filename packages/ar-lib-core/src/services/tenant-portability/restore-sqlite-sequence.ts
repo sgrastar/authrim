@@ -1,3 +1,4 @@
+import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { samlDrAll } from './saml-dr-writer';
 import { openPlannedSqliteRestoreTarget } from './sqlite-restore-plan';
 import { encodeTenantBundleManifest } from './bundle-manifest';
@@ -41,6 +42,11 @@ export interface PlannedSqliteRestoreSequenceJob {
   policyDigest: string;
   recordCount: number;
   byteCount: number;
+  /**
+   * The schema generation input validation found in every row of the dataset ('legacy': a backup
+   * from before core migration 010; null where it does not matter). Fixed in the sealed plan.
+   */
+  schemaEra: 'legacy' | 'current' | null;
   reconcilesGeneratedRows: boolean;
 }
 type Job = PlannedSqliteRestoreSequenceJob;
@@ -48,6 +54,8 @@ const fail = () => new Error('backup_restore_sequence_invalid');
 // One shared D1 write batch; the restore target accepts at most 500 rows per call.
 const EXECUTION_BATCH_ROWS = 500;
 const EXECUTION_BATCH_BYTES = 4 * 1024 * 1024;
+/** Zero-row datasets read back as empty in one transition (one grouped query per 50). */
+const EMPTY_VERIFY_GROUP = 50;
 
 /** Round trips opening one restore target for writing costs the first time (pinning its seed). */
 const TARGET_OPEN_STATEMENTS = 80;
@@ -107,10 +115,11 @@ async function readCompleteDataset(
     });
     if (next === null) return { rows, bytes };
     if (!next.nextCursor || next.nextCursor === sourceCursor) throw fail();
-    assertTenantBackupSqliteRowFits(next.rowJson);
-    const rowBytes = new TextEncoder().encode(next.rowJson).length;
+    const rowJson = upgradeLegacySqliteRowJson(job.datasetId, next.rowJson);
+    assertTenantBackupSqliteRowFits(rowJson);
+    const rowBytes = new TextEncoder().encode(rowJson).length;
     if (rows.length >= remainingRows || bytes + rowBytes > remainingBytes) return null;
-    rows.push(next.rowJson);
+    rows.push(rowJson);
     bytes += rowBytes;
     sourceCursor = next.nextCursor;
   }
@@ -273,12 +282,67 @@ async function reconcileGeneratedRestoreRows(
   }
 }
 
+/**
+ * The HAIP re-mark of a restored core.status_lists dataset (see `remarkStatusListHaip`), decided
+ * from the sealed plan alone: it runs when the dataset has rows and issued_credentials is part of
+ * the same restore, and it is the old-backup variant when input validation found old-schema rows.
+ * Without issued_credentials nothing is known about references and the flag stays as restored.
+ */
+function statusListHaipRemark(
+  job: Job,
+  registeredJobs: readonly Job[]
+): { legacy: boolean } | null {
+  if (job.datasetId !== 'core.status_lists' || job.recordCount === 0) return null;
+  if (
+    !registeredJobs.some(
+      (other) =>
+        other.datasetId === 'core.issued_credentials' &&
+        other.bundleId === job.bundleId &&
+        other.targetId === job.targetId
+    )
+  )
+    return null;
+  if (job.schemaEra === null) throw fail();
+  return { legacy: job.schemaEra === 'legacy' };
+}
+
+async function remarkStatusLists(
+  context: TenantBackupStepContext,
+  input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
+  jobs: readonly Job[]
+): Promise<void> {
+  for (const job of jobs) {
+    if (job.datasetId !== 'core.status_lists') continue;
+    const remark = statusListHaipRemark(job, jobs);
+    if (!remark) continue;
+    const loaded = await input.loadValidatedDataset(structuredClone(job));
+    const target = await openPlannedSqliteRestoreTarget({
+      ...input,
+      context,
+      targetId: job.targetId,
+      ordinal: job.targetOrdinal,
+    });
+    await target.remarkStatusListHaip(loaded.policy, remark);
+  }
+}
+
+/** The one completion of the sequence, for the batch and the per-dataset path alike. */
+async function completeRestoreSequence(
+  context: TenantBackupStepContext,
+  input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
+  jobs: readonly Job[],
+  planDigest: string
+): Promise<void> {
+  await reconcileGeneratedRestoreRows(context, input, jobs, planDigest);
+  await remarkStatusLists(context, input, jobs);
+}
+
 function isJob(value: unknown): value is Job {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const job = value as Record<string, unknown>;
   return (
     Object.keys(job).sort().join(',') ===
-      'bundleId,byteCount,datasetId,manifestDigest,policyDigest,reconcilesGeneratedRows,recordCount,table,targetId,targetOrdinal' &&
+      'bundleId,byteCount,datasetId,manifestDigest,policyDigest,reconcilesGeneratedRows,recordCount,schemaEra,table,targetId,targetOrdinal' &&
     typeof job.targetId === 'string' &&
     /^[A-Za-z0-9_.:-]{1,256}$/.test(job.targetId) &&
     typeof job.targetOrdinal === 'number' &&
@@ -300,6 +364,7 @@ function isJob(value: unknown): value is Job {
     typeof job.byteCount === 'number' &&
     Number.isSafeInteger(job.byteCount) &&
     job.byteCount >= 0 &&
+    (job.schemaEra === null || job.schemaEra === 'legacy' || job.schemaEra === 'current') &&
     typeof job.reconcilesGeneratedRows === 'boolean' &&
     (job.recordCount === 0) === (job.byteCount === 0)
   );
@@ -371,6 +436,7 @@ async function descriptor(
   input: Pick<DatasetInput, 'targetId' | 'ordinal' | 'manifest' | 'policy'> & {
     recordCount: number;
     byteCount: number;
+    schemaEra?: Job['schemaEra'];
   },
   pinnedManifestDigest?: string
 ): Promise<Job> {
@@ -406,6 +472,7 @@ async function descriptor(
     ),
     recordCount: input.recordCount,
     byteCount: input.byteCount,
+    schemaEra: input.schemaEra ?? null,
     reconcilesGeneratedRows: policy.restoreReconcilesGeneratedRows === true,
   };
 }
@@ -469,6 +536,31 @@ function orderDatasets<T extends { targetId: string; policy: DatasetInput['polic
   if (ordered.length !== datasets.length) throw fail();
   return ordered;
 }
+/**
+ * A physical table (of one target) may back several datasets only when they are row partitions of
+ * it: identical registered schemas and pairwise disjoint, non-empty partition lists. Anything else
+ * would let two datasets claim the same rows. Mirrors the import adapter's registration check.
+ */
+function sharesTablesOnlyByPartition(
+  datasets: readonly Pick<DatasetInput, 'targetId' | 'policy'>[]
+): boolean {
+  const byTable = new Map<string, DatasetInput['policy'][]>();
+  for (const { targetId, policy } of datasets) {
+    const key = JSON.stringify([targetId, policy.schema.table]);
+    byTable.set(key, [...(byTable.get(key) ?? []), policy]);
+  }
+  for (const group of byTable.values()) {
+    if (group.length === 1) continue;
+    const partitions = group.flatMap((policy) => policy.partitions ?? []);
+    if (
+      new Set(group.map((policy) => JSON.stringify(policy.schema))).size !== 1 ||
+      group.some((policy) => !policy.partitions?.length) ||
+      new Set(partitions).size !== partitions.length
+    )
+      return false;
+  }
+  return true;
+}
 /** Installed planner supplies complete dependency order after validating the fixed input set. */
 export async function persistSqliteRestoreSequence(
   inventory: TenantBackupRestorePlanInventoryPort,
@@ -476,6 +568,8 @@ export async function persistSqliteRestoreSequence(
   datasets: readonly (Pick<DatasetInput, 'targetId' | 'ordinal' | 'manifest' | 'policy'> & {
     recordCount: number;
     byteCount: number;
+    /** From the dataset inspection receipt; null/absent where the schema generation is moot. */
+    schemaEra?: Job['schemaEra'];
   })[]
 ): Promise<void> {
   if (datasets.length > TENANT_BACKUP_MAX_SQLITE_DATASETS) throw fail();
@@ -502,6 +596,10 @@ export async function persistSqliteRestoreSequence(
     own.push(job);
     jobsByBundle.set(job.bundleId, own);
   }
+  // Every bundle must have a job for each of its own SQL datasets, so two bundles that include the
+  // same dataset are refused here. Combining bundles of different times is not supported:
+  // consistency across bundles (a credential's status against the public status list bits) is not
+  // verified, and an old list could pair with newer credentials and show a revoked one as valid.
   const checkedBundles = new Set<string>();
   for (const dataset of pinned) {
     const bundleId = dataset.manifest.bundleId;
@@ -521,10 +619,7 @@ export async function persistSqliteRestoreSequence(
     )
       throw fail();
   }
-  if (
-    jobs.some((job) => job.targetOrdinal >= ordinal) ||
-    new Set(jobs.map((job) => JSON.stringify([job.targetId, job.table]))).size !== jobs.length
-  )
+  if (jobs.some((job) => job.targetOrdinal >= ordinal) || !sharesTablesOnlyByPartition(pinned))
     throw fail();
   await inventory.append(
     ordinal,
@@ -660,6 +755,7 @@ export async function runSqliteRestoreSequenceStep(
         ordinal: jobs[index].targetOrdinal,
         recordCount: jobs[index].recordCount,
         byteCount: jobs[index].byteCount,
+        schemaEra: jobs[index].schemaEra,
       });
       if (JSON.stringify(actual) !== JSON.stringify(jobs[index]) || !held.policy.restoreHold)
         throw fail();
@@ -686,7 +782,7 @@ export async function runSqliteRestoreSequenceStep(
   }
   if (index === jobs.length) {
     if (!starting && context.operation.phase !== 'advance_restore_dataset') throw fail();
-    await reconcileGeneratedRestoreRows(context, input, registeredJobs, head.chain_digest);
+    await completeRestoreSequence(context, input, registeredJobs, head.chain_digest);
     return { phase: 'restore_other_stores', cursor: envelope(null), disposition: 'continue' };
   }
   let job = jobs[index];
@@ -716,6 +812,7 @@ export async function runSqliteRestoreSequenceStep(
         ordinal: candidate.targetOrdinal,
         recordCount: candidate.recordCount,
         byteCount: candidate.byteCount,
+        schemaEra: candidate.schemaEra,
       });
       if (JSON.stringify(actual) !== JSON.stringify(candidate)) throw fail();
       const rowStatements = restoreRowStatements(loaded.policy);
@@ -780,7 +877,7 @@ export async function runSqliteRestoreSequenceStep(
       index += batch.length;
       datasetCursor = null;
       if (index === jobs.length) {
-        await reconcileGeneratedRestoreRows(context, input, registeredJobs, head.chain_digest);
+        await completeRestoreSequence(context, input, registeredJobs, head.chain_digest);
         return { phase: 'restore_other_stores', cursor: envelope(null), disposition: 'continue' };
       }
       job = jobs[index];
@@ -806,6 +903,7 @@ export async function runSqliteRestoreSequenceStep(
     ordinal: job.targetOrdinal,
     recordCount: job.recordCount,
     byteCount: job.byteCount,
+    schemaEra: job.schemaEra,
   });
   if (JSON.stringify(actual) !== JSON.stringify(job)) throw fail();
   await input.inventory.headForLease(context.lease);
@@ -901,9 +999,26 @@ async function finalizeSqliteTargets(
   }
   if (sealIndex !== targets.length) throw fail();
   if (!emptyVerified) {
-    return {
-      phase: 'verify_sealed_sqlite_datasets',
-      cursor: JSON.stringify({
+    // Datasets registered with zero rows (including those completed for an older backup) were
+    // never written, so nothing has read them back: each must be empty on its target, within its
+    // own partition where several datasets share a table. Bounded groups, one target at a time.
+    const targetOrder = new Map(targets.map((target, index) => [target.targetId, index]));
+    const zeroRows = registeredJobs
+      .filter((job) => job.recordCount === 0)
+      .sort(
+        (left, right) =>
+          (targetOrder.get(left.targetId) ?? 0) - (targetOrder.get(right.targetId) ?? 0)
+      );
+    const emptyIndex = 'emptyIndex' in cursor ? cursor.emptyIndex : 0;
+    if (
+      typeof emptyIndex !== 'number' ||
+      !Number.isSafeInteger(emptyIndex) ||
+      emptyIndex < 0 ||
+      emptyIndex > zeroRows.length
+    )
+      throw fail();
+    const emptyState = (next: number) =>
+      JSON.stringify({
         version: 1,
         sequenceOrdinal: input.sequenceOrdinal,
         jobIndex: jobs.length,
@@ -912,8 +1027,56 @@ async function finalizeSqliteTargets(
         sealIndex,
         verifyIndex,
         emptyPrepared: true,
-        emptyVerified: true,
-      }),
+        emptyVerified: next >= zeroRows.length,
+        emptyIndex: next,
+      });
+    if (emptyIndex < zeroRows.length) {
+      const group: Job[] = [];
+      for (
+        let index = emptyIndex;
+        index < zeroRows.length &&
+        group.length < EMPTY_VERIFY_GROUP &&
+        zeroRows[index].targetId === zeroRows[emptyIndex].targetId;
+        index++
+      )
+        group.push(zeroRows[index]);
+      const policies: Source['policy'][] = [];
+      for (const job of group) {
+        const loaded = await input.loadValidatedDataset(structuredClone(job));
+        if (
+          JSON.stringify(
+            await descriptor({
+              ...loaded,
+              targetId: job.targetId,
+              ordinal: job.targetOrdinal,
+              recordCount: job.recordCount,
+              byteCount: job.byteCount,
+              schemaEra: job.schemaEra,
+            })
+          ) !== JSON.stringify(job)
+        )
+          throw fail();
+        if (loaded.policy.restoreDisposition !== 'reference_only') policies.push(loaded.policy);
+      }
+      if (policies.length) {
+        const target = await openPlannedSqliteRestoreTarget({
+          ...input,
+          context,
+          targetId: group[0].targetId,
+          ordinal: group[0].targetOrdinal,
+          mode: 'verify',
+        });
+        await target.verifyEmptyDatasets(policies);
+      }
+      return {
+        phase: 'verify_sealed_sqlite_datasets',
+        cursor: emptyState(emptyIndex + group.length),
+        disposition: 'continue',
+      };
+    }
+    return {
+      phase: 'verify_sealed_sqlite_datasets',
+      cursor: emptyState(emptyIndex),
       disposition: 'continue',
     };
   }
@@ -943,6 +1106,7 @@ async function finalizeSqliteTargets(
             ordinal: candidate.targetOrdinal,
             recordCount: candidate.recordCount,
             byteCount: candidate.byteCount,
+            schemaEra: candidate.schemaEra,
           })
         ) !== JSON.stringify(candidate)
       )
@@ -992,6 +1156,7 @@ async function finalizeSqliteTargets(
             ordinal: candidate.targetOrdinal,
             recordCount: candidate.recordCount,
             byteCount: candidate.byteCount,
+            schemaEra: candidate.schemaEra,
           })
         ) !== JSON.stringify(candidate)
       )
@@ -1035,7 +1200,8 @@ async function finalizeSqliteTargets(
         ordinal: batch[0].job.targetOrdinal,
         mode: 'verify',
       });
-      for (const { loaded, rows } of batch) {
+      for (const { job, loaded, rows } of batch) {
+        target.expectStatusListHaip(statusListHaipRemark(job, registeredJobs));
         await target.verifyRows(
           loaded.policy,
           loaded.manifest,
@@ -1062,6 +1228,7 @@ async function finalizeSqliteTargets(
         ordinal: job.targetOrdinal,
         recordCount: job.recordCount,
         byteCount: job.byteCount,
+        schemaEra: job.schemaEra,
       })
     ) !== JSON.stringify(job)
   )
@@ -1117,6 +1284,7 @@ async function finalizeSqliteTargets(
         targetId: job.targetId,
         ordinal: job.targetOrdinal,
         mode: 'verify',
+        statusListHaip: statusListHaipRemark(job, registeredJobs),
       }
     );
     if (result.phase === 'advance_restore_dataset') {

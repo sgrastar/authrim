@@ -1887,6 +1887,15 @@ export class CanonicalIdentityRepository {
     return row;
   }
 
+  /** Marks an existing contact point unverified; a missing row is left alone. */
+  async demoteContactPointVerification(id: string): Promise<void> {
+    await this.adapter.execute(
+      `UPDATE contact_points SET verification_state = 'unverified', updated_at = ?
+        WHERE tenant_id = ? AND id = ? AND verification_state = 'verified'`,
+      [getCurrentTimestamp(), this.tenantId, id]
+    );
+  }
+
   async upsertContactPoint(input: CreateContactPointInput): Promise<ContactPointRow> {
     const id = input.id ?? generateId();
     const now = getCurrentTimestamp();
