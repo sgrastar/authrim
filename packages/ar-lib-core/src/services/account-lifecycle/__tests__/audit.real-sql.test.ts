@@ -1,6 +1,9 @@
 // @ts-expect-error node:sqlite is available in the required runtime but this package omits Node types.
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { readCurrentStreamSql } from '../../../../../../test/helpers/migration-source.mjs';
 import { renderPortableMigrationSql } from '../../../migrations/sql-portability';
 import type { DatabaseAdapter, PreparedStatement } from '../../../db/adapter';
@@ -48,11 +51,32 @@ afterEach(() => {
   for (const db of open.splice(0)) db.close();
 });
 
+// Every Core migration runs once for the file (some 600 KB of SQL: about a second on an idle
+// machine, several on a loaded CI runner, hence the explicit timeout); each `core()` then opens
+// its own copy of the migrated database file instead of running them again.
+let dir: string;
+let migratedCore: Uint8Array;
+let copies = 0;
+beforeAll(() => {
+  dir = mkdtempSync(join(tmpdir(), 'account-lifecycle-audit-'));
+  const path = join(dir, 'template.sqlite');
+  const db = new DatabaseSync(path) as Sqlite;
+  try {
+    for (const sql of readCurrentStreamSql(CORE_MIGRATIONS))
+      db.exec(renderPortableMigrationSql(sql, 'sqlite'));
+  } finally {
+    // Closed before it is read: the file is then the whole database (no journal beside it).
+    db.close();
+  }
+  migratedCore = readFileSync(path);
+}, 120_000);
+afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
 function core(lifecycle = 'active', metadataJson: string | null = null) {
-  const db = new DatabaseSync(':memory:') as Sqlite;
+  const path = join(dir, `core-${(copies += 1)}.sqlite`);
+  writeFileSync(path, migratedCore);
+  const db = new DatabaseSync(path) as Sqlite;
   open.push(db);
-  for (const sql of readCurrentStreamSql(CORE_MIGRATIONS))
-    db.exec(renderPortableMigrationSql(sql, 'sqlite'));
   db.exec('PRAGMA foreign_keys = ON');
   db.prepare(
     `INSERT INTO identity_subjects (id, tenant_id, subject_type, lifecycle_state, created_at, updated_at)
