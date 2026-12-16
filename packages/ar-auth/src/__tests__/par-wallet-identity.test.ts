@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => ({
   recordRefusedWalletAttempt: vi.fn(),
   storeRequestRpc: vi.fn(),
   availability: { endUser: false },
+  gate: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -39,6 +40,7 @@ vi.mock('../../../ar-lib-core/dist/vc/credential-issuance-settings.js', async (i
   const actual = await importOriginal<object>();
   return { ...actual, isEndUserHaipIssuanceAvailable: () => mocks.availability.endUser };
 });
+vi.mock('../end-user-issuance-gate', () => ({ readEndUserIssuanceGate: mocks.gate }));
 vi.mock('../issuer', () => ({
   getRequestIssuer: vi.fn().mockReturnValue('https://op.example.com'),
 }));
@@ -113,6 +115,7 @@ function storedData(): Record<string, unknown> {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.availability.endUser = false;
+  mocks.gate.mockResolvedValue('enabled');
   mocks.authenticateWalletClient.mockResolvedValue({
     ok: true,
     client: walletClient,
@@ -284,12 +287,13 @@ describe('PAR identity resource with end-user issuance on (test switch, B2)', ()
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 
-  it('applies the same rule when the identity scope rides with the administrator scope', async () => {
-    const response = await push(
-      walletBody(`${ADMIN_SCOPE} ${IDENTITY_SCOPE}`, { resource: 'https://other.example.com' })
-    );
-    expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ error: 'invalid_target' });
+  it('refuses the identity scope together with the administrator scope (the identity scope is alone)', async () => {
+    for (const scope of [`${ADMIN_SCOPE} ${IDENTITY_SCOPE}`, `${IDENTITY_SCOPE} openid`]) {
+      const response = await push(walletBody(scope, { resource: ISSUER }));
+      expect(response.status, scope).toBe(400);
+      expect(await response.json(), scope).toMatchObject({ error: 'invalid_scope' });
+    }
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 
   it('leaves the administrator scope as it was: a wrong or missing resource is stored as given', async () => {
@@ -301,5 +305,64 @@ describe('PAR identity resource with end-user issuance on (test switch, B2)', ()
     expect((await push(walletBody(ADMIN_SCOPE))).status).toBe(201);
     expect(storedData().resource).toBeUndefined();
     expect(storedData().audience).toBeUndefined();
+  });
+});
+
+describe('PAR identity scope: the tenant setting, the request shape and the instance key (C9)', () => {
+  beforeEach(() => {
+    mocks.availability.endUser = true;
+  });
+
+  it('refuses an unset or disabled tenant setting as an invalid scope, storing nothing', async () => {
+    for (const state of ['unset', 'disabled']) {
+      mocks.gate.mockResolvedValue(state);
+      const response = await push(walletBody(IDENTITY_SCOPE));
+      expect(response.status, state).toBe(400);
+      expect(await response.json(), state).toMatchObject({ error: 'invalid_scope' });
+    }
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('answers a setting that cannot be read as a retryable refusal, never as disabled', async () => {
+    mocks.gate.mockResolvedValue('unreadable');
+    const response = await push(walletBody(IDENTITY_SCOPE));
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ error: 'temporarily_unavailable' });
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('refuses a prompt other than login, an id_token_hint and a claims parameter', async () => {
+    for (const extra of [
+      { prompt: 'none' },
+      { prompt: 'consent' },
+      { prompt: 'login consent' },
+      { id_token_hint: 'x.y.z' },
+      { claims: '{"userinfo":{"email":null}}' },
+    ]) {
+      const response = await push(walletBody(IDENTITY_SCOPE, extra));
+      expect(response.status, JSON.stringify(extra)).toBe(400);
+      expect(await response.json(), JSON.stringify(extra)).toMatchObject({
+        error: 'invalid_request',
+      });
+    }
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('accepts prompt=login', async () => {
+    expect((await push(walletBody(IDENTITY_SCOPE, { prompt: 'login' }))).status).toBe(201);
+  });
+
+  it('requires the attested instance key', async () => {
+    mocks.authenticateWalletClient.mockResolvedValue({ ok: true, client: walletClient });
+    const response = await push(walletBody(IDENTITY_SCOPE));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'invalid_request' });
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('does not read the setting for the administrator scope', async () => {
+    mocks.gate.mockResolvedValue('disabled');
+    expect((await push(walletBody(ADMIN_SCOPE))).status).toBe(201);
+    expect(mocks.gate).not.toHaveBeenCalled();
   });
 });

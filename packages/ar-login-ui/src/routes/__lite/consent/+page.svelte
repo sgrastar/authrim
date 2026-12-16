@@ -1,6 +1,7 @@
 <script lang="ts">
 	import LiteShell from '#lib/lite/LiteShell.svelte';
 	import LiteRelay from '#lib/lite/LiteRelay.svelte';
+	import LiteCredentialConsent from '#lib/lite/LiteCredentialConsent.svelte';
 	import type { ActionData, PageData } from './$types';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -41,7 +42,7 @@
 	{@const consent = data.consent}
 	<LiteShell title={data.title} brandName={data.brandName} logo={data.logo}>
 		<h1>{data.title}</h1>
-		<p>{data.text.subtitle}</p>
+		{#if data.text.subtitle}<p>{data.text.subtitle}</p>{/if}
 		{#if consent.entityId}<p class="muted code">{consent.entityId}</p>{/if}
 		{#if consent.clientTrusted}<p class="muted">{data.text.trusted}</p>{/if}
 		{#if consent.clientUri}<p><a href={consent.clientUri}>{consent.clientUri}</a></p>{/if}
@@ -56,7 +57,10 @@
 			<input type="hidden" name="txn" value={data.txnId} />
 			<input type="hidden" name="csrf" value={data.csrfToken} />
 			<input type="hidden" name="op" value={data.op} />
-			{#if consent.requiredItems.length > 0}
+			{#if data.credential}
+				<LiteCredentialConsent credential={data.credential} />
+			{/if}
+			{#if !data.credential && consent.requiredItems.length > 0}
 				<h2>{data.text.requiredTitle}</h2>
 				{#each consent.requiredItems as item (item.statementId)}
 					{#if item.checkboxMode === 'none'}
@@ -85,7 +89,7 @@
 					{/if}
 				{/each}
 			{/if}
-			{#if consent.optionalItems.length > 0}
+			{#if !data.credential && consent.optionalItems.length > 0}
 				<h2>{data.text.optionalTitle}</h2>
 				{#each consent.optionalItems as item (item.statementId)}
 					{#if item.checkboxMode === 'none'}
@@ -113,7 +117,7 @@
 					{/if}
 				{/each}
 			{/if}
-			{#if consent.release}
+			{#if !data.credential && consent.release}
 				<fieldset data-testid="information-release">
 					<legend>{data.text.releaseTitle}</legend>
 					<p class="muted">{data.text.releaseHint}</p>
@@ -158,7 +162,7 @@
 					{/if}
 				</fieldset>
 			{/if}
-			{#if consent.scopes.length > 0}
+			{#if !data.credential && consent.scopes.length > 0}
 				<h2>{data.text.scopesTitle}</h2>
 				<ul>
 					{#each consent.scopes as scope, index (`${scope}:${index}`)}
@@ -174,10 +178,18 @@
 					{#if consent.tosUri}<a href={consent.tosUri}>{data.text.termsOfService}</a>{/if}
 				</p>
 			{/if}
-			<button type="submit">{data.text.allow}</button>
-			<button type="submit" formnovalidate formaction={actionOf(data.search, 'deny')}
-				>{data.text.deny}</button
-			>
+			{#if data.credential?.refused}
+				<button type="submit" formnovalidate formaction={actionOf(data.search, 'deny')}
+					>{data.credential.text.back}</button
+				>
+			{:else}
+				<button type="submit"
+					>{data.credential ? data.credential.text.allow : data.text.allow}</button
+				>
+				<button type="submit" formnovalidate formaction={actionOf(data.search, 'deny')}
+					>{data.credential ? data.credential.text.deny : data.text.deny}</button
+				>
+			{/if}
 		</form>
 	</LiteShell>
 {/if}

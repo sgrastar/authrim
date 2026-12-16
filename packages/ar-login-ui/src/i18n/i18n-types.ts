@@ -2193,6 +2193,89 @@ type RootTranslation = {
 	 * B​a​c​k​ ​t​o​ ​s​i​g​n​ ​i​n
 	 */
 	federation_picker_back: string;
+	/**
+	 * A​d​d​ ​y​o​u​r​ ​i​d​e​n​t​i​t​y​ ​c​r​e​d​e​n​t​i​a​l​ ​t​o​ ​{​w​a​l​l​e​t​N​a​m​e​}
+	 * @param {string} walletName
+	 */
+	credentialConsent_title: RequiredParams<'walletName'>;
+	/**
+	 * {​i​s​s​u​e​r​}​ ​w​i​l​l​ ​i​s​s​u​e​ ​a​ ​c​r​e​d​e​n​t​i​a​l​ ​w​i​t​h​ ​t​h​e​ ​d​e​t​a​i​l​s​ ​b​e​l​o​w​.
+	 * @param {string} issuer
+	 */
+	credentialConsent_subtitle: RequiredParams<'issuer'>;
+	/**
+	 * I​s​s​u​e​d​ ​b​y
+	 */
+	credentialConsent_issuer: string;
+	/**
+	 * A​d​d​e​d​ ​t​o
+	 */
+	credentialConsent_wallet: string;
+	/**
+	 * D​e​t​a​i​l​s​ ​i​n​ ​t​h​e​ ​c​r​e​d​e​n​t​i​a​l
+	 */
+	credentialConsent_claimsTitle: string;
+	/**
+	 * G​i​v​e​n​ ​n​a​m​e
+	 */
+	credentialConsent_claim_given_name: string;
+	/**
+	 * F​a​m​i​l​y​ ​n​a​m​e
+	 */
+	credentialConsent_claim_family_name: string;
+	/**
+	 * E​m​a​i​l​ ​a​d​d​r​e​s​s
+	 */
+	credentialConsent_claim_email: string;
+	/**
+	 * D​a​t​e​ ​o​f​ ​b​i​r​t​h
+	 */
+	credentialConsent_claim_birthdate: string;
+	/**
+	 * N​o​t​ ​i​n​c​l​u​d​e​d
+	 */
+	credentialConsent_notIncluded: string;
+	/**
+	 * N​o​t​ ​i​n​c​l​u​d​e​d​ ​(​o​n​l​y​ ​a​ ​v​e​r​i​f​i​e​d​ ​e​m​a​i​l​ ​a​d​d​r​e​s​s​ ​c​a​n​ ​b​e​ ​a​d​d​e​d​)
+	 */
+	credentialConsent_emailNotIncluded: string;
+	/**
+	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​v​a​l​i​d​ ​f​o​r​ ​{​d​a​y​s​}​ ​d​a​y​s​.​ ​Y​o​u​ ​c​a​n​ ​r​e​v​o​k​e​ ​i​t​ ​f​r​o​m​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​p​a​g​e​.
+	 * @param {number} days
+	 */
+	credentialConsent_validity: RequiredParams<'days'>;
+	/**
+	 * T​h​e​ ​w​a​l​l​e​t​ ​k​e​e​p​s​ ​t​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​a​n​d​ ​c​a​n​ ​s​h​o​w​ ​i​t​ ​t​o​ ​o​t​h​e​r​s​ ​w​h​e​n​ ​y​o​u​ ​c​h​o​o​s​e​.
+	 */
+	credentialConsent_walletHolds: string;
+	/**
+	 * I​s​s​u​e​ ​c​r​e​d​e​n​t​i​a​l
+	 */
+	credentialConsent_allow: string;
+	/**
+	 * C​a​n​c​e​l
+	 */
+	credentialConsent_deny: string;
+	/**
+	 * B​a​c​k​ ​t​o​ ​t​h​e​ ​w​a​l​l​e​t
+	 */
+	credentialConsent_back: string;
+	/**
+	 * T​h​e​r​e​ ​i​s​ ​n​o​t​h​i​n​g​ ​t​o​ ​p​u​t​ ​i​n​ ​t​h​e​ ​c​r​e​d​e​n​t​i​a​l​.​ ​A​d​d​ ​y​o​u​r​ ​n​a​m​e​ ​o​r​ ​d​a​t​e​ ​o​f​ ​b​i​r​t​h​,​ ​o​r​ ​v​e​r​i​f​y​ ​y​o​u​r​ ​e​m​a​i​l​ ​a​d​d​r​e​s​s​,​ ​i​n​ ​y​o​u​r​ ​a​c​c​o​u​n​t​,​ ​t​h​e​n​ ​t​r​y​ ​a​g​a​i​n​ ​f​r​o​m​ ​t​h​e​ ​w​a​l​l​e​t​.
+	 */
+	credentialConsent_refusal_no_claims: string;
+	/**
+	 * A​ ​c​r​e​d​e​n​t​i​a​l​ ​c​a​n​n​o​t​ ​b​e​ ​i​s​s​u​e​d​ ​t​o​ ​t​h​i​s​ ​a​c​c​o​u​n​t​.
+	 */
+	credentialConsent_refusal_not_eligible: string;
+	/**
+	 * Y​o​u​r​ ​d​e​t​a​i​l​s​ ​c​h​a​n​g​e​d​ ​w​h​i​l​e​ ​t​h​i​s​ ​s​c​r​e​e​n​ ​w​a​s​ ​o​p​e​n​.​ ​G​o​ ​b​a​c​k​ ​t​o​ ​t​h​e​ ​w​a​l​l​e​t​ ​a​n​d​ ​s​t​a​r​t​ ​a​g​a​i​n​ ​t​o​ ​s​e​e​ ​t​h​e​ ​c​u​r​r​e​n​t​ ​d​e​t​a​i​l​s​.
+	 */
+	credentialConsent_refusal_claims_changed: string;
+	/**
+	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​c​a​n​n​o​t​ ​b​e​ ​p​r​e​p​a​r​e​d​ ​r​i​g​h​t​ ​n​o​w​.​ ​G​o​ ​b​a​c​k​ ​t​o​ ​t​h​e​ ​w​a​l​l​e​t​ ​a​n​d​ ​t​r​y​ ​a​g​a​i​n​ ​l​a​t​e​r​.
+	 */
+	credentialConsent_refusal_unavailable: string;
 };
 
 export type TranslationFunctions = {
@@ -4319,6 +4402,86 @@ export type TranslationFunctions = {
 	 * Back to sign in
 	 */
 	federation_picker_back: () => LocalizedString;
+	/**
+	 * Add your identity credential to {walletName}
+	 */
+	credentialConsent_title: (arg: { walletName: string }) => LocalizedString;
+	/**
+	 * {issuer} will issue a credential with the details below.
+	 */
+	credentialConsent_subtitle: (arg: { issuer: string }) => LocalizedString;
+	/**
+	 * Issued by
+	 */
+	credentialConsent_issuer: () => LocalizedString;
+	/**
+	 * Added to
+	 */
+	credentialConsent_wallet: () => LocalizedString;
+	/**
+	 * Details in the credential
+	 */
+	credentialConsent_claimsTitle: () => LocalizedString;
+	/**
+	 * Given name
+	 */
+	credentialConsent_claim_given_name: () => LocalizedString;
+	/**
+	 * Family name
+	 */
+	credentialConsent_claim_family_name: () => LocalizedString;
+	/**
+	 * Email address
+	 */
+	credentialConsent_claim_email: () => LocalizedString;
+	/**
+	 * Date of birth
+	 */
+	credentialConsent_claim_birthdate: () => LocalizedString;
+	/**
+	 * Not included
+	 */
+	credentialConsent_notIncluded: () => LocalizedString;
+	/**
+	 * Not included (only a verified email address can be added)
+	 */
+	credentialConsent_emailNotIncluded: () => LocalizedString;
+	/**
+	 * The credential is valid for {days} days. You can revoke it from your account page.
+	 */
+	credentialConsent_validity: (arg: { days: number }) => LocalizedString;
+	/**
+	 * The wallet keeps the credential and can show it to others when you choose.
+	 */
+	credentialConsent_walletHolds: () => LocalizedString;
+	/**
+	 * Issue credential
+	 */
+	credentialConsent_allow: () => LocalizedString;
+	/**
+	 * Cancel
+	 */
+	credentialConsent_deny: () => LocalizedString;
+	/**
+	 * Back to the wallet
+	 */
+	credentialConsent_back: () => LocalizedString;
+	/**
+	 * There is nothing to put in the credential. Add your name or date of birth, or verify your email address, in your account, then try again from the wallet.
+	 */
+	credentialConsent_refusal_no_claims: () => LocalizedString;
+	/**
+	 * A credential cannot be issued to this account.
+	 */
+	credentialConsent_refusal_not_eligible: () => LocalizedString;
+	/**
+	 * Your details changed while this screen was open. Go back to the wallet and start again to see the current details.
+	 */
+	credentialConsent_refusal_claims_changed: () => LocalizedString;
+	/**
+	 * The credential cannot be prepared right now. Go back to the wallet and try again later.
+	 */
+	credentialConsent_refusal_unavailable: () => LocalizedString;
 };
 
 export type Formatters = {};

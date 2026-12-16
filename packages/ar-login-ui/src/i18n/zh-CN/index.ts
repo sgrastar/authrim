@@ -374,7 +374,32 @@ const zhCN = createTranslation({
 	federation_picker_noResults: 'No institution matches your search.',
 	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
 	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
-	federation_picker_back: 'Back to sign in'
+	federation_picker_back: 'Back to sign in',
+	credentialConsent_title: 'Add your identity credential to {walletName}',
+	credentialConsent_subtitle: '{issuer} will issue a credential with the details below.',
+	credentialConsent_issuer: 'Issued by',
+	credentialConsent_wallet: 'Added to',
+	credentialConsent_claimsTitle: 'Details in the credential',
+	credentialConsent_claim_given_name: 'Given name',
+	credentialConsent_claim_family_name: 'Family name',
+	credentialConsent_claim_email: 'Email address',
+	credentialConsent_claim_birthdate: 'Date of birth',
+	credentialConsent_notIncluded: 'Not included',
+	credentialConsent_emailNotIncluded: 'Not included (only a verified email address can be added)',
+	credentialConsent_validity:
+		'The credential is valid for {days} days. You can revoke it from your account page.',
+	credentialConsent_walletHolds:
+		'The wallet keeps the credential and can show it to others when you choose.',
+	credentialConsent_allow: 'Issue credential',
+	credentialConsent_deny: 'Cancel',
+	credentialConsent_back: 'Back to the wallet',
+	credentialConsent_refusal_no_claims:
+		'There is nothing to put in the credential. Add your name or date of birth, or verify your email address, in your account, then try again from the wallet.',
+	credentialConsent_refusal_not_eligible: 'A credential cannot be issued to this account.',
+	credentialConsent_refusal_claims_changed:
+		'Your details changed while this screen was open. Go back to the wallet and start again to see the current details.',
+	credentialConsent_refusal_unavailable:
+		'The credential cannot be prepared right now. Go back to the wallet and try again later.'
 });
 
 export default zhCN;

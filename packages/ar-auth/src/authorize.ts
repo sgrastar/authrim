@@ -13,6 +13,7 @@ import {
   includesWalletOnlyScope,
   ADMIN_CREDENTIAL_SCOPE,
   IDENTITY_CREDENTIAL_SCOPE,
+  walletGrantForScope,
   getClientAllowedScopes,
   validateState,
   validateNonce,
@@ -178,6 +179,10 @@ import { checkAuthorizeIdentityAssurance } from './identity-assurance-gate';
 import { type FAL } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 import { handleAdminCredentialAuthorize } from './admin-credential-authorize';
+import {
+  effectiveEndUserCredentialMaxAge,
+  handleEndUserCredentialAuthorize,
+} from './end-user-credential-authorize';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 import { timeAuthRequestDiagnosticOperation } from './request-diagnostics';
 import { computeReleaseCandidates } from './release-candidates';
@@ -784,6 +789,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   let confirmedConsentGeneration: number | undefined;
   // The claim names the consent screen approved the information release for.
   let confirmedReleaseApproval: string[] | null = null;
+  // An identity credential's consent the screen answered (end-user-credential-authorize.ts).
+  let confirmedCredentialConsent: unknown;
   // Phase 2-B RBAC extensions
   let acting_as: string | undefined; // Acting on behalf of user ID
   let _consent_confirmed: string | undefined; // Internal: consent was confirmed
@@ -1094,6 +1101,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         confirmed_reauth?: unknown;
         consent_generation?: unknown;
         release_approval?: unknown;
+        credential_consent?: unknown;
       };
     };
 
@@ -1231,6 +1239,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         ? approvedGeneration
         : undefined;
     confirmedReleaseApproval = readReleaseApproval(confirmationData.metadata.release_approval);
+    confirmedCredentialConsent = confirmationData.metadata.credential_consent;
     // A re-authentication (prompt=login, max_age, step-up) completed before the consent screen
     // stays completed: the restored request still carries prompt=login / max_age, and asking
     // again would send the user back and forth between the two screens.
@@ -3213,9 +3222,18 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // Fail closed: a wallet request that no wallet handler took never enters the end-user login
   // below (a wallet has no end-user session, consent or PAR consume of the ordinary kind). The
   // scope views of `wallet-grants` and this dispatch must name the same handlers; a scope added to
-  // the allowed view without a handler stops here.
-  if (walletClient) {
+  // the allowed view without a handler stops here. The one exception is the end user's identity
+  // credential: exactly that scope, while it is available, continues through the ordinary sign-in
+  // pipeline and is handled once the user is known (below), never through the ordinary consent.
+  const isIdentityCredentialRequest =
+    walletClient && walletGrantForScope(scope)?.purpose === 'end_user_identity_credential';
+  if (walletClient && !isIdentityCredentialRequest) {
     return sendError('invalid_scope', 'Scope not allowed for this client');
+  }
+  // The sign-in must be recent (owner decision O1): the default `max_age` applies unless the
+  // request asks for a smaller one, and it travels in every continuation from here on.
+  if (isIdentityCredentialRequest) {
+    max_age = effectiveEndUserCredentialMaxAge(max_age);
   }
 
   // Start optional SSO settings only after request validation, while still overlapping session I/O.
@@ -4177,6 +4195,88 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   }
   if (_consent_confirmed === 'true' && confirmedConsentUserId && confirmedConsentUserId !== sub) {
     return sendError('invalid_request', 'Consent confirmation does not match the active session');
+  }
+
+  // The end user's identity credential: its own consent, its own code. Before the withdrawal read
+  // and the pushed request's consume (which this path does last, once the consent is answered).
+  if (isIdentityCredentialRequest) {
+    return handleEndUserCredentialAuthorize(c, {
+      tenantId,
+      clientId: validClientId,
+      requestUri: par_request_uri as string,
+      redirectUri: validRedirectUri,
+      state,
+      responseType: response_type,
+      responseMode: response_mode,
+      codeChallenge: code_challenge,
+      codeChallengeMethod: code_challenge_method,
+      dpopJkt: dpop_jkt,
+      scope: scope as string,
+      resource: authorizationGrantResource,
+      issuer: getRequestIssuer(c),
+      pushedSignedRequest: authorizationRequestSource === 'par' && requestObjectSigned,
+      userId: sub,
+      sessionId,
+      authTime,
+      isGuestSession: isAnonymousSession,
+      walletLabel: clientMetadata?.client_name || validClientId,
+      requestId: (c as unknown as { get(key: string): unknown }).get('requestId') as
+        | string
+        | undefined,
+      continuation: {
+        response_type,
+        client_id,
+        redirect_uri,
+        scope,
+        state,
+        nonce,
+        resource,
+        audience,
+        code_challenge,
+        code_challenge_method,
+        claims,
+        dpop_jkt,
+        par_request_uri,
+        response_mode,
+        max_age,
+        prompt,
+        id_token_hint,
+        acr_values,
+        display,
+        ui_locales,
+        login_hint,
+        authorization_details,
+        issuer: getRequestIssuer(c),
+        authorization_request_source: authorizationRequestSource,
+        authorization_request_integrity_protected: claimsRequestIntegrityProtected,
+        authorization_request_signed: requestObjectSigned,
+        authorization_request_encrypted: requestObjectEncrypted,
+        authorization_server: 'default',
+        error_uri: validatedErrorUri,
+        cancel_uri: validatedCancelUri,
+        confirmed_reauth: describeConfirmedReauthentication(),
+        ...(confirmedSourceChallengeId ? { source_challenge_id: confirmedSourceChallengeId } : {}),
+      },
+      confirmation:
+        _consent_confirmed === 'true'
+          ? { userId: confirmedConsentUserId, credential: confirmedCredentialConsent }
+          : undefined,
+      redirectToConsentUi: async (challengeId, challengeStore) => {
+        const consentTarget = await getUIRedirectTarget(
+          c.env,
+          'consent',
+          getTenantAwareUiQueryParams(c, getChallengeUiQueryParams(challengeId, ui_locales)),
+          tenantId,
+          undefined,
+          getRequestIssuer(c)
+        );
+        if (consentTarget.type === 'config_error') {
+          await cleanupFailedUIChallenge(challengeStore, challengeId, 'consent');
+          return sendError('temporarily_unavailable', 'Login UI is not configured');
+        }
+        return c.redirect(consentTarget.url, 302);
+      },
+    });
   }
 
   // The user's consent withdrawals for this client, read before the consent is checked: the code

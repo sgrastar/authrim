@@ -4,6 +4,7 @@
 	import { replaceState } from '$app/navigation';
 	import AuthPageShell from '#lib/components/AuthPageShell.svelte';
 	import ConsentView, { type ConsentScreenData } from '#lib/views/ConsentView.svelte';
+	import CredentialConsentView from '#lib/views/CredentialConsentView.svelte';
 	import { useLoginUIStores } from '#lib/stores/login-ui-context.js';
 	import { LL } from '$i18n/i18n-svelte';
 	import { API_BASE_URL, consentAPI, type ConsentSubmission } from '#lib/api/client.js';
@@ -196,22 +197,37 @@
 
 <svelte:head>
 	<title
-		>{$LL.consent_title({ clientName: consentData?.client.client_name || '' })} - {brandingStore.brandName ||
+		>{consentData?.protocol === 'credential'
+			? $LL.credentialConsent_title({ walletName: consentData.client.client_name })
+			: $LL.consent_title({ clientName: consentData?.client.client_name || '' })} - {brandingStore.brandName ||
 			$LL.app_title()}</title
 	>
 </svelte:head>
 
 <AuthPageShell wide>
-	<ConsentView
-		{loading}
-		{error}
-		{consentData}
-		bind:consentItemDecisions
-		bind:releaseChoices
-		{allowLoading}
-		{denyLoading}
-		onSwitchAccount={handleSwitchAccount}
-		onAllow={handleAllow}
-		onDeny={handleDeny}
-	/>
+	{#if consentData?.protocol === 'credential'}
+		<CredentialConsentView
+			{loading}
+			{error}
+			{consentData}
+			{allowLoading}
+			{denyLoading}
+			onSwitchAccount={handleSwitchAccount}
+			onAllow={handleAllow}
+			onDeny={handleDeny}
+		/>
+	{:else}
+		<ConsentView
+			{loading}
+			{error}
+			{consentData}
+			bind:consentItemDecisions
+			bind:releaseChoices
+			{allowLoading}
+			{denyLoading}
+			onSwitchAccount={handleSwitchAccount}
+			onAllow={handleAllow}
+			onDeny={handleDeny}
+		/>
+	{/if}
 </AuthPageShell>

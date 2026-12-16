@@ -4,6 +4,8 @@
 		ConsentInformationReleaseItem as ReleaseItem
 	} from '#lib/api/client.js';
 
+	import type { CredentialConsentData } from './credential-consent.js';
+
 	export type {
 		ConsentInformationRelease,
 		ConsentInformationReleaseItem
@@ -86,7 +88,9 @@
 		/** The information the app would be given, for the user to approve (optional items). */
 		information_release?: ReleaseData;
 		/** A SAML SP's screen has no scopes; absent: OIDC. */
-		protocol?: 'oidc' | 'saml';
+		protocol?: 'oidc' | 'saml' | 'credential';
+		/** An identity credential's screen (`protocol: 'credential'`): see CredentialConsentView. */
+		credential_consent?: CredentialConsentData;
 	}
 </script>
 

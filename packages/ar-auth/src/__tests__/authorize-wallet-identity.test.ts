@@ -3,8 +3,8 @@
  *
  * End-user HAIP issuance stays off: the scope is refused for a wallet and for an ordinary client.
  * With the availability switched on inside the test only (the scope views of ar-lib-core then
- * allow it) no handler exists for it, so the guard must refuse the request before it can reach the
- * end-user login or consume the pushed request.
+ * allow it) the identity scope alone goes to its own handler (C9); every other combination is still
+ * refused before the end-user login or the PAR consume.
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { Hono } from 'hono';
@@ -15,11 +15,14 @@ import {
   createMockEnv,
   createMockPARRequestStore,
   redirectedError,
+  seedSession,
+  SESSION_ID,
 } from './helpers/mut-authorize-env';
 
 const mocks = vi.hoisted(() => ({
   getClient: vi.fn<(env: unknown, clientId: string) => Promise<Record<string, unknown> | null>>(),
   adminHandler: vi.fn(),
+  identityHandler: vi.fn(),
   availability: { endUser: false },
 }));
 
@@ -27,6 +30,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
   return {
     ...actual,
+    resolveAccountDataContextFromHono: vi.fn(async () => ({})),
     getClient: mocks.getClient,
     getClientCached: vi.fn((_c: unknown, env: unknown, clientId: string) =>
       mocks.getClient(env, clientId)
@@ -46,6 +50,10 @@ vi.mock('../../../ar-lib-core/dist/vc/credential-issuance-settings.js', async (i
   const actual = await importOriginal<object>();
   return { ...actual, isEndUserHaipIssuanceAvailable: () => mocks.availability.endUser };
 });
+vi.mock('../end-user-credential-authorize', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  handleEndUserCredentialAuthorize: mocks.identityHandler,
+}));
 vi.mock('../admin-credential-authorize', () => ({
   handleAdminCredentialAuthorize: mocks.adminHandler,
 }));
@@ -204,23 +212,49 @@ describe('authorize: the fail-closed guard (availability on in the test, no hand
     mocks.availability.endUser = true;
   });
 
-  it('stops a wallet request for the identity scope before the end-user login and the PAR consume', async () => {
+  it('sends a wallet request for the identity scope alone to the login first, consuming nothing', async () => {
     usePar(pushedWallet(IDENTITY_SCOPE));
     const response = await viaPar(WALLET_ID);
-    const { target, params } = redirectedError(response);
-    expect(target).toBe(WALLET_REDIRECT);
-    expect(params.get('error')).toBe('invalid_scope');
-    expect(params.get('error_description')).toBe('Scope not allowed for this client');
+    expect(response.status).toBe(302);
+    expect(response.headers.get('Location')).toContain('login.example.com');
+    expect(mocks.identityHandler).not.toHaveBeenCalled();
     expect(mocks.adminHandler).not.toHaveBeenCalled();
     expect(par._consumeRequestRpc).not.toHaveBeenCalled();
-    // No session was looked up or created for a login that must not start.
-    expect(response.headers.get('Set-Cookie')).toBeNull();
+  });
+
+  it('gives a signed-in wallet request for the identity scope alone to the identity handler, with the default max_age', async () => {
+    mocks.identityHandler.mockImplementation(async () => new Response('identity-handler'));
+    seedSession(env);
+    await (env.SETTINGS as unknown as { put(k: string, v: string): Promise<void> }).put(
+      `settings:client:default:${WALLET_ID}:client`,
+      JSON.stringify({ 'client.sso_enabled': true })
+    );
+    usePar(pushedWallet(IDENTITY_SCOPE));
+    const response = await app.request(
+      `/authorize?request_uri=${encodeURIComponent(REQUEST_URI)}&client_id=${WALLET_ID}`,
+      { method: 'GET', headers: { Cookie: `authrim_session=${encodeURIComponent(SESSION_ID)}` } },
+      env
+    );
+    expect(await response.text()).toBe('identity-handler');
+    expect(mocks.identityHandler).toHaveBeenCalledTimes(1);
+    const input = (mocks.identityHandler.mock.calls[0] as unknown[])[1] as {
+      scope: string;
+      userId: string;
+      continuation: { max_age?: string };
+    };
+    expect(input.scope).toBe(IDENTITY_SCOPE);
+    expect(input.userId).toBe('test-user');
+    // The handler is given the request before the PAR is consumed (it consumes it last itself).
+    expect(par._consumeRequestRpc).not.toHaveBeenCalled();
+    expect(input.continuation.max_age).toBe('900');
+    expect(mocks.adminHandler).not.toHaveBeenCalled();
   });
 
   it('does not give the administrator handler a request that also asks for the identity scope', async () => {
     usePar(pushedWallet(`${ADMIN_SCOPE} ${IDENTITY_SCOPE}`));
     expectRefusedAsScope(await viaPar(WALLET_ID));
     expect(mocks.adminHandler).not.toHaveBeenCalled();
+    expect(mocks.identityHandler).not.toHaveBeenCalled();
     expect(par._consumeRequestRpc).not.toHaveBeenCalled();
   });
 
@@ -234,6 +268,7 @@ describe('authorize: the fail-closed guard (availability on in the test, no hand
       state: 's',
     });
     expectRefusedAsScope(await viaPar('test-client'));
+    expect(mocks.identityHandler).not.toHaveBeenCalled();
   });
 
   it('leaves the administrator scope with the administrator handler', async () => {

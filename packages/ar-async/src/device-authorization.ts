@@ -20,6 +20,7 @@ import {
   buildRequestIssuerUrl,
   getLogger,
   buildDOInstanceName,
+  includesWalletOnlyScope,
 } from '@authrim/ar-lib-core';
 import { resolveAsyncTenantId } from './tenant';
 import { fal3Refusal } from './assurance';
@@ -134,6 +135,16 @@ async function issueDeviceAuthorization(c: Context<{ Bindings: Env }>): Promise<
       return deviceAuthorizationError(c, 'invalid_scope', resolvedScope.description, 400);
     }
     const scope = resolvedScope.scope;
+    // The credential scopes are the wallets' alone (attestation-authenticated PAR and code flow):
+    // a device authorization is never one, whatever the client is registered for.
+    if (includesWalletOnlyScope(scope)) {
+      return deviceAuthorizationError(
+        c,
+        'invalid_scope',
+        'The requested scope is not allowed.',
+        400
+      );
+    }
 
     // The lifetime, polling interval, poll limits and user code format of the tenant and this client. Read only
     // for a client that exists and may use the grant, so a request that names a stranger's

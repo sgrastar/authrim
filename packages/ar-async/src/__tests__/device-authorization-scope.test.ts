@@ -139,3 +139,22 @@ describe('with a scope sent', () => {
     expect(text).not.toMatch(/authrim:|system:|internal:/u);
   });
 });
+
+describe('the wallet-only credential scopes (phase 1C, C11)', () => {
+  it.each([
+    ['authrim_identity_credential'],
+    ['authrim_admin_credential'],
+    ['openid authrim_identity_credential'],
+    ['openid\tauthrim_admin_credential'],
+  ])('refuses %j even for a client registered for it, storing nothing', async (scope) => {
+    const { response, body, stored } = await issue(scope, { scope: `openid ${scope}` });
+    expect(response.status).toBe(400);
+    expect(body.error).toBe('invalid_scope');
+    expect(stored).toHaveLength(0);
+  });
+
+  it('still issues a code for an ordinary scope', async () => {
+    const { response } = await issue('openid profile');
+    expect(response.status).toBe(200);
+  });
+});

@@ -76,6 +76,8 @@ import {
 import { answerFormPostAsData, formPostAnsweredAsData, redirectWithError } from './authorize';
 import { answerInformationRelease, loadInformationReleaseScreen } from './consent-release';
 import { samlConsentGet, samlConsentPost } from './consent-saml';
+import { credentialConsentGet, credentialConsentPost } from './consent-credential';
+import { CREDENTIAL_CONSENT_PROTOCOL } from './credential-consent-shared';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
 
 // Scope descriptions (human-readable)
@@ -175,7 +177,7 @@ export async function validateConsentSessionBinding(
   return null;
 }
 
-async function createConsentConfirmationChallenge(
+export async function createConsentConfirmationChallenge(
   c: Context<{ Bindings: Env }>,
   tenantId: string,
   userId: string,
@@ -187,7 +189,9 @@ async function createConsentConfirmationChallenge(
   consentGeneration: number,
   /** The claim names the information release was approved for (information-release-consent.ts). */
   releaseApproval: string[],
-  sourceChallengeId?: string
+  sourceChallengeId?: string,
+  /** An identity credential's approval (consent-credential.ts): handed back to /authorize. */
+  credentialConsent?: Record<string, unknown>
 ): Promise<{ id: string; browserBinding: string }> {
   const confirmationId = crypto.randomUUID();
   const browserBinding = generateSecureRandomString(32);
@@ -212,6 +216,7 @@ async function createConsentConfirmationChallenge(
       ...(confirmedReauth !== undefined ? { confirmed_reauth: confirmedReauth } : {}),
       consent_generation: consentGeneration,
       release_approval: releaseApproval,
+      ...(credentialConsent ? { credential_consent: credentialConsent } : {}),
     },
   });
   return { id: confirmationId, browserBinding };
@@ -296,6 +301,13 @@ export async function consentGetHandler(c: Context<{ Bindings: Env }>) {
     // A SAML service's consent (the SAML IdP put it on the challenge): shown from the challenge.
     if ((typedChallengeData.metadata as { protocol?: unknown } | undefined)?.protocol === 'saml') {
       return await samlConsentGet(c, challenge_id, typedChallengeData);
+    }
+    // An end user's identity credential: shown from the challenge and the issuer's own preparation.
+    if (
+      (typedChallengeData.metadata as { protocol?: unknown } | undefined)?.protocol ===
+      CREDENTIAL_CONSENT_PROTOCOL
+    ) {
+      return await credentialConsentGet(c, challenge_id, typedChallengeData);
     }
 
     const metadata = typedChallengeData.metadata || {};
@@ -791,6 +803,13 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
         releaseSelected,
         releasePresentationKey,
       });
+    }
+    // An identity credential's consent is answered on its own terms (consent-credential.ts).
+    if (
+      (pendingChallenge.metadata as { protocol?: unknown } | undefined)?.protocol ===
+      CREDENTIAL_CONSENT_PROTOCOL
+    ) {
+      return await credentialConsentPost(c, challenge_id, pendingChallenge, { approved });
     }
     const consentSessionId = pendingChallenge.metadata!.session_id as string;
 

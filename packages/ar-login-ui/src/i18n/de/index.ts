@@ -427,7 +427,33 @@ const de = createTranslation({
 	federation_picker_noResults: 'No institution matches your search.',
 	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
 	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
-	federation_picker_back: 'Back to sign in'
+	federation_picker_back: 'Back to sign in',
+	credentialConsent_title: 'Identitätsnachweis zu {walletName} hinzufügen',
+	credentialConsent_subtitle: '{issuer} stellt einen Nachweis mit den folgenden Angaben aus.',
+	credentialConsent_issuer: 'Ausgestellt von',
+	credentialConsent_wallet: 'Wird hinzugefügt zu',
+	credentialConsent_claimsTitle: 'Angaben im Nachweis',
+	credentialConsent_claim_given_name: 'Vorname',
+	credentialConsent_claim_family_name: 'Nachname',
+	credentialConsent_claim_email: 'E-Mail-Adresse',
+	credentialConsent_claim_birthdate: 'Geburtsdatum',
+	credentialConsent_notIncluded: 'Nicht enthalten',
+	credentialConsent_emailNotIncluded:
+		'Nicht enthalten (nur eine bestätigte E-Mail-Adresse kann aufgenommen werden)',
+	credentialConsent_validity:
+		'Der Nachweis ist {days} Tage gültig. Sie können ihn auf Ihrer Kontoseite widerrufen.',
+	credentialConsent_walletHolds:
+		'Die Wallet bewahrt den Nachweis auf und zeigt ihn anderen nur, wenn Sie es wählen.',
+	credentialConsent_allow: 'Nachweis ausstellen',
+	credentialConsent_deny: 'Abbrechen',
+	credentialConsent_back: 'Zurück zur Wallet',
+	credentialConsent_refusal_no_claims:
+		'Es gibt nichts, was in den Nachweis aufgenommen werden könnte. Hinterlegen Sie in Ihrem Konto Ihren Namen oder Ihr Geburtsdatum oder bestätigen Sie Ihre E-Mail-Adresse und versuchen Sie es dann erneut in der Wallet.',
+	credentialConsent_refusal_not_eligible: 'Für dieses Konto kann kein Nachweis ausgestellt werden.',
+	credentialConsent_refusal_claims_changed:
+		'Ihre Angaben haben sich geändert, während dieser Bildschirm geöffnet war. Gehen Sie zurück zur Wallet und beginnen Sie erneut, um die aktuellen Angaben zu sehen.',
+	credentialConsent_refusal_unavailable:
+		'Der Nachweis kann gerade nicht vorbereitet werden. Gehen Sie zurück zur Wallet und versuchen Sie es später erneut.'
 });
 
 export default de;

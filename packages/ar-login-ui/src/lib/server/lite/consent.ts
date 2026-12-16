@@ -13,6 +13,7 @@
 import { formatReleaseValue } from '#lib/consent-release.js';
 import { sanitizeRuntimeConsentHtml } from '#lib/consent/runtime-consent-html.js';
 import type { LiteBackendClient } from './backend-client';
+import { readLiteCredential, type LiteCredentialView } from './consent-credential';
 
 /**
  * The most items the page draws: a decision's form must stay within the lite form reader's
@@ -120,6 +121,8 @@ export interface LiteConsentView {
 	items: LiteConsentItem[];
 	/** The information shared with the app (release consent); null when the answer has none. */
 	release: LiteRelease | null;
+	/** An identity credential's consent (`protocol: 'credential'`); null for every other. */
+	credential: LiteCredentialView | null;
 }
 
 /**
@@ -250,6 +253,10 @@ export function readLiteConsent(json: unknown): LiteConsentView | null {
 	}
 	const release = readRelease(json.information_release);
 	if (release === undefined) return null;
+	// An identity credential's screen is drawn from its own block, in full or not at all.
+	const credential =
+		json.protocol === 'credential' ? readLiteCredential(json.credential_consent) : null;
+	if (json.protocol === 'credential' && !credential) return null;
 	// Every checkbox is one field of the decision form (the reader takes 32).
 	const releaseOptional = release ? release.items.filter((item) => !item.required).length : 0;
 	if (items.length + releaseOptional > MAX_CHECKBOXES) return null;
@@ -268,7 +275,8 @@ export function readLiteConsent(json: unknown): LiteConsentView | null {
 		actingAs,
 		itemsEnabled: json.consent_management_enabled === true,
 		items,
-		release
+		release,
+		credential
 	};
 }
 
