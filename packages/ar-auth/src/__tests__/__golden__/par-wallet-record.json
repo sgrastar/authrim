@@ -1,0 +1,14 @@
+{
+  "tenant_id": "default",
+  "client_id": "keyring-wallet",
+  "response_type": "code",
+  "redirect_uri": "https://wallet.example.com/cb",
+  "scope": "authrim_admin_credential",
+  "state": "st-1",
+  "resource": "https://op.example.com",
+  "code_challenge": "ccccccccccccccccccccccccccccccccccccccccccc",
+  "code_challenge_method": "S256",
+  "dpop_jkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "wallet_authenticated": true,
+  "wallet_instance_key_thumbprint": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
+}

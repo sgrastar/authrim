@@ -20,10 +20,10 @@ import {
   parseWalletAllowlist,
   walletAllowlistKey,
   walletEntryToClient,
-  WALLET_ALLOWLIST_SCOPES,
   type WalletAllowlist,
   type WalletAllowlistEntry,
 } from './wallet-allowlist-read';
+import { enabledWalletScopes } from './wallet-grants';
 import { recordReplayJti } from '../utils/jti-replay-guard';
 import {
   CLIENT_ATTESTATION_HEADER,
@@ -253,13 +253,14 @@ export function isWalletClient(
   return client.token_endpoint_auth_method === 'attest_jwt_client_auth';
 }
 
-/** Whether `scope` asks only for scopes a wallet may ask for (and at least one). */
+/**
+ * Whether `scope` asks only for scopes a wallet may be granted now (and at least one): the enabled
+ * wallet scopes of `wallet-grants.ts`.
+ */
 export function walletScopeAllowed(scope: string | undefined): boolean {
   const scopes = (scope ?? '').split(' ').filter(Boolean);
-  return (
-    scopes.length > 0 &&
-    scopes.every((value) => (WALLET_ALLOWLIST_SCOPES as readonly string[]).includes(value))
-  );
+  const enabled = enabledWalletScopes();
+  return scopes.length > 0 && scopes.every((value) => enabled.includes(value));
 }
 
 // The read side lives in its own module (see its header); everything stays exported from here.

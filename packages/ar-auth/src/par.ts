@@ -53,7 +53,8 @@ import {
   recordRefusedWalletAttempt,
   CLIENT_ATTESTATION_HEADER,
   walletScopeAllowed,
-  WALLET_ONLY_SCOPE,
+  includesWalletOnlyScope,
+  IDENTITY_CREDENTIAL_SCOPE,
   type FAPIProtocolSettings,
   type OIDCProtocolSettings,
   FAPI2_MESSAGE_SIGNING_ALGS,
@@ -370,6 +371,9 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     // lookup: the client is the allowlisted wallet type the attestation names.
     const requestHeaders = { get: (name: string) => c.req.header(name) ?? null };
     let walletAuthenticated = false;
+    // The attested instance key of the wallet, from the verified attestation only (never from a
+    // request parameter): the authorization code binds the grant to it.
+    let walletInstanceKeyThumbprint: string | undefined;
     let clientData: Awaited<ReturnType<typeof getClientCached>>;
     if (hasWalletAttestationHeaders(requestHeaders)) {
       // When the request came in (the request context's clock; now, where there is none): a
@@ -426,6 +430,7 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
         throw new RFCError('invalid_client', 401, 'Client authentication failed');
       }
       walletAuthenticated = true;
+      walletInstanceKeyThumbprint = wallet.instanceKeyThumbprint;
       clientData = wallet.client;
     } else {
       // Verify client exists (request-level cached)
@@ -1142,7 +1147,8 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     if (!scopeValidation.valid) {
       throw new RFCError('invalid_scope', 400, scopeValidation.error || 'Invalid scope');
     }
-    if (!walletAuthenticated && params.scope.split(' ').includes(WALLET_ONLY_SCOPE)) {
+    // Every wallet scope, enabled or not, belongs to wallets alone.
+    if (!walletAuthenticated && includesWalletOnlyScope(params.scope)) {
       throw new RFCError('invalid_scope', 400, 'Scope not allowed for this client');
     }
     if (walletAuthenticated) {
@@ -1325,6 +1331,27 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
     if (!target.ok)
       return c.json({ error: 'invalid_target', error_description: target.description }, 400);
 
+    // The identity credential's grant is for the credential issuer and nothing else: omitted
+    // becomes the issuer, anything else is refused here (the token endpoint would refuse it late).
+    // The administrator scope keeps its behaviour: a wrong resource fails at the token endpoint.
+    // Reachable only while end-user issuance is available (the scope is refused above otherwise).
+    let resourceFixedToIssuer = false;
+    if (walletAuthenticated && params.scope.split(' ').includes(IDENTITY_CREDENTIAL_SCOPE)) {
+      if (
+        (params.resource !== undefined && params.resource !== issuer) ||
+        params.audience !== undefined
+      ) {
+        return c.json(
+          {
+            error: 'invalid_target',
+            error_description: 'The credential issuer is the only target for this scope',
+          },
+          400
+        );
+      }
+      resourceFixedToIssuer = true;
+    }
+
     const requestData = {
       tenant_id: getTenantIdFromContext(c),
       client_id: params.client_id,
@@ -1333,8 +1360,16 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       scope: params.scope,
       state: params.state,
       nonce: params.nonce,
-      resource: params.resource === undefined ? undefined : target.resource,
-      audience: params.resource === undefined ? target.resource : undefined,
+      resource: resourceFixedToIssuer
+        ? issuer
+        : params.resource === undefined
+          ? undefined
+          : target.resource,
+      audience: resourceFixedToIssuer
+        ? undefined
+        : params.resource === undefined
+          ? target.resource
+          : undefined,
       code_challenge: params.code_challenge,
       code_challenge_method: params.code_challenge_method,
       response_mode: params.response_mode,
@@ -1356,6 +1391,15 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
       cancel_uri: params.cancel_uri,
       ...(requestObjectSigned ? { request_object_signed: true } : {}),
       ...(requestObjectEncrypted ? { request_object_encrypted: true } : {}),
+      // Set from the verified attestation, for wallets only; no request parameter can set these.
+      ...(walletAuthenticated
+        ? {
+            wallet_authenticated: true as const,
+            ...(walletInstanceKeyThumbprint
+              ? { wallet_instance_key_thumbprint: walletInstanceKeyThumbprint }
+              : {}),
+          }
+        : {}),
     };
 
     // Store in PARRequestStore DO with region-aware sharding (issue #11: single-use guarantee)

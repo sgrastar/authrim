@@ -172,7 +172,7 @@ import {
   hasWalletAttestationHeaders,
   isWalletClient,
   walletScopeAllowed,
-  WALLET_ONLY_SCOPE,
+  isWalletOnlyScope,
   authenticateConfidentialOAuthClient,
   isDeviceCodePublicClient,
   validateRegisteredClientAuthenticationMethod,
@@ -2895,8 +2895,9 @@ async function handleAuthorizationCodeGrant(
     return oauthError(c, 'invalid_scope', 'Authorization grant scope is not allowed', 400);
   }
 
-  // The credential scope is the wallets' alone, whatever else a stored client is registered for.
-  if (!walletClient && parseScopeList(authCodeData.scope).includes(WALLET_ONLY_SCOPE)) {
+  // The credential scopes (every wallet scope, enabled or not) are the wallets' alone, whatever
+  // else a stored client is registered for.
+  if (!walletClient && parseScopeList(authCodeData.scope).some(isWalletOnlyScope)) {
     return oauthError(c, 'invalid_scope', 'Authorization grant scope is not allowed', 400);
   }
 

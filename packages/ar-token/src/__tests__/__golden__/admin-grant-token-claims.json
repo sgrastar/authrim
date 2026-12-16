@@ -1,0 +1,10 @@
+{
+  "iss": "https://op.example.com",
+  "sub": "admin-1",
+  "aud": "https://op.example.com",
+  "scope": "authrim_admin_credential",
+  "client_id": "keyring-wallet",
+  "token_use": "access",
+  "attestation_authenticated": true,
+  "cnf": { "jkt": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
+}

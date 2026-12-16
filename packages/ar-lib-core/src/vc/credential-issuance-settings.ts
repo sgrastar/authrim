@@ -7,6 +7,14 @@ import { ADMIN_CREDENTIAL_CONFIGURATION_ID } from '../types/vc-service';
  */
 export const END_USER_HAIP_ISSUANCE_AVAILABLE = false;
 
+/**
+ * Whether end-user HAIP issuance is available. A function so tests can switch it; wallet scopes and
+ * grants (`wallet-grants.ts`) ask this, never the constant.
+ */
+export function isEndUserHaipIssuanceAvailable(): boolean {
+  return END_USER_HAIP_ISSUANCE_AVAILABLE;
+}
+
 /** The end-user identity credential: issued over HAIP only. */
 export const IDENTITY_CREDENTIAL_CONFIGURATION_ID = 'AuthrimIdentityCredential';
 

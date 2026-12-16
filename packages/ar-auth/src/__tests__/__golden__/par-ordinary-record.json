@@ -1,0 +1,10 @@
+{
+  "tenant_id": "default",
+  "client_id": "client-123",
+  "response_type": "code",
+  "redirect_uri": "https://client.example.com/callback",
+  "scope": "openid profile",
+  "state": "st-2",
+  "code_challenge": "ddddddddddddddddddddddddddddddddddddddddddd",
+  "code_challenge_method": "S256"
+}

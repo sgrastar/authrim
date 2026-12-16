@@ -64,6 +64,17 @@ export interface PARRequestData {
   request_object_signed?: boolean;
   /** The pushed request carried a request object encrypted to this tenant (decrypted at PAR). */
   request_object_encrypted?: boolean;
+  /**
+   * The client authenticated with a verified wallet attestation. Set by the PAR endpoint from that
+   * verification; never from request parameters. Absent on every other request and on records
+   * written before this field existed.
+   */
+  wallet_authenticated?: true;
+  /**
+   * RFC 7638 P-256 thumbprint of the wallet instance key the attestation named. Set by the PAR
+   * endpoint from the verified attestation, for wallets only; never from request parameters.
+   */
+  wallet_instance_key_thumbprint?: string;
   createdAt?: number;
   expiresAt?: number;
   consumed?: boolean;

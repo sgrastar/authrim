@@ -10,7 +10,9 @@ import {
   validateScope,
   isWalletClient,
   walletScopeAllowed,
-  WALLET_ONLY_SCOPE,
+  includesWalletOnlyScope,
+  ADMIN_CREDENTIAL_SCOPE,
+  IDENTITY_CREDENTIAL_SCOPE,
   getClientAllowedScopes,
   validateState,
   validateNonce,
@@ -2948,9 +2950,10 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   if (walletClient && !walletScopeAllowed(scope)) {
     return sendError('invalid_scope', 'Scope not allowed for this client');
   }
-  // The credential scope belongs to wallet types only, and a wallet's request is the one it pushed
-  // after authenticating: a direct request is refused whatever else it carries.
-  if (!walletClient && splitScopes(scope ?? '').includes(WALLET_ONLY_SCOPE)) {
+  // The credential scopes (every wallet scope, enabled or not) belong to wallet types only, and a
+  // wallet's request is the one it pushed after authenticating: a direct request is refused
+  // whatever else it carries.
+  if (!walletClient && includesWalletOnlyScope(scope)) {
     return sendError('invalid_scope', 'Scope not allowed for this client');
   }
   if (walletClient && !par_request_uri) {
@@ -3184,7 +3187,12 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // An administrator credential request (a wallet's pushed request for the wallet-only scope) is
   // not an end-user login: an administrator of this tenant signs in on the Admin console and the
   // code names that administrator. Nothing below (end-user session, login, consent) applies.
-  if (walletClient && splitScopes(scope ?? '').includes(WALLET_ONLY_SCOPE)) {
+  const walletScopes = walletClient ? splitScopes(scope ?? '') : [];
+  if (
+    walletScopes.includes(ADMIN_CREDENTIAL_SCOPE) &&
+    // Never next to the identity scope: that pair has no handler (and is refused below).
+    !walletScopes.includes(IDENTITY_CREDENTIAL_SCOPE)
+  ) {
     return handleAdminCredentialAuthorize(c, {
       tenantId,
       clientId: validClientId,
@@ -3200,6 +3208,14 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       resource: authorizationGrantResource,
       pushedSignedRequest: authorizationRequestSource === 'par' && requestObjectSigned,
     });
+  }
+
+  // Fail closed: a wallet request that no wallet handler took never enters the end-user login
+  // below (a wallet has no end-user session, consent or PAR consume of the ordinary kind). The
+  // scope views of `wallet-grants` and this dispatch must name the same handlers; a scope added to
+  // the allowed view without a handler stops here.
+  if (walletClient) {
+    return sendError('invalid_scope', 'Scope not allowed for this client');
   }
 
   // Start optional SSO settings only after request validation, while still overlapping session I/O.
