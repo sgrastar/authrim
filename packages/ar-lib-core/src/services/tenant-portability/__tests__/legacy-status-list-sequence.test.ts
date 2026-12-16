@@ -266,7 +266,9 @@ async function runSequence(
   lists: string[],
   credentials: string[] | null,
   era: Era = 'legacy',
-  extra: { policy: SqliteDatasetInspectionPolicy; rows: string[] }[] = []
+  extra: { policy: SqliteDatasetInspectionPolicy; rows: string[] }[] = [],
+  /** The credentials come from a second, newer bundle that also lists the status lists' dataset */
+  split?: { credentialEra: Era }
 ) {
   const policies = [
     ...(credentials ? [listPolicy, credentialPolicy] : [listPolicy]),
@@ -277,6 +279,14 @@ async function runSequence(
     selection: { ...manifest.selection, users: true },
     datasets: policies.map(({ dataset }) => dataset),
   };
+  const newerManifest = {
+    ...sourceManifest,
+    bundleId: 'c'.repeat(32),
+    boundaryUnixMs: 2,
+    datasets: [credentialPolicy.dataset],
+  };
+  const manifestOf = (datasetId: string) =>
+    split && datasetId === 'core.issued_credentials' ? newerManifest : sourceManifest;
   const sourceFor = (datasetId: string) =>
     datasetId === 'core.status_lists'
       ? lists
@@ -293,10 +303,11 @@ async function runSequence(
         targetId: 'target',
         ordinal: 0,
         policy: candidate,
-        manifest: sourceManifest,
+        manifest: manifestOf(candidate.dataset.id),
         recordCount: rows.length,
         byteCount: rows.reduce((sum, value) => sum + value.length, 0),
-        schemaEra: candidate === listPolicy ? era : null,
+        schemaEra:
+          candidate === listPolicy ? era : split && credentials ? split.credentialEra : null,
       };
     })
   );
@@ -313,7 +324,7 @@ async function runSequence(
       const rows = sourceFor(job.datasetId);
       return {
         policy: policies.find((candidate) => candidate.dataset.id === job.datasetId) as never,
-        manifest: sourceManifest,
+        manifest: manifestOf(job.datasetId),
         async readNextValidatedRow({ sourceCursor }: { sourceCursor: string | null }) {
           const index = sourceCursor === null ? 0 : Number(sourceCursor);
           return index < rows.length
@@ -583,5 +594,33 @@ describe('datasets registered with zero rows are read back as empty', () => {
       target.exec("INSERT INTO coord VALUES ('y', 'a', 'b')");
       await expect(finish()).rejects.toThrow();
     });
+  });
+});
+
+describe('a restore combining several bundles', () => {
+  it('restores lists of one bundle with the credentials another, newer bundle owns', async () => {
+    const { finish } = await runSequence(
+      [oldList('admin', 1), oldList('plain', 1)],
+      [oldCredential('c1', 'admin', ADMIN), oldCredential('c2', 'plain', plain)],
+      'legacy',
+      [],
+      { credentialEra: 'legacy' }
+    );
+    // The administrator credential comes from the other bundle and still forces the flag.
+    expect(flags()).toEqual({ admin: 1, plain: 0 });
+    await finish();
+  });
+
+  it('keeps the flag when the credentials are of another era than the list', async () => {
+    const { finish } = await runSequence(
+      [oldList('admin', 1), oldList('plain', 1)],
+      [currentCredential('c1', 'admin', ADMIN), currentCredential('c2', 'plain', plain)],
+      'legacy',
+      [],
+      { credentialEra: 'current' }
+    );
+    // Not provably complete: the restored 1 stays; the admin list is 1 either way.
+    expect(flags()).toEqual({ admin: 1, plain: 1 });
+    await finish();
   });
 });

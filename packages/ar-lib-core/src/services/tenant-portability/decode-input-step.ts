@@ -17,6 +17,7 @@ import { TenantBackupInputFrameStore } from './input-frame-index';
 import type { TenantBackupInputIdentity } from './input-frame-reader';
 import type { TenantBundleKeyEnvelope } from './bundle-key-envelope';
 import {
+  decodeTenantBundleManifest,
   encodeTenantBundleManifest,
   type TenantBundleManifestExpectation,
 } from './bundle-manifest';
@@ -60,6 +61,9 @@ function assertExpectedManifest(
   manifest: TenantBackupContainerManifestV2,
   expected: TenantBundleManifestExpectation
 ): void {
+  // The manifest as recorded must be canonical (key order, whitespace, representation) before
+  // anything is completed or re-encoded from it; the decoder also accepts the older form.
+  decodeTenantBundleManifest(new TextEncoder().encode(JSON.stringify(manifest.backup)), expected);
   // A backup from before a migration added a dataset lacks it; validation completes the list.
   const expectedBytes = encodeTenantBundleManifest(manifest.backup, expected);
   const completed = JSON.parse(new TextDecoder().decode(expectedBytes)) as typeof manifest.backup;

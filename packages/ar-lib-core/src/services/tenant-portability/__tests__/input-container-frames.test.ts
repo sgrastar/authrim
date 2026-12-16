@@ -65,8 +65,8 @@ function manifestFor(ids: readonly string[]): TenantBundleManifest {
       settings: true,
       users: false,
       admin: false,
-      logs: { audit: false, other: false, sensitive: false, period: 'all' },
       artifacts: false,
+      logs: { audit: false, other: false, sensitive: false, period: 'all' },
     },
     datasets: ids.map(datasetDescriptor),
   } as TenantBundleManifest;
@@ -851,5 +851,62 @@ describe('decode_input with a durable frame index', () => {
       stale.save(bundleId, [{ ...first, sequence: 1, objectOffset: 258, plainOffset: 100 }])
     ).rejects.toThrow('backup_input_frame_index_invalid');
     expect(await store.load(bundleId)).toEqual([first]);
+  });
+
+  describe('the manifest as recorded must be canonical, before or without completion', () => {
+    const SETTINGS = 'core.credential_issuance_settings';
+    const reorder = (manifest: Record<string, unknown>) => {
+      const { bundleId: first, ...rest } = manifest.backup as Record<string, unknown>;
+      manifest.backup = { ...rest, bundleId: first };
+    };
+    async function decodeAll(legacy: boolean, tamper?: (m: Record<string, unknown>) => void) {
+      const data = { 'core.a': rows('a', 3) };
+      const object = await build(data, [], tamper);
+      const { context } = await claim();
+      const ids = legacy ? ['core.a', SETTINGS] : ['core.a'];
+      const expected: TenantBundleManifestExpectation = {
+        bundleId,
+        source: manifestFor(ids).source,
+        selection: manifestFor(ids).selection,
+        datasets: ids.map(datasetDescriptor),
+      };
+      const identity = {
+        key: 'input-a',
+        version: 'version-a',
+        etag: 'etag-a',
+        size: object.length,
+      };
+      let cursor: string | null = JSON.stringify({ version: 2, bundleId });
+      for (let step = 0; step < 20; step++) {
+        const result = await runTenantBackupInputDecodeStep(
+          { ...context, operation: { ...context.operation, cursor_json: cursor } },
+          {
+            database,
+            bucket: bucketFor(object),
+            identity,
+            session,
+            expected,
+            now: () => now,
+            assertPinnedInput: async () => {},
+          }
+        );
+        cursor = result.cursor ?? null;
+        if (result.phase === 'validate_input_modules') return;
+      }
+      throw new Error('no_completion');
+    }
+
+    it('accepts the canonical manifest, current and older', async () => {
+      await expect(decodeAll(false)).resolves.toBeUndefined();
+    });
+    it('accepts the canonical manifest of an older backup that lacks the settings dataset', async () => {
+      await expect(decodeAll(true)).resolves.toBeUndefined();
+    });
+    it('rejects a current manifest that differs only in property order', async () => {
+      await expect(decodeAll(false, reorder)).rejects.toThrow();
+    });
+    it('rejects an older manifest that differs only in property order', async () => {
+      await expect(decodeAll(true, reorder)).rejects.toThrow();
+    });
   });
 });
