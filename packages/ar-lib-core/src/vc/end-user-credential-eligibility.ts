@@ -13,7 +13,11 @@ import type { DatabaseAdapter } from '../db/adapter';
 import type { CanonicalRuntimeValueResolver } from '../repositories/identity/canonical-runtime-user-projection';
 import { readAccountAuthenticationState } from '../services/session-revocation-store';
 import { resolveSubjectRolesAndGroups, roleAssignmentHolds } from '../services/tenant-rbac';
-import { loadEndUserIssuanceSetting } from './credential-issuance-settings-store';
+import { IDENTITY_CREDENTIAL_CONFIGURATION_ID } from './credential-issuance-settings';
+import {
+  END_USER_ISSUANCE_DEFAULT_KEY_STORAGE,
+  loadEndUserIssuanceSetting,
+} from './credential-issuance-settings-store';
 import { KEY_STORAGE_LEVELS, type KeyStorageLevel } from './key-attestation';
 import {
   buildEndUserIdentityClaims,
@@ -67,6 +71,12 @@ export interface EndUserCredentialEligibility {
   /** The setting's minimum key storage level, when the setting is enabled. */
   minimumKeyStorage?: KeyStorageLevel;
   /**
+   * The account authentication state's lifecycle version (epoch ms) when the account was read as
+   * active; null when its Durable Object holds no state yet. Orders a credential against a later
+   * suspension. Set on an eligible result only.
+   */
+  accountLifecycleVersion?: number | null;
+  /**
    * Seconds at which eligibility by role ends: the latest expiry among the qualifying
    * assignments, or null when one never expires or no role restriction applies.
    */
@@ -89,6 +99,26 @@ export function keyStorageLevelSatisfies(actual: string, minimum: string): boole
   const actualRank = levels.indexOf(actual);
   const minimumRank = levels.indexOf(minimum);
   return actualRank >= 0 && minimumRank >= 0 && actualRank >= minimumRank;
+}
+
+/**
+ * The key storage level a holder key must be attested at for a configuration. The identity
+ * credential follows the tenant's `minimumKeyStorage`; a level that is not one of the known ones,
+ * or no setting at all, means the configuration's own default (the strongest level), never a
+ * lower one. Every other configuration, the administrator credential included, keeps its static
+ * level whatever the tenant setting says.
+ */
+export function resolveRequiredKeyStorage(
+  configuration: { id: string; haipKeyAttestation: { requiredKeyStorage: KeyStorageLevel } },
+  tenantSetting?: { minimumKeyStorage?: unknown } | null
+): KeyStorageLevel {
+  if (configuration.id !== IDENTITY_CREDENTIAL_CONFIGURATION_ID) {
+    return configuration.haipKeyAttestation.requiredKeyStorage;
+  }
+  const level = tenantSetting?.minimumKeyStorage;
+  return typeof level === 'string' && (KEY_STORAGE_LEVELS as readonly string[]).includes(level)
+    ? (level as KeyStorageLevel)
+    : END_USER_ISSUANCE_DEFAULT_KEY_STORAGE;
 }
 
 function refuse(
@@ -159,12 +189,18 @@ export async function evaluateEndUserCredentialEligibility(
   // A Durable Object that was never initialised (lifecycle null) is accepted: sign-in hydrates
   // it from these same canonical rows, which are active here, so it would read active. Any
   // lifecycle it does hold other than 'active' (suspended, locked, ...) denies.
+  let accountLifecycleVersion: number | null = null;
   try {
     const readState = input.readAuthenticationState ?? readAccountAuthenticationState;
     const state = await readState(input.env, input.tenantId, input.userId);
     if (state.lifecycle !== null && state.lifecycle !== 'active') {
       return refuse('account_not_active', false, known);
     }
+    const version = state.lifecycleVersionMs;
+    accountLifecycleVersion =
+      state.lifecycle !== null && typeof version === 'number' && Number.isSafeInteger(version)
+        ? version
+        : null;
   } catch {
     return refuse('account_unavailable', true, known);
   }
@@ -225,6 +261,7 @@ export async function evaluateEndUserCredentialEligibility(
     retryable: false,
     claims: built.claims,
     includedClaims: built.includedClaims,
+    accountLifecycleVersion,
     roleDueAt,
     ...known,
   };

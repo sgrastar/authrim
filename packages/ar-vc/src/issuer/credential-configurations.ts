@@ -59,6 +59,10 @@ const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
     vct: 'https://authrim.com/credentials/identity/v1',
     scope: 'authrim_identity_credential',
     subjectKind: 'end_user',
+    // The default level only: the tenant's `minimumKeyStorage` decides what is accepted
+    // (`resolveRequiredKeyStorage`). The configuration is still not issued or listed until
+    // `haipIssuanceAvailable` says so.
+    haipKeyAttestation: { requiredKeyStorage: 'iso_18045_high' },
     selectivelyDisclosableClaims: ['given_name', 'family_name', 'email', 'birthdate'],
     validitySeconds: 365 * DAY_SECONDS,
     display: [
@@ -68,12 +72,37 @@ const CONFIGURATIONS: readonly CredentialConfigurationDefinition[] = [
         background_color: '#1E3A8A',
         text_color: '#FFFFFF',
       },
+      { name: 'Authrim 本人確認クレデンシャル', locale: 'ja' },
     ],
     claims: [
-      { path: ['given_name'], display: [{ name: 'Given Name', locale: 'en' }] },
-      { path: ['family_name'], display: [{ name: 'Family Name', locale: 'en' }] },
-      { path: ['email'], display: [{ name: 'Email', locale: 'en' }] },
-      { path: ['birthdate'], display: [{ name: 'Date of Birth', locale: 'en' }] },
+      {
+        path: ['given_name'],
+        display: [
+          { name: 'Given Name', locale: 'en' },
+          { name: '名', locale: 'ja' },
+        ],
+      },
+      {
+        path: ['family_name'],
+        display: [
+          { name: 'Family Name', locale: 'en' },
+          { name: '姓', locale: 'ja' },
+        ],
+      },
+      {
+        path: ['email'],
+        display: [
+          { name: 'Email', locale: 'en' },
+          { name: 'メールアドレス', locale: 'ja' },
+        ],
+      },
+      {
+        path: ['birthdate'],
+        display: [
+          { name: 'Date of Birth', locale: 'en' },
+          { name: '生年月日', locale: 'ja' },
+        ],
+      },
     ],
   },
   {

@@ -659,6 +659,11 @@ describe('Token Claim Evaluator Service', () => {
             claim_value: 'admin_credential',
           },
           { type: 'add_claim', claim_name: 'authrim_grant_subject_type', claim_value: 'end_user' },
+          {
+            type: 'add_claim',
+            claim_name: 'authrim_end_user_grant',
+            claim_value: { consent_id: 'c' },
+          },
           { type: 'add_claim', claim_name: 'valid_claim', claim_value: 'allowed' },
         ]),
         priority: 100,
@@ -683,6 +688,7 @@ describe('Token Claim Evaluator Service', () => {
       expect(result.claims_to_add).not.toHaveProperty('attestation_authenticated');
       expect(result.claims_to_add).not.toHaveProperty('authrim_grant_purpose');
       expect(result.claims_to_add).not.toHaveProperty('authrim_grant_subject_type');
+      expect(result.claims_to_add).not.toHaveProperty('authrim_end_user_grant');
     });
   });
 

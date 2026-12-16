@@ -22,6 +22,7 @@ import {
 const mocks = vi.hoisted(() => ({
   getClient: vi.fn<(env: unknown, clientId: string) => Promise<Record<string, unknown> | null>>(),
   adminHandler: vi.fn(),
+  loadEndUserIssuanceSetting: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -29,6 +30,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     getClient: mocks.getClient,
+    loadEndUserIssuanceSetting: mocks.loadEndUserIssuanceSetting,
     getClientCached: vi.fn((_c: unknown, env: unknown, clientId: string) =>
       mocks.getClient(env, clientId)
     ),
@@ -132,6 +134,14 @@ describe('authorize: wallet dispatch', () => {
       resource: ISSUER,
       pushedSignedRequest: false,
     });
+  });
+
+  it('never reads the end-user issuance setting for an administrator wallet request (1C C0)', async () => {
+    usePar(pushedWallet());
+    const response = await viaPar(WALLET_ID);
+    expect(response.status).toBe(200);
+    expect(mocks.adminHandler).toHaveBeenCalledTimes(1);
+    expect(mocks.loadEndUserIssuanceSetting).not.toHaveBeenCalled();
   });
 
   it('does not consume the pushed request before the handler decides', async () => {
