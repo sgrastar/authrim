@@ -15,6 +15,7 @@ import type {
 } from '@authrim/ar-lib-core';
 import {
   HAIP_ONLY_CREDENTIAL_CONFIGURATION_IDS,
+  isValidPersistedUserId,
   isValidTenantIdentifier,
 } from '@authrim/ar-lib-core';
 import { readPreAuthorizedGate } from '../issuer/pre-authorized-gate';
@@ -287,7 +288,9 @@ export class VCIssuerEntrypoint extends WorkerEntrypoint<Env> {
     userId: string;
   }): Promise<PrepareEndUserCredentialConsentResult> {
     if (!isValidTenantIdentifier(input?.tenantId)) throw new Error('invalid_tenant_id');
-    const userId = requireIdentifier(input.userId, 'user_id');
+    // The persisted user id shape (a NanoID may start with '-' or '_'), not the offer identifier one.
+    const userId = input.userId;
+    if (!isValidPersistedUserId(userId)) throw new Error('invalid_user_id');
     return runSamlDrCoveredOperation(this.env, this.ctx, (env) =>
       prepareEndUserCredentialConsent(env, { tenantId: input.tenantId, userId })
     );

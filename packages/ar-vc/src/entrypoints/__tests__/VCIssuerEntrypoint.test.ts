@@ -237,6 +237,14 @@ describe('VCIssuerEntrypoint.prepareEndUserCredentialConsent (1C C5)', () => {
     ).rejects.toThrow('invalid_user_id');
   });
 
+  it('accepts a persisted user id that starts with "_" or "-" (NanoID)', async () => {
+    for (const userId of ['_12345678901234567890', '-abcdefghij0123456789']) {
+      await expect(
+        entrypoint().prepareEndUserCredentialConsent({ tenantId: 'tenant-a', userId })
+      ).resolves.toBeDefined();
+    }
+  });
+
   it('takes the replication permit like the other entrypoint methods', async () => {
     // The permit wrapper runs first: with the control unavailable it refuses before any read.
     await expect(
