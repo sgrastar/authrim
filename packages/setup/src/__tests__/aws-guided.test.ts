@@ -861,7 +861,7 @@ describe('which Admin API writes are enabled', () => {
       '--writes',
       'users',
     ]);
-    expect(h.text()).toContain('and users (add, delete)');
+    expect(h.text()).toContain('and users (add, edit, suspend, lock, activate, delete)');
   });
 
   it('saves the --writes of a new environment at configure, and a resume without it keeps it', async () => {

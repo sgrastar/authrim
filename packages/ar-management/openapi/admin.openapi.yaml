@@ -1182,15 +1182,62 @@ paths:
         $ref: '#/components/requestBodies/AdminUserUpdate'
       responses:
         '200':
-          $ref: '#/components/responses/AdminUser'
+          description: >-
+            The updated user, or (`refetch: true`, `user: null`) the update was stored but the user
+            could not be read back: read it with GET.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AdminUserResponse'
+                  - $ref: '#/components/schemas/AdminUserUpdateRefetch'
         '400':
           $ref: '#/components/responses/Error'
         '403':
           $ref: '#/components/responses/Error'
+        '404':
+          $ref: '#/components/responses/Error'
         '409':
-          $ref: '#/components/responses/Error'
+          description: >-
+            An address conflict or identifier replacement refusal (Error), or
+            `user_update_in_progress` (another update of the user holds its update lease; with
+            Retry-After and `retry_after`, nothing written) or `user_update_not_applied` (the user
+            changed while this update ran and nothing of it was applied).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AdminUserUpdateFailure'
+                  - $ref: '#/components/schemas/Error'
+        '500':
+          description: >-
+            `user_update_partial`: the account flags were stored but the profile values (or their
+            schema-managed copies and the custom fields sent, `phases.copies` failed) were not all
+            stored; read the user, then re-send `resend_fields`. `user_update_boundary_unsettled`:
+            the update was stored but group membership evaluation was not released for it.
+            `user_update_references_unconfirmed`: the update was stored but its profile references
+            (and the release of its update lease) were not confirmed; read the user before changing
+            it again. `user_update_lifecycle_unconfirmed`: the update was stored and recorded, but
+            the account lifecycle change that follows it (required fields complete or not) was not
+            confirmed (`lifecycle_follow_up`); read the user before changing it again.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AdminUserUpdateFailure'
+                  - $ref: '#/components/schemas/Error'
         '503':
-          $ref: '#/components/responses/Error'
+          description: >-
+            A pending email replacement (Error, with Retry-After), `account_lifecycle_audit_unavailable`
+            (the update cannot be audited now, so it was not made), or `user_update_outcome_pending`
+            (whether the update, its profile values or their schema-managed copies were stored is
+            not known yet; read the user before changing it again; no Retry-After).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AdminUserUpdateFailure'
+                  - $ref: '#/components/schemas/Error'
       description: >-
         Replace User in the Users area. The request body is JSON unless the detailed schema for this
         operation states otherwise. Requires `admin:users:write`. Fields that are not sent keep
@@ -1204,7 +1251,25 @@ paths:
         operation. A pending operation answers 503 with Retry-After and can be retried. Address
         conflicts answer 409. An operation blocked for forward repair answers 409
         identifier_replacement_forward_repair and requires the existing administrator recovery
-        action. Deleted personal data cannot be edited (403).
+        action. Deleted personal data cannot be edited (403). The update writes only the fields
+        sent and never the account's lifecycle (a suspended or locked user stays so). It runs as one
+        audited operation (`user.updated`) under a per-user update lease: a second update while one
+        runs is refused with 409 `user_update_in_progress`. Its answer follows the stored data:
+        the steps after the change was stored (cache, history, events, read back) never turn it
+        into an error. `phases` reports the account (`core`) and profile value (`pii`) steps and
+        `group_boundary` the group membership evaluation's release (`completed`, `failed` or
+        `unknown`).
+
+        On AWS (`m5_users`) only the built-in profile fields, their aliases and the verification
+        flags can be sent. Any other field (a custom claim field, a standard claim that only a
+        schema stores, such as `middle_name`, `locale` or an address part) is refused with 400
+        `invalid_request` (`aws_admin_user_custom_fields_unsupported`), and so is every update of
+        a tenant with an active custom claim schema other than the built-in profile rows each
+        tenant starts with. `user_type` is refused whatever its value (400,
+        `aws_admin_user_type_unsupported`). `email` is accepted only when it equals the stored
+        address (compared case-insensitively after trimming, as the change detection does); a
+        changed or added address is refused with 400 (`aws_admin_user_email_change_unsupported`).
+        Every refusal is decided before any write.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1835,6 +1900,11 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`. The reason code, and
+        `duration_hours`, are stored as on Cloudflare, but nothing on AWS ends a suspension when
+        that time has passed: activate the user to end it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1878,6 +1948,11 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`. The reason code, and
+        `unlock_at`, are stored as on Cloudflare, but nothing on AWS unlocks the user at that time:
+        activate the user to unlock it.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -1920,6 +1995,9 @@ paths:
         `account_lifecycle_audit_unavailable`: the change could not be audited, so it was not made;
         try again. The audit record commits with the change. A repeated request for the state the
         account already has succeeds (200) and brings its sign-in state in line with it.
+
+        On AWS (`m5_users`) `reason_detail` is not stored: it is dropped before the request is
+        handled, and a 2xx answer carries `reason_detail_stored: false`.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -59295,6 +59373,82 @@ components:
       properties:
         user:
           $ref: '#/components/schemas/AdminUser'
+    AdminUserUpdateRefetch:
+      type: object
+      additionalProperties: false
+      required: [user, refetch, operation_id]
+      properties:
+        user:
+          type: 'null'
+        refetch:
+          type: boolean
+          enum: [true]
+        operation_id:
+          type: string
+    AdminUserUpdateFailure:
+      type: object
+      additionalProperties: false
+      required: [error, error_description]
+      properties:
+        error:
+          type: string
+          enum:
+            - user_update_in_progress
+            - user_update_not_applied
+            - user_update_partial
+            - user_update_boundary_unsettled
+            - user_update_references_unconfirmed
+            - user_update_lifecycle_unconfirmed
+            - user_update_outcome_pending
+        error_description:
+          type: string
+        retry_after:
+          type: integer
+          minimum: 1
+          description: Seconds until the lease of the update in progress expires (409 only).
+        operation_id:
+          type: string
+        phases:
+          type: object
+          additionalProperties: false
+          required: [core, pii, references, copies]
+          properties:
+            core:
+              type: string
+              enum: [applied, not_applied, unknown]
+            pii:
+              type: string
+              enum: [not_needed, applied, partially_applied, failed, unknown, not_attempted]
+            references:
+              type: string
+              description: >-
+                The profile references recomputed from the stored values and the update lease
+                released: confirmed, unconfirmed (attempted, not proven), or not_attempted.
+              enum: [confirmed, unconfirmed, not_attempted]
+            copies:
+              type: string
+              description: >-
+                The schema-managed copies of the profile values and the custom fields sent,
+                written after the profile values while the update holds its lease: applied,
+                failed (not all written), unknown (not known yet), not_attempted (the update
+                stopped before them), or not_needed (nothing to copy).
+              enum: [not_needed, applied, failed, unknown, not_attempted]
+        group_boundary:
+          type: string
+          enum: [completed, failed, unknown]
+        lifecycle_follow_up:
+          type: string
+          description: >-
+            The account lifecycle change that follows the update (500
+            user_update_lifecycle_unconfirmed): unconfirmed means it was attempted and failed or
+            its result is not known; the update itself was stored.
+          enum: [unconfirmed]
+        resend_fields:
+          type: array
+          description: >-
+            The submitted profile and custom field names to re-send (500 user_update_partial).
+          items:
+            type: string
     AdminUserCreationPendingResponse:
       type: object
       additionalProperties: false
@@ -59793,6 +59947,12 @@ components:
             sessions:
               type: integer
               description: '-1 means implicitly revoked through user status checks.'
+        reason_detail_stored:
+          type: boolean
+          enum:
+            - false
+          description: >-
+            Present on AWS (`m5_users`) only, always false: `reason_detail` is not stored there.
       example:
         user_id: user_123
         status: suspended

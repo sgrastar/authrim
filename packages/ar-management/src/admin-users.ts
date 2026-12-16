@@ -41,8 +41,21 @@ import {
   type UserEventData,
   validateCustomClaimWrite,
   persistCustomClaimWrite,
+  customClaimCopyStep,
+  readAccountPiiRecord,
+  extractSensitiveFieldFromPiiRecord,
   toStoredUserCustomFieldRows,
   withGroupInputWrite,
+  withGroupInputWriteReporting,
+  readProfileUpdateLeaseConflict,
+  isExistingUserUpdateField,
+  ACCOUNT_LIFECYCLE_AUDIT_UNAVAILABLE,
+  CanonicalAccountRemovedError,
+  type ExistingUserProfileChanges,
+  type ExistingUserUpdateField,
+  type ExistingUserUpdatePhases,
+  type ExistingUserUpdateResult,
+  type GroupInputBoundaryReport,
   syncUserLifecycleState,
   getRequiredCustomClaimViolationStatuses,
   resolveCustomClaimRuntimeSourcesFromEnv,
@@ -112,6 +125,7 @@ import {
 import { eraseAccountIdentifierValues } from './account-identifier-erasure';
 import { findActiveAccountLegalHold } from './account-legal-hold-guard';
 import { isInactiveAccountRouteError } from './account-route-errors';
+import { resolveAdminAccountWriteSources } from './admin-account-write-sources';
 import {
   ADMIN_USER_PII_FIELDS,
   createAdminPiiAccessLog,
@@ -133,24 +147,6 @@ import {
 import { adminActorIdFromContext, withAdminSessionEndLogout } from './admin-session-end';
 import { transitionEndingSessions } from './session-end-logout';
 import { recordAdminOperationAudit } from './admin-operation-audit';
-
-type AdminRuntimeUserCore = {
-  email_verified: boolean | number;
-  phone_number_verified: boolean | number;
-  user_type: string;
-  is_active?: boolean | number;
-};
-
-type AdminRuntimeUserPII = {
-  email: string | null;
-  phone_number: string | null;
-  name: string | null;
-  given_name: string | null;
-  family_name: string | null;
-  nickname: string | null;
-  preferred_username: string | null;
-  picture: string | null;
-};
 
 function usesTenantD1Storage(c: Context<{ Bindings: Env }>): boolean {
   return usesRoutedAccountStorage(getTenantMetadataContextFromHono(c));
@@ -349,6 +345,60 @@ function buildCanonicalPiiDeletionPatch(): Record<string, null> {
     zoneinfo: null,
     locale: null,
   };
+}
+
+/**
+ * The canonical profile values (by storage key) that the copy step copies: what develop's
+ * handler derived (formatCanonicalAdminUser of the projection) for the stored state this update
+ * leaves, read under its lease after its PII write. The projection is read over the PII record at
+ * `piiVersion` (null when the record is at another version); the fields U3 has yet to publish
+ * are taken as U3 publishes them: a catalog field (and the phone) the record holds is referenced
+ * by U3 (its value is the record's), and the phone's flag is the one U3 publishes on its contact
+ * (the account's flag, or verified when this update verifies the phone the record holds).
+ * Everything else (the email and its flag, the address) is the projection's.
+ */
+export async function copiedCanonicalProfile(
+  core: DatabaseAdapter,
+  pii: DatabaseAdapter,
+  input: {
+    tenantId: string;
+    userId: string;
+    piiVersion: number;
+    verifyPhone: { phone: string | null } | null;
+  }
+): Promise<Record<string, unknown> | null> {
+  const record = await readAccountPiiRecord(pii, input.tenantId, input.userId);
+  if (Number(record?.version ?? 0) !== input.piiVersion) return null;
+  const projection = await new CanonicalRuntimeUserProjectionRepository(
+    core,
+    input.tenantId,
+    new CanonicalSensitiveValueResolver(pii).withScopedRecord(input.tenantId, input.userId, record)
+  ).findByLegacyUserId(input.userId, { includeInactive: true });
+  if (!projection) return null;
+  const user: Record<string, unknown> = await formatCanonicalAdminUser(core, projection);
+  // The fields this update writes (catalog fields, the phone): U3 references the ones the record
+  // holds (value as the projection gives it), and leaves the others as read.
+  for (const field of PROFILE_STRING_FIELDS.filter((key) => isExistingUserUpdateField(key))) {
+    const value = extractSensitiveFieldFromPiiRecord(record, field);
+    if (value === null || value === undefined) continue;
+    if (typeof value === 'string') user[field] = value;
+    else if (typeof value === 'number' || typeof value === 'boolean') user[field] = String(value);
+  }
+  // The phone's flag as U3 publishes it with the phone's contact: verified when the account's
+  // flag (as U1 left it) is set, or when this update verifies the phone the record holds.
+  if (record !== null && record.phone_number !== null && record.phone_number !== undefined) {
+    const account = await core.queryOne<{ phone_number_verified: number | string }>(
+      'SELECT phone_number_verified FROM identity_accounts WHERE tenant_id = ? AND user_id = ?',
+      [input.tenantId, input.userId],
+      { consistencyClass: 'primary_required' }
+    );
+    const verifies = input.verifyPhone !== null && record.phone_number === input.verifyPhone.phone;
+    user.phone_number_verified = Number(account?.phone_number_verified) === 1 || verifies ? 1 : 0;
+  } else {
+    // No phone: U3 retires the phone's contact (the projection then has no flag set).
+    user.phone_number_verified = 0;
+  }
+  return user;
 }
 
 async function formatCanonicalAdminUser(
@@ -678,43 +728,6 @@ function isInvalidCrossShardCursorError(error: Error): boolean {
     'invalid_shard_cursor',
     'duplicate_cursor_shard',
   ]).has(error.message);
-}
-
-async function maybeSyncCanonicalRuntimeUserForAdmin(
-  c: Context<{ Bindings: Env }>,
-  coreAdapter: DatabaseAdapter,
-  tenantId: string,
-  userId: string,
-  userCore: Pick<
-    AdminRuntimeUserCore,
-    'email_verified' | 'phone_number_verified' | 'user_type' | 'is_active'
-  >,
-  userPII: AdminRuntimeUserPII | null,
-  accountPii?: DatabaseAdapter
-): Promise<void> {
-  await createCanonicalRuntimeUserWriter(c, coreAdapter, tenantId, accountPii).syncFromRuntimeUser({
-    userId,
-    tenantId,
-    active: Boolean(userCore.is_active),
-    emailVerified: Boolean(userCore.email_verified),
-    phoneNumberVerified: Boolean(userCore.phone_number_verified),
-    userType: userCore.user_type,
-    displayName: userPII?.name ?? userPII?.preferred_username ?? userPII?.email ?? null,
-    sourceRef: 'admin:/users',
-    piiFields: userPII ? ADMIN_RUNTIME_PII_FIELDS : {},
-    sensitiveValues: userPII
-      ? {
-          email: userPII.email,
-          phone_number: userPII.phone_number,
-          name: userPII.name,
-          given_name: userPII.given_name,
-          family_name: userPII.family_name,
-          nickname: userPII.nickname,
-          preferred_username: userPII.preferred_username,
-          picture: userPII.picture,
-        }
-      : {},
-  });
 }
 
 async function maybeDeleteCanonicalRuntimeUserForAdmin(
@@ -1926,13 +1939,237 @@ export async function adminUserCreationOperationHandler(c: Context<{ Bindings: E
  * Update user.
  * PUT /admin/users/:id
  */
+/** The built-in profile fields an update writes (the email is the replacement's, never this). */
+const ADMIN_USER_UPDATE_PROFILE_FIELDS = [
+  'phone_number',
+  'name',
+  'given_name',
+  'family_name',
+  'nickname',
+  'preferred_username',
+  'picture',
+] as const satisfies readonly ExistingUserUpdateField[];
+
+function userUpdateInProgressResponse(c: Context<{ Bindings: Env }>, retryAfterSeconds: number) {
+  c.header('Retry-After', String(retryAfterSeconds));
+  return c.json(
+    {
+      error: 'user_update_in_progress',
+      error_description: 'Another update of this user is in progress; retry after it ends',
+      retry_after: retryAfterSeconds,
+    },
+    409
+  );
+}
+
+/**
+ * Whether the update left its data in a known state with its references recomputed (the group
+ * input boundary is then settled `completed`; otherwise `failed`, as a write that threw).
+ */
+function userUpdateDataSettled(phases: ExistingUserUpdatePhases): boolean {
+  return (
+    phases.core !== 'unknown' &&
+    phases.pii !== 'unknown' &&
+    phases.pii !== 'partially_applied' &&
+    phases.references !== 'unconfirmed' &&
+    phases.copies !== 'unknown'
+  );
+}
+
+/**
+ * The answer to an update that ran (spec S6 PR 3 §2.3–2.4), by the data: the steps after a unit
+ * applied (cache, outcome record, the user's history, the event, the read back) are logged when
+ * they fail and never change the answer.
+ */
+/**
+ * The account lifecycle change that follows an admin profile update (required fields complete or
+ * not): not needed (no copies written), applied, or unconfirmed (attempted; it failed or its
+ * result is not known).
+ */
+type AdminUserLifecycleFollowUp = 'not_needed' | 'applied' | 'unconfirmed';
+
+async function answerAdminUserUpdate(
+  c: Context<{ Bindings: Env }>,
+  input: {
+    tenantId: string;
+    userId: string;
+    update: Extract<ExistingUserUpdateResult, { status: 'ran' }>;
+    boundary: GroupInputBoundaryReport;
+    /** The submitted PII field names (what a partial update asks to re-send). */
+    resendFields: string[];
+    registrationState: string | null | undefined;
+    changedFields: string[];
+    accountCore: DatabaseAdapter;
+    projectionRepository: CanonicalRuntimeUserProjectionRepository;
+    /** The lifecycle follow-up after the update (never part of the update's own outcome). */
+    lifecycleFollowUp?: AdminUserLifecycleFollowUp;
+  }
+): Promise<Response> {
+  const log = getLogger(c).module('ADMIN-USER');
+  const { update, boundary, userId, tenantId } = input;
+  /** A step after a unit applied: its failure is logged and never changes the answer. */
+  const logged = async (message: string, action: string, step: () => unknown) => {
+    try {
+      await step();
+    } catch (error) {
+      log.error(message, { action }, error as Error);
+    }
+  };
+  const { phases, operationId } = update;
+  const recorded = await update.recordOutcome({ group_boundary: boundary });
+  if (!recorded && phases.core !== 'unknown')
+    log.error('Admin user update outcome not recorded', { action: 'user.updated' });
+
+  if (phases.core !== 'applied') {
+    if (phases.core === 'unknown') {
+      // Maybe applied: whatever was cached is dropped.
+      await logged('Failed to invalidate user cache', 'invalidate_cache', () =>
+        invalidateUserCache(c.env, tenantId, userId)
+      );
+      return c.json(
+        {
+          error: 'user_update_outcome_pending',
+          error_description:
+            'Whether the update was applied is not known yet; read the user before changing it again',
+          operation_id: operationId,
+          phases,
+          group_boundary: boundary,
+        },
+        503
+      );
+    }
+    if (update.stopped?.reason === 'account_removed')
+      return c.json(
+        { error: 'not_found', error_description: 'The requested resource was not found' },
+        404
+      );
+    if (update.stopped?.reason === 'update_in_progress')
+      return userUpdateInProgressResponse(c, update.stopped.retryAfterSeconds);
+    return c.json(
+      {
+        error: 'user_update_not_applied',
+        error_description: 'The user changed meanwhile and nothing was updated; read it and retry',
+        operation_id: operationId,
+        phases,
+      },
+      409
+    );
+  }
+
+  const valuesStored =
+    (phases.pii === 'applied' || phases.pii === 'not_needed') &&
+    (phases.copies === 'applied' || phases.copies === 'not_needed');
+  // Never more than proven: success needs the references unit confirmed too.
+  const fullyApplied = valuesStored && phases.references === 'confirmed';
+  await logged('Failed to invalidate user cache', 'invalidate_cache', () =>
+    invalidateUserCache(c.env, tenantId, userId)
+  );
+  // The user's history (the admin record is the outcome above, co-committed with the change).
+  await logged('User history entry not recorded', 'user.updated', () =>
+    recordAdminOperationAudit(c, {
+      adminRecordCoCommitted: true,
+      action: 'user.updated',
+      resourceType: 'user',
+      resourceId: userId,
+      result: fullyApplied ? 'success' : 'failure',
+      metadata: {
+        registration_state: input.registrationState,
+        changed_fields: input.changedFields,
+        operation_id: operationId,
+        phases,
+      },
+      endUser: { userId: userId },
+    })
+  );
+  // Not awaited (as before): its failure is logged.
+  void logged('Failed to publish user.updated event', 'publish_event', () =>
+    publishEvent(c, {
+      type: USER_EVENTS.UPDATED,
+      tenantId,
+      data: { userId } satisfies UserEventData,
+    })
+  );
+
+  if (phases.pii === 'unknown' || phases.copies === 'unknown')
+    return c.json(
+      {
+        error: 'user_update_outcome_pending',
+        error_description:
+          'Whether the profile values were stored is not known yet; read the user before changing it again',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+      },
+      503
+    );
+  if (!valuesStored)
+    return c.json(
+      {
+        error: 'user_update_partial',
+        error_description:
+          'The account flags were updated but the profile values were not all stored; read the user, then re-send the fields listed',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+        resend_fields: input.resendFields,
+      },
+      500
+    );
+  if (!fullyApplied)
+    return c.json(
+      {
+        error: 'user_update_references_unconfirmed',
+        error_description:
+          'The update was stored, but its profile references were not confirmed; read the user before changing it again',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+      },
+      500
+    );
+  if (input.lifecycleFollowUp === 'unconfirmed')
+    return c.json(
+      {
+        error: 'user_update_lifecycle_unconfirmed',
+        error_description:
+          'The update was stored, but the account lifecycle change that follows it was not confirmed; read the user before changing it again',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+        lifecycle_follow_up: input.lifecycleFollowUp,
+      },
+      500
+    );
+  if (boundary !== 'completed')
+    return c.json(
+      {
+        error: 'user_update_boundary_unsettled',
+        error_description:
+          'The update was stored, but group membership evaluation was not released for it',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
+      },
+      500
+    );
+  try {
+    const updatedProjection = await input.projectionRepository.findByLegacyUserId(userId, {
+      includeInactive: true,
+    });
+    if (!updatedProjection) throw new Error('admin_profile_write_not_found');
+    return c.json({ user: await formatCanonicalAdminUser(input.accountCore, updatedProjection) });
+  } catch (error) {
+    log.error('Updated user not read back', { action: 'read_back' }, error as Error);
+    return c.json({ user: null, refetch: true, operation_id: operationId });
+  }
+}
+
 export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
   try {
     const userId = c.req.param('id')!;
     const tenantId = getTenantIdFromContext(c);
-    const customClaimSources = await resolveCustomClaimRuntimeSourcesFromEnv(c.env, tenantId, {
-      accountId: userId,
-    });
+    // The admin write route: a suspended or locked account too, never one being deleted.
+    const customClaimSources = await resolveAdminAccountWriteSources(c.env, tenantId, userId);
     if (!customClaimSources.nonPiiDb || !customClaimSources.piiDb) {
       throw new Error('admin_user_custom_claim_sources_required');
     }
@@ -2007,7 +2244,7 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     if (!projectionRepository) {
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
-    let existingProjection = await projectionRepository.findByLegacyUserId(userId, {
+    const existingProjection = await projectionRepository.findByLegacyUserId(userId, {
       includeInactive: true,
     });
 
@@ -2132,6 +2369,11 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
       );
     }
 
+    // Refused before any write when another update holds the account's update lease now (the
+    // update's own compare-and-set decides again, after the writes below).
+    const busy = await readProfileUpdateLeaseConflict(accountCore, { tenantId, userId });
+    if (busy) return userUpdateInProgressResponse(c, busy.retryAfterSeconds);
+
     if (typeof body.email === 'string') {
       const adminAuth = getAdminAuth(c);
       const actorId = adminAuth?.actorId ?? adminAuth?.userId;
@@ -2148,141 +2390,131 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
         oldEmail: existingProjection.email,
         newEmail: body.email,
       });
-      if (changed) {
-        body.email_verified = false;
-        existingProjection = await projectionRepository.findByLegacyUserId(userId, {
-          includeInactive: true,
-        });
-        if (!existingProjection) throw new Error('admin_profile_write_not_found');
-      }
+      if (changed) body.email_verified = false;
     }
-    if (body.phone_number !== undefined && body.phone_number !== existingProjection.phone_number) {
-      body.phone_number_verified = false;
+    // Only the submitted fields (no fill-in from the read above); the email value is the
+    // replacement's above, never this update's.
+    const fields: Partial<Record<ExistingUserUpdateField, string | null>> = {};
+    for (const key of ADMIN_USER_UPDATE_PROFILE_FIELDS) {
+      if (body[key] !== undefined) fields[key] = body[key] as string | null;
     }
-    for (const key of ['email_verified', 'phone_number_verified']) {
-      if (typeof body[key] !== 'boolean') continue;
-      const value = body[key] ? 'true' : 'false';
-      if (key in customFieldValidation.nonPiiValues)
-        customFieldValidation.nonPiiValues[key] = value;
-      if (key in customFieldValidation.piiValues) customFieldValidation.piiValues[key] = value;
+    for (const [key, value] of Object.entries(additionalProfile)) {
+      if (isExistingUserUpdateField(key)) fields[key] = value;
     }
-    const currentProjection = existingProjection;
-    await withGroupInputWrite(accountCore, tenantId, userId, 'admin:user-update', async () => {
-      if (hasCustomFieldChanges) {
-        await persistCustomClaimWrite({
-          db: customClaimSources.nonPiiDb,
-          dbPii: customClaimSources.piiDb,
-          schemaDb: customClaimSources.schemaDb,
-          tenantId,
+    const changes: ExistingUserProfileChanges = {
+      ...(typeof body.email_verified === 'boolean' ? { emailVerified: body.email_verified } : {}),
+      ...(typeof body.phone_number_verified === 'boolean'
+        ? { phoneNumberVerified: body.phone_number_verified }
+        : {}),
+      fields,
+    };
+    const writer = createCanonicalRuntimeUserWriter(c, accountCore, tenantId, accountPii);
+    // Field names only, never values.
+    const audit = await accountLifecycleAuditFromContext(c, 'user.updated', {
+      registration_state: existingProjection.registration_state,
+      changed_fields: changedFields,
+    });
+    // The lifecycle follow-up (after the update): reported apart from the update's own outcome.
+    let lifecycleFollowUp: AdminUserLifecycleFollowUp = 'not_needed';
+    const { result: update, boundary } = await withGroupInputWriteReporting(
+      accountCore,
+      tenantId,
+      userId,
+      'admin:user-update',
+      async () => {
+        // The schema-managed copies (and the tenant's own custom fields sent with them) are
+        // written by the update itself, after its intent, under its lease (the copy step).
+        const update = await writer.updateExistingUser({
           userId,
-          validation: customFieldValidation,
-        });
-        await syncUserLifecycleState({
-          db: customClaimSources.nonPiiDb,
-          dbPii: customClaimSources.piiDb,
-          schemaDb: customClaimSources.schemaDb,
-          stateDb: accountCore,
           tenantId,
-          userId,
-          accountAuthenticationEnv: c.env,
-          lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
+          changes,
+          audit,
+          ...(hasCustomFieldChanges
+            ? {
+                copies: customClaimCopyStep({
+                  db: customClaimSources.nonPiiDb,
+                  dbPii: customClaimSources.piiDb,
+                  schemaDb: customClaimSources.schemaDb,
+                  tenantId,
+                  userId,
+                  // Built when the step runs, under the lease and after the update's writes,
+                  // from the PII record at the version the copy's compare-and-set will be at and
+                  // the account's stored flags, never from the read above; only the tenant's own
+                  // custom values come from the request.
+                  prepare: async (fence) => {
+                    const stored = await copiedCanonicalProfile(accountCore, accountPii, {
+                      tenantId,
+                      userId,
+                      piiVersion: fence.piiVersion,
+                      verifyPhone: fence.verifyPhone,
+                    });
+                    if (!stored) return null;
+                    const copied = await validateCustomClaimWrite({
+                      db: customClaimSources.nonPiiDb,
+                      dbPii: customClaimSources.piiDb,
+                      schemaDb: customClaimSources.schemaDb,
+                      tenantId,
+                      userId,
+                      submitted: {
+                        ...customFieldInput,
+                        ...canonicalProfileValues(profileSchemas, stored, {}),
+                      },
+                      requireCompleteRecord: true,
+                    });
+                    return copied.ok ? copied : null;
+                  },
+                }),
+              }
+            : {}),
         });
-      }
-
-      await maybeSyncCanonicalRuntimeUserForAdmin(
-        c,
-        accountCore,
-        tenantId,
-        userId,
-        {
-          email_verified:
-            typeof body.email_verified === 'boolean'
-              ? body.email_verified
-              : Boolean(currentProjection.email_verified),
-          phone_number_verified:
-            typeof body.phone_number_verified === 'boolean'
-              ? body.phone_number_verified
-              : Boolean(currentProjection.phone_number_verified),
-          user_type:
-            typeof body.user_type === 'string'
-              ? body.user_type
-              : userTypeFromAccountType(currentProjection.account_type),
-          is_active: Boolean(currentProjection.active),
-        },
-        {
-          email: typeof body.email === 'string' ? body.email : (currentProjection.email ?? ''),
-          phone_number:
-            body.phone_number === undefined
-              ? currentProjection.phone_number
-              : (body.phone_number as string | null),
-          name: body.name === undefined ? currentProjection.name : (body.name as string | null),
-          given_name:
-            body.given_name === undefined
-              ? currentProjection.given_name
-              : (body.given_name as string | null),
-          family_name:
-            body.family_name === undefined
-              ? currentProjection.family_name
-              : (body.family_name as string | null),
-          nickname:
-            body.nickname === undefined
-              ? currentProjection.nickname
-              : (body.nickname as string | null),
-          preferred_username:
-            body.preferred_username === undefined
-              ? currentProjection.preferred_username
-              : (body.preferred_username as string | null),
-          picture:
-            body.picture === undefined
-              ? currentProjection.picture
-              : (body.picture as string | null),
-        },
-        accountPii
-      );
-      if (Object.keys(additionalProfile).length > 0) {
-        const saved = await createCanonicalRuntimeUserWriter(
-          c,
-          accountCore,
-          tenantId,
-          accountPii
-        ).updateProfileFields({ userId, tenantId, values: additionalProfile });
-        if (!saved) throw new Error('admin_profile_write_not_found');
-      }
-    });
-
-    await invalidateUserCache(c.env, tenantId, userId);
-    const updatedProjection = await projectionRepository.findByLegacyUserId(userId, {
-      includeInactive: true,
-    });
-    const updatedUser = updatedProjection
-      ? await formatCanonicalAdminUser(accountCore, updatedProjection)
-      : null;
-
-    const log = getLogger(c).module('ADMIN-USER');
-    publishEvent(c, {
-      type: USER_EVENTS.UPDATED,
-      tenantId: getTenantIdFromContext(c),
-      data: {
-        userId,
-      } satisfies UserEventData,
-    }).catch((err: unknown) => {
-      log.error('Failed to publish user.updated event', { action: 'publish_event' }, err as Error);
-    });
-
-    await recordAdminOperationAudit(c, {
-      action: 'user.updated',
-      resourceType: 'user',
-      resourceId: userId,
-      metadata: {
-        user_type: updatedUser?.user_type,
-        registration_state: existingProjection.registration_state,
-        changed_fields: changedFields,
+        // The lifecycle follows the copies written (required fields complete or not). The update
+        // has committed by now: a failure here never makes it "not made" (its outcome is still
+        // recorded and the caches invalidated); it is answered as the follow-up's own.
+        if (update.status === 'ran' && update.phases.copies === 'applied') {
+          try {
+            await syncUserLifecycleState({
+              db: customClaimSources.nonPiiDb,
+              dbPii: customClaimSources.piiDb,
+              schemaDb: customClaimSources.schemaDb,
+              stateDb: accountCore,
+              tenantId,
+              userId,
+              accountAuthenticationEnv: c.env,
+              lifecycleAudit: await accountLifecycleAuditFromContext(c, 'user.lifecycle_changed'),
+            });
+            lifecycleFollowUp = 'applied';
+          } catch (error) {
+            lifecycleFollowUp = 'unconfirmed';
+            getLogger(c)
+              .module('ADMIN-USER')
+              .error(
+                'User lifecycle follow-up after the update not confirmed',
+                { action: 'user.lifecycle_changed' },
+                error as Error
+              );
+          }
+        }
+        return update;
       },
-      endUser: { userId: userId },
-    });
-
-    return c.json({
-      user: updatedUser,
+      (result) =>
+        result.status === 'in_progress' || userUpdateDataSettled(result.phases)
+          ? 'completed'
+          : 'failed'
+    );
+    if (update.status === 'in_progress')
+      return userUpdateInProgressResponse(c, update.retryAfterSeconds);
+    return await answerAdminUserUpdate(c, {
+      tenantId,
+      userId,
+      update,
+      boundary,
+      // With the custom fields sent (their copy step may be what did not complete).
+      resendFields: [...new Set([...Object.keys(fields), ...Object.keys(customFieldInput)])].sort(),
+      registrationState: existingProjection.registration_state,
+      changedFields,
+      accountCore,
+      projectionRepository,
+      lifecycleFollowUp,
     });
   } catch (error) {
     const code = error instanceof Error ? error.message : '';
@@ -2336,6 +2568,19 @@ export async function adminUserUpdateHandler(c: Context<{ Bindings: Env }>) {
     }
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
+    if (error instanceof CanonicalAccountRemovedError)
+      return c.json(
+        { error: 'not_found', error_description: 'The requested resource was not found' },
+        404
+      );
+    if (code === ACCOUNT_LIFECYCLE_AUDIT_UNAVAILABLE)
+      return c.json(
+        {
+          error: 'account_lifecycle_audit_unavailable',
+          error_description: 'The change cannot be audited now, so it was not made; try again',
+        },
+        503
+      );
     logSanitizedError('Admin user update error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;

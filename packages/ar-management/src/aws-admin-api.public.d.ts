@@ -52,6 +52,8 @@ export declare const AWS_ADMIN_TASK_BOUNDS_MS: Readonly<{
   recoveryItems: number;
   routingStart: number;
   routingRows: number;
+  settlementStart: number;
+  settlementItems: number;
   leftoverRecoveryItems: number;
   leftoverPrunePage: number;
   leftoverPruneRows: number;
@@ -90,6 +92,7 @@ export interface AwsAdminTaskTickResult {
   prune: AwsAdminTaskStageResult;
   recovery: AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
+  settlement: AwsAdminTaskStageResult;
   unfinished_repeats: number;
 }
 

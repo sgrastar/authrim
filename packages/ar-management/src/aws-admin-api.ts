@@ -1,7 +1,12 @@
 import type { Env } from '@authrim/ar-lib-core';
 import worker from './index';
-import { ADMIN_USER_CREATE_RESERVED_FIELDS } from './admin-shared';
+import {
+  ADMIN_USER_CREATE_RESERVED_FIELDS,
+  ADMIN_USER_UPDATE_RESERVED_FIELDS,
+} from './admin-shared';
+import { PROFILE_ALIASES } from './admin-user-profile';
 import { createInProcessAccountDirectory } from './account-directory-service';
+import { AWS_ADMIN_USER_UPDATE_RESTRICTIONS_ENABLED } from './aws-admin-user-update-restrictions';
 
 /**
  * Which Admin API routes the AWS ingress may expose, as named profiles.
@@ -268,18 +273,25 @@ const M4_CLIENTS: AwsAdminApiProfile = {
 };
 
 /**
- * M5 (users): M4 plus creating and deleting an end user, through the shared handlers (the durable
- * creation operation and the shared deletion runner), and reading a creation that answered 202:
+ * M5 (users): M4 plus creating, updating, suspending, locking, activating and deleting an end
+ * user, through the shared handlers (the durable creation operation, the phased profile update,
+ * the audited lifecycle transitions and the shared deletion runner), and reading a creation that
+ * answered 202:
  *
  * - `POST /api/admin/users`: create, with an `Idempotency-Key` (201, or 202 while the account's
  *   directory publication is still pending).
+ * - `PUT /api/admin/users/:id`: update the built-in profile fields and verification flags.
+ * - `POST /api/admin/users/:id/suspend`, `/lock`, `/activate`: lifecycle transitions.
  * - `DELETE /api/admin/users/:id`: delete (200 when it completed, 202 when accepted).
  * - `GET /api/admin/users/operations/:operationId`: a pending creation's state.
  *
- * The create is narrower than on Cloudflare, refused before the handler (awsUsersRequestRefusal):
- * no custom claim field (the deployment grants none of their writes) and no `user_type` other than
- * `end_user` (the delete and the list cover end users only). Not here: profile update, suspend,
- * resume, anonymize, PII-only erasure and every other user route.
+ * Narrower than on Cloudflare, refused before the handler (awsUsersRequestRefusal): no custom
+ * claim field (the deployment grants none of their writes), no `user_type` other than `end_user`
+ * on a create and none at all on an update (the delete and the list cover end users only). After
+ * authentication, an update is also refused for an e-mail change and for a tenant with an active
+ * custom claim schema other than the built-in profile rows (aws-admin-user-update-restrictions.ts).
+ * A transition's `reason_detail` is not stored (awsLifecycleRequest). Not here: resume, anonymize,
+ * PII-only erasure and every other user route.
  */
 const M5_USERS: AwsAdminApiProfile = {
   exact: new Set([...M4_CLIENTS.exact, 'POST /api/admin/users']),
@@ -287,6 +299,11 @@ const M5_USERS: AwsAdminApiProfile = {
     ...M4_CLIENTS.patterns,
     shape('DELETE', '/api/admin/users/:id'),
     shape('GET', '/api/admin/users/operations/:operation'),
+    // `operations` is registered beside `:id`: never taken for a user id.
+    shapeExcept('PUT', '/api/admin/users', USERS_STATIC),
+    shape('POST', '/api/admin/users/:id/suspend', USERS_STATIC),
+    shape('POST', '/api/admin/users/:id/lock', USERS_STATIC),
+    shape('POST', '/api/admin/users/:id/activate', USERS_STATIC),
   ],
 };
 
@@ -384,6 +401,91 @@ async function awsUsersRequestRefusal(request: Request): Promise<Response | null
 }
 
 /**
+ * The keys an update may carry on AWS: the built-in fields the update writes without a custom
+ * claim schema (ADMIN_USER_UPDATE_RESERVED_FIELDS, `user_type` refused below), their aliases
+ * (`display_name`, `picture_url`), and `registration_state`, which the handler refuses with its
+ * own message before any write. Any other key (a custom claim field, or a standard claim such as
+ * `middle_name` or `address_*` that only a schema stores) would be written through schema-managed
+ * persistence or dropped, so it is refused.
+ */
+const AWS_USER_UPDATE_KEYS: ReadonlySet<string> = new Set([
+  ...ADMIN_USER_UPDATE_RESERVED_FIELDS,
+  ...Object.keys(PROFILE_ALIASES),
+  'registration_state',
+]);
+
+/**
+ * The update's AWS-only refusals decided on the body alone, before the handler runs: a key outside
+ * AWS_USER_UPDATE_KEYS (by its presence; an empty string or null still names a field) and any
+ * `user_type` (the update never writes it). A body that is not a JSON object is left to the
+ * handler. The e-mail change and the tenant's custom claim schema need the stored account, so they
+ * are refused after authentication (aws-admin-user-update-restrictions.ts).
+ */
+async function awsUserUpdateRequestRefusal(request: Request): Promise<Response | null> {
+  let body: unknown;
+  try {
+    body = JSON.parse(await request.clone().text());
+  } catch {
+    return null;
+  }
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return null;
+  if (Object.keys(body).some((key) => !AWS_USER_UPDATE_KEYS.has(key)))
+    return invalidRequest('aws_admin_user_custom_fields_unsupported');
+  if (Object.hasOwn(body, 'user_type')) return invalidRequest('aws_admin_user_type_unsupported');
+  return null;
+}
+
+/** `PUT /api/admin/users/:id` (the M5 shape above). */
+const USER_UPDATE_PATH = new RegExp(`^/api/admin/users/(?!operations$)${PARAM}$`, 'u');
+
+/** `POST /api/admin/users/:id/suspend|lock|activate` (the M5 shapes above). */
+const USER_LIFECYCLE_PATH = new RegExp(
+  `^/api/admin/users/(?!operations/)${PARAM}/(?:suspend|lock|activate)$`,
+  'u'
+);
+
+/**
+ * A lifecycle transition on AWS: `reason_detail` is not stored here (the operational log it goes
+ * to needs Control permits the AWS control port does not give), so it is removed from the body
+ * before the handler, which then makes no attempt; every successful answer says so with
+ * `reason_detail_stored: false`. A body that is not a JSON object is passed on unchanged.
+ */
+async function awsLifecycleRequest(
+  request: Request,
+  send: (request: Request) => Promise<Response>
+): Promise<Response> {
+  let forwarded = request;
+  try {
+    const body: unknown = JSON.parse(await request.clone().text());
+    if (body !== null && typeof body === 'object' && !Array.isArray(body)) {
+      const rest = { ...(body as Record<string, unknown>) };
+      delete rest.reason_detail;
+      const headers = new Headers(request.headers);
+      headers.delete('content-length');
+      forwarded = new Request(request, { headers, body: JSON.stringify(rest) });
+    }
+  } catch {
+    // Not JSON: the handler answers it as on Cloudflare.
+  }
+  const response = await send(forwarded);
+  if (response.status < 200 || response.status >= 300) return response;
+  let answer: unknown;
+  try {
+    answer = await response.clone().json();
+  } catch {
+    return response;
+  }
+  if (answer === null || typeof answer !== 'object' || Array.isArray(answer)) return response;
+  const headers = new Headers(response.headers);
+  headers.delete('content-length');
+  return new Response(JSON.stringify({ ...answer, reason_detail_stored: false }), {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+/**
  * The caller supplies an Env backed by durable AWS services and a waitUntil context. Ingress
  * must pass the original HTTPS URL and trusted tenant host. Anything outside the profile is
  * answered 404 before the app runs.
@@ -412,8 +514,13 @@ async function fetchWithAccountDirectory(
   startedAt: number,
   options: AwsAdminApiRequestOptions
 ): Promise<Response> {
-  if (request.method.toUpperCase() === 'POST' && pathname === '/api/admin/users') {
+  const method = request.method.toUpperCase();
+  if (method === 'POST' && pathname === '/api/admin/users') {
     const refusal = await awsUsersRequestRefusal(request);
+    if (refusal) return refusal;
+  }
+  if (method === 'PUT' && USER_UPDATE_PATH.test(pathname)) {
+    const refusal = await awsUserUpdateRequestRefusal(request);
     if (refusal) return refusal;
   }
   const directoryEnv = options.accountDirectoryEnv;
@@ -428,7 +535,13 @@ async function fetchWithAccountDirectory(
         ...(options.nowMs ? { nowMs: options.nowMs } : {}),
       }
     ),
+    // The update's refusals that need the stored account (after authentication).
+    ADMIN_USER_UPDATE_RESTRICTIONS: AWS_ADMIN_USER_UPDATE_RESTRICTIONS_ENABLED,
   };
+  if (method === 'POST' && USER_LIFECYCLE_PATH.test(pathname))
+    return awsLifecycleRequest(request, async (forwarded) =>
+      worker.fetch(forwarded, requestEnv, context)
+    );
   return worker.fetch(request, requestEnv, context);
 }
 

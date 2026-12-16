@@ -104,9 +104,10 @@ export type DeleteAccountResult = AccountDeletionRunResult & {
 
 /**
  * The ports with an audit store that notes when this request's acceptance outcome is stored as
- * this request's own record: an outcome record (never an intent, never a reconciler's
- * `user.lifecycle_changed`) under the acceptance's action and operation (the deletion id; a
- * finalize recorded visibly carries `<id>#deleted`), a success, naming the request's actor, and
+ * this request's own record: an outcome record (never an intent, never a reconciler's: that one
+ * keeps the intent's action but carries no operation and names the system) under the acceptance's
+ * action and operation (the deletion id; a finalize recorded visibly carries `<id>#deleted`), a
+ * success, naming the request's actor, and
  * reported by the store as written with this content. A record the store kept from an earlier
  * commit under the same ID (`existing`: on D1, a receipt recovered for whatever was stored there,
  * say a reconciler's outcome), or a store that does not say, is not this request's record.

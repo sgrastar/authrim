@@ -39,6 +39,8 @@ export interface AccountPiiRecordRow {
 }
 
 const MAX_PII_CAS_ATTEMPTS = 6;
+/** The adapters' error for a batch statement whose row count was not the expected one. */
+const ROWS_AFFECTED_MISMATCH = 'database_batch_rows_affected_mismatch';
 
 export function toCanonicalAccountId(userId: string): string {
   return userId.startsWith('account:') ? userId : `account:${userId}`;
@@ -270,6 +272,21 @@ export interface MutateAccountPiiRecordInput {
     skipFieldWrite?: boolean;
   };
   now?: number;
+  /**
+   * ONE compare-and-set at this version (0: no record yet), no re-read and no retry: a record at
+   * another version, or a miss, throws AccountPiiRecordVersionMissError with nothing written. For
+   * a writer that runs under another operation's fence (the admin profile update's lease), whose
+   * write must never land after that version moved on.
+   */
+  expectedVersion?: number;
+}
+
+/** The record was not at `expectedVersion` (or changed before the write): nothing was written. */
+export class AccountPiiRecordVersionMissError extends Error {
+  constructor() {
+    super('account_pii_record_version_miss');
+    this.name = 'AccountPiiRecordVersionMissError';
+  }
 }
 
 function toNullableString(value: unknown): string | null {
@@ -292,7 +309,8 @@ export async function mutateAccountPiiRecord(
     : input.userId;
   const accountId = input.accountId ?? toCanonicalAccountId(userId);
 
-  for (let attempt = 0; attempt < MAX_PII_CAS_ATTEMPTS; attempt += 1) {
+  const fenced = input.expectedVersion !== undefined;
+  for (let attempt = 0; attempt < (fenced ? 1 : MAX_PII_CAS_ATTEMPTS); attempt += 1) {
     const now = input.now ?? getCurrentTimestamp();
     const current = await readAccountPiiRecord(pii, input.tenantId, userId, {
       includeInactive: true,
@@ -301,6 +319,9 @@ export async function mutateAccountPiiRecord(
 
     if (current && current.lifecycle_state !== 'active') {
       throw new CanonicalAccountRemovedError();
+    }
+    if (fenced && Number(current?.version ?? 0) !== input.expectedVersion) {
+      throw new AccountPiiRecordVersionMissError();
     }
 
     const subjectId = toCanonicalSubjectId(userId, input.subjectId ?? current?.subject_id);
@@ -429,7 +450,9 @@ export async function mutateAccountPiiRecord(
         expectedRowsAffected: 1,
       };
       try {
-        if (extraStatements.length > 0) {
+        // Fenced: never replayed by the adapter (a replay after a lost acknowledgement would
+        // miss and report a write that applied as not made); a lost one propagates as unknown.
+        if (extraStatements.length > 0 || fenced) {
           const results = await pii.batch([insertStmt, ...extraStatements], { retry: false });
           if ((results[0]?.rowsAffected ?? 0) === 1) {
             return {
@@ -481,6 +504,8 @@ export async function mutateAccountPiiRecord(
         ) {
           continue;
         }
+        if (fenced && error instanceof Error && error.message === ROWS_AFFECTED_MISMATCH)
+          throw new AccountPiiRecordVersionMissError();
         throw error;
       }
       continue;
@@ -532,7 +557,8 @@ export async function mutateAccountPiiRecord(
     };
 
     try {
-      if (extraStatements.length > 0) {
+      // Fenced: one attempt, never replayed by the adapter (see the insert above).
+      if (extraStatements.length > 0 || fenced) {
         const results = await pii.batch([updateStmt, ...extraStatements], { retry: false });
         if ((results[0]?.rowsAffected ?? 0) === 1) {
           return {
@@ -571,11 +597,240 @@ export async function mutateAccountPiiRecord(
       if (error instanceof Error && error.message.includes('CAS mismatch')) {
         continue;
       }
+      // Fenced: the compare-and-set's own row count (checked by the adapter) is a miss.
+      if (fenced && error instanceof Error && error.message === ROWS_AFFECTED_MISMATCH)
+        throw new AccountPiiRecordVersionMissError();
       throw error;
     }
   }
 
+  if (fenced) throw new AccountPiiRecordVersionMissError();
   throw new Error('account_pii_record_cas_conflict');
+}
+
+const ERASURE_TOMBSTONE_ABSENT_SQL = `NOT EXISTS (
+                 SELECT 1 FROM pii_erasure_tombstones
+                  WHERE tenant_id = ?
+                    AND erasure_kind IN ('account_marker', 'guest_marker')
+                    AND (user_id = ? OR account_id = ?)
+               )`;
+
+/**
+ * One statement, never replayed by the adapter (a compare-and-set whose acknowledgement was lost
+ * must not be re-run blindly: a re-run would miss and hide that the first one applied).
+ */
+async function executeOnce(
+  pii: DatabaseAdapter,
+  statement: PreparedStatement
+): Promise<{ rowsAffected: number }> {
+  const [result] = await pii.batch([statement], { retry: false });
+  return { rowsAffected: result?.rowsAffected ?? 0 };
+}
+
+function normalizedPiiUserId(userId: string): string {
+  return userId.startsWith('account:') ? userId.slice('account:'.length) : userId;
+}
+
+/** An active record with these values, inserted only where none exists and none was erased. */
+function insertRecordIfAbsentStatement(input: {
+  tenantId: string;
+  userId: string;
+  accountId: string;
+  subjectId: string;
+  values: {
+    email: string | null;
+    phoneNumber: string | null;
+    preferredUsername: string | null;
+    displayName: string | null;
+    claimsJson: string;
+    customAttributesJson: string;
+  };
+  now: number;
+}): PreparedStatement {
+  return {
+    sql: `INSERT INTO account_pii_records (
+            tenant_id, account_id, user_id, subject_id, lifecycle_state,
+            email, phone_number, preferred_username, display_name,
+            claims_json, custom_attributes_json, version, created_at, updated_at
+          )
+          SELECT ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 1, ?, ?
+          FROM (SELECT 1) AS anchor
+          WHERE ${ERASURE_TOMBSTONE_ABSENT_SQL}
+          ON CONFLICT (tenant_id, user_id) DO NOTHING`,
+    params: [
+      input.tenantId,
+      input.accountId,
+      input.userId,
+      input.subjectId,
+      input.values.email,
+      input.values.phoneNumber,
+      input.values.preferredUsername,
+      input.values.displayName,
+      input.values.claimsJson,
+      input.values.customAttributesJson,
+      input.now,
+      input.now,
+      input.tenantId,
+      input.userId,
+      input.accountId,
+    ],
+  };
+}
+
+/** The outcome of one compare-and-set on an account's PII record. */
+export type AccountPiiRecordCasResult = 'applied' | 'missed';
+
+/**
+ * ONE compare-and-set of an account's PII record at the version it was read at (`expected`, or
+ * null when there was no record): the given fields set (a null removes one) on the values read,
+ * the version advanced by one. No re-read and no retry (unlike mutateAccountPiiRecord): `missed`
+ * means the record changed since it was read, or the account is being erased, and nothing was
+ * written. Throws when the database does not answer (the result is then unknown).
+ */
+export async function mutateAccountPiiRecordAt(
+  pii: DatabaseAdapter,
+  input: {
+    tenantId: string;
+    userId: string;
+    accountId?: string;
+    subjectId?: string | null;
+    expected: AccountPiiRecordRow | null;
+    setFields: Partial<Record<CanonicalSensitiveUserField, string | null>>;
+    now?: number;
+  }
+): Promise<AccountPiiRecordCasResult> {
+  const userId = normalizedPiiUserId(input.userId);
+  const accountId = input.expected?.account_id ?? input.accountId ?? toCanonicalAccountId(userId);
+  const now = input.now ?? getCurrentTimestamp();
+  const current = input.expected;
+  if (current && current.lifecycle_state !== 'active') return 'missed';
+  let email = current?.email ?? null;
+  let phoneNumber = current?.phone_number ?? null;
+  let preferredUsername = current?.preferred_username ?? null;
+  let displayName = current?.display_name ?? null;
+  const claims = parsePiiJsonObject(current?.claims_json);
+  for (const [rawKey, value] of Object.entries(input.setFields)) {
+    if (value === undefined) continue;
+    const field = rawKey as CanonicalSensitiveUserField;
+    if (field === 'custom_attributes_json' || field === 'address_json') {
+      throw new Error('account_pii_field_not_settable_here');
+    }
+    if (field === 'email') email = value;
+    else if (field === 'phone_number') phoneNumber = value;
+    else if (field === 'preferred_username') preferredUsername = value;
+    else if (field === 'name') displayName = value;
+    else if (value === null) delete claims[field];
+    else claims[field] = value;
+  }
+  if (!current) {
+    const insert = insertRecordIfAbsentStatement({
+      tenantId: input.tenantId,
+      userId,
+      accountId,
+      subjectId: toCanonicalSubjectId(userId, input.subjectId),
+      values: {
+        email,
+        phoneNumber,
+        preferredUsername,
+        displayName,
+        claimsJson: JSON.stringify(claims),
+        customAttributesJson: '{}',
+      },
+      now,
+    });
+    const inserted = await executeOnce(pii, insert);
+    return inserted.rowsAffected === 1 ? 'applied' : 'missed';
+  }
+  const version = Number(current.version);
+  const updated = await executeOnce(pii, {
+    sql: `UPDATE account_pii_records
+        SET email = ?, phone_number = ?, preferred_username = ?, display_name = ?,
+            claims_json = ?, version = ?, updated_at = ?
+      WHERE tenant_id = ? AND account_id = ? AND version = ? AND lifecycle_state = 'active'
+        AND ${ERASURE_TOMBSTONE_ABSENT_SQL}`,
+    params: [
+      email,
+      phoneNumber,
+      preferredUsername,
+      displayName,
+      JSON.stringify(claims),
+      version + 1,
+      now,
+      input.tenantId,
+      current.account_id,
+      version,
+      input.tenantId,
+      userId,
+      current.account_id,
+    ],
+  });
+  return updated.rowsAffected === 1 ? 'applied' : 'missed';
+}
+
+/**
+ * Advances the version of an account's PII record without changing a value (a no-op CAS at the
+ * version read, retried on a miss), so that any compare-and-set prepared at an earlier version can
+ * no longer apply. Where there is no record yet, an empty one is created (an insert-if-absent
+ * prepared earlier then conflicts). `gone`: the record is being erased or was (nothing to fence).
+ */
+export async function bumpAccountPiiRecordVersion(
+  pii: DatabaseAdapter,
+  input: {
+    tenantId: string;
+    userId: string;
+    accountId?: string;
+    subjectId?: string | null;
+    now?: number;
+    maxAttempts?: number;
+  }
+): Promise<'bumped' | 'gone'> {
+  const userId = normalizedPiiUserId(input.userId);
+  const accountId = input.accountId ?? toCanonicalAccountId(userId);
+  const attempts = input.maxAttempts ?? 16;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const now = input.now ?? getCurrentTimestamp();
+    const current = await readAccountPiiRecord(pii, input.tenantId, userId, {
+      includeInactive: true,
+      queryOptions: { consistencyClass: 'primary_required' },
+    });
+    if (current && current.lifecycle_state !== 'active') return 'gone';
+    if (!current) {
+      const insert = insertRecordIfAbsentStatement({
+        tenantId: input.tenantId,
+        userId,
+        accountId,
+        subjectId: toCanonicalSubjectId(userId, input.subjectId),
+        values: {
+          email: null,
+          phoneNumber: null,
+          preferredUsername: null,
+          displayName: null,
+          claimsJson: '{}',
+          customAttributesJson: '{}',
+        },
+        now,
+      });
+      if ((await executeOnce(pii, insert)).rowsAffected === 1) return 'bumped';
+      const marker = await pii.queryOne<{ record_id: string }>(
+        `SELECT record_id FROM pii_erasure_tombstones
+          WHERE tenant_id = ? AND erasure_kind IN ('account_marker', 'guest_marker')
+            AND (user_id = ? OR account_id = ?)
+          LIMIT 1`,
+        [input.tenantId, userId, accountId],
+        { consistencyClass: 'primary_required' }
+      );
+      if (marker) return 'gone';
+      continue;
+    }
+    const version = Number(current.version);
+    const bumped = await executeOnce(pii, {
+      sql: `UPDATE account_pii_records SET version = ?, updated_at = ?
+        WHERE tenant_id = ? AND account_id = ? AND version = ? AND lifecycle_state = 'active'`,
+      params: [version + 1, now, input.tenantId, current.account_id, version],
+    });
+    if (bumped.rowsAffected === 1) return 'bumped';
+  }
+  throw new Error('account_pii_version_bump_contended');
 }
 
 /**
