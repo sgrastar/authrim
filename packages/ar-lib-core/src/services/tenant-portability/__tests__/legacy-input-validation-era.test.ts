@@ -44,11 +44,6 @@ const current = JSON.stringify({
   tenant_id: ['text', 'a'],
   haip_signing_required: ['integer', '1'],
 });
-const partial = JSON.stringify({
-  id: ['text', 'l3'],
-  tenant_id: ['text', 'a'],
-  extra: ['null', null],
-});
 
 function step(cursor: object, rows: string[], from = 0) {
   const operation = {

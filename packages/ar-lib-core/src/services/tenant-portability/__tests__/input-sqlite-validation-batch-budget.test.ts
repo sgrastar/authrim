@@ -238,4 +238,16 @@ it('rejects a dataset mixing old and current schema rows in the combined batch p
   await expect(runMixed([current, old])).rejects.toThrow();
   mocks.referencesPerRow = 0;
   await expect(runMixed([old, old.replace('"1"', '"3"')])).resolves.toBeDefined();
+  // The receipt keeps the era validation found, for the restore plan.
+  expect(mocks.finalizeBatch).toHaveBeenLastCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      datasets: [expect.objectContaining({ recordCount: 2, era: 'legacy' })],
+    })
+  );
+  await expect(runMixed([current, current.replace('"2"', '"4"')])).resolves.toBeDefined();
+  expect(mocks.finalizeBatch).toHaveBeenLastCalledWith(
+    expect.anything(),
+    expect.objectContaining({ datasets: [expect.objectContaining({ era: 'current' })] })
+  );
 });

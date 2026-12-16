@@ -309,6 +309,18 @@ export async function invalidateSqliteRestoreTarget(input: {
   return { found: true };
 }
 
+/** An administrator credential references the status list of `table`. */
+function haipAdminReference(table: string): string {
+  return `EXISTS (SELECT 1 FROM "issued_credentials" AS "legacy_credential"
+             WHERE "legacy_credential"."status_list_internal_id" = ${table}."internal_id"
+               AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')`;
+}
+/** Every issued slot of the list has a restored credential: its credential data is complete. */
+function haipCredentialsComplete(table: string): string {
+  return `${table}."used_count" = (SELECT count(*) FROM "issued_credentials" AS "legacy_count"
+                WHERE "legacy_count"."status_list_internal_id" = ${table}."internal_id")`;
+}
+
 /** An isolated staging database. Activation and the whole import plan remain coordinator-owned. */
 export class SqliteRestoreTarget {
   private constructor(
@@ -321,6 +333,17 @@ export class SqliteRestoreTarget {
     private readonly mode: SqliteRestoreTargetMode,
     private readonly boundaryTable: string | null = null
   ) {}
+
+  private statusListHaip: { legacy: boolean } | null = null;
+  /**
+   * What the sealed readback of core.status_lists must expect of `haip_signing_required`: null
+   * when the restore did not re-mark the lists (the value then matches the backup exactly),
+   * otherwise the re-mark that ran (see `remarkStatusListHaip`). Ignored while writing, which
+   * happens before the re-mark.
+   */
+  expectStatusListHaip(remark: { legacy: boolean } | null): void {
+    this.statusListHaip = remark ? { legacy: remark.legacy } : null;
+  }
 
   /**
    * Coordinator supplies an exclusive target admission guard and authoritative seed verification.
@@ -883,10 +906,7 @@ export class SqliteRestoreTarget {
     )
       throw error();
     const owner = restoreOwnershipPredicate(policy, this.identity.tenantId, 'status_lists');
-    const admin = `EXISTS (
-            SELECT 1 FROM "issued_credentials" AS "legacy_credential"
-             WHERE "legacy_credential"."status_list_internal_id" = "status_lists"."internal_id"
-               AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')`;
+    const admin = haipAdminReference('"status_lists"');
     await this.assertLive();
     await this.authorize();
     const raise = await this.database.execute(
@@ -900,8 +920,7 @@ export class SqliteRestoreTarget {
       `UPDATE "status_lists" SET "haip_signing_required" = 0
         WHERE ${this.guardSql()} AND ${owner.sql} AND "haip_signing_required" = 1
           AND NOT ${admin}
-          AND "used_count" = (SELECT count(*) FROM "issued_credentials" AS "legacy_count"
-                WHERE "legacy_count"."status_list_internal_id" = "status_lists"."internal_id")`,
+          AND ${haipCredentialsComplete('"status_lists"')}`,
       [...this.guard(), ...owner.params]
     );
     if (!lower.success) throw error();
@@ -1464,31 +1483,26 @@ export class SqliteRestoreTarget {
       const type = row[column][0];
       const inlineType = SQLITE_STORAGE_CLASSES.has(type);
       const params: unknown[] = inlineType ? [] : [type];
-      if (policy.dataset.id === 'core.status_lists' && column === 'haip_signing_required') {
+      if (
+        policy.dataset.id === 'core.status_lists' &&
+        column === 'haip_signing_required' &&
+        this.mode !== 'write' &&
+        this.statusListHaip &&
+        row[column][0] === 'integer' &&
+        parameterByColumn.has(column)
+      ) {
+        // The re-mark ran (see `remarkStatusListHaip`), so its result is what the list holds: 1
+        // when an administrator credential references it; for an older backup 0 when its credential
+        // data is complete; otherwise the backup's own value. One value, compared exactly.
         const flag = `"${column}"`;
         const table = `"${policy.schema.table}"`;
-        const adminReference = `EXISTS (SELECT 1 FROM "issued_credentials" AS "legacy_credential"
-             WHERE "legacy_credential"."status_list_internal_id" = ${table}."internal_id"
-               AND "legacy_credential"."credential_type" = '${ADMIN_CREDENTIAL_TYPE}')`;
-        if (row[column][0] === 'real' && row[column][1] === '1') {
-          // Filled in for a backup from before migration 010 (see LEGACY_HAIP_MARKER): the re-mark
-          // may have lowered it, only for a list without an administrator credential whose
-          // credential data is complete (every issued slot has a restored row).
-          return {
-            sql: `typeof(${flag})='integer' AND (${flag} = 1 OR (${flag} = 0 AND NOT ${adminReference}
-              AND ${table}."used_count" = (SELECT count(*) FROM "issued_credentials" AS "legacy_count"
-                WHERE "legacy_count"."status_list_internal_id" = ${table}."internal_id")))`,
-            params: [],
-          };
-        }
-        if (row[column][0] === 'integer' && row[column][1] === '0') {
-          // A list an administrator credential references is never left at 0 by a restore.
-          const exact = `typeof(${flag})='integer' AND ${flag} = 0`;
-          return {
-            sql: `(${exact}) OR (typeof(${flag})='integer' AND ${flag} = 1 AND ${adminReference})`,
-            params: [],
-          };
-        }
+        const lowered = this.statusListHaip.legacy
+          ? ` WHEN ${haipCredentialsComplete(table)} THEN 0`
+          : '';
+        return {
+          sql: `(typeof(${flag})='integer' AND ${flag} = CASE WHEN ${haipAdminReference(table)} THEN 1${lowered} ELSE ? END)`,
+          params: [parameterByColumn.get(column)],
+        };
       }
       if (parameterByColumn.has(column)) params.push(parameterByColumn.get(column));
       return {

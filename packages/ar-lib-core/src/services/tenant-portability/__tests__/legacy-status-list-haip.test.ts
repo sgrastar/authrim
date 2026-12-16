@@ -175,11 +175,11 @@ it('restores an old non-HAIP tenant with 0 and a list holding an admin credentia
     { id: 'admin', haip: 1 },
     { id: 'plain', haip: 0 },
   ]);
-  // Readback after the re-mark, in write and in sealed verification, still accepts the rows.
-  await target.verifyRows(listPolicy, manifest, listRows);
   await target.verifyDataset(listPolicy, 2);
   await target.seal();
+  // The sealed readback expects what the re-mark produced, compared exactly.
   const verifier = await SqliteRestoreTarget.open({ ...input(2), mode: 'verify' });
+  verifier.expectStatusListHaip({ legacy: true });
   await verifier.verifyRows(listPolicy, manifest, listRows);
   await verifier.verifyRows(credentialPolicy, manifest, credentialRows);
 });
@@ -201,6 +201,10 @@ it('does not let readback accept 0 for a list an admin credential references', a
   ];
   await target.writeRows(listPolicy, manifest, listRows);
   await target.writeRows(credentialPolicy, manifest, credentialRows);
+  await target.remarkStatusListHaip(listPolicy, { legacy: true });
+  await target.seal();
   db.exec("UPDATE status_lists SET haip_signing_required = 0 WHERE id = 'admin'");
-  await expect(target.verifyRows(listPolicy, manifest, listRows)).rejects.toThrow();
+  const verifier = await SqliteRestoreTarget.open({ ...input(2), mode: 'verify' });
+  verifier.expectStatusListHaip({ legacy: true });
+  await expect(verifier.verifyRows(listPolicy, manifest, listRows)).rejects.toThrow();
 });

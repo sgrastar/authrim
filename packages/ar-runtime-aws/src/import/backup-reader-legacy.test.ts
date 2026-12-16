@@ -65,6 +65,7 @@ const dataset = (
 });
 const ACCOUNTS = dataset('core.identity_accounts', 'users', 'users');
 const SETTINGS = dataset('core.credential_issuance_settings', 'credentials', 'settings');
+const BAN = dataset('admin.admin_coordination_state.users', 'users', 'users');
 const ROW = { tenant_id: ['text', TENANT], id: ['text', 'account:alice'] };
 const SELECTION = {
   settings: true,
@@ -168,6 +169,28 @@ describe('offline reader and a backup from before core migration 010', () => {
   it('rejects a container that lists the settings dataset when the bundle manifest does not', async () => {
     tamper.addSettings = true;
     await expect(openVerifiedTenantBackupV2(await input([ACCOUNTS, SETTINGS]))).rejects.toThrow(
+      'aws_backup_reader_invalid'
+    );
+  });
+
+  it('opens a backup from before the identifier ban dataset too, completing both as empty', async () => {
+    const verified = await openVerifiedTenantBackupV2(await input([ACCOUNTS, SETTINGS, BAN]));
+    expect(verified.manifest.datasets.map(({ id }) => id)).toEqual([
+      ACCOUNTS.id,
+      SETTINGS.id,
+      BAN.id,
+    ]);
+    for (const id of [SETTINGS.id, BAN.id]) {
+      const empty = verified.dataset(id);
+      expect([empty.rows, empty.bytes]).toEqual([0, 0]);
+      expect(await empty.readNextRow(null)).toBeNull();
+    }
+    await verified.close();
+  });
+
+  it('does not accept a missing ban dataset without the missing settings dataset', async () => {
+    // Installed set without the settings dataset: the backup cannot be shown to be pre-010.
+    await expect(openVerifiedTenantBackupV2(await input([ACCOUNTS, BAN]))).rejects.toThrow(
       'aws_backup_reader_invalid'
     );
   });

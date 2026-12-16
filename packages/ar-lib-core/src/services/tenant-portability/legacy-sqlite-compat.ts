@@ -7,7 +7,39 @@
  */
 
 /** Datasets an older backup may lack; they restore as empty (a table the migration created). */
-export const LEGACY_ABSENT_DATASET_IDS: readonly string[] = ['core.credential_issuance_settings'];
+export const LEGACY_ABSENT_DATASET_IDS: readonly string[] = [
+  'core.credential_issuance_settings',
+  'admin.admin_coordination_state.users',
+];
+
+const ISSUANCE_SETTINGS_DATASET_ID = 'core.credential_issuance_settings';
+/**
+ * The identifier write ban of deleted accounts (develop #1257). Only rows written by an account
+ * deletion ever exist in it and the migration that allows its namespace backfills nothing, so an
+ * empty dataset equals an in-place upgrade of a database whose deletions predate the feature.
+ */
+const IDENTIFIER_BAN_DATASET_ID = 'admin.admin_coordination_state.users';
+
+/**
+ * The installed datasets a backup written before core migration 010 may lack, in registry order.
+ * - Settings dataset alone: a backup from after the identifier-ban dataset existed.
+ * - Both together: a backup from before it existed. The ban dataset is never absent on its own
+ *   (that would drop deleted-account protection from a current backup), and it is not accepted
+ *   when the settings dataset is outside the selection, as then the generation is unprovable.
+ */
+export function legacyAbsentDatasetIds(
+  installedIds: readonly string[],
+  writtenIds: ReadonlySet<string>
+): string[] {
+  const settingsAbsent =
+    installedIds.includes(ISSUANCE_SETTINGS_DATASET_ID) &&
+    !writtenIds.has(ISSUANCE_SETTINGS_DATASET_ID);
+  return installedIds.filter((id) => {
+    if (writtenIds.has(id)) return false;
+    if (id === ISSUANCE_SETTINGS_DATASET_ID) return true;
+    return id === IDENTIFIER_BAN_DATASET_ID && settingsAbsent;
+  });
+}
 
 type TaggedValue = readonly [string, string | null];
 
@@ -18,14 +50,6 @@ interface AddedColumnGroup {
 }
 
 const NULL_VALUE: TaggedValue = ['null', null];
-
-/**
- * An old-schema status list is filled with 1 (HAIP, the conservative value) written as a REAL
- * `1`. SQLite stores it as the integer 1 in the INTEGER column, so the target holds an ordinary 1.
- * The REAL tag only lets readback tell a filled-in value (which the re-mark may lower, see
- * `remarkLegacyStatusListHaip`) from a 1 the backup itself carried, which must match exactly.
- */
-export const LEGACY_HAIP_MARKER: TaggedValue = ['real', '1'];
 
 export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
   {
@@ -49,7 +73,7 @@ export const SQLITE_COLUMNS_ADDED_LATER: readonly AddedColumnGroup[] = [
   {
     // Core migration 010: a list from an older backup may hold HAIP credentials, so keep x5c (1).
     datasetId: 'core.status_lists',
-    columns: [{ column: 'haip_signing_required', legacy: LEGACY_HAIP_MARKER }],
+    columns: [{ column: 'haip_signing_required', legacy: ['integer', '1'] }],
   },
 ];
 

@@ -7,11 +7,13 @@ import {
   type TenantBundleManifestExpectation,
 } from '../bundle-manifest';
 import type { TenantBackupContainerManifestV2 } from '../backup-container-v2';
+import { PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS } from '../phase8-sqlite-modules';
 import { completeLegacyContainerManifest } from '../legacy-container-manifest';
 import { SQLITE_COLUMNS_ADDED_LATER, upgradeLegacySqliteRowJson } from '../legacy-sqlite-compat';
 import { createSqliteDatasetInspectorFactory } from '../sqlite-dataset-inspector';
 import { sqliteSnapshotRowInsert } from '../sqlite-row-codec';
 import type { CaptureSchema } from '../sqlite-snapshot';
+import { tenantDatasetSelectionRule } from '../selection-contract';
 import type { TenantPortableDataset } from '../module-contract';
 
 const ISSUED = SQLITE_COLUMNS_ADDED_LATER[0].columns.map(({ column }) => column);
@@ -46,7 +48,7 @@ describe('pre-migration-010 row compatibility', () => {
   it('gives an older status list the conservative haip_signing_required = 1', () => {
     const upgraded = upgradeLegacySqliteRowJson('core.status_lists', json(oldListRow));
     expect((JSON.parse(upgraded) as Record<string, unknown>).haip_signing_required).toEqual([
-      'real',
+      'integer',
       '1',
     ]);
     const db = new DatabaseSync(':memory:');
@@ -279,5 +281,93 @@ describe('pre-migration-010 manifest compatibility', () => {
       totalBytes: 10,
     };
     expect(() => completeLegacyContainerManifest(noRoles, expected)).toThrow();
+  });
+});
+
+describe('pre-migration-010 manifest compatibility with the real dataset registry', () => {
+  // The installed registry is the current Phase 8 set; a backup from before core migration 010
+  // lacks the settings dataset and, when it predates develop #1257 too, the identifier ban dataset.
+  const SETTINGS = 'core.credential_issuance_settings';
+  const BAN = 'admin.admin_coordination_state.users';
+  const installed = PHASE8_CUMULATIVE_SQLITE_DATASET_REGISTRATIONS.map(
+    ({ dataset }) => dataset as TenantPortableDataset
+  );
+  const selection = (users: boolean, settings = true) => ({
+    settings,
+    users,
+    admin: false,
+    logs: { audit: false, other: false, sensitive: false, period: 'all' as const },
+    artifacts: false,
+  });
+  const expectation = (users: boolean, settings = true): TenantBundleManifestExpectation => ({
+    bundleId: 'ab'.repeat(16),
+    source: { tenantId: 'tenant-a', issuer: 'https://issuer.example', productVersion: '0.4.2' },
+    selection: selection(users, settings),
+    // The datasets the selection covers, as an import request carries them.
+    datasets: installed.filter(({ kind }) => {
+      const rule = tenantDatasetSelectionRule(kind, selection(users, settings));
+      return rule.action === 'selected' || rule.action === 'resolve_references';
+    }),
+  });
+  const writtenWithout = (expected: TenantBundleManifestExpectation, absent: string[]) => {
+    const canonical = JSON.parse(
+      new TextDecoder().decode(
+        encodeTenantBundleManifest(
+          {
+            formatVersion: 1,
+            bundleId: expected.bundleId,
+            source: expected.source,
+            snapshotId: 'snapshot-1',
+            boundaryUnixMs: 123,
+            inventoryDigestSha256: '12'.repeat(32),
+            selection: expected.selection,
+            datasets: [...expected.datasets],
+          },
+          expected
+        )
+      )
+    ) as TenantBundleManifest;
+    canonical.datasets = canonical.datasets.filter(({ id }) => !absent.includes(id));
+    return new TextEncoder().encode(JSON.stringify(canonical));
+  };
+
+  it('knows both datasets in the installed registry', () => {
+    expect(installed.map(({ id }) => id)).toEqual(expect.arrayContaining([SETTINGS, BAN]));
+  });
+
+  it('accepts the pre-010 registration set (settings and users), completing both as empty', () => {
+    const expected = expectation(true);
+    const decoded = decodeTenantBundleManifest(writtenWithout(expected, [SETTINGS, BAN]), expected);
+    const ids = decoded.datasets.map(({ id }) => id);
+    expect(ids.slice(-2).sort()).toEqual([BAN, SETTINGS].sort());
+  });
+
+  it('accepts a backup from after the ban dataset existed that lacks only the settings dataset', () => {
+    const expected = expectation(true);
+    const decoded = decodeTenantBundleManifest(writtenWithout(expected, [SETTINGS]), expected);
+    expect(decoded.datasets.map(({ id }) => id)).toContain(SETTINGS);
+  });
+
+  it('rejects a current backup that lacks only the ban dataset', () => {
+    const expected = expectation(true);
+    expect(() => decodeTenantBundleManifest(writtenWithout(expected, [BAN]), expected)).toThrow(
+      'invalid_tenant_bundle_manifest'
+    );
+  });
+
+  it('rejects the ban dataset missing when the settings dataset is not part of the selection', () => {
+    const expected = expectation(true, false);
+    expect(() => decodeTenantBundleManifest(writtenWithout(expected, [BAN]), expected)).toThrow(
+      'invalid_tenant_bundle_manifest'
+    );
+  });
+
+  it('rejects a pre-010 set that also lacks anything else', () => {
+    const expected = expectation(true);
+    const other = installed.find(({ id }) => id === 'core.roles')?.id ?? '';
+    expect(other).not.toBe('');
+    expect(() =>
+      decodeTenantBundleManifest(writtenWithout(expected, [SETTINGS, BAN, other]), expected)
+    ).toThrow('invalid_tenant_bundle_manifest');
   });
 });

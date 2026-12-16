@@ -1,4 +1,4 @@
-import { legacySchemaEra, upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
+import { upgradeLegacySqliteRowJson } from './legacy-sqlite-compat';
 import { samlDrAll } from './saml-dr-writer';
 import { openPlannedSqliteRestoreTarget } from './sqlite-restore-plan';
 import { encodeTenantBundleManifest } from './bundle-manifest';
@@ -42,6 +42,11 @@ export interface PlannedSqliteRestoreSequenceJob {
   policyDigest: string;
   recordCount: number;
   byteCount: number;
+  /**
+   * The schema generation input validation found in every row of the dataset ('legacy': a backup
+   * from before core migration 010; null where it does not matter). Fixed in the sealed plan.
+   */
+  schemaEra: 'legacy' | 'current' | null;
   reconcilesGeneratedRows: boolean;
 }
 type Job = PlannedSqliteRestoreSequenceJob;
@@ -275,60 +280,47 @@ async function reconcileGeneratedRestoreRows(
   }
 }
 
-/** Every row of a validated dataset, as the source holds it (before any legacy fill-in). */
-async function readRawRows(loaded: Source, job: Job, planDigest: string): Promise<string[]> {
-  const rows: string[] = [];
-  let sourceCursor: string | null = null;
-  for (;;) {
-    const next = await loaded.readNextValidatedRow({
-      datasetId: job.datasetId,
-      sourceCursor,
-      planDigest,
-    });
-    if (next === null) return rows;
-    if (!next.nextCursor || next.nextCursor === sourceCursor || rows.length >= 1_000_000)
-      throw fail();
-    rows.push(next.rowJson);
-    sourceCursor = next.nextCursor;
-  }
+/**
+ * The HAIP re-mark of a restored core.status_lists dataset (see `remarkStatusListHaip`), decided
+ * from the sealed plan alone: it runs when the dataset has rows and issued_credentials is part of
+ * the same restore, and it is the old-backup variant when input validation found old-schema rows.
+ * Without issued_credentials nothing is known about references and the flag stays as restored.
+ */
+function statusListHaipRemark(
+  job: Job,
+  registeredJobs: readonly Job[]
+): { legacy: boolean } | null {
+  if (job.datasetId !== 'core.status_lists' || job.recordCount === 0) return null;
+  if (
+    !registeredJobs.some(
+      (other) =>
+        other.datasetId === 'core.issued_credentials' &&
+        other.bundleId === job.bundleId &&
+        other.targetId === job.targetId
+    )
+  )
+    return null;
+  if (job.schemaEra === null) throw fail();
+  return { legacy: job.schemaEra === 'legacy' };
 }
 
-/**
- * Status lists and the credentials that reference them are restored: set the HAIP flag the way
- * migrations 010 and 011 do (see `remarkStatusListHaip`). Whether the lists came from a backup
- * before migration 010 is read from every validated row, not from the first. Without
- * issued_credentials in the restore nothing is known about references and the flag stays as
- * restored (1 for an old backup).
- */
 async function remarkStatusLists(
   context: TenantBackupStepContext,
   input: Parameters<typeof runSqliteRestoreSequenceStep>[1],
-  jobs: readonly Job[],
-  planDigest: string
+  jobs: readonly Job[]
 ): Promise<void> {
   for (const job of jobs) {
-    if (job.datasetId !== 'core.status_lists' || job.recordCount === 0) continue;
-    if (
-      !jobs.some(
-        (other) =>
-          other.datasetId === 'core.issued_credentials' &&
-          other.bundleId === job.bundleId &&
-          other.targetId === job.targetId
-      )
-    )
-      continue;
+    if (job.datasetId !== 'core.status_lists') continue;
+    const remark = statusListHaipRemark(job, jobs);
+    if (!remark) continue;
     const loaded = await input.loadValidatedDataset(structuredClone(job));
-    const eras = new Set(
-      (await readRawRows(loaded, job, planDigest)).map((row) => legacySchemaEra(job.datasetId, row))
-    );
-    if (eras.has('partial') || (eras.has('legacy') && eras.has('current'))) throw fail();
     const target = await openPlannedSqliteRestoreTarget({
       ...input,
       context,
       targetId: job.targetId,
       ordinal: job.targetOrdinal,
     });
-    await target.remarkStatusListHaip(loaded.policy, { legacy: eras.has('legacy') });
+    await target.remarkStatusListHaip(loaded.policy, remark);
   }
 }
 
@@ -340,7 +332,7 @@ async function completeRestoreSequence(
   planDigest: string
 ): Promise<void> {
   await reconcileGeneratedRestoreRows(context, input, jobs, planDigest);
-  await remarkStatusLists(context, input, jobs, planDigest);
+  await remarkStatusLists(context, input, jobs);
 }
 
 function isJob(value: unknown): value is Job {
@@ -348,7 +340,7 @@ function isJob(value: unknown): value is Job {
   const job = value as Record<string, unknown>;
   return (
     Object.keys(job).sort().join(',') ===
-      'bundleId,byteCount,datasetId,manifestDigest,policyDigest,reconcilesGeneratedRows,recordCount,table,targetId,targetOrdinal' &&
+      'bundleId,byteCount,datasetId,manifestDigest,policyDigest,reconcilesGeneratedRows,recordCount,schemaEra,table,targetId,targetOrdinal' &&
     typeof job.targetId === 'string' &&
     /^[A-Za-z0-9_.:-]{1,256}$/.test(job.targetId) &&
     typeof job.targetOrdinal === 'number' &&
@@ -370,6 +362,7 @@ function isJob(value: unknown): value is Job {
     typeof job.byteCount === 'number' &&
     Number.isSafeInteger(job.byteCount) &&
     job.byteCount >= 0 &&
+    (job.schemaEra === null || job.schemaEra === 'legacy' || job.schemaEra === 'current') &&
     typeof job.reconcilesGeneratedRows === 'boolean' &&
     (job.recordCount === 0) === (job.byteCount === 0)
   );
@@ -441,6 +434,7 @@ async function descriptor(
   input: Pick<DatasetInput, 'targetId' | 'ordinal' | 'manifest' | 'policy'> & {
     recordCount: number;
     byteCount: number;
+    schemaEra?: Job['schemaEra'];
   },
   pinnedManifestDigest?: string
 ): Promise<Job> {
@@ -476,6 +470,7 @@ async function descriptor(
     ),
     recordCount: input.recordCount,
     byteCount: input.byteCount,
+    schemaEra: input.schemaEra ?? null,
     reconcilesGeneratedRows: policy.restoreReconcilesGeneratedRows === true,
   };
 }
@@ -546,6 +541,8 @@ export async function persistSqliteRestoreSequence(
   datasets: readonly (Pick<DatasetInput, 'targetId' | 'ordinal' | 'manifest' | 'policy'> & {
     recordCount: number;
     byteCount: number;
+    /** From the dataset inspection receipt; null/absent where the schema generation is moot. */
+    schemaEra?: Job['schemaEra'];
   })[]
 ): Promise<void> {
   if (datasets.length > TENANT_BACKUP_MAX_SQLITE_DATASETS) throw fail();
@@ -730,6 +727,7 @@ export async function runSqliteRestoreSequenceStep(
         ordinal: jobs[index].targetOrdinal,
         recordCount: jobs[index].recordCount,
         byteCount: jobs[index].byteCount,
+        schemaEra: jobs[index].schemaEra,
       });
       if (JSON.stringify(actual) !== JSON.stringify(jobs[index]) || !held.policy.restoreHold)
         throw fail();
@@ -786,6 +784,7 @@ export async function runSqliteRestoreSequenceStep(
         ordinal: candidate.targetOrdinal,
         recordCount: candidate.recordCount,
         byteCount: candidate.byteCount,
+        schemaEra: candidate.schemaEra,
       });
       if (JSON.stringify(actual) !== JSON.stringify(candidate)) throw fail();
       const rowStatements = restoreRowStatements(loaded.policy);
@@ -876,6 +875,7 @@ export async function runSqliteRestoreSequenceStep(
     ordinal: job.targetOrdinal,
     recordCount: job.recordCount,
     byteCount: job.byteCount,
+    schemaEra: job.schemaEra,
   });
   if (JSON.stringify(actual) !== JSON.stringify(job)) throw fail();
   await input.inventory.headForLease(context.lease);
@@ -1013,6 +1013,7 @@ async function finalizeSqliteTargets(
             ordinal: candidate.targetOrdinal,
             recordCount: candidate.recordCount,
             byteCount: candidate.byteCount,
+            schemaEra: candidate.schemaEra,
           })
         ) !== JSON.stringify(candidate)
       )
@@ -1062,6 +1063,7 @@ async function finalizeSqliteTargets(
             ordinal: candidate.targetOrdinal,
             recordCount: candidate.recordCount,
             byteCount: candidate.byteCount,
+            schemaEra: candidate.schemaEra,
           })
         ) !== JSON.stringify(candidate)
       )
@@ -1105,7 +1107,8 @@ async function finalizeSqliteTargets(
         ordinal: batch[0].job.targetOrdinal,
         mode: 'verify',
       });
-      for (const { loaded, rows } of batch) {
+      for (const { job, loaded, rows } of batch) {
+        target.expectStatusListHaip(statusListHaipRemark(job, registeredJobs));
         await target.verifyRows(
           loaded.policy,
           loaded.manifest,
@@ -1132,6 +1135,7 @@ async function finalizeSqliteTargets(
         ordinal: job.targetOrdinal,
         recordCount: job.recordCount,
         byteCount: job.byteCount,
+        schemaEra: job.schemaEra,
       })
     ) !== JSON.stringify(job)
   )
@@ -1187,6 +1191,7 @@ async function finalizeSqliteTargets(
         targetId: job.targetId,
         ordinal: job.targetOrdinal,
         mode: 'verify',
+        statusListHaip: statusListHaipRemark(job, registeredJobs),
       }
     );
     if (result.phase === 'advance_restore_dataset') {

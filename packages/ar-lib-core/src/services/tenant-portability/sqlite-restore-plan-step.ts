@@ -23,6 +23,7 @@ export interface TenantBackupSqliteRestorePlanTarget {
     policy: SqliteDatasetInspectionPolicy;
     recordCount: number;
     byteCount: number;
+    schemaEra?: 'legacy' | 'current' | null;
   }[];
   initialize(): Promise<InitializedSqliteRestoreResource>;
   assertProvisioningOwnership(): Promise<void>;
@@ -51,11 +52,12 @@ async function targetSetDigest(targets: readonly TenantBackupSqliteRestorePlanTa
       targetId: target.targetId,
       resourceId: target.resourceId,
       provisioningId: target.provisioningId,
-      datasets: target.datasets.map(({ manifest, policy, recordCount, byteCount }) => ({
+      datasets: target.datasets.map(({ manifest, policy, recordCount, byteCount, schemaEra }) => ({
         bundleId: manifest.bundleId,
         ...sqliteDatasetInspectionPolicyDescriptor(policy),
         recordCount,
         byteCount,
+        schemaEra: schemaEra ?? null,
       })),
     }))
   );
@@ -192,13 +194,14 @@ export async function runTenantBackupSqliteRestorePlanStep(input: {
     input.inventory,
     sequenceOrdinal,
     input.targets.flatMap((target, ordinal) =>
-      target.datasets.map(({ manifest, policy, recordCount, byteCount }) => ({
+      target.datasets.map(({ manifest, policy, recordCount, byteCount, schemaEra }) => ({
         targetId: target.targetId,
         ordinal,
         manifest,
         policy,
         recordCount,
         byteCount,
+        schemaEra: schemaEra ?? null,
       }))
     )
   );

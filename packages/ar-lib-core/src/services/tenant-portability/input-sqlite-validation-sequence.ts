@@ -235,7 +235,11 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
     const policiesById = installedPolicies
       ? new Map(installedPolicies.map((policy) => [policy.dataset.id, policy]))
       : null;
-    const batch: { policy: SqliteDatasetInspectionPolicy; recordCount: number }[] = [];
+    const batch: {
+      policy: SqliteDatasetInspectionPolicy;
+      recordCount: number;
+      era: 'legacy' | 'current' | null;
+    }[] = [];
     const batchRecords: {
       bundleId: string;
       sourceId: string;
@@ -343,7 +347,11 @@ export async function runTenantBackupSqliteInputValidationSequenceStep(
         batchReferences.length = referenceCount;
         break;
       }
-      batch.push({ policy: candidatePolicy, recordCount: rows.length });
+      batch.push({
+        policy: candidatePolicy,
+        recordCount: rows.length,
+        era: eras.has('legacy') ? 'legacy' : eras.has('current') ? 'current' : null,
+      });
       batchRows += rows.length;
       batchBytes += bytes.length;
       nextDatasetIndex++;

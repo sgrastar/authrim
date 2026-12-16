@@ -5,7 +5,7 @@ import {
 } from '../restore-sqlite-sequence';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { TenantBackupOperationStore } from '../operation-store';
 import { TenantBackupExecutionInventory } from '../execution-inventory';
 import type { TenantBackupStepContext } from '../operation-executor';
@@ -126,7 +126,7 @@ beforeEach(async () => {
   target.exec(CORE_SNAPSHOT_BOUNDARIES_DDL);
   target.exec(
     `CREATE TABLE tenants(id TEXT PRIMARY KEY NOT NULL,value TEXT);
-     CREATE TABLE status_lists(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, internal_id TEXT NOT NULL, used_count INTEGER NOT NULL, haip_signing_required INTEGER NOT NULL);
+     CREATE TABLE status_lists(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, internal_id TEXT NOT NULL, used_count INTEGER NOT NULL, encoded_list TEXT NOT NULL, haip_signing_required INTEGER NOT NULL);
      CREATE TABLE issued_credentials(id TEXT PRIMARY KEY NOT NULL, tenant_id TEXT NOT NULL, status_list_internal_id TEXT, credential_type TEXT NOT NULL, ${ADDED.map((c) => `${c} TEXT`).join(', ')})`
   );
   store = new TenantBackupOperationStore(adapter(admin));
@@ -198,7 +198,14 @@ const listPolicy: SqliteDatasetInspectionPolicy = {
   dataset: { ...policy.dataset, id: 'core.status_lists', module: 'credentials' },
   schema: {
     table: 'status_lists',
-    columns: ['id', 'tenant_id', 'internal_id', 'used_count', 'haip_signing_required'],
+    columns: [
+      'id',
+      'tenant_id',
+      'internal_id',
+      'used_count',
+      'encoded_list',
+      'haip_signing_required',
+    ],
     primaryKey: ['id'],
     uniqueKeys: [],
     tenantColumn: 'tenant_id',
@@ -233,6 +240,7 @@ const oldList = (id: string, used: number) =>
     tenant_id: text('a'),
     internal_id: text(`i-${id}`),
     used_count: ['integer', String(used)],
+    encoded_list: text(`enc-${id}`),
   });
 const oldCredential = (id: string, list: string, type: string) =>
   JSON.stringify({
@@ -242,31 +250,38 @@ const oldCredential = (id: string, list: string, type: string) =>
     credential_type: text(type),
   });
 
-async function runSequence(lists: string[], credentials: string[]) {
+type Era = 'legacy' | 'current';
+/**
+ * Restore the lists (and the credentials, unless null) through the real sequence step up to the
+ * sealed readback. `finish` runs the readback; a test may change the target before calling it.
+ */
+async function runSequence(lists: string[], credentials: string[] | null, era: Era = 'legacy') {
+  const policies = credentials ? [listPolicy, credentialPolicy] : [listPolicy];
   const sourceManifest = {
     ...manifest,
     selection: { ...manifest.selection, users: true },
-    datasets: [listPolicy.dataset, credentialPolicy.dataset],
+    datasets: policies.map(({ dataset }) => dataset),
   };
   await persist();
   await persistSqliteRestoreSequence(
     inventory,
     1,
-    [
-      { policy: listPolicy, rows: lists },
-      { policy: credentialPolicy, rows: credentials },
-    ].map(({ policy: candidate, rows }) => ({
-      targetId: 'target',
-      ordinal: 0,
-      policy: candidate,
-      manifest: sourceManifest,
-      recordCount: rows.length,
-      byteCount: rows.reduce((sum, value) => sum + value.length, 0),
-    }))
+    policies.map((candidate) => {
+      const rows = candidate === listPolicy ? lists : (credentials ?? []);
+      return {
+        targetId: 'target',
+        ordinal: 0,
+        policy: candidate,
+        manifest: sourceManifest,
+        recordCount: rows.length,
+        byteCount: rows.reduce((sum, value) => sum + value.length, 0),
+        schemaEra: candidate === listPolicy ? era : null,
+      };
+    })
   );
   await seal();
   const sourceFor = (datasetId: string) =>
-    datasetId === 'core.status_lists' ? lists : credentials;
+    datasetId === 'core.status_lists' ? lists : (credentials ?? []);
   const stepInput = {
     inventory,
     sequenceOrdinal: 1,
@@ -299,17 +314,27 @@ async function runSequence(lists: string[], credentials: string[]) {
     emptyPrepared: true,
   });
   const phases: string[] = [];
-  for (let step = 0; step < 60 && phase !== 'restore_other_stores'; step++) {
-    const result = await runSqliteRestoreSequenceStep(
-      { ...context, operation: { ...context.operation, phase, cursor_json: cursor } },
-      stepInput
-    );
-    phase = result.phase;
-    cursor = result.cursor;
-    phases.push(phase);
-  }
-  expect(phase).toBe('restore_other_stores');
-  return phases;
+  const advance = async (until: string) => {
+    for (let step = 0; step < 80 && phase !== until; step++) {
+      const result = await runSqliteRestoreSequenceStep(
+        {
+          ...context,
+          operation: {
+            ...context.operation,
+            phase: phase === 'restore_other_stores' ? 'verify_restore_targets' : phase,
+            cursor_json: cursor,
+          },
+        },
+        stepInput
+      );
+      phase = result.phase;
+      cursor = result.cursor;
+      phases.push(phase);
+    }
+    expect(phase).toBe(until);
+  };
+  await advance('restore_other_stores');
+  return { phases, finish: () => advance('verify_other_restore_stores') };
 }
 const flags = () =>
   Object.fromEntries(
@@ -320,15 +345,16 @@ const flags = () =>
       }[]
     ).map((entry) => [entry.id, entry.haip])
   );
+const plain = 'https://example.test/a';
 
 it('re-marks the lists of an old backup when the datasets complete in one batch', async () => {
-  const phases = await runSequence(
+  const { phases, finish } = await runSequence(
     [oldList('admin', 1), oldList('plain', 2), oldList('partial', 5), oldList('empty', 0)],
     [
       oldCredential('c1', 'admin', ADMIN),
-      oldCredential('c2', 'plain', 'https://example.test/a'),
-      oldCredential('c3', 'plain', 'https://example.test/a'),
-      oldCredential('c4', 'partial', 'https://example.test/a'),
+      oldCredential('c2', 'plain', plain),
+      oldCredential('c3', 'plain', plain),
+      oldCredential('c4', 'partial', plain),
     ]
   );
   // One transition writes everything: this is the batch completion path.
@@ -336,38 +362,108 @@ it('re-marks the lists of an old backup when the datasets complete in one batch'
   // admin: referenced by an admin credential; plain/empty: complete, no admin -> 0;
   // partial: used_count 5 but one restored credential, so the data is not provably complete.
   expect(flags()).toEqual({ admin: 1, plain: 0, partial: 1, empty: 0 });
+  // The sealed readback expects exactly that result.
+  await finish();
 });
 
 it('re-marks the same way when the datasets complete one at a time', async () => {
-  const filler = Array.from({ length: 500 }, (_, i) =>
-    oldCredential(`f${i}`, 'plain', 'https://example.test/a')
-  );
-  const phases = await runSequence(
+  const filler = Array.from({ length: 500 }, (_, i) => oldCredential(`f${i}`, 'plain', plain));
+  const { phases, finish } = await runSequence(
     [oldList('admin', 1), oldList('plain', 500), oldList('partial', 5)],
     [oldCredential('c1', 'admin', ADMIN), ...filler, oldCredential('c4', 'partial', 'x')]
   );
   // More rows than one batch carries: the per-dataset completion path.
   expect(phases).toContain('apply_sqlite_dataset');
   expect(flags()).toEqual({ admin: 1, plain: 0, partial: 1 });
+  await finish();
 });
 
-it('corrects a 0 on a list an admin credential references, in a current-schema backup', async () => {
-  const current = (id: string, haip: string) =>
-    JSON.stringify({
-      id: text(id),
-      tenant_id: text('a'),
-      internal_id: text(`i-${id}`),
-      used_count: ['integer', '1'],
-      haip_signing_required: ['integer', haip],
-    });
-  const credential = JSON.stringify({
-    id: text('c1'),
+const current = (id: string, haip: string, used = '1') =>
+  JSON.stringify({
+    id: text(id),
     tenant_id: text('a'),
-    status_list_internal_id: text('i-admin'),
-    credential_type: text(ADMIN),
+    internal_id: text(`i-${id}`),
+    used_count: ['integer', used],
+    encoded_list: text(`enc-${id}`),
+    haip_signing_required: ['integer', haip],
+  });
+const currentCredential = (id: string, list: string, type: string) =>
+  JSON.stringify({
+    ...JSON.parse(oldCredential(id, list, type)),
     ...Object.fromEntries(ADDED.map((column) => [column, ['null', null]])),
   });
-  await runSequence([current('admin', '0'), current('other', '0')], [credential]);
+
+it('corrects a 0 on a list an admin credential references, in a current-schema backup', async () => {
+  const { finish } = await runSequence(
+    [current('admin', '0'), current('other', '0')],
+    [currentCredential('c1', 'admin', ADMIN)],
+    'current'
+  );
   // The unmarked admin list is corrected; another list a backup stored as 0 is left alone.
   expect(flags()).toEqual({ admin: 1, other: 0 });
+  await finish();
+});
+
+it('reads back many lists across verification groups, an admin list among normal ones', async () => {
+  const lists = [oldList('admin', 1), ...Array.from({ length: 9 }, (_, i) => oldList(`n${i}`, 1))];
+  const credentials = [
+    oldCredential('c0', 'admin', ADMIN),
+    ...Array.from({ length: 9 }, (_, i) => oldCredential(`c${i + 1}`, `n${i}`, plain)),
+  ];
+  const { finish } = await runSequence(lists, credentials);
+  expect(Object.values(flags()).filter((flag) => flag === 1)).toHaveLength(1);
+  await finish();
+});
+
+describe('the sealed readback compares the re-marked value exactly', () => {
+  const lists = () => [oldList('admin', 1), oldList('plain', 1)];
+  const credentials = () => [
+    oldCredential('c1', 'admin', ADMIN),
+    oldCredential('c2', 'plain', plain),
+  ];
+
+  it('rejects another list changed after the re-mark', async () => {
+    const { finish } = await runSequence(lists(), credentials());
+    target.exec("UPDATE status_lists SET encoded_list = 'tampered' WHERE id = 'plain'");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('rejects a changed encoded list of the admin list, whatever its flag', async () => {
+    const { finish } = await runSequence(lists(), credentials());
+    target.exec("UPDATE status_lists SET encoded_list = 'tampered' WHERE id = 'admin'");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('rejects a flag the re-mark would not have produced', async () => {
+    const { finish } = await runSequence(lists(), credentials());
+    // plain was lowered to 0 by the re-mark; an admin list at 0 or a plain list at 1 is wrong.
+    target.exec("UPDATE status_lists SET haip_signing_required = 1 WHERE id = 'plain'");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('rejects an admin list at 0', async () => {
+    const { finish } = await runSequence(lists(), credentials());
+    target.exec("UPDATE status_lists SET haip_signing_required = 0 WHERE id = 'admin'");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('matches exactly when issued_credentials was not part of the restore', async () => {
+    // No re-mark ran, so an old backup's list stays 1 and 0 is not accepted, even with no usage.
+    const { finish } = await runSequence([oldList('unused', 0)], null);
+    expect(flags()).toEqual({ unused: 1 });
+    target.exec("UPDATE status_lists SET haip_signing_required = 0 WHERE id = 'unused'");
+    await expect(finish()).rejects.toThrow();
+  });
+
+  it('matches a current-schema backup exactly, accepting only the admin correction', async () => {
+    const { finish } = await runSequence(
+      [current('admin', '0'), current('other', '1', '1')],
+      [currentCredential('c1', 'admin', ADMIN), currentCredential('c2', 'other', plain)],
+      'current'
+    );
+    // 'other' keeps the 1 the backup carried; it is not lowered for a current-schema backup.
+    expect(flags()).toEqual({ admin: 1, other: 1 });
+    target.exec("UPDATE status_lists SET haip_signing_required = 0 WHERE id = 'other'");
+    await expect(finish()).rejects.toThrow();
+  });
 });

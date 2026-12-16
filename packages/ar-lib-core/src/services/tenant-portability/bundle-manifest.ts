@@ -6,7 +6,7 @@ import {
   type TenantPortableSourceIdentity,
 } from './selection-contract';
 import { TENANT_PORTABILITY_MODULES, type TenantPortableDataset } from './module-contract';
-import { LEGACY_ABSENT_DATASET_IDS } from './legacy-sqlite-compat';
+import { legacyAbsentDatasetIds } from './legacy-sqlite-compat';
 
 export const TENANT_BUNDLE_MANIFEST_MAX_BYTES = 262_144;
 const MAX_DATASETS = 4096;
@@ -150,9 +150,10 @@ function validateLegacy(
   );
   // A backup from before a migration that added a dataset lacks exactly that dataset (and nothing
   // else): the dataset restores as empty. Any other missing dataset still fails the count below.
-  const legacyAbsent = expectedDatasets
-    .filter(({ id }) => LEGACY_ABSENT_DATASET_IDS.includes(id) && !writtenIds.has(id))
-    .map(({ id }) => id);
+  const legacyAbsent = legacyAbsentDatasetIds(
+    expectedDatasets.map(({ id }) => id),
+    writtenIds as ReadonlySet<string>
+  );
   if (
     root.datasets.length > MAX_DATASETS ||
     root.datasets.length !== expectedDatasets.length - legacyAbsent.length
