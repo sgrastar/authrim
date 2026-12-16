@@ -3,6 +3,7 @@
 	import type { CredentialIssuanceAccess } from '#lib/access/access.js';
 	import {
 		END_USER_ISSUANCE_MAX_ROLES,
+		isSavedUnreadable,
 		type CredentialIssuanceClient,
 		type EndUserIssuance,
 		type KeyStorageLevel
@@ -21,6 +22,7 @@
 	import { toast } from '#lib/ui/toast/toast.svelte.js';
 	import {
 		disablesIssuance,
+		narrowsIssuance,
 		failureKey,
 		isConflict,
 		isDirty,
@@ -57,7 +59,7 @@
 
 	let saving = $state(false);
 	let message = $state<{ tone: 'warning' | 'info'; key: MessageKey } | null>(null);
-	let confirmingDisable = $state(false);
+	let confirming = $state<'disable' | 'narrow' | null>(null);
 
 	const roleLabel = (id: string, name: string | null) => name ?? t('ci.eu.roles.deleted', { id });
 
@@ -103,22 +105,30 @@
 			.map((role) => ({ value: role.id, label: role.name, description: role.id }));
 	}
 
+	const noRoles = async (): Promise<PickerItem[]> => [];
+
 	function requestSave() {
 		if (!setting || !dirty || saving) return;
-		if (disablesIssuance(setting, draft)) confirmingDisable = true;
+		if (disablesIssuance(setting, draft)) confirming = 'disable';
+		else if (narrowsIssuance(setting, draft)) confirming = 'narrow';
 		else void save();
 	}
 
 	async function save() {
 		if (!setting || saving) return;
-		confirmingDisable = false;
+		confirming = null;
 		saving = true;
 		message = null;
 		try {
 			adopt(await client.putEndUser(setting.revision, draft));
 			toast.success(t('ci.saved'));
 		} catch (failure) {
-			if (isConflict(failure)) {
+			if (isSavedUnreadable(failure)) {
+				// Saved, but not read back: show what is stored, or say it cannot be read. The old
+				// revision is never saved again from a stale form.
+				await load();
+				if (phase === 'ready') message = { tone: 'info', key: 'ci.saved.reloaded' };
+			} else if (isConflict(failure)) {
 				// Someone saved first: show what is stored now, and let the admin decide again.
 				await load();
 				message = { tone: 'warning', key: 'ci.err.conflict' };
@@ -165,13 +175,16 @@
 				bind:checked={enabled}
 				disabled={!editable}
 			/>
+			{#if access.write && !access.rolesRead}
+				<Callout tone="info">{t('ci.eu.roles.needRead')}</Callout>
+			{/if}
 			<EntityPicker
 				label={t('ci.eu.roles.label')}
 				placeholder={t('ci.eu.roles.placeholder')}
 				hint={t('ci.eu.roles.hint')}
 				max={END_USER_ISSUANCE_MAX_ROLES}
 				disabled={!editable}
-				search={searchRoles}
+				search={access.rolesRead ? searchRoles : noRoles}
 				bind:items={roleItems}
 			/>
 			<SelectRow
@@ -211,14 +224,14 @@
 </Card>
 
 <ConfirmDialog
-	open={confirmingDisable}
+	open={confirming !== null}
 	tone="danger"
-	title={t('ci.disable.title')}
-	body={t('ci.disable.body')}
-	confirmLabel={t('ci.disable.confirm')}
+	title={confirming === 'narrow' ? t('ci.narrow.title') : t('ci.disable.title')}
+	body={confirming === 'narrow' ? t('ci.narrow.body') : t('ci.disable.body')}
+	confirmLabel={confirming === 'narrow' ? t('ci.narrow.confirm') : t('ci.disable.confirm')}
 	busy={saving}
 	onconfirm={() => void save()}
-	oncancel={() => (confirmingDisable = false)}
+	oncancel={() => (confirming = null)}
 />
 
 <style>

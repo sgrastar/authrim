@@ -43,13 +43,16 @@ export async function adminEndUserWalletsListHandler(c: HandlerContext) {
   const tenantId = getTenantIdFromContext(c);
   try {
     const adapter = await metadataAdapter(c, tenantId);
+    const asOfMs = Date.now();
     const wallets = await new IssuedCredentialRepository(adapter).countEndUserCredentialsByWallet(
       tenantId,
       END_USER_REVIEW_STATUSES,
-      END_USER_WALLET_LIST_LIMIT
+      END_USER_WALLET_LIST_LIMIT,
+      asOfMs
     );
     return c.json(
       {
+        as_of: new Date(asOfMs).toISOString(),
         wallets: wallets.map((w) => ({
           client_id: w.clientId,
           credential_count: w.credentialCount,
@@ -67,6 +70,12 @@ export async function adminEndUserWalletsListHandler(c: HandlerContext) {
     );
   }
 }
+
+const ISO_DATE_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?(Z|[+-]\d{2}:\d{2})$/u;
+/** A base time may be at most this far ahead of the server clock (clock skew). */
+export const BASE_TIME_FUTURE_SKEW_MS = 5_000;
+/** A base time older than this was not read recently enough to confirm. */
+export const BASE_TIME_MAX_AGE_MS = 15 * 60 * 1000;
 
 export async function adminEndUserRevokeByWalletHandler(c: HandlerContext) {
   const log = getLogger(c).module('CREDENTIAL_ISSUANCE');
@@ -89,6 +98,24 @@ export async function adminEndUserRevokeByWalletHandler(c: HandlerContext) {
   if (!isValidWalletClientId(clientId)) {
     return invalid(c, 'client_id must be a wallet client id of 1 to 256 characters');
   }
+  const submittedBaseTime = body.base_time;
+  const parsedBaseTimeMs =
+    typeof submittedBaseTime === 'string' && ISO_DATE_TIME.test(submittedBaseTime)
+      ? Date.parse(submittedBaseTime)
+      : Number.NaN;
+  if (Number.isNaN(parsedBaseTimeMs)) {
+    return invalid(c, 'base_time must be an ISO 8601 date-time (the as_of of the wallets list)');
+  }
+  const nowMs = Date.now();
+  if (parsedBaseTimeMs > nowMs + BASE_TIME_FUTURE_SKEW_MS) {
+    return invalid(c, 'base_time must not be in the future');
+  }
+  if (parsedBaseTimeMs < nowMs - BASE_TIME_MAX_AGE_MS) {
+    return invalid(c, 'base_time has expired; reload the wallets and try again');
+  }
+  // Normalised so the step-up binds one spelling of the time.
+  const baseTimeMs = parsedBaseTimeMs;
+  const baseTime = new Date(baseTimeMs).toISOString();
 
   let adapter: DatabaseAdapter;
   let credentialCount: number;
@@ -97,7 +124,8 @@ export async function adminEndUserRevokeByWalletHandler(c: HandlerContext) {
     credentialCount = await new IssuedCredentialRepository(adapter).countEndUserCredentialsOfWallet(
       tenantId,
       clientId,
-      END_USER_REVIEW_STATUSES
+      END_USER_REVIEW_STATUSES,
+      baseTimeMs
     );
   } catch (error) {
     log.error(
@@ -117,12 +145,11 @@ export async function adminEndUserRevokeByWalletHandler(c: HandlerContext) {
     operation: 'end_user_credentials.revoke_by_wallet',
     targetTenantId: tenantId,
     targetIds: [clientId],
-    params: { client_id: clientId },
+    params: { client_id: clientId, base_time: baseTime },
   });
   if (refused) return refused;
 
   const operationId = crypto.randomUUID();
-  const baseTimeMs = Date.now();
   try {
     await requestWalletRevocation(adapter, {
       tenantId,
@@ -146,7 +173,7 @@ export async function adminEndUserRevokeByWalletHandler(c: HandlerContext) {
     {
       operation_id: operationId,
       client_id: clientId,
-      base_time: new Date(baseTimeMs).toISOString(),
+      base_time: baseTime,
       credential_count: credentialCount,
     },
     202,

@@ -35050,7 +35050,14 @@ paths:
         '429':
           $ref: '#/components/responses/Error'
         '500':
-          $ref: '#/components/responses/Error'
+          description: >-
+            The setting was not saved (server_error), or it was saved but cannot be read back
+            (setting_saved_unreadable; the change is in force, reload before retrying). Sent with
+            Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/Error'
   /api/admin/credential-issuance/end-user/wallets:
@@ -35061,7 +35068,9 @@ paths:
       description: >-
         Requires admin:settings:read. Lists the wallet client ids that hold end-user credentials
         in the active, suspended or pending status, each with the number of such credentials,
-        sorted by client id and capped at 200 entries. Feeds the bulk revoke by wallet picker.
+        sorted by client id and capped at 200 entries. Only credentials created at or before
+        as_of (the server clock at read) are counted; pass as_of back as base_time when revoking.
+        Feeds the bulk revoke by wallet picker.
       security:
         - adminBearer: []
         - adminSessionCookie: []
@@ -35087,14 +35096,16 @@ paths:
         Requires admin:settings:write and an administrator identity. The request is accepted,
         not performed: the audit row and a wallet.revoke event are written atomically and the
         credential revocation worker revokes the credentials that are active, suspended or
-        pending and were created at or before base_time (the server time at acceptance).
+        pending and were created at or before base_time, the as_of the administrator saw in the
+        wallets list. base_time must not be in the future (5 seconds of skew allowed) nor older
+        than 15 minutes; otherwise 400 invalid_request (an expired one says to reload).
         Credentials issued afterwards, other wallets' credentials and other issuance modes are
         never touched. The result does not depend on the end-user issuance setting. The
         end_user_credentials.revoke_by_wallet operation always requires a signed-in human
         administrator and L2 step-up, even if platform-wide enforcement is disabled. Verification
-        is bound to the tenant and client_id (see AdminStepUpRequired). After completing step-up,
+        is bound to the tenant, client_id and base_time (see AdminStepUpRequired). After completing step-up,
         repeat the same request with authrim-step-up-receipt. credential_count is the number of
-        live credentials at acceptance and is informational.
+        live credentials created at or before base_time and is informational.
       security:
         - adminSessionCookie: []
       parameters:
@@ -35109,7 +35120,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [client_id]
+              required: [client_id, base_time]
               additionalProperties: false
               properties:
                 client_id:
@@ -35117,6 +35128,10 @@ paths:
                   minLength: 1
                   maxLength: 256
                   description: The wallet client id, as listed by the wallets endpoint.
+                base_time:
+                  type: string
+                  format: date-time
+                  description: The as_of of the wallets list the administrator saw.
       responses:
         '202':
           description: The revocation was accepted and will be carried out by the worker.
@@ -35227,7 +35242,14 @@ paths:
         '429':
           $ref: '#/components/responses/Error'
         '500':
-          $ref: '#/components/responses/Error'
+          description: >-
+            The setting was not saved (server_error), or it was saved but cannot be read back
+            (setting_saved_unreadable; the change is in force, reload before retrying). Sent with
+            Cache-Control no-store.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/Error'
   /api/admin/me/wallet-credentials/refusals:
@@ -56248,8 +56270,12 @@ components:
       enum: [iso_18045_basic, iso_18045_enhanced-basic, iso_18045_moderate, iso_18045_high]
     EndUserCredentialWalletList:
       type: object
-      required: [wallets]
+      required: [as_of, wallets]
       properties:
+        as_of:
+          type: string
+          format: date-time
+          description: Server clock at read; only credentials created at or before it are counted.
         wallets:
           type: array
           maxItems: 200
@@ -56268,11 +56294,11 @@ components:
         base_time:
           type: string
           format: date-time
-          description: Server time at acceptance; credentials created after it are not revoked.
+          description: The accepted base time; credentials created after it are not revoked.
         credential_count:
           type: integer
           minimum: 0
-          description: Live credentials of the wallet at acceptance (informational).
+          description: Live credentials of the wallet created at or before base_time (informational).
     EndUserCredentialIssuanceView:
       type: object
       required:

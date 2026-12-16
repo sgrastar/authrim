@@ -65,5 +65,16 @@ export const jaCredentialIssuance = {
 	'ci.rv.confirm.button': '{count} 件を失効',
 	'ci.rv.queued':
 		'失効を受け付けました。{count} 件のクレデンシャルは、約5分ごとの処理で順次失効します。',
-	'ci.rv.err.invalid': 'このウォレットは見つかりません。一覧を更新しました。'
+	'ci.rv.err.expired':
+		'確認の有効期限が切れたか、ウォレットが見つかりません。一覧を更新しました。最新の件数を確認して、もう一度実行してください。',
+	'ci.saved.reloaded': '設定を保存しました。最新の設定を読み込み直しました。',
+	'ci.narrow.title': '発行できる対象を絞り込みますか？',
+	'ci.narrow.body':
+		'対象から外れるユーザーが持つエンドユーザー用クレデンシャルは失効します。失効は数分以内に順次行われ、取り消せません。',
+	'ci.narrow.confirm': '絞り込んで保存',
+	'ci.pre.off.title': '事前承認方式を無効にしますか？',
+	'ci.pre.off.body': '無効にすると、この方式で発行中のオファーと、コードの交換は拒否されます。',
+	'ci.pre.off.confirm': '無効にして保存',
+	'ci.eu.roles.needRead':
+		'ロールを選ぶには、ロールの閲覧権限（admin:roles:read）が必要です。選択済みのロールは外せます。'
 } as const;

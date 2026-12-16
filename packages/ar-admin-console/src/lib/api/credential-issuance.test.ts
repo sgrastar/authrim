@@ -6,11 +6,12 @@ vi.mock('@simplewebauthn/browser', () => ({
 	WebAuthnAbortService: { cancelCeremony: vi.fn() }
 }));
 
-import { ConflictError } from './api-error';
+import { ApiError, ConflictError } from './api-error';
 import { fakeCredentialIssuance } from './fake/credential-issuance-fake';
 import {
 	endUserIssuanceFromBody,
 	httpCredentialIssuance,
+	isSavedUnreadable,
 	preAuthorizedFromBody,
 	readFapiEnabled
 } from './credential-issuance';
@@ -113,7 +114,10 @@ describe('the Admin API client', () => {
 			'fetch',
 			vi.fn(async (url: string) =>
 				url.endsWith('/wallets')
-					? ok({ wallets: [{ client_id: 'w1', credential_count: 3 }, { credential_count: 1 }] })
+					? ok({
+							as_of: '2026-12-16T00:00:00.000Z',
+							wallets: [{ client_id: 'w1', credential_count: 3 }, { credential_count: 1 }]
+						})
 					: ok(
 							{
 								operation_id: 'op',
@@ -126,7 +130,11 @@ describe('the Admin API client', () => {
 			)
 		);
 		const client = httpCredentialIssuance('acme');
-		expect(await client.listWallets()).toEqual([{ clientId: 'w1', credentialCount: 3 }]);
+		expect(await client.listWallets()).toEqual({
+			asOf: '2026-12-16T00:00:00.000Z',
+			wallets: [{ clientId: 'w1', credentialCount: 3 }]
+		});
+		await client.revokeByWallet('w1', '2026-12-16T00:00:00.000Z').catch(() => undefined);
 	});
 });
 
@@ -143,6 +151,24 @@ describe('the fake follows the API', () => {
 			status: 400
 		});
 		expect((await fake.putEndUser(0, input)).revision).toBe(1);
+	});
+});
+
+describe('revoking by wallet', () => {
+	it('sends the base time of the listing and refuses an expired one', async () => {
+		const fake = fakeCredentialIssuance();
+		const { asOf } = await fake.listWallets();
+		const old = new Date(Date.now() - 16 * 60_000).toISOString();
+		await expect(fake.revokeByWallet('wallet.example.jp', old)).rejects.toMatchObject({
+			status: 400
+		});
+		const queued = await fake.revokeByWallet('wallet.example.jp', asOf);
+		expect(queued.baseTime).toBe(asOf);
+	});
+
+	it('knows a save that went through but could not be read back', () => {
+		expect(isSavedUnreadable(new ApiError(500, 'setting_saved_unreadable', 'x'))).toBe(true);
+		expect(isSavedUnreadable(new ApiError(500, 'server_error', 'x'))).toBe(false);
 	});
 });
 

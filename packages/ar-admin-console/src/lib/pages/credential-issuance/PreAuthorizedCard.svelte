@@ -1,13 +1,15 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import type { CredentialIssuanceAccess } from '#lib/access/access.js';
-	import type {
-		CredentialIssuanceClient,
-		PreAuthorizedIssuance
+	import {
+		isSavedUnreadable,
+		type CredentialIssuanceClient,
+		type PreAuthorizedIssuance
 	} from '#lib/api/credential-issuance.js';
 	import { t, type MessageKey } from '#lib/i18n/i18n.svelte.js';
 	import Callout from '#lib/ui/patterns/Callout.svelte';
 	import Card from '#lib/ui/patterns/Card.svelte';
+	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
 	import EmptyState from '#lib/ui/patterns/EmptyState.svelte';
 	import LoadingState from '#lib/ui/patterns/LoadingState.svelte';
 	import ToggleRow from '#lib/ui/patterns/ToggleRow.svelte';
@@ -31,6 +33,7 @@
 	let enabled = $state(false);
 	let saving = $state(false);
 	let message = $state<MessageKey | null>(null);
+	let confirmingOff = $state(false);
 
 	async function load() {
 		phase = 'loading';
@@ -49,8 +52,15 @@
 
 	const dirty = $derived(setting !== null && enabled !== setting.enabled);
 
+	function requestSave() {
+		if (!setting || saving || !dirty) return;
+		if (setting.enabled && !enabled) confirmingOff = true;
+		else void save();
+	}
+
 	async function save() {
 		if (!setting || saving || !dirty) return;
+		confirmingOff = false;
 		saving = true;
 		message = null;
 		try {
@@ -58,8 +68,13 @@
 			enabled = setting.enabled;
 			toast.success(t('ci.saved'));
 		} catch (failure) {
-			if (isConflict(failure)) await load();
-			message = failureKey(failure);
+			if (isSavedUnreadable(failure)) {
+				await load();
+				if (phase === 'ready') message = 'ci.saved.reloaded';
+			} else {
+				if (isConflict(failure)) await load();
+				message = failureKey(failure);
+			}
 		} finally {
 			saving = false;
 		}
@@ -84,13 +99,26 @@
 			bind:checked={enabled}
 			disabled={!access.write || saving}
 		/>
-		{#if message}<Callout tone="warning" live>{t(message)}</Callout>{/if}
+		{#if message}<Callout tone={message === 'ci.saved.reloaded' ? 'info' : 'warning'} live
+				>{t(message)}</Callout
+			>{/if}
 	{/if}
 	{#snippet footer()}
 		{#if phase === 'ready' && access.write}
-			<Button variant="primary" loading={saving} disabled={!dirty} onclick={save}>
+			<Button variant="primary" loading={saving} disabled={!dirty} onclick={requestSave}>
 				{t('common.save')}
 			</Button>
 		{/if}
 	{/snippet}
 </Card>
+
+<ConfirmDialog
+	open={confirmingOff}
+	tone="danger"
+	title={t('ci.pre.off.title')}
+	body={t('ci.pre.off.body')}
+	confirmLabel={t('ci.pre.off.confirm')}
+	busy={saving}
+	onconfirm={() => void save()}
+	oncancel={() => (confirmingOff = false)}
+/>

@@ -432,9 +432,15 @@ export interface CredentialIssuanceAccess {
 	read: boolean;
 	/** Save the switches and revoke credentials (`admin:settings:write`, with read). */
 	write: boolean;
+	/** List the tenant's roles for the role picker (`admin:roles:read`). */
+	rolesRead: boolean;
 }
 
 export function credentialIssuanceAccess(access: AdminAccess): CredentialIssuanceAccess {
 	const read = hasPermission(access, 'admin:settings:read');
-	return { read, write: read && hasPermission(access, 'admin:settings:write') };
+	return {
+		read,
+		write: read && hasPermission(access, 'admin:settings:write'),
+		rolesRead: hasPermission(access, 'admin:roles:read')
+	};
 }

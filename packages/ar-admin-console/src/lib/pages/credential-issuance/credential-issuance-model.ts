@@ -50,6 +50,19 @@ export function disablesIssuance(setting: EndUserIssuance, draft: EndUserIssuanc
 	return setting.enabled && !draft.enabled;
 }
 
+/**
+ * Saves that narrow who qualifies while issuance stays on: from no role restriction to a list, or
+ * a role taken off the list. Holders who no longer qualify have their credentials revoked, so the
+ * save is held for a confirmation. Adding roles (or lifting the restriction) needs none.
+ */
+export function narrowsIssuance(setting: EndUserIssuance, draft: EndUserIssuanceInput): boolean {
+	if (!setting.enabled || !draft.enabled) return false;
+	if (setting.allowedRoles.length === 0) return draft.allowedRoleIds.length > 0;
+	if (draft.allowedRoleIds.length === 0) return false;
+	const kept = new Set(draft.allowedRoleIds);
+	return setting.allowedRoles.some((role) => !kept.has(role.id));
+}
+
 /** The level and every stronger one, which is what a wallet's key may be. */
 export function acceptedLevels(minimum: KeyStorageLevel): KeyStorageLevel[] {
 	return KEY_STORAGE_LEVELS.slice(KEY_STORAGE_LEVELS.indexOf(minimum));

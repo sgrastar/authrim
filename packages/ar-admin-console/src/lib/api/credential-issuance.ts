@@ -13,7 +13,7 @@
  */
 import { stepUpHeaders, withStepUp } from './admin-step-up';
 import { adminFetch, API_BASE_URL } from './admin-request';
-import { errorFromResponse } from './api-error';
+import { ApiError, errorFromResponse } from './api-error';
 import type { SettingsClient } from './settings';
 
 /** Weakest first, as the API lists them. */
@@ -66,6 +66,22 @@ export interface IssuedWallet {
 	credentialCount: number;
 }
 
+/** The wallets as listed at `asOf`: a revocation is confirmed against, and bound to, that time. */
+export interface WalletListing {
+	/** ISO date-time of the listing. */
+	asOf: string;
+	wallets: IssuedWallet[];
+}
+
+/** The save went through but the setting could not be read back (500 `setting_saved_unreadable`). */
+export function isSavedUnreadable(failure: unknown): boolean {
+	return (
+		failure instanceof ApiError &&
+		failure.status === 500 &&
+		failure.code === 'setting_saved_unreadable'
+	);
+}
+
 export interface WalletRevocation {
 	operationId: string;
 	clientId: string;
@@ -82,9 +98,9 @@ export interface CredentialIssuanceClient {
 	putEndUser(expectedRevision: number, input: EndUserIssuanceInput): Promise<EndUserIssuance>;
 	getPreAuthorized(signal?: AbortSignal): Promise<PreAuthorizedIssuance>;
 	putPreAuthorized(expectedRevision: number, enabled: boolean): Promise<PreAuthorizedIssuance>;
-	listWallets(signal?: AbortSignal): Promise<IssuedWallet[]>;
+	listWallets(signal?: AbortSignal): Promise<WalletListing>;
 	/** Queued: a worker revokes within minutes. It cannot be undone. */
-	revokeByWallet(clientId: string): Promise<WalletRevocation>;
+	revokeByWallet(clientId: string, baseTime: string): Promise<WalletRevocation>;
 }
 
 type Row = Record<string, unknown>;
@@ -193,20 +209,23 @@ export function httpCredentialIssuance(tenantId: string): CredentialIssuanceClie
 			const body = record(
 				await readJson(await adminFetch(`${base}/end-user/wallets`, { signal, tenantId }))
 			);
-			return (Array.isArray(body.wallets) ? body.wallets : [])
-				.map(record)
-				.filter((wallet) => text(wallet.client_id))
-				.map((wallet) => ({
-					clientId: text(wallet.client_id),
-					credentialCount: count(wallet.credential_count)
-				}));
+			return {
+				asOf: text(body.as_of),
+				wallets: (Array.isArray(body.wallets) ? body.wallets : [])
+					.map(record)
+					.filter((wallet) => text(wallet.client_id))
+					.map((wallet) => ({
+						clientId: text(wallet.client_id),
+						credentialCount: count(wallet.credential_count)
+					}))
+			};
 		},
-		async revokeByWallet(clientId) {
+		async revokeByWallet(clientId, baseTime) {
 			const body = record(
 				await write(
 					`${base}/end-user/revoke-by-wallet`,
 					'POST',
-					{ client_id: clientId },
+					{ client_id: clientId, base_time: baseTime },
 					'end_user_credentials.revoke_by_wallet'
 				)
 			);

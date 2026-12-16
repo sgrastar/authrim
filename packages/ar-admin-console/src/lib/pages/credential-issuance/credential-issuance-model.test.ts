@@ -9,6 +9,7 @@ import {
 	failureKey,
 	isConflict,
 	isDirty,
+	narrowsIssuance,
 	KEY_STORAGE_LABEL
 } from './credential-issuance-model';
 import { KEY_STORAGE_LEVELS } from '#lib/api/credential-issuance.js';
@@ -44,6 +45,23 @@ describe('credential issuance form', () => {
 		expect(disablesIssuance(setting, { ...draft, enabled: false })).toBe(true);
 		expect(disablesIssuance(setting, draft)).toBe(false);
 		expect(disablesIssuance({ ...setting, enabled: false }, { ...draft, enabled: false })).toBe(
+			false
+		);
+	});
+
+	it('holds a save that narrows who qualifies, not one that widens', () => {
+		const draft = draftOf(setting);
+		// Removing a role while on.
+		expect(narrowsIssuance(setting, { ...draft, allowedRoleIds: ['a'] })).toBe(true);
+		// Adding a role, or lifting the restriction.
+		expect(narrowsIssuance(setting, { ...draft, allowedRoleIds: ['a', 'b', 'c'] })).toBe(false);
+		expect(narrowsIssuance(setting, { ...draft, allowedRoleIds: [] })).toBe(false);
+		// From no restriction to a list.
+		const open = { ...setting, allowedRoles: [] };
+		expect(narrowsIssuance(open, { ...draft, allowedRoleIds: ['a'] })).toBe(true);
+		// Turning it off is the disable confirmation; turning it on narrows nothing.
+		expect(narrowsIssuance(setting, { ...draft, enabled: false, allowedRoleIds: [] })).toBe(false);
+		expect(narrowsIssuance({ ...open, enabled: false }, { ...draft, allowedRoleIds: ['a'] })).toBe(
 			false
 		);
 	});

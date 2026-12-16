@@ -27,12 +27,17 @@
 	const everything = credentialIssuanceAccess({
 		platform: false,
 		roles: [],
+		permissions: ['admin:settings:*', 'admin:roles:read']
+	});
+	const noRolesRead = credentialIssuanceAccess({
+		platform: false,
+		roles: [],
 		permissions: ['admin:settings:*']
 	});
 	const readOnly = credentialIssuanceAccess({
 		platform: false,
 		roles: [],
-		permissions: ['admin:settings:read']
+		permissions: ['admin:settings:read', 'admin:roles:read']
 	});
 
 	const roles = async () => [
@@ -310,6 +315,189 @@
 	{#snippet template()}
 		<CredentialIssuancePage
 			client={fakeCredentialIssuance({ wallets: [] })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Narrowing the roles asks first"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		toast.dismissAll();
+		await canvas.findByRole('switch', { name: t('ci.eu.enable.label') }, { timeout: 5000 });
+		// Remove the only allowed role: the list stays, but widening needs no question, so first
+		// restrict an open setting by adding a role.
+		await userEvent.click(canvas.getByRole('combobox', { name: t('ci.eu.roles.label') }));
+		await userEvent.click(await canvas.findByRole('option', { name: /Verified member/ }));
+		await userEvent.click(canvas.getAllByRole('button', { name: t('common.save') })[0]);
+		await body.findByText(t('ci.narrow.title'));
+		await expect(body.getByText(t('ci.narrow.body'))).toBeVisible();
+		await userEvent.click(body.getByRole('button', { name: t('ci.narrow.confirm') }));
+		await canvas.findByText(t('ci.saved'));
+		await waitForSettledToasts();
+	}}
+>
+	{#snippet template()}
+		<Toaster />
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ endUser: { ...enabledSetting, allowedRoles: [] } })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Adding a role needs no question"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		toast.dismissAll();
+		await canvas.findByRole('switch', { name: t('ci.eu.enable.label') }, { timeout: 5000 });
+		await userEvent.click(canvas.getByRole('combobox', { name: t('ci.eu.roles.label') }));
+		await userEvent.click(await canvas.findByRole('option', { name: /Verified member/ }));
+		await userEvent.click(canvas.getAllByRole('button', { name: t('common.save') })[0]);
+		await canvas.findByText(t('ci.saved'));
+		await expect(body.queryByText(t('ci.narrow.title'))).toBeNull();
+		await waitForSettledToasts();
+	}}
+>
+	{#snippet template()}
+		<Toaster />
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ endUser: enabledSetting })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Saved but not read back, reload works"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('ci.unset'));
+		await userEvent.click(canvas.getByRole('switch', { name: t('ci.eu.enable.label') }));
+		await userEvent.click(canvas.getAllByRole('button', { name: t('common.save') })[0]);
+		await canvas.findByText(t('ci.saved.reloaded'));
+		await expect(canvas.getByRole('switch', { name: t('ci.eu.enable.label') })).toBeChecked();
+	}}
+>
+	{#snippet template()}
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ savedUnreadable: true, readableAgain: true })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Saved but not read back, reload fails"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('ci.unset'));
+		await userEvent.click(canvas.getByRole('switch', { name: t('ci.eu.enable.label') }));
+		await userEvent.click(canvas.getAllByRole('button', { name: t('common.save') })[0]);
+		// No stale form, nothing to save again.
+		await canvas.findByText(t('ci.unreadable.title'));
+		await expect(canvas.queryByRole('switch', { name: t('ci.eu.enable.label') })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ savedUnreadable: true })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Turning off pre-authorized asks first"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		toast.dismissAll();
+		const toggle = await canvas.findByRole(
+			'switch',
+			{ name: t('ci.pre.enable.label') },
+			{ timeout: 5000 }
+		);
+		await waitFor(() => expect(toggle).toBeChecked());
+		await userEvent.click(toggle);
+		const saves = canvas.getAllByRole('button', { name: t('common.save') });
+		await userEvent.click(saves[saves.length - 1]);
+		await body.findByText(t('ci.pre.off.title'));
+		await expect(body.getByText(t('ci.pre.off.body'))).toBeVisible();
+		await userEvent.click(body.getByRole('button', { name: t('ci.pre.off.confirm') }));
+		await canvas.findByText(t('ci.saved'));
+		await waitForSettledToasts();
+	}}
+>
+	{#snippet template()}
+		<Toaster />
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ preAuthorized: { revision: 1, enabled: true } })}
+			access={everything}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Cannot list roles"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		await canvas.findByText(t('ci.eu.roles.needRead'));
+		// The rest of the form stays usable.
+		await expect(canvas.getByRole('switch', { name: t('ci.eu.enable.label') })).toBeEnabled();
+		// Existing chips can still be removed.
+		await userEvent.click(canvas.getByRole('button', { name: /Staff/ }));
+		await expect(canvas.queryByRole('button', { name: /Staff/ })).toBeNull();
+	}}
+>
+	{#snippet template()}
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ endUser: enabledSetting })}
+			access={noRolesRead}
+			listRoles={roles}
+			readFapi={fapiOff}
+		/>
+	{/snippet}
+</Story>
+
+<Story
+	name="Revocation confirmation expired"
+	play={async ({ canvasElement }) => {
+		const canvas = within(canvasElement);
+		const body = within(canvasElement.ownerDocument.body);
+		const select = await canvas.findByRole('combobox', { name: t('ci.rv.wallet.label') });
+		await userEvent.selectOptions(select, 'wallet.example.jp');
+		await userEvent.click(canvas.getByRole('button', { name: t('ci.rv.button') }));
+		await body.findByText(t('ci.rv.confirm.title', { clientId: 'wallet.example.jp' }));
+		await userEvent.click(
+			body.getByRole('button', { name: t('ci.rv.confirm.button', { count: '128' }) })
+		);
+		// Refused as expired: the list is read again and the admin confirms again.
+		await canvas.findByText(t('ci.rv.err.expired'));
+		await expect(canvas.getByRole('combobox', { name: t('ci.rv.wallet.label') })).toHaveValue(
+			'wallet.example.jp'
+		);
+	}}
+>
+	{#snippet template()}
+		<CredentialIssuancePage
+			client={fakeCredentialIssuance({ expireBaseTime: true })}
 			access={everything}
 			listRoles={roles}
 			readFapi={fapiOff}

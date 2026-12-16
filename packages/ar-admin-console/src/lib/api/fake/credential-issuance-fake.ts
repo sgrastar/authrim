@@ -27,6 +27,16 @@ export interface FakeCredentialIssuanceOptions {
 	/** Roles of the tenant (the API refuses ids that are not among them). */
 	roles?: FakeRole[];
 	delay?: number;
+	/** The wallet listing is stamped with this time (epoch ms; default now). */
+	listedAt?: number;
+	/** The next revocation is refused as expired (400), once. */
+	expireBaseTime?: boolean;
+	/** The next save of either setting is stored, but answers 500 `setting_saved_unreadable`. */
+	savedUnreadable?: boolean;
+	/** After such a save, reading fails (503) until the next read succeeds when `readableAgain`. */
+	unreadableAfterSave?: boolean;
+	/** The reload after an unreadable save works (default: it fails). */
+	readableAgain?: boolean;
 	/** The end-user setting cannot be read (503). */
 	unreadable?: boolean;
 	/** Just before the next save of either setting, someone else saves. */
@@ -100,7 +110,7 @@ export function fakeCredentialIssuance(
 		revocations: () => [...revocations],
 		async getEndUser() {
 			await enter('getEndUser');
-			if (options.unreadable) {
+			if (options.unreadable || (options.unreadableAfterSave && !options.readableAgain)) {
 				throw new ApiError(503, 'service_unavailable', 'The setting is unreadable');
 			}
 			return viewEndUser();
@@ -127,10 +137,18 @@ export function fakeCredentialIssuance(
 				updatedAt: now(),
 				updatedBy: 'admin-1'
 			};
+			if (options.savedUnreadable) {
+				options.savedUnreadable = false;
+				options.unreadableAfterSave = true;
+				throw new ApiError(500, 'setting_saved_unreadable', 'Saved; the setting is unreadable');
+			}
 			return viewEndUser();
 		},
 		async getPreAuthorized() {
 			await enter('getPreAuthorized');
+			if (options.unreadableAfterSave && !options.readableAgain) {
+				throw new ApiError(503, 'service_unavailable', 'The setting is unreadable');
+			}
 			return { ...preAuthorized };
 		},
 		async putPreAuthorized(expectedRevision, enabled) {
@@ -145,20 +163,34 @@ export function fakeCredentialIssuance(
 				updatedAt: now(),
 				updatedBy: 'admin-1'
 			};
+			if (options.savedUnreadable) {
+				options.savedUnreadable = false;
+				options.unreadableAfterSave = true;
+				throw new ApiError(500, 'setting_saved_unreadable', 'Saved; the setting is unreadable');
+			}
 			return { ...preAuthorized };
 		},
 		async listWallets() {
 			await enter('listWallets');
-			return wallets.map((wallet) => ({ ...wallet }));
+			return {
+				asOf: new Date(options.listedAt ?? Date.now()).toISOString(),
+				wallets: wallets.map((wallet) => ({ ...wallet }))
+			};
 		},
-		async revokeByWallet(clientId) {
+		async revokeByWallet(clientId, baseTime) {
 			await enter('revokeByWallet');
+			// The API refuses a base time older than 15 minutes (400, the message says it expired).
+			const base = Date.parse(baseTime);
+			if (!Number.isFinite(base) || Date.now() - base > 15 * 60_000 || options.expireBaseTime) {
+				options.expireBaseTime = false;
+				throw new ApiError(400, 'invalid_request', 'The base time has expired');
+			}
 			const wallet = wallets.find((candidate) => candidate.clientId === clientId);
 			if (!wallet) throw new ApiError(400, 'invalid_request', 'Unknown wallet');
 			const revocation: WalletRevocation = {
 				operationId: `op-${revocations.length + 1}`,
 				clientId,
-				baseTime: new Date().toISOString(),
+				baseTime,
 				credentialCount: wallet.credentialCount
 			};
 			revocations.push(revocation);

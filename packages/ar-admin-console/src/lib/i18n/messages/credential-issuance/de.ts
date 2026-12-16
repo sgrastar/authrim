@@ -69,5 +69,18 @@ export const deCredentialIssuance: Record<keyof typeof jaCredentialIssuance, str
 	'ci.rv.confirm.button': '{count} Nachweise widerrufen',
 	'ci.rv.queued':
 		'Der Widerruf ist vorgemerkt. Die {count} Nachweise werden von einem Job widerrufen, der etwa alle 5 Minuten läuft.',
-	'ci.rv.err.invalid': 'Dieses Wallet wurde nicht gefunden. Die Liste wurde aktualisiert.'
+	'ci.rv.err.expired':
+		'Die Bestätigung ist abgelaufen oder das Wallet wurde nicht gefunden. Die Liste wurde aktualisiert. Prüfen Sie die aktuelle Anzahl und versuchen Sie es erneut.',
+	'ci.saved.reloaded':
+		'Die Einstellungen wurden gespeichert. Die aktuellen Einstellungen wurden neu geladen.',
+	'ci.narrow.title': 'Berechtigten Kreis einschränken?',
+	'ci.narrow.body':
+		'Bei Nutzern, die nicht mehr berechtigt sind, werden die Endnutzer-Nachweise widerrufen. Der Widerruf läuft innerhalb weniger Minuten und kann nicht rückgängig gemacht werden.',
+	'ci.narrow.confirm': 'Einschränken und speichern',
+	'ci.pre.off.title': 'Vorab autorisierte Ausstellung ausschalten?',
+	'ci.pre.off.body':
+		'Nach dem Ausschalten werden bereits auf diese Weise ausgestellte Angebote und laufende Code-Einlösungen abgelehnt.',
+	'ci.pre.off.confirm': 'Ausschalten und speichern',
+	'ci.eu.roles.needRead':
+		'Zum Auswählen von Rollen ist die Berechtigung zum Lesen von Rollen nötig (admin:roles:read). Bereits gewählte Rollen können weiterhin entfernt werden.'
 };

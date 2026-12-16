@@ -45,6 +45,7 @@ function app() {
   hono.post('/r', adminEndUserRevokeByWalletHandler);
   return hono;
 }
+const baseTime = (offsetMs = -1000) => new Date(Date.now() + offsetMs).toISOString();
 const post = (body: unknown) =>
   app().request('/r', {
     method: 'POST',
@@ -77,13 +78,22 @@ describe('end-user wallet revocation admin API', () => {
     await store.seedCredential({ index: 3, id: 'c3', wallet: 'w-a', status: 'pending' });
     await store.seedCredential({ index: 4, id: 'c4', wallet: 'w-a', status: 'revoked' });
     await store.seedCredential({ index: 5, id: 'a1', mode: 'admin_haip' });
+    // Created after any base time the tests use: neither listed nor counted nor revoked.
+    await store.seedCredential({
+      index: 6,
+      id: 'late',
+      wallet: 'w-a',
+      createdAt: Date.now() + 60_000,
+    });
   });
 
   it('lists wallets with live credential counts, sorted', async () => {
     const response = await app().request('/w');
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('no-store');
-    expect(await response.json()).toEqual({
+    const listed = await response.json<{ as_of: string; wallets: unknown[] }>();
+    expect(Number.isNaN(Date.parse(listed.as_of))).toBe(false);
+    expect({ wallets: listed.wallets }).toEqual({
       wallets: [
         { client_id: 'w-a', credential_count: 2 },
         { client_id: 'w-b', credential_count: 1 },
@@ -97,19 +107,17 @@ describe('end-user wallet revocation admin API', () => {
   });
 
   it('accepts a revoke with 202, bound to the tenant and the client id, writing audit and event', async () => {
-    const before = Date.now();
-    const response = await post({ client_id: 'w-a' });
+    const base = baseTime();
+    const response = await post({ client_id: 'w-a', base_time: base });
     expect(response.status).toBe(202);
     const body = await response.json<Record<string, unknown>>();
-    expect(body).toMatchObject({ client_id: 'w-a', credential_count: 2 });
-    const baseMs = Date.parse(body.base_time as string);
-    expect(baseMs).toBeGreaterThanOrEqual(before);
-    expect(baseMs).toBeLessThanOrEqual(Date.now());
+    expect(body).toMatchObject({ client_id: 'w-a', credential_count: 2, base_time: base });
+    const baseMs = Date.parse(base);
     expect(mocks.stepUp.mock.calls[0][1]).toMatchObject({
       operation: 'end_user_credentials.revoke_by_wallet',
       targetTenantId: 'tenant-a',
       targetIds: ['w-a'],
-      params: { client_id: 'w-a' },
+      params: { client_id: 'w-a', base_time: base },
     });
     const audit = store.db
       .prepare('SELECT * FROM core_audit_events WHERE id = ?')
@@ -138,9 +146,38 @@ describe('end-user wallet revocation admin API', () => {
     expect(store.credential('c2').status).toBe('suspended');
   });
 
+  it('binds a different base time to a different step-up operation', async () => {
+    await post({ client_id: 'w-a', base_time: baseTime(-2000) });
+    await post({ client_id: 'w-a', base_time: baseTime(-3000) });
+    const times = mocks.stepUp.mock.calls.map(
+      (call) => (call[1] as { params: { base_time: string } }).params.base_time
+    );
+    expect(times[0]).not.toBe(times[1]);
+  });
+
+  it('refuses a missing, malformed, future or expired base_time before the step-up', async () => {
+    const cases: [unknown, RegExp][] = [
+      [undefined, /base_time/u],
+      ['yesterday', /base_time/u],
+      [12345, /base_time/u],
+      [baseTime(60_000), /future/u],
+      [baseTime(-16 * 60 * 1000), /expired/u],
+    ];
+    for (const [value, message] of cases) {
+      const response = await post({ client_id: 'w-a', base_time: value });
+      expect(response.status).toBe(400);
+      const body = await response.json<{ error: string; error_description: string }>();
+      expect(body.error).toBe('invalid_request');
+      expect(body.error_description).toMatch(message);
+    }
+    // A little ahead of the clock is skew, not a refusal.
+    expect((await post({ client_id: 'w-a', base_time: baseTime(2000) })).status).toBe(202);
+    expect(mocks.stepUp).toHaveBeenCalledTimes(1);
+  });
+
   it('writes nothing when the step-up refuses', async () => {
     mocks.stepUp.mockResolvedValue(new Response('{"error":"step_up_required"}', { status: 403 }));
-    expect((await post({ client_id: 'w-a' })).status).toBe(403);
+    expect((await post({ client_id: 'w-a', base_time: baseTime() })).status).toBe(403);
     expect(written()).toEqual({ audit: 0, outbox: 0 });
   });
 
@@ -158,13 +195,13 @@ describe('end-user wallet revocation admin API', () => {
     expect((await post({ client_id: 'x'.repeat(257) })).status).toBe(400);
     expect(mocks.stepUp).not.toHaveBeenCalled();
     mocks.auth.mockReturnValue(undefined);
-    expect((await post({ client_id: 'w-a' })).status).toBe(401);
+    expect((await post({ client_id: 'w-a', base_time: baseTime() })).status).toBe(401);
     expect(written()).toEqual({ audit: 0, outbox: 0 });
   });
 
   it('answers 503 without spending the step-up when the credentials are unreadable', async () => {
     mocks.adapter = null;
-    expect((await post({ client_id: 'w-a' })).status).toBe(503);
+    expect((await post({ client_id: 'w-a', base_time: baseTime() })).status).toBe(503);
     expect(mocks.stepUp).not.toHaveBeenCalled();
   });
 
@@ -175,7 +212,7 @@ describe('end-user wallet revocation admin API', () => {
         throw new Error('boom');
       },
     };
-    expect((await post({ client_id: 'w-a' })).status).toBe(500);
+    expect((await post({ client_id: 'w-a', base_time: baseTime() })).status).toBe(500);
     expect(written()).toEqual({ audit: 0, outbox: 0 });
     expect(TENANT).toBe('tenant-a');
   });

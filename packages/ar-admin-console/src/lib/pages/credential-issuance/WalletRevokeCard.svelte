@@ -32,6 +32,8 @@
 
 	let phase = $state<'loading' | 'ready' | 'forbidden' | 'failed'>('loading');
 	let wallets = $state<IssuedWallet[]>([]);
+	/** When the list was made: the revocation is confirmed against it and bound to that time. */
+	let asOf = $state('');
 	let clientId = $state('');
 	let confirming = $state(false);
 	let revoking = $state(false);
@@ -40,7 +42,9 @@
 
 	async function load() {
 		try {
-			wallets = await client.listWallets();
+			const listing = await client.listWallets();
+			wallets = listing.wallets;
+			asOf = listing.asOf;
 			if (!wallets.some((wallet) => wallet.clientId === clientId)) clientId = '';
 			phase = 'ready';
 		} catch (error) {
@@ -61,12 +65,13 @@
 		failure = null;
 		queued = null;
 		try {
-			queued = await client.revokeByWallet(selected.clientId);
+			queued = await client.revokeByWallet(selected.clientId, asOf);
 			clientId = '';
 		} catch (error) {
+			// A base time that expired (or a wallet that is gone): read the list again, and the admin
+			// confirms again against the fresh count.
 			failure =
-				error instanceof ApiError && error.status === 400 ? 'ci.rv.err.invalid' : failureKey(error);
-			// The list may be out of date (the wallet has no credentials left, say).
+				error instanceof ApiError && error.status === 400 ? 'ci.rv.err.expired' : failureKey(error);
 			await load();
 		} finally {
 			revoking = false;

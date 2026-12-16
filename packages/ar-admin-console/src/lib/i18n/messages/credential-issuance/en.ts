@@ -65,5 +65,17 @@ export const enCredentialIssuance: Record<keyof typeof jaCredentialIssuance, str
 	'ci.rv.confirm.button': 'Revoke {count} credentials',
 	'ci.rv.queued':
 		'Revocation is queued. The {count} credentials are revoked by a job that runs about every 5 minutes.',
-	'ci.rv.err.invalid': 'That wallet was not found. The list was refreshed.'
+	'ci.rv.err.expired':
+		'The confirmation expired, or the wallet was not found. The list was refreshed. Check the current count and try again.',
+	'ci.saved.reloaded': 'The settings were saved. The latest settings were loaded again.',
+	'ci.narrow.title': 'Narrow who can be issued?',
+	'ci.narrow.body':
+		'Users who no longer qualify will have their end-user credentials revoked. Revocation runs within a few minutes and cannot be undone.',
+	'ci.narrow.confirm': 'Narrow and save',
+	'ci.pre.off.title': 'Turn off pre-authorized issuance?',
+	'ci.pre.off.body':
+		'Once off, offers already issued this way and code exchanges in progress will be refused.',
+	'ci.pre.off.confirm': 'Turn off and save',
+	'ci.eu.roles.needRead':
+		'Choosing roles needs permission to read roles (admin:roles:read). Roles already chosen can still be removed.'
 };

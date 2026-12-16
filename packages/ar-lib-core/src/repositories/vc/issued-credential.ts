@@ -354,7 +354,8 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
   async countEndUserCredentialsByWallet(
     tenantId: string,
     statuses: readonly CredentialStatus[],
-    limit = 200
+    limit = 200,
+    createdAtOrBefore?: number
   ): Promise<{ clientId: string; credentialCount: number }[]> {
     if (statuses.length === 0) return [];
     const capped = Math.min(Math.max(Math.trunc(limit) || 1, 1), MAX_REVIEW_PAGE);
@@ -362,8 +363,14 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
       `SELECT wallet_client_id AS client_id, COUNT(*) AS credential_count FROM issued_credentials
         WHERE tenant_id = ? AND issuance_mode = 'end_user_haip' AND wallet_client_id IS NOT NULL
           AND status IN (${statuses.map(() => '?').join(', ')})
+          ${createdAtOrBefore === undefined ? '' : 'AND created_at <= ?'}
         GROUP BY wallet_client_id ORDER BY wallet_client_id ASC LIMIT ?`,
-      [tenantId, ...statuses, capped]
+      [
+        tenantId,
+        ...statuses,
+        ...(createdAtOrBefore === undefined ? [] : [createdAtOrBefore]),
+        capped,
+      ]
     );
     return rows.map((row) => ({
       clientId: row.client_id,
@@ -375,14 +382,21 @@ export class IssuedCredentialRepository extends BaseRepository<IssuedCredential>
   async countEndUserCredentialsOfWallet(
     tenantId: string,
     walletClientId: string,
-    statuses: readonly CredentialStatus[]
+    statuses: readonly CredentialStatus[],
+    createdAtOrBefore?: number
   ): Promise<number> {
     if (statuses.length === 0) return 0;
     const row = await this.adapter.queryOne<{ n: number | string }>(
       `SELECT COUNT(*) AS n FROM issued_credentials
         WHERE tenant_id = ? AND issuance_mode = 'end_user_haip' AND wallet_client_id = ?
-          AND status IN (${statuses.map(() => '?').join(', ')})`,
-      [tenantId, walletClientId, ...statuses]
+          AND status IN (${statuses.map(() => '?').join(', ')})
+          ${createdAtOrBefore === undefined ? '' : 'AND created_at <= ?'}`,
+      [
+        tenantId,
+        walletClientId,
+        ...statuses,
+        ...(createdAtOrBefore === undefined ? [] : [createdAtOrBefore]),
+      ]
     );
     return Number(row?.n ?? 0);
   }

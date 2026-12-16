@@ -207,8 +207,9 @@ async function saveAndRespond(
   } catch {
     // Saved, but the view cannot be read back: say so rather than answer as if it failed.
     return c.json(
-      { error: 'server_error', error_description: 'Saved; the setting is unreadable' },
-      500
+      { error: 'setting_saved_unreadable', error_description: 'Saved; the setting is unreadable' },
+      500,
+      NO_STORE
     );
   }
 }
