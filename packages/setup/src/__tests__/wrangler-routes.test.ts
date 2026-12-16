@@ -504,6 +504,12 @@ describe('generateRoutes', () => {
           class_name: 'CredentialOfferStoreV2',
         }),
         expect.objectContaining({ name: 'VP_REQUEST_STORE', class_name: 'VPRequestStoreV2' }),
+        // The end-user credential's eligibility reads the account's authentication state.
+        expect.objectContaining({
+          name: 'SESSION_REVOCATION_STORE',
+          class_name: 'SessionRevocationStore',
+          script_name: 'emailtest-ar-lib-core',
+        }),
       ])
     );
     expect(vcConfig.migrations?.[0]?.new_sqlite_classes).toEqual([

@@ -554,7 +554,15 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'LITE_TXN_STORE',
   ],
   // DPOP_JTI_STORE: the HAIP credential endpoint records DPoP proofs and OP access token ids once.
-  'ar-vc': ['KEY_MANAGER', 'RATE_LIMITER', 'TOKEN_REVOCATION_STORE', 'DPOP_JTI_STORE'],
+  // SESSION_REVOCATION_STORE: the end-user credential's eligibility reads the account's
+  // authentication state (lifecycle version and sign-in methods) there.
+  'ar-vc': [
+    'KEY_MANAGER',
+    'RATE_LIMITER',
+    'TOKEN_REVOCATION_STORE',
+    'DPOP_JTI_STORE',
+    'SESSION_REVOCATION_STORE',
+  ],
 };
 
 const COMPONENT_LOCAL_DO_BINDINGS: Partial<

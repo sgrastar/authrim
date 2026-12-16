@@ -191,7 +191,11 @@ export function isReservedCredentialConfiguration(id: string): boolean {
 /** The `credential_configurations_supported` entry for issuer metadata (Final, Appendix A.3). */
 export function toCredentialConfigurationMetadata(
   configuration: CredentialConfigurationDefinition,
-  options: { haip?: boolean } = {}
+  options: {
+    haip?: boolean;
+    /** The tenant's required level when it differs from the configuration's default. */
+    requiredKeyStorage?: KeyStorageLevel;
+  } = {}
 ): Record<string, unknown> {
   return {
     format: 'dc+sd-jwt',
@@ -210,7 +214,7 @@ export function toCredentialConfigurationMetadata(
                 // Every accepted level, strongest first: a wallet whose key is stronger than the
                 // minimum must not read its level as refused.
                 key_storage: acceptedKeyStorageLevels(
-                  configuration.haipKeyAttestation.requiredKeyStorage
+                  options.requiredKeyStorage ?? configuration.haipKeyAttestation.requiredKeyStorage
                 ),
               },
             }

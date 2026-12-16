@@ -19,8 +19,11 @@ import {
   isAccessTokenConsentWithdrawn,
   isWalletGrantPurpose,
   isWalletGrantSubjectType,
+  WALLET_GRANT_END_USER_CLAIM,
   WALLET_GRANT_PURPOSE_CLAIM,
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
+  parseEndUserGrantClaim,
+  type EndUserGrantClaim,
   type WalletGrantPurpose,
   type WalletGrantSubjectType,
   resolveIssuedTokenAccount,
@@ -65,6 +68,12 @@ export type OpTokenResult =
        */
       purpose?: WalletGrantPurpose;
       subjectType?: WalletGrantSubjectType;
+      /**
+       * What the end user consented to (consent id, claims digest, key generation, policy
+       * revision, wallet instance key). Present exactly when the purpose is the end-user identity
+       * credential.
+       */
+      endUserGrant?: EndUserGrantClaim;
     }
   | { valid: false; error: string };
 
@@ -173,6 +182,15 @@ export async function validateOpAccessToken(
       }
       grant = { purpose: purposeClaim, subjectType: subjectTypeClaim };
     }
+    // The consent details travel with the identity purpose and with nothing else: present and
+    // well formed exactly when the purpose is the identity credential's.
+    const endUserGrantClaim = payload[WALLET_GRANT_END_USER_CLAIM];
+    const identityPurpose = grant?.purpose === 'end_user_identity_credential';
+    let endUserGrant: EndUserGrantClaim | undefined;
+    if (identityPurpose || endUserGrantClaim !== undefined) {
+      endUserGrant = parseEndUserGrantClaim(endUserGrantClaim);
+      if (!identityPurpose || !endUserGrant) return fail('Invalid grant purpose');
+    }
     return {
       valid: true,
       userId: account.userId,
@@ -183,6 +201,7 @@ export async function validateOpAccessToken(
       jkt: cnf.jkt,
       expiresAt: payload.exp,
       ...(grant ?? {}),
+      ...(endUserGrant ? { endUserGrant } : {}),
     };
   } catch (error) {
     log.warn('OP access token validation failed', { reason: (error as Error).name });

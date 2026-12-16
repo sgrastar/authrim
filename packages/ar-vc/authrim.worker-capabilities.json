@@ -59,6 +59,11 @@
       "required": true
     },
     {
+      "name": "SESSION_REVOCATION_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
       "name": "VP_REQUEST_STORE",
       "kind": "durable_object_namespace",
       "required": true

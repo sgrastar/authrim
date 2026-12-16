@@ -33,6 +33,11 @@ const core = vi.hoisted(() => ({
   getRevocationStoreByJti: vi.fn(),
   findOAuthClientConsentRevocation: vi.fn(),
   recordReplayJti: vi.fn(),
+  // Phase 1C: the identity path. Availability is a switch of this file; the constant stays false.
+  identityAvailable: { value: false },
+  checkGrant: vi.fn(),
+  activate: vi.fn(),
+  loadSetting: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -41,6 +46,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     recordReplayJti: core.recordReplayJti,
+    haipIssuanceAvailable: (id: string) =>
+      id !== 'AuthrimIdentityCredential' || core.identityAvailable.value,
+    checkEndUserCredentialGrant: core.checkGrant,
+    activateEndUserCredentialReplacing: core.activate,
+    loadEndUserIssuanceSetting: core.loadSetting,
     createSDJWTVCWithSigner: vi.fn(
       async (
         _claims: Record<string, unknown>,
@@ -438,6 +448,10 @@ beforeEach(() => {
     index: 7,
   });
   core.updateStatusIfCurrent.mockResolvedValue(true);
+  core.identityAvailable.value = false;
+  core.checkGrant.mockRejectedValue(new Error('unexpected_grant_check'));
+  core.activate.mockResolvedValue({ outcome: 'activated' });
+  core.loadSetting.mockRejectedValue(new Error('unexpected_setting_read'));
   core.findOAuthClientConsentRevocation.mockResolvedValue({ generation: 0, revokedAt: null });
   core.transitionCredentialStatus.mockResolvedValue({ outcome: 'changed', previous: 'pending' });
   revocation.revoked = false;
@@ -1149,6 +1163,14 @@ describe('HAIP credential issuance: when a token is used up (characterization, A
   });
 });
 
+const END_USER_GRANT_CLAIM = {
+  consent_id: 'consent-1',
+  claims_digest: 'a'.repeat(64),
+  claims_digest_key_generation: 2,
+  policy_revision: 4,
+  wallet_instance_key_thumbprint: 'B'.repeat(43),
+};
+
 describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)', () => {
   const ADMIN_GRANT = {
     authrim_grant_purpose: 'admin_credential',
@@ -1169,9 +1191,14 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
 
   it('refuses a purpose and subject type that do not belong to the configuration', async () => {
     for (const claims of [
-      IDENTITY_GRANT,
+      // The identity grant is valid, but the administrator configuration is asked for.
+      { ...IDENTITY_GRANT, authrim_end_user_grant: END_USER_GRANT_CLAIM },
       { ...ADMIN_GRANT, authrim_grant_subject_type: 'end_user' },
-      { ...ADMIN_GRANT, authrim_grant_purpose: 'end_user_identity_credential' },
+      {
+        ...ADMIN_GRANT,
+        authrim_grant_purpose: 'end_user_identity_credential',
+        authrim_end_user_grant: END_USER_GRANT_CLAIM,
+      },
     ]) {
       const { env, harness } = setup();
       const response = await call(env, { token: await opToken(claims) });
@@ -1200,7 +1227,11 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
   it('refuses an identity token with the right purpose before any nonce, slot or signature (switch off)', async () => {
     const { env, harness } = setup();
     const response = await call(env, {
-      token: await opToken({ scope: 'authrim_identity_credential', ...IDENTITY_GRANT }),
+      token: await opToken({
+        scope: 'authrim_identity_credential',
+        ...IDENTITY_GRANT,
+        authrim_end_user_grant: END_USER_GRANT_CLAIM,
+      }),
       configuration: 'AuthrimIdentityCredential',
     });
     expect(response.status).toBe(400);
@@ -1282,5 +1313,501 @@ describe('administrator HAIP issuance: records and metadata (1C C0 goldens)', ()
       ageVerification: metadata.credential_configurations_supported['AuthrimAgeVerification'],
     };
     expect(view).toEqual(golden('issuer-metadata-haip.json'));
+  });
+});
+
+// Phase 1C, C6: the identity path of the credential endpoint. The shared evaluation
+// (`checkEndUserCredentialGrant`) and the replacement transaction (`activateEndUserCredentialReplacing`)
+// have their own tests against real databases in ar-lib-core; here they are replaced to observe
+// the order of the endpoint's steps and what each refusal leaves behind. Availability is a switch
+// of this file: the constant itself stays false.
+describe('end-user identity credential issuance (1C C6)', () => {
+  const IDENTITY = 'AuthrimIdentityCredential';
+  const IDENTITY_TOKEN_CLAIMS = {
+    sub: 'user-1',
+    scope: 'authrim_identity_credential',
+    authrim_grant_purpose: 'end_user_identity_credential',
+    authrim_grant_subject_type: 'end_user',
+    authrim_end_user_grant: END_USER_GRANT_CLAIM,
+  };
+  const CLAIMS = { given_name: 'Taro', family_name: 'Yamada', email: 'taro@example.com' };
+  const preparation = (overrides: Record<string, unknown> = {}) => ({
+    eligible: true,
+    reason: 'eligible',
+    retryable: false,
+    claims: CLAIMS,
+    includedClaims: ['email', 'family_name', 'given_name'],
+    claimsDigest: END_USER_GRANT_CLAIM.claims_digest,
+    claimsDigestKeyGeneration: 2,
+    policyRevision: 5,
+    minimumKeyStorage: 'iso_18045_high',
+    accountLifecycleVersion: 1_700_000_000_000,
+    reevaluateAt: 1_700_086_400,
+    ...overrides,
+  });
+  const match = (overrides: Record<string, unknown> = {}) => ({
+    outcome: 'match',
+    preparation: preparation(overrides),
+  });
+  const identityToken = (overrides: Record<string, unknown> = {}) =>
+    opToken({ ...IDENTITY_TOKEN_CLAIMS, ...overrides });
+  const issue = async (
+    env: Env,
+    input: { token?: string; level?: string } = {}
+  ): Promise<Response> =>
+    call(env, {
+      token: input.token ?? (await identityToken()),
+      configuration: IDENTITY,
+      ...(input.level
+        ? {
+            proof: await proofJwt(await keyAttestation({ claims: { key_storage: [input.level] } })),
+          }
+        : {}),
+    });
+
+  beforeEach(() => {
+    core.identityAvailable.value = true;
+    core.checkGrant.mockResolvedValue(match());
+  });
+
+  const lastClaims = async () => {
+    const { createSDJWTVCWithSigner: create } = await import('@authrim/ar-lib-core');
+    const calls = (create as unknown as ReturnType<typeof vi.fn>).mock.calls;
+    return calls[calls.length - 1] as [
+      Record<string, unknown>,
+      string,
+      unknown,
+      { selectiveDisclosureClaims: string[] },
+    ];
+  };
+  const releasedNonce = (harness: Harness) => harness.offerCalls.includes('/nonce/release');
+  const compensated = () =>
+    expect(core.transitionCredentialStatus).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ credentialId: 'credential-1', to: 'revoked' })
+    );
+
+  it('issues exactly the consented claims: no sub, no tenant id, no custom claims, one disclosure each', async () => {
+    const { env, harness } = setup();
+    const response = await issue(env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      credentials: [{ credential: 'issuer.jwt.signature~d1~' }],
+    });
+    const [claims, , , options] = await lastClaims();
+    expect(claims).toEqual(CLAIMS);
+    expect(options.selectiveDisclosureClaims).toEqual([
+      'given_name',
+      'family_name',
+      'email',
+      'birthdate',
+    ]);
+    const { loadFeatureConfig } = await import('@authrim/ar-lib-core');
+    expect(vi.mocked(loadFeatureConfig)).not.toHaveBeenCalled();
+    // Signed with an x5c chain required, like every credential of the OP flow.
+    expect(harness.signSDJWTIssuerRpc).toHaveBeenCalledWith(expect.anything(), {
+      requireX5c: true,
+    });
+  });
+
+  it('reserves the slot with the full issuance record, then activates with replacement', async () => {
+    const { env } = setup();
+    expect((await issue(env)).status).toBe(200);
+    expect(core.reserveCredentialStatusSlot).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        userId: 'user-1',
+        issuance: {
+          credentialConfigurationId: IDENTITY,
+          issuanceMode: 'end_user_haip',
+          walletClientId: WALLET,
+          walletInstanceKeyThumbprint: END_USER_GRANT_CLAIM.wallet_instance_key_thumbprint,
+          walletLabel: 'Keyring',
+          includedClaims: ['email', 'family_name', 'given_name'],
+          claimsDigest: END_USER_GRANT_CLAIM.claims_digest,
+          claimsDigestKeyGeneration: 2,
+          policyRevision: 5,
+          consentId: 'consent-1',
+          accountLifecycleVersion: 1_700_000_000_000,
+          reevaluateAt: 1_700_086_400,
+        },
+      })
+    );
+    expect(core.activate).toHaveBeenCalledTimes(1);
+    expect(core.activate).toHaveBeenCalledWith(expect.anything(), {
+      tenantId: 'default',
+      credentialId: 'credential-1',
+    });
+    // The administrator's plain activation and eligibility service are not involved.
+    expect(core.updateStatusIfCurrent).not.toHaveBeenCalled();
+  });
+
+  it('runs its steps in order: check, nonce, token burn, slot, late check, signature, activation', async () => {
+    const { env, harness } = setup();
+    expect((await issue(env)).status).toBe(200);
+    const first = (mock: { mock: { invocationCallOrder: number[] } }) =>
+      mock.mock.invocationCallOrder[0];
+    const last = (mock: { mock: { invocationCallOrder: number[] } }) =>
+      mock.mock.invocationCallOrder.at(-1)!;
+    expect(core.checkGrant).toHaveBeenCalledTimes(2);
+    const order = [
+      first(core.checkGrant), // early check
+      first(harness.nonceReserve),
+      first(core.recordReplayJti), // token burn
+      first(core.reserveCredentialStatusSlot),
+      last(core.checkGrant), // late check
+      first(harness.signSDJWTIssuerRpc),
+      first(core.activate),
+    ];
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+    expect(new Set(order).size).toBe(order.length);
+  });
+
+  it('never consults the administrator eligibility, and the administrator never consults the grant check', async () => {
+    const { env, harness } = setup();
+    expect((await issue(env)).status).toBe(200);
+    expect(harness.eligibility).not.toHaveBeenCalled();
+    core.checkGrant.mockClear();
+    core.loadSetting.mockClear();
+    expect((await call(env)).status).toBe(200);
+    expect(core.checkGrant).not.toHaveBeenCalled();
+    // And the tenant's end-user setting is not read for the administrator credential.
+    expect(core.loadSetting).not.toHaveBeenCalled();
+  });
+
+  describe('first checks (nothing written, the token is not burned)', () => {
+    it.each([
+      ['claims changed', { outcome: 'changed', preparation: preparation() }, 'claims_changed'],
+      [
+        'not eligible',
+        { outcome: 'not_eligible', preparation: preparation({ reason: 'role_not_allowed' }) },
+        'not_eligible',
+      ],
+    ])(
+      '%s: 400 with a stable description, and the same token works once the cause is gone',
+      async (_name, outcome, description) => {
+        const { env, harness } = setup();
+        const token = await identityToken();
+        core.checkGrant.mockResolvedValue(outcome);
+        const refused = await issue(env, { token });
+        expect(refused.status).toBe(400);
+        expect(await refused.json()).toEqual({
+          error: 'invalid_credential_request',
+          error_description: description,
+        });
+        // Before the nonce, the token burn, the slot and the signature.
+        expect(harness.offerCalls).toEqual([]);
+        expect(core.recordReplayJti).not.toHaveBeenCalled();
+        expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+        expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+        expect(core.activate).not.toHaveBeenCalled();
+        // The token is intact: the wallet may try again with it.
+        core.checkGrant.mockResolvedValue(match());
+        expect((await issue(env, { token })).status).toBe(200);
+      }
+    );
+
+    it.each(['unavailable', 'generation_missing'])(
+      '%s: 424 temporarily_unavailable, nothing written, the same token still works',
+      async (outcome) => {
+        const { env, harness } = setup();
+        const token = await identityToken();
+        core.checkGrant.mockResolvedValue({
+          outcome,
+          preparation: preparation({ eligible: false, reason: 'account_unavailable' }),
+        });
+        const refused = await issue(env, { token });
+        expect(refused.status).toBe(424);
+        expect(await refused.json()).toEqual({ error: 'temporarily_unavailable' });
+        expect(harness.offerCalls).toEqual([]);
+        expect(core.recordReplayJti).not.toHaveBeenCalled();
+        expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+        core.checkGrant.mockResolvedValue(match());
+        expect((await issue(env, { token })).status).toBe(200);
+      }
+    );
+
+    it('an exception of the check is the same as unavailable', async () => {
+      const { env } = setup();
+      core.checkGrant.mockRejectedValue(new Error('boom'));
+      expect((await issue(env)).status).toBe(424);
+    });
+
+    it('a token without the consent claim is not a token (401), and the claim is for the identity purpose only', async () => {
+      const { env, harness } = setup();
+      const withoutClaim = await identityToken({ authrim_end_user_grant: undefined });
+      expect((await issue(env, { token: withoutClaim })).status).toBe(401);
+      const onAdmin = await opToken({
+        authrim_grant_purpose: 'admin_credential',
+        authrim_grant_subject_type: 'admin_user',
+        authrim_end_user_grant: END_USER_GRANT_CLAIM,
+      });
+      expect((await call(env, { token: onAdmin })).status).toBe(401);
+      const malformed = await identityToken({
+        authrim_end_user_grant: { ...END_USER_GRANT_CLAIM, claims_digest: 'short' },
+      });
+      expect((await issue(env, { token: malformed })).status).toBe(401);
+      expect(harness.offerCalls).toEqual([]);
+      expect(core.checkGrant).not.toHaveBeenCalled();
+    });
+
+    it('is not reachable while end-user issuance is not available', async () => {
+      core.identityAvailable.value = false;
+      const { env, harness } = setup();
+      const response = await issue(env);
+      expect(response.status).toBe(400);
+      expect(core.checkGrant).not.toHaveBeenCalled();
+      expect(harness.offerCalls).toEqual([]);
+    });
+  });
+
+  describe('the tenant key storage level', () => {
+    it('accepts a key attested at the tenant level, which may be below the default', async () => {
+      const { env } = setup();
+      core.checkGrant.mockResolvedValue(match({ minimumKeyStorage: 'iso_18045_moderate' }));
+      expect((await issue(env, { level: 'iso_18045_moderate' })).status).toBe(200);
+    });
+
+    it('refuses a key below the tenant level as an invalid proof, before any nonce or slot', async () => {
+      const { env, harness } = setup();
+      core.checkGrant.mockResolvedValue(match({ minimumKeyStorage: 'iso_18045_high' }));
+      const response = await issue(env, { level: 'iso_18045_moderate' });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_proof' });
+      expect(harness.offerCalls).toEqual([]);
+      expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+    });
+
+    it('a setting without a level for the check falls back to the strongest', async () => {
+      const { env } = setup();
+      core.checkGrant.mockResolvedValue(match({ minimumKeyStorage: undefined }));
+      expect((await issue(env, { level: 'iso_18045_moderate' })).status).toBe(400);
+      expect((await issue(env)).status).toBe(200);
+    });
+
+    it('a level raised between the key attestation and the late check refuses and compensates', async () => {
+      const { env, harness } = setup();
+      core.checkGrant
+        .mockResolvedValueOnce(match({ minimumKeyStorage: 'iso_18045_moderate' }))
+        .mockResolvedValueOnce(match({ minimumKeyStorage: 'iso_18045_high' }));
+      const response = await issue(env, { level: 'iso_18045_moderate' });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({
+        error: 'invalid_credential_request',
+        error_description: 'key_storage_insufficient',
+      });
+      expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+      expect(core.activate).not.toHaveBeenCalled();
+      compensated();
+      expect(releasedNonce(harness)).toBe(true);
+    });
+  });
+
+  describe('late check and activation (the slot is reserved: every refusal compensates)', () => {
+    it.each([
+      ['claims changed', { outcome: 'changed', preparation: preparation() }, 400, 'claims_changed'],
+      [
+        'not eligible',
+        { outcome: 'not_eligible', preparation: preparation({ reason: 'account_not_active' }) },
+        400,
+        'not_eligible',
+      ],
+      [
+        'unavailable',
+        { outcome: 'unavailable', preparation: preparation({ reason: 'account_unavailable' }) },
+        424,
+        undefined,
+      ],
+    ])(
+      '%s: no credential, no signature, the pending row and the nonce are released',
+      async (_name, late, status, description) => {
+        const { env, harness } = setup();
+        core.checkGrant.mockResolvedValueOnce(match()).mockResolvedValueOnce(late);
+        const response = await issue(env);
+        expect(response.status).toBe(status);
+        if (description) {
+          expect(await response.json()).toEqual({
+            error: 'invalid_credential_request',
+            error_description: description,
+          });
+        }
+        expect(core.reserveCredentialStatusSlot).toHaveBeenCalledTimes(1);
+        compensated();
+        expect(releasedNonce(harness)).toBe(true);
+        expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+        expect(core.activate).not.toHaveBeenCalled();
+        expect(harness.offerCalls).not.toContain('/nonce/complete');
+      }
+    );
+
+    it('the token is spent once the slot was reserved: a retry with it is refused, and a new token is needed', async () => {
+      const { env } = setup();
+      const token = await identityToken();
+      core.checkGrant.mockResolvedValueOnce(match()).mockResolvedValueOnce({
+        outcome: 'changed',
+        preparation: preparation(),
+      });
+      expect((await issue(env, { token })).status).toBe(400);
+      core.checkGrant.mockResolvedValue(match());
+      const again = await issue(env, { token });
+      expect(again.status).toBe(400);
+      // Lost at the token's single-use record, not at a check.
+      expect(await again.json()).toEqual({ error: 'invalid_credential_request' });
+      expect((await issue(env)).status).toBe(200);
+    });
+
+    it('a signing failure leaves the previous credential untouched (nothing is activated) and releases the slot', async () => {
+      const { env, harness } = setup();
+      harness.signSDJWTIssuerRpc.mockRejectedValue(new Error('signing failed'));
+      expect((await issue(env)).status).toBe(500);
+      expect(core.activate).not.toHaveBeenCalled();
+      compensated();
+      expect(releasedNonce(harness)).toBe(true);
+    });
+
+    it('a new credential revoked while it was being signed is refused, and the pending row stays compensated', async () => {
+      const { env, harness } = setup();
+      core.activate.mockResolvedValue({ outcome: 'new_not_pending', current: 'revoked' });
+      const response = await issue(env);
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_credential_request' });
+      expect(releasedNonce(harness)).toBe(true);
+      compensated();
+      expect(harness.offerCalls).not.toContain('/nonce/complete');
+    });
+
+    it('an activation that could not commit is a retryable failure, compensated', async () => {
+      const { env, harness } = setup();
+      core.activate.mockResolvedValue({ outcome: 'conflict' });
+      const response = await issue(env);
+      expect(response.status).toBe(424);
+      expect(await response.json()).toEqual({ error: 'temporarily_unavailable' });
+      expect(releasedNonce(harness)).toBe(true);
+      compensated();
+    });
+
+    it('an activation that throws is a server error, compensated', async () => {
+      const { env, harness } = setup();
+      core.activate.mockRejectedValue(new Error('db down'));
+      expect((await issue(env)).status).toBe(500);
+      expect(releasedNonce(harness)).toBe(true);
+      compensated();
+    });
+
+    it('answers 503 when a compensation cannot be completed', async () => {
+      const { env } = setup();
+      core.checkGrant.mockResolvedValueOnce(match()).mockResolvedValueOnce({
+        outcome: 'changed',
+        preparation: preparation(),
+      });
+      core.transitionCredentialStatus.mockResolvedValue({ outcome: 'conflict' });
+      expect((await issue(env)).status).toBe(503);
+    });
+  });
+
+  it('a second credential request with the same token gets no second credential', async () => {
+    const { env } = setup();
+    const token = await identityToken();
+    expect((await issue(env, { token })).status).toBe(200);
+    const again = await issue(env, { token });
+    expect(again.status).toBe(400);
+    expect(core.activate).toHaveBeenCalledTimes(1);
+  });
+
+  it('records no custom claims or ids even when the claim set holds only some of the four', async () => {
+    const { env } = setup();
+    core.checkGrant.mockResolvedValue(
+      match({ claims: { given_name: 'Taro' }, includedClaims: ['given_name'] })
+    );
+    expect((await issue(env)).status).toBe(200);
+    expect((await lastClaims())[0]).toEqual({ given_name: 'Taro' });
+  });
+});
+
+// Phase 1C, C7: the issuer metadata lists the identity configuration only when the tenant has
+// enabled it and end-user issuance is available.
+describe('issuer metadata of the identity configuration (1C C7)', () => {
+  const IDENTITY = 'AuthrimIdentityCredential';
+  const list = async (allowlistJson: string | null = allowlist()) => {
+    const { env } = setup({ allowlist: allowlistJson });
+    const c = {
+      env,
+      req: { raw: new Request(`${ISSUER}/.well-known/openid-credential-issuer`), url: ISSUER },
+      json: (data: unknown) => Response.json(data),
+      header: vi.fn(),
+      get: vi.fn().mockReturnValue(undefined),
+    } as unknown as Context<{ Bindings: Env }>;
+    return (await (await issuerMetadataRoute(c)).json()) as {
+      credential_configurations_supported: Record<
+        string,
+        {
+          proof_types_supported: { jwt: { key_attestations_required?: { key_storage: string[] } } };
+        }
+      >;
+    };
+  };
+  const setting = (state: 'enabled' | 'disabled' | 'unset', level = 'iso_18045_high') =>
+    state === 'unset'
+      ? { state }
+      : {
+          state,
+          revision: 1,
+          document: { enabled: state === 'enabled', allowedRoleIds: [], minimumKeyStorage: level },
+          updatedAt: 1,
+          updatedBy: 'admin',
+        };
+
+  beforeEach(() => {
+    core.identityAvailable.value = true;
+    core.loadSetting.mockResolvedValue(setting('enabled'));
+  });
+
+  it('lists it when the wallet path is on, issuance is available and the tenant enabled it', async () => {
+    const metadata = await list();
+    expect(Object.keys(metadata.credential_configurations_supported)).toEqual(
+      expect.arrayContaining([IDENTITY, 'AuthrimAdminCredential'])
+    );
+    expect(
+      metadata.credential_configurations_supported[IDENTITY].proof_types_supported.jwt
+        .key_attestations_required?.key_storage
+    ).toEqual(['iso_18045_high']);
+  });
+
+  it('lists exactly the accepted key storage levels of the tenant setting, strongest first', async () => {
+    core.loadSetting.mockResolvedValue(setting('enabled', 'iso_18045_moderate'));
+    const metadata = await list();
+    expect(
+      metadata.credential_configurations_supported[IDENTITY].proof_types_supported.jwt
+        .key_attestations_required?.key_storage
+    ).toEqual(['iso_18045_high', 'iso_18045_moderate']);
+    // The administrator's level is its own, whatever the tenant sets.
+    expect(
+      metadata.credential_configurations_supported.AuthrimAdminCredential.proof_types_supported.jwt
+        .key_attestations_required?.key_storage
+    ).toEqual(['iso_18045_high']);
+  });
+
+  it.each([
+    ['disabled', async () => core.loadSetting.mockResolvedValue(setting('disabled'))],
+    ['never saved', async () => core.loadSetting.mockResolvedValue(setting('unset'))],
+    ['unreadable', async () => core.loadSetting.mockRejectedValue(new Error('db down'))],
+    ['not available', async () => void (core.identityAvailable.value = false)],
+  ])('does not list it when the setting is %s', async (_name, arrange) => {
+    await arrange();
+    const metadata = await list();
+    expect(metadata.credential_configurations_supported[IDENTITY]).toBeUndefined();
+    expect(metadata.credential_configurations_supported.AuthrimAdminCredential).toBeDefined();
+  });
+
+  it('does not list it without a wallet that can pass the key attestation', async () => {
+    const metadata = await list(allowlist({ keyAttestationRoots: [] }));
+    expect(metadata.credential_configurations_supported[IDENTITY]).toBeUndefined();
+    expect(core.loadSetting).not.toHaveBeenCalled();
+  });
+
+  it('reads no end-user setting while end-user issuance is not available', async () => {
+    core.identityAvailable.value = false;
+    await list();
+    expect(core.loadSetting).not.toHaveBeenCalled();
   });
 });
