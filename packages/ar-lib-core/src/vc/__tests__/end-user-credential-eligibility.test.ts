@@ -5,6 +5,7 @@ import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 import {
   evaluateEndUserCredentialEligibility,
   keyStorageLevelSatisfies,
+  resolveRequiredKeyStorage,
   type EndUserCredentialEligibilityInput,
 } from '../end-user-credential-eligibility';
 
@@ -48,6 +49,42 @@ describe('keyStorageLevelSatisfies', () => {
     expect(keyStorageLevelSatisfies('iso_18045_basic', 'iso_18045_enhanced-basic')).toBe(false);
     expect(keyStorageLevelSatisfies('nope', 'iso_18045_basic')).toBe(false);
     expect(keyStorageLevelSatisfies('iso_18045_high', 'nope')).toBe(false);
+  });
+});
+
+describe('resolveRequiredKeyStorage', () => {
+  const identity = {
+    id: 'AuthrimIdentityCredential',
+    haipKeyAttestation: { requiredKeyStorage: 'iso_18045_high' as const },
+  };
+  const admin = {
+    id: 'AuthrimAdminCredential',
+    haipKeyAttestation: { requiredKeyStorage: 'iso_18045_high' as const },
+  };
+
+  it('gives the identity credential the tenant level, and the default for no or an unknown level', () => {
+    expect(resolveRequiredKeyStorage(identity, { minimumKeyStorage: 'iso_18045_moderate' })).toBe(
+      'iso_18045_moderate'
+    );
+    expect(resolveRequiredKeyStorage(identity, { minimumKeyStorage: 'iso_18045_high' })).toBe(
+      'iso_18045_high'
+    );
+    for (const setting of [
+      undefined,
+      null,
+      {},
+      { minimumKeyStorage: 'nope' },
+      { minimumKeyStorage: 5 },
+    ]) {
+      expect(resolveRequiredKeyStorage(identity, setting)).toBe('iso_18045_high');
+    }
+  });
+
+  it('keeps the administrator credential at its static level whatever the tenant says', () => {
+    expect(resolveRequiredKeyStorage(admin, { minimumKeyStorage: 'iso_18045_basic' })).toBe(
+      'iso_18045_high'
+    );
+    expect(resolveRequiredKeyStorage(admin)).toBe('iso_18045_high');
   });
 });
 
@@ -240,8 +277,21 @@ describe('evaluateEndUserCredentialEligibility (real SQLite)', () => {
         includedClaims: ['given_name'],
         policyRevision: 3,
         minimumKeyStorage: 'iso_18045_moderate',
+        // 1C C2: the Durable Object holds no lifecycle version here.
+        accountLifecycleVersion: null,
         roleDueAt: null,
       });
+    });
+
+    it('carries the account lifecycle version of the authentication state (1C C2)', async () => {
+      await seedAccount();
+      readState.mockResolvedValue({ lifecycle: 'active', lifecycleVersionMs: 1_699_999_000_000 });
+      expect(await evaluate()).toMatchObject({
+        eligible: true,
+        accountLifecycleVersion: 1_699_999_000_000,
+      });
+      readState.mockResolvedValue({ lifecycle: null, lifecycleVersionMs: null });
+      expect(await evaluate()).toMatchObject({ eligible: true, accountLifecycleVersion: null });
     });
 
     it('not found', async () => {

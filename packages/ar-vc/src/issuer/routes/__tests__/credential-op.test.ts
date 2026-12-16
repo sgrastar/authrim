@@ -4,11 +4,13 @@
  * trusts, issuance only with an `x5c` chain. Real crypto throughout (OP token, DPoP proof, proof
  * JWT, key attestation chain); the Durable Objects and the database are fakes.
  */
+import { readFileSync } from 'node:fs';
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignJWT, calculateJwkThumbprint, exportJWK, generateKeyPair, type JWK } from 'jose';
 import type { Context } from 'hono';
 import {
   buildCertificate,
+  createSDJWTVCWithSigner,
   buildPolicyConstrainedRegionShardConfig,
   bytesToBase64,
 } from '@authrim/ar-lib-core';
@@ -1216,5 +1218,69 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
     });
     expect(response.status).toBe(400);
     expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+  });
+});
+
+// Phase 1C, C0: characterisation of what the identity path touches, written against the code before
+// any 1C change. Both goldens must stay byte-identical afterwards.
+describe('administrator HAIP issuance: records and metadata (1C C0 goldens)', () => {
+  const golden = (name: string): unknown =>
+    JSON.parse(readFileSync(new URL(`./__golden__/${name}`, import.meta.url), 'utf8'));
+
+  it('writes the issued_credentials record and the signing input exactly as the golden says', async () => {
+    const { env } = setup();
+    const response = await call(env);
+    expect(response.status).toBe(200);
+
+    const [, reserveInput] = core.reserveCredentialStatusSlot.mock.calls[0] as [
+      unknown,
+      Record<string, unknown>,
+    ];
+    expect(typeof reserveInput.expiresAt).toBe('number');
+    expect(reserveInput.holderBinding).toEqual(fx.holder.publicJwk);
+    const [claims, issuer, , options] = vi.mocked(createSDJWTVCWithSigner).mock.calls[0];
+    const observed = {
+      reserve: {
+        ...reserveInput,
+        expiresAt: '<number>',
+        holderBinding: '<holder key of the proof>',
+      },
+      sdJwt: {
+        claims,
+        issuer,
+        options: {
+          vct: options.vct,
+          selectiveDisclosureClaims: options.selectiveDisclosureClaims,
+          expiresAt: '<number>',
+          holderBinding: '<holder key of the proof>',
+          status: options.status,
+        },
+      },
+      activation: [...(core.updateStatusIfCurrent.mock.calls as unknown[][])],
+    };
+    expect(JSON.parse(JSON.stringify(observed))).toEqual(
+      golden('credential-admin-issued-row.json')
+    );
+  });
+
+  it('lists the administrator configuration for a HAIP wallet exactly as the golden says', async () => {
+    const { env } = setup();
+    const c = {
+      env,
+      req: { raw: new Request(`${ISSUER}/.well-known/openid-credential-issuer`), url: ISSUER },
+      json: (data: unknown) => Response.json(data),
+      header: vi.fn(),
+      get: vi.fn().mockReturnValue(undefined),
+    } as unknown as Context<{ Bindings: Env }>;
+    const metadata = (await (await issuerMetadataRoute(c)).json()) as Record<string, unknown> & {
+      credential_configurations_supported: Record<string, unknown>;
+    };
+    const view = {
+      authorization_servers: metadata.authorization_servers,
+      configurations: Object.keys(metadata.credential_configurations_supported),
+      admin: metadata.credential_configurations_supported[CONFIGURATION],
+      ageVerification: metadata.credential_configurations_supported['AuthrimAgeVerification'],
+    };
+    expect(view).toEqual(golden('issuer-metadata-haip.json'));
   });
 });
