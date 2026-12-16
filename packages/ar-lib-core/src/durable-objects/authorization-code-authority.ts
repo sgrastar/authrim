@@ -534,6 +534,71 @@ export function attachTransition<T extends AuthorityRecord>(
   };
 }
 
+/** `abandonTransition` outcome: whether the presented tokens are now held, and how. */
+export interface AbandonOutcome {
+  result: 'held' | 'invalid';
+  /** Obligations of the presented tokens still pending (the alarm settles them). */
+  pending: number;
+  /** Obligations of the presented tokens already settled. */
+  settled: number;
+}
+
+/**
+ * Abandonment of an issuance the redeeming caller will not return (a failed registration, a
+ * failed finalization): its access JTI and refresh family become obligations, pending until the
+ * alarm settles them, whatever the state of the code. Only the caller that consumed the code (same
+ * redemption id) may abandon; any other request is `invalid` and changes nothing.
+ *
+ * The state is not changed: the code stays consumed (or registered, or replayed), so a later
+ * presentation of it is still a replay through `replayTransition`. An absent-settled family
+ * obligation is reopened (the caller confirms the family exists). Idempotent: a repeat that adds
+ * nothing writes nothing.
+ */
+export function abandonTransition<T extends AuthorityRecord>(
+  record: T | undefined,
+  presented: PresentedTokens,
+  mode: Extract<RegistrationMode, { kind: 'v2' }>,
+  nowMs: number
+): { next: T | null } & AbandonOutcome {
+  if (
+    !record ||
+    codeAuthorityState(record) === 'issued' ||
+    record.redemptionId === undefined ||
+    record.redemptionId !== mode.redemptionId
+  ) {
+    return { result: 'invalid', next: null, pending: 0, settled: 0 };
+  }
+  const recorded = mergeObligations(
+    record.obligations,
+    obligationsForRecordedTokens(record, nowMs)
+  );
+  const added = obligationsForPresentedTokens(record, presented, mode, true, nowMs);
+  const keys = new Set(added.map(obligationKey));
+  const absentFamily = recorded.some(
+    (obligation) =>
+      keys.has(obligationKey(obligation)) &&
+      obligation.kind === 'family' &&
+      obligation.state === 'settled' &&
+      obligation.outcome === 'absent'
+  );
+  const plain = mergeObligations(recorded, added);
+  const obligations =
+    absentFamily || !sameObligations(record.obligations, plain)
+      ? mergeObligations(recorded, added, { reopenAbsentFamilies: true })
+      : plain;
+  const held = obligations.filter((obligation) => keys.has(obligationKey(obligation)));
+  const counts = {
+    pending: held.filter((obligation) => obligation.state === 'pending').length,
+    settled: held.filter((obligation) => obligation.state === 'settled').length,
+  };
+  const changed = !sameObligations(record.obligations, obligations);
+  return {
+    result: 'held',
+    next: changed ? { ...record, obligations } : null,
+    ...counts,
+  };
+}
+
 /** The outcome of settling one access obligation, applied by a CAS on `pending`. */
 export interface AccessSettlementResult {
   jti: string;

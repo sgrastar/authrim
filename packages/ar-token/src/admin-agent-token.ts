@@ -20,6 +20,7 @@ import {
   createRefreshTokenFamily,
   generateSecureRandomString,
   getClientCached,
+  getLogger,
   getPublicKeyByKid,
   getRefreshTokenRotatorStubByJti,
   getTenantIdFromContext,
@@ -36,6 +37,12 @@ import {
 } from '@authrim/ar-lib-core';
 import { importPKCS8, SignJWT } from 'jose';
 import { getRequestIssuer } from './issuer';
+import {
+  handOffCodeObligations,
+  readCodeAuthorityMode,
+  registerCodeTokens,
+  settleCode,
+} from './grant-bound';
 
 const ADMIN_AGENT_CODE_PREFIX = 'aac_';
 const TOKEN_EXCHANGE_GRANT = 'urn:ietf:params:oauth:grant-type:token-exchange';
@@ -255,6 +262,11 @@ async function issueInitialRefreshToken(input: {
   codeStore: Env['AUTH_CODE_STORE'] extends { get(id: infer _I): infer S } ? S : never;
   code: string;
   accessTokenJti: string;
+  accessTokenExpiresAtMs: number;
+  accessTokenTtlSeconds?: number;
+  /** A0 code authority mode (V2 registration with the family owner) and the redemption id. */
+  authorityMode: 'authority' | 'legacy';
+  redemptionId: string | undefined;
   tenantId: string;
   issuer: string;
   resource: string;
@@ -323,13 +335,18 @@ async function issueInitialRefreshToken(input: {
       input.kid,
       ttl,
       created.family.newJti,
-      created.family.version
+      created.family.version,
+      { tokenFamily: input.c.env }
     );
-    const registered = await input.codeStore.registerIssuedTokensRpc(
-      input.code,
-      input.accessTokenJti,
-      created.jti
-    );
+    const registration = await registerCodeTokens(input.codeStore, input.authorityMode, {
+      tenantId: input.tenantId,
+      code: input.code,
+      redemptionId: input.redemptionId ?? '',
+      accessTokenJti: input.accessTokenJti,
+      accessTokenExpiresAtMs: input.accessTokenExpiresAtMs,
+      refresh: { jti: created.jti, owner: familyId, clientId: input.clientId },
+    });
+    const registered = registration === 'registered';
     const finalized =
       registered &&
       (await input.repository.finalizeTokenFamily({
@@ -346,20 +363,96 @@ async function issueInitialRefreshToken(input: {
     if (!finalized) throw new Error('agent_refresh_family_finalization_failed');
     return { token: refresh.token, familyId, familyJti: created.jti };
   } catch {
-    if (created) {
-      try {
+    await abandonAgentIssuance(
+      input,
+      created ? { familyId, familyJti: created.jti } : undefined,
+      'initialization_failed'
+    );
+    return null;
+  }
+}
+
+/** What an Admin Agent code redemption minted, for abandoning tokens it does not return. */
+interface AgentIssuance {
+  c: Context<{ Bindings: Env }>;
+  codeStore: unknown;
+  code: string;
+  accessTokenJti: string;
+  accessTokenExpiresAtMs: number;
+  accessTokenTtlSeconds?: number;
+  authorityMode: 'authority' | 'legacy';
+  redemptionId: string | undefined;
+  tenantId: string;
+  clientId: string;
+}
+
+/**
+ * Tokens of an Admin Agent code redemption that will not be returned. The family (if created) is
+ * revoked by its owner, this request's own `agf_` key, so exactly this family; in authority mode
+ * the access token is revoked directly too and, independently of both, the JTIs and the family
+ * owner are handed to the code store as pending obligations. A legacy store keeps today's
+ * behaviour: the family revocation only.
+ */
+async function abandonAgentIssuance(
+  input: AgentIssuance,
+  family: { familyId: string; familyJti: string } | undefined,
+  reason: string
+): Promise<void> {
+  const authority = input.authorityMode === 'authority';
+  if (!family && !authority) return;
+  const log = getLogger(input.c).module('TOKEN');
+  const attempts: Promise<boolean>[] = [];
+  if (family) {
+    attempts.push(
+      (async () => {
         const { stub } = getRefreshTokenRotatorStubByJti(
           input.c.env,
           input.clientId,
-          created.jti,
+          family.familyJti,
           input.tenantId
         );
-        await stub.revokeFamilyRpc(familyId, 'initialization_failed');
-      } catch {
-        // No token is returned; the short-lived orphan is unusable without a finalized DB row.
-      }
-    }
-    return null;
+        await stub.revokeFamilyRpc(family.familyId, reason);
+        return true;
+      })().catch(() => false)
+    );
+  }
+  if (authority && input.accessTokenTtlSeconds !== undefined) {
+    attempts.push(
+      revokeToken(
+        input.c.env,
+        input.accessTokenJti,
+        input.accessTokenTtlSeconds,
+        'Admin Agent token not returned',
+        input.tenantId
+      ).then(
+        () => true,
+        () => false
+      )
+    );
+  }
+  const revoked = (await Promise.all(attempts)).every(Boolean);
+  const handOff = authority
+    ? await handOffCodeObligations(input.codeStore, {
+        tenantId: input.tenantId,
+        code: input.code,
+        redemptionId: input.redemptionId ?? '',
+        accessTokenJti: input.accessTokenJti,
+        accessTokenExpiresAtMs: input.accessTokenExpiresAtMs,
+        ...(family
+          ? { refresh: { jti: family.familyJti, owner: family.familyId, clientId: input.clientId } }
+          : {}),
+      })
+    : null;
+  const fields = {
+    metric: 'admin_agent_family_abandoned',
+    reason,
+    revoked,
+    ...(handOff ? { handOff } : {}),
+  };
+  if (!revoked && handOff !== 'held') {
+    log.error('Agent tokens abandoned without a revocation or an obligation', fields);
+  } else {
+    log.warn('Agent tokens abandoned before issuance', fields);
   }
 }
 
@@ -1147,6 +1240,17 @@ export async function adminAgentTokenHandler(c: Context<{ Bindings: Env }>): Pro
   const codeStore = c.env.AUTH_CODE_STORE.get(
     c.env.AUTH_CODE_STORE.idFromName(buildDOInstanceName('admin-agent-auth-code', tenantId))
   );
+  // A0: the authority's semantics only when the store proves them (an unreachable store: 503).
+  const authorityMode = await readCodeAuthorityMode(codeStore);
+  if (authorityMode === 'unavailable') {
+    return errorResponse(
+      c,
+      'temporarily_unavailable',
+      'Authorization code store is unavailable',
+      503
+    );
+  }
+  const redemptionId = authorityMode === 'authority' ? crypto.randomUUID() : undefined;
   const accessTokenJti = generateSecureRandomString(96);
   let codeData: Awaited<ReturnType<typeof codeStore.consumeCodeRpc>>;
   try {
@@ -1162,6 +1266,7 @@ export async function adminAgentTokenHandler(c: Context<{ Bindings: Env }>): Pro
       enforceDpopBinding: true,
       expectedDpopJkt: dpopJkt,
       accessTokenJti,
+      ...(redemptionId ? { redemptionId } : {}),
     });
   } catch {
     return errorResponse(c, 'invalid_grant', 'Authorization code is invalid or expired');
@@ -1193,6 +1298,18 @@ export async function adminAgentTokenHandler(c: Context<{ Bindings: Env }>): Pro
       } catch {
         // The replay is rejected even if the revocation service is temporarily unavailable.
       }
+    }
+    // Authority mode: answered only once the store settled its obligations (or the alarm owns them).
+    if (
+      authorityMode === 'authority' &&
+      (await settleCode(codeStore, { tenantId, code: form.code })) === 'unavailable'
+    ) {
+      return errorResponse(
+        c,
+        'temporarily_unavailable',
+        'Authorization code store is unavailable',
+        503
+      );
     }
     return errorResponse(c, 'invalid_grant', 'Authorization code replay detected');
   }
@@ -1284,66 +1401,103 @@ export async function adminAgentTokenHandler(c: Context<{ Bindings: Env }>): Pro
     key.privateKey,
     key.kid,
     agentSettings.maxTokenTtlSeconds,
-    accessTokenJti
+    accessTokenJti,
+    // Not an account subject: unmarked.
+    { tokenFamily: c.env }
   );
-  const refresh = await issueInitialRefreshToken({
+  // From here the access token is signed: leaving without `published` (an early return or a thrown
+  // error) abandons what was minted, here in one place (`finally`). A null refresh result was
+  // already abandoned by issueInitialRefreshToken.
+  const issuance: AgentIssuance = {
     c,
-    repository,
     codeStore,
     code: form.code,
     accessTokenJti: access.jti,
+    accessTokenExpiresAtMs: Date.now() + agentSettings.maxTokenTtlSeconds * 1000,
+    accessTokenTtlSeconds: agentSettings.maxTokenTtlSeconds,
+    authorityMode,
+    redemptionId,
     tenantId,
-    issuer,
-    resource,
     clientId: form.client_id,
-    delegatorId,
-    grantId: grant.grantId,
-    grantGeneration: grant.generation,
-    consentVersion: grant.consentVersion,
-    scope: codeData.scope,
-    authorizationDetails,
-    publicClient,
-    dpopJkt,
-    privateKey: key.privateKey,
-    kid: key.kid,
-  });
-  if (!refresh) {
-    return errorResponse(c, 'temporarily_unavailable', 'Refresh token initialization failed', 503);
-  }
-  await repository.writeAudit({
-    id: `audit_${crypto.randomUUID()}`,
-    tenantId,
-    adminUserId: delegatorId,
-    action: 'agent.token.issued',
-    resourceType: 'admin_agent_grant',
-    resourceId: grant.grantId,
-    severity: 'info',
-    requestId: c.req.header('x-request-id'),
-    actorType: 'agent',
-    actorSub: `client:${form.client_id}`,
-    actorMode: 'mode_a',
-    actorAssurance: assurance,
-    tokenBinding: dpopJkt ? 'dpop' : 'bearer',
-    actClientId: form.client_id,
-    actPrincipalId: grant.machinePrincipalId,
-    grantId: grant.grantId,
-    metadata: {
-      grant_generation: grant.generation,
-      consent_version: grant.consentVersion,
-      access_token_jti: access.jti,
-    },
-    createdAt: Date.now(),
-  });
-  await touchSelfServiceClient(c, tenantId, client);
+  };
+  let published = false;
+  let issuedFamily: { familyId: string; familyJti: string } | undefined;
+  try {
+    const refresh = await issueInitialRefreshToken({
+      c,
+      repository,
+      codeStore,
+      code: form.code,
+      accessTokenJti: access.jti,
+      accessTokenExpiresAtMs: issuance.accessTokenExpiresAtMs,
+      accessTokenTtlSeconds: agentSettings.maxTokenTtlSeconds,
+      authorityMode,
+      redemptionId,
+      tenantId,
+      issuer,
+      resource,
+      clientId: form.client_id,
+      delegatorId,
+      grantId: grant.grantId,
+      grantGeneration: grant.generation,
+      consentVersion: grant.consentVersion,
+      scope: codeData.scope,
+      authorizationDetails,
+      publicClient,
+      dpopJkt,
+      privateKey: key.privateKey,
+      kid: key.kid,
+    });
+    if (!refresh) {
+      return errorResponse(
+        c,
+        'temporarily_unavailable',
+        'Refresh token initialization failed',
+        503
+      );
+    }
+    issuedFamily = { familyId: refresh.familyId, familyJti: refresh.familyJti };
+    await repository.writeAudit({
+      id: `audit_${crypto.randomUUID()}`,
+      tenantId,
+      adminUserId: delegatorId,
+      action: 'agent.token.issued',
+      resourceType: 'admin_agent_grant',
+      resourceId: grant.grantId,
+      severity: 'info',
+      requestId: c.req.header('x-request-id'),
+      actorType: 'agent',
+      actorSub: `client:${form.client_id}`,
+      actorMode: 'mode_a',
+      actorAssurance: assurance,
+      tokenBinding: dpopJkt ? 'dpop' : 'bearer',
+      actClientId: form.client_id,
+      actPrincipalId: grant.machinePrincipalId,
+      grantId: grant.grantId,
+      metadata: {
+        grant_generation: grant.generation,
+        consent_version: grant.consentVersion,
+        access_token_jti: access.jti,
+      },
+      createdAt: Date.now(),
+    });
+    await touchSelfServiceClient(c, tenantId, client);
 
-  c.header('Cache-Control', 'no-store');
-  c.header('Pragma', 'no-cache');
-  return c.json({
-    access_token: access.token,
-    refresh_token: refresh.token,
-    token_type: dpopJkt ? 'DPoP' : 'Bearer',
-    expires_in: agentSettings.maxTokenTtlSeconds,
-    scope: codeData.scope,
-    ...(authorizationDetails ? { authorization_details: authorizationDetails } : {}),
-  });
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+    published = true;
+    return c.json({
+      access_token: access.token,
+      refresh_token: refresh.token,
+      token_type: dpopJkt ? 'DPoP' : 'Bearer',
+      expires_in: agentSettings.maxTokenTtlSeconds,
+      scope: codeData.scope,
+      ...(authorizationDetails ? { authorization_details: authorizationDetails } : {}),
+    });
+  } finally {
+    // Authority mode only: a legacy store keeps today's behaviour on these exits.
+    if (!published && issuedFamily && authorityMode === 'authority') {
+      await abandonAgentIssuance(issuance, issuedFamily, 'issuance_failed').catch(() => undefined);
+    }
+  }
 }

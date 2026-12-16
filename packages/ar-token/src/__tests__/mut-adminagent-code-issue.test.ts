@@ -168,7 +168,8 @@ describe('Admin Agent token endpoint: issued tokens', () => {
       {},
       'kid-1',
       900,
-      accessJti
+      accessJti,
+      { tokenFamily: expect.anything() }
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith({
       id: matching(/^audit_/u),

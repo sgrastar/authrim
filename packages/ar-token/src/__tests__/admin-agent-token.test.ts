@@ -511,7 +511,8 @@ describe('Admin Agent token endpoint', () => {
       expect.anything(),
       'kid-1',
       900,
-      expect.any(String)
+      expect.any(String),
+      { tokenFamily: expect.anything() }
     );
   });
 
@@ -545,7 +546,8 @@ describe('Admin Agent token endpoint', () => {
       expect.anything(),
       'kid-rotated',
       900,
-      expect.any(String)
+      expect.any(String),
+      { tokenFamily: expect.anything() }
     );
   });
 
@@ -732,7 +734,8 @@ describe('Admin Agent token endpoint', () => {
       {},
       'kid-1',
       900,
-      expect.any(String)
+      expect.any(String),
+      { tokenFamily: expect.anything() }
     );
     expect(mocks.createAccessToken.mock.calls[0][4]).toBe(
       mocks.consumeCodeRpc.mock.calls[0][0].accessTokenJti
@@ -745,7 +748,8 @@ describe('Admin Agent token endpoint', () => {
       'kid-1',
       expect.any(Number),
       expect.any(String),
-      expect.any(Number)
+      expect.any(Number),
+      { tokenFamily: expect.anything() }
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith(
       expect.objectContaining({ action: 'agent.token.issued', grantId: 'grant-1' })
@@ -802,7 +806,8 @@ describe('Admin Agent token endpoint', () => {
       {},
       'kid-1',
       900,
-      expect.any(String)
+      expect.any(String),
+      { tokenFamily: expect.anything() }
     );
   });
 
@@ -1177,6 +1182,7 @@ describe('Admin Agent token endpoint', () => {
       expect.anything(),
       expect.anything(),
       expect.anything(),
+      expect.anything(),
       expect.anything()
     );
     expect(mocks.writeAudit).toHaveBeenCalledWith(
@@ -1267,7 +1273,8 @@ describe('Admin Agent token endpoint', () => {
       expect.anything(),
       'kid-1',
       300,
-      expect.any(String)
+      expect.any(String),
+      { tokenFamily: expect.anything() }
     );
     await expect(response.json()).resolves.toMatchObject({ expires_in: 300 });
   });

@@ -735,6 +735,13 @@ export type {
   SessionRegistrationResult,
 } from './durable-objects/SessionRevocationStore';
 export { AuthorizationCodeStore } from './durable-objects/AuthorizationCodeStore';
+export type {
+  AbandonIssuedTokensResponse,
+  RegisterIssuedTokensV2Request,
+  RegisterIssuedTokensV2Response,
+} from './durable-objects/AuthorizationCodeStore';
+export { parseStoredCodeBound } from './durable-objects/authorization-code-authority';
+export type { StoredCodeBound } from './durable-objects/authorization-code-authority';
 export { RefreshTokenRotator } from './durable-objects/RefreshTokenRotator';
 export type {
   RefreshTokenAuthContext,

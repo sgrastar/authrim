@@ -19,9 +19,11 @@ import {
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
   createAccessToken,
   generateRegionAwareJti,
+  mintBoundOptions,
   revokeToken,
   walletGrantForScope,
   type Env,
+  type MintBoundDecision,
   type WalletGrantPurpose,
   type WalletGrantSubjectType,
 } from '@authrim/ar-lib-core';
@@ -48,13 +50,40 @@ export interface WalletCredentialGrantInput {
   /** What the code is for and whose sign-in produced it; must be one of the enabled combinations. */
   purpose: WalletGrantPurpose;
   subjectType: WalletGrantSubjectType;
-  /** Records the token against its code, so a replay of the code revokes it (RFC 6749 4.1.2). */
-  registerIssuedToken: (jti: string) => Promise<boolean>;
+  /**
+   * The grant bound decision the token is minted with: `none_non_account` for an administrator,
+   * the admitted code bound for an end user (A0).
+   */
+  mintBound: MintBoundDecision;
+  /** The admission again, after the mint and before the token is registered or returned. */
+  recheck?: () => Promise<'allow' | 'deny' | 'unavailable'>;
+  /**
+   * Records the token against its code, so a replay of the code revokes it (RFC 6749 4.1.2):
+   * `refused` for a replay or an unknown code, `unavailable` when the store could not answer.
+   */
+  registerIssuedToken: (
+    jti: string,
+    accessTokenExpiresAtMs: number
+  ) => Promise<'registered' | 'refused' | 'unavailable'>;
+  /**
+   * A token that will not be returned: runs `revoke` and, where the code store supports it, hands
+   * the JTI to the store as a pending obligation. Without it, `revoke` alone runs.
+   */
+  abandonIssuedToken?: (
+    jti: string,
+    accessTokenExpiresAtMs: number,
+    revoke: () => Promise<boolean>
+  ) => Promise<void>;
 }
 
 export type WalletCredentialGrantResult =
   | { ok: true; body: Record<string, unknown> }
-  | { ok: false; error: 'invalid_grant' | 'server_error'; description: string; status: 400 | 500 };
+  | {
+      ok: false;
+      error: 'invalid_grant' | 'server_error' | 'temporarily_unavailable';
+      description: string;
+      status: 400 | 500 | 503;
+    };
 
 /** True when the code's scope is exactly the administrator credential scope. */
 export function isAdminCredentialGrantScope(scope: string | undefined): boolean {
@@ -88,6 +117,7 @@ export async function issueWalletCredentialGrantToken(
 
   let token: string;
   let jti: string;
+  let expiresAtMs: number;
   try {
     const { jti: regionAwareJti } = await generateRegionAwareJti(c.env, input.tenantId);
     const claims = {
@@ -109,10 +139,12 @@ export async function issueWalletCredentialGrantToken(
       input.privateKey,
       input.keyId,
       input.expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(input.mintBound), tokenFamily: c.env }
     );
     token = created.token;
     jti = created.jti;
+    expiresAtMs = Date.now() + input.expiresIn * 1000;
   } catch {
     return {
       ok: false,
@@ -122,21 +154,43 @@ export async function issueWalletCredentialGrantToken(
     };
   }
 
-  let accepted: boolean;
-  try {
-    accepted = await input.registerIssuedToken(jti);
-  } catch {
-    accepted = false;
+  const recheck = input.recheck
+    ? await input.recheck().catch(() => 'unavailable' as const)
+    : 'allow';
+  let registration: 'registered' | 'refused' | 'unavailable' = 'refused';
+  if (recheck === 'allow') {
+    try {
+      registration = await input.registerIssuedToken(jti, expiresAtMs);
+    } catch {
+      registration = 'refused';
+    }
   }
-  if (!accepted) {
-    // A replay raced the issuance, or the record could not be written: the token must not live.
-    await revokeToken(
-      c.env,
-      jti,
-      input.expiresIn,
-      'Authorization code replay raced token issuance',
-      input.tenantId
-    ).catch(() => undefined);
+  if (recheck !== 'allow' || registration !== 'registered') {
+    // A replay raced the issuance, the grant was revoked meanwhile, or the record could not be
+    // written: the token must not live.
+    const revoke = async () => {
+      await revokeToken(
+        c.env,
+        jti,
+        input.expiresIn,
+        'Authorization code replay raced token issuance',
+        input.tenantId
+      );
+      return true;
+    };
+    if (input.abandonIssuedToken) {
+      await input.abandonIssuedToken(jti, expiresAtMs, revoke).catch(() => undefined);
+    } else {
+      await revoke().catch(() => undefined);
+    }
+    if (recheck === 'unavailable' || registration === 'unavailable') {
+      return {
+        ok: false,
+        error: 'temporarily_unavailable',
+        description: 'Authorization code store is unavailable',
+        status: 503,
+      };
+    }
     return refuse();
   }
 

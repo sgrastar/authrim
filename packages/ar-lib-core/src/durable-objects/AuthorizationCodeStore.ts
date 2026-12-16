@@ -39,6 +39,7 @@ import { settleFamilyObligation } from '../services/refresh-token-family-store';
 import {
   AUTHORIZATION_CODE_AUTHORITY_VERSION,
   SETTLEMENT_RETRY_BASE_MS,
+  abandonTransition,
   applyAccessSettlements,
   applyFamilySettlements,
   attachTransition,
@@ -321,6 +322,17 @@ export interface RegisterIssuedTokensV2Response {
 export interface AttachReplayedIssueResponse {
   v: 1;
   result: 'attached' | 'already' | 'invalid';
+}
+
+/**
+ * `abandonIssuedTokensRpc` answer. `held`: every presented token has an obligation, `pending` of
+ * them still to be settled by the alarm and `settled` already done; `invalid`: nothing changed.
+ */
+export interface AbandonIssuedTokensResponse {
+  v: 1;
+  result: 'held' | 'invalid';
+  pending: number;
+  settled: number;
 }
 
 function assertValidTenantId(tenantId: unknown): asserts tenantId is string {
@@ -1442,6 +1454,34 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
       }
     );
     return { v: 1, result };
+  }
+
+  /**
+   * RPC (A0): the redeeming caller abandons the tokens it minted and will not return. In one
+   * native transaction their obligations (the access JTI, the refresh family with its real owner)
+   * become pending and the alarm is armed; the code keeps its state. A request with another
+   * redemption id changes nothing (`invalid`). Idempotent.
+   */
+  async abandonIssuedTokensRpc(
+    request: RegisterIssuedTokensV2Request
+  ): Promise<AbandonIssuedTokensResponse> {
+    await this.initializeState();
+    const { mode, presented } = parseV2Request(request);
+    if (mode.kind !== 'v2') throw new Error('invalid_request: Invalid token abandonment');
+    const nowMs = Date.now();
+    const outcome = await this.updateEntry(
+      request.code,
+      (
+        current
+      ): { next: AuthorizationCode | null; result: Omit<AbandonIssuedTokensResponse, 'v'> } => {
+        if (!current || current.tenantId !== request.tenantId) {
+          return { next: null, result: { result: 'invalid', pending: 0, settled: 0 } };
+        }
+        const { next, ...result } = abandonTransition(current, presented, mode, nowMs);
+        return { next, result };
+      }
+    );
+    return { v: 1, ...outcome };
   }
 
   /** RPC: attach the JTIs a caller minted to a replayed code as obligations. */

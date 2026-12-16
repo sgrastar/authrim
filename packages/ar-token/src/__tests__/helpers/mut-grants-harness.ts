@@ -80,6 +80,9 @@ const mocks = vi.hoisted(() => {
     validateClientCertificateBinding: vi.fn(),
     generateRegionAwareJti: vi.fn(),
     getRefreshToken: vi.fn(),
+    admitGrant: vi.fn(),
+    tier2BoundMs: vi.fn(),
+    revokeToken: vi.fn<(...args: unknown[]) => unknown>(),
     storeRefreshToken:
       vi.fn<
         (
@@ -193,6 +196,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     validateClientCertificateBinding: mocks.validateClientCertificateBinding,
     generateRegionAwareJti: mocks.generateRegionAwareJti,
     getRefreshToken: mocks.getRefreshToken,
+    admitGrant: mocks.admitGrant,
+    tier2BoundMs: mocks.tier2BoundMs,
+    revokeToken: passthrough('revokeToken', mocks.revokeToken),
     storeRefreshToken: mocks.storeRefreshToken,
     parseRefreshTokenJti: passthrough('parseRefreshTokenJti', mocks.parseRefreshTokenJti),
     createRefreshTokenFamily: mocks.createRefreshTokenFamily,
@@ -302,6 +308,9 @@ export function resetHarness(): MockEnv {
   });
   mocks.generateRegionAwareJti.mockResolvedValue({ jti: 'jti-region-001' });
   mocks.getRefreshToken.mockResolvedValue(null);
+  // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+  mocks.admitGrant.mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
+  mocks.tier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 1 });
   mocks.storeRefreshToken.mockResolvedValue(undefined);
   mocks.createRefreshTokenFamily.mockResolvedValue({
     jti: 'v1_0_family-jti',

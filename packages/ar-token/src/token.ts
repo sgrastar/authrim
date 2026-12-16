@@ -148,7 +148,24 @@ import {
   getNativeSSOConfig,
   DEVICE_SECRET_TOKEN_TYPE,
   tokenExchangeCeilingRefusal,
+  mintBoundOptions,
+  parseStoredFamilyBound,
+  type MintBoundDecision,
+  type RegisterIssuedTokensV2Request,
 } from '@authrim/ar-lib-core';
+import {
+  admitCodeBound,
+  admitFamilyBound,
+  codeBoundPlan,
+  familyBoundPlan,
+  persistLegacyFamilyClamp,
+  readCodeAuthorityMode,
+  handOffCodeObligations,
+  recheckBound,
+  registerCodeTokens,
+  revokeExactRefreshFamily,
+  settleCode,
+} from './grant-bound';
 import {
   createIDToken,
   createAccessToken,
@@ -1013,6 +1030,47 @@ function readConsentWithdrawal(
   input: { tenantId: string; userId: string; clientId: string }
 ): Promise<OAuthClientConsentRevocationState> {
   return findOAuthClientConsentRevocation(core, input);
+}
+
+/**
+ * Tokens of a code grant that this request signed but will not return: revoked directly
+ * (`revoke`, whose failure is logged) and, independently in authority mode, abandoned to the
+ * code store (`abandonIssuedTokensRpc`), which keeps them as pending obligations its alarm
+ * settles. An error is logged only when neither took them.
+ */
+async function abandonCodeIssuance(
+  c: Context<{ Bindings: Env }>,
+  input: {
+    mode: 'authority' | 'legacy';
+    store: unknown;
+    obligations: RegisterIssuedTokensV2Request;
+    metric: string;
+    reason: string;
+    revoke: () => Promise<boolean>;
+  }
+): Promise<void> {
+  const log = getLogger(c).module('TOKEN');
+  let revoked = false;
+  try {
+    revoked = await input.revoke();
+  } catch (error) {
+    log.error('Failed to revoke tokens that will not be returned', {}, error as Error);
+  }
+  const handOff =
+    input.mode === 'authority'
+      ? await handOffCodeObligations(input.store, input.obligations)
+      : null;
+  const fields = {
+    metric: input.metric,
+    reason: input.reason,
+    revoked,
+    ...(handOff ? { handOff } : {}),
+  };
+  if (!revoked && handOff !== 'held') {
+    log.error('Tokens abandoned without a revocation or an obligation', fields);
+  } else {
+    log.warn('Tokens abandoned before issuance', fields);
+  }
 }
 
 /**
@@ -1947,6 +2005,9 @@ interface AuthCodeStoreResponse {
   claimsDigestKeyGeneration?: number;
   policyRevision?: number;
   consentId?: string;
+  // A0 authority: what the consume observed, and the code's stored bound (absent before A0).
+  outcome?: 'consumed' | 'replay';
+  bound?: unknown;
   // Present when replay attack is detected (RFC 6749 Section 4.1.2)
   replayAttack?: {
     accessTokenJti?: string;
@@ -2024,7 +2085,7 @@ async function createClientIDToken(
     undefined,
     algorithm
   );
-  return createIDToken(claims, privateKey, kid, expiresIn, algorithm);
+  return createIDToken(claims, privateKey, kid, expiresIn, algorithm, { tokenFamily: env });
 }
 
 async function createClientSDJWTIDToken(
@@ -2056,7 +2117,8 @@ async function createClientSDJWTIDToken(
     kid,
     expiresIn,
     selectiveClaims,
-    algorithm
+    algorithm,
+    { tokenFamily: env }
   );
 }
 
@@ -2710,6 +2772,18 @@ async function handleAuthorizationCodeGrant(
     authCodeStoreId = c.env.AUTH_CODE_STORE.idFromName(authCodeStoreInstanceName);
   }
   const authCodeStore = c.env.AUTH_CODE_STORE.get(authCodeStoreId);
+  // A0: the code authority's semantics only when the store proves them; an older store keeps
+  // today's sequence (legacy mode). An unreachable store is never treated as legacy.
+  const codeAuthorityMode = await readCodeAuthorityMode(authCodeStore);
+  if (codeAuthorityMode === 'unavailable') {
+    return oauthError(c, 'temporarily_unavailable', 'Authorization code store is unavailable', 503);
+  }
+  if (codeAuthorityMode === 'legacy') {
+    log.warn('Authorization code authority in legacy mode', {
+      metric: 'auth_code_authority_legacy_mode',
+    });
+  }
+  const redemptionId = codeAuthorityMode === 'authority' ? crypto.randomUUID() : undefined;
   log.info('Consuming authorization code', {
     action: 'AuthCode',
     tenantId: getTenantIdFromContext(c),
@@ -2742,6 +2816,7 @@ async function handleAuthorizationCodeGrant(
         expectedRedirectUri: redirect_uri,
         enforceDpopBinding: true,
         expectedDpopJkt: dpopJkt,
+        ...(redemptionId ? { redemptionId } : {}),
       })
     )) as AuthCodeStoreResponse;
 
@@ -2751,6 +2826,29 @@ async function handleAuthorizationCodeGrant(
       log.warn('Authorization code replay attack detected, revoking previously issued tokens', {
         action: 'Security',
       });
+
+      // Authority mode: the store holds the revocation obligations of every recorded JTI; the
+      // answer waits for their settlement (or for the alarm to own them: `pending`).
+      if (codeAuthorityMode === 'authority') {
+        const settled = await settleCode(authCodeStore, {
+          tenantId: getTenantIdFromContext(c),
+          code: validCode,
+        });
+        if (settled === 'unavailable') {
+          return oauthError(
+            c,
+            'temporarily_unavailable',
+            'Authorization code store is unavailable',
+            503
+          );
+        }
+        return oauthError(
+          c,
+          'invalid_grant',
+          'The provided authorization grant is invalid, expired, or revoked',
+          400
+        );
+      }
 
       const { accessTokenJti, refreshTokenJti } = consumedData.replayAttack;
 
@@ -2879,6 +2977,8 @@ async function handleAuthorizationCodeGrant(
       claims_digest_key_generation: consumedData.claimsDigestKeyGeneration,
       policy_revision: consumedData.policyRevision,
       consent_id: consumedData.consentId,
+      // A0: the stored bound, else the raw authTime / createdAt of a pre-A0 code (not auth_time above).
+      grant_bound_plan: codeBoundPlan(consumedData),
     };
   } catch (error) {
     // RPC throws error for invalid codes (not found, already consumed, PKCE mismatch, client mismatch)
@@ -2896,6 +2996,18 @@ async function handleAuthorizationCodeGrant(
       error as Error
     );
     const errorMessage = error instanceof Error ? error.message : 'Unknown error';
+
+    // A0: a redemption overlapping another one on the same code (no mark, no obligation).
+    if (errorMessage.includes('already being consumed')) {
+      log.warn('Authorization code redemption overlapped', {
+        code: 'authorization_code_being_consumed',
+      });
+      return oauthError(c, 'invalid_grant', 'Authorization code is already being consumed', 400);
+    }
+    if (errorMessage.includes('grant bound malformed')) {
+      log.warn('Authorization code grant bound malformed', { code: 'grant_bound_malformed' });
+      return oauthError(c, 'invalid_grant', 'Authorization code is invalid or expired', 400);
+    }
 
     // Determine appropriate error type based on error message
     // Security: Use generic message to avoid information leakage
@@ -3063,6 +3175,37 @@ async function handleAuthorizationCodeGrant(
       // Used once, at the credential endpoint; its revocation record (an hour) must outlast it.
       600
     );
+    // A0: an administrator is not an account subject (unmarked). An end user's credential needs
+    // the bound its code stored: an A0 store keeps none for it without a Tier-1 producer, so such a
+    // code is refused. A legacy-mode store's code is pre-A0 (the conservative fallback).
+    let walletMintBound: MintBoundDecision = { kind: 'none_non_account' };
+    let walletRecheck: (() => Promise<'allow' | 'deny' | 'unavailable'>) | undefined;
+    if (acceptedWalletGrant.subjectType !== 'admin_user') {
+      const plan = authCodeData.grant_bound_plan;
+      if (plan.kind !== 'admit' || (plan.clamp && codeAuthorityMode !== 'legacy')) {
+        return oauthError(
+          c,
+          'invalid_grant',
+          'Authorization code is not valid for this client',
+          400
+        );
+      }
+      const subject = { tenantId, userId: authCodeData.sub };
+      const admitted = await admitCodeBound(c.env, subject, plan);
+      if (admitted.outcome === 'unavailable') {
+        return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+      }
+      if (admitted.outcome === 'deny') {
+        return oauthError(
+          c,
+          'invalid_grant',
+          'The provided authorization grant is invalid, expired, or revoked',
+          400
+        );
+      }
+      walletMintBound = admitted.decision;
+      walletRecheck = () => recheckBound(c.env, subject, admitted.recheck);
+    }
     const grant = await issueWalletCredentialGrantToken(c, {
       tenantId,
       clientId: client_id,
@@ -3078,8 +3221,35 @@ async function handleAuthorizationCodeGrant(
       tokenType: dpopProof ? 'DPoP' : 'Bearer',
       purpose: acceptedWalletGrant.purpose,
       subjectType: acceptedWalletGrant.subjectType,
-      registerIssuedToken: async (jti) =>
-        (await authCodeStore.registerIssuedTokensRpc(validCode, jti, undefined)) !== false,
+      mintBound: walletMintBound,
+      recheck: walletRecheck,
+      // Authority mode: V2, access only; legacy mode: the old RPC (`false` = replay).
+      registerIssuedToken: async (jti, accessTokenExpiresAtMs) => {
+        const registered = await registerCodeTokens(authCodeStore, codeAuthorityMode, {
+          tenantId,
+          code: validCode,
+          redemptionId: redemptionId ?? '',
+          accessTokenJti: jti,
+          accessTokenExpiresAtMs,
+        });
+        if (registered === 'registered') return 'registered';
+        return registered === 'unavailable' ? 'unavailable' : 'refused';
+      },
+      abandonIssuedToken: (jti, accessTokenExpiresAtMs, revoke) =>
+        abandonCodeIssuance(c, {
+          mode: codeAuthorityMode,
+          store: authCodeStore,
+          obligations: {
+            tenantId,
+            code: validCode,
+            redemptionId: redemptionId ?? '',
+            accessTokenJti: jti,
+            accessTokenExpiresAtMs,
+          },
+          metric: 'wallet_grant_access_abandoned',
+          reason: 'Authorization code replay raced token issuance',
+          revoke,
+        }),
     });
     if (!grant.ok) return oauthError(c, grant.error, grant.description, grant.status);
     c.header('Cache-Control', 'no-store');
@@ -3198,6 +3368,28 @@ async function handleAuthorizationCodeGrant(
       );
     }
     return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+  }
+  // A0: admit the code's bound (auth state, Core, auth state); minted with what is admitted. A
+  // non-account code never reaches the end-user steps.
+  const codeBoundSubject = { tenantId, userId: authCodeData.sub };
+  const codePlan = authCodeData.grant_bound_plan;
+  if (codePlan.kind === 'non_account') {
+    return oauthError(c, 'invalid_grant', 'Authorization code is invalid or expired', 400);
+  }
+  const codeAdmission = await timeTokenRequestDiagnosticOperation(c, 'token_grant_admit', () =>
+    admitCodeBound(c.env, codeBoundSubject, codePlan)
+  );
+  if (codeAdmission.outcome === 'unavailable') {
+    return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+  }
+  if (codeAdmission.outcome === 'deny') {
+    log.warn('Authorization code grant refused at admission', { code: codeAdmission.reason });
+    return oauthError(
+      c,
+      'invalid_grant',
+      'The provided authorization grant is invalid, expired, or revoked',
+      400
+    );
   }
   let subjectAccount: Awaited<ReturnType<typeof findCanonicalRuntimeAccount>> = null;
   const [subjectAccountResult, tenantRBACClaimsConfigResult, consentWithdrawalResult] =
@@ -3573,7 +3765,10 @@ async function handleAuthorizationCodeGrant(
         c.env,
         getTenantIdFromContext(c)
       );
-      return createAccessToken(accessTokenClaims, privateKey, keyId, expiresIn, regionAwareJti);
+      return createAccessToken(accessTokenClaims, privateKey, keyId, expiresIn, regionAwareJti, {
+        ...mintBoundOptions(codeAdmission.decision),
+        tokenFamily: c.env,
+      });
     });
     accessToken = result.token;
     tokenJti = result.jti;
@@ -3588,853 +3783,995 @@ async function handleAuthorizationCodeGrant(
     );
   }
 
-  // Calculate at_hash for ID Token
-  // https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken
-  let atHash: string;
-  try {
-    atHash = await calculateAtHash(accessToken);
-  } catch (error) {
-    log.error('Failed to calculate at_hash', {}, error as Error);
-    return c.json(
-      {
-        error: 'server_error',
-        error_description: 'Failed to calculate token hash',
+  // From here the access token is signed. `issued` is the request's ledger of what it minted;
+  // leaving the region below without `published` (any early return or a thrown error) abandons
+  // everything in it in one place, the `finally` at the end of the handler. Branches that already
+  // abandoned set `settled`.
+  const accessTokenExpiresAtMs = Date.now() + expiresIn * 1000;
+  const issued: {
+    family?: { jti: string; version: number };
+    published: boolean;
+    settled: boolean;
+  } = { published: false, settled: false };
+  // The ledger's tokens that will not be returned: the access JTI revoked directly when
+  // `revokeAccess` (a caller may already have), the family exactly by its first JTI, and,
+  // independently in authority mode, both handed to the code store as pending obligations.
+  const abandonIssued = async (reason: string, options: { revokeAccess: boolean }) => {
+    issued.settled = true;
+    const family = issued.family;
+    if (!options.revokeAccess && !family && codeAuthorityMode !== 'authority') return;
+    const failed = (error: unknown) => {
+      log.error('Failed to revoke tokens that will not be returned', {}, error as Error);
+      return false;
+    };
+    await abandonCodeIssuance(c, {
+      mode: codeAuthorityMode,
+      store: authCodeStore,
+      obligations: {
+        tenantId: getTenantIdFromContext(c),
+        code: validCode,
+        redemptionId: redemptionId ?? '',
+        accessTokenJti: tokenJti,
+        accessTokenExpiresAtMs,
+        ...(family
+          ? { refresh: { jti: family.jti, owner: authCodeData.sub, clientId: client_id } }
+          : {}),
       },
-      500
-    );
-  }
-
-  // ===== OIDC Native SSO 1.0 (draft-07) =====
-  // Generate device_secret for mobile/desktop SSO scenarios
-  // The device_secret is returned only once and must be stored securely by the client
-  // (e.g., iOS Keychain, Android Keystore)
-  let deviceSecret: string | undefined;
-  let dsHash: string | undefined;
-  let issuedDeviceSecretEntity: DeviceSecret | undefined;
-
-  // Check if Native SSO is enabled (feature flag + client configuration)
-  const clientNativeSSOIssuanceEligible = isNativeSSOIssuanceEligible(
-    clientMetadata,
-    formData.channel
-  );
-
-  // A device_secret obtains tokens without the user, as a refresh token does: it is issued only
-  // with a grant that gets a refresh token (for OpenID Connect, one with offline_access).
-  if (
-    nativeSSOGloballyEnabled &&
-    clientNativeSSOIssuanceEligible &&
-    authCodeData.sid &&
-    shouldIssueRefreshToken
-  ) {
-    try {
-      const nativeSSOConfig = await getNativeSSOConfig(c.env);
-      const deviceSecretRepo = new DeviceSecretRepository(authCtx.coreAdapter, tenantId);
-      const deviceInstallationRepo = new DeviceInstallationRepository(
-        authCtx.coreAdapter,
-        tenantId
-      );
-
-      // Check max device secrets per user (revoke oldest if exceeded)
-      const userSecrets = await deviceSecretRepo.findByUserId(authCodeData.sub, tenantId);
-      let activeSecrets = userSecrets.filter((s) => s.is_active === 1);
-
-      if (
-        nativeSSOConfig.deviceSecretRotationPolicy === 'explicit' &&
-        nativeSSOConfig.deviceSecretRotationOverlapSeconds === 0
-      ) {
-        const rotationCandidates = activeSecrets.filter(
-          (secret) => secret.session_id === authCodeData.sid && secret.revoked_at === undefined
-        );
-
-        for (const secret of rotationCandidates) {
-          await deviceSecretRepo.revoke(secret.id, 'rotation', tenantId);
-        }
-
-        if (rotationCandidates.length > 0) {
-          const rotatedSecretIds = new Set(rotationCandidates.map((secret) => secret.id));
-          activeSecrets = activeSecrets.filter((secret) => !rotatedSecretIds.has(secret.id));
-          log.info('Rotated existing device secrets', {
-            count: rotationCandidates.length,
-            userIdPrefix: authCodeData.sub.substring(0, 8),
-            sessionIdPrefix: authCodeData.sid.substring(0, 8),
-            action: 'NativeSSO',
-          });
-        }
-      }
-
-      if (activeSecrets.length >= nativeSSOConfig.maxDeviceSecretsPerUser) {
-        if (nativeSSOConfig.maxSecretsBehavior === 'revoke_oldest') {
-          // Revoke oldest secrets to make room
-          const sortedByCreation = activeSecrets.sort((a, b) => a.created_at - b.created_at);
-          const toRevoke = sortedByCreation.slice(
-            0,
-            activeSecrets.length - nativeSSOConfig.maxDeviceSecretsPerUser + 1
-          );
-          for (const secret of toRevoke) {
-            await deviceSecretRepo.revoke(secret.id, 'max_secrets_exceeded', tenantId);
-          }
-          log.info('Revoked oldest device secrets', {
-            count: toRevoke.length,
-            userIdPrefix: authCodeData.sub.substring(0, 8),
-            action: 'NativeSSO',
-          });
-        } else {
-          // Reject mode: do not issue new device_secret
-          log.warn('Max device secrets reached, rejecting new secret', {
-            userIdPrefix: authCodeData.sub.substring(0, 8),
-            action: 'NativeSSO',
-          });
-          // Continue without issuing device_secret (not a fatal error)
-        }
-      }
-
-      // Only create if we have room (after potential revocation) or if revoke_oldest was used
-      const canCreate =
-        nativeSSOConfig.maxSecretsBehavior === 'revoke_oldest' ||
-        activeSecrets.length < nativeSSOConfig.maxDeviceSecretsPerUser;
-
-      if (canCreate) {
-        // Create new device secret
-        const deviceSecretTTLMs = nativeSSOConfig.deviceSecretTTLDays * 24 * 60 * 60 * 1000;
-        const result = await deviceSecretRepo.createSecret({
-          user_id: authCodeData.sub,
-          session_id: authCodeData.sid,
-          client_id,
-          trust_group_id: getClientTrustGroup(clientMetadata),
-          device_name: normalizeDeviceSecretName(formData.device_name),
-          device_platform: normalizeDeviceSecretPlatform(formData.device_platform),
-          ttl_ms: deviceSecretTTLMs,
-        });
-
-        // Check if creation was successful (result has 'secret' property)
-        // CreateDeviceSecretResult has { secret, entity }
-        // DeviceSecretValidationResult has { ok: false, reason: ... } or { ok: true, entity: ... }
-        if ('secret' in result) {
-          deviceSecret = result.secret;
-          issuedDeviceSecretEntity = result.entity;
-
-          // Calculate ds_hash (same algorithm as at_hash: SHA-256 left-half base64url)
-          dsHash = await calculateDsHash(deviceSecret);
-          await deviceInstallationRepo.ensureForDeviceSecret(result.entity);
-
-          try {
-            await recordDeviceSecretRouteHint(c.env, {
-              secret: deviceSecret,
-              tenantId,
-              accountId: `account:${authCodeData.sub}`,
-              issuedAt: result.entity.created_at,
-              expiresAt: result.entity.expires_at,
-            });
-          } catch (error) {
-            await deviceSecretRepo.revoke(result.entity.id, 'route_hint_write_failed', tenantId);
-            deviceSecret = undefined;
-            issuedDeviceSecretEntity = undefined;
-            dsHash = undefined;
-            log.error('Failed to create device secret route hint', {
-              action: 'NativeSSO',
-              errorType: error instanceof Error ? error.name : 'Unknown',
-            });
-          }
-
-          if (deviceSecret) {
-            log.info('Created device secret', {
-              userIdPrefix: authCodeData.sub.substring(0, 8),
-              sessionIdPrefix: authCodeData.sid.substring(0, 8),
-              expiresInDays: nativeSSOConfig.deviceSecretTTLDays,
-              action: 'NativeSSO',
-            });
-          }
-        } else if ('ok' in result && result.ok === false) {
-          // Creation failed (likely limit_exceeded)
-          log.warn('Device secret creation returned failure', {
-            reason: result.reason,
-            action: 'NativeSSO',
-          });
-        }
-      }
-    } catch (error) {
-      // Log error but don't fail the token request - Native SSO is a convenience feature
-      log.error('Failed to create device secret', { action: 'NativeSSO' }, error as Error);
-      // deviceSecret and dsHash remain undefined
-    }
-  }
-
-  // Generate ID Token with at_hash and auth_time
-  // Phase 1 RBAC: Include RBAC claims in ID Token
-  // Note: sid is required for RP-Initiated Logout per OIDC Session Management 1.0
-  // Note: ds_hash is included when Native SSO is enabled (OIDC Native SSO 1.0)
-  let idTokenClaims: Record<string, unknown> = {
-    iss: getRequestIssuer(c),
-    sub: authCodeData.sub,
-    aud: client_id,
-    nonce: authCodeData.nonce,
-    at_hash: atHash, // OIDC spec requirement for code flow
-    auth_time: authCodeData.auth_time, // OIDC Core Section 2: Time when End-User authentication occurred
-    ...(authCodeData.acr && { acr: authCodeData.acr }),
-    ...(authCodeData.amr?.length && { amr: authCodeData.amr }),
-    ...(authCodeData.sid && { sid: authCodeData.sid }), // OIDC Session Management: Session ID for RP-Initiated Logout
-    ...(dsHash && { ds_hash: dsHash }), // OIDC Native SSO 1.0: Device Secret Hash
-    // Phase 1 RBAC: Add RBAC claims to ID token
-    ...idTokenRBACClaims,
+      metric: family ? 'auth_code_family_abandoned' : 'auth_code_access_abandoned',
+      reason,
+      revoke: async () => {
+        const results = await Promise.all([
+          ...(options.revokeAccess
+            ? [
+                revokeToken(c.env, tokenJti, expiresIn, reason, getTenantIdFromContext(c)).then(
+                  () => true,
+                  failed
+                ),
+              ]
+            : []),
+          ...(family
+            ? [
+                revokeExactRefreshFamily(c.env, {
+                  tenantId: getTenantIdFromContext(c),
+                  clientId: client_id,
+                  userId: authCodeData.sub,
+                  locatorJti: family.jti,
+                  firstJti: family.jti,
+                  reason,
+                }).then((outcome) => outcome !== 'skipped', failed),
+              ]
+            : []),
+        ]);
+        return results.every(Boolean);
+      },
+    });
   };
 
-  // Whether the request allowed eduperson_assurance into this ID token (see below).
-  let idTokenAssuranceReleased = false;
-  const shouldEvaluateIdTokenClaims =
-    parsedClaimsRequest.request &&
-    (Object.keys(parsedClaimsRequest.request.id_token).length > 0 ||
-      hasSAORulesForTarget(parsedClaimsRequest.request, 'id_token'));
-
-  if (shouldEvaluateIdTokenClaims && parsedClaimsRequest.request) {
+  try {
+    // Calculate at_hash for ID Token
+    // https://openid.net/specs/openid-connect-core-1_0.html#CodeIDToken
+    let atHash: string;
     try {
-      const piiCtx = createPIIContextFromHono(c, tenantId);
-      const user = await loadOIDCClaimsUser(c, tenantId, authCodeData.sub, piiCtx);
-      const availableClaims: Record<string, unknown> = {
-        ...(user ? buildStandardUserClaims(user) : {}),
-        sub: authCodeData.sub,
-        auth_time: authCodeData.auth_time,
-        ...(authCodeData.acr ? { acr: authCodeData.acr } : {}),
-        ...(authCodeData.amr?.length ? { amr: authCodeData.amr } : {}),
-      };
-      const grantedIdTokenScopes = (authCodeData.scope || '').split(' ').filter(Boolean);
-      // eduperson_assurance comes from the person's evidence, read now and only when this ID
-      // token's claims request asks for it and the tenant has values to release. A failed read
-      // releases nothing (and is logged).
-      const assuranceClaims = await resolveAssuranceClaims({
-        target: 'id_token',
-        tenantId,
-        userId: authCodeData.sub,
-        scopes: grantedIdTokenScopes,
-        claimsRequest: parsedClaimsRequest.request,
-        clientPolicy: clientMetadata,
-        includeScopeClaims: false,
-        requestScope: c,
-        loadSettings: async () => assuranceSettings,
-        getAdapter: () => piiCtx.coreAdapter,
-        onError: (message, error) => log.error(message, { clientId: client_id }, error as Error),
-      });
-      // A `sub` value the claims request names is the sub the app receives (a pairwise app's),
-      // never the account's id.
-      const subjectValue = claimsRequestRestrictsSub(parsedClaimsRequest.request, 'id_token')
-        ? await deriveIDTokenSubject(
-            idTokenReleaseContext(c, tenantId, client_id, clientMetadata),
-            authCodeData.sub
-          )
-        : undefined;
-      // Only the server-computed claims the app's Destination Profile discloses for the ID token
-      // (and the granted scopes allow) are handed to the SAO rules, as deep copies: an abort or an
-      // omit cannot tell the app what its profile does not release. The others are left out of
-      // this evaluation; the release below applies the profile to the claims as before.
-      const saoInitialClaims: Record<string, unknown> = { ...idTokenClaims };
-      for (const name of Object.keys(idTokenRBACClaims)) delete saoInitialClaims[name];
-      Object.assign(
-        saoInitialClaims,
-        await resolveDisclosedServerClaims({
-          env: c.env,
-          tenantId,
-          clientId: client_id,
-          selector: clientMetadata.identity_mapping,
-          surface: 'id_token',
-          grantedScopes: grantedIdTokenScopes,
-          claims: idTokenRBACClaims,
-        })
-      );
-      const requestedIdTokenClaims = evaluateClaimsForTarget({
-        target: 'id_token',
-        ...(subjectValue !== undefined ? { subjectValue } : {}),
-        claimsRequest: parsedClaimsRequest.request,
-        initialClaims: saoInitialClaims,
-        availableClaims: {
-          ...availableClaims,
-          ...(assuranceClaims.eduperson_assurance
-            ? { eduperson_assurance: assuranceClaims.eduperson_assurance }
-            : {}),
+      atHash = await calculateAtHash(accessToken);
+    } catch (error) {
+      log.error('Failed to calculate at_hash', {}, error as Error);
+      return c.json(
+        {
+          error: 'server_error',
+          error_description: 'Failed to calculate token hash',
         },
-        grantedScopes: grantedIdTokenScopes,
-        clientPolicy: clientMetadata,
-        includeScopeClaims: false,
-        requestIntegrityProtected: authCodeData.claimsRequestProtected === true,
-      });
-      if (!requestedIdTokenClaims.ok) {
-        return oauthError(
-          c,
-          requestedIdTokenClaims.error,
-          requestedIdTokenClaims.error_description,
-          400
-        );
-      }
-      idTokenClaims = requestedIdTokenClaims.claims;
-      idTokenAssuranceReleased = Boolean(assuranceClaims.eduperson_assurance);
-    } catch (claimsError) {
-      log.error('Failed to evaluate requested ID token claims', {}, claimsError as Error);
-      return oauthError(c, 'server_error', 'Failed to evaluate requested ID token claims', 500);
+        500
+      );
     }
-  }
 
-  const mappedIdTokenClaims = await timeTokenRequestDiagnosticOperation(
-    c,
-    'token_identity_mapping',
-    () =>
-      applyOIDCIdentityMappingToIDTokenClaims(
-        c,
-        tenantId,
-        client_id,
-        clientMetadata,
-        idTokenClaims,
-        splitScope(authCodeData.scope),
-        // The claims request and the client's policy allowed eduperson_assurance already (as
-        // authorize judges it for an ID token): a Destination Profile field naming no scope does
-        // not ask for it again. Every other claim is held to the scopes as before.
-        idTokenAssuranceReleased ? { authorizedClaimNames: ['eduperson_assurance'] } : undefined
-      )
-  );
-  if (!mappedIdTokenClaims.ok) {
-    return mappedIdTokenClaims.response;
-  }
-  idTokenClaims = mappedIdTokenClaims.claims;
+    // ===== OIDC Native SSO 1.0 (draft-07) =====
+    // Generate device_secret for mobile/desktop SSO scenarios
+    // The device_secret is returned only once and must be stored securely by the client
+    // (e.g., iOS Keychain, Android Keystore)
+    let deviceSecret: string | undefined;
+    let dsHash: string | undefined;
+    let issuedDeviceSecretEntity: DeviceSecret | undefined;
 
-  const idTokenConsent = await timeTokenRequestDiagnosticOperation(
-    c,
-    'token_attribute_consent',
-    () =>
-      Promise.resolve(
-        enforceOIDCAttributeReleaseConsentForIDTokenClaims(
-          c,
-          clientMetadata,
-          authCodeData.release_approval,
-          idTokenClaims,
-          mappedIdTokenClaims.optional
-        )
-      )
-  );
-  if (!idTokenConsent.ok) {
-    return idTokenConsent.response;
-  }
-  idTokenClaims = idTokenConsent.claims;
+    // Check if Native SSO is enabled (feature flag + client configuration)
+    const clientNativeSSOIssuanceEligible = isNativeSSOIssuanceEligible(
+      clientMetadata,
+      formData.channel
+    );
 
-  // A wallet asks for credentials, not an OIDC login: it gets no ID token.
-  let idToken: string | undefined;
-  if (!walletClient) {
-    try {
-      // Check if client requests SD-JWT ID Token (RFC 9901)
-      // SD-JWT for a client that requests it, where the tenant enables it (feature.enable_sd_jwt).
-      const useSDJWT =
-        clientMetadata.id_token_signed_response_type === 'sd-jwt' &&
-        (await resolvePolicyFlags(c.env, getTenantIdFromContext(c))).sdJwt;
-
-      if (useSDJWT) {
-        // Create SD-JWT ID Token with selective disclosure
-        const rawSelectiveClaims = clientMetadata.sd_jwt_selective_claims;
-        const selectiveClaims: string[] = Array.isArray(rawSelectiveClaims)
-          ? rawSelectiveClaims
-          : ['email', 'phone_number', 'address', 'birthdate'];
-        idToken = await createClientSDJWTIDToken(
-          c.env,
-          tenantId,
-          clientMetadata,
-          idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
-          await lifetimes.idToken(),
-          selectiveClaims,
-          {
-            userId: authCodeData.sub,
-            consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
-            releaseApproval: authCodeData.release_approval,
-          }
+    // A device_secret obtains tokens without the user, as a refresh token does: it is issued only
+    // with a grant that gets a refresh token (for OpenID Connect, one with offline_access).
+    if (
+      nativeSSOGloballyEnabled &&
+      clientNativeSSOIssuanceEligible &&
+      authCodeData.sid &&
+      shouldIssueRefreshToken
+    ) {
+      try {
+        const nativeSSOConfig = await getNativeSSOConfig(c.env);
+        const deviceSecretRepo = new DeviceSecretRepository(authCtx.coreAdapter, tenantId);
+        const deviceInstallationRepo = new DeviceInstallationRepository(
+          authCtx.coreAdapter,
+          tenantId
         );
-        log.debug('Created SD-JWT ID Token', { clientId: client_id, action: 'SD-JWT' });
-      } else {
-        // For Authorization Code Flow, ID token should only contain standard claims
-        // Scope-based claims (profile, email) are returned from UserInfo endpoint
-        const idTokenExpiresIn = await lifetimes.idToken();
-        idToken = await timeTokenRequestDiagnosticOperation(c, 'token_id_create', () =>
-          createClientIDToken(
+
+        // Check max device secrets per user (revoke oldest if exceeded)
+        const userSecrets = await deviceSecretRepo.findByUserId(authCodeData.sub, tenantId);
+        let activeSecrets = userSecrets.filter((s) => s.is_active === 1);
+
+        if (
+          nativeSSOConfig.deviceSecretRotationPolicy === 'explicit' &&
+          nativeSSOConfig.deviceSecretRotationOverlapSeconds === 0
+        ) {
+          const rotationCandidates = activeSecrets.filter(
+            (secret) => secret.session_id === authCodeData.sid && secret.revoked_at === undefined
+          );
+
+          for (const secret of rotationCandidates) {
+            await deviceSecretRepo.revoke(secret.id, 'rotation', tenantId);
+          }
+
+          if (rotationCandidates.length > 0) {
+            const rotatedSecretIds = new Set(rotationCandidates.map((secret) => secret.id));
+            activeSecrets = activeSecrets.filter((secret) => !rotatedSecretIds.has(secret.id));
+            log.info('Rotated existing device secrets', {
+              count: rotationCandidates.length,
+              userIdPrefix: authCodeData.sub.substring(0, 8),
+              sessionIdPrefix: authCodeData.sid.substring(0, 8),
+              action: 'NativeSSO',
+            });
+          }
+        }
+
+        if (activeSecrets.length >= nativeSSOConfig.maxDeviceSecretsPerUser) {
+          if (nativeSSOConfig.maxSecretsBehavior === 'revoke_oldest') {
+            // Revoke oldest secrets to make room
+            const sortedByCreation = activeSecrets.sort((a, b) => a.created_at - b.created_at);
+            const toRevoke = sortedByCreation.slice(
+              0,
+              activeSecrets.length - nativeSSOConfig.maxDeviceSecretsPerUser + 1
+            );
+            for (const secret of toRevoke) {
+              await deviceSecretRepo.revoke(secret.id, 'max_secrets_exceeded', tenantId);
+            }
+            log.info('Revoked oldest device secrets', {
+              count: toRevoke.length,
+              userIdPrefix: authCodeData.sub.substring(0, 8),
+              action: 'NativeSSO',
+            });
+          } else {
+            // Reject mode: do not issue new device_secret
+            log.warn('Max device secrets reached, rejecting new secret', {
+              userIdPrefix: authCodeData.sub.substring(0, 8),
+              action: 'NativeSSO',
+            });
+            // Continue without issuing device_secret (not a fatal error)
+          }
+        }
+
+        // Only create if we have room (after potential revocation) or if revoke_oldest was used
+        const canCreate =
+          nativeSSOConfig.maxSecretsBehavior === 'revoke_oldest' ||
+          activeSecrets.length < nativeSSOConfig.maxDeviceSecretsPerUser;
+
+        if (canCreate) {
+          // Create new device secret
+          const deviceSecretTTLMs = nativeSSOConfig.deviceSecretTTLDays * 24 * 60 * 60 * 1000;
+          const result = await deviceSecretRepo.createSecret({
+            user_id: authCodeData.sub,
+            session_id: authCodeData.sid,
+            client_id,
+            trust_group_id: getClientTrustGroup(clientMetadata),
+            device_name: normalizeDeviceSecretName(formData.device_name),
+            device_platform: normalizeDeviceSecretPlatform(formData.device_platform),
+            ttl_ms: deviceSecretTTLMs,
+          });
+
+          // Check if creation was successful (result has 'secret' property)
+          // CreateDeviceSecretResult has { secret, entity }
+          // DeviceSecretValidationResult has { ok: false, reason: ... } or { ok: true, entity: ... }
+          if ('secret' in result) {
+            deviceSecret = result.secret;
+            issuedDeviceSecretEntity = result.entity;
+
+            // Calculate ds_hash (same algorithm as at_hash: SHA-256 left-half base64url)
+            dsHash = await calculateDsHash(deviceSecret);
+            await deviceInstallationRepo.ensureForDeviceSecret(result.entity);
+
+            try {
+              await recordDeviceSecretRouteHint(c.env, {
+                secret: deviceSecret,
+                tenantId,
+                accountId: `account:${authCodeData.sub}`,
+                issuedAt: result.entity.created_at,
+                expiresAt: result.entity.expires_at,
+              });
+            } catch (error) {
+              await deviceSecretRepo.revoke(result.entity.id, 'route_hint_write_failed', tenantId);
+              deviceSecret = undefined;
+              issuedDeviceSecretEntity = undefined;
+              dsHash = undefined;
+              log.error('Failed to create device secret route hint', {
+                action: 'NativeSSO',
+                errorType: error instanceof Error ? error.name : 'Unknown',
+              });
+            }
+
+            if (deviceSecret) {
+              log.info('Created device secret', {
+                userIdPrefix: authCodeData.sub.substring(0, 8),
+                sessionIdPrefix: authCodeData.sid.substring(0, 8),
+                expiresInDays: nativeSSOConfig.deviceSecretTTLDays,
+                action: 'NativeSSO',
+              });
+            }
+          } else if ('ok' in result && result.ok === false) {
+            // Creation failed (likely limit_exceeded)
+            log.warn('Device secret creation returned failure', {
+              reason: result.reason,
+              action: 'NativeSSO',
+            });
+          }
+        }
+      } catch (error) {
+        // Log error but don't fail the token request - Native SSO is a convenience feature
+        log.error('Failed to create device secret', { action: 'NativeSSO' }, error as Error);
+        // deviceSecret and dsHash remain undefined
+      }
+    }
+
+    // Generate ID Token with at_hash and auth_time
+    // Phase 1 RBAC: Include RBAC claims in ID Token
+    // Note: sid is required for RP-Initiated Logout per OIDC Session Management 1.0
+    // Note: ds_hash is included when Native SSO is enabled (OIDC Native SSO 1.0)
+    let idTokenClaims: Record<string, unknown> = {
+      iss: getRequestIssuer(c),
+      sub: authCodeData.sub,
+      aud: client_id,
+      nonce: authCodeData.nonce,
+      at_hash: atHash, // OIDC spec requirement for code flow
+      auth_time: authCodeData.auth_time, // OIDC Core Section 2: Time when End-User authentication occurred
+      ...(authCodeData.acr && { acr: authCodeData.acr }),
+      ...(authCodeData.amr?.length && { amr: authCodeData.amr }),
+      ...(authCodeData.sid && { sid: authCodeData.sid }), // OIDC Session Management: Session ID for RP-Initiated Logout
+      ...(dsHash && { ds_hash: dsHash }), // OIDC Native SSO 1.0: Device Secret Hash
+      // Phase 1 RBAC: Add RBAC claims to ID token
+      ...idTokenRBACClaims,
+    };
+
+    // Whether the request allowed eduperson_assurance into this ID token (see below).
+    let idTokenAssuranceReleased = false;
+    const shouldEvaluateIdTokenClaims =
+      parsedClaimsRequest.request &&
+      (Object.keys(parsedClaimsRequest.request.id_token).length > 0 ||
+        hasSAORulesForTarget(parsedClaimsRequest.request, 'id_token'));
+
+    if (shouldEvaluateIdTokenClaims && parsedClaimsRequest.request) {
+      try {
+        const piiCtx = createPIIContextFromHono(c, tenantId);
+        const user = await loadOIDCClaimsUser(c, tenantId, authCodeData.sub, piiCtx);
+        const availableClaims: Record<string, unknown> = {
+          ...(user ? buildStandardUserClaims(user) : {}),
+          sub: authCodeData.sub,
+          auth_time: authCodeData.auth_time,
+          ...(authCodeData.acr ? { acr: authCodeData.acr } : {}),
+          ...(authCodeData.amr?.length ? { amr: authCodeData.amr } : {}),
+        };
+        const grantedIdTokenScopes = (authCodeData.scope || '').split(' ').filter(Boolean);
+        // eduperson_assurance comes from the person's evidence, read now and only when this ID
+        // token's claims request asks for it and the tenant has values to release. A failed read
+        // releases nothing (and is logged).
+        const assuranceClaims = await resolveAssuranceClaims({
+          target: 'id_token',
+          tenantId,
+          userId: authCodeData.sub,
+          scopes: grantedIdTokenScopes,
+          claimsRequest: parsedClaimsRequest.request,
+          clientPolicy: clientMetadata,
+          includeScopeClaims: false,
+          requestScope: c,
+          loadSettings: async () => assuranceSettings,
+          getAdapter: () => piiCtx.coreAdapter,
+          onError: (message, error) => log.error(message, { clientId: client_id }, error as Error),
+        });
+        // A `sub` value the claims request names is the sub the app receives (a pairwise app's),
+        // never the account's id.
+        const subjectValue = claimsRequestRestrictsSub(parsedClaimsRequest.request, 'id_token')
+          ? await deriveIDTokenSubject(
+              idTokenReleaseContext(c, tenantId, client_id, clientMetadata),
+              authCodeData.sub
+            )
+          : undefined;
+        // Only the server-computed claims the app's Destination Profile discloses for the ID token
+        // (and the granted scopes allow) are handed to the SAO rules, as deep copies: an abort or an
+        // omit cannot tell the app what its profile does not release. The others are left out of
+        // this evaluation; the release below applies the profile to the claims as before.
+        const saoInitialClaims: Record<string, unknown> = { ...idTokenClaims };
+        for (const name of Object.keys(idTokenRBACClaims)) delete saoInitialClaims[name];
+        Object.assign(
+          saoInitialClaims,
+          await resolveDisclosedServerClaims({
+            env: c.env,
+            tenantId,
+            clientId: client_id,
+            selector: clientMetadata.identity_mapping,
+            surface: 'id_token',
+            grantedScopes: grantedIdTokenScopes,
+            claims: idTokenRBACClaims,
+          })
+        );
+        const requestedIdTokenClaims = evaluateClaimsForTarget({
+          target: 'id_token',
+          ...(subjectValue !== undefined ? { subjectValue } : {}),
+          claimsRequest: parsedClaimsRequest.request,
+          initialClaims: saoInitialClaims,
+          availableClaims: {
+            ...availableClaims,
+            ...(assuranceClaims.eduperson_assurance
+              ? { eduperson_assurance: assuranceClaims.eduperson_assurance }
+              : {}),
+          },
+          grantedScopes: grantedIdTokenScopes,
+          clientPolicy: clientMetadata,
+          includeScopeClaims: false,
+          requestIntegrityProtected: authCodeData.claimsRequestProtected === true,
+        });
+        if (!requestedIdTokenClaims.ok) {
+          return oauthError(
+            c,
+            requestedIdTokenClaims.error,
+            requestedIdTokenClaims.error_description,
+            400
+          );
+        }
+        idTokenClaims = requestedIdTokenClaims.claims;
+        idTokenAssuranceReleased = Boolean(assuranceClaims.eduperson_assurance);
+      } catch (claimsError) {
+        log.error('Failed to evaluate requested ID token claims', {}, claimsError as Error);
+        return oauthError(c, 'server_error', 'Failed to evaluate requested ID token claims', 500);
+      }
+    }
+
+    const mappedIdTokenClaims = await timeTokenRequestDiagnosticOperation(
+      c,
+      'token_identity_mapping',
+      () =>
+        applyOIDCIdentityMappingToIDTokenClaims(
+          c,
+          tenantId,
+          client_id,
+          clientMetadata,
+          idTokenClaims,
+          splitScope(authCodeData.scope),
+          // The claims request and the client's policy allowed eduperson_assurance already (as
+          // authorize judges it for an ID token): a Destination Profile field naming no scope does
+          // not ask for it again. Every other claim is held to the scopes as before.
+          idTokenAssuranceReleased ? { authorizedClaimNames: ['eduperson_assurance'] } : undefined
+        )
+    );
+    if (!mappedIdTokenClaims.ok) {
+      return mappedIdTokenClaims.response;
+    }
+    idTokenClaims = mappedIdTokenClaims.claims;
+
+    const idTokenConsent = await timeTokenRequestDiagnosticOperation(
+      c,
+      'token_attribute_consent',
+      () =>
+        Promise.resolve(
+          enforceOIDCAttributeReleaseConsentForIDTokenClaims(
+            c,
+            clientMetadata,
+            authCodeData.release_approval,
+            idTokenClaims,
+            mappedIdTokenClaims.optional
+          )
+        )
+    );
+    if (!idTokenConsent.ok) {
+      return idTokenConsent.response;
+    }
+    idTokenClaims = idTokenConsent.claims;
+
+    // A wallet asks for credentials, not an OIDC login: it gets no ID token.
+    let idToken: string | undefined;
+    if (!walletClient) {
+      try {
+        // Check if client requests SD-JWT ID Token (RFC 9901)
+        // SD-JWT for a client that requests it, where the tenant enables it (feature.enable_sd_jwt).
+        const useSDJWT =
+          clientMetadata.id_token_signed_response_type === 'sd-jwt' &&
+          (await resolvePolicyFlags(c.env, getTenantIdFromContext(c))).sdJwt;
+
+        if (useSDJWT) {
+          // Create SD-JWT ID Token with selective disclosure
+          const rawSelectiveClaims = clientMetadata.sd_jwt_selective_claims;
+          const selectiveClaims: string[] = Array.isArray(rawSelectiveClaims)
+            ? rawSelectiveClaims
+            : ['email', 'phone_number', 'address', 'birthdate'];
+          idToken = await createClientSDJWTIDToken(
             c.env,
             tenantId,
             clientMetadata,
             idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
-            idTokenExpiresIn,
+            await lifetimes.idToken(),
+            selectiveClaims,
             {
               userId: authCodeData.sub,
               consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
               releaseApproval: authCodeData.release_approval,
             }
-          )
+          );
+          log.debug('Created SD-JWT ID Token', { clientId: client_id, action: 'SD-JWT' });
+        } else {
+          // For Authorization Code Flow, ID token should only contain standard claims
+          // Scope-based claims (profile, email) are returned from UserInfo endpoint
+          const idTokenExpiresIn = await lifetimes.idToken();
+          idToken = await timeTokenRequestDiagnosticOperation(c, 'token_id_create', () =>
+            createClientIDToken(
+              c.env,
+              tenantId,
+              clientMetadata,
+              idTokenClaims as Omit<IDTokenClaims, 'iat' | 'exp'>,
+              idTokenExpiresIn,
+              {
+                userId: authCodeData.sub,
+                consentGeneration: authCodeData.consent_generation ?? consentWithdrawal.generation,
+                releaseApproval: authCodeData.release_approval,
+              }
+            )
+          );
+        }
+
+        // JWE: Check if client requires ID token encryption (RFC 7516)
+        // Note: SD-JWT can also be encrypted (nested: SD-JWT inside JWE)
+        // Note: clientMetadata was already fetched during client authentication above
+        if (isIDTokenEncryptionRequired(clientMetadata)) {
+          const alg = clientMetadata.id_token_encrypted_response_alg as string;
+          const enc = clientMetadata.id_token_encrypted_response_enc as string;
+
+          // Validate encryption algorithms
+          try {
+            validateJWEOptions(alg, enc);
+          } catch (validationError) {
+            // Security: Log internal details but return generic message to prevent information leakage
+            log.error('Invalid JWE options', { validationError });
+            return c.json(
+              {
+                error: 'invalid_client_metadata',
+                error_description: 'Client encryption configuration is invalid',
+              },
+              400
+            );
+          }
+
+          // Get client's public key for encryption
+          const publicKey = await getClientPublicKey(
+            clientMetadata,
+            undefined,
+            alg as JWEAlgorithm
+          );
+          if (!publicKey) {
+            log.error('Client requires encryption but no public key available', {});
+            return c.json(
+              {
+                error: 'invalid_client_metadata',
+                error_description:
+                  'Client requires ID token encryption but no public key (jwks or jwks_uri) is configured',
+              },
+              400
+            );
+          }
+
+          // Encrypt the signed ID token (nested JWT: JWS inside JWE)
+          try {
+            idToken = await encryptJWT(idToken, publicKey, {
+              alg: alg as JWEAlgorithm,
+              enc: enc as JWEEncryption,
+              cty: 'JWT', // Content type is JWT (the signed ID token)
+              kid: publicKey.kid,
+            });
+          } catch (encryptError) {
+            log.error('Failed to encrypt ID token', {}, encryptError as Error);
+            return c.json(
+              {
+                error: 'server_error',
+                error_description: 'Failed to encrypt ID token',
+              },
+              500
+            );
+          }
+        }
+      } catch (error) {
+        log.error('Failed to create ID token', {}, error as Error);
+        return c.json(
+          {
+            error: 'server_error',
+            error_description: 'Failed to create ID token',
+          },
+          500
         );
       }
-
-      // JWE: Check if client requires ID token encryption (RFC 7516)
-      // Note: SD-JWT can also be encrypted (nested: SD-JWT inside JWE)
-      // Note: clientMetadata was already fetched during client authentication above
-      if (isIDTokenEncryptionRequired(clientMetadata)) {
-        const alg = clientMetadata.id_token_encrypted_response_alg as string;
-        const enc = clientMetadata.id_token_encrypted_response_enc as string;
-
-        // Validate encryption algorithms
-        try {
-          validateJWEOptions(alg, enc);
-        } catch (validationError) {
-          // Security: Log internal details but return generic message to prevent information leakage
-          log.error('Invalid JWE options', { validationError });
-          return c.json(
-            {
-              error: 'invalid_client_metadata',
-              error_description: 'Client encryption configuration is invalid',
-            },
-            400
-          );
-        }
-
-        // Get client's public key for encryption
-        const publicKey = await getClientPublicKey(clientMetadata, undefined, alg as JWEAlgorithm);
-        if (!publicKey) {
-          log.error('Client requires encryption but no public key available', {});
-          return c.json(
-            {
-              error: 'invalid_client_metadata',
-              error_description:
-                'Client requires ID token encryption but no public key (jwks or jwks_uri) is configured',
-            },
-            400
-          );
-        }
-
-        // Encrypt the signed ID token (nested JWT: JWS inside JWE)
-        try {
-          idToken = await encryptJWT(idToken, publicKey, {
-            alg: alg as JWEAlgorithm,
-            enc: enc as JWEEncryption,
-            cty: 'JWT', // Content type is JWT (the signed ID token)
-            kid: publicKey.kid,
-          });
-        } catch (encryptError) {
-          log.error('Failed to encrypt ID token', {}, encryptError as Error);
-          return c.json(
-            {
-              error: 'server_error',
-              error_description: 'Failed to encrypt ID token',
-            },
-            500
-          );
-        }
-      }
-    } catch (error) {
-      log.error('Failed to create ID token', {}, error as Error);
-      return c.json(
-        {
-          error: 'server_error',
-          error_description: 'Failed to create ID token',
-        },
-        500
-      );
     }
-  }
 
-  // Generate Refresh Token
-  // https://tools.ietf.org/html/rfc6749#section-6
-  let refreshToken: string | undefined;
-  let refreshTokenJti: string | undefined;
-  let refreshTokenExpiresIn = configuredRefreshTokenExpiresIn;
-
-  if (shouldIssueRefreshToken) {
-    if (refreshTokenExpiresIn === undefined) {
-      return oauthError(c, 'server_error', 'Failed to load token configuration', 500);
-    }
-    const refreshTokenTtl = refreshTokenExpiresIn;
-    const refreshTokenSubject = await sealedTokenSubject(
-      c,
-      tenantId,
-      client_id,
-      issuedSub,
-      authCodeData.sub
+    // A0: the admission again before a refresh token family is created (a transition may have
+    // landed since the first one), so a refusal or an outage here leaves no family behind.
+    const codeRecheck = await recheckBound(c.env, codeBoundSubject, codeAdmission.recheck).catch(
+      () => 'unavailable' as const
     );
-    if (!refreshTokenSubject.ok) return refreshTokenSubject.response;
-    try {
-      const refreshTokenClaims = {
-        iss: getRequestIssuer(c),
-        // The sub the app receives and the sealed account reference (the rotator below keeps the
-        // account's id).
-        ...refreshTokenSubject.claims,
-        aud: client_id,
-        scope: authCodeData.scope,
-        client_id: client_id,
-        resource_aud: audienceResolution.audience,
-        ...(dpopJkt || authorizationCodeMTLSThumbprint
-          ? {
-              cnf: {
-                ...(dpopJkt ? { jkt: dpopJkt } : {}),
-                ...(authorizationCodeMTLSThumbprint
-                  ? { 'x5t#S256': authorizationCodeMTLSThumbprint }
-                  : {}),
-              },
-            }
-          : {}),
-      };
-
-      // V2/V3: Register with RefreshTokenRotator first to get version
-      // V3: Uses sharded DO instances for horizontal scaling
-      let rtv: number = 1; // Default version for new family
-      let familyResult: Awaited<ReturnType<typeof createRefreshTokenFamily>> | undefined;
-
-      if (c.env.REFRESH_TOKEN_ROTATOR) {
-        try {
-          familyResult = await timeTokenRequestDiagnosticOperation(c, 'token_refresh_family', () =>
-            createRefreshTokenFamily(c.env, {
-              userId: authCodeData.sub,
-              clientId: client_id,
-              scope: authCodeData.scope,
-              ttl: refreshTokenTtl,
-              tenantId: getTenantIdFromContext(c),
-              resourceAudience: audienceResolution.audience,
-              // How the user authenticated, so a refresh issues tokens that say the same and keeps
-              // to the assurance this grant met.
-              // The ID token's values as issued (after any claims-request rule omitted one), so a
-              // refreshed ID token says what this one said.
-              authContext: {
-                ...(typeof idTokenClaims.auth_time === 'number'
-                  ? { auth_time: idTokenClaims.auth_time }
-                  : {}),
-                ...(typeof idTokenClaims.acr === 'string' ? { acr: idTokenClaims.acr } : {}),
-                ...(Array.isArray(idTokenClaims.amr)
-                  ? {
-                      amr: idTokenClaims.amr.filter(
-                        (method): method is string => typeof method === 'string'
-                      ),
-                    }
-                  : {}),
-                // The access token's authentication time, as the first access token gets it
-                // whenever assurance claims are on (whatever the code recorded).
-                assurance_auth_time: authCodeData.auth_time,
-                ...(authCodeData.aal
-                  ? {
-                      aal: authCodeData.aal,
-                      ...(authCodeData.assurance_acr
-                        ? { assurance_acr: authCodeData.assurance_acr }
-                        : {}),
-                      ...(authCodeData.assurance_amr
-                        ? { assurance_amr: authCodeData.assurance_amr }
-                        : {}),
-                    }
-                  : {}),
-                ...(authCodeData.pushed_signed_request ? { pushed_signed_request: true } : {}),
-              },
-              consentGeneration: consentWithdrawal.generation,
-              // Kept by the family, so its refreshes release what the authorization approved.
-              releaseApproval: authCodeData.release_approval ?? [],
-              // The sub the ID token carries for this app, which every refresh must give again.
-              issuedSubject: issuedSub,
-            })
-          );
-          refreshTokenJti = familyResult.jti;
-        } catch (error) {
-          log.error('Failed to register refresh token family', {}, error as Error);
-          return c.json(
-            {
-              error: 'server_error',
-              error_description: 'Failed to register refresh token',
-            },
-            500
-          );
-        }
-        rtv = familyResult.family.version;
-
-        const familyWithdrawn = familyConsentGenerationError(
-          c,
-          await confirmFamilyConsentGeneration(c, authCtx.coreAdapter, {
-            tenantId: getTenantIdFromContext(c),
-            userId: authCodeData.sub,
-            clientId: client_id,
-            generation: consentWithdrawal.generation,
-            familyJti: familyResult.jti,
-          })
-        );
-        if (familyWithdrawn) return familyWithdrawn;
-
-        // Keep issuance non-blocking while extending the Worker event until the index write settles.
-        c.executionCtx.waitUntil(
-          recordTokenFamilyIndex(
-            authCtx.coreAdapter,
-            getTenantIdFromContext(c),
-            refreshTokenJti,
-            authCodeData.sub,
-            client_id,
-            familyResult.resolution.generation,
-            refreshTokenTtl
+    if (codeRecheck !== 'allow') {
+      await abandonIssued('Authorization grant revoked during token issuance', {
+        revokeAccess: true,
+      });
+      return codeRecheck === 'deny'
+        ? oauthError(
+            c,
+            'invalid_grant',
+            'The provided authorization grant is invalid, expired, or revoked',
+            400
           )
-        );
-      } else {
-        refreshTokenJti = `rt_${crypto.randomUUID()}`;
-      }
-
-      // Create JWT with rtv (Refresh Token Version) claim
-      const result = await timeTokenRequestDiagnosticOperation(c, 'token_refresh_create', () =>
-        createRefreshToken(
-          refreshTokenClaims,
-          privateKey,
-          keyId,
-          refreshTokenTtl,
-          refreshTokenJti,
-          rtv // V2: Include version for theft detection
-        )
-      );
-      refreshToken = result.token;
-      // V2: Family is already registered via RefreshTokenRotator DO above
-      // No need to call storeRefreshToken() - it was a V1 artifact
-    } catch (error) {
-      log.error('Failed to create refresh token', {}, error as Error);
-      return c.json(
-        {
-          error: 'server_error',
-          error_description: 'Failed to create refresh token',
-        },
-        500
-      );
+        : oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
     }
-  } else {
-    log.debug('Skipped refresh token for browser public client policy', {
-      clientId: client_id,
-      browserPublicClientMode,
-      browserRefreshTokenPolicy,
-      tokenType,
-      action: 'TokenIssuance',
+
+    // Generate Refresh Token
+    // https://tools.ietf.org/html/rfc6749#section-6
+    let refreshToken: string | undefined;
+    let refreshTokenJti: string | undefined;
+    let refreshTokenExpiresIn = configuredRefreshTokenExpiresIn;
+    const codeObligations = (): RegisterIssuedTokensV2Request => ({
+      tenantId: getTenantIdFromContext(c),
+      code: validCode,
+      redemptionId: redemptionId ?? '',
+      accessTokenJti: tokenJti,
+      accessTokenExpiresAtMs,
+      ...(refreshTokenJti
+        ? { refresh: { jti: refreshTokenJti, owner: authCodeData.sub, clientId: client_id } }
+        : {}),
     });
-  }
-
-  // Authorization code has been consumed and marked as used by AuthCodeStore DO
-  // Per RFC 6749 Section 4.1.2: Authorization codes are single-use
-  // The DO guarantees atomic consumption and replay attack detection
-  //
-  // RFC 6749 Section 4.1.2: Register issued token JTIs for replay attack revocation
-  // "If an authorization code is used more than once, the authorization server
-  //  MUST deny the request and SHOULD revoke (when possible) all tokens
-  //  previously issued based on that authorization code."
-  //
-  // This registration enables token revocation when a replay attack is detected.
-  // The additional DO hop is acceptable as it's required for OIDC Conformance.
-  try {
-    const registrationAccepted = await timeTokenRequestDiagnosticOperation(
-      c,
-      'token_code_register',
-      () => authCodeStore.registerIssuedTokensRpc(validCode, tokenJti, refreshTokenJti)
-    );
-    if (registrationAccepted === false) {
-      await Promise.allSettled([
-        revokeToken(
-          c.env,
-          tokenJti,
-          expiresIn,
-          'Authorization code replay raced token issuance',
-          getTenantIdFromContext(c)
-        ),
+    const revokeMintedTokens = (reason: string) =>
+      Promise.allSettled([
+        revokeToken(c.env, tokenJti, expiresIn, reason, getTenantIdFromContext(c)),
         ...(refreshTokenJti
           ? [
               revokeToken(
                 c.env,
                 refreshTokenJti,
                 refreshTokenExpiresIn ?? 86400 * 30,
-                'Authorization code replay raced token issuance',
+                reason,
                 getTenantIdFromContext(c)
               ),
             ]
           : []),
       ]);
-      return oauthError(
-        c,
-        'invalid_grant',
-        'The provided authorization grant is invalid, expired, or revoked',
-        400
-      );
-    }
-  } catch (error) {
-    log.error(
-      'Failed to register token JTIs for replay attack revocation',
-      { action: 'RFC6749-4.1.2' },
-      error as Error
-    );
-    await Promise.allSettled([
-      revokeToken(
-        c.env,
-        tokenJti,
-        expiresIn,
-        'Authorization code token registration failed',
-        getTenantIdFromContext(c)
-      ),
-      ...(refreshTokenJti
-        ? [
-            revokeToken(
-              c.env,
-              refreshTokenJti,
-              refreshTokenExpiresIn ?? 86400 * 30,
-              'Authorization code token registration failed',
-              getTenantIdFromContext(c)
-            ),
-          ]
-        : []),
-    ]);
-    return oauthError(c, 'server_error', 'Failed to finalize token issuance', 500);
-  }
 
-  // OIDC Session Management: Register session-client association for logout
-  // This enables frontchannel/backchannel logout to notify the correct RPs
-  log.debug('Session-client check', {
-    sidPresent: !!authCodeData.sid,
-    dbPresent: !!authCtx.coreAdapter,
-    action: 'Logout',
-  });
-  if (authCodeData.sessionId && authCodeData.sid) {
-    try {
-      log.debug('Attempting to register session-client', {
-        sid: authCodeData.sid,
-        clientId: client_id,
-        action: 'Logout',
-      });
-      const registrationInput = {
-        session_id: authCodeData.sessionId,
-        client_id: client_id,
-        oidc_sid: authCodeData.sid,
-        // The sub the ID token above carries for this app (after its identity mapping), so the
-        // logout token names the user as the app knows them.
-        ...(typeof idTokenClaims.sub === 'string' ? { oidc_sub: idTokenClaims.sub } : {}),
-      };
-      const storeRegistrationPromise = registerSessionClientInStore(
-        c.env,
+    if (shouldIssueRefreshToken) {
+      if (refreshTokenExpiresIn === undefined) {
+        return oauthError(c, 'server_error', 'Failed to load token configuration', 500);
+      }
+      const refreshTokenTtl = refreshTokenExpiresIn;
+      const refreshTokenSubject = await sealedTokenSubject(
+        c,
         tenantId,
-        registrationInput
-      )
-        .then((result) => {
-          if (!result) {
-            return;
+        client_id,
+        issuedSub,
+        authCodeData.sub
+      );
+      if (!refreshTokenSubject.ok) return refreshTokenSubject.response;
+      try {
+        const refreshTokenClaims = {
+          iss: getRequestIssuer(c),
+          // The sub the app receives and the sealed account reference (the rotator below keeps the
+          // account's id).
+          ...refreshTokenSubject.claims,
+          aud: client_id,
+          scope: authCodeData.scope,
+          client_id: client_id,
+          resource_aud: audienceResolution.audience,
+          ...(dpopJkt || authorizationCodeMTLSThumbprint
+            ? {
+                cnf: {
+                  ...(dpopJkt ? { jkt: dpopJkt } : {}),
+                  ...(authorizationCodeMTLSThumbprint
+                    ? { 'x5t#S256': authorizationCodeMTLSThumbprint }
+                    : {}),
+                },
+              }
+            : {}),
+        };
+
+        // V2/V3: Register with RefreshTokenRotator first to get version
+        // V3: Uses sharded DO instances for horizontal scaling
+        let rtv: number = 1; // Default version for new family
+        let familyResult: Awaited<ReturnType<typeof createRefreshTokenFamily>> | undefined;
+
+        if (c.env.REFRESH_TOKEN_ROTATOR) {
+          try {
+            familyResult = await timeTokenRequestDiagnosticOperation(
+              c,
+              'token_refresh_family',
+              () =>
+                createRefreshTokenFamily(c.env, {
+                  userId: authCodeData.sub,
+                  clientId: client_id,
+                  scope: authCodeData.scope,
+                  ttl: refreshTokenTtl,
+                  tenantId: getTenantIdFromContext(c),
+                  resourceAudience: audienceResolution.audience,
+                  // How the user authenticated, so a refresh issues tokens that say the same and keeps
+                  // to the assurance this grant met.
+                  // The ID token's values as issued (after any claims-request rule omitted one), so a
+                  // refreshed ID token says what this one said.
+                  authContext: {
+                    ...(typeof idTokenClaims.auth_time === 'number'
+                      ? { auth_time: idTokenClaims.auth_time }
+                      : {}),
+                    ...(typeof idTokenClaims.acr === 'string' ? { acr: idTokenClaims.acr } : {}),
+                    ...(Array.isArray(idTokenClaims.amr)
+                      ? {
+                          amr: idTokenClaims.amr.filter(
+                            (method): method is string => typeof method === 'string'
+                          ),
+                        }
+                      : {}),
+                    // The access token's authentication time, as the first access token gets it
+                    // whenever assurance claims are on (whatever the code recorded).
+                    assurance_auth_time: authCodeData.auth_time,
+                    ...(authCodeData.aal
+                      ? {
+                          aal: authCodeData.aal,
+                          ...(authCodeData.assurance_acr
+                            ? { assurance_acr: authCodeData.assurance_acr }
+                            : {}),
+                          ...(authCodeData.assurance_amr
+                            ? { assurance_amr: authCodeData.assurance_amr }
+                            : {}),
+                        }
+                      : {}),
+                    ...(authCodeData.pushed_signed_request ? { pushed_signed_request: true } : {}),
+                  },
+                  consentGeneration: consentWithdrawal.generation,
+                  // Kept by the family, so its refreshes release what the authorization approved.
+                  releaseApproval: authCodeData.release_approval ?? [],
+                  // The sub the ID token carries for this app, which every refresh must give again.
+                  issuedSubject: issuedSub,
+                  // A0: the family carries the code's admitted bound; an unbounded code's family takes
+                  // the rotator's Tier-2 bound.
+                  ...(codePlan.kind === 'admit' && codeAdmission.decision.kind === 'bound'
+                    ? { bound: { kind: 'bound' as const, ms: codeAdmission.decision.ms } }
+                    : {}),
+                })
+            );
+            refreshTokenJti = familyResult.jti;
+          } catch (error) {
+            log.error('Failed to register refresh token family', {}, error as Error);
+            return c.json(
+              {
+                error: 'server_error',
+                error_description: 'Failed to register refresh token',
+              },
+              500
+            );
           }
-          log.debug('Successfully registered session-client in DO', {
-            id: result.id,
-            sidPrefix: authCodeData.sid?.substring(0, 25),
-            clientIdPrefix: client_id.substring(0, 25),
-            action: 'Logout',
-          });
-        })
-        .catch((error) => {
-          log.error(
-            'Failed to register session-client in DO',
-            { action: 'Logout' },
-            error as Error
+          rtv = familyResult.family.version;
+          issued.family = { jti: familyResult.jti, version: rtv };
+
+          // A0: the family must hold the admitted bound. A rotator that does not echo it (one that
+          // predates A0 stores `created_at` instead), or echoes another bound, may have let a
+          // revocation since the recheck through: the original bound is checked once more.
+          const suppliedBoundMs =
+            codePlan.kind === 'admit' && codeAdmission.decision.kind === 'bound'
+              ? codeAdmission.decision.ms
+              : undefined;
+          const familyBound = parseStoredFamilyBound(familyResult.family.bound);
+          const boundPersisted =
+            suppliedBoundMs !== undefined
+              ? familyBound?.kind === 'bound' && familyBound.ms === suppliedBoundMs
+              : familyBound !== null;
+          if (!boundPersisted) {
+            const familyCheck = await recheckBound(
+              c.env,
+              codeBoundSubject,
+              codeAdmission.recheck
+            ).catch(() => 'unavailable' as const);
+            if (familyCheck !== 'allow') {
+              await revokeMintedTokens('Authorization grant revoked during token issuance');
+              await abandonIssued('grant_revoked', { revokeAccess: false });
+              return familyCheck === 'deny'
+                ? oauthError(
+                    c,
+                    'invalid_grant',
+                    'The provided authorization grant is invalid, expired, or revoked',
+                    400
+                  )
+                : oauthError(
+                    c,
+                    'temporarily_unavailable',
+                    'Authentication state is unavailable',
+                    503
+                  );
+            }
+          }
+
+          const familyWithdrawn = familyConsentGenerationError(
+            c,
+            await confirmFamilyConsentGeneration(c, authCtx.coreAdapter, {
+              tenantId: getTenantIdFromContext(c),
+              userId: authCodeData.sub,
+              clientId: client_id,
+              generation: consentWithdrawal.generation,
+              familyJti: familyResult.jti,
+            })
           );
+          if (familyWithdrawn) return familyWithdrawn;
+
+          // Keep issuance non-blocking while extending the Worker event until the index write settles.
+          c.executionCtx.waitUntil(
+            recordTokenFamilyIndex(
+              authCtx.coreAdapter,
+              getTenantIdFromContext(c),
+              refreshTokenJti,
+              authCodeData.sub,
+              client_id,
+              familyResult.resolution.generation,
+              refreshTokenTtl
+            )
+          );
+        } else {
+          refreshTokenJti = `rt_${crypto.randomUUID()}`;
+        }
+
+        // Create JWT with rtv (Refresh Token Version) claim
+        const result = await timeTokenRequestDiagnosticOperation(c, 'token_refresh_create', () =>
+          createRefreshToken(
+            refreshTokenClaims,
+            privateKey,
+            keyId,
+            refreshTokenTtl,
+            refreshTokenJti,
+            rtv, // V2: Include version for theft detection
+            { tokenFamily: c.env }
+          )
+        );
+        refreshToken = result.token;
+        // V2: Family is already registered via RefreshTokenRotator DO above
+        // No need to call storeRefreshToken() - it was a V1 artifact
+      } catch (error) {
+        log.error('Failed to create refresh token', {}, error as Error);
+        await abandonIssued('initialization_failed', {
+          revokeAccess: codeAuthorityMode === 'authority',
         });
-      c.executionCtx?.waitUntil(storeRegistrationPromise);
-    } catch (error) {
-      // Log error but don't fail the token request - logout tracking is non-critical
-      log.error('Failed to register session-client', { action: 'Logout' }, error as Error);
+        return c.json(
+          {
+            error: 'server_error',
+            error_description: 'Failed to create refresh token',
+          },
+          500
+        );
+      }
+    } else {
+      log.debug('Skipped refresh token for browser public client policy', {
+        clientId: client_id,
+        browserPublicClientMode,
+        browserRefreshTokenPolicy,
+        tokenType,
+        action: 'TokenIssuance',
+      });
     }
-  } else {
-    log.warn('Skipped session-client registration', {
-      sid: authCodeData.sid,
-      dbAvailable: !!authCtx.coreAdapter,
+
+    // Authorization code has been consumed and marked as used by AuthCodeStore DO
+    // Per RFC 6749 Section 4.1.2: Authorization codes are single-use
+    // The DO guarantees atomic consumption and replay attack detection
+    //
+    // RFC 6749 Section 4.1.2: Register issued token JTIs for replay attack revocation
+    // "If an authorization code is used more than once, the authorization server
+    //  MUST deny the request and SHOULD revoke (when possible) all tokens
+    //  previously issued based on that authorization code."
+    //
+    // This registration enables token revocation when a replay attack is detected.
+    // The additional DO hop is acceptable as it's required for OIDC Conformance.
+    const registration = await timeTokenRequestDiagnosticOperation(c, 'token_code_register', () =>
+      registerCodeTokens(authCodeStore, codeAuthorityMode, codeObligations())
+    );
+    if (registration !== 'registered') {
+      if (registration === 'replayed' || registration === 'invalid') {
+        // A replay raced the issuance. Authority mode: a replayed store already holds the obligations
+        // of these JTIs (a durable attach); the revocations here are only the fast path.
+        await revokeMintedTokens('Authorization code replay raced token issuance');
+        await abandonIssued('code_replay', { revokeAccess: false });
+        return oauthError(
+          c,
+          'invalid_grant',
+          'The provided authorization grant is invalid, expired, or revoked',
+          400
+        );
+      }
+      log.error('Failed to register token JTIs for replay attack revocation', {
+        action: 'RFC6749-4.1.2',
+      });
+      await revokeMintedTokens('Authorization code token registration failed');
+      await abandonIssued('registration_failed', { revokeAccess: false });
+      return registration === 'unavailable'
+        ? oauthError(c, 'temporarily_unavailable', 'Authorization code store is unavailable', 503)
+        : oauthError(c, 'server_error', 'Failed to finalize token issuance', 500);
+    }
+
+    // OIDC Session Management: Register session-client association for logout
+    // This enables frontchannel/backchannel logout to notify the correct RPs
+    log.debug('Session-client check', {
+      sidPresent: !!authCodeData.sid,
+      dbPresent: !!authCtx.coreAdapter,
       action: 'Logout',
     });
-  }
-
-  // Return token response
-  c.header('Cache-Control', 'no-store');
-  c.header('Pragma', 'no-cache');
-
-  const nowEpoch = Math.floor(Date.now() / 1000);
-  const refreshTokenExpiryMetadata = buildRefreshTokenExpiryMetadata(
-    nowEpoch,
-    refreshTokenExpiresIn
-  );
-
-  // Build response object
-  // Note: device_secret is only included when Native SSO is enabled and successfully generated
-  // The device_secret is returned only once and must be securely stored by the client
-  const tokenResponse: Record<string, unknown> = {
-    access_token: accessToken,
-    token_type: tokenType, // 'Bearer' or 'DPoP' depending on DPoP usage
-    expires_in: expiresIn,
-    ...(idToken !== undefined && { id_token: idToken }),
-    ...(refreshToken && { refresh_token: refreshToken }),
-    ...refreshTokenExpiryMetadata,
-    scope: authCodeData.scope, // OAuth 2.0 spec: include scope for clarity
-  };
-
-  // OIDC Native SSO 1.0: Include device_secret if generated
-  if (deviceSecret) {
-    tokenResponse.device_secret = deviceSecret;
-    if (issuedDeviceSecretEntity) {
-      Object.assign(
-        tokenResponse,
-        buildNativeSSOInstallationMetadata(
-          issuedDeviceSecretEntity,
-          client_id,
-          clientMetadata,
-          Date.now()
+    if (authCodeData.sessionId && authCodeData.sid) {
+      try {
+        log.debug('Attempting to register session-client', {
+          sid: authCodeData.sid,
+          clientId: client_id,
+          action: 'Logout',
+        });
+        const registrationInput = {
+          session_id: authCodeData.sessionId,
+          client_id: client_id,
+          oidc_sid: authCodeData.sid,
+          // The sub the ID token above carries for this app (after its identity mapping), so the
+          // logout token names the user as the app knows them.
+          ...(typeof idTokenClaims.sub === 'string' ? { oidc_sub: idTokenClaims.sub } : {}),
+        };
+        const storeRegistrationPromise = registerSessionClientInStore(
+          c.env,
+          tenantId,
+          registrationInput
         )
+          .then((result) => {
+            if (!result) {
+              return;
+            }
+            log.debug('Successfully registered session-client in DO', {
+              id: result.id,
+              sidPrefix: authCodeData.sid?.substring(0, 25),
+              clientIdPrefix: client_id.substring(0, 25),
+              action: 'Logout',
+            });
+          })
+          .catch((error) => {
+            log.error(
+              'Failed to register session-client in DO',
+              { action: 'Logout' },
+              error as Error
+            );
+          });
+        c.executionCtx?.waitUntil(storeRegistrationPromise);
+      } catch (error) {
+        // Log error but don't fail the token request - logout tracking is non-critical
+        log.error('Failed to register session-client', { action: 'Logout' }, error as Error);
+      }
+    } else {
+      log.warn('Skipped session-client registration', {
+        sid: authCodeData.sid,
+        dbAvailable: !!authCtx.coreAdapter,
+        action: 'Logout',
+      });
+    }
+
+    // Return token response
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    const refreshTokenExpiryMetadata = buildRefreshTokenExpiryMetadata(
+      nowEpoch,
+      refreshTokenExpiresIn
+    );
+
+    // Build response object
+    // Note: device_secret is only included when Native SSO is enabled and successfully generated
+    // The device_secret is returned only once and must be securely stored by the client
+    const tokenResponse: Record<string, unknown> = {
+      access_token: accessToken,
+      token_type: tokenType, // 'Bearer' or 'DPoP' depending on DPoP usage
+      expires_in: expiresIn,
+      ...(idToken !== undefined && { id_token: idToken }),
+      ...(refreshToken && { refresh_token: refreshToken }),
+      ...refreshTokenExpiryMetadata,
+      scope: authCodeData.scope, // OAuth 2.0 spec: include scope for clarity
+    };
+
+    // OIDC Native SSO 1.0: Include device_secret if generated
+    if (deviceSecret) {
+      tokenResponse.device_secret = deviceSecret;
+      if (issuedDeviceSecretEntity) {
+        Object.assign(
+          tokenResponse,
+          buildNativeSSOInstallationMetadata(
+            issuedDeviceSecretEntity,
+            client_id,
+            clientMetadata,
+            Date.now()
+          )
+        );
+      }
+    }
+
+    // RFC 9396: Include authorization_details if present in the authorization request
+    if (authCodeData.authorizationDetails) {
+      try {
+        tokenResponse.authorization_details = JSON.parse(authCodeData.authorizationDetails);
+      } catch {
+        // If parsing fails, include as-is (should not happen as it was validated)
+        log.warn('Failed to parse authorization_details, including as string', { action: 'RAR' });
+      }
+    }
+
+    // Publish token events (non-blocking, use waitUntil to ensure completion)
+    c.executionCtx.waitUntil(
+      samlDrAll([
+        publishEvent(c, {
+          type: TOKEN_EVENTS.ACCESS_ISSUED,
+          tenantId,
+          data: {
+            jti: tokenJti,
+            clientId: client_id,
+            userId: authCodeData.sub,
+            scopes: authCodeData.scope.split(' '),
+            expiresAt: nowEpoch + expiresIn,
+            grantType: 'authorization_code',
+          } satisfies TokenEventData,
+        }).catch((err: unknown) => {
+          log.error(
+            'Failed to publish token.access.issued event',
+            { action: 'Event' },
+            err as Error
+          );
+        }),
+        // Only for a refresh token actually issued (none without offline_access for OIDC).
+        ...(refreshTokenJti
+          ? [
+              publishEvent(c, {
+                type: TOKEN_EVENTS.REFRESH_ISSUED,
+                tenantId,
+                data: {
+                  jti: refreshTokenJti,
+                  clientId: client_id,
+                  userId: authCodeData.sub,
+                  scopes: authCodeData.scope.split(' '),
+                  grantType: 'authorization_code',
+                } satisfies TokenEventData,
+              }).catch((err: unknown) => {
+                log.error(
+                  'Failed to publish token.refresh.issued event',
+                  { action: 'Event' },
+                  err as Error
+                );
+              }),
+            ]
+          : []),
+        // ID Token issued event (OIDC flows always include ID token)
+        publishEvent(c, {
+          type: TOKEN_EVENTS.ID_ISSUED,
+          tenantId,
+          data: {
+            clientId: client_id,
+            userId: authCodeData.sub,
+            grantType: 'authorization_code',
+          } satisfies TokenEventData,
+        }).catch((err: unknown) => {
+          log.error('Failed to publish token.id.issued event', { action: 'Event' }, err as Error);
+        }),
+      ])
+    );
+
+    issued.published = true;
+    return c.json(tokenResponse);
+  } finally {
+    // The one guarantee: tokens minted here and not published are abandoned (authority mode; a
+    // legacy store keeps today's explicit revocations only).
+    if (!issued.published && !issued.settled && codeAuthorityMode === 'authority') {
+      await abandonIssued('token_issuance_failed', { revokeAccess: true }).catch(
+        (error: unknown) => {
+          log.error('Failed to abandon unpublished tokens', {}, error as Error);
+        }
       );
     }
   }
-
-  // RFC 9396: Include authorization_details if present in the authorization request
-  if (authCodeData.authorizationDetails) {
-    try {
-      tokenResponse.authorization_details = JSON.parse(authCodeData.authorizationDetails);
-    } catch {
-      // If parsing fails, include as-is (should not happen as it was validated)
-      log.warn('Failed to parse authorization_details, including as string', { action: 'RAR' });
-    }
-  }
-
-  // Publish token events (non-blocking, use waitUntil to ensure completion)
-  c.executionCtx.waitUntil(
-    samlDrAll([
-      publishEvent(c, {
-        type: TOKEN_EVENTS.ACCESS_ISSUED,
-        tenantId,
-        data: {
-          jti: tokenJti,
-          clientId: client_id,
-          userId: authCodeData.sub,
-          scopes: authCodeData.scope.split(' '),
-          expiresAt: nowEpoch + expiresIn,
-          grantType: 'authorization_code',
-        } satisfies TokenEventData,
-      }).catch((err: unknown) => {
-        log.error('Failed to publish token.access.issued event', { action: 'Event' }, err as Error);
-      }),
-      // Only for a refresh token actually issued (none without offline_access for OIDC).
-      ...(refreshTokenJti
-        ? [
-            publishEvent(c, {
-              type: TOKEN_EVENTS.REFRESH_ISSUED,
-              tenantId,
-              data: {
-                jti: refreshTokenJti,
-                clientId: client_id,
-                userId: authCodeData.sub,
-                scopes: authCodeData.scope.split(' '),
-                grantType: 'authorization_code',
-              } satisfies TokenEventData,
-            }).catch((err: unknown) => {
-              log.error(
-                'Failed to publish token.refresh.issued event',
-                { action: 'Event' },
-                err as Error
-              );
-            }),
-          ]
-        : []),
-      // ID Token issued event (OIDC flows always include ID token)
-      publishEvent(c, {
-        type: TOKEN_EVENTS.ID_ISSUED,
-        tenantId,
-        data: {
-          clientId: client_id,
-          userId: authCodeData.sub,
-          grantType: 'authorization_code',
-        } satisfies TokenEventData,
-      }).catch((err: unknown) => {
-        log.error('Failed to publish token.id.issued event', { action: 'Event' }, err as Error);
-      }),
-    ])
-  );
-
-  return c.json(tokenResponse);
 }
 
 /**
@@ -4712,6 +5049,70 @@ async function handleRefreshTokenGrant(
   if (refreshTokenData.client_id !== client_id) {
     return oauthError(c, 'invalid_grant', 'Refresh token was issued to a different client', 400);
   }
+
+  // A0: the family's bound (§3.7). A malformed one is refused and the family revoked, never a 503;
+  // a refused admission revokes the exact current family (an old rotator: by the family's first
+  // JTI, never by user, which could end a family issued since).
+  const familySubject = { tenantId, userId: refreshTokenData.sub };
+  const revokeCurrentFamily = (lastJti: string, familyVersion: number, reason: string) =>
+    revokeExactRefreshFamily(c.env, {
+      tenantId,
+      clientId: client_id,
+      userId: refreshTokenData.sub,
+      locatorJti: lastJti,
+      current: { lastJti, version: familyVersion },
+      ...(refreshTokenData.family_first_jti ? { firstJti: refreshTokenData.family_first_jti } : {}),
+      reason,
+    })
+      .then((outcome) => {
+        if (outcome === 'skipped') {
+          log.warn('Refresh token family left to its refused admission (no exact revocation)', {
+            metric: 'refresh_family_exact_revocation_unavailable',
+          });
+        }
+      })
+      .catch((error: unknown) => {
+        log.error('Failed to revoke the refresh token family', {}, error as Error);
+      });
+  const familyPlan = familyBoundPlan(refreshTokenData);
+  let familyAdmission = await admitFamilyBound(c.env, familySubject, familyPlan);
+  if (familyAdmission.outcome === 'unavailable') {
+    return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+  }
+  if (familyAdmission.outcome === 'deny') {
+    log.warn('Refresh token family refused at admission', { code: familyAdmission.reason });
+    await revokeCurrentFamily(jti, version, familyAdmission.reason);
+    return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
+  }
+  let familyClampStale = false;
+  if (familyAdmission.legacyClampMs !== undefined) {
+    // A pre-A0 family: its admitted `created_at` is clamped and persisted at this first admission.
+    const clamp = await persistLegacyFamilyClamp(c.env, {
+      tenantId,
+      clientId: client_id,
+      userId: refreshTokenData.sub,
+      lastJti: jti,
+      version,
+      boundMs: familyAdmission.legacyClampMs,
+    });
+    if (clamp.kind === 'unavailable') {
+      return oauthError(c, 'temporarily_unavailable', 'Refresh token store is unavailable', 503);
+    }
+    if (clamp.kind === 'clamped') {
+      familyAdmission = {
+        ...familyAdmission,
+        decision: { kind: 'bound', ms: clamp.ms },
+        recheck: clamp.ms,
+      };
+    }
+    // not_current: the rotation below decides (a stale token); unsupported: an old rotator.
+    // Known roll-out limit: an old rotator leaves the clamp unpersisted, so until the rotator code
+    // updates, a legacy family keeps being admitted by `created_at`; exact continuity starts once
+    // the clamp is stored.
+    familyClampStale = clamp.kind === 'not_current';
+  }
+  const familyMint = familyAdmission.decision;
+  const familyRecheck = familyAdmission.recheck;
 
   // FAL3: only a family a pushed, signed authorization request began. One another grant began, or
   // one made before its grant recorded this, has no such evidence.
@@ -5116,7 +5517,8 @@ async function handleRefreshTokenGrant(
       privateKey,
       keyId,
       expiresIn,
-      regionAwareJti
+      regionAwareJti,
+      { ...mintBoundOptions(familyMint), tokenFamily: c.env }
     );
     accessToken = result.token;
     accessTokenJti = result.jti;
@@ -5247,6 +5649,34 @@ async function handleRefreshTokenGrant(
   // is explicitly prohibited by the security profile.
   const rotationEnabled = !prohibitRefreshTokenRotation && (await lifetimes.refreshRotation());
 
+  const revokeMintedAccessToken = (reason: string) =>
+    revokeToken(c.env, accessTokenJti, expiresIn, reason, tenantId).catch((error: unknown) => {
+      log.error('Failed to revoke the minted access token', {}, error as Error);
+    });
+
+  // A0: the admission again, after the access token is minted and before the family is rotated
+  // (admit -> mint -> recheck -> rotate -> publish). The bound is carried unchanged and consumers
+  // refuse `bound <= epoch`, so a revoking transition after this recheck is caught by every consumer
+  // exactly as one right after publication would be: a recheck after the commit adds no safety and
+  // could only lose the grant (a committed successor never returned). Here a refusal or an outage
+  // leaves the family untouched; the same refresh token works on a retry. A pre-A0 family whose
+  // clamp found the token stale is refused when no rotation is left to decide. (The legacy clamp
+  // write stays before the mint: it only lowers the bound and is idempotent.)
+  const familyRecheckOutcome =
+    familyClampStale && !rotationEnabled
+      ? ('stale' as const)
+      : await recheckBound(c.env, familySubject, familyRecheck).catch(() => 'unavailable' as const);
+  if (familyRecheckOutcome !== 'allow') {
+    await revokeMintedAccessToken('Refresh token grant revoked during token issuance');
+    if (familyRecheckOutcome === 'unavailable') {
+      return oauthError(c, 'temporarily_unavailable', 'Authentication state is unavailable', 503);
+    }
+    if (familyRecheckOutcome === 'deny') {
+      await revokeCurrentFamily(jti, version, 'grant_revoked');
+    }
+    return oauthError(c, 'invalid_grant', 'Refresh token is invalid or expired', 400);
+  }
+
   let newRefreshToken: string;
   // The refresh token's remaining lifetime: from the family after a rotation (it may slide), else
   // whichever ends first of the presented token and its family (a token that is not rotated
@@ -5333,11 +5763,14 @@ async function handleRefreshTokenGrant(
         keyId,
         refreshTokenExpiresIn,
         newRefreshTokenJti,
-        newVersion // V2: Include version in JWT
+        newVersion, // V2: Include version in JWT
+        { tokenFamily: c.env }
       );
       newRefreshToken = result.token;
     } catch (error) {
       log.error('Failed to rotate refresh token', {}, error as Error);
+      // The access token minted for this request is never returned.
+      await revokeMintedAccessToken('Refresh token rotation failed');
       c.header('Cache-Control', 'no-store');
       c.header('Pragma', 'no-cache');
 
