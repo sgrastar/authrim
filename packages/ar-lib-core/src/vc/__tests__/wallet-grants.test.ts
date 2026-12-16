@@ -190,6 +190,13 @@ describe('effectiveCodePurpose', () => {
   it('derives the administrator purpose only for an exact administrator code of the default server', () => {
     const legacy = { subjectType: 'admin_user', authorizationServer: 'default', scope: ADMIN };
     expect(effectiveCodePurpose(legacy)).toBe('admin_credential');
+    // A stored scope may carry surrounding spaces; more than one scope is not derived.
+    expect(effectiveCodePurpose({ subjectType: 'admin_user', scope: ` ${ADMIN} ` })).toBe(
+      'admin_credential'
+    );
+    expect(
+      effectiveCodePurpose({ subjectType: 'admin_user', scope: `${ADMIN} openid` })
+    ).toBeUndefined();
     // A record from before the authorization server existed is the default one.
     expect(effectiveCodePurpose({ subjectType: 'admin_user', scope: ADMIN })).toBe(
       'admin_credential'

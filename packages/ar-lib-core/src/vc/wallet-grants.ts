@@ -136,6 +136,12 @@ export interface WalletGrantCodeFields {
  * written before purposes existed). The end-user purpose is never derived: a code without it is
  * never an identity grant.
  */
+/** Exactly one scope, tolerating the surrounding spaces a stored scope may carry. */
+function isExactlyScope(scope: string | undefined, expected: string): boolean {
+  const scopes = (scope ?? '').split(' ').filter(Boolean);
+  return scopes.length === 1 && scopes[0] === expected;
+}
+
 export function effectiveCodePurpose(
   record: WalletGrantCodeFields
 ): WalletGrantPurpose | undefined {
@@ -143,7 +149,7 @@ export function effectiveCodePurpose(
   if (
     record.subjectType === 'admin_user' &&
     (record.authorizationServer ?? 'default') === 'default' &&
-    record.scope === ADMIN_CREDENTIAL_SCOPE
+    isExactlyScope(record.scope, ADMIN_CREDENTIAL_SCOPE)
   ) {
     return 'admin_credential';
   }
