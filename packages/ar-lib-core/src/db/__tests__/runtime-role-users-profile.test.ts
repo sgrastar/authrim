@@ -117,7 +117,7 @@ describe('the Admin API Core writer role at the users level', () => {
     'users'
   );
 
-  it('is the clients grant set plus the user create and delete writes', () => {
+  it('is the clients grant set plus the user create, update, lifecycle and delete writes', () => {
     expect(users.slice(0, clients.length)).toEqual(clients);
     expect(users.slice(clients.length)).toEqual([
       `GRANT INSERT ON TABLE "identity_onboarding_operations" TO "${CORE_WRITER}"`,
@@ -125,7 +125,7 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT INSERT ON TABLE "identity_subjects" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("primary_account_id", "lifecycle_state", "display_label", "locale", "zoneinfo", "profile_json", "deleted_at", "updated_at") ON TABLE "identity_subjects" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
-      `GRANT UPDATE ("lifecycle_state", "display_label", "metadata_json", "email_verified", "phone_number_verified", "pii_field_keys_json", "directory_publication_state", "custom_fields_json", "deleted_at", "updated_at") ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("lifecycle_state", "display_label", "metadata_json", "version", "email_verified", "phone_number_verified", "pii_field_keys_json", "directory_publication_state", "custom_fields_json", "deleted_at", "updated_at") ON TABLE "identity_accounts" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "subject_account_links" TO "${CORE_WRITER}"`,
       `GRANT INSERT ON TABLE "contact_points" TO "${CORE_WRITER}"`,
       `GRANT UPDATE ("subject_id", "account_id", "contact_type", "purpose", "normalized_hash", "value_storage_ref", "display_label", "is_primary", "verification_state", "lifecycle_state", "updated_at", "deleted_at") ON TABLE "contact_points" TO "${CORE_WRITER}"`,
@@ -135,7 +135,7 @@ describe('the Admin API Core writer role at the users level', () => {
       `GRANT DELETE ON TABLE "role_assignments" TO "${CORE_WRITER}"`,
       `GRANT DELETE ON TABLE "group_memberships" TO "${CORE_WRITER}"`,
       `GRANT INSERT, DELETE ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
-      `GRANT UPDATE ("user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
+      `GRANT UPDATE ("input_revision", "user_id", "result_json", "unknown_groups_json", "binding_ref", "publication_generation", "cursor_id", "status", "lease_token", "lease_until", "error_code", "updated_at") ON TABLE "dynamic_group_evaluations" TO "${CORE_WRITER}"`,
     ]);
     const writes = users.slice(clients.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
@@ -228,7 +228,7 @@ describe('the Admin API PII writer role', () => {
     PII_WRITER
   );
 
-  it('reads what the PII reader reads, and writes exactly the user create and delete rows', () => {
+  it('reads what the PII reader reads, and writes exactly the user create, update and delete rows', () => {
     expect(users.slice(0, reader.length)).toEqual(reader);
     expect(users.slice(reader.length)).toEqual([
       `GRANT INSERT ON TABLE "account_pii_records" TO "${PII_WRITER}"`,
@@ -236,6 +236,7 @@ describe('the Admin API PII writer role', () => {
       `GRANT INSERT, DELETE ON TABLE "pii_erasure_tombstones" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("retention_until", "email_blind_index", "deleted_at", "deleted_by", "deletion_reason", "deletion_metadata_json", "updated_at") ON TABLE "pii_erasure_tombstones" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("state", "consumed_at", "challenge_verifier", "raw_payload_json", "projections_json", "raw_values_erased_at", "error_code", "lease_owner", "lease_expires_at", "next_attempt_at", "updated_at") ON TABLE "pii_identity_operations" TO "${PII_WRITER}"`,
+      `GRANT INSERT ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("status", "last_error", "lock_owner", "lock_expires_at", "next_attempt_at", "updated_at") ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
       `GRANT UPDATE ("old_value_json", "new_value_json", "raw_values_erased_at") ON TABLE "pii_audit_events" TO "${PII_WRITER}"`,
       `GRANT DELETE ON TABLE "linked_identities" TO "${PII_WRITER}"`,
@@ -245,8 +246,13 @@ describe('the Admin API PII writer role', () => {
     ]);
     const writes = users.slice(reader.length).join('\n');
     expect(writes).not.toMatch(FORBIDDEN);
-    // No outbox row is created by a resumed creation.
-    expect(writes).not.toMatch(/INSERT[^\n]*"pii_event_outbox"/u);
+    // The one PII outbox INSERT is the update's `account.updated` row (S6 PR 3): no other PII
+    // table gains an INSERT beyond the record and the tombstone.
+    expect(writes.match(/GRANT INSERT[^\n]*/gu)).toEqual([
+      `GRANT INSERT ON TABLE "account_pii_records" TO "${PII_WRITER}"`,
+      `GRANT INSERT, DELETE ON TABLE "pii_erasure_tombstones" TO "${PII_WRITER}"`,
+      `GRANT INSERT ON TABLE "pii_event_outbox" TO "${PII_WRITER}"`,
+    ]);
   });
 
   it('holds no table right unless enabled, and exists only at the users level', () => {

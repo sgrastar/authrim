@@ -866,6 +866,14 @@ export interface Env extends LogIcebergSettingsEnv {
   ADMIN_WEBAUTHN_CHALLENGE_STORE?: AdminWebAuthnChallengeStore;
   ADMIN_API_MODE?: string;
   /**
+   * Deployment composition only (never KV; set per request by the AWS Admin API ingress at
+   * `m5_users`): exactly `aws_m5_users` refuses an admin user update that changes the e-mail
+   * address or whose tenant has an active custom claim schema (ar-management
+   * aws-admin-user-update-restrictions.ts). Unset (Cloudflare): no such refusal. Any other value
+   * refuses every admin user update.
+   */
+  ADMIN_USER_UPDATE_RESTRICTIONS?: string;
+  /**
    * Deployment composition only (never KV): exactly `enabled` lets a read-only Admin API also take
    * the three setup-token enrolment requests (see middleware/admin-api-read-only.ts).
    */

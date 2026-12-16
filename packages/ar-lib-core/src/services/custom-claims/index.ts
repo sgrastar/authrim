@@ -68,6 +68,7 @@ export {
 } from './enum-options';
 export {
   CustomFieldAccountRemovedError,
+  CustomFieldWriteFencedError,
   clearUserCustomFields,
   deleteUserCustomFieldValue,
   mutateUserCustomFields,
@@ -84,6 +85,7 @@ export {
 export {
   validateCustomClaimWrite,
   persistCustomClaimWrite,
+  customClaimCopyStep,
   getMissingRequiredCustomClaims,
   collectMissingRequiredCustomClaims,
   type ValidateCustomClaimWriteParams,

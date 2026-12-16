@@ -1,18 +1,24 @@
 /**
- * The AWS Admin API's scheduled task (spec S6 PR 2b 7.3): one tick, every 15 minutes, finishes
- * what a request of the `m5_users` profile left behind, in this order:
+ * The AWS Admin API's scheduled task (spec S6 PR 2b 7.3, S6 PR 3 §4): one tick, every 15 minutes,
+ * finishes what a request of the `m5_users` profile left behind, in this order:
  *
  * 1. prune: the expiry of webhook e-mail snapshots on the PII store (one page);
  * 2. recovery: account deletions that stopped part way (`processAccountDeletionRecovery`);
  * 3. routing: the directory routing outbox (publication and removal rows) and the account
  *    lifecycle events, with the shard cursor always at the start (one source shard: nothing to
- *    page, and the processor's own cursor would make every second run an empty pass).
+ *    page, and the processor's own cursor would make every second run an empty pass);
+ * 4. settlement: account lifecycle audit intents left without an outcome (a create, update,
+ *    suspend, lock, activate or delete whose request ended before its outcome record), each
+ *    settled against its account's Core as the Cloudflare five-minute admin job settles them
+ *    (sweepAccountLifecycleIntents), one intent per unit, from a cursor in the cursor store.
  *
  * Time: each stage gets an absolute deadline measured from the tick's start (AWS_ADMIN_TASK_BOUNDS_MS)
  * that keeps one planned unit of every later stage in reserve; after each stage has had its first
- * chance, the time left goes to routing, then recovery, then prune. A stage's existing deadline
- * check runs before each unit (one deletion, one outbox row, one lifecycle event, one prune row);
- * a unit is never stopped part way.
+ * chance, the time left goes to routing (before settlement's first chance), then recovery, then
+ * prune. Settlement's first chance runs until its own deadline or until no intent is left (its
+ * units are short; a backlog of intents is drained before the leftover recovery). A stage's
+ * deadline check runs before each unit (one deletion, one outbox row, one lifecycle event, one
+ * prune row, one intent); a unit is never stopped part way.
  *
  * What the bounds are and are not: they are a plan, not a proof. The planned unit times (W_*) are
  * the spec's statement counts at the 6.875 s statement cap; a real deletion or publication runs
@@ -36,9 +42,13 @@
  * and removed by the routing stage of the same tick. The result holds counts and flags only.
  */
 import {
+  accountLifecycleAuditStore,
   ensureDatabaseAdapter,
   pruneExpiredAccountWebhookSnapshots,
   accountWebhookSnapshotPruneCursorKey,
+  sweepAccountLifecycleIntents,
+  type AccountLifecycleAuditStore,
+  type DatabaseAdapter,
   type Env,
 } from '@authrim/ar-lib-core';
 import {
@@ -47,6 +57,7 @@ import {
 } from './account-deletion-recovery';
 import { accountStoreResolverFromEnv } from './account-store-resolver';
 import { createRoutingOutboxProcessor } from './directory-scheduled';
+import { accountStoreHolding } from './rbac-account-stores';
 
 /** The one event the task function accepts (the schedule's input). */
 export const AWS_ADMIN_TASK_EVENT = Object.freeze({
@@ -67,20 +78,38 @@ export function isAwsAdminTaskEvent(event: unknown): boolean {
 
 /**
  * Milliseconds after the tick's start (spec 7.3). Planned unit times at the 6.875 s statement cap:
- * W_prune_row 7 s, W_recovery 351 s, W_life 21 s, W_pub 241 s, W_routing_first 269 s (a plan, not
- * a worst case: see the module comment).
+ * W_prune_row 7 s, W_recovery 351 s, W_life 21 s, W_pub 241 s, W_routing_first 269 s, W_settle
+ * 90 s and W_settle_first 104 s (a plan, not a worst case: see the module comment).
+ *
+ * W_settle, one intent, 13 statements: the pending-intent page read (Admin), the account's Core
+ * found among the tenant's stores (one read per store; one store on AWS), the fence insert and the
+ * marker read (Core), the outcome record (≈ 6: the log store's preparation reads, the batch of the
+ * receipt and the record, the read-back), the existence check after a failed record, the marker
+ * acknowledgement (Core) and the cursor write: 13 × 6.875 = 89.4, rounded up to 90 s.
+ * W_settle_first adds the stage's bookkeeping before its first unit (the position read and the
+ * unit record, 2 statements, 14 s): 104 s.
+ *
+ * With every statement at the cap and a backlog in every stage: prune ends by 74; recovery's first
+ * item starts by 88 (< 116), its last before 116, so it ends before 467; routing starts before
+ * 467, its runnable check and one lifecycle event end before 495, so a publication row starts
+ * before 495 and ends before 736; settlement starts before 736, its first intent before 750, and
+ * it ends before 840. Each stage completes at least one unit per tick.
  */
 export const AWS_ADMIN_TASK_BOUNDS_MS = Object.freeze({
   /** The tick's end (the function's timeout is 900 s). */
   tick: 840_000,
   /** Prune: its 60 s slice; no row starts after it. */
   pruneRows: 60_000,
-  /** Recovery: no item starts after 840 − W_recovery − W_routing_first. */
-  recoveryItems: 220_000,
-  /** Routing: the stage starts only before 840 − W_routing_first. */
-  routingStart: 571_000,
-  /** Routing: no row starts after 840 − W_pub. */
-  routingRows: 599_000,
+  /** Recovery: no item starts after 840 − W_recovery − W_routing_first − W_settle_first. */
+  recoveryItems: 116_000,
+  /** Routing: the stage starts only before 840 − W_routing_first − W_settle_first. */
+  routingStart: 467_000,
+  /** Routing: no row starts after 840 − W_pub − W_settle_first. */
+  routingRows: 495_000,
+  /** Settlement: the stage starts only before 840 − W_settle_first. */
+  settlementStart: 736_000,
+  /** Settlement: no intent starts after 840 − W_settle. */
+  settlementItems: 750_000,
   /** Leftover recovery: no item starts after 840 − W_recovery. */
   leftoverRecoveryItems: 489_000,
   /**
@@ -96,7 +125,10 @@ const ROUTING_ROW_LIMIT = 100;
 /** The key of the unit a stage started (cleared when the stage returns). */
 export const AWS_ADMIN_TASK_UNIT_KEY = 'admin_task_unit';
 
-export type AwsAdminTaskStage = 'prune' | 'recovery' | 'routing';
+/** The settlement stage's cursor (an intent ID; empty: from the start). */
+export const AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY = 'account-lifecycle:intent-sweep-cursor';
+
+export type AwsAdminTaskStage = 'prune' | 'recovery' | 'routing' | 'settlement';
 
 /** Where the cursors and the unit record live (AWS: the state database's transient store). */
 export interface AwsAdminTaskStateStore {
@@ -120,11 +152,12 @@ export interface AwsAdminTaskStageRun {
   more: boolean;
 }
 
-/** The three stages; production uses the shared functions, tests may replace them. */
+/** The four stages; production uses the shared functions, tests may replace them. */
 export interface AwsAdminTaskStages {
   prune(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   recovery(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   routing(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
+  settlement(input: { deadlineMs: number; clock: () => number }): Promise<AwsAdminTaskStageRun>;
   /** The opaque position a stage starts from (its cursor), for the unit record. */
   position(stage: AwsAdminTaskStage): Promise<string>;
 }
@@ -156,6 +189,7 @@ export interface AwsAdminTaskTickResult {
   prune: AwsAdminTaskStageResult;
   recovery: AwsAdminTaskStageResult;
   routing: AwsAdminTaskStageResult;
+  settlement: AwsAdminTaskStageResult;
   /** Units found again where the previous tick had left them unfinished. */
   unfinished_repeats: number;
 }
@@ -176,6 +210,43 @@ async function opaqueId(stage: AwsAdminTaskStage, position: string): Promise<str
   return Array.from(new Uint8Array(digest).slice(0, 12), (byte) =>
     byte.toString(16).padStart(2, '0')
   ).join('');
+}
+
+/**
+ * The settlement stage's loop: one intent per unit (sweepAccountLifecycleIntents with a page of
+ * one, past the cursor), the deadline checked before each, the cursor saved after each. An intent
+ * passed over (no Core holds it) or failing moves the cursor on, so it never holds up the rest.
+ * When no intent is left past the cursor the cursor is cleared: the next tick starts its pass from
+ * the beginning (intents passed over are tried again then, as on Cloudflare).
+ */
+export async function settleAccountLifecycleIntentsUntil(input: {
+  store: AccountLifecycleAuditStore;
+  resolveCore: (tenantId: string, userId: string) => Promise<DatabaseAdapter | null>;
+  state: AwsAdminTaskStateStore;
+  deadlineMs: number;
+  clock: () => number;
+}): Promise<AwsAdminTaskStageRun> {
+  let after = (await input.state.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)) || null;
+  let units = 0;
+  let failed = 0;
+  for (;;) {
+    if (input.clock() >= input.deadlineMs) return { units, failed, more: true };
+    const swept = await sweepAccountLifecycleIntents({
+      store: input.store,
+      resolveCore: input.resolveCore,
+      after,
+      now: input.clock(),
+      limit: 1,
+    });
+    if (swept.next === null) {
+      if (after !== null) await input.state.put(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY, '');
+      return { units, failed, more: false };
+    }
+    units += 1;
+    failed += swept.failed;
+    after = swept.next;
+    await input.state.put(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY, after);
+  }
 }
 
 /** The production stages over the admin Env (spec 7.3). */
@@ -241,9 +312,27 @@ export function createAwsAdminTaskStages(input: {
       });
       return { units: result.processedRows, failed: 0, more: result.processedRows > 0 };
     },
+    async settlement({ deadlineMs, clock }) {
+      // Each intent's Core among the tenant's own account stores (the account store port), the
+      // removed accounts included: not through Lookup routing, which a completed deletion has
+      // retired. An account two stores hold is refused (accountStoreHolding throws), counted as
+      // failed and passed over; one no store holds is passed over and stays for an operator.
+      return settleAccountLifecycleIntentsUntil({
+        store: accountLifecycleAuditStore(taskEnv),
+        resolveCore: (intentTenantId, userId) =>
+          intentTenantId === tenantId
+            ? accountStoreHolding(taskEnv, tenantId, userId, { includeDeleted: true })
+            : Promise.resolve(null),
+        state,
+        deadlineMs,
+        clock,
+      });
+    },
     async position(stage) {
       if (stage === 'recovery')
         return (await state.get(ACCOUNT_DELETION_RECOVERY_CURSOR_KEY)) ?? '';
+      if (stage === 'settlement')
+        return (await state.get(AWS_ADMIN_TASK_SETTLEMENT_CURSOR_KEY)) ?? '';
       if (stage === 'prune') {
         const positions: string[] = [];
         for (const source of await piiSources())
@@ -278,6 +367,7 @@ export async function runAwsAdminTaskTick(
     prune: { units: 0, failed: 0, skipped_for_time: false },
     recovery: { units: 0, failed: 0, skipped_for_time: false },
     routing: { units: 0, failed: 0, skipped_for_time: false },
+    settlement: { units: 0, failed: 0, skipped_for_time: false },
     unfinished_repeats: 0,
   };
   // The unit the previous tick left unfinished, if it was killed inside one. Matched at most
@@ -342,9 +432,12 @@ export async function runAwsAdminTaskTick(
   const pruned = await run('prune', at(bounds.pruneRows));
   const recovered = await run('recovery', at(bounds.recoveryItems));
   let routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
-  // Leftover time: routing (while its last call found work), recovery, then prune.
+  // Leftover time: routing (while its last call found work), within settlement's reservation.
   while (routed?.more && clock() < at(bounds.routingStart))
     routed = await run('routing', at(bounds.routingRows), at(bounds.routingStart));
+  // Settlement's first chance: until no intent is left or its deadline.
+  await run('settlement', at(bounds.settlementItems), at(bounds.settlementStart));
+  // Leftover time: recovery, then prune.
   if (recovered?.more && clock() < at(bounds.leftoverRecoveryItems))
     await run('recovery', at(bounds.leftoverRecoveryItems));
   let prunedMore = pruned?.more ?? false;

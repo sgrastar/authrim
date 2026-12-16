@@ -1151,12 +1151,17 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     {
       // The graph's account and its runtime fields (resume); the directory publication state;
       // the lifecycle CAS (core-store.ts); the deletion's acceptance and custom field erasure.
+      // The admin user update (S6 PR 3) adds `version`: the copy of the built-in profile values
+      // into their schema-managed copies (mutateUserCustomFields' compare-and-set), proven by the
+      // AWS PostgreSQL user-update test. An environment initialised with the older `users`
+      // manifest fails the grant readiness check until its grants are applied again.
       table: 'identity_accounts',
       tablePrivileges: ['INSERT'],
       updatableColumns: [
         'lifecycle_state',
         'display_label',
         'metadata_json',
+        'version',
         'email_verified',
         'phone_number_verified',
         'pii_field_keys_json',
@@ -1223,10 +1228,17 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     },
     {
       // deleteAccountAuthorizationRows (DELETE) and the evaluation tombstone (INSERT ... ON
-      // CONFLICT DO UPDATE): the tenant metadata store is the Core database on AWS.
+      // CONFLICT DO UPDATE): the tenant metadata store is the Core database on AWS. The admin
+      // user update (S6 PR 3) adds `input_revision`: its group-input boundary
+      // (beginGroupInputBoundary) bumps it through bumpGroupInputRevisionStatement's ON CONFLICT,
+      // and the boundary's settlement bumps it again (proven by the AWS PostgreSQL user-update
+      // test). Widening this list changes the `users` grant digest: an environment initialised
+      // with the older `users` manifest fails the grant readiness check until its grants are
+      // applied again.
       table: 'dynamic_group_evaluations',
       tablePrivileges: ['INSERT', 'DELETE'],
       updatableColumns: [
+        'input_revision',
         'user_id',
         'result_json',
         'unknown_groups_json',
@@ -1320,8 +1332,14 @@ export const PII_RUNTIME_PERMISSION_MANIFEST = {
       ],
     },
     {
-      // The freeze's block of the replacements' outbox rows.
+      // The freeze's block of the replacements' outbox rows. INSERT: the admin user update
+      // (S6 PR 3) copies the built-in profile values into their schema-managed copies
+      // (persistCustomClaimWrite through mutateAccountPiiRecord), whose batch carries the
+      // `account.updated` row (buildPiiAccountWebhookOutboxInsert); proven by the AWS PostgreSQL
+      // user-update test. An environment initialised with the older `users` manifest fails the
+      // grant readiness check until its grants are applied again.
       table: 'pii_event_outbox',
+      tablePrivileges: ['INSERT'],
       updatableColumns: [
         'status',
         'last_error',

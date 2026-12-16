@@ -480,6 +480,35 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         return { created: false, graph: null, profileAttributeCount: 0, contactPointCount: 0 };
       }
 
+      // The admin update's own method: only the submitted fields of an existing user.
+      async updateExistingUser(input: any) {
+        const fields = Object.entries(input.changes.fields ?? {});
+        const current = canonicalRuntimeUsers.get(input.userId);
+        if (current)
+          canonicalRuntimeUsers.set(input.userId, {
+            ...current,
+            ...Object.fromEntries(fields),
+            ...(input.changes.emailVerified !== undefined
+              ? { email_verified: input.changes.emailVerified ? 1 : 0 }
+              : {}),
+            ...(input.changes.phoneNumberVerified !== undefined
+              ? { phone_number_verified: input.changes.phoneNumberVerified ? 1 : 0 }
+              : {}),
+          });
+        return {
+          status: 'ran',
+          operationId: 'operation-test',
+          phases: {
+            core: 'applied',
+            pii: fields.length > 0 ? 'applied' : 'not_needed',
+            references: 'confirmed',
+            copies: input.copies ? 'applied' : 'not_needed',
+          },
+          piiFieldsChanged: fields.map(([field]) => field),
+          recordOutcome: async () => true,
+        };
+      }
+
       async deleteRuntimeUser(userId: string) {
         canonicalRuntimeUsers.set(userId, {
           ...(canonicalRuntimeUsers.get(userId) ?? { id: userId }),
@@ -5293,10 +5322,9 @@ describe('Admin API Handlers', () => {
           user: expect.objectContaining({ registration_state: 'guest', user_type: 'end_user' }),
         })
       );
-      expect(canonicalRuntimeUsers.get(userId)).toMatchObject({
-        registration_state: 'guest',
-        user_type: 'end_user',
-      });
+      // The classification is not stored (an existing account's type is never rewritten by an
+      // update); the registration stays the guest's.
+      expect(canonicalRuntimeUsers.get(userId)).toMatchObject({ registration_state: 'guest' });
     });
 
     it('rejects attempts to set registration_state through profile updates', async () => {
