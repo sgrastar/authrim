@@ -12,5 +12,7 @@
   "authorizationServer": "default",
   "subjectType": "admin_user",
   "resource": "https://op.example.com",
-  "used": false
+  "used": false,
+  "purpose": "admin_credential",
+  "walletInstanceKeyThumbprint": "TTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTTT"
 }

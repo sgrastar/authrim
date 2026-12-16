@@ -55,6 +55,9 @@ const code = (overrides: object = {}) =>
     scope: 'authrim_admin_credential',
     redirectUri: REDIRECT,
     dpopJkt: 'jkt-1',
+    // As the code store reports an administrator's code (it always names both).
+    subjectType: 'admin_user',
+    authorizationServer: 'default',
     ...overrides,
   });
 

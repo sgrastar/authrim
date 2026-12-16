@@ -35,6 +35,14 @@ export class PostgresAuthorizationCodeStore {
       request.codeChallenge.length > 256 ||
       (request.authorizationServer !== undefined && request.authorizationServer !== 'default') ||
       (request.subjectType !== undefined && request.subjectType !== 'end_user') ||
+      // Wallet grants (phase 1B) are not part of the AWS profile: a purpose, a wallet binding or
+      // end-user credential digest fields must never be persisted here by accident.
+      request.purpose !== undefined ||
+      request.walletInstanceKeyThumbprint !== undefined ||
+      request.claimsDigest !== undefined ||
+      request.claimsDigestKeyGeneration !== undefined ||
+      request.policyRevision !== undefined ||
+      request.consentId !== undefined ||
       ttlSeconds > MAX_CODE_TTL_SECONDS ||
       maxCodesPerUser > 10_000
     ) {

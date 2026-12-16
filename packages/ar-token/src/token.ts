@@ -173,6 +173,11 @@ import {
   isWalletClient,
   walletScopeAllowed,
   isWalletOnlyScope,
+  enabledWalletGrants,
+  type ExpectedWalletGrant,
+  type WalletGrantPurpose,
+  effectiveCodePurpose,
+  walletGrantMatches,
   authenticateConfidentialOAuthClient,
   isDeviceCodePublicClient,
   validateRegisteredClientAuthenticationMethod,
@@ -237,7 +242,7 @@ import {
   DEFAULT_ID_JAG_CONFIG,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
-import { issueAdminCredentialGrantToken } from './admin-credential-grant';
+import { issueWalletCredentialGrantToken } from './wallet-credential-grant';
 import {
   NATIVE_SSO_ID_TOKEN_CLOCK_SKEW_SECONDS,
   buildNativeSSOInstallationMetadata,
@@ -1532,7 +1537,9 @@ async function resolveClientAssertionValidationOptions(
 async function authenticateTokenWallet(
   c: Context<{ Bindings: Env }>,
   clientMetadata: ClientMetadata
-): Promise<{ presented: false } | { presented: true; response?: Response }> {
+): Promise<
+  { presented: false } | { presented: true; response?: Response; instanceKeyThumbprint?: string }
+> {
   const headers = { get: (name: string) => c.req.header(name) ?? null };
   if (!hasWalletAttestationHeaders(headers)) return { presented: false };
   const wallet = await authenticateWalletClient({
@@ -1542,7 +1549,17 @@ async function authenticateTokenWallet(
     issuer: getRequestIssuer(c),
     clientId: clientMetadata.client_id,
   });
-  if (wallet.ok) return { presented: true };
+  if (wallet.ok) {
+    // The attested instance key: an end-user wallet grant must be redeemed by the instance that
+    // pushed the request. (Mocks and older verifiers may not return one.)
+    const { instanceKeyThumbprint } = wallet as { instanceKeyThumbprint?: unknown };
+    return {
+      presented: true,
+      ...(typeof instanceKeyThumbprint === 'string' && instanceKeyThumbprint !== ''
+        ? { instanceKeyThumbprint }
+        : {}),
+    };
+  }
   moduleLogger.warn('Wallet attestation refused', { reason: wallet.error });
   return {
     presented: true,
@@ -1550,6 +1567,35 @@ async function authenticateTokenWallet(
       wallet.error === 'wallet_allowlist_unavailable'
         ? oauthError(c, 'temporarily_unavailable', 'Client authentication is unavailable', 503)
         : oauthError(c, 'invalid_client', 'Client authentication failed', 401),
+  };
+}
+
+/**
+ * What the token endpoint asks the code store to check about a code's subject and wallet grant.
+ * Ordinary clients: an end user's code, no grants. Wallets: the enabled grants, the presented
+ * instance key, and the single subject type while the enabled grants share one.
+ */
+function walletConsumeExpectations(
+  walletClient: boolean,
+  presentedInstanceKeyThumbprint: string | undefined
+): {
+  expectedSubjectType?: 'end_user' | 'admin_user';
+  expectedGrants?: ExpectedWalletGrant[];
+  presentedWalletInstanceKeyThumbprint?: string;
+} {
+  if (!walletClient) return { expectedSubjectType: 'end_user' };
+  const grants = enabledWalletGrants();
+  const subjectTypes = new Set(grants.map((grant) => grant.subjectType));
+  return {
+    ...(subjectTypes.size === 1 ? { expectedSubjectType: [...subjectTypes][0] } : {}),
+    expectedGrants: grants.map(({ scope, subjectType, purpose }) => ({
+      scope,
+      subjectType,
+      purpose,
+    })),
+    ...(presentedInstanceKeyThumbprint !== undefined
+      ? { presentedWalletInstanceKeyThumbprint: presentedInstanceKeyThumbprint }
+      : {}),
   };
 }
 
@@ -1889,6 +1935,15 @@ interface AuthCodeStoreResponse {
   sid?: string; // OIDC Session Management: Session ID for RP-Initiated Logout
   sessionId?: string; // Internal OP session storage key
   authorizationDetails?: string; // RFC 9396: Rich Authorization Requests (JSON string)
+  subjectType?: 'end_user' | 'admin_user'; // Whose sign-in produced the code
+  authorizationServer?: string;
+  // Wallet grants (phase 1B): all absent on a code of any other kind.
+  purpose?: WalletGrantPurpose;
+  walletInstanceKeyThumbprint?: string;
+  claimsDigest?: string;
+  claimsDigestKeyGeneration?: number;
+  policyRevision?: number;
+  consentId?: string;
   // Present when replay attack is detected (RFC 6749 Section 4.1.2)
   replayAttack?: {
     accessTokenJti?: string;
@@ -2502,6 +2557,9 @@ async function handleAuthorizationCodeGrant(
   if (walletAuthentication.presented && walletAuthentication.response) {
     return walletAuthentication.response;
   }
+  const presentedWalletInstanceKeyThumbprint = walletAuthentication.presented
+    ? walletAuthentication.instanceKeyThumbprint
+    : undefined;
   const clientAuthenticationPolicy = await timeTokenRequestDiagnosticOperation(
     c,
     'token_client_auth_policy',
@@ -2670,9 +2728,11 @@ async function handleAuthorizationCodeGrant(
         clientId: client_id,
         codeVerifier: code_verifier,
         expectedAuthorizationServer: 'default',
-        // A wallet redeems only a code an administrator's sign-in produced (the credential grant);
-        // every other client only one an end user's sign-in produced.
-        expectedSubjectType: walletClient ? 'admin_user' : 'end_user',
+        // A wallet redeems only a code of one of the enabled wallet grants; every other client
+        // only one an end user's sign-in produced. While the enabled grants share one subject
+        // type (administrators only), it is also sent as the code store's older, single check, so
+        // a code store that predates `expectedGrants` still holds the line during a rolling deploy.
+        ...walletConsumeExpectations(walletClient, presentedWalletInstanceKeyThumbprint),
         ...(redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI
           ? {}
           : { expectedResource: authorizationGrantResource }),
@@ -2807,6 +2867,15 @@ async function handleAuthorizationCodeGrant(
       consent_generation: consumedData.consentGeneration, // Its consent withdrawal generation
       // The claim names its information release was approved for.
       release_approval: readReleaseApproval(consumedData.releaseApproval),
+      // Wallet grants: what the code is for and whose sign-in produced it (re-checked below).
+      subject_type: consumedData.subjectType,
+      authorization_server: consumedData.authorizationServer,
+      purpose: consumedData.purpose,
+      wallet_instance_key_thumbprint: consumedData.walletInstanceKeyThumbprint,
+      claims_digest: consumedData.claimsDigest,
+      claims_digest_key_generation: consumedData.claimsDigestKeyGeneration,
+      policy_revision: consumedData.policyRevision,
+      consent_id: consumedData.consentId,
     };
   } catch (error) {
     // RPC throws error for invalid codes (not found, already consumed, PKCE mismatch, client mismatch)
@@ -2903,11 +2972,36 @@ async function handleAuthorizationCodeGrant(
 
   // A wallet (attestation-authenticated client) only redeems a code from the pushed, DPoP-bound
   // code flow for credential scopes: never one from Direct Auth or one without a key binding.
+  // The code's (scope, subject type, purpose) must be an enabled wallet grant, and for an
+  // end-user grant the redeeming instance is the one that pushed the request. The code store
+  // checked both before it spent the code; an older one does not, so they are checked again.
+  const walletCodePurpose = effectiveCodePurpose({
+    scope: authCodeData.scope,
+    subjectType: authCodeData.subject_type,
+    authorizationServer: authCodeData.authorization_server ?? 'default',
+    purpose: authCodeData.purpose,
+  });
+  const walletCodeSubjectType = authCodeData.subject_type;
+  const acceptedWalletGrant =
+    walletCodePurpose !== undefined &&
+    walletCodeSubjectType !== undefined &&
+    walletGrantMatches(enabledWalletGrants(), {
+      scope: authCodeData.scope,
+      subjectType: walletCodeSubjectType,
+      authorizationServer: authCodeData.authorization_server ?? 'default',
+      purpose: authCodeData.purpose,
+    }) &&
+    (walletCodePurpose !== 'end_user_identity_credential' ||
+      (authCodeData.wallet_instance_key_thumbprint !== undefined &&
+        authCodeData.wallet_instance_key_thumbprint === presentedWalletInstanceKeyThumbprint))
+      ? { purpose: walletCodePurpose, subjectType: walletCodeSubjectType }
+      : undefined;
   if (
     walletClient &&
     (redirect_uri === DIRECT_AUTH_GRANT_REDIRECT_URI ||
       !authCodeData.dpopJkt ||
-      !walletScopeAllowed(authCodeData.scope))
+      !walletScopeAllowed(authCodeData.scope) ||
+      !acceptedWalletGrant)
   ) {
     return oauthError(c, 'invalid_grant', 'Authorization code is not valid for this client', 400);
   }
@@ -2949,6 +3043,9 @@ async function handleAuthorizationCodeGrant(
   // An administrator credential grant has no end-user account behind it: it leaves the end-user
   // token steps below and gets its own short-lived, DPoP-bound access token.
   if (walletClient) {
+    if (!acceptedWalletGrant) {
+      return oauthError(c, 'invalid_grant', 'Authorization code is not valid for this client', 400);
+    }
     const [grantKeyResult, grantTtlResult] = await Promise.allSettled([
       getSigningKeyFromKeyManager(c.env, tenantId),
       tokenLifetimes(c, tenantId, client_id).access(),
@@ -2963,7 +3060,7 @@ async function handleAuthorizationCodeGrant(
       // Used once, at the credential endpoint; its revocation record (an hour) must outlast it.
       600
     );
-    const grant = await issueAdminCredentialGrantToken(c, {
+    const grant = await issueWalletCredentialGrantToken(c, {
       tenantId,
       clientId: client_id,
       audience: audienceResolution.audience,
@@ -2976,6 +3073,8 @@ async function handleAuthorizationCodeGrant(
       keyId: grantKeyResult.value.kid,
       expiresIn: grantExpiresIn,
       tokenType: dpopProof ? 'DPoP' : 'Bearer',
+      purpose: acceptedWalletGrant.purpose,
+      subjectType: acceptedWalletGrant.subjectType,
       registerIssuedToken: async (jti) =>
         (await authCodeStore.registerIssuedTokensRpc(validCode, jti, undefined)) !== false,
     });

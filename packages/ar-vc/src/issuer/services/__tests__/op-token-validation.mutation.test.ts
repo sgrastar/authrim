@@ -101,6 +101,40 @@ beforeEach(() => {
 });
 
 describe('validateOpAccessToken: request and header', () => {
+  it('reports the grant claims when the token has both, and none when it has neither', async () => {
+    const withGrant = await validate(
+      await sign({
+        authrim_grant_purpose: 'admin_credential',
+        authrim_grant_subject_type: 'admin_user',
+      })
+    );
+    expect(withGrant).toMatchObject({
+      valid: true,
+      purpose: 'admin_credential',
+      subjectType: 'admin_user',
+    });
+    const without = await validate(await sign());
+    expect(without).toMatchObject({ valid: true });
+    expect(without).not.toHaveProperty('purpose');
+    expect(without).not.toHaveProperty('subjectType');
+  });
+
+  it.each([
+    ['one claim only (purpose)', { authrim_grant_purpose: 'admin_credential' }],
+    ['one claim only (subject type)', { authrim_grant_subject_type: 'admin_user' }],
+    [
+      'an unknown purpose',
+      { authrim_grant_purpose: 'x', authrim_grant_subject_type: 'admin_user' },
+    ],
+    [
+      'an unknown subject type',
+      { authrim_grant_purpose: 'admin_credential', authrim_grant_subject_type: 'x' },
+    ],
+    ['non-string values', { authrim_grant_purpose: 1, authrim_grant_subject_type: ['admin_user'] }],
+  ])('refuses %s', async (_name, claimsOverride) => {
+    expect(await validate(await sign(claimsOverride))).toEqual(failure('Invalid grant purpose'));
+  });
+
   it('names its logger module', () => {
     expect(loggerModuleNames).toContain('VCI-OP-TOKEN');
   });

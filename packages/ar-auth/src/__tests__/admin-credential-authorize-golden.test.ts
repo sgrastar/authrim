@@ -3,7 +3,7 @@
  * code store (golden `admin-code-store-request.json`), and that it consumes the pushed request
  * whatever that request carries (a record from before the wallet fields existed included).
  *
- * B3 adds `purpose` and the wallet instance key thumbprint to this golden, and nothing else.
+ * B3 added `purpose` to this golden, and `walletInstanceKeyThumbprint` when the pushed record had one.
  */
 import { Hono } from 'hono';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -129,6 +129,29 @@ describe('administrator credential code request (golden)', () => {
       ...(readGolden('admin-code-store-request.json') as Record<string, unknown>),
       pushedSignedRequest: true,
     });
+  });
+
+  it('adds the instance key of the pushed record to the code, and only that', async () => {
+    mocks.consumePar.mockResolvedValue({
+      tenant_id: 'default',
+      client_id: 'keyring-wallet',
+      wallet_authenticated: true,
+      wallet_instance_key_thumbprint: 'T'.repeat(43),
+    });
+    await run();
+    expect(goldenView({ ...storedCodeRequest(), authTime: undefined })).toEqual({
+      ...(readGolden('admin-code-store-request.json') as Record<string, unknown>),
+      walletInstanceKeyThumbprint: 'T'.repeat(43),
+    });
+  });
+
+  it('ignores a malformed instance key in the pushed record', async () => {
+    for (const bad of [42, '', null, { a: 1 }]) {
+      mocks.storeCode.mockClear();
+      mocks.consumePar.mockResolvedValue({ wallet_instance_key_thumbprint: bad });
+      await run();
+      expect(storedCodeRequest()).not.toHaveProperty('walletInstanceKeyThumbprint');
+    }
   });
 
   it('consumes the pushed request for this client and the default authorization server', async () => {

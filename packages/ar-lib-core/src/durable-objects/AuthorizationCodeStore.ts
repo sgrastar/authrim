@@ -26,6 +26,13 @@ import type { ActorContext } from '../actor';
 import { CloudflareActorContext } from '../actor';
 import { createLogger, type Logger } from '../utils/logger';
 import { isValidTenantIdentifier } from '../utils/tenant-request-policy';
+import {
+  IDENTITY_CREDENTIAL_SCOPE,
+  effectiveCodePurpose,
+  walletGrantMatches,
+  type ExpectedWalletGrant,
+  type WalletGrantPurpose,
+} from '../vc/wallet-grants';
 
 export type AuthorizationCodeSubjectType = 'end_user' | 'admin_user';
 export type AuthorizationServerKind = 'default' | 'admin_agent';
@@ -66,6 +73,15 @@ export interface AuthorizationCode {
   agentConsentVersion?: number;
   consentGeneration?: number; // The user's consent withdrawal generation for the client
   releaseApproval?: string[]; // Claim names the information release was approved for
+  /** What the code is for (wallet grants only); absent on legacy and ordinary codes. */
+  purpose?: WalletGrantPurpose;
+  /** The wallet's attested instance key thumbprint, from the consumed PAR record. */
+  walletInstanceKeyThumbprint?: string;
+  /** End-user identity purpose only: hex HMAC of the claims the code was granted for. */
+  claimsDigest?: string;
+  claimsDigestKeyGeneration?: number;
+  policyRevision?: number;
+  consentId?: string;
   used: boolean;
   expiresAt: number;
   createdAt: number;
@@ -73,6 +89,74 @@ export interface AuthorizationCode {
   issuedAccessTokenJti?: string;
   issuedRefreshTokenJti?: string;
   replayDetectedBeforeTokenRegistration?: boolean;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value !== '';
+}
+
+/** The wallet grant fields of a stored code, only the ones present (records stay unchanged). */
+function walletGrantResponseFields(stored: AuthorizationCode): Partial<ConsumeCodeResponse> {
+  return {
+    ...(stored.purpose !== undefined ? { purpose: stored.purpose } : {}),
+    ...(stored.walletInstanceKeyThumbprint !== undefined
+      ? { walletInstanceKeyThumbprint: stored.walletInstanceKeyThumbprint }
+      : {}),
+    ...(stored.claimsDigest !== undefined ? { claimsDigest: stored.claimsDigest } : {}),
+    ...(stored.claimsDigestKeyGeneration !== undefined
+      ? { claimsDigestKeyGeneration: stored.claimsDigestKeyGeneration }
+      : {}),
+    ...(stored.policyRevision !== undefined ? { policyRevision: stored.policyRevision } : {}),
+    ...(stored.consentId !== undefined ? { consentId: stored.consentId } : {}),
+  };
+}
+
+/**
+ * The invariants of the wallet grant fields, checked when a code is stored: a purpose only with
+ * the subject type, authorization server and (for the identity purpose) the binding and
+ * eligibility fields it needs, and none of those fields without their purpose.
+ */
+function assertValidWalletGrantFields(request: StoreCodeRequest): void {
+  const subjectType = request.subjectType ?? 'end_user';
+  const authorizationServer = request.authorizationServer ?? 'default';
+  const digestFieldPresent =
+    request.claimsDigest !== undefined ||
+    request.claimsDigestKeyGeneration !== undefined ||
+    request.policyRevision !== undefined ||
+    request.consentId !== undefined;
+
+  if (request.purpose === undefined) {
+    if (request.walletInstanceKeyThumbprint !== undefined || digestFieldPresent) {
+      throw new Error('invalid_request: Wallet grant fields require a purpose');
+    }
+    return;
+  }
+
+  if (request.purpose === 'admin_credential') {
+    if (subjectType !== 'admin_user' || authorizationServer !== 'default' || digestFieldPresent) {
+      throw new Error('invalid_request: Invalid wallet grant purpose');
+    }
+    return;
+  }
+
+  if (request.purpose === 'end_user_identity_credential') {
+    if (
+      subjectType !== 'end_user' ||
+      authorizationServer !== 'default' ||
+      request.scope !== IDENTITY_CREDENTIAL_SCOPE ||
+      !isNonEmptyString(request.dpopJkt) ||
+      !isNonEmptyString(request.walletInstanceKeyThumbprint) ||
+      !isNonEmptyString(request.claimsDigest) ||
+      !Number.isSafeInteger(request.claimsDigestKeyGeneration) ||
+      !Number.isSafeInteger(request.policyRevision) ||
+      !isNonEmptyString(request.consentId)
+    ) {
+      throw new Error('invalid_request: Invalid wallet grant purpose');
+    }
+    return;
+  }
+
+  throw new Error('invalid_request: Invalid wallet grant purpose');
 }
 
 /** A request's value (code lifetime, per-user limit) when a positive integer, else the store's. */
@@ -130,6 +214,15 @@ export interface StoreCodeRequest {
   consentGeneration?: number;
   /** The claim names the authorization's information release was approved for. */
   releaseApproval?: string[];
+  /** What the code is for (wallet grants only); absent on legacy and ordinary codes. */
+  purpose?: WalletGrantPurpose;
+  /** The wallet's attested instance key thumbprint, from the consumed PAR record. */
+  walletInstanceKeyThumbprint?: string;
+  /** End-user identity purpose only: hex HMAC of the claims the code was granted for. */
+  claimsDigest?: string;
+  claimsDigestKeyGeneration?: number;
+  policyRevision?: number;
+  consentId?: string;
 }
 
 function assertValidTenantId(tenantId: unknown): asserts tenantId is string {
@@ -155,6 +248,13 @@ export interface ConsumeCodeRequest {
   expectedRedirectUri?: string;
   enforceDpopBinding?: boolean;
   expectedDpopJkt?: string;
+  /**
+   * Wallet grants only: the (scope, subject type, purpose) combinations the caller accepts. The
+   * code must be one of them (checked before the code is marked used).
+   */
+  expectedGrants?: ExpectedWalletGrant[];
+  /** The instance key thumbprint of the wallet attestation presented at the token endpoint. */
+  presentedWalletInstanceKeyThumbprint?: string;
 }
 
 /**
@@ -188,6 +288,12 @@ export interface ConsumeCodeResponse {
   agentConsentVersion?: number;
   consentGeneration?: number;
   releaseApproval?: string[];
+  purpose?: WalletGrantPurpose;
+  walletInstanceKeyThumbprint?: string;
+  claimsDigest?: string;
+  claimsDigestKeyGeneration?: number;
+  policyRevision?: number;
+  consentId?: string;
   createdAt?: number; // When the code was issued (ms): a consent withdrawn since refuses it
   // Present when replay attack is detected - contains JTIs to revoke
   replayAttack?: {
@@ -540,6 +646,7 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
     ) {
       throw new Error('invalid_request: Invalid release approval');
     }
+    assertValidWalletGrantFields(request);
 
     // DDoS protection: Limit codes per user
     const userCodeCount = this.countUserCodes(request.userId);
@@ -585,6 +692,16 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
       ...(request.releaseApproval !== undefined
         ? { releaseApproval: [...request.releaseApproval] }
         : {}),
+      ...(request.purpose !== undefined ? { purpose: request.purpose } : {}),
+      ...(request.walletInstanceKeyThumbprint !== undefined
+        ? { walletInstanceKeyThumbprint: request.walletInstanceKeyThumbprint }
+        : {}),
+      ...(request.claimsDigest !== undefined ? { claimsDigest: request.claimsDigest } : {}),
+      ...(request.claimsDigestKeyGeneration !== undefined
+        ? { claimsDigestKeyGeneration: request.claimsDigestKeyGeneration }
+        : {}),
+      ...(request.policyRevision !== undefined ? { policyRevision: request.policyRevision } : {}),
+      ...(request.consentId !== undefined ? { consentId: request.consentId } : {}),
       used: false,
       expiresAt: now + positiveIntegerOr(request.ttlSeconds, this.CODE_TTL) * 1000,
       createdAt: now,
@@ -670,6 +787,32 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
       }
       if (request.expectedSubjectType && stored.subjectType !== request.expectedSubjectType) {
         throw new Error('invalid_grant: Authorization code subject type mismatch');
+      }
+      // Wallet grants: the combination and the wallet instance are checked here, before the
+      // code is marked used, so a refused presenter neither spends nor replay-revokes the code.
+      if (request.expectedGrants && !walletGrantMatches(request.expectedGrants, stored)) {
+        throw new Error('invalid_grant: Authorization code grant mismatch');
+      }
+      const storedPurpose = effectiveCodePurpose(stored);
+      if (storedPurpose === 'end_user_identity_credential') {
+        if (
+          !stored.walletInstanceKeyThumbprint ||
+          stored.walletInstanceKeyThumbprint !== request.presentedWalletInstanceKeyThumbprint
+        ) {
+          throw new Error('invalid_grant: Wallet instance mismatch');
+        }
+      } else if (
+        storedPurpose === 'admin_credential' &&
+        stored.walletInstanceKeyThumbprint &&
+        request.presentedWalletInstanceKeyThumbprint &&
+        stored.walletInstanceKeyThumbprint !== request.presentedWalletInstanceKeyThumbprint
+      ) {
+        // Administrator wallets are not refused for this (the attestation may be renewed with a
+        // different instance key between PAR and token); the log gives the data to decide later.
+        this.log.warn('wallet_instance_key_changed', {
+          purpose: storedPurpose,
+          clientId: stored.clientId,
+        });
       }
       if (request.expectedResource && stored.resource !== request.expectedResource) {
         throw new Error('invalid_grant: Resource mismatch');
@@ -763,6 +906,7 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
           agentGrantId: stored.agentGrantId,
           agentGrantGeneration: stored.agentGrantGeneration,
           agentConsentVersion: stored.agentConsentVersion,
+          ...(stored.purpose !== undefined ? { purpose: stored.purpose } : {}),
           replayAttack: {
             accessTokenJti: stored.issuedAccessTokenJti,
             refreshTokenJti: stored.issuedRefreshTokenJti,
@@ -815,6 +959,7 @@ export class AuthorizationCodeStore extends DurableObject<Env> {
         agentConsentVersion: stored.agentConsentVersion,
         consentGeneration: stored.consentGeneration,
         releaseApproval: stored.releaseApproval,
+        ...walletGrantResponseFields(stored),
         createdAt: stored.createdAt,
       };
     } finally {
