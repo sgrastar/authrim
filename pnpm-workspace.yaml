@@ -31,7 +31,7 @@ overrides:
   'picomatch': '>=4.0.4'
   'undici': '>=8.12.2'
   'defu': '>=6.1.5'
-  'vite': '>=8.3.5 <9'
+  'vite': '>=8.3.7 <9'
   '@sveltejs/kit': '>=3.1.1'
   'rollup': '>=4.59.0'
   'hono': '4.13.18'
