@@ -24,6 +24,16 @@
  * the new text (a lifecycle transition or a sign-in keeps the key and changes the text), else
  * stops. No lock, no SELECT ... FOR UPDATE, no SERIALIZABLE, no trigger; the metadata is read and
  * written by parsing it here, never with JSON SQL functions.
+ *
+ * Known limit: whole-record syncs (CanonicalRuntimeUserWriter `syncFromRuntimeUser`: SCIM, CSV
+ * import, sign-in and self-service flows, PII-only erasure) are not serialised with this update;
+ * they neither take nor read the lease (their metadata writes only keep its key). If one overlaps
+ * an admin update of the same account within the same moments, the references (subject document,
+ * reference keys, phone contact) or the phone verification can be left out of step with the PII
+ * record at rest, as two overlapping syncs already could before this update existed; the next
+ * admin update's references unit recomputes them. Closing it needs the sync's reference
+ * publication to merge by compare-and-set and a phone generation every phone writer maintains
+ * (follow-up).
  */
 import type { DatabaseAdapter, PreparedStatement } from '../../db/adapter';
 import { SUBJECT_UPDATED_AT_FORWARD_SQL } from '../../services/identity-assurance';
@@ -912,92 +922,4 @@ export async function updateExistingUserProfile(
       references,
     });
   }
-}
-
-/**
- * Another operation holds the account's profile update lease (an admin update or another
- * runtime sync): nothing was written. Retryable after `retryAfterSeconds`.
- */
-export class ProfileUpdateInProgressError extends Error {
-  constructor(readonly retryAfterSeconds: number) {
-    super('profile_update_in_progress');
-    this.name = 'ProfileUpdateInProgressError';
-  }
-}
-
-/** Removes this operation's lease by compare-and-set on the text read; true when proven. */
-async function releaseLeaseOnly(
-  core: DatabaseAdapter,
-  input: { tenantId: string; userId: string; operationId: string }
-): Promise<boolean> {
-  try {
-    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
-      const account = await readAccount(core, input.tenantId, input.userId);
-      if (!account || !ownsLease(account, input.operationId)) return false;
-      const metadata = parseAccountMetadata(account.metadata_json);
-      delete metadata[PROFILE_UPDATE_LEASE_KEY];
-      const [result] = await core.batch(
-        [
-          {
-            sql: `UPDATE identity_accounts SET metadata_json = ?
-                   WHERE id = ? AND tenant_id = ? AND metadata_json = ?`,
-            params: [JSON.stringify(metadata), account.id, input.tenantId, account.metadata_json],
-          },
-        ],
-        { retry: false }
-      );
-      if (result?.rowsAffected === 1) return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-/**
- * A whole-record writer of an existing account (CanonicalRuntimeUserWriter.syncFromRuntimeUser)
- * under the same lease as the admin update: taken by the same compare-and-set (another
- * operation's unexpired lease → ProfileUpdateInProgressError; an expired one is taken over with
- * the PII version bump first), released after `write` (best effort). `write` calls
- * `piiWriteStarting()` before its first PII write: a failure after it keeps the lease (the PII
- * result is not known), so the next owner fences that write first.
- */
-export async function withProfileUpdateLease<T>(
-  stores: { core: DatabaseAdapter; pii: DatabaseAdapter },
-  input: { tenantId: string; userId: string; now?: () => number },
-  write: (piiWriteStarting: () => void) => Promise<T>
-): Promise<T> {
-  const { core, pii } = stores;
-  const { tenantId, userId } = input;
-  const now = input.now ?? Date.now;
-  const operationId = crypto.randomUUID();
-  const acquired = await acquireLease(core, { tenantId, userId, operationId, now });
-  if (acquired.kind === 'removed') throw new CanonicalAccountRemovedError();
-  if (acquired.kind === 'held') throw new ProfileUpdateInProgressError(acquired.retryAfterSeconds);
-  const release = () => releaseLeaseOnly(core, { tenantId, userId, operationId });
-  if (acquired.tookOver) {
-    let bumped: 'bumped' | 'gone';
-    try {
-      bumped = await bumpAccountPiiRecordVersion(pii, { tenantId, userId });
-    } catch {
-      // Not fenced: the lease is kept so the next owner fences first.
-      throw new ProfileUpdateInProgressError(PROFILE_UPDATE_LEASE_MS / 1000);
-    }
-    if (bumped === 'gone') {
-      await release();
-      throw new CanonicalAccountRemovedError();
-    }
-  }
-  let piiStarted = false;
-  let result: T;
-  try {
-    result = await write(() => {
-      piiStarted = true;
-    });
-  } catch (error) {
-    if (!piiStarted) await release();
-    throw error;
-  }
-  await release();
-  return result;
 }

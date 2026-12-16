@@ -73,8 +73,6 @@ export {
   isExistingUserUpdateField,
   PROFILE_UPDATE_LEASE_MS,
   readProfileUpdateLeaseConflict,
-  ProfileUpdateInProgressError,
-  withProfileUpdateLease,
   type ExistingUserProfileChanges,
   type ExistingUserUpdateCorePhase,
   type ExistingUserUpdateField,

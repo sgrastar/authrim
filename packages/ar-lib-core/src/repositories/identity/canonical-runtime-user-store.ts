@@ -497,15 +497,13 @@ export class CanonicalRuntimeUserStore {
 
   async syncUser(
     input: CanonicalRuntimeUserCreateInput,
-    /** `profileLease`: see CanonicalRuntimeUserWriteInput (administrative writers only). */
-    options: { keepExistingLifecycle?: true; profileLease?: true } = {}
+    options: { keepExistingLifecycle?: true } = {}
   ): Promise<CanonicalRuntimeUserWriteResult | null> {
     const writeInput = toCreateInput(input);
     return this.writer.syncFromRuntimeUser({
       ...writeInput,
       tenantId: this.options.tenantId,
       ...(options.keepExistingLifecycle ? { keepExistingLifecycle: true } : {}),
-      ...(options.profileLease ? { profileLease: true } : {}),
     });
   }
 

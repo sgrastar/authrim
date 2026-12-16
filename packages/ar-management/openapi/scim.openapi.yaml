@@ -227,10 +227,7 @@ paths:
       description: >-
         Changes to userName or the mapped primary email use the durable identifier replacement
         workflow. Identifier reservation conflicts return 409; retryable directory convergence
-        failures return 503. While another update of the user is in progress (an administrator's
-        profile update or another sync of the user), the user's profile write is refused with 409
-        and Retry-After (in Bulk, a 409 operation whose detail names the seconds to wait); send the
-        same request again after that time.
+        failures return 503.
 
 
         The assurance extension replaces the claim of the authenticating token for the user (its `ial`
@@ -273,10 +270,7 @@ paths:
       description: >-
         Changes to userName or the mapped primary email use the durable identifier replacement
         workflow. Identifier reservation conflicts return 409; retryable directory convergence
-        failures return 503. While another update of the user is in progress (an administrator's
-        profile update or another sync of the user), the user's profile write is refused with 409
-        and Retry-After (in Bulk, a 409 operation whose detail names the seconds to wait); send the
-        same request again after that time.
+        failures return 503.
 
 
         Paths into an extension name its schema URN, then the attribute, for example

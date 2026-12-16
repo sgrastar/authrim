@@ -126,14 +126,6 @@ const identifierReplacementState = vi.hoisted(() => ({
   during: null as null | (() => Promise<void> | void),
 }));
 
-/** The runtime sync of an existing user (CanonicalRuntimeUserWriter.syncFromRuntimeUser). */
-const runtimeSyncState = vi.hoisted(() => ({
-  /** Thrown by the next syncs (another update holding the user's update lease, say). */
-  error: null as Error | null,
-  /** Every sync's input, in order. */
-  calls: [] as Array<Record<string, unknown>>,
-}));
-
 const customClaimRoutingState = vi.hoisted(() => ({
   rejectAccountLookup: false,
 }));
@@ -766,8 +758,6 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       }
 
       async syncFromRuntimeUser(input: any) {
-        runtimeSyncState.calls.push(input);
-        if (runtimeSyncState.error) throw runtimeSyncState.error;
         applyRuntimeUserInput(input);
         return { created: false, graph: null, profileAttributeCount: 0, contactPointCount: 0 };
       }
@@ -814,7 +804,6 @@ export interface ScimTestHarness {
   readonly accountRouting: typeof accountRoutingState;
   readonly crossShardList: typeof crossShardListState;
   readonly identifierReplacement: typeof identifierReplacementState;
-  readonly runtimeSync: typeof runtimeSyncState;
   readonly customClaimRouting: typeof customClaimRoutingState;
   readonly settings: typeof scimSettingsState;
   readonly tenant: typeof tenantState;
@@ -901,8 +890,6 @@ export function describeScimTestHarness(
       identifierReplacementState.calls = [];
       identifierReplacementState.error = null;
       identifierReplacementState.during = null;
-      runtimeSyncState.error = null;
-      runtimeSyncState.calls = [];
       customClaimRoutingState.rejectAccountLookup = false;
       Object.assign(scimSettingsState, {
         enabled: true,
@@ -1446,7 +1433,6 @@ export function describeScimTestHarness(
       accountRouting: accountRoutingState,
       crossShardList: crossShardListState,
       identifierReplacement: identifierReplacementState,
-      runtimeSync: runtimeSyncState,
       customClaimRouting: customClaimRoutingState,
       settings: scimSettingsState,
       tenant: tenantState,

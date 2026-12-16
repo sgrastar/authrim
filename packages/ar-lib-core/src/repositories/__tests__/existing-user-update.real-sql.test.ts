@@ -4,7 +4,7 @@
  * through the real D1Adapter: the lease, the units' compare-and-set, the phase states and what
  * reconciliation records for them.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
   hooked,
   pause,
@@ -18,7 +18,6 @@ import {
   CanonicalIdentityRepository,
   CanonicalRuntimeUserWriter,
   PROFILE_UPDATE_LEASE_MS,
-  ProfileUpdateInProgressError,
   type ExistingUserProfileChanges,
 } from '../identity';
 import { updateExistingUserProfile } from '../identity/existing-user-update';
@@ -592,16 +591,14 @@ describe('updateExistingUserProfile on two connections', () => {
     );
   });
 
-  describe('a default runtime sync (sign-in, self-service: no lease)', () => {
-    const asDefault = { profileLease: undefined };
-
+  describe('a runtime sync (SCIM, import, sign-in: never takes or reads the lease)', () => {
     it('keeps the lease through a writer that replaces the metadata (runtime sync)', async () => {
       const r = request();
       const atCore = pause();
       r.core.on({ when: unit.core, before: atCore.wait });
       const running = r.update({ fields: { name: 'New' } });
       await atCore.arrived;
-      await runtimeSync().sync(asDefault);
+      await runtimeSync().sync();
       expect(lease()).toBeDefined();
       atCore.open();
       expect(await settle(await running)).toMatchObject({
@@ -610,7 +607,7 @@ describe('updateExistingUserProfile on two connections', () => {
       expect(lease()).toBeUndefined();
     });
 
-    it('is not refused during an admin lease and writes no lease of its own', async () => {
+    it('never takes or reads the lease: not refused during an admin lease, the lease untouched', async () => {
       const r = request();
       const atRefs = pause();
       r.core.on({ when: unit.references, before: atRefs.wait });
@@ -625,7 +622,7 @@ describe('updateExistingUserProfile on two connections', () => {
           return false;
         },
       });
-      await expect(s.sync(asDefault)).resolves.toBeTruthy();
+      await expect(s.sync()).resolves.toBeTruthy();
       expect(leaseWrites).toEqual([]);
       expect(lease()).toEqual(held);
       atRefs.open();
@@ -644,106 +641,13 @@ describe('updateExistingUserProfile on two connections', () => {
           statements.some((statement) => /UPDATE identity_subjects/.test(statement.sql)),
         before: atSubject.wait,
       });
-      const first = a.sync(asDefault);
+      const first = a.sync();
       await atSubject.arrived;
       expect(lease()).toBeUndefined();
-      await expect(runtimeSync().sync(asDefault)).resolves.toBeTruthy();
+      await expect(runtimeSync().sync()).resolves.toBeTruthy();
       atSubject.open();
       await expect(first).resolves.toBeTruthy();
       expect(lease()).toBeUndefined();
-    });
-  });
-
-  describe('a runtime sync of the existing account (R2: the same lease)', () => {
-    const subjectWrite = (statements: readonly { sql: string }[]) =>
-      statements.some((statement) => /UPDATE identity_subjects/.test(statement.sql));
-    const piiWrite = (statements: readonly { sql: string }[]) =>
-      statements.some((statement) =>
-        /(UPDATE|INSERT INTO) account_pii_records/.test(statement.sql)
-      );
-
-    it('is refused while an admin update holds the lease, writing nothing', async () => {
-      const r = request();
-      const atRefs = pause();
-      // U3 has read the record (phone present) and waits before its batch.
-      r.core.on({ when: unit.references, before: atRefs.wait });
-      const running = r.update({ fields: { name: 'New' } });
-      await atRefs.arrived;
-      const before = { account: account(), record: record(), profile: profile() };
-      // A phone-only sync removing the phone.
-      await expect(
-        runtimeSync().sync({
-          piiFields: { phone_number: true },
-          sensitiveValues: { phone_number: null },
-        })
-      ).rejects.toBeInstanceOf(ProfileUpdateInProgressError);
-      expect({ account: account(), record: record(), profile: profile() }).toEqual(before);
-      atRefs.open();
-      expect(await settle(await running)).toMatchObject({
-        phases: { core: 'applied', pii: 'applied', references: 'confirmed' },
-      });
-      expect(record().phone_number).toBe('+810000000001');
-      expect(contact('phone').lifecycle_state).toBe('active');
-      expect(piiKeys()).toContain('phone_number');
-    });
-
-    it('holds the lease while it writes: an admin update meanwhile answers in progress', async () => {
-      const s = runtimeSync();
-      const atSubject = pause();
-      s.core.on({ when: subjectWrite, before: atSubject.wait });
-      const syncing = s.sync();
-      await atSubject.arrived;
-      // Its own metadata write kept its lease.
-      expect(lease()).toBeDefined();
-      expect(await request().update({ fields: { name: 'New' } })).toEqual({
-        status: 'in_progress',
-        retryAfterSeconds: expect.any(Number) as unknown,
-      });
-      atSubject.open();
-      await syncing;
-      expect(lease()).toBeUndefined();
-      expect(record().display_name).toBe('Old');
-    });
-
-    it('releases its lease on success and on a failure before its PII write', async () => {
-      await runtimeSync().sync();
-      expect(lease()).toBeUndefined();
-      const failing = runtimeSync();
-      failing.core.on({ when: subjectWrite, mode: 'fail' });
-      await expect(failing.sync()).rejects.toThrow();
-      expect(lease()).toBeUndefined();
-    });
-
-    it('keeps its lease when its PII write result is not known', async () => {
-      const failing = runtimeSync();
-      failing.pii.on({ when: piiWrite, mode: 'lose_ack' });
-      await expect(
-        failing.sync({ piiFields: { name: true }, sensitiveValues: { name: 'Synced' } })
-      ).rejects.toThrow();
-      expect(lease()).toBeDefined();
-      // The next owner takes it over after expiry, fencing that write first.
-      expect(
-        await settle(await request().update({ fields: { nickname: 'Nick' } }, later))
-      ).toMatchObject({ phases: { core: 'applied', pii: 'applied', references: 'confirmed' } });
-      expect(lease()).toBeUndefined();
-    });
-
-    it('takes over an expired admin lease, fencing the old PII write', async () => {
-      const old = request();
-      const atPii = pause();
-      old.pii.on({ when: unit.piiWrite, before: atPii.wait });
-      const oldRun = old.update({ fields: { name: 'Stale' } });
-      await atPii.arrived;
-      // The sync runs after the old lease expired.
-      const clock = vi.spyOn(Date, 'now').mockReturnValue(later());
-      try {
-        await runtimeSync().sync();
-      } finally {
-        clock.mockRestore();
-      }
-      atPii.open();
-      expect(await settle(await oldRun)).toMatchObject({ phases: { pii: 'failed' } });
-      expect(record().display_name).toBe('Old');
     });
   });
 
@@ -826,10 +730,7 @@ describe('updateExistingUserProfile on two connections', () => {
   });
 });
 
-/**
- * A runtime sync of the existing account on its own connections: opted in to the lease (SCIM,
- * import) unless `profileLease: undefined` is passed (sign-in and self-service paths).
- */
+/** A runtime sync (SCIM, import, sign-in) of the existing account, on its own connections. */
 function runtimeSync() {
   const core = hooked(stores.core().adapter);
   const pii = hooked(stores.pii().adapter);
@@ -849,7 +750,6 @@ function runtimeSync() {
         phoneNumberVerified: true,
         userType: 'end_user',
         externalId: 'ext-1',
-        profileLease: true,
         ...extra,
       }),
   };

@@ -45,7 +45,6 @@ import {
   withGroupInputWrite,
   withGroupInputWriteReporting,
   readProfileUpdateLeaseConflict,
-  ProfileUpdateInProgressError,
   isExistingUserUpdateField,
   ACCOUNT_LIFECYCLE_AUDIT_UNAVAILABLE,
   CanonicalAccountRemovedError,
@@ -2844,8 +2843,6 @@ export async function adminUserRetryPiiHandler(c: Context<{ Bindings: Env }>) {
       userType: userTypeFromAccountType(projection.account_type),
       displayName: body.name ?? projection.name ?? body.email,
       sourceRef: 'admin:/users/retry-pii',
-      // An administrative whole-record write: under the profile update lease.
-      profileLease: true,
       piiFields: {
         email: true,
         phone_number: body.phone_number !== undefined,
@@ -2890,9 +2887,6 @@ export async function adminUserRetryPiiHandler(c: Context<{ Bindings: Env }>) {
   } catch (error) {
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
-    // Another update of the user holds its update lease: its profile write was refused.
-    if (error instanceof ProfileUpdateInProgressError)
-      return userUpdateInProgressResponse(c, error.retryAfterSeconds);
     logSanitizedError('Admin user retry PII error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;
@@ -3054,8 +3048,6 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
           userType: userTypeFromAccountType(projection.account_type),
           displayName: null,
           sourceRef: 'admin:/users/pii',
-          // An administrative whole-record write: under the profile update lease.
-          profileLease: true,
           piiFields: {
             email: true,
             phone_number: true,
@@ -3175,9 +3167,6 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
   } catch (error) {
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
-    // Another update of the user holds its update lease: its profile write was refused.
-    if (error instanceof ProfileUpdateInProgressError)
-      return userUpdateInProgressResponse(c, error.retryAfterSeconds);
     logSanitizedError('Admin user delete PII error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;

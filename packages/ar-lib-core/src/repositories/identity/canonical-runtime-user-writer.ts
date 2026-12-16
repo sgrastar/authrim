@@ -29,7 +29,6 @@ import type { AccountLifecycleAudit } from '../../services/account-lifecycle/aud
 import {
   PROFILE_FIELD_TO_CATALOG_ID as PROFILE_CATALOG_IDS,
   updateExistingUserProfile,
-  withProfileUpdateLease,
   type ExistingUserProfileChanges,
   type ExistingUserUpdateResult,
 } from './existing-user-update';
@@ -64,20 +63,6 @@ export interface CanonicalRuntimeUserWriteInput {
    * caller changes it through AccountLifecycleService, audited, after this write.
    */
   keepExistingLifecycle?: true;
-  /**
-   * An existing account's write runs under the profile update lease (existing-user-update.ts):
-   * never interleaved with an admin update's units; another operation's lease throws
-   * ProfileUpdateInProgressError (retryable), nothing written. Opted in by the administrative
-   * whole-record writers (SCIM user replace/patch and Bulk, CSV import, admin retry-pii and
-   * PII-only erasure). Sign-in and self-service paths leave it out on purpose: a lease would add
-   * Core compare-and-set writes to every sign-in, make two concurrent sign-ins of one user fail
-   * each other, and let a dead admin update block sign-ins until its lease expires. What protects
-   * an admin update from them instead: its references unit (U3) compares the reference keys and
-   * the subject document it read (a write in between makes it re-read), its phone verification
-   * is bound to its own PII write, and their metadata writes keep the lease key. Ignored on
-   * creation (no account yet).
-   */
-  profileLease?: true;
 }
 
 export interface CanonicalRuntimeUserWriteResult {
@@ -226,21 +211,7 @@ export class CanonicalRuntimeUserWriter {
     if (isRemovedLifecycleState(account.lifecycle_state)) {
       throw new CanonicalAccountRemovedError();
     }
-    // Without `profileLease` (sign-in, self-service): as before, no lease read or written.
-    if (!input.profileLease) return this.syncExistingAccount(input, account, () => {});
-    // Opted in: under the profile update lease, as the admin update (see `profileLease`).
-    return withProfileUpdateLease(
-      { core: this.repository.coreAdapter, pii: this.sensitiveValueAdapter },
-      { tenantId: input.tenantId, userId: input.userId },
-      (piiWriteStarting) => this.syncExistingAccount(input, account, piiWriteStarting)
-    );
-  }
 
-  private async syncExistingAccount(
-    input: CanonicalRuntimeUserWriteInput,
-    account: IdentityAccountRow,
-    piiWriteStarting: () => void
-  ): Promise<CanonicalRuntimeUserWriteResult> {
     // keepExistingLifecycle: the lifecycle is not written at all (AccountLifecycleService owns it).
     const lifecycleState = input.keepExistingLifecycle
       ? account.lifecycle_state
@@ -289,7 +260,6 @@ export class CanonicalRuntimeUserWriter {
         ...(input.keepExistingLifecycle ? {} : { lifecycleState }),
         displayLabel: null,
       });
-      piiWriteStarting();
       profileAttributeCount = await this.syncProfileEntriesOnSubject(
         input,
         account.primary_subject_id,
