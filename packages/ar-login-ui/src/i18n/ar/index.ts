@@ -583,7 +583,8 @@ const ar = createTranslation({
 	credentialConsent_claim_birthdate: 'تاريخ الميلاد',
 	credentialConsent_notIncluded: 'غير مضمَّن',
 	credentialConsent_emailNotIncluded: 'غير مضمَّن (يمكن إضافة عنوان بريد إلكتروني مؤكَّد فقط)',
-	credentialConsent_validity: 'الوثيقة صالحة لمدة {days} يومًا. يمكنك إلغاؤها من صفحة حسابك.',
+	credentialConsent_validity:
+		'الوثيقة صالحة لمدة {days} يومًا. لإلغائها، اطلب ذلك من مسؤول هذه الخدمة.',
 	credentialConsent_walletHolds:
 		'تحتفظ المحفظة بالوثيقة ويمكنها عرضها على الآخرين عندما تختار ذلك.',
 	credentialConsent_allow: 'إصدار الوثيقة',

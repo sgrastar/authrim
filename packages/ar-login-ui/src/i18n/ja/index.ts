@@ -634,7 +634,8 @@ const ja = {
 	credentialConsent_claim_birthdate: '生年月日',
 	credentialConsent_notIncluded: '含まれません',
 	credentialConsent_emailNotIncluded: '含まれません（確認済みのメールアドレスのみ追加できます）',
-	credentialConsent_validity: '有効期間は{days}日です。アカウントページからいつでも取り消せます。',
+	credentialConsent_validity:
+		'有効期間は{days}日です。取り消したい場合は、このサービスの管理者に依頼してください。',
 	credentialConsent_walletHolds:
 		'クレデンシャルはウォレットに保管され、あなたが選んだときに他の相手へ提示できます。',
 	credentialConsent_allow: 'クレデンシャルを発行',

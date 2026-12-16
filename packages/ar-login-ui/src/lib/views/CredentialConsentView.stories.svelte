@@ -16,7 +16,6 @@
 		tags: ['autodocs'],
 		args: {
 			consentData: credentialConsent,
-			onSwitchAccount: fn(),
 			onAllow: fn(),
 			onDeny: fn()
 		},
@@ -67,6 +66,20 @@
 </Story>
 
 <Story name="Unavailable" args={{ consentData: credentialRefusal('unavailable') }}>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Temporary failure (retry)"
+	args={{ error: 'The service is temporarily unavailable. Try again in a moment.' }}
+>
+	{#snippet template(args)}{@render page(args)}{/snippet}
+</Story>
+
+<Story
+	name="Expired (start again from the wallet)"
+	args={{ blocked: true, error: 'The sign-in request has expired. Start again from the app.' }}
+>
 	{#snippet template(args)}{@render page(args)}{/snippet}
 </Story>
 

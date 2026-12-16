@@ -26,6 +26,8 @@
 	let denyLoading = $state(false);
 	let consentData = $state<ConsentScreenData | null>(null);
 	let error = $state('');
+	// An identity credential's screen whose challenge or session is gone: nothing can be approved.
+	let credentialBlocked = $state(false);
 	let consentItemDecisions = $state<Record<string, 'granted' | 'denied'>>({});
 	// The optional information items the user changed; an unset one starts from its default.
 	let releaseChoices = $state<Record<string, boolean>>({});
@@ -59,6 +61,7 @@
 			}
 
 			consentData = data as ConsentScreenData;
+			credentialBlocked = false;
 			// A reloaded screen (the documents changed) keeps what the person had already decided
 			// about the items still offered; anything new starts from its default.
 			releaseChoices = keepOfferedChoices(
@@ -85,6 +88,20 @@
 	// ---------------------------------------------------------------------------
 	// Handlers
 	// ---------------------------------------------------------------------------
+	/**
+	 * An identity credential's answer that failed: a temporary failure can be tried again; any other
+	 * (the challenge or the session expired, or no longer matches) ends this screen, and the user
+	 * starts again from the wallet.
+	 */
+	function failCredentialAnswer(apiError: { error: string }) {
+		if (apiError.error === 'temporarily_unavailable') {
+			error = $LL.error_temporarily_unavailable();
+			return;
+		}
+		credentialBlocked = true;
+		error = $LL.error_authorizationRequestExpired();
+	}
+
 	async function handleAllow() {
 		if (!consentData || allowLoading || denyLoading) return;
 		allowLoading = true;
@@ -95,6 +112,11 @@
 				approved: true,
 				acting_as_user_id: consentData.acting_as?.id
 			};
+			if (consentData.protocol === 'credential') {
+				// Proof that the credential's values were shown on this screen.
+				submitPayload.credential_presentation_key =
+					consentData.credential_consent?.presentation_key;
+			}
 			// Echo the documents displayed, including optional items omitted from decisions.
 			submitPayload.consent_item_versions = Object.fromEntries(
 				(consentData.consent_items ?? []).map((item) => [
@@ -142,6 +164,10 @@
 				}
 				return;
 			}
+			if (apiError && consentData.protocol === 'credential') {
+				failCredentialAnswer(apiError);
+				return;
+			}
 			if (apiError) {
 				throw loginUiDisplayError($LL.error_server_error());
 			}
@@ -169,6 +195,10 @@
 				approved: false
 			});
 
+			if (apiError && consentData.protocol === 'credential') {
+				failCredentialAnswer(apiError);
+				return;
+			}
 			if (apiError) {
 				throw loginUiDisplayError($LL.error_server_error());
 			}
@@ -212,7 +242,7 @@
 			{consentData}
 			{allowLoading}
 			{denyLoading}
-			onSwitchAccount={handleSwitchAccount}
+			blocked={credentialBlocked}
 			onAllow={handleAllow}
 			onDeny={handleDeny}
 		/>

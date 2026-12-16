@@ -18,6 +18,8 @@ export interface LiteCredentialView {
 	issuer: string;
 	claims: LiteCredentialClaim[];
 	validityDays: number;
+	/** Proof the values were shown (returned with the approval); null with a refusal. */
+	presentationKey: string | null;
 	refusal: CredentialConsentRefusal | null;
 }
 
@@ -64,7 +66,11 @@ export function readLiteCredential(raw: unknown): LiteCredentialView | null {
 		if (entry.included && value === null) return null;
 		claims.push({ name: entry.name, value, included: entry.included });
 	}
+	// The key comes with the values and only with them.
+	const presentationKey = boundedText(raw.presentation_key, 256);
+	if (raw.presentation_key !== undefined && presentationKey === null) return null;
+	if ((refusal === null) === (presentationKey === null)) return null;
 	// Something to approve has claims; a refusal has none.
 	if ((refusal === null) === (claims.length === 0)) return null;
-	return { walletName, issuer, claims, validityDays: days, refusal };
+	return { walletName, issuer, claims, validityDays: days, presentationKey, refusal };
 }

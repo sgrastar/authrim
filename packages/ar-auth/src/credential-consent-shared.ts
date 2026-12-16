@@ -262,3 +262,20 @@ export async function writeCredentialConsentAudit(
     ]
   );
 }
+
+/**
+ * The key that proves the credential's values were presented for this challenge: a hash of the
+ * challenge and the keyed digest and generation of the claim set (the digest never leaves the
+ * server). Only a response that carries the values holds it; the approval must return it.
+ */
+export async function credentialPresentationKey(
+  challengeId: string,
+  claimsDigest: string,
+  claimsDigestKeyGeneration: number
+): Promise<string> {
+  const bytes = new TextEncoder().encode(
+    `credential-presentation:v1:${challengeId}:${claimsDigest}:${claimsDigestKeyGeneration}`
+  );
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return Array.from(hash, (byte) => byte.toString(16).padStart(2, '0')).join('');
+}

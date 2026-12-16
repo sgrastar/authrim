@@ -2240,7 +2240,7 @@ type RootTranslation = {
 	 */
 	credentialConsent_emailNotIncluded: string;
 	/**
-	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​v​a​l​i​d​ ​f​o​r​ ​{​d​a​y​s​}​ ​d​a​y​s​.​ ​Y​o​u​ ​c​a​n​ ​r​e​v​o​k​e​ ​i​t​ ​f​r​o​m​ ​y​o​u​r​ ​a​c​c​o​u​n​t​ ​p​a​g​e​.
+	 * T​h​e​ ​c​r​e​d​e​n​t​i​a​l​ ​i​s​ ​v​a​l​i​d​ ​f​o​r​ ​{​d​a​y​s​}​ ​d​a​y​s​.​ ​T​o​ ​r​e​v​o​k​e​ ​i​t​,​ ​a​s​k​ ​t​h​e​ ​a​d​m​i​n​i​s​t​r​a​t​o​r​ ​o​f​ ​t​h​i​s​ ​s​e​r​v​i​c​e​.
 	 * @param {number} days
 	 */
 	credentialConsent_validity: RequiredParams<'days'>;
@@ -4447,7 +4447,7 @@ export type TranslationFunctions = {
 	 */
 	credentialConsent_emailNotIncluded: () => LocalizedString;
 	/**
-	 * The credential is valid for {days} days. You can revoke it from your account page.
+	 * The credential is valid for {days} days. To revoke it, ask the administrator of this service.
 	 */
 	credentialConsent_validity: (arg: { days: number }) => LocalizedString;
 	/**

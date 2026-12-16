@@ -17,7 +17,8 @@
 		consentData?: ConsentScreenData | null;
 		allowLoading?: boolean;
 		denyLoading?: boolean;
-		onSwitchAccount?: () => void;
+		/** The challenge or session is gone: nothing can be approved, the user restarts at the wallet. */
+		blocked?: boolean;
 		onAllow?: () => void;
 		onDeny?: () => void;
 	};
@@ -28,7 +29,7 @@
 		consentData = null,
 		allowLoading = false,
 		denyLoading = false,
-		onSwitchAccount,
+		blocked = false,
 		onAllow,
 		onDeny
 	}: Props = $props();
@@ -145,16 +146,12 @@
 						<p class="auth-user-info__email">{consentData.user.email}</p>
 					</div>
 				</div>
-				<button
-					type="button"
-					onclick={onSwitchAccount}
-					class="text-xs mt-2"
-					style="color: var(--primary); background: none; border: none; cursor: pointer; padding: 0;"
-				>
-					{$LL.consent_notYou()}
-				</button>
 			</div>
 		</div>
+
+		{#if error}
+			<p role="alert" data-testid="credential-error" class="credential-error">{error}</p>
+		{/if}
 
 		<div class="auth-actions">
 			{#if refusal}
@@ -175,7 +172,7 @@
 					variant="primary"
 					class="flex-1"
 					loading={allowLoading}
-					disabled={denyLoading}
+					disabled={denyLoading || blocked}
 					onclick={onAllow}
 				>
 					{$LL.credentialConsent_allow()}
@@ -190,6 +187,12 @@
 {/if}
 
 <style>
+	.credential-error {
+		margin: 0 0 16px;
+		color: var(--danger-fg, var(--danger));
+		font-size: 0.875rem;
+	}
+
 	.credential-heading {
 		overflow-wrap: anywhere;
 	}

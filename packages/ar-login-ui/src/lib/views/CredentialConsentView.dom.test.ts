@@ -99,4 +99,27 @@ describe('the identity credential consent view (real DOM)', () => {
 		expect(getByTestId('credential-claims').textContent).not.toBe(englishText);
 		expect(getAllByRole('button').length).toBeGreaterThanOrEqual(2);
 	});
+
+	it('has no switch-account control (the challenge is bound to the session)', () => {
+		const { container, queryByText } = mount();
+		expect(queryByText(/not you/iu)).toBeNull();
+		expect(container.querySelectorAll('button')).toHaveLength(2);
+	});
+
+	it('shows an error beside the buttons, and disables approval when blocked', async () => {
+		setLocale('en');
+		const { getByTestId, getByRole } = render(CredentialConsentView, {
+			props: { consentData: credentialConsent, error: 'Start again from the app.', blocked: true }
+		});
+		expect(getByTestId('credential-error').textContent).toBe('Start again from the app.');
+		expect((getByRole('button', { name: 'Issue credential' }) as HTMLButtonElement).disabled).toBe(
+			true
+		);
+	});
+
+	it('does not word the validity as an account page', () => {
+		const { container } = mount();
+		expect(container.textContent).not.toMatch(/account page/iu);
+		expect(container.textContent).toContain('administrator');
+	});
 });

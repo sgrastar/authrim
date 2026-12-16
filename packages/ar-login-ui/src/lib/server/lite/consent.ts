@@ -312,6 +312,8 @@ export interface LiteConsentShown {
 	actingAsId: string | null;
 	/** The information release shown: its key and [claim name, required] per item. */
 	release: { key: string; items: Array<[string, boolean]> } | null;
+	/** The identity credential's presentation key (it comes with the values shown); else null. */
+	credentialKey: string | null;
 }
 
 export function liteConsentShown(view: LiteConsentView, op: string): LiteConsentShown {
@@ -332,7 +334,8 @@ export function liteConsentShown(view: LiteConsentView, op: string): LiteConsent
 					key: view.release.presentationKey,
 					items: view.release.items.map((item): [string, boolean] => [item.name, item.required])
 				}
-			: null
+			: null,
+		credentialKey: view.credential?.presentationKey ?? null
 	};
 }
 
@@ -377,6 +380,7 @@ export function readLiteConsentShown(
 		op,
 		challengeId,
 		release,
+		credentialKey: typeof shown.credentialKey === 'string' ? shown.credentialKey : null,
 		itemsEnabled: shown.itemsEnabled === true,
 		items,
 		actingAsId: typeof shown.actingAsId === 'string' ? shown.actingAsId : null
@@ -409,6 +413,7 @@ export function liteConsentAllow(
 			challenge_id: shown.challengeId,
 			approved: true,
 			...(shown.actingAsId ? { acting_as_user_id: shown.actingAsId } : {}),
+			...(shown.credentialKey ? { credential_presentation_key: shown.credentialKey } : {}),
 			consent_item_versions: Object.fromEntries(
 				shown.items.map(([id, versionId, hash]) => [
 					id,

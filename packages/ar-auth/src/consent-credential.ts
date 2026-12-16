@@ -39,6 +39,8 @@ import {
   type SessionBoundConsentChallenge,
 } from './consent';
 import {
+  MAX_CREDENTIAL_CONSENT_ROUNDS,
+  credentialPresentationKey,
   prepareCredentialConsent,
   readCredentialConsentBlock,
   writeCredentialConsentAudit,
@@ -114,6 +116,15 @@ export async function credentialConsentGet(
     }
   }
   const shown = refusal ? { claims: [], refusal } : screenFor(block, prepared);
+  // The key goes only with the values it vouches for.
+  const presentationKey =
+    !shown.refusal && block.claims_digest && block.claims_digest_key_generation !== undefined
+      ? await credentialPresentationKey(
+          challengeId,
+          block.claims_digest,
+          block.claims_digest_key_generation
+        )
+      : undefined;
 
   const response: ExtendedConsentScreenData = {
     challenge_id: challengeId,
@@ -133,6 +144,7 @@ export async function credentialConsentGet(
       issuer: stringOf(metadata, 'issuer') ?? '',
       claims: shown.claims,
       validity_days: block.validity_days,
+      ...(presentationKey ? { presentation_key: presentationKey } : {}),
       ...(shown.refusal ? { refusal: shown.refusal } : {}),
     },
   };
@@ -154,12 +166,67 @@ function deniedRedirect(metadata: Record<string, unknown>): string | null {
   return target.toString();
 }
 
+/**
+ * A new consent challenge for the claim set as it is now (the next round), with the old one's
+ * deadline; the old one is spent. Null when it could not be made (the caller says the details
+ * changed).
+ */
+async function replaceChallengeForChangedClaims(
+  c: Context<{ Bindings: Env }>,
+  tenantId: string,
+  challengeId: string,
+  challenge: SessionBoundConsentChallenge,
+  block: CredentialConsentBlock,
+  prepared: Extract<PreparedCredentialConsent, { kind: 'ready' }>
+): Promise<string | null> {
+  const remaining = Number(challenge.expiresAt) - Date.now();
+  if (!Number.isSafeInteger(challenge.expiresAt) || remaining <= 0) return null;
+  try {
+    const id = crypto.randomUUID();
+    const store = (await getChallengeStoreByChallengeId(
+      c.env,
+      id,
+      tenantId
+    )) as AuthChallengeStoreRpc;
+    await store.storeChallengeRpc({
+      id,
+      tenantId,
+      type: 'consent',
+      userId: challenge.userId,
+      challenge: id,
+      ttl: Math.ceil(remaining / 1000),
+      notAfterMs: challenge.expiresAt,
+      metadata: {
+        ...challenge.metadata,
+        credential: {
+          ...block,
+          round: block.round + 1,
+          policy_revision: prepared.policyRevision,
+          claims_digest: prepared.claimsDigest,
+          claims_digest_key_generation: prepared.claimsDigestKeyGeneration,
+        },
+      },
+    });
+    const oldStore = (await getChallengeStoreByChallengeId(
+      c.env,
+      challengeId,
+      tenantId
+    )) as AuthChallengeStoreRpc;
+    await oldStore
+      .consumeChallengeRpc({ id: challengeId, tenantId, type: 'consent', challenge: challengeId })
+      .catch(() => undefined);
+    return id;
+  } catch {
+    return null;
+  }
+}
+
 /** POST /auth/consent for an identity credential's challenge. */
 export async function credentialConsentPost(
   c: Context<{ Bindings: Env }>,
   challengeId: string,
   challenge: SessionBoundConsentChallenge,
-  answer: { approved: boolean }
+  answer: { approved: boolean; presentationKey?: string }
 ): Promise<Response> {
   const log = getLogger(c).module('CONSENT');
   const metadata = challenge.metadata as Record<string, unknown> | undefined;
@@ -177,6 +244,26 @@ export async function credentialConsentPost(
       // Only what was shown can be approved: prepared again, and the digest must be the one the
       // challenge (and so the screen) holds. A change leaves the challenge in place; the screen
       // reloads and says the details changed.
+      // The approval must come from a screen that was shown the values (GET returned the key
+      // with them). Missing or wrong: refused, the challenge kept for a screen that shows them.
+      if (
+        !block.claims_digest ||
+        block.claims_digest_key_generation === undefined ||
+        answer.presentationKey !==
+          (await credentialPresentationKey(
+            challengeId,
+            block.claims_digest,
+            block.claims_digest_key_generation
+          ))
+      ) {
+        return c.json(
+          {
+            error: 'invalid_request',
+            error_description: 'The credential details must be shown before they are approved',
+          },
+          400
+        );
+      }
       const prepared = await prepareCredentialConsent(c.env, tenantId, challenge.userId);
       if (prepared.kind === 'retry') {
         return c.json(
@@ -192,6 +279,30 @@ export async function credentialConsentPost(
         prepared.claimsDigest !== block.claims_digest ||
         prepared.claimsDigestKeyGeneration !== block.claims_digest_key_generation
       ) {
+        // The details changed since the screen was made: a new screen (and challenge) with the
+        // new values, up to the same round limit /authorize applies. Otherwise the screen says
+        // the details changed and the user starts again from the wallet.
+        if (prepared.kind === 'ready' && block.round < MAX_CREDENTIAL_CONSENT_ROUNDS) {
+          const replacement = await replaceChallengeForChangedClaims(
+            c,
+            tenantId,
+            challengeId,
+            challenge,
+            block,
+            prepared
+          );
+          if (replacement) {
+            return c.json(
+              {
+                error: 'document_changed',
+                error_description:
+                  'The credential details changed. Review the updated screen before approving.',
+                error_details: { consent_challenge_id: replacement },
+              },
+              409
+            );
+          }
+        }
         return await changedConsentDocument(c, challenge, false);
       }
     }

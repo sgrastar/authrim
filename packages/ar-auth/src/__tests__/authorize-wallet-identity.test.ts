@@ -15,6 +15,7 @@ import {
   createMockEnv,
   createMockPARRequestStore,
   redirectedError,
+  challengeMap,
   seedSession,
   SESSION_ID,
 } from './helpers/mut-authorize-env';
@@ -157,6 +158,79 @@ describe('authorize: identity scope with end-user issuance unavailable', () => {
     const response = await viaPar(WALLET_ID);
     expect(await response.text()).toBe('admin-handler');
     expect(mocks.adminHandler).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('authorize: the identity request’s login challenge carries the sign-in floor (O1)', () => {
+  beforeEach(() => {
+    mocks.availability.endUser = true;
+  });
+
+  async function loginChallengeFor(extra: Record<string, unknown>, sso: boolean) {
+    await (env.SETTINGS as unknown as { put(k: string, v: string): Promise<void> }).put(
+      `settings:client:default:${WALLET_ID}:client`,
+      JSON.stringify({ 'client.sso_enabled': sso })
+    );
+    usePar({ ...pushedWallet(IDENTITY_SCOPE), ...extra });
+    const before = Date.now();
+    const response = await viaPar(WALLET_ID);
+    expect(response.headers.get('Location')).toContain('login.example.com');
+    const challenges = [...challengeMap(env).values()];
+    expect(challenges).toHaveLength(1);
+    const metadata = (challenges[0] as { metadata: Record<string, unknown> }).metadata;
+    return { metadata, before, after: Date.now() };
+  }
+
+  it('does not let the Login UI answer with a session older than 15 minutes (SSO on, no session cookie)', async () => {
+    const { metadata, before, after } = await loginChallengeFor({}, true);
+    const floor = metadata.fresh_sign_in_after as number;
+    expect(floor).toBeGreaterThanOrEqual(before - 900_000);
+    expect(floor).toBeLessThanOrEqual(after - 900_000);
+    expect(metadata.max_age).toBe('900');
+  });
+
+  it('uses a smaller request max_age', async () => {
+    const { metadata, before, after } = await loginChallengeFor({ max_age: 60 }, true);
+    const floor = metadata.fresh_sign_in_after as number;
+    expect(floor).toBeGreaterThanOrEqual(before - 60_000);
+    expect(floor).toBeLessThanOrEqual(after - 60_000);
+  });
+
+  it('asks for a sign-in after the challenge for prompt=login and for max_age=0', async () => {
+    for (const extra of [{ prompt: 'login' }, { max_age: 0 }]) {
+      challengeMap(env).clear();
+      const { metadata, before, after } = await loginChallengeFor(extra, true);
+      const floor = metadata.fresh_sign_in_after as number;
+      expect(floor, JSON.stringify(extra)).toBeGreaterThanOrEqual(before);
+      expect(floor, JSON.stringify(extra)).toBeLessThanOrEqual(after);
+    }
+  });
+
+  it('keeps the stricter of the SSO-off floor and the max_age floor', async () => {
+    const { metadata, before, after } = await loginChallengeFor({}, false);
+    const floor = metadata.fresh_sign_in_after as number;
+    expect(floor).toBeGreaterThanOrEqual(before);
+    expect(floor).toBeLessThanOrEqual(after);
+  });
+
+  it('puts no floor on an ordinary client’s login challenge when SSO is on', async () => {
+    mocks.getClient.mockResolvedValue({ ...DEFAULT_CLIENT });
+    usePar({
+      client_id: 'test-client',
+      response_type: 'code',
+      redirect_uri: 'https://example.com/callback',
+      scope: 'openid',
+      state: 's',
+    });
+    await (env.SETTINGS as unknown as { put(k: string, v: string): Promise<void> }).put(
+      'settings:client:default:test-client:client',
+      JSON.stringify({ 'client.sso_enabled': true })
+    );
+    await viaPar('test-client');
+    const challenges = [...challengeMap(env).values()];
+    expect(
+      (challenges[0] as { metadata: Record<string, unknown> }).metadata.fresh_sign_in_after
+    ).toBeUndefined();
   });
 });
 

@@ -747,6 +747,7 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       consent_item_versions?: DisplayedStatementVersions;
       release_selected?: unknown;
       release_presentation_key?: unknown;
+      credential_presentation_key?: unknown;
     }>();
     const releaseSelected = Array.isArray(jsonBody.release_selected)
       ? jsonBody.release_selected.filter((name): name is string => typeof name === 'string')
@@ -809,7 +810,13 @@ export async function consentPostHandler(c: Context<{ Bindings: Env }>) {
       (pendingChallenge.metadata as { protocol?: unknown } | undefined)?.protocol ===
       CREDENTIAL_CONSENT_PROTOCOL
     ) {
-      return await credentialConsentPost(c, challenge_id, pendingChallenge, { approved });
+      return await credentialConsentPost(c, challenge_id, pendingChallenge, {
+        approved,
+        presentationKey:
+          typeof jsonBody.credential_presentation_key === 'string'
+            ? jsonBody.credential_presentation_key
+            : undefined,
+      });
     }
     const consentSessionId = pendingChallenge.metadata!.session_id as string;
 

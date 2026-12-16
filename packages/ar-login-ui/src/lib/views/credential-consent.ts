@@ -24,6 +24,8 @@ export interface CredentialConsentData {
 	issuer: string;
 	claims: CredentialConsentClaim[];
 	validity_days: number;
+	/** Proof the values were shown; returned with the approval. Absent with a refusal. */
+	presentation_key?: string;
 	refusal?: CredentialConsentRefusal;
 }
 

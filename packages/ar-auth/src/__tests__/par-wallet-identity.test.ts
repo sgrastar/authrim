@@ -348,6 +348,27 @@ describe('PAR identity scope: the tenant setting, the request shape and the inst
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 
+  it('refuses error_uri and cancel_uri: every error goes to the registered redirect_uri', async () => {
+    for (const extra of [
+      { error_uri: 'https://wallet.example.com/err' },
+      { cancel_uri: 'https://wallet.example.com/cancel' },
+    ]) {
+      const response = await push(walletBody(IDENTITY_SCOPE, extra));
+      expect(response.status, JSON.stringify(extra)).toBe(400);
+      expect(await response.json(), JSON.stringify(extra)).toMatchObject({
+        error: 'invalid_request',
+      });
+    }
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('leaves the administrator scope with its custom redirects as before', async () => {
+    const response = await push(
+      walletBody(ADMIN_SCOPE, { error_uri: 'https://wallet.example.com/err' })
+    );
+    expect(response.status).toBe(201);
+  });
+
   it('accepts prompt=login', async () => {
     expect((await push(walletBody(IDENTITY_SCOPE, { prompt: 'login' }))).status).toBe(201);
   });

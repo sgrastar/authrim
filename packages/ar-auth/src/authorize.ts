@@ -181,6 +181,7 @@ import { getRequestIssuer } from './issuer';
 import { handleAdminCredentialAuthorize } from './admin-credential-authorize';
 import {
   effectiveEndUserCredentialMaxAge,
+  endUserCredentialSignInFloorMs,
   handleEndUserCredentialAuthorize,
 } from './end-user-credential-authorize';
 import type { FAPI2MessageSigningConfig } from './fapi-message-signing';
@@ -4099,7 +4100,20 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         // SSO off: the browser's session never answers this client's sign-in, so only an
         // authentication made after this challenge completes it (no silent reuse through the UI).
         // prompt=create: the same, whatever the SSO setting says.
-        ...(!ssoEnabled || signUpRequested ? { fresh_sign_in_after: Date.now() } : {}),
+        ...(!ssoEnabled || signUpRequested || isIdentityCredentialRequest
+          ? {
+              fresh_sign_in_after: Math.max(
+                !ssoEnabled || signUpRequested ? Date.now() : 0,
+                isIdentityCredentialRequest
+                  ? endUserCredentialSignInFloorMs(
+                      effectiveEndUserCredentialMaxAge(max_age),
+                      promptValues.has('login'),
+                      Date.now()
+                    )
+                  : 0
+              ),
+            }
+          : {}),
         response_type,
         client_id,
         redirect_uri,

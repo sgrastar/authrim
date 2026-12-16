@@ -657,6 +657,12 @@ export interface ConsentCredentialScreen {
   /** The claims, in a fixed order; empty with a `refusal`. */
   claims: ConsentCredentialClaim[];
   validity_days: number;
+  /**
+   * Proof that the claims were presented: returned only with the values (never with a refusal),
+   * bound to the challenge and the claim set, and required back on the approval
+   * (`credential_presentation_key`).
+   */
+  presentation_key?: string;
   /** Present instead of an approval: the screen offers a single way back to the wallet. */
   refusal?: ConsentCredentialRefusal;
 }

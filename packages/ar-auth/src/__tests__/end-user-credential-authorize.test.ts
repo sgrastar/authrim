@@ -45,6 +45,8 @@ vi.mock('../credential-consent-shared', async (importOriginal) => ({
 
 import {
   END_USER_CREDENTIAL_DEFAULT_MAX_AGE_SECONDS,
+  endUserCredentialAuthTimeIsFresh,
+  endUserCredentialSignInFloorMs,
   effectiveEndUserCredentialMaxAge,
   handleEndUserCredentialAuthorize,
   type EndUserCredentialAuthorizeInput,
@@ -163,6 +165,56 @@ describe('the default max_age (O1)', () => {
     expect(effectiveEndUserCredentialMaxAge('86400')).toBe('900');
     expect(effectiveEndUserCredentialMaxAge('abc')).toBe('900');
     expect(effectiveEndUserCredentialMaxAge('-1')).toBe('900');
+  });
+});
+
+describe('the sign-in floor and freshness (O1, every path)', () => {
+  const NOW = 1_800_000_000_000;
+
+  it('puts the floor on the login challenge at the effective max_age, or at now for a fresh sign-in', () => {
+    expect(endUserCredentialSignInFloorMs('900', false, NOW)).toBe(NOW - 900_000);
+    expect(endUserCredentialSignInFloorMs('60', false, NOW)).toBe(NOW - 60_000);
+    expect(endUserCredentialSignInFloorMs('900', true, NOW)).toBe(NOW);
+    expect(endUserCredentialSignInFloorMs('0', false, NOW)).toBe(NOW);
+  });
+
+  it('judges the sign-in age against the effective max_age', () => {
+    const authTime = NOW / 1000 - 600;
+    expect(endUserCredentialAuthTimeIsFresh(authTime, undefined, NOW)).toBe(true);
+    expect(endUserCredentialAuthTimeIsFresh(authTime, '900', NOW)).toBe(true);
+    expect(endUserCredentialAuthTimeIsFresh(authTime, '300', NOW)).toBe(false);
+    expect(endUserCredentialAuthTimeIsFresh(NOW / 1000 - 901, undefined, NOW)).toBe(false);
+    expect(endUserCredentialAuthTimeIsFresh(NOW / 1000 - 901, '99999', NOW)).toBe(false);
+  });
+
+  it('refuses a stale sign-in with login_required before preparing or storing anything', async () => {
+    const stale = Math.floor(Date.now() / 1000) - 1000;
+    const response = await run(input({ authTime: stale }));
+    expect(errorOf(response).params.get('error')).toBe('login_required');
+    expect(mocks.prepare).not.toHaveBeenCalled();
+    expect(mocks.storeChallengeRpc).not.toHaveBeenCalled();
+  });
+
+  it('refuses a sign-in older than a smaller request max_age', async () => {
+    const response = await run(
+      input({
+        authTime: Math.floor(Date.now() / 1000) - 120,
+        continuation: { client_id: 'keyring-wallet', par_request_uri: 'urn:x', max_age: '60' },
+      })
+    );
+    expect(errorOf(response).params.get('error')).toBe('login_required');
+  });
+
+  it('refuses the return from consent when the sign-in went stale meanwhile: no code, nothing consumed', async () => {
+    const response = await run(
+      input({
+        authTime: Math.floor(Date.now() / 1000) - 1000,
+        confirmation: { userId: 'user-1', credential: confirmedBlock() },
+      })
+    );
+    expect(errorOf(response).params.get('error')).toBe('login_required');
+    expect(mocks.consumeRequestRpc).not.toHaveBeenCalled();
+    expect(mocks.storeCodeRpc).not.toHaveBeenCalled();
   });
 });
 

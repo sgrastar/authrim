@@ -441,7 +441,7 @@ const de = createTranslation({
 	credentialConsent_emailNotIncluded:
 		'Nicht enthalten (nur eine bestätigte E-Mail-Adresse kann aufgenommen werden)',
 	credentialConsent_validity:
-		'Der Nachweis ist {days} Tage gültig. Sie können ihn auf Ihrer Kontoseite widerrufen.',
+		'Der Nachweis ist {days} Tage gültig. Zum Widerruf wenden Sie sich an die Administration dieses Dienstes.',
 	credentialConsent_walletHolds:
 		'Die Wallet bewahrt den Nachweis auf und zeigt ihn anderen nur, wenn Sie es wählen.',
 	credentialConsent_allow: 'Nachweis ausstellen',

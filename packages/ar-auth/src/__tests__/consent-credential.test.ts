@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   prepare: vi.fn(),
   audit: vi.fn(),
   consumeChallengeRpc: vi.fn(),
+  storeChallengeRpc: vi.fn(),
   createConfirmation: vi.fn(),
   changed: vi.fn(),
 }));
@@ -29,6 +30,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     })),
     getChallengeStoreByChallengeId: vi.fn(async () => ({
       consumeChallengeRpc: mocks.consumeChallengeRpc,
+      storeChallengeRpc: mocks.storeChallengeRpc,
     })),
   };
 });
@@ -43,6 +45,7 @@ vi.mock('../consent', () => ({
 }));
 
 import { credentialConsentGet, credentialConsentPost } from '../consent-credential';
+import { credentialPresentationKey } from '../credential-consent-shared';
 
 interface ScreenBody {
   protocol: string;
@@ -53,6 +56,7 @@ interface ScreenBody {
     issuer: string;
     validity_days: number;
     claims: unknown[];
+    presentation_key?: string;
     refusal?: string;
   };
 }
@@ -109,9 +113,16 @@ async function get(ch = challenge()) {
   app.get('/c', (c) => credentialConsentGet(c, 'challenge-1', ch));
   return app.request('/c', {}, {});
 }
-async function post(approved: boolean, ch = challenge()) {
+const KEY = await credentialPresentationKey('challenge-1', DIGEST, 2);
+
+async function post(approved: boolean, ch = challenge(), presentationKey: string | null = KEY) {
   const app = new Hono<{ Bindings: Env }>();
-  app.post('/c', (c) => credentialConsentPost(c, 'challenge-1', ch, { approved }));
+  app.post('/c', (c) =>
+    credentialConsentPost(c, 'challenge-1', ch, {
+      approved,
+      presentationKey: presentationKey ?? undefined,
+    })
+  );
   return app.request('/c', { method: 'POST' }, { ISSUER_URL: 'https://op.example.com' });
 }
 
@@ -120,6 +131,7 @@ beforeEach(() => {
   mocks.prepare.mockResolvedValue(ready());
   mocks.audit.mockResolvedValue(undefined);
   mocks.consumeChallengeRpc.mockResolvedValue({ userId: 'user-1', metadata: metadata() });
+  mocks.storeChallengeRpc.mockResolvedValue(undefined);
   mocks.createConfirmation.mockResolvedValue({ id: 'confirm-1', browserBinding: 'binding-1' });
   mocks.changed.mockImplementation(async (c: { json: (b: unknown, s: number) => Response }) =>
     c.json({ error: 'document_changed', error_details: { refresh_consent: true } }, 409)
@@ -180,6 +192,44 @@ describe('GET: what the screen shows', () => {
   });
 });
 
+describe('the presentation key', () => {
+  it('comes with the values and nowhere else', async () => {
+    const shown = await readJson<ScreenBody>(await get());
+    expect(shown.credential_consent.presentation_key).toBe(KEY);
+    expect(JSON.stringify(shown)).not.toContain(DIGEST);
+    // Not with a refusal, nor when the details changed since the challenge was made.
+    const refused = await readJson<ScreenBody>(
+      await get(challenge({ ...block(), refusal: 'no_claims', claims_digest: undefined }))
+    );
+    expect(refused.credential_consent.presentation_key).toBeUndefined();
+    mocks.prepare.mockResolvedValue(ready({ claimsDigest: 'b'.repeat(64) }));
+    const changed = await readJson<ScreenBody>(await get());
+    expect(changed.credential_consent.presentation_key).toBeUndefined();
+  });
+
+  it('is bound to the challenge and the claim set', async () => {
+    expect(await credentialPresentationKey('challenge-2', DIGEST, 2)).not.toBe(KEY);
+    expect(await credentialPresentationKey('challenge-1', 'b'.repeat(64), 2)).not.toBe(KEY);
+    expect(await credentialPresentationKey('challenge-1', DIGEST, 3)).not.toBe(KEY);
+  });
+
+  it.each([
+    ['missing', null],
+    ['wrong', 'f'.repeat(64)],
+    ["another challenge's", 'a1'.repeat(32)],
+  ])('refuses an approval with the key %s, keeping the challenge', async (_label, key) => {
+    const response = await post(true, challenge(), key);
+    expect(response.status).toBe(400);
+    expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
+    expect(mocks.createConfirmation).not.toHaveBeenCalled();
+    expect(mocks.prepare).not.toHaveBeenCalled();
+  });
+
+  it('is not needed to deny', async () => {
+    expect((await post(false, challenge(), null)).status).toBe(200);
+  });
+});
+
 describe('POST: approve', () => {
   it('hands the approval to /authorize through a confirmation challenge, with a new consent id and the digest shown', async () => {
     const response = await post(true);
@@ -211,12 +261,43 @@ describe('POST: approve', () => {
   });
 
   it('does not approve what is no longer what was shown, keeping the challenge', async () => {
-    mocks.prepare.mockResolvedValue(ready({ claimsDigest: 'b'.repeat(64) }));
+    mocks.prepare.mockResolvedValue({ kind: 'refusal', reason: 'no_claims' });
     const response = await post(true);
     expect(response.status).toBe(409);
     expect(mocks.changed).toHaveBeenCalledWith(expect.anything(), expect.anything(), false);
     expect(mocks.consumeChallengeRpc).not.toHaveBeenCalled();
     expect(mocks.createConfirmation).not.toHaveBeenCalled();
+  });
+
+  it('hands out a replacement challenge with the new values when the details changed (next round)', async () => {
+    mocks.prepare.mockResolvedValue(ready({ claimsDigest: 'b'.repeat(64), policyRevision: 6 }));
+    const response = await post(true);
+    expect(response.status).toBe(409);
+    const body = await readJson<{ error: string; error_details: { consent_challenge_id: string } }>(
+      response
+    );
+    expect(body.error).toBe('document_changed');
+    expect(typeof body.error_details.consent_challenge_id).toBe('string');
+    const stored = mocks.storeChallengeRpc.mock.calls[0]?.[0] as {
+      metadata: { credential: Record<string, unknown> };
+      type: string;
+    };
+    expect(stored.type).toBe('consent');
+    expect(stored.metadata.credential).toMatchObject({
+      round: 2,
+      claims_digest: 'b'.repeat(64),
+      policy_revision: 6,
+    });
+    expect(JSON.stringify(stored)).not.toContain('Lovelace');
+    expect(mocks.createConfirmation).not.toHaveBeenCalled();
+  });
+
+  it('stops at the round limit: the screen says the details changed and the wallet starts again', async () => {
+    mocks.prepare.mockResolvedValue(ready({ claimsDigest: 'b'.repeat(64) }));
+    const response = await post(true, challenge({ ...block(), round: 3 }));
+    expect(response.status).toBe(409);
+    expect(mocks.changed).toHaveBeenCalled();
+    expect(mocks.storeChallengeRpc).not.toHaveBeenCalled();
   });
 
   it('answers 503 when the issuer cannot be asked, and 409 when it no longer offers it', async () => {

@@ -156,6 +156,7 @@ export const credentialConsent: ConsentScreenData = {
 		wallet_name: 'Keyring',
 		issuer: 'https://id.example.com',
 		validity_days: 365,
+		presentation_key: 'p'.repeat(64),
 		claims: [
 			{ name: 'given_name', value: 'Ada', included: true },
 			{ name: 'family_name', value: 'Lovelace', included: true },
@@ -172,6 +173,7 @@ export const credentialConsentPartial: ConsentScreenData = {
 		wallet_name: 'Keyring',
 		issuer: 'https://id.example.com',
 		validity_days: 365,
+		presentation_key: 'p'.repeat(64),
 		claims: [
 			{ name: 'given_name', value: 'Ada', included: true },
 			{ name: 'family_name', value: 'Lovelace', included: true },

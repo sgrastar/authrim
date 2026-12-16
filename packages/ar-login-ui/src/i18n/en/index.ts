@@ -633,7 +633,7 @@ const en = {
 	credentialConsent_notIncluded: 'Not included',
 	credentialConsent_emailNotIncluded: 'Not included (only a verified email address can be added)',
 	credentialConsent_validity:
-		'The credential is valid for {days:number} days. You can revoke it from your account page.',
+		'The credential is valid for {days} days. To revoke it, ask the administrator of this service.',
 	credentialConsent_walletHolds:
 		'The wallet keeps the credential and can show it to others when you choose.',
 	credentialConsent_allow: 'Issue credential',

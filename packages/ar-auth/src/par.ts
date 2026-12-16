@@ -1187,6 +1187,15 @@ export async function parHandler(c: Context<{ Bindings: Env }>): Promise<Respons
         if (params.claims) {
           throw new RFCError('invalid_request', 400, 'claims is not allowed for this scope');
         }
+        // Every error and cancellation goes to the registered redirect_uri this request is bound
+        // to, never to a custom page of the same origin.
+        if (params.error_uri || params.cancel_uri) {
+          throw new RFCError(
+            'invalid_request',
+            400,
+            'error_uri and cancel_uri are not allowed for this scope'
+          );
+        }
         // The attestation always yields the key; the record is useless without it.
         if (!walletInstanceKeyThumbprint) {
           throw new RFCError('invalid_request', 400, 'The wallet instance key is required');

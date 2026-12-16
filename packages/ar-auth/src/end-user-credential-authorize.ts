@@ -66,6 +66,35 @@ export function effectiveEndUserCredentialMaxAge(requested: string | undefined):
   );
 }
 
+/**
+ * The earliest sign-in (milliseconds) a login challenge for an identity request accepts: the
+ * effective `max_age` back from now, or only a sign-in made after the challenge when the request
+ * asks for a fresh one (`prompt=login`, `max_age=0`). Set on the login challenge so the Login UI
+ * cannot complete it with an old browser session.
+ */
+export function endUserCredentialSignInFloorMs(
+  effectiveMaxAge: string,
+  promptLogin: boolean,
+  nowMs: number
+): number {
+  const seconds = Number(effectiveMaxAge);
+  return promptLogin || seconds === 0 ? nowMs : nowMs - seconds * 1000;
+}
+
+/**
+ * Whether the sign-in is recent enough for the effective `max_age`. For `max_age=0` (a fresh
+ * sign-in, enforced by the challenge that asked for it) the default window applies here.
+ */
+export function endUserCredentialAuthTimeIsFresh(
+  authTimeSeconds: number,
+  requestedMaxAge: string | undefined,
+  nowMs: number
+): boolean {
+  const effective = Number(effectiveEndUserCredentialMaxAge(requestedMaxAge));
+  const window = effective === 0 ? END_USER_CREDENTIAL_DEFAULT_MAX_AGE_SECONDS : effective;
+  return Math.floor(nowMs / 1000) - authTimeSeconds <= window;
+}
+
 export interface EndUserCredentialAuthorizeInput {
   tenantId: string;
   clientId: string;
@@ -236,6 +265,14 @@ export async function handleEndUserCredentialAuthorize(
     );
   }
   if (input.authTime === undefined) {
+    return walletError(c, input, 'login_required', 'A recent sign-in is required');
+  }
+
+  // The sign-in must be as recent as the request needs, on every path that got here (the login
+  // challenge, a session, the return from consent): never trust that an earlier step checked.
+  const maxAgeOfRequest =
+    typeof input.continuation.max_age === 'string' ? input.continuation.max_age : undefined;
+  if (!endUserCredentialAuthTimeIsFresh(input.authTime, maxAgeOfRequest, Date.now())) {
     return walletError(c, input, 'login_required', 'A recent sign-in is required');
   }
 
