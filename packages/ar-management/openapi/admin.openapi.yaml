@@ -1214,6 +1214,9 @@ paths:
             `user_update_partial`: the account flags were stored but the profile values were not
             all stored; read the user, then re-send `resend_fields`. `user_update_boundary_unsettled`:
             the update was stored but group membership evaluation was not released for it.
+            `user_update_references_unconfirmed`: the update was stored but its profile references
+            (and the release of its update lease) were not confirmed; read the user before changing
+            it again.
           content:
             application/json:
               schema:
@@ -28905,7 +28908,9 @@ paths:
         values: an identifier change (`identifier_change_in_progress`), an external identifier's
         unlinking (`external_unlink_in_progress`), a guest registration
         (`guest_upgrade_in_progress`) or an identity provider's account creation
-        (`account_provisioning_pending`); nothing is erased then (and no token is revoked).
+        (`account_provisioning_pending`); nothing is erased then (and no token is revoked). While
+        another update of the user's profile is in progress the profile erasure is refused with
+        409 `user_update_in_progress` (Retry-After, `retry_after`); send it again after that time.
 
         Before the stored provider tokens are erased, they are revoked at each identity provider
         (RFC 7009, by the bridge; once erased they could no longer be revoked). The revocation is
@@ -29035,7 +29040,10 @@ paths:
         - Users
       operationId: postApiAdminUsersByIdRetryPii
       summary: Retry user PII sync
-      description: Writes canonical PII values for a user whose PII status needs repair.
+      description: >-
+        Writes canonical PII values for a user whose PII status needs repair. While another update
+        of the user's profile is in progress it is refused with 409 `user_update_in_progress`
+        (Retry-After, `retry_after`); send it again after that time.
       responses:
         '200':
           $ref: '#/components/responses/UserRetryPii'
@@ -29044,6 +29052,8 @@ paths:
         '401':
           $ref: '#/components/responses/Error'
         '403':
+          $ref: '#/components/responses/Error'
+        '409':
           $ref: '#/components/responses/Error'
       parameters:
         - name: id
@@ -59107,6 +59117,7 @@ components:
             - user_update_not_applied
             - user_update_partial
             - user_update_boundary_unsettled
+            - user_update_references_unconfirmed
             - user_update_outcome_pending
         error_description:
           type: string
@@ -59119,7 +59130,7 @@ components:
         phases:
           type: object
           additionalProperties: false
-          required: [core, pii]
+          required: [core, pii, references]
           properties:
             core:
               type: string
@@ -59127,6 +59138,12 @@ components:
             pii:
               type: string
               enum: [not_needed, applied, partially_applied, failed, unknown, not_attempted]
+            references:
+              type: string
+              description: >-
+                The profile references recomputed from the stored values and the update lease
+                released: confirmed, unconfirmed (attempted, not proven), or not_attempted.
+              enum: [confirmed, unconfirmed, not_attempted]
         group_boundary:
           type: string
           enum: [completed, failed, unknown]

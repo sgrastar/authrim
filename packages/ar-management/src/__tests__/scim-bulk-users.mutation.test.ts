@@ -50,6 +50,20 @@ describeScimTestHarness('SCIM Bulk user operations (mutation coverage)', (harnes
     ...extra,
   });
 
+  it('answers 409 per operation while another update of the user holds its lease', async () => {
+    const { ProfileUpdateInProgressError } = await import('@authrim/ar-lib-core');
+    harness.runtimeSync.error = new ProfileUpdateInProgressError(9);
+    const out = await bulk([put(), patch([{ op: 'replace', path: 'displayName', value: 'X' }])]);
+    for (const r of out) {
+      expect(r.status).toBe('409');
+      expect(r.response).toEqual({
+        schemas: [ERROR_SCHEMA],
+        status: '409',
+        detail: 'Another update of this user is in progress; retry after 9 seconds',
+      });
+    }
+  });
+
   describe('POST', () => {
     it('creates a user and reports its location, version and resource', async () => {
       const [r] = await bulk([post('b1')]);

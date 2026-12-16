@@ -80,7 +80,7 @@ import { adminUserUpdateHandler } from '../admin-users';
  * A hook on the next batch through a route's binding whose statements match: `before` runs first;
  * `lose_ack` commits the batch, then throws (the acknowledgement lost).
  */
-const batchHooks: Array<{ match: RegExp; before?: () => void; mode?: 'lose_ack' }> = [];
+const batchHooks: Array<{ match: RegExp; before?: () => void; mode?: 'lose_ack' | 'fail' }> = [];
 
 /** A D1 binding with sessions, as Workers binds one (a session reads the same database). */
 function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
@@ -93,6 +93,7 @@ function boundD1(db: Parameters<typeof d1OverSqlite>[0]) {
     if (index < 0) return batch(statements);
     const [hook] = batchHooks.splice(index, 1);
     hook.before?.();
+    if (hook.mode === 'fail') throw new Error('network_error');
     const result = await batch(statements);
     if (hook.mode === 'lose_ack') throw new Error('network_error');
     return result;
@@ -276,6 +277,23 @@ describe('PUT /api/admin/users/:id through the admin write route', () => {
         expect.objectContaining({ action: 'user.updated', result: 'failure' })
       );
       expect(JSON.stringify(harness.audit.mock.calls)).not.toContain('Renamed');
+    });
+
+    it('answers 500 when the references unit of a verification-only update is not confirmed', async () => {
+      await seed('user-a', 'suspended');
+      // U3's batch (the lease removed with the references) never commits.
+      batchHooks.push({ match: /metadata_json = \?, updated_at = CASE/, mode: 'fail' });
+      const { status, body } = await update('user-a', { email_verified: false });
+      expect(status).toBe(500);
+      expect(body).toMatchObject({
+        error: 'user_update_references_unconfirmed',
+        phases: { core: 'applied', pii: 'not_needed', references: 'unconfirmed' },
+        group_boundary: 'failed',
+      });
+      expect(harness.audit).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'user.updated', result: 'failure' })
+      );
     });
 
     it('answers 200 by the data when the steps after the commit fail', async () => {

@@ -186,6 +186,35 @@ describeScimTestHarness('SCIM Users routes error mapping (mutation coverage)', (
     });
   });
 
+  describe('another update of the user in progress (its update lease)', () => {
+    it('syncs the user under the profile update lease on PUT and PATCH', async () => {
+      await send('PUT', '/scim/v2/Users/user-001', userBody({ displayName: 'X' }));
+      await send(
+        'PATCH',
+        '/scim/v2/Users/user-001',
+        patchBody([{ op: 'replace', path: 'displayName', value: 'Y' }])
+      );
+      expect(harness.runtimeSync.calls).toHaveLength(2);
+      for (const call of harness.runtimeSync.calls) expect(call.profileLease).toBe(true);
+    });
+
+    it('answers 409 with Retry-After on PUT and PATCH', async () => {
+      const { ProfileUpdateInProgressError } = await import('@authrim/ar-lib-core');
+      harness.runtimeSync.error = new ProfileUpdateInProgressError(17);
+      const detail = 'Another update of this user is in progress; retry after 17 seconds';
+      const put = await send('PUT', '/scim/v2/Users/user-001', userBody({ displayName: 'X' }));
+      expect(put.headers.get('Retry-After')).toBe('17');
+      await expectError(put, 409, detail);
+      const patch = await send(
+        'PATCH',
+        '/scim/v2/Users/user-001',
+        patchBody([{ op: 'replace', path: 'displayName', value: 'X' }])
+      );
+      expect(patch.headers.get('Retry-After')).toBe('17');
+      await expectError(patch, 409, detail);
+    });
+  });
+
   describe('identifier replacement failures', () => {
     it.each([
       'identifier_replacement_reservation_conflict',

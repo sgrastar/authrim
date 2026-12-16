@@ -26,6 +26,7 @@ import {
   transitionAccountLifecycleOnCore,
   validateCustomClaimWrite,
   DefaultIALUnavailableError,
+  ProfileUpdateInProgressError,
   InitialAssuranceRecordError,
   resolveTenantPolicyInitialAssurance,
   type InitialAssuranceEvidence,
@@ -856,6 +857,8 @@ async function createImportedUser(
         await writeCanonicalAccountAuthoritative({
           ...context,
           runtimeUser: {
+            // A resumed creation finds the account and syncs it under the profile update lease.
+            profileLease: true,
             active: isImportedUserActive(input),
             emailVerified: input.email_verified ?? false,
             phoneNumberVerified: input.phone_number_verified ?? false,
@@ -1062,7 +1065,8 @@ async function updateImportedUser(
             ...(input.lifecycle_state ? { 'runtime.lifecycle_state': input.lifecycle_state } : {}),
           },
         },
-        { keepExistingLifecycle: true }
+        // An administrative whole-record write: under the profile update lease.
+        { keepExistingLifecycle: true, profileLease: true }
       );
       // The runtime sync above kept the lifecycle: a status the row asks for is a lifecycle
       // transition of its own, audited (Core decides; the authentication state follows). Core
@@ -1510,6 +1514,17 @@ export function createFailureEntry(
       error_code: 'default_ial_unavailable',
       retryable: true,
       message: 'The default identity assurance level could not be read; import this row again',
+    };
+  }
+  if (error instanceof ProfileUpdateInProgressError) {
+    // Another update of this user held its update lease: the profile sync wrote nothing.
+    // Importing the row again updates it.
+    return {
+      row: rowNumber,
+      email: record.email?.trim() || undefined,
+      error_code: 'user_update_in_progress',
+      retryable: true,
+      message: 'Another update of this user was in progress; import this row again',
     };
   }
   if (error instanceof ImportAssuranceStepError) {

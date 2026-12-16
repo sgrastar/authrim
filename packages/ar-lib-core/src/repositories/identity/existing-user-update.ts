@@ -103,9 +103,17 @@ export type ExistingUserUpdatePiiPhase =
   | 'unknown'
   | 'not_attempted';
 
+/**
+ * The references unit (U3: references recomputed from the PII record, lease released):
+ * `confirmed` when it committed, `unconfirmed` when it was attempted and not proven,
+ * `not_attempted` when it was not run (no lease to release, or the lease is kept on purpose).
+ */
+export type ExistingUserUpdateReferencesPhase = 'confirmed' | 'unconfirmed' | 'not_attempted';
+
 export interface ExistingUserUpdatePhases {
   core: ExistingUserUpdateCorePhase;
   pii: ExistingUserUpdatePiiPhase;
+  references: ExistingUserUpdateReferencesPhase;
 }
 
 /** Why an update stopped without its Core unit. */
@@ -128,12 +136,19 @@ export type ExistingUserUpdateResult =
       piiFieldsChanged: ExistingUserUpdateField[];
       stopped?: ExistingUserUpdateStop;
       /**
-       * Records the outcome (success only when Core applied and PII applied or was not needed),
+       * Records the outcome (success only when Core applied, PII applied or was not needed and
+       * the references unit was confirmed),
        * with `extra` added (field names and states only, never values). Never throws; false when
        * it was not recorded, always when Core is unknown (reconciliation settles that intent).
        */
       recordOutcome(extra?: Record<string, unknown>): Promise<boolean>;
     };
+
+/** What this request's PII write produced for the phone (the record version and value). */
+interface WrittenPhone {
+  version: number;
+  phone: string | null;
+}
 
 interface AccountRow {
   id: string;
@@ -363,12 +378,23 @@ function referenceUnitStatements(input: {
   record: AccountPiiRecordRow | null;
   tenantId: string;
   userId: string;
-  /** This request changed the phone (its PII write applied) and asked it to be verified. */
-  verifyChangedPhone: boolean;
+  /**
+   * This request changed the phone and asked it to be verified: the PII record version and phone
+   * its write produced. Applied only while the record read is still that one.
+   */
+  verifyPhone: WrittenPhone | null;
   nowMs: number;
 }): PreparedStatement[] {
   const leaseText = input.account.metadata_json as string;
-  const gate = leaseGate(input.account, input.tenantId, leaseText);
+  // The lease-bearing text, and the reference keys as read: a reference write by any writer
+  // between the read and this unit makes it miss (and re-read).
+  const leased = leaseGate(input.account, input.tenantId, leaseText);
+  const keysText = input.account.pii_field_keys_json;
+  const gate: CoreLifecycleCommitGate = {
+    ...leased,
+    where: `${leased.where} AND ${keysText === null ? 'pii_field_keys_json IS NULL' : 'pii_field_keys_json = ?'}`,
+    params: [...leased.params, ...(keysText === null ? [] : [keysText])],
+  };
   const metadata = parseAccountMetadata(leaseText);
   delete metadata[PROFILE_UPDATE_LEASE_KEY];
   // Never NULL: writers that patch the metadata in SQL read it as an object.
@@ -413,9 +439,14 @@ function referenceUnitStatements(input: {
     }
     accountSets.push('pii_field_keys_json = ?');
     accountParams.push(JSON.stringify([...keys].sort()));
-    const phoneVerified =
-      input.verifyChangedPhone || Number(input.account.phone_number_verified) === 1;
-    if (input.verifyChangedPhone) accountSets.push('phone_number_verified = 1');
+    // Another write of the record since this request's (a different version or phone) leaves the
+    // verification state as found.
+    const verifyChangedPhone =
+      input.verifyPhone !== null &&
+      Number(record.version) === input.verifyPhone.version &&
+      (record.phone_number ?? null) === input.verifyPhone.phone;
+    const phoneVerified = verifyChangedPhone || Number(input.account.phone_number_verified) === 1;
+    if (verifyChangedPhone) accountSets.push('phone_number_verified = 1');
 
     // The subject's profile document, compared on its own text: every statement matches only
     // while it is the text read (or, after the subject's own statement, the text written), so
@@ -539,7 +570,7 @@ async function recomputeAndRelease(input: {
   tenantId: string;
   userId: string;
   operationId: string;
-  verifyChangedPhone: boolean;
+  verifyPhone: WrittenPhone | null;
   now: () => number;
 }): Promise<boolean> {
   try {
@@ -565,7 +596,7 @@ async function recomputeAndRelease(input: {
             record,
             tenantId: input.tenantId,
             userId: input.userId,
-            verifyChangedPhone: input.verifyChangedPhone,
+            verifyPhone: input.verifyPhone,
             nowMs: input.now(),
           }),
           { retry: false }
@@ -585,10 +616,14 @@ function outcomeOf(phases: ExistingUserUpdatePhases): {
   result: 'success' | 'failure';
   errorCode?: string;
 } {
-  if (phases.core === 'applied')
-    return phases.pii === 'applied' || phases.pii === 'not_needed'
+  if (phases.core === 'applied') {
+    if (phases.pii !== 'applied' && phases.pii !== 'not_needed')
+      return { result: 'failure', errorCode: 'user_update_partial' };
+    // Never more than proven: the references unit must have committed too.
+    return phases.references === 'confirmed'
       ? { result: 'success' }
-      : { result: 'failure', errorCode: 'user_update_partial' };
+      : { result: 'failure', errorCode: 'user_update_references_unconfirmed' };
+  }
   return { result: 'failure', errorCode: 'user_update_not_applied' };
 }
 
@@ -660,6 +695,8 @@ export async function updateExistingUserProfile(
   });
   const notAttempted: ExistingUserUpdatePiiPhase =
     submitted.length > 0 ? 'not_attempted' : 'not_needed';
+  const refs = (confirmed: boolean): ExistingUserUpdateReferencesPhase =>
+    confirmed ? 'confirmed' : 'unconfirmed';
 
   // U0
   let acquired: AcquireResult;
@@ -667,152 +704,300 @@ export async function updateExistingUserProfile(
     acquired = await acquireLease(core, { tenantId, userId, operationId, now });
   } catch (error) {
     // The lease may or may not be written (it then expires); Core's unit was never sent.
-    await finish({ core: 'not_applied', pii: notAttempted }).recordOutcome({
-      stop_reason: 'lease_unknown',
-    });
+    await finish({
+      core: 'not_applied',
+      pii: notAttempted,
+      references: 'not_attempted',
+    }).recordOutcome({ stop_reason: 'lease_unknown' });
     throw error;
   }
   if (acquired.kind === 'removed')
-    return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'account_removed' });
+    return finish(
+      { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+      { reason: 'account_removed' }
+    );
   if (acquired.kind === 'held')
     return finish(
-      { core: 'not_applied', pii: notAttempted },
+      { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
       { reason: 'update_in_progress', retryAfterSeconds: acquired.retryAfterSeconds }
     );
-  const release = (verifyChangedPhone = false) =>
-    recomputeAndRelease({ core, pii, tenantId, userId, operationId, verifyChangedPhone, now });
+  const release = async (verifyPhone: WrittenPhone | null = null) =>
+    refs(await recomputeAndRelease({ core, pii, tenantId, userId, operationId, verifyPhone, now }));
 
-  // The old owner of an expired lease is fenced out of PII before anything is read.
+  // Everything after U0 is finalised: an error whose PII write was not attempted (or is proven
+  // not applied) still runs U3 and records the outcome with the phases known, then rethrows.
+  let corePhase: 'applied' | 'not_applied' = 'not_applied';
+  let piiAttempted = false;
+  let finished = false;
+  const done = (
+    phases: ExistingUserUpdatePhases,
+    stopped?: ExistingUserUpdateStop
+  ): Extract<ExistingUserUpdateResult, { status: 'ran' }> => {
+    finished = true;
+    return finish(phases, stopped);
+  };
+  try {
+    return await afterLease();
+  } catch (error) {
+    if (!finished && !piiAttempted) {
+      const references = await release();
+      await finish({ core: corePhase, pii: notAttempted, references }).recordOutcome({
+        stop_reason: 'read_failed',
+      });
+    }
+    throw error;
+  }
+
+  async function afterLease(): Promise<Extract<ExistingUserUpdateResult, { status: 'ran' }>> {
+    // The old owner of an expired lease is fenced out of PII before anything is read.
+    if (acquired.kind === 'acquired' && acquired.tookOver) {
+      let bumped: 'bumped' | 'gone';
+      try {
+        bumped = await bumpAccountPiiRecordVersion(pii, { tenantId, userId });
+      } catch {
+        // Not fenced: the lease is kept (not released) so the next owner fences first.
+        return done(
+          { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+          { reason: 'update_in_progress', retryAfterSeconds: PROFILE_UPDATE_LEASE_MS / 1000 }
+        );
+      }
+      if (bumped === 'gone') {
+        const references = await release();
+        return done(
+          { core: 'not_applied', pii: notAttempted, references },
+          { reason: 'account_removed' }
+        );
+      }
+    }
+
+    // Read under ownership.
+    let account = await readAccount(core, tenantId, userId);
+    if (!account || isRemovedLifecycleState(account.lifecycle_state))
+      return done(
+        { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+        { reason: 'account_removed' }
+      );
+    if (!ownsLease(account, operationId))
+      return done(
+        { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+        { reason: 'lease_lost' }
+      );
+    const record = await readAccountPiiRecord(pii, tenantId, userId, {
+      includeInactive: true,
+      queryOptions: { consistencyClass: 'primary_required' },
+    });
+    if (record && record.lifecycle_state !== 'active') {
+      const references = await release();
+      return done(
+        { core: 'not_applied', pii: notAttempted, references },
+        { reason: 'account_removed' }
+      );
+    }
+    piiFieldsChanged = submitted
+      .filter(
+        ([field, value]) => (extractSensitiveFieldFromPiiRecord(record, field) ?? null) !== value
+      )
+      .map(([field]) => field)
+      .sort();
+    const piiNeeded = piiFieldsChanged.length > 0;
+    const phoneChanges = piiFieldsChanged.includes('phone_number');
+
+    // U1
+    let coreApplied = false;
+    for (let attempt = 0; attempt < CAS_ATTEMPTS && !coreApplied; attempt += 1) {
+      try {
+        await core.batch(
+          coreUnitStatements({
+            account,
+            tenantId,
+            userId,
+            leaseText: account.metadata_json as string,
+            ...(changes.emailVerified !== undefined
+              ? { emailVerified: changes.emailVerified }
+              : {}),
+            // A phone whose value changes is unverified until U3 (verified there when asked).
+            ...(phoneChanges
+              ? { phoneNumberVerified: false }
+              : changes.phoneNumberVerified !== undefined
+                ? { phoneNumberVerified: changes.phoneNumberVerified }
+                : {}),
+            nowMs: now(),
+            run,
+          }),
+          // A lost acknowledgement is resolved from Core (the marker), never replayed blindly.
+          { retry: false }
+        );
+        coreApplied = true;
+      } catch (error) {
+        if (!isLifecycleCasMiss(error)) {
+          // No acknowledgement: Core decides, once and for all (the marker's ID is fenced).
+          let applied: boolean;
+          try {
+            applied = await run.resolveCore();
+          } catch {
+            // Core unknown: the lease is kept (no U3).
+            return done({ core: 'unknown', pii: notAttempted, references: 'not_attempted' });
+          }
+          if (!applied) {
+            const references = await release();
+            return done(
+              { core: 'not_applied', pii: notAttempted, references },
+              { reason: 'core_not_committed' }
+            );
+          }
+          coreApplied = true;
+          break;
+        }
+        // A concurrent write of the row (a lifecycle transition, a sign-in): go on only while the
+        // new text still carries this lease.
+        const next = await readAccount(core, tenantId, userId);
+        if (!next || isRemovedLifecycleState(next.lifecycle_state))
+          return done(
+            { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+            { reason: 'account_removed' }
+          );
+        if (!ownsLease(next, operationId))
+          return done(
+            { core: 'not_applied', pii: notAttempted, references: 'not_attempted' },
+            { reason: 'lease_lost' }
+          );
+        account = next;
+      }
+    }
+    if (!coreApplied) {
+      const references = await release();
+      return done(
+        { core: 'not_applied', pii: notAttempted, references },
+        { reason: 'update_in_progress', retryAfterSeconds: 1 }
+      );
+    }
+    corePhase = 'applied';
+
+    // U2
+    let verifyPhone: WrittenPhone | null = null;
+    if (piiNeeded) {
+      let written: 'applied' | 'missed';
+      piiAttempted = true;
+      try {
+        written = await mutateAccountPiiRecordAt(pii, {
+          tenantId,
+          userId,
+          accountId: account.id,
+          subjectId: account.primary_subject_id,
+          expected: record,
+          setFields: Object.fromEntries(submitted),
+          now: now(),
+        });
+      } catch {
+        // No acknowledgement: the lease is kept, so the next owner fences this write first.
+        return done({ core: 'applied', pii: 'unknown', references: 'not_attempted' });
+      }
+      if (written === 'missed') {
+        const references = await release();
+        return done({ core: 'applied', pii: 'failed', references });
+      }
+      // The version the write produced (an update advances the one read; an insert starts at 1).
+      if (phoneChanges && changes.phoneNumberVerified === true) {
+        const phone = submitted.find(([field]) => field === 'phone_number')?.[1] ?? null;
+        verifyPhone = { version: record ? Number(record.version) + 1 : 1, phone };
+      }
+    }
+
+    // U3
+    const references = await release(verifyPhone);
+    if (!piiNeeded) return done({ core: 'applied', pii: 'not_needed', references });
+    return done({
+      core: 'applied',
+      pii: references === 'confirmed' ? 'applied' : 'partially_applied',
+      references,
+    });
+  }
+}
+
+/**
+ * Another operation holds the account's profile update lease (an admin update or another
+ * runtime sync): nothing was written. Retryable after `retryAfterSeconds`.
+ */
+export class ProfileUpdateInProgressError extends Error {
+  constructor(readonly retryAfterSeconds: number) {
+    super('profile_update_in_progress');
+    this.name = 'ProfileUpdateInProgressError';
+  }
+}
+
+/** Removes this operation's lease by compare-and-set on the text read; true when proven. */
+async function releaseLeaseOnly(
+  core: DatabaseAdapter,
+  input: { tenantId: string; userId: string; operationId: string }
+): Promise<boolean> {
+  try {
+    for (let attempt = 0; attempt < CAS_ATTEMPTS; attempt += 1) {
+      const account = await readAccount(core, input.tenantId, input.userId);
+      if (!account || !ownsLease(account, input.operationId)) return false;
+      const metadata = parseAccountMetadata(account.metadata_json);
+      delete metadata[PROFILE_UPDATE_LEASE_KEY];
+      const [result] = await core.batch(
+        [
+          {
+            sql: `UPDATE identity_accounts SET metadata_json = ?
+                   WHERE id = ? AND tenant_id = ? AND metadata_json = ?`,
+            params: [JSON.stringify(metadata), account.id, input.tenantId, account.metadata_json],
+          },
+        ],
+        { retry: false }
+      );
+      if (result?.rowsAffected === 1) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A whole-record writer of an existing account (CanonicalRuntimeUserWriter.syncFromRuntimeUser)
+ * under the same lease as the admin update: taken by the same compare-and-set (another
+ * operation's unexpired lease → ProfileUpdateInProgressError; an expired one is taken over with
+ * the PII version bump first), released after `write` (best effort). `write` calls
+ * `piiWriteStarting()` before its first PII write: a failure after it keeps the lease (the PII
+ * result is not known), so the next owner fences that write first.
+ */
+export async function withProfileUpdateLease<T>(
+  stores: { core: DatabaseAdapter; pii: DatabaseAdapter },
+  input: { tenantId: string; userId: string; now?: () => number },
+  write: (piiWriteStarting: () => void) => Promise<T>
+): Promise<T> {
+  const { core, pii } = stores;
+  const { tenantId, userId } = input;
+  const now = input.now ?? Date.now;
+  const operationId = crypto.randomUUID();
+  const acquired = await acquireLease(core, { tenantId, userId, operationId, now });
+  if (acquired.kind === 'removed') throw new CanonicalAccountRemovedError();
+  if (acquired.kind === 'held') throw new ProfileUpdateInProgressError(acquired.retryAfterSeconds);
+  const release = () => releaseLeaseOnly(core, { tenantId, userId, operationId });
   if (acquired.tookOver) {
     let bumped: 'bumped' | 'gone';
     try {
       bumped = await bumpAccountPiiRecordVersion(pii, { tenantId, userId });
     } catch {
-      // Not fenced: the lease is kept (not released) so the next owner fences first.
-      return finish(
-        { core: 'not_applied', pii: notAttempted },
-        { reason: 'update_in_progress', retryAfterSeconds: PROFILE_UPDATE_LEASE_MS / 1000 }
-      );
+      // Not fenced: the lease is kept so the next owner fences first.
+      throw new ProfileUpdateInProgressError(PROFILE_UPDATE_LEASE_MS / 1000);
     }
     if (bumped === 'gone') {
       await release();
-      return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'account_removed' });
+      throw new CanonicalAccountRemovedError();
     }
   }
-
-  // Read under ownership.
-  let account = await readAccount(core, tenantId, userId);
-  if (!account || isRemovedLifecycleState(account.lifecycle_state))
-    return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'account_removed' });
-  if (!ownsLease(account, operationId))
-    return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'lease_lost' });
-  const record = await readAccountPiiRecord(pii, tenantId, userId, {
-    includeInactive: true,
-    queryOptions: { consistencyClass: 'primary_required' },
-  });
-  if (record && record.lifecycle_state !== 'active') {
-    await release();
-    return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'account_removed' });
+  let piiStarted = false;
+  let result: T;
+  try {
+    result = await write(() => {
+      piiStarted = true;
+    });
+  } catch (error) {
+    if (!piiStarted) await release();
+    throw error;
   }
-  piiFieldsChanged = submitted
-    .filter(
-      ([field, value]) => (extractSensitiveFieldFromPiiRecord(record, field) ?? null) !== value
-    )
-    .map(([field]) => field)
-    .sort();
-  const piiNeeded = piiFieldsChanged.length > 0;
-  const phoneChanges = piiFieldsChanged.includes('phone_number');
-
-  // U1
-  let coreApplied = false;
-  for (let attempt = 0; attempt < CAS_ATTEMPTS && !coreApplied; attempt += 1) {
-    try {
-      await core.batch(
-        coreUnitStatements({
-          account,
-          tenantId,
-          userId,
-          leaseText: account.metadata_json as string,
-          ...(changes.emailVerified !== undefined ? { emailVerified: changes.emailVerified } : {}),
-          // A phone whose value changes is unverified until U3 (verified there when asked).
-          ...(phoneChanges
-            ? { phoneNumberVerified: false }
-            : changes.phoneNumberVerified !== undefined
-              ? { phoneNumberVerified: changes.phoneNumberVerified }
-              : {}),
-          nowMs: now(),
-          run,
-        }),
-        // A lost acknowledgement is resolved from Core (the marker), never replayed blindly.
-        { retry: false }
-      );
-      coreApplied = true;
-    } catch (error) {
-      if (!isLifecycleCasMiss(error)) {
-        // No acknowledgement: Core decides, once and for all (the marker's ID is fenced).
-        let applied: boolean;
-        try {
-          applied = await run.resolveCore();
-        } catch {
-          return finish({ core: 'unknown', pii: notAttempted });
-        }
-        if (!applied) {
-          await release();
-          return finish(
-            { core: 'not_applied', pii: notAttempted },
-            { reason: 'core_not_committed' }
-          );
-        }
-        coreApplied = true;
-        break;
-      }
-      // A concurrent write of the row (a lifecycle transition, a sign-in): go on only while the
-      // new text still carries this lease.
-      const next = await readAccount(core, tenantId, userId);
-      if (!next || isRemovedLifecycleState(next.lifecycle_state))
-        return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'account_removed' });
-      if (!ownsLease(next, operationId))
-        return finish({ core: 'not_applied', pii: notAttempted }, { reason: 'lease_lost' });
-      account = next;
-    }
-  }
-  if (!coreApplied) {
-    await release();
-    return finish(
-      { core: 'not_applied', pii: notAttempted },
-      { reason: 'update_in_progress', retryAfterSeconds: 1 }
-    );
-  }
-
-  // U2
-  let piiWritten = false;
-  if (piiNeeded) {
-    let written: 'applied' | 'missed';
-    try {
-      written = await mutateAccountPiiRecordAt(pii, {
-        tenantId,
-        userId,
-        accountId: account.id,
-        subjectId: account.primary_subject_id,
-        expected: record,
-        setFields: Object.fromEntries(submitted),
-        now: now(),
-      });
-    } catch {
-      // No acknowledgement: the lease is kept, so the next owner fences this write first.
-      return finish({ core: 'applied', pii: 'unknown' });
-    }
-    if (written === 'missed') {
-      await release();
-      return finish({ core: 'applied', pii: 'failed' });
-    }
-    piiWritten = true;
-  }
-
-  // U3
-  const recomputed = await release(
-    phoneChanges && piiWritten && changes.phoneNumberVerified === true
-  );
-  if (!piiNeeded) return finish({ core: 'applied', pii: 'not_needed' });
-  return finish({ core: 'applied', pii: recomputed ? 'applied' : 'partially_applied' });
+  await release();
+  return result;
 }

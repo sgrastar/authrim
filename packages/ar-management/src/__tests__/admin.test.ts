@@ -20,6 +20,11 @@ vi.mock('@authrim/ar-lib-core/services/log-iceberg-read', async (original) => ({
   readLogIcebergNewestFirstPage: async () => null,
 }));
 const piiLogFailure = vi.hoisted(() => ({ next: false }));
+/** The mocked runtime sync: its inputs, and an error the next syncs throw (another update's lease). */
+const runtimeSyncCalls = vi.hoisted(() => ({
+  inputs: [] as Array<Record<string, unknown>>,
+  error: null as Error | null,
+}));
 const piiLogRows = vi.hoisted(() => [] as Array<import('@authrim/ar-lib-core').PIIAuditLog>);
 vi.mock('../../../ar-lib-core/dist/repositories/pii/audit-log', async (original) => ({
   ...(await original<typeof import('../../../ar-lib-core/dist/repositories/pii/audit-log')>()),
@@ -52,7 +57,11 @@ vi.mock('../../../ar-lib-core/src/repositories/pii/audit-log', async (original) 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { Context } from 'hono';
 import type { DatabaseAdapter, Env, GuestLifecycleRow } from '@authrim/ar-lib-core';
-import { createAuditLogFromContext, NotificationQuotaExceededError } from '@authrim/ar-lib-core';
+import {
+  createAuditLogFromContext,
+  NotificationQuotaExceededError,
+  ProfileUpdateInProgressError,
+} from '@authrim/ar-lib-core';
 import { logProducerFixture } from '../../../../test/helpers/log-iceberg-producer-fixture.mjs';
 let newLogFixture: Awaited<ReturnType<typeof logProducerFixture>>;
 const auditBackgroundWork: Promise<unknown>[] = [];
@@ -473,6 +482,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       }
 
       async syncFromRuntimeUser(input: any) {
+        runtimeSyncCalls.inputs.push(input);
+        if (runtimeSyncCalls.error) throw runtimeSyncCalls.error;
         canonicalRuntimeUsers.set(input.userId, {
           ...(canonicalRuntimeUsers.get(input.userId) ?? {}),
           ...runtimeInputToUser(input),
@@ -498,7 +509,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
         return {
           status: 'ran',
           operationId: 'operation-test',
-          phases: { core: 'applied', pii: fields.length > 0 ? 'applied' : 'not_needed' },
+          phases: {
+            core: 'applied',
+            pii: fields.length > 0 ? 'applied' : 'not_needed',
+            references: 'confirmed',
+          },
           piiFieldsChanged: fields.map(([field]) => field),
           recordOutcome: async () => true,
         };
@@ -4475,6 +4490,53 @@ describe('Admin API Handlers', () => {
       );
       expect(canonicalRuntimeUsers.get(userId)).toBeDefined();
     });
+    it('syncs under the profile update lease and answers 409 + Retry-After while another update holds it', async () => {
+      const userId = 'user-routed-retry-lease';
+      resolveCustomClaimRuntimeSources.mockImplementationOnce(async (env: Partial<Env>) => ({
+        storageProfile: {
+          id: 'builtin:storage:tenant-d1',
+          kind: 'storage',
+          label: 'Tenant D1',
+          slices: {},
+        },
+        schemaDb: env.DB,
+        nonPiiDb: createMockDB({
+          firstResult: {
+            id: userId,
+            tenant_id: 'default',
+            email_verified: 1,
+            phone_number_verified: 0,
+            is_active: 1,
+            user_type: 'end_user',
+            pii_status: 'active',
+            created_at: Date.now(),
+            updated_at: Date.now(),
+          },
+        }),
+        piiDb: createMockDB({ firstResult: { id: userId, email: 'routed@example.com' } }),
+      }));
+      const c = createMockContext({
+        method: 'POST',
+        params: { id: userId },
+        body: { email: 'routed@example.com', given_name: 'Jane' },
+        db: createMockDB({ firstResult: null, allResults: [] }),
+        dbPII: createMockDB({ firstResult: null }),
+      });
+      runtimeSyncCalls.inputs = [];
+      runtimeSyncCalls.error = new ProfileUpdateInProgressError(42);
+      try {
+        await adminUserRetryPiiHandler(c);
+      } finally {
+        runtimeSyncCalls.error = null;
+      }
+
+      expect(runtimeSyncCalls.inputs.at(-1)).toMatchObject({ userId, profileLease: true });
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'user_update_in_progress' }),
+        409
+      );
+      expect(c.header).toHaveBeenCalledWith('Retry-After', '42');
+    });
     it.each([
       ['another address', 'deleted@example.com', 409],
       ['the address it already has', 'routed@example.com', 200],
@@ -4685,6 +4747,35 @@ describe('Admin API Handlers', () => {
       );
       expect(dbs.accountPiiSqls.some((sql) => /^\s*(UPDATE|DELETE)/u.test(sql))).toBe(false);
       expect(bridge.revokeUserLinkedIdentityTokens).not.toHaveBeenCalled();
+    });
+
+    it('syncs under the profile update lease and answers 409 + Retry-After while another update holds it', async () => {
+      const userId = 'user-routed-delete-pii-lease';
+      const dbs = createRoutedAccountDatabases(userId);
+      routeAccountSources(dbs);
+      const c = piiDeleteContext({
+        method: 'DELETE',
+        params: { id: userId },
+        db: dbs.metadataDb,
+        dbPII: dbs.metadataPiiDb,
+      });
+      runtimeSyncCalls.inputs = [];
+      runtimeSyncCalls.error = new ProfileUpdateInProgressError(42);
+      try {
+        await adminUserDeletePiiHandler(c);
+      } finally {
+        runtimeSyncCalls.error = null;
+      }
+
+      expect(runtimeSyncCalls.inputs.at(-1)).toMatchObject({ userId, profileLease: true });
+      expect(c.json).toHaveBeenCalledWith(
+        expect.objectContaining({ error: 'user_update_in_progress' }),
+        409
+      );
+      expect((c as unknown as { header: ReturnType<typeof vi.fn> }).header).toHaveBeenCalledWith(
+        'Retry-After',
+        '42'
+      );
     });
 
     it('answers 409 when an operation started while it erased (to be run again)', async () => {

@@ -36,6 +36,7 @@ import {
   resolveAccountDataContextFromHono,
   hasMalformedPercentEscape,
   isSubjectRemovedError,
+  ProfileUpdateInProgressError,
 } from '@authrim/ar-lib-core';
 import {
   type DatabaseAdapter,
@@ -339,6 +340,8 @@ async function maybeSyncCanonicalRuntimeUser(
     tenantId,
     active,
     keepExistingLifecycle: true,
+    // An administrative whole-record write: under the profile update lease.
+    profileLease: true,
     emailVerified: Boolean(internalUser.email_verified),
     phoneNumberVerified: Boolean(internalUser.phone_number_verified),
     userType: 'end_user',
@@ -1432,6 +1435,18 @@ function scimMappingError(c: ScimContext, error: unknown): Response | null {
 function scimLookupInputError(c: ScimContext, error: unknown): Response | null {
   if (!(error instanceof Error) || error.message !== 'lookup_email_invalid') return null;
   return scimError(c, 400, 'A mapped email address is invalid', 'invalidValue');
+}
+
+/** The detail of a write refused while another update of the user holds its update lease. */
+function scimProfileUpdateInProgressDetail(error: ProfileUpdateInProgressError): string {
+  return `Another update of this user is in progress; retry after ${error.retryAfterSeconds} seconds`;
+}
+
+/** Another update of the user is in progress (its update lease): 409 with Retry-After. */
+function scimProfileUpdateInProgressError(c: ScimContext, error: unknown): Response | null {
+  if (!(error instanceof ProfileUpdateInProgressError)) return null;
+  c.header('Retry-After', String(error.retryAfterSeconds));
+  return scimError(c, 409, scimProfileUpdateInProgressDetail(error));
 }
 
 function scimIdentifierReplacementError(c: ScimContext, error: unknown): Response | null {
@@ -3024,6 +3039,8 @@ app.put('/Users/:id', async (c) => {
     if (lookupInputResponse) return lookupInputResponse;
     const identifierResponse = scimIdentifierReplacementError(c, error);
     if (identifierResponse) return identifierResponse;
+    const inProgressResponse = scimProfileUpdateInProgressError(c, error);
+    if (inProgressResponse) return inProgressResponse;
     const log = getLogger(c).module('SCIM');
     log.error('SCIM replace user error', { action: 'replace_user' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -3179,6 +3196,8 @@ app.patch('/Users/:id', async (c) => {
     if (lookupInputResponse) return lookupInputResponse;
     const identifierResponse = scimIdentifierReplacementError(c, error);
     if (identifierResponse) return identifierResponse;
+    const inProgressResponse = scimProfileUpdateInProgressError(c, error);
+    if (inProgressResponse) return inProgressResponse;
     const log = getLogger(c).module('SCIM');
     log.error('SCIM patch user error', { action: 'patch_user' }, error as Error);
     return scimError(c, 500, 'Internal server error');
@@ -4193,6 +4212,18 @@ async function processOperation(
     );
     if (isRoleTierBelowWildcardError(error)) return memberTierRefusalBulkResponse(method, bulkId);
     if (isSubjectRemovedError(error)) return invalidGroupMemberBulkResponse(method, bulkId);
+    if (error instanceof ProfileUpdateInProgressError) {
+      return {
+        method,
+        bulkId,
+        status: '409',
+        response: {
+          schemas: [SCIM_SCHEMAS.ERROR],
+          status: '409',
+          detail: scimProfileUpdateInProgressDetail(error),
+        },
+      };
+    }
     if (error instanceof ScimIalCeilingError || error instanceof ScimMaxIALUnavailableError) {
       const refused = error instanceof ScimIalCeilingError;
       const status = refused ? '400' : '503';

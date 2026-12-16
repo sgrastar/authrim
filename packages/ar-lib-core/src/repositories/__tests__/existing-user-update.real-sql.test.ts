@@ -4,7 +4,7 @@
  * through the real D1Adapter: the lease, the units' compare-and-set, the phase states and what
  * reconciliation records for them.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   hooked,
   pause,
@@ -18,6 +18,7 @@ import {
   CanonicalIdentityRepository,
   CanonicalRuntimeUserWriter,
   PROFILE_UPDATE_LEASE_MS,
+  ProfileUpdateInProgressError,
   type ExistingUserProfileChanges,
 } from '../identity';
 import { updateExistingUserProfile } from '../identity/existing-user-update';
@@ -591,34 +592,268 @@ describe('updateExistingUserProfile on two connections', () => {
     );
   });
 
-  it('keeps the lease through a writer that replaces the metadata (runtime sync)', async () => {
+  describe('a default runtime sync (sign-in, self-service: no lease)', () => {
+    const asDefault = { profileLease: undefined };
+
+    it('keeps the lease through a writer that replaces the metadata (runtime sync)', async () => {
+      const r = request();
+      const atCore = pause();
+      r.core.on({ when: unit.core, before: atCore.wait });
+      const running = r.update({ fields: { name: 'New' } });
+      await atCore.arrived;
+      await runtimeSync().sync(asDefault);
+      expect(lease()).toBeDefined();
+      atCore.open();
+      expect(await settle(await running)).toMatchObject({
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed' },
+      });
+      expect(lease()).toBeUndefined();
+    });
+
+    it('is not refused during an admin lease and writes no lease of its own', async () => {
+      const r = request();
+      const atRefs = pause();
+      r.core.on({ when: unit.references, before: atRefs.wait });
+      const running = r.update({ fields: { name: 'New' } });
+      await atRefs.arrived;
+      const held = lease();
+      const s = runtimeSync();
+      const leaseWrites: string[] = [];
+      s.core.on({
+        when: (statements) => {
+          if (unit.leaseAcquire(statements)) leaseWrites.push('acquire');
+          return false;
+        },
+      });
+      await expect(s.sync(asDefault)).resolves.toBeTruthy();
+      expect(leaseWrites).toEqual([]);
+      expect(lease()).toEqual(held);
+      atRefs.open();
+      // The admin update's references unit re-reads after the sync's reference write.
+      expect(await settle(await running)).toMatchObject({
+        phases: { core: 'applied', references: 'confirmed' },
+      });
+      expect(lease()).toBeUndefined();
+    });
+
+    it('lets two concurrent syncs of one account both succeed', async () => {
+      const a = runtimeSync();
+      const atSubject = pause();
+      a.core.on({
+        when: (statements) =>
+          statements.some((statement) => /UPDATE identity_subjects/.test(statement.sql)),
+        before: atSubject.wait,
+      });
+      const first = a.sync(asDefault);
+      await atSubject.arrived;
+      expect(lease()).toBeUndefined();
+      await expect(runtimeSync().sync(asDefault)).resolves.toBeTruthy();
+      atSubject.open();
+      await expect(first).resolves.toBeTruthy();
+      expect(lease()).toBeUndefined();
+    });
+  });
+
+  describe('a runtime sync of the existing account (R2: the same lease)', () => {
+    const subjectWrite = (statements: readonly { sql: string }[]) =>
+      statements.some((statement) => /UPDATE identity_subjects/.test(statement.sql));
+    const piiWrite = (statements: readonly { sql: string }[]) =>
+      statements.some((statement) =>
+        /(UPDATE|INSERT INTO) account_pii_records/.test(statement.sql)
+      );
+
+    it('is refused while an admin update holds the lease, writing nothing', async () => {
+      const r = request();
+      const atRefs = pause();
+      // U3 has read the record (phone present) and waits before its batch.
+      r.core.on({ when: unit.references, before: atRefs.wait });
+      const running = r.update({ fields: { name: 'New' } });
+      await atRefs.arrived;
+      const before = { account: account(), record: record(), profile: profile() };
+      // A phone-only sync removing the phone.
+      await expect(
+        runtimeSync().sync({
+          piiFields: { phone_number: true },
+          sensitiveValues: { phone_number: null },
+        })
+      ).rejects.toBeInstanceOf(ProfileUpdateInProgressError);
+      expect({ account: account(), record: record(), profile: profile() }).toEqual(before);
+      atRefs.open();
+      expect(await settle(await running)).toMatchObject({
+        phases: { core: 'applied', pii: 'applied', references: 'confirmed' },
+      });
+      expect(record().phone_number).toBe('+810000000001');
+      expect(contact('phone').lifecycle_state).toBe('active');
+      expect(piiKeys()).toContain('phone_number');
+    });
+
+    it('holds the lease while it writes: an admin update meanwhile answers in progress', async () => {
+      const s = runtimeSync();
+      const atSubject = pause();
+      s.core.on({ when: subjectWrite, before: atSubject.wait });
+      const syncing = s.sync();
+      await atSubject.arrived;
+      // Its own metadata write kept its lease.
+      expect(lease()).toBeDefined();
+      expect(await request().update({ fields: { name: 'New' } })).toEqual({
+        status: 'in_progress',
+        retryAfterSeconds: expect.any(Number) as unknown,
+      });
+      atSubject.open();
+      await syncing;
+      expect(lease()).toBeUndefined();
+      expect(record().display_name).toBe('Old');
+    });
+
+    it('releases its lease on success and on a failure before its PII write', async () => {
+      await runtimeSync().sync();
+      expect(lease()).toBeUndefined();
+      const failing = runtimeSync();
+      failing.core.on({ when: subjectWrite, mode: 'fail' });
+      await expect(failing.sync()).rejects.toThrow();
+      expect(lease()).toBeUndefined();
+    });
+
+    it('keeps its lease when its PII write result is not known', async () => {
+      const failing = runtimeSync();
+      failing.pii.on({ when: piiWrite, mode: 'lose_ack' });
+      await expect(
+        failing.sync({ piiFields: { name: true }, sensitiveValues: { name: 'Synced' } })
+      ).rejects.toThrow();
+      expect(lease()).toBeDefined();
+      // The next owner takes it over after expiry, fencing that write first.
+      expect(
+        await settle(await request().update({ fields: { nickname: 'Nick' } }, later))
+      ).toMatchObject({ phases: { core: 'applied', pii: 'applied', references: 'confirmed' } });
+      expect(lease()).toBeUndefined();
+    });
+
+    it('takes over an expired admin lease, fencing the old PII write', async () => {
+      const old = request();
+      const atPii = pause();
+      old.pii.on({ when: unit.piiWrite, before: atPii.wait });
+      const oldRun = old.update({ fields: { name: 'Stale' } });
+      await atPii.arrived;
+      // The sync runs after the old lease expired.
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(later());
+      try {
+        await runtimeSync().sync();
+      } finally {
+        clock.mockRestore();
+      }
+      atPii.open();
+      expect(await settle(await oldRun)).toMatchObject({ phases: { pii: 'failed' } });
+      expect(record().display_name).toBe('Old');
+    });
+  });
+
+  it('re-reads when the reference keys change between its read and its unit (R2)', async () => {
     const r = request();
-    const atCore = pause();
-    r.core.on({ when: unit.core, before: atCore.wait });
-    const running = r.update({ fields: { name: 'New' } });
-    await atCore.arrived;
-    const other = stores.core();
-    await new CanonicalRuntimeUserWriter(
-      new CanonicalIdentityRepository(other.adapter, TENANT),
-      stores.pii().adapter
-    ).syncFromRuntimeUser({
-      userId: USER,
-      tenantId: TENANT,
-      active: true,
-      keepExistingLifecycle: true,
-      emailVerified: true,
-      phoneNumberVerified: true,
-      userType: 'end_user',
-      externalId: 'ext-1',
+    r.core.on({
+      when: unit.references,
+      // Another writer's reference write (a key this update does not manage).
+      before: async () => {
+        seedCore.db
+          .prepare(`UPDATE identity_accounts SET pii_field_keys_json = ? WHERE user_id = ?`)
+          .run(JSON.stringify([...piiKeys(), 'address']), USER);
+      },
     });
-    expect(lease()).toBeDefined();
-    atCore.open();
-    expect(await settle(await running)).toMatchObject({
-      phases: { core: 'applied', pii: 'applied' },
+    expect(await settle(await r.update({ fields: { nickname: 'Nick' } }))).toMatchObject({
+      phases: { core: 'applied', pii: 'applied', references: 'confirmed' },
     });
+    expect(piiKeys()).toEqual(expect.arrayContaining(['address', 'nickname']));
+  });
+
+  it('verifies only the phone its own write stored (R1)', async () => {
+    const r = request();
+    r.pii.on({
+      when: unit.piiWrite,
+      // Right after this request's write, another writer replaces the phone.
+      after: () => {
+        seedPii.db
+          .prepare(
+            'UPDATE account_pii_records SET phone_number = ?, version = version + 1 WHERE user_id = ?'
+          )
+          .run('+810000000003', USER);
+      },
+    });
+    expect(
+      await settle(
+        await r.update({ phoneNumberVerified: true, fields: { phone_number: '+810000000002' } })
+      )
+    ).toMatchObject({ phases: { core: 'applied', pii: 'applied', references: 'confirmed' } });
+    expect(record().phone_number).toBe('+810000000003');
+    // The verification state found (unverified since U1) is left as it is.
+    expect(account().phone_number_verified).toBe(0);
+    expect(contact('phone').verification_state).toBe('unverified');
+  });
+
+  it('reports an unconfirmed references unit on a verification-only update (R3)', async () => {
+    const r = request();
+    r.core.on({ when: unit.references, mode: 'fail' });
+    const result = await settle(await r.update({ emailVerified: false }));
+    expect(result).toMatchObject({
+      phases: { core: 'applied', pii: 'not_needed', references: 'unconfirmed' },
+    });
+    expect(outcomes()[0]).toMatchObject({
+      result: 'failure',
+      metadata: expect.objectContaining({
+        error_code: 'user_update_references_unconfirmed',
+      }) as unknown,
+    });
+  });
+
+  it('finalises after a read error under the lease: U3 runs, the outcome is recorded (R4)', async () => {
+    const r = request();
+    r.core.on({
+      when: unit.leaseAcquire,
+      // The PII read under the lease fails once.
+      after: () => void (r.pii.failReads.value = 1),
+    });
+    await expect(r.update({ fields: { name: 'New' } })).rejects.toThrow('read_failed');
     expect(lease()).toBeUndefined();
+    expect(outcomes()).toHaveLength(1);
+    expect(outcomes()[0]).toMatchObject({
+      result: 'failure',
+      metadata: expect.objectContaining({
+        stop_reason: 'read_failed',
+        phases: { core: 'not_applied', pii: 'not_attempted', references: 'confirmed' },
+      }) as unknown,
+    });
+    expect(record().display_name).toBe('Old');
+    // A later update is not refused.
+    expect((await request().update({ fields: { name: 'New' } })).status).toBe('ran');
   });
 });
+
+/**
+ * A runtime sync of the existing account on its own connections: opted in to the lease (SCIM,
+ * import) unless `profileLease: undefined` is passed (sign-in and self-service paths).
+ */
+function runtimeSync() {
+  const core = hooked(stores.core().adapter);
+  const pii = hooked(stores.pii().adapter);
+  return {
+    core,
+    pii,
+    sync: (extra: Partial<Parameters<CanonicalRuntimeUserWriter['syncFromRuntimeUser']>[0]> = {}) =>
+      new CanonicalRuntimeUserWriter(
+        new CanonicalIdentityRepository(core.adapter, TENANT),
+        pii.adapter
+      ).syncFromRuntimeUser({
+        userId: USER,
+        tenantId: TENANT,
+        active: true,
+        keepExistingLifecycle: true,
+        emailVerified: true,
+        phoneNumberVerified: true,
+        userType: 'end_user',
+        externalId: 'ext-1',
+        profileLease: true,
+        ...extra,
+      }),
+  };
+}
 
 /** A clock past every lease taken now. */
 function later() {

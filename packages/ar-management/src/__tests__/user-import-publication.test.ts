@@ -94,9 +94,9 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
       async findById() {
         return { id: 'existing', registration_state: 'registered', active: 1, email_verified: 1 };
       }
-      async syncUser(input: unknown) {
+      async syncUser(input: unknown, options?: unknown) {
         state.events.push('update');
-        await state.sync(input);
+        await state.sync(input, options);
       }
     },
   };
@@ -181,6 +181,8 @@ describe('CSV account publication and grouping input boundary', () => {
     const result = await processImportedRow(runtime, records[0], 2, options);
     expect(result.outcome).toBe('pending');
     expect(state.write.mock.calls[0][0].runtimeUser).toMatchObject({
+      // A resumed creation syncs the existing account under the profile update lease.
+      profileLease: true,
       emailVerified: true,
       sensitiveValues: { email: 'person@example.com', name: 'Alice' },
     });
@@ -229,8 +231,10 @@ describe('CSV account publication and grouping input boundary', () => {
       options
     );
     expect(result.outcome).toBe('updated');
+    // An administrative whole-record write: under the profile update lease.
     expect(state.sync).toHaveBeenCalledWith(
-      expect.objectContaining({ userId: 'existing', name: 'Updated' })
+      expect.objectContaining({ userId: 'existing', name: 'Updated' }),
+      { keepExistingLifecycle: true, profileLease: true }
     );
     expect(state.events).toEqual(['boundary-open', 'update', 'boundary-close']);
     expect(state.publish).not.toHaveBeenCalled();
@@ -677,6 +681,21 @@ describe('CSV account publication and grouping input boundary', () => {
       expect(createFailureEntry(3, { email: 'a@example.com' }, new Error('bad'))).toMatchObject({
         error_code: 'import_row_failed',
       });
+    });
+  });
+});
+
+describe('a row refused while another update of its user holds the update lease', () => {
+  it('fails as retryable, to be imported again', async () => {
+    const { ProfileUpdateInProgressError } = await import('@authrim/ar-lib-core');
+    const failure = new ProfileUpdateInProgressError(30);
+    expect(importRowErrorDisposition(failure, 0)).toBe('fail');
+    expect(createFailureEntry(4, { email: 'row@example.com' }, failure)).toEqual({
+      row: 4,
+      email: 'row@example.com',
+      error_code: 'user_update_in_progress',
+      retryable: true,
+      message: 'Another update of this user was in progress; import this row again',
     });
   });
 });

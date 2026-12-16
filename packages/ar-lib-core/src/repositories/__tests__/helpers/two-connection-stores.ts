@@ -159,53 +159,64 @@ export interface HookedAdapter {
   on(hook: BatchHook): void;
   /** Every call fails (the database cannot be reached) while true. */
   down: { value: boolean };
+  /** The next `value` reads fail (a transient read error). */
+  failReads: { value: number };
 }
 
 export function hooked(inner: DatabaseAdapter): HookedAdapter {
   const hooks: BatchHook[] = [];
   const down = { value: false };
+  const failReads = { value: 0 };
   const guard = () => {
     if (down.value) throw new Error('database_unreachable');
+  };
+  const read = () => {
+    guard();
+    if (failReads.value > 0) {
+      failReads.value -= 1;
+      throw new Error('read_failed');
+    }
+  };
+  /** Runs one write (a batch, or `execute` as a batch of one) through the first matching hook. */
+  const write = async <T>(statements: PreparedStatement[], send: () => Promise<T>): Promise<T> => {
+    guard();
+    const index = hooks.findIndex((hook) => hook.when(statements));
+    if (index < 0) return send();
+    const [hook] = hooks.splice(index, 1);
+    await hook.before?.();
+    if (hook.mode === 'fail') {
+      await hook.after?.();
+      throw new Error('network_error');
+    }
+    if (hook.mode === 'lose_ack') {
+      await send();
+      await hook.after?.();
+      throw new Error('network_error');
+    }
+    try {
+      return await send();
+    } finally {
+      await hook.after?.();
+    }
   };
   const adapter = Object.create(inner) as DatabaseAdapter;
   Object.assign(adapter, {
     async query(sql: string, params?: unknown[], options?: unknown) {
-      guard();
+      read();
       return inner.query(sql, params, options as never);
     },
     async queryOne(sql: string, params?: unknown[], options?: unknown) {
-      guard();
+      read();
       return inner.queryOne(sql, params, options as never);
     },
     async execute(sql: string, params?: unknown[]) {
-      guard();
-      return inner.execute(sql, params);
+      return write([{ sql, params: params ?? [] }], () => inner.execute(sql, params));
     },
     async batch(statements: PreparedStatement[], options?: { retry?: boolean }) {
-      guard();
-      const index = hooks.findIndex((hook) => hook.when(statements));
-      if (index >= 0) {
-        const [hook] = hooks.splice(index, 1);
-        await hook.before?.();
-        if (hook.mode === 'fail') {
-          await hook.after?.();
-          throw new Error('network_error');
-        }
-        if (hook.mode === 'lose_ack') {
-          await inner.batch(statements, options);
-          await hook.after?.();
-          throw new Error('network_error');
-        }
-        try {
-          return await inner.batch(statements, options);
-        } finally {
-          await hook.after?.();
-        }
-      }
-      return inner.batch(statements, options);
+      return write(statements, () => inner.batch(statements, options));
     },
   });
-  return { adapter, on: (hook) => hooks.push(hook), down };
+  return { adapter, on: (hook) => hooks.push(hook), down, failReads };
 }
 
 /** A pause a test opens: `arrived` resolves when the paused code reaches it. */
@@ -228,7 +239,9 @@ export function pause() {
 export const unit = {
   leaseAcquire: (s: readonly PreparedStatement[]) =>
     s.length === 1 && /UPDATE identity_accounts SET metadata_json = \?\s+WHERE/.test(s[0].sql),
+  // The Core unit's batch (the audit marker with the account's statements; not a lone write).
   core: (s: readonly PreparedStatement[]) =>
+    s.length > 1 &&
     s.some((statement) => statement.sql.includes('INSERT INTO idempotency_records')),
   references: (s: readonly PreparedStatement[]) =>
     /UPDATE identity_accounts[\s\S]*metadata_json = \?, updated_at = CASE/.test(

@@ -45,6 +45,7 @@ import {
   withGroupInputWrite,
   withGroupInputWriteReporting,
   readProfileUpdateLeaseConflict,
+  ProfileUpdateInProgressError,
   isExistingUserUpdateField,
   ACCOUNT_LIFECYCLE_AUDIT_UNAVAILABLE,
   CanonicalAccountRemovedError,
@@ -1911,7 +1912,10 @@ function userUpdateInProgressResponse(c: Context<{ Bindings: Env }>, retryAfterS
  */
 function userUpdateDataSettled(phases: ExistingUserUpdatePhases): boolean {
   return (
-    phases.core !== 'unknown' && phases.pii !== 'unknown' && phases.pii !== 'partially_applied'
+    phases.core !== 'unknown' &&
+    phases.pii !== 'unknown' &&
+    phases.pii !== 'partially_applied' &&
+    phases.references !== 'unconfirmed'
   );
 }
 
@@ -1986,7 +1990,9 @@ async function answerAdminUserUpdate(
     );
   }
 
-  const fullyApplied = phases.pii === 'applied' || phases.pii === 'not_needed';
+  const valuesStored = phases.pii === 'applied' || phases.pii === 'not_needed';
+  // Never more than proven: success needs the references unit confirmed too.
+  const fullyApplied = valuesStored && phases.references === 'confirmed';
   await logged('Failed to invalidate user cache', 'invalidate_cache', () =>
     invalidateUserCache(c.env, tenantId, userId)
   );
@@ -2028,7 +2034,7 @@ async function answerAdminUserUpdate(
       },
       503
     );
-  if (!fullyApplied)
+  if (!valuesStored)
     return c.json(
       {
         error: 'user_update_partial',
@@ -2038,6 +2044,18 @@ async function answerAdminUserUpdate(
         phases,
         group_boundary: boundary,
         resend_fields: input.resendFields,
+      },
+      500
+    );
+  if (!fullyApplied)
+    return c.json(
+      {
+        error: 'user_update_references_unconfirmed',
+        error_description:
+          'The update was stored, but its profile references were not confirmed; read the user before changing it again',
+        operation_id: operationId,
+        phases,
+        group_boundary: boundary,
       },
       500
     );
@@ -2826,6 +2844,8 @@ export async function adminUserRetryPiiHandler(c: Context<{ Bindings: Env }>) {
       userType: userTypeFromAccountType(projection.account_type),
       displayName: body.name ?? projection.name ?? body.email,
       sourceRef: 'admin:/users/retry-pii',
+      // An administrative whole-record write: under the profile update lease.
+      profileLease: true,
       piiFields: {
         email: true,
         phone_number: body.phone_number !== undefined,
@@ -2870,6 +2890,9 @@ export async function adminUserRetryPiiHandler(c: Context<{ Bindings: Env }>) {
   } catch (error) {
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
+    // Another update of the user holds its update lease: its profile write was refused.
+    if (error instanceof ProfileUpdateInProgressError)
+      return userUpdateInProgressResponse(c, error.retryAfterSeconds);
     logSanitizedError('Admin user retry PII error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;
@@ -3031,6 +3054,8 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
           userType: userTypeFromAccountType(projection.account_type),
           displayName: null,
           sourceRef: 'admin:/users/pii',
+          // An administrative whole-record write: under the profile update lease.
+          profileLease: true,
           piiFields: {
             email: true,
             phone_number: true,
@@ -3150,6 +3175,9 @@ export async function adminUserDeletePiiHandler(c: Context<{ Bindings: Env }>) {
   } catch (error) {
     const notFoundResponse = accountRouteNotFoundResponse(c, error);
     if (notFoundResponse) return notFoundResponse;
+    // Another update of the user holds its update lease: its profile write was refused.
+    if (error instanceof ProfileUpdateInProgressError)
+      return userUpdateInProgressResponse(c, error.retryAfterSeconds);
     logSanitizedError('Admin user delete PII error', error);
     const writeFenceResponse = createTenantPlacementWriteFenceResponse(c, error);
     if (writeFenceResponse) return writeFenceResponse;

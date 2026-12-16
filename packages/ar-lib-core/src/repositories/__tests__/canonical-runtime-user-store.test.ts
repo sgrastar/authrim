@@ -239,3 +239,29 @@ describe('CanonicalRuntimeUserStore OTP fast path', () => {
     ]);
   });
 });
+
+describe('CanonicalRuntimeUserStore.syncUser', () => {
+  function storeWithSpiedSync() {
+    const store = new CanonicalRuntimeUserStore({
+      tenantId: 'tenant-1',
+      coreAdapter: adapter(),
+      piiAdapter: adapter(),
+    });
+    const writer = (store as unknown as { writer: { syncFromRuntimeUser: () => unknown } }).writer;
+    const sync = vi.spyOn(writer, 'syncFromRuntimeUser').mockResolvedValue(null);
+    return { store, sync };
+  }
+  const user = { id: 'user-1', email: 'x@example.test', is_active: 1 } as never;
+
+  it('passes the profile update lease to the writer only when asked', async () => {
+    const leased = storeWithSpiedSync();
+    await leased.store.syncUser(user, { keepExistingLifecycle: true, profileLease: true });
+    expect(leased.sync.mock.calls[0]).toEqual([
+      expect.objectContaining({ profileLease: true, keepExistingLifecycle: true }),
+    ]);
+
+    const plain = storeWithSpiedSync();
+    await plain.store.syncUser(user);
+    expect(plain.sync.mock.calls[0][0]).not.toHaveProperty('profileLease');
+  });
+});
