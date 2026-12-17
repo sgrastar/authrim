@@ -1,6 +1,7 @@
 import { renderPortableMigrationSql } from '../sql-portability';
 import { readMigrationSource } from '../../../../../test/helpers/migration-source.mjs';
 
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { sqliteAdapter } from '../../repositories/__tests__/sqlite-core-schema';
 
@@ -213,6 +214,67 @@ describe('core migration 010: end-user credential issuance data contract', () =>
           [id, id]
         );
       }
+    } finally {
+      db.close();
+    }
+  });
+});
+
+describe('core migration 012: end-user credential wallet index', () => {
+  const PG = new URL('../../../../../migrations/core/postgresql/', import.meta.url);
+  const FILE = '012_end_user_credential_wallet_index.sql';
+
+  it('adds the partial index over a database that holds legacy and end-user rows, changing none', async () => {
+    const { db, adapter } = sqliteAdapter('core', Infinity, '012_');
+    try {
+      await adapter.execute(
+        `INSERT INTO issued_credentials (internal_id, public_id, tenant_id, user_id, credential_type,
+           format, claims, status, created_at, updated_at)
+         VALUES ('legacy', 'legacy', 't1', 'u1', 'vct', 'dc+sd-jwt', '{}', 'active', 1, 1)`
+      );
+      const row = endUserRow('eu1', 'active');
+      await adapter.execute(row.sql, row.params);
+      const before = await adapter.query(`SELECT * FROM issued_credentials ORDER BY public_id`);
+      expect(
+        await adapter.query(
+          `SELECT name FROM sqlite_master WHERE name = 'idx_issued_credentials_end_user_wallet'`
+        )
+      ).toEqual([]);
+
+      db.exec(renderPortableMigrationSql(readMigrationSource(D1, FILE), 'sqlite'));
+
+      expect(await adapter.query(`SELECT * FROM issued_credentials ORDER BY public_id`)).toEqual(
+        before
+      );
+      const index = await adapter.queryOne<{ sql: string }>(
+        `SELECT sql FROM sqlite_master WHERE name = 'idx_issued_credentials_end_user_wallet'`
+      );
+      expect(index?.sql).toMatch(/tenant_id, wallet_client_id, created_at/u);
+      expect(index?.sql).toMatch(/WHERE issuance_mode = 'end_user_haip'/u);
+      // The lookup of a wallet's credentials uses it.
+      const plan = await adapter.query<{ detail: string }>(
+        `EXPLAIN QUERY PLAN SELECT public_id FROM issued_credentials
+          WHERE tenant_id = 't1' AND wallet_client_id = 'wallet' AND issuance_mode = 'end_user_haip'`
+      );
+      expect(plan.map((step) => step.detail).join('\n')).toContain(
+        'idx_issued_credentials_end_user_wallet'
+      );
+      // Idempotent: applying it again changes nothing and does not fail.
+      db.exec(renderPortableMigrationSql(readMigrationSource(D1, FILE), 'sqlite'));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('is the same statement on D1 and PostgreSQL, and on a fresh install too', async () => {
+    expect(readFileSync(new URL(FILE, PG), 'utf8')).toBe(readFileSync(new URL(FILE, D1), 'utf8'));
+    const { db, adapter } = sqliteAdapter('core');
+    try {
+      expect(
+        await adapter.query(
+          `SELECT name FROM sqlite_master WHERE name = 'idx_issued_credentials_end_user_wallet'`
+        )
+      ).toHaveLength(1);
     } finally {
       db.close();
     }

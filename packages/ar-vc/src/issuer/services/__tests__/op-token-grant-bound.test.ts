@@ -5,7 +5,7 @@
  * - An end-user grant is admitted against the account's revocation epoch on the verified header
  *   (the credential endpoint enforces the answer once the configuration accepts the grant); an
  *   unmarked one is refused (no end-user wallet token predates the bound). Administrator grants
- *   take no epoch read.
+ *   take no epoch read, and a malformed end-user consent claim is refused before the read.
  * Signature, issuer, audience and the header are real; account, consent and the epoch admission
  * are stand-ins.
  */
@@ -91,6 +91,14 @@ const endUser = () => ({
   scope: 'identity_credential',
   authrim_grant_purpose: 'end_user_identity_credential',
   authrim_grant_subject_type: 'end_user',
+  // What the end user consented to: required with the identity purpose (1C C6).
+  authrim_end_user_grant: {
+    consent_id: 'consent-1',
+    claims_digest: 'a'.repeat(64),
+    claims_digest_key_generation: 2,
+    policy_revision: 4,
+    wallet_instance_key_thumbprint: 'B'.repeat(43),
+  },
 });
 
 describe('OP token validation, A0', () => {
@@ -143,6 +151,34 @@ describe('OP token validation, A0', () => {
     );
     await expect(validate(token)).resolves.toMatchObject({ grantAdmission: 'refused' });
     expect(core.admitGrant).not.toHaveBeenCalled();
+  });
+
+  it('refuses a marked end-user grant with a malformed consent claim before any epoch read', async () => {
+    const token = await sign(
+      {
+        ...endUser(),
+        authrim_end_user_grant: { ...endUser().authrim_end_user_grant, claims_digest: 'x' },
+        authrim_grant_bound_ms: 9,
+      },
+      { authrim_own: 'family-1', authrim_gb: 1 }
+    );
+    await expect(validate(token)).resolves.toEqual({
+      valid: false,
+      error: 'Invalid grant purpose',
+    });
+    expect(core.admitGrant).not.toHaveBeenCalled();
+  });
+
+  it('reports the consent claim and the admission of a marked end-user grant together', async () => {
+    const token = await sign(
+      { ...endUser(), authrim_grant_bound_ms: 9 },
+      { authrim_own: 'family-1', authrim_gb: 1 }
+    );
+    await expect(validate(token)).resolves.toMatchObject({
+      valid: true,
+      grantAdmission: 'admitted',
+      endUserGrant: { consentId: 'consent-1', walletInstanceKeyThumbprint: 'B'.repeat(43) },
+    });
   });
 
   it('reports nothing for an administrator grant', async () => {

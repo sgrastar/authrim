@@ -55,6 +55,10 @@
             {
               "path": "011_admin_haip_status_list_backfill.sql",
               "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
+            },
+            {
+              "path": "012_end_user_credential_wallet_index.sql",
+              "checksum": "9a8afa43a2a20afd88a5d63245fcfddaafd4e344216960dd4240b936e3ea279f"
             }
           ]
         },
@@ -232,6 +236,10 @@
             {
               "path": "011_admin_haip_status_list_backfill.sql",
               "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
+            },
+            {
+              "path": "012_end_user_credential_wallet_index.sql",
+              "checksum": "9a8afa43a2a20afd88a5d63245fcfddaafd4e344216960dd4240b936e3ea279f"
             }
           ]
         },
@@ -523,6 +531,10 @@
         {
           "path": "011_admin_haip_status_list_backfill.sql",
           "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
+        },
+        {
+          "path": "012_end_user_credential_wallet_index.sql",
+          "checksum": "9a8afa43a2a20afd88a5d63245fcfddaafd4e344216960dd4240b936e3ea279f"
         }
       ]
     },
@@ -996,6 +1008,10 @@
         {
           "path": "011_admin_haip_status_list_backfill.sql",
           "checksum": "98e58140e44b91471741254777a17c1215eb10b3f5be2fea2f0a2e8ee0334292"
+        },
+        {
+          "path": "012_end_user_credential_wallet_index.sql",
+          "checksum": "9a8afa43a2a20afd88a5d63245fcfddaafd4e344216960dd4240b936e3ea279f"
         }
       ]
     },

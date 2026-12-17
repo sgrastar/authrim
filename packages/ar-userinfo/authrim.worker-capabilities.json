@@ -3,12 +3,7 @@
   "packageName": "@authrim/ar-userinfo",
   "worker": "ar-userinfo",
   "lookupBlindIndex": true,
-  "requiredDataRoles": [
-    "tenant_core/default",
-    "tenant_core/users",
-    "tenant_pii",
-    "lookup"
-  ],
+  "requiredDataRoles": ["tenant_core/default", "tenant_core/users", "tenant_pii", "lookup"],
   "bindings": [
     {
       "name": "SETTINGS",

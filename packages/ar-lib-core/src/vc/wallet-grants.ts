@@ -122,6 +122,94 @@ export function isWalletGrantSubjectType(value: unknown): value is WalletGrantSu
 export const WALLET_GRANT_PURPOSE_CLAIM = 'authrim_grant_purpose';
 export const WALLET_GRANT_SUBJECT_TYPE_CLAIM = 'authrim_grant_subject_type';
 
+/**
+ * The access token claim that carries what the end user consented to (identity purpose only): the
+ * credential endpoint cannot read the authorization code, so the grant details travel in the
+ * signed, DPoP-bound token (1C, E2). Reserved: rules cannot set it.
+ */
+export const WALLET_GRANT_END_USER_CLAIM = 'authrim_end_user_grant';
+
+/**
+ * What the token carries of an end user's consent. The digest is keyed, so the token reveals no
+ * claim value; the claim names are not carried (the digest covers the whole claim set present at
+ * consent, and issuance refuses on any difference).
+ */
+export interface EndUserGrantClaim {
+  consentId: string;
+  claimsDigest: string;
+  claimsDigestKeyGeneration: number;
+  policyRevision: number;
+  walletInstanceKeyThumbprint: string;
+}
+
+const END_USER_GRANT_FIELDS = [
+  'consent_id',
+  'claims_digest',
+  'claims_digest_key_generation',
+  'policy_revision',
+  'wallet_instance_key_thumbprint',
+] as const;
+const CLAIMS_DIGEST_PATTERN = /^[0-9a-f]{64}$/u;
+const INSTANCE_KEY_THUMBPRINT_PATTERN = /^[A-Za-z0-9_-]{43}$/u;
+const MAX_CONSENT_ID_LENGTH = 256;
+
+/** The token claim for a grant (the inverse of `parseEndUserGrantClaim`). */
+export function endUserGrantClaimValue(grant: EndUserGrantClaim): Record<string, string | number> {
+  return {
+    consent_id: grant.consentId,
+    claims_digest: grant.claimsDigest,
+    claims_digest_key_generation: grant.claimsDigestKeyGeneration,
+    policy_revision: grant.policyRevision,
+    wallet_instance_key_thumbprint: grant.walletInstanceKeyThumbprint,
+  };
+}
+
+/**
+ * Strict read of the claim: exactly the five fields with the expected types, nothing else.
+ * Returns undefined for anything else (a missing field, a wrong type, an unknown field, a
+ * generation or revision that is not a positive safe integer, an empty or malformed digest).
+ */
+export function parseEndUserGrantClaim(value: unknown): EndUserGrantClaim | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record);
+  if (
+    keys.length !== END_USER_GRANT_FIELDS.length ||
+    !END_USER_GRANT_FIELDS.every((field) => keys.includes(field))
+  ) {
+    return undefined;
+  }
+  const consentId = record.consent_id;
+  const digest = record.claims_digest;
+  const generation = record.claims_digest_key_generation;
+  const revision = record.policy_revision;
+  const thumbprint = record.wallet_instance_key_thumbprint;
+  if (
+    typeof consentId !== 'string' ||
+    consentId.length === 0 ||
+    consentId.length > MAX_CONSENT_ID_LENGTH ||
+    typeof digest !== 'string' ||
+    !CLAIMS_DIGEST_PATTERN.test(digest) ||
+    typeof generation !== 'number' ||
+    !Number.isSafeInteger(generation) ||
+    generation < 1 ||
+    typeof revision !== 'number' ||
+    !Number.isSafeInteger(revision) ||
+    revision < 1 ||
+    typeof thumbprint !== 'string' ||
+    !INSTANCE_KEY_THUMBPRINT_PATTERN.test(thumbprint)
+  ) {
+    return undefined;
+  }
+  return {
+    consentId,
+    claimsDigest: digest,
+    claimsDigestKeyGeneration: generation,
+    policyRevision: revision,
+    walletInstanceKeyThumbprint: thumbprint,
+  };
+}
+
 /** The fields of an authorization code the grant is read from. */
 export interface WalletGrantCodeFields {
   scope?: string;

@@ -21,8 +21,11 @@ import {
   isAccessTokenConsentWithdrawn,
   isWalletGrantPurpose,
   isWalletGrantSubjectType,
+  WALLET_GRANT_END_USER_CLAIM,
   WALLET_GRANT_PURPOSE_CLAIM,
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
+  parseEndUserGrantClaim,
+  type EndUserGrantClaim,
   type WalletGrantPurpose,
   type WalletGrantSubjectType,
   resolveIssuedTokenAccount,
@@ -72,6 +75,12 @@ export type OpTokenResult =
        * credential endpoint enforces it once the configuration accepts the grant.
        */
       grantAdmission?: 'admitted' | 'refused' | 'unavailable';
+      /**
+       * What the end user consented to (consent id, claims digest, key generation, policy
+       * revision, wallet instance key). Present exactly when the purpose is the end-user identity
+       * credential.
+       */
+      endUserGrant?: EndUserGrantClaim;
     }
   | { valid: false; error: string };
 
@@ -184,6 +193,16 @@ export async function validateOpAccessToken(
       }
       grant = { purpose: purposeClaim, subjectType: subjectTypeClaim };
     }
+    // The consent details travel with the identity purpose and with nothing else: present and
+    // well formed exactly when the purpose is the identity credential's. Checked before the grant
+    // admission below, so a malformed grant is refused without reading the account's epoch.
+    const endUserGrantClaim = payload[WALLET_GRANT_END_USER_CLAIM];
+    const identityPurpose = grant?.purpose === 'end_user_identity_credential';
+    let endUserGrant: EndUserGrantClaim | undefined;
+    if (identityPurpose || endUserGrantClaim !== undefined) {
+      endUserGrant = parseEndUserGrantClaim(endUserGrantClaim);
+      if (!identityPurpose || !endUserGrant) return fail('Invalid grant purpose');
+    }
     // A0 (base-drift item 4): an end-user grant is admitted against the account's revocation
     // epoch, on the header and payload this verification parsed. No end-user wallet token
     // predates the bound, so an unmarked one (nothing compared) is refused. Administrator grants
@@ -214,6 +233,7 @@ export async function validateOpAccessToken(
       expiresAt: payload.exp,
       ...(grant ?? {}),
       ...(grantAdmission !== undefined && { grantAdmission }),
+      ...(endUserGrant ? { endUserGrant } : {}),
     };
   } catch (error) {
     log.warn('OP access token validation failed', { reason: (error as Error).name });

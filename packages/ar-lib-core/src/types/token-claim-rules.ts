@@ -194,6 +194,8 @@ export const RESERVED_CLAIMS = [
   'authrim_grant_subject_type',
   // An access token's grant bound (ms): written by the token signer only, with its header marker.
   'authrim_grant_bound_ms',
+  // What the end user consented to (identity purpose): written by the token endpoint only.
+  'authrim_end_user_grant',
   'original_issuer',
   // A person's identity assurance: computed from their evidence when an ID token or UserInfo
   // response is made, never stated by a rule (assurance.enabled, the evidence, the claim request

@@ -12,6 +12,7 @@
  *   credential stays as it is and the caller tries again later.
  */
 import {
+  END_USER_CREDENTIAL_RECHECK_SECONDS,
   claimsDigestMatches,
   evaluateEndUserCredentialEligibility,
   ensureDatabaseAdapter,
@@ -28,8 +29,8 @@ import {
   type IssuedCredentialRepository,
 } from '@authrim/ar-lib-core';
 
-/** A live end-user credential is re-checked at least this often (group memberships can end early). */
-export const END_USER_CREDENTIAL_RECHECK_SECONDS = 86_400;
+// The daily re-check interval lives in ar-lib-core (the issuance path computes the first one).
+export { END_USER_CREDENTIAL_RECHECK_SECONDS };
 /** An undecidable due-time credential is looked at again after this long. */
 export const END_USER_DUE_RETRY_SECONDS = 900;
 

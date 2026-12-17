@@ -25,7 +25,10 @@ import {
   isWalletOnlyScope,
   walletGrantForConfigurationId,
   walletGrantForScope,
+  WALLET_GRANT_END_USER_CLAIM,
   WALLET_GRANT_PURPOSE_CLAIM,
+  endUserGrantClaimValue,
+  parseEndUserGrantClaim,
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
   walletGrantMatches,
 } from '../wallet-grants';
@@ -327,6 +330,58 @@ describe('wallet grant claims and configuration lookup (B4/B5)', () => {
     expect(isWalletGrantSubjectType('end_user')).toBe(true);
     for (const value of ['', 'user', undefined, null, 1]) {
       expect(isWalletGrantSubjectType(value)).toBe(false);
+    }
+  });
+});
+
+describe('the end-user grant claim (1C C3)', () => {
+  const valid = {
+    consent_id: 'consent-1',
+    claims_digest: 'a'.repeat(64),
+    claims_digest_key_generation: 2,
+    policy_revision: 5,
+    wallet_instance_key_thumbprint: 'K'.repeat(43),
+  };
+
+  it('is named, and round-trips through the parser', () => {
+    expect(WALLET_GRANT_END_USER_CLAIM).toBe('authrim_end_user_grant');
+    const parsed = parseEndUserGrantClaim(valid);
+    expect(parsed).toEqual({
+      consentId: 'consent-1',
+      claimsDigest: 'a'.repeat(64),
+      claimsDigestKeyGeneration: 2,
+      policyRevision: 5,
+      walletInstanceKeyThumbprint: 'K'.repeat(43),
+    });
+    if (!parsed) throw new Error('claim expected');
+    expect(endUserGrantClaimValue(parsed)).toEqual(valid);
+  });
+
+  it('refuses a missing field, a wrong type, an unknown field and a malformed value', () => {
+    for (const field of Object.keys(valid)) {
+      const { [field]: _removed, ...without } = valid as Record<string, unknown>;
+      expect(parseEndUserGrantClaim(without), `without ${field}`).toBeUndefined();
+    }
+    const bad: Record<string, unknown>[] = [
+      { ...valid, consent_id: '' },
+      { ...valid, consent_id: 'x'.repeat(257) },
+      { ...valid, consent_id: 1 },
+      { ...valid, claims_digest: '' },
+      { ...valid, claims_digest: 'A'.repeat(64) },
+      { ...valid, claims_digest: 'a'.repeat(63) },
+      { ...valid, claims_digest_key_generation: 0 },
+      { ...valid, claims_digest_key_generation: 1.5 },
+      { ...valid, claims_digest_key_generation: '2' },
+      { ...valid, claims_digest_key_generation: Number.MAX_SAFE_INTEGER + 1 },
+      { ...valid, policy_revision: 0 },
+      { ...valid, policy_revision: '5' },
+      { ...valid, wallet_instance_key_thumbprint: '' },
+      { ...valid, wallet_instance_key_thumbprint: 'K'.repeat(42) },
+      { ...valid, extra: true },
+    ];
+    for (const value of bad) expect(parseEndUserGrantClaim(value)).toBeUndefined();
+    for (const value of [undefined, null, 'x', 5, [], [valid]]) {
+      expect(parseEndUserGrantClaim(value)).toBeUndefined();
     }
   });
 });

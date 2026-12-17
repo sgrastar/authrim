@@ -463,10 +463,12 @@ export * from './vc/status-list';
 export * from './vc/status-list-manager';
 export * from './vc/status-list-codec';
 export * from './vc/credential-status-transition';
+export * from './vc/credential-issuance-activation';
 export * from './vc/credential-status-reservation';
 export * from './vc/end-user-identity-claims';
 export * from './vc/claims-digest';
 export * from './vc/end-user-credential-eligibility';
+export * from './vc/end-user-credential-grant';
 
 // Services
 export * from './services/rule-evaluator';
