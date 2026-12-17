@@ -376,6 +376,16 @@ describe('back from the screen: the code', () => {
     expect(request).toEqual(golden);
   });
 
+  it("stores the session's grant bound with the code (A0 Tier 1), and none without one", async () => {
+    await run(input({ confirmation: confirmation(), sessionGrantBound: 7_001 }));
+    expect(mocks.storeCodeRpc.mock.calls[0]?.[0]).toMatchObject({
+      bound: { kind: 'bound', ms: 7_001 },
+    });
+    mocks.storeCodeRpc.mockClear();
+    await run(input({ confirmation: confirmation() }));
+    expect(mocks.storeCodeRpc.mock.calls[0]?.[0]).not.toHaveProperty('bound');
+  });
+
   it('does not issue a code when the audit cannot be written', async () => {
     mocks.audit.mockRejectedValue(new Error('db down'));
     const response = await run(input({ confirmation: confirmation() }));

@@ -29,6 +29,11 @@ import { getEnabledComponents, WORKER_COMPONENTS, type WorkerComponent } from '.
 import { getWorkersSubdomain } from './cloudflare.js';
 import { loadLockFileAuto, workerDeployToolOfLock, type WorkerDeployTool } from './lock.js';
 import {
+  assertTokenFamilyIdAppendOnly,
+  parseGeneratedTokenFamilyId,
+  TOKEN_FAMILY_ID_VAR,
+} from './token-family-id.js';
+import {
   loadWorkerCapabilityManifests,
   validateGeneratedWorkerCapabilities,
 } from './worker-capabilities.js';
@@ -428,6 +433,13 @@ export async function saveMasterWranglerConfigs(
       // Generate TOML with [env.{env}] section format
       const tomlContent = toToml(wranglerConfig, env);
       const masterPath = getMasterWranglerPath(envPaths, component);
+      // The family ids emitted before may only be appended to (token_family_id_mismatch).
+      if (existsSync(masterPath)) {
+        assertTokenFamilyIdAppendOnly(
+          parseGeneratedTokenFamilyId(await readFile(masterPath, 'utf-8'), env),
+          wranglerConfig.vars[TOKEN_FAMILY_ID_VAR]
+        );
+      }
 
       if (!dryRun) {
         await writeWranglerFileAtomically(masterPath, tomlContent);

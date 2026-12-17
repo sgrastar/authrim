@@ -785,6 +785,10 @@ async function runIndependentCheck(repoRoot, id) {
       repoRoot,
       'packages/ar-lib-core/src/durable-objects/AuthorizationCodeStore.ts'
     );
+    const codeAuthority = await readText(
+      repoRoot,
+      'packages/ar-lib-core/src/durable-objects/authorization-code-authority.ts'
+    );
     const oauthSettings = await readText(
       repoRoot,
       'packages/ar-lib-core/src/types/settings/oauth.ts'
@@ -804,9 +808,16 @@ async function runIndependentCheck(repoRoot, id) {
       /used: false,[\s\S]{0,120}expiresAt: now \+ positiveIntegerOr\(request\.ttlSeconds, this\.CODE_TTL\) \* 1000/,
       'Stored authorization codes must include used=false and an expiration timestamp.'
     );
+    // A code is redeemable only in the `issued` state, which a used code never is (PR A0 moved
+    // the `used` check into codeAuthorityState).
     requirePattern(
       authCodeStore,
-      /if \(stored\.used\)/,
+      /const observed = codeAuthorityState\(stored\);\s*if \(observed !== 'issued'\)/,
+      'AuthorizationCodeStore must detect reused authorization codes.'
+    );
+    requirePattern(
+      codeAuthority,
+      /export function codeAuthorityState\([^)]*\): CodeAuthorityState \{\s*if \(!record\.used\) return 'issued';/,
       'AuthorizationCodeStore must detect reused authorization codes.'
     );
     requirePattern(
@@ -826,7 +837,7 @@ async function runIndependentCheck(repoRoot, id) {
       description:
         'Authorization codes are short-lived, atomically marked used, and replay attempts trigger invalid_grant handling with token revocation where possible.',
       evidence:
-        'packages/ar-lib-core/src/durable-objects/AuthorizationCodeStore.ts; packages/ar-token/src/token.ts; packages/ar-lib-core/src/types/settings/oauth.ts',
+        'packages/ar-lib-core/src/durable-objects/AuthorizationCodeStore.ts; packages/ar-lib-core/src/durable-objects/authorization-code-authority.ts; packages/ar-token/src/token.ts; packages/ar-lib-core/src/types/settings/oauth.ts',
     };
   }
 

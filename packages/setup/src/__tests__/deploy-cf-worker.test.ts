@@ -27,6 +27,9 @@ const ownership: WorkerScriptOwnershipGuard = {
 };
 const MIGRATIONS_TOML =
   '[[migrations]]\ntag = "v1"\nnew_sqlite_classes = [\n  "SessionStore",\n]\n';
+/** The immediate Durable Object code update a retained ar-lib-core configuration must carry. */
+const IMMEDIATE_CODE_UPDATE_TOML =
+  '\n[env.test.durable_objects.code_update_strategy]\nmode = "immediate"\n';
 const COMPONENTS = ['ar-lib-core', 'ar-token'] as const;
 type DeployComponent = Parameters<typeof deployAllCore>[1][number];
 const tempDirs: string[] = [];
@@ -40,7 +43,9 @@ function createRoot(components: readonly string[] = COMPONENTS): string {
     mkdirSync(packageDir, { recursive: true });
     writeFileSync(
       join(packageDir, 'wrangler.toml'),
-      `name = "test-${component}"\n\n${component === 'ar-lib-core' ? MIGRATIONS_TOML : ''}`
+      `name = "test-${component}"\n\n${
+        component === 'ar-lib-core' ? MIGRATIONS_TOML + IMMEDIATE_CODE_UPDATE_TOML : ''
+      }`
     );
     writeFileSync(
       join(packageDir, 'package.json'),
@@ -63,7 +68,14 @@ function writeCfMasters(rootDir: string, components: readonly string[] = COMPONE
     writeFileSync(
       join(master, `${component}.cf.json`),
       JSON.stringify({
-        worker: { name: `test-${component}`, env: { GENERATED: { type: 'text', value: 'g' } } },
+        worker: {
+          name: `test-${component}`,
+          env: { GENERATED: { type: 'text', value: 'g' } },
+          // What the conversion of the generated configuration carries for the Durable Object Worker.
+          ...(component === 'ar-lib-core'
+            ? { unsafe: { metadata: { code_update_strategy: { mode: 'immediate' } } } }
+            : {}),
+        },
         generatedFrom: {
           wranglerTomlSha256: cfConfigSourceDigest(
             readFileSync(join(master, `${component}.toml`), 'utf8')

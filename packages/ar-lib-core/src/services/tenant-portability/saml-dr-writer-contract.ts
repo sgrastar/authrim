@@ -301,6 +301,7 @@ const SURFACES: Partial<Record<SamlDrWriterComponent, readonly string[]>> = {
     'guarded:do:SessionRevocationStore.readSupportOpsSuspensionReceiptRpc',
     'guarded:do:SessionRevocationStore.registerExternalProviderSessionRpc',
     'guarded:do:SessionRevocationStore.registerSessionRpc',
+    'guarded:do:SessionRevocationStore.reserveGrantBoundRpc',
     'guarded:do:SessionRevocationStore.revokeAllEndingSessionsRpc',
     'guarded:do:SessionRevocationStore.revokeAllRpc',
     'guarded:do:SessionRevocationStore.setAccountLifecycleEndingSessionsRpc',

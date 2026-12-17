@@ -219,6 +219,18 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
         tenantId: getTenantIdFromContext(c),
       });
       if (!validated.valid) return invalidDpopTokenError(c, 'invalid_token');
+      // A0: an end-user grant is admitted against the account's revocation epoch before anything
+      // else is read or written (revocation, DPoP nonce and replay records, the configuration). An
+      // unreadable state is retried by the wallet, as an unknown revocation. Administrator grants
+      // carry no verdict and take no part.
+      if (validated.subjectType === 'end_user') {
+        if (validated.grantAdmission === 'unavailable') {
+          return vciError(c, 424, 'temporarily_unavailable');
+        }
+        if (validated.grantAdmission !== 'admitted') {
+          return invalidDpopTokenError(c, 'invalid_token');
+        }
+      }
       const revocation = await checkOpTokenRevocation(c.env, validated.jti, validated.tenantId);
       if (revocation === 'revoked') return invalidDpopTokenError(c, 'invalid_token');
       // No state was written yet; the wallet retries. Below 500 so the outer writer settles.

@@ -190,6 +190,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     createIDToken: testState.createIDToken,
     createRefreshToken: testState.createRefreshToken,
     ensureAccountAuthenticationState: vi.fn(async () => undefined),
+    // Grant admission (PR A0) over the same account: active, with no revocation epoch.
+    admitGrant: vi.fn(async () => ({ outcome: 'allow', revokedAfterMs: null })),
     findCanonicalAccountAuthenticationState: vi.fn(async () => ({
       userId: 'user-1',
       accountType: 'user',

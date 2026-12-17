@@ -212,6 +212,12 @@ export function resetDirectAuthMocks() {
   mocks.passkey.updateCounterAfterAuth.mockResolvedValue(undefined);
   mocks.passkey.mirrorCounterAfterAuth.mockResolvedValue(true);
   mocks.advancePasskeyCounterRpc.mockResolvedValue({ counter: 5, advanced: true });
+  mocks.reserveGrantBound.mockReset();
+  mocks.reserveGrantBound.mockImplementation(async (_env, input: { provenAtMs: number }) => ({
+    outcome: 'bound',
+    boundAtMs: input.provenAtMs,
+    source: 'reserved',
+  }));
   mocks.passkey.create.mockResolvedValue(undefined);
   mocks.emailNotifier.send.mockResolvedValue({ success: true, messageId: 'message_1' });
   mocks.getNotifier.mockReturnValue(mocks.emailNotifier);

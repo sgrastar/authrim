@@ -1001,7 +1001,8 @@ export async function emailCodeVerifyHandler(c: Context<{ Bindings: Env }>) {
               proven_at: now,
               ...profiled.snapshot,
             },
-            tenantId
+            tenantId,
+            { kind: 'unchanged', path: 'email-code:verify' }
           )
         );
       } catch (error) {

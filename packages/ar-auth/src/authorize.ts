@@ -138,8 +138,14 @@ import type { CachedUser, CachedConsent } from '@authrim/ar-lib-core';
 import type { Session, SessionData, PARRequestData } from '@authrim/ar-lib-core';
 import type { PublicJWK, JWKS } from '@authrim/ar-lib-core';
 import { isSigningJWK } from '@authrim/ar-lib-core';
-import { safeFetch, safeFetchJson } from '@authrim/ar-lib-core';
+import { safeFetch, safeFetchJson, surfaceRefusal } from '@authrim/ar-lib-core';
 import { validateAuthorizationDetails } from '@authrim/ar-lib-core';
+import {
+  admitGrant,
+  mintBoundOptions,
+  tier2BoundMs,
+  type MintBoundDecision,
+} from '@authrim/ar-lib-core';
 import {
   CONSENT_CONFIRMATION_COOKIE_NAME,
   parseAuthorizationRequestContinuation,
@@ -2171,6 +2177,15 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 
             publicKey = (await importJWK(signingKey, alg)) as CryptoKey;
           } else if (clientResult.jwks_uri && typeof clientResult.jwks_uri === 'string') {
+            // Early-check hook: a surface that does not mount jwks_uri fetches refuses before any
+            // fetch (a no-op on Cloudflare, which mounts everything).
+            const jwksUriRefusal = surfaceRefusal(c.env, 'client_jwks_uri');
+            if (jwksUriRefusal !== null) {
+              return c.json(
+                { error: 'invalid_request_object', error_description: jwksUriRefusal },
+                400
+              );
+            }
             // Fetch JWKS from jwks_uri
             // SSRF protection: Block requests to internal addresses
             if (isInternalUrl(clientResult.jwks_uri)) {
@@ -3304,6 +3319,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   // The session's own data (assurance evidence included), and whose session it is.
   let sessionData: Record<string, unknown> | undefined;
   let sessionDataUserId: string | undefined;
+  // The grant bound of the session read here (§4.7): what this request issues carries it.
+  let sessionRevocationBoundAtMs: number | undefined;
   let isAnonymousSession: boolean = false;
 
   // Check for existing session (cookie)
@@ -3349,6 +3366,7 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
           sessionUserId = session.userId;
           sessionData = session.data;
           sessionDataUserId = session.userId;
+          sessionRevocationBoundAtMs = session.revocationBoundAtMs;
           // Check if this is an anonymous session (architecture-decisions.md §17)
           isAnonymousSession = session.data?.is_guest_session === true;
           if (typeof session.data?.acr === 'string' && session.data.acr.length > 0) {
@@ -4231,6 +4249,15 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
       pushedSignedRequest: authorizationRequestSource === 'par' && requestObjectSigned,
       userId: sub,
       sessionId,
+      // Tier 1 (§4.7): the bound of the session of `sub` read in this request, carried unchanged.
+      // Without one the code has no bound (no Tier-2 path for this purpose): /token refuses it.
+      sessionGrantBound:
+        sessionDataUserId === sub &&
+        typeof sessionRevocationBoundAtMs === 'number' &&
+        Number.isSafeInteger(sessionRevocationBoundAtMs) &&
+        sessionRevocationBoundAtMs > 0
+          ? sessionRevocationBoundAtMs
+          : undefined,
       authTime,
       isGuestSession: isAnonymousSession,
       walletLabel: clientMetadata?.client_name || validClientId,
@@ -4921,6 +4948,16 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 
   // Record authentication time
   const currentAuthTime = authTime || Math.floor(Date.now() / 1000);
+  // The grant bound of the code and tokens issued here (Tier 1, §4.7): the bound of the session of
+  // `sub` read in this request, carried unchanged. Without such a session none is supplied: the
+  // code store assigns the Tier-2 bound, and direct tokens carry the Tier-2 decision.
+  const sessionGrantBound =
+    sessionDataUserId === sub &&
+    typeof sessionRevocationBoundAtMs === 'number' &&
+    Number.isSafeInteger(sessionRevocationBoundAtMs) &&
+    sessionRevocationBoundAtMs > 0
+      ? sessionRevocationBoundAtMs
+      : undefined;
   const oidcSid = sessionId
     ? await deriveOidcSid(sessionId, validClientId, getRequestIssuer(c))
     : undefined;
@@ -5141,6 +5178,9 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
               ? confirmedConsentGeneration
               : consentWithdrawal.generation,
           releaseApproval: releaseApproval ?? [],
+          ...(sessionGrantBound !== undefined
+            ? { bound: { kind: 'bound', ms: sessionGrantBound } }
+            : {}),
         })
       );
       log.info('Stored authorization code', {
@@ -5196,6 +5236,24 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
   let accessToken: string | undefined;
   let accessTokenJti: string | undefined;
   if (includesToken) {
+    // Admit the session's bound before the mint and again before the response (§4.5 row 1).
+    let accessTokenBound: MintBoundDecision;
+    if (sessionGrantBound !== undefined) {
+      const admitted = await admitGrant(c.env, {
+        tenantId,
+        userId: sub,
+        boundAtMs: sessionGrantBound,
+      });
+      if (admitted.outcome === 'unavailable') {
+        return sendError('temporarily_unavailable', 'The account state is temporarily unavailable');
+      }
+      if (admitted.outcome === 'deny') {
+        return sendError('login_required', 'The sign-in is no longer valid');
+      }
+      accessTokenBound = { kind: 'bound', ms: sessionGrantBound };
+    } else {
+      accessTokenBound = await tier2BoundMs(c.env, { tenantId, userId: sub });
+    }
     try {
       // Get issuer from environment
       const issuer = getRequestIssuer(c);
@@ -5266,7 +5324,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         privateKey,
         signingKeyId,
         tokenLifetimeSeconds,
-        regionAwareJti
+        regionAwareJti,
+        { ...mintBoundOptions(accessTokenBound), tokenFamily: c.env }
       );
 
       accessToken = tokenResult.token;
@@ -5482,7 +5541,8 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
         privateKey,
         signingKeyId,
         idTokenLifetimeSeconds,
-        idTokenSigningAlgorithm
+        idTokenSigningAlgorithm,
+        { tokenFamily: c.env }
       );
       idTokenSubject = typeof idTokenClaims.sub === 'string' ? idTokenClaims.sub : undefined;
 
@@ -5496,6 +5556,21 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
     } catch (error) {
       log.error('Failed to generate ID token', { action: 'id_token_generate' }, error as Error);
       return sendError('server_error', 'Failed to generate ID token');
+    }
+  }
+
+  // The recheck of the access token's bound, before anything is published (§4.5 row 1).
+  if (accessToken && sessionGrantBound !== undefined) {
+    const rechecked = await admitGrant(c.env, {
+      tenantId,
+      userId: sub,
+      boundAtMs: sessionGrantBound,
+    });
+    if (rechecked.outcome === 'unavailable') {
+      return sendError('temporarily_unavailable', 'The account state is temporarily unavailable');
+    }
+    if (rechecked.outcome === 'deny') {
+      return sendError('login_required', 'The sign-in is no longer valid');
     }
   }
 

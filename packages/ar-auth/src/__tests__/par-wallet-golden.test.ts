@@ -199,12 +199,18 @@ describe('PAR identity scope (B0 characterisation; the first test is flipped by 
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 
-  it('refuses the identity scope for a wallet, alone or with the administrator scope', async () => {
-    for (const scope of [IDENTITY_SCOPE, `${ADMIN_SCOPE} ${IDENTITY_SCOPE}`]) {
-      const response = await push(walletBody(scope));
-      expect(response.status, scope).toBe(400);
-      expect(await response.json()).toMatchObject({ error: 'invalid_scope' });
-    }
+  it('refuses the identity scope together with the administrator scope', async () => {
+    const response = await push(walletBody(`${ADMIN_SCOPE} ${IDENTITY_SCOPE}`));
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'invalid_scope' });
+    expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 for the identity scope alone when the tenant setting cannot be read', async () => {
+    // This file configures no tenant metadata database; the enabled and disabled answers are in
+    // the identity PAR tests.
+    const response = await push(walletBody(IDENTITY_SCOPE));
+    expect(response.status).toBe(503);
     expect(mocks.storeRequestRpc).not.toHaveBeenCalled();
   });
 });

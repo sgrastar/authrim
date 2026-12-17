@@ -14,6 +14,7 @@ class FakePostgres implements PostgresQueryClient {
   readonly accountStates = new Map<string, State>();
   readonly counters = new Map<string, number>();
   readonly statements: string[] = [];
+  readonly values: unknown[][] = [];
   /** The rows each adopt upsert returns (none: the conditional upsert changed nothing). */
   adoptRows: Array<Record<string, unknown>[]> = [];
 
@@ -22,6 +23,7 @@ class FakePostgres implements PostgresQueryClient {
     values: unknown[]
   ): Promise<{ rows: Row[]; rowCount: number | null }> {
     this.statements.push(sql);
+    this.values.push(values);
     const action = sql.match(/\/\* aws-account-auth:([\w-]+) \*\//)?.[1];
     const key = `${String(values[0])}\u0000${String(values[1])}`;
     const existing = this.accountStates.get(key);
@@ -200,6 +202,27 @@ describe('PostgresAccountAuthStateStore', () => {
           3_000
         )
       ).rejects.toThrow('account_auth_state_contended');
+    });
+
+    it('moves the epoch by the shared revoking-epoch rule, with no caller-sampled now', async () => {
+      const db = new FakePostgres();
+      db.adoptRows = [[row('suspended', 2_000, 2_000)]];
+      await new PostgresAccountAuthStateStore(db).adoptCoreLifecycleRpc(
+        ...ids,
+        'suspended',
+        2_000,
+        'op',
+        9_999
+      );
+      const index = db.statements.findIndex((statement) =>
+        statement.includes('adopt-core-lifecycle')
+      );
+      const sql = db.statements[index];
+      expect(db.values[index]).toEqual([...ids, 'suspended', 2_000, 'op']);
+      expect(sql).not.toContain('$7');
+      expect(sql).toContain('GREATEST(COALESCE(current.revoked_after_ms, 0) + 2,');
+      expect(sql).toContain('COALESCE(current.last_login_at_ms, 0) + 1,');
+      expect(sql).not.toMatch(/CREATE TRIGGER|FOR UPDATE|SERIALIZABLE/u);
     });
 
     it('refuses an operation ID of another shape', async () => {

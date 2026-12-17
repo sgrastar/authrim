@@ -119,6 +119,21 @@ async function readMasterFile(path: string): Promise<string | undefined> {
 }
 
 /**
+ * The Durable Object code update precondition of a cf deployment: the document about to be sent
+ * for `<env>-ar-lib-core` must carry the immediate strategy (`unsafe.metadata.code_update_strategy`,
+ * which cf overlays onto the upload metadata). Fail closed before anything is uploaded.
+ */
+export function assertCfCodeUpdateStrategy(
+  component: WorkerComponent,
+  document: CfProjectConfig
+): void {
+  if (component !== 'ar-lib-core') return;
+  if (document.worker.unsafe?.metadata?.code_update_strategy?.mode !== 'immediate') {
+    throw new Error(`cf_worker_code_update_strategy_missing:${component}`);
+  }
+}
+
+/**
  * The master cf document of a Worker, checked against the master `wrangler.toml` it must have been
  * generated with (for a bootstrap deployment: the bootstrap document, against the package's
  * `wrangler.bootstrap.toml`). Reads only; throws before anything is written or deployed.
@@ -164,6 +179,7 @@ export async function readCfWorkerDeployDocument(
   if (parsed.worker.name !== getWorkerName(input.env, input.component)) {
     throw new Error(`cf_worker_config_name_mismatch:${input.component}`);
   }
+  assertCfCodeUpdateStrategy(input.component, parsed);
   return parsed;
 }
 

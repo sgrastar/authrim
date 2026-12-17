@@ -816,7 +816,8 @@ export async function passkeyRegisterVerifyHandler(c: Context<{ Bindings: Env }>
           acr: 'urn:mace:incommon:iap:bronze',
           ...profiled.snapshot,
         },
-        tenantId
+        tenantId,
+        { kind: 'unchanged', path: 'passkey:register' }
       )) as Session;
       sessionData = { id: createdSession.id };
     } catch (error) {
@@ -1299,7 +1300,8 @@ export async function passkeyLoginVerifyHandler(c: Context<{ Bindings: Env }>) {
           // When the assertion was verified (milliseconds), for assurance step-ups.
           proven_at: proofVerifiedAtMs,
         },
-        tenantId
+        tenantId,
+        { kind: 'unchanged', path: 'passkey:login' }
       )) as Session;
       sessionData = { id: createdSession.id };
     } catch (error) {

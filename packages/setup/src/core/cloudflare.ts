@@ -12122,6 +12122,28 @@ const WORKER_API_SCRIPT_NAME = /^[a-z0-9][a-z0-9_-]{0,62}$/u;
 const WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY = { mode: 'deferred', max_delay: 300 } as const;
 
 /**
+ * `<env>-ar-lib-core` defines the shared Durable Objects (token revocation, sessions, codes,
+ * refresh rotation). It always deploys with the immediate strategy, so no active object keeps
+ * running the previous code after the deployment; monotonic revocation (max-expiry-v1) and the
+ * other new Durable Object semantics depend on it. The strategy belongs to each deployment, so
+ * every deployment of that Worker sends it. Other Workers keep the default.
+ */
+const SHARED_DURABLE_OBJECT_CODE_UPDATE_STRATEGY = { mode: 'immediate' } as const;
+
+export type WorkerDeploymentCodeUpdateStrategy =
+  | typeof WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY
+  | typeof SHARED_DURABLE_OBJECT_CODE_UPDATE_STRATEGY;
+
+/** The Durable Object code update strategy a deployment of `workerName` sends. */
+export function workerDeploymentCodeUpdateStrategy(
+  workerName: string
+): WorkerDeploymentCodeUpdateStrategy {
+  return workerName.endsWith('-ar-lib-core')
+    ? SHARED_DURABLE_OBJECT_CODE_UPDATE_STRATEGY
+    : WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY;
+}
+
+/**
  * A Worker mutation request may wait this long. Wrangler had no client deadline of its own (Node's
  * fetch waits up to 300 s for headers), and giving up sooner only turns a slow commit into an
  * unknown outcome.
@@ -12464,7 +12486,7 @@ export async function createWorkerDeployment(
         percentage: version.percentage,
       })),
       annotations: message === undefined ? {} : { 'workers/message': message },
-      code_update_strategy: WORKER_DEPLOYMENT_CODE_UPDATE_STRATEGY,
+      code_update_strategy: workerDeploymentCodeUpdateStrategy(workerName),
     },
     retryMode: 'non_idempotent_mutation',
     call,

@@ -380,7 +380,8 @@ export async function didAuthVerifyHandler(c: Context<{ Bindings: Env }>): Promi
         did,
         verification_method: kid,
       },
-      tenantId
+      tenantId,
+      { kind: 'unchanged', path: 'did-auth:login' }
     );
 
     // Publish DID authentication success event (non-blocking)

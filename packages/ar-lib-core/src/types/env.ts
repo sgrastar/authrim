@@ -489,6 +489,8 @@ export interface Env extends LogIcebergSettingsEnv {
   SAML_RUNTIME_PORTS?: SAMLRuntimePorts;
   /** Optional tenant-scoped sign-in state ports for non-Worker runtimes. */
   AUTH_RUNTIME_PORTS?: AuthRuntimePorts;
+  /** The OIDC protocol surface a runtime mounts; absent on Cloudflare (everything mounted). */
+  OIDC_PROTOCOL_SURFACE?: import('../utils/protocol-surface').OidcProtocolSurface;
   /** Optional HAIP / administrator-credential ports for non-Worker runtimes (absent on Cloudflare). */
   VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */
@@ -940,6 +942,9 @@ export interface Env extends LogIcebergSettingsEnv {
   // ============================================================
   ENVIRONMENT?: string; // "production", "staging", "development"
   AUTHRIM_ENVIRONMENT_NAME?: string; // Stable deployment label for public product metadata
+  // Comma-separated 22-character base64url token family ids (first minted, every one refused as
+  // an own assertion); generated once by setup, only ever appended to. Not a secret.
+  AUTHRIM_TOKEN_FAMILY_ID?: string;
   NODE_ENV?: string; // "production", "development" (fallback for ENVIRONMENT)
   CODE_VERSION_UUID?: string; // UUID v4 identifying this deployed bundle (set by deploy script)
   DEPLOY_TIME_UTC?: string; // ISO 8601 timestamp of deployment (set by deploy script)

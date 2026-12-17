@@ -350,7 +350,8 @@ describe('adopting Core lifecycle', () => {
       PutItem: () => ({}),
     });
     const result = await store.adoptCoreLifecycleRpc(T, U, A, 'suspended', 5, 'op-s', 1000);
-    expect(result.state.revokedAfterMs).toBe(9000);
+    // Past the recorded watermark (9000 + 1): the epoch refuses `bound <= epoch`, with no clock term.
+    expect(result.state.revokedAfterMs).toBe(9001);
   });
 
   it('writes the adopted state conditioned on the revision it read', async () => {

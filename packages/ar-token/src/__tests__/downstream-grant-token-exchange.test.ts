@@ -6,6 +6,8 @@ import {
 } from './helpers/mocks';
 
 const mocks = vi.hoisted(() => ({
+  mockAdmitGrant: vi.fn(),
+  mockRevokeToken: vi.fn(),
   mockGetLogger: vi.fn().mockReturnValue({
     module: vi.fn().mockReturnValue({
       info: vi.fn(),
@@ -46,6 +48,7 @@ const mocks = vi.hoisted(() => ({
   mockResolveElevationGrantSubjectToken: vi.fn(),
   mockVerifyExternalIdJagSubjectToken: vi.fn(),
   mockResolveAccountDataContextFromHono: vi.fn(),
+  mockResolveAccountDataContext: vi.fn(),
   mockReadAccountAuthenticationState: vi.fn(),
   mockFindOAuthClientConsentRevocation: vi.fn(),
   // The user's account database: the identity assurance evidence read goes through it.
@@ -76,7 +79,14 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     verifyClientSecretHash: mocks.mockVerifyClientSecretHash,
     validateClientAssertion: mocks.mockValidateClientAssertion,
     parseBasicAuth: mocks.mockParseBasicAuth,
-    parseToken: mocks.mockParseToken,
+    // Own tokens always carry iat (the A0 source bound of an unmarked token); fixtures that leave
+    // it out get one a little in the past.
+    parseToken: (...args: unknown[]) => {
+      const payload: unknown = mocks.mockParseToken(...args);
+      return payload && typeof payload === 'object' && !('iat' in payload)
+        ? { ...payload, iat: Math.floor(Date.now() / 1000) - 10 }
+        : payload;
+    },
     parseTokenHeader: mocks.mockParseTokenHeader,
     verifyToken: mocks.mockVerifyToken,
     isTokenRevoked: mocks.mockIsTokenRevoked,
@@ -88,9 +98,14 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     resolveElevationGrantSubjectToken: mocks.mockResolveElevationGrantSubjectToken,
     // The subject user's account database and its consent withdrawals.
     resolveAccountDataContextFromHono: mocks.mockResolveAccountDataContextFromHono,
+    resolveAccountDataContext: mocks.mockResolveAccountDataContext,
     createAccountAuthContextFromHono: () => ({ coreAdapter: mocks.accountAdapter }),
     findOAuthClientConsentRevocation: mocks.mockFindOAuthClientConsentRevocation,
     readAccountAuthenticationState: mocks.mockReadAccountAuthenticationState,
+    // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+    admitGrant: mocks.mockAdmitGrant,
+    tier2BoundMs: async () => ({ kind: 'bound' as const, ms: 1 }),
+    revokeToken: mocks.mockRevokeToken,
   };
 });
 
@@ -115,6 +130,8 @@ function setSystemSettings(value: Record<string, unknown> | null): void {
 describe('downstream elevation grant token exchange', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mocks.mockAdmitGrant.mockReset().mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
+    mocks.mockRevokeToken.mockReset().mockResolvedValue(undefined);
     mocks.mockGetProtocolSettingsCached.mockReset().mockResolvedValue(null);
     setSystemSettings(null);
     mocks.mockResolveEffectiveSettings.mockImplementation(async (env: unknown, category: string) =>
@@ -125,6 +142,7 @@ describe('downstream elevation grant token exchange', () => {
     mocks.mockVerifyExternalIdJagSubjectToken.mockReset();
     mocks.accountAdapter.query.mockReset().mockResolvedValue([]);
     mocks.mockResolveAccountDataContextFromHono.mockReset().mockResolvedValue({});
+    mocks.mockResolveAccountDataContext.mockReset().mockResolvedValue({});
     mocks.mockReadAccountAuthenticationState.mockReset().mockResolvedValue({ lifecycle: null });
     mocks.mockFindOAuthClientConsentRevocation
       .mockReset()
@@ -659,7 +677,8 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -985,7 +1004,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1372,7 +1392,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         300,
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1487,7 +1508,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1642,7 +1664,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1682,7 +1705,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
 
       const both = await request(
@@ -1700,7 +1724,8 @@ describe('downstream elevation grant token exchange', () => {
         expect.anything(),
         expect.any(String),
         expect.any(Number),
-        'region-jti-1'
+        'region-jti-1',
+        expect.objectContaining({ tokenFamily: expect.anything() as unknown })
       );
     });
 
@@ -1772,7 +1797,8 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -1958,7 +1984,8 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
         const claims = mocks.mockCreateAccessToken.mock.calls[0]?.[0] as Record<string, unknown>;
         expect(claims.authrim_consent_generation).toBeUndefined();
@@ -2073,7 +2100,8 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -2102,7 +2130,8 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
       });
 
@@ -2217,8 +2246,44 @@ describe('downstream elevation grant token exchange', () => {
           expect.anything(),
           expect.any(String),
           expect.any(Number),
-          'region-jti-1'
+          'region-jti-1',
+          expect.objectContaining({ tokenFamily: expect.anything() as unknown })
         );
+      });
+
+      it('admits the account a sealed reference names, not the pairwise sub (A0 descendant identity)', async () => {
+        const actual =
+          await vi.importActual<typeof import('@authrim/ar-lib-core')>('@authrim/ar-lib-core');
+        const rootKey = 'ab'.repeat(32);
+        const reference = await actual.sealSubjectReference(
+          { OBJECT_ENCRYPTION_ROOT_KEY: rootKey },
+          { tenantId: 'tenant-a', clientId: 'service-client-1' },
+          'user-1'
+        );
+        const env = { ...(await createVerificationEnv()), OBJECT_ENCRYPTION_ROOT_KEY: rootKey };
+        mocks.mockResolveAccountDataContextFromHono.mockImplementation(
+          async (_c: unknown, accountId: string) => {
+            if (accountId !== 'user-1') throw new Error('account_data_route_not_found');
+            return {};
+          }
+        );
+        mocks.mockFindOAuthClientConsentRevocation.mockResolvedValue({ generation: 2, revokedAt });
+        const iat = Math.floor(Date.now() / 1000) - 10;
+        mocks.mockParseToken.mockReturnValue({
+          sub: 'pairwise-subject-abc',
+          aud: 'service-client-1',
+          azp: 'service-client-1',
+          scope: 'openid',
+          iat,
+          authrim_consent_generation: 2,
+          authrim_subject_ref: reference,
+        });
+
+        expect((await request({}, env)).status).toBe(200);
+        expect(mocks.mockAdmitGrant.mock.calls.map((call) => call[1] as unknown)).toEqual([
+          { tenantId: 'tenant-a', userId: 'user-1', boundAtMs: iat * 1000 },
+          { tenantId: 'tenant-a', userId: 'user-1', boundAtMs: 1 },
+        ]);
       });
 
       it('refuses a pairwise ID token issued to another app: its sub is that app’s identifier for the user', async () => {
@@ -2564,7 +2629,8 @@ describe('downstream elevation grant token exchange', () => {
       expect.anything(),
       expect.anything(),
       expect.any(Number),
-      'region-jti-1'
+      'region-jti-1',
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
   });
 
@@ -2623,7 +2689,8 @@ describe('downstream elevation grant token exchange', () => {
       expect.anything(),
       expect.anything(),
       expect.any(Number),
-      'region-jti-1'
+      'region-jti-1',
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
     expect(ctx.req.parseBody).toHaveBeenCalledTimes(1);
   });
@@ -2703,7 +2770,8 @@ describe('downstream elevation grant token exchange', () => {
       expect.anything(),
       expect.anything(),
       expect.any(Number),
-      'region-jti-1'
+      'region-jti-1',
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
   });
 

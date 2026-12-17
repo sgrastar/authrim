@@ -7,6 +7,7 @@ import {
   computeAAL,
   aalToAcr,
   sessionAssuranceEvidence,
+  tier2CodeBound,
 } from '@authrim/ar-lib-core';
 
 /** A Direct Auth finish consumes both records. Keep their code, PKCE and lifetime identical. */
@@ -52,6 +53,8 @@ export async function generateAuthCode(
       ? { aal, amr: provenAmr, assuranceAmr: provenAmr, ...(acr ? { assuranceAcr: acr } : {}) }
       : {}),
     ...(binding.dpopJkt ? { dpopJkt: binding.dpopJkt } : {}),
+    // Tier 2 (D15): provenance unchanged; the code stores the read-only epoch-relative bound.
+    bound: await tier2CodeBound(env, { tenantId, userId }),
   };
   if (env.AUTH_RUNTIME_PORTS) {
     const store = env.AUTH_RUNTIME_PORTS.authorizationCodes;

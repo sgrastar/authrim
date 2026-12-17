@@ -46,11 +46,13 @@
   (omitted-default/exact/changed/conflict/disallowed): failures return before any code
   consumption.
 - Replay × registered JTI state × revocation outcome: an authenticated replay revokes
-  exactly the registered JTIs; a raced registration rejection revokes the tokens issued
-  by the request; a revocation-store failure is swallowed by the replay handler without
-  leaking.
+  exactly the registered JTIs, settled by the authority-mode code store (PR A0): the access
+  JTI in the revocation store, a registered refresh JTI as a family obligation at the
+  rotator; a raced registration rejection revokes the tokens issued by the request; a
+  revocation-store failure is swallowed by the replay handler without leaking.
 - Downstream failure injection: signing (KeyManager throw with cache TTL aged out),
-  refresh-family creation (shard-config KV failure), raced registration rejection, and
+  refresh-family creation (shard-config KV failure; the access token signed before it is
+  revoked, as every unpublished issuance is), raced registration rejection, and
   revocation failure — no success response or untracked token is ever returned.
 - Token claim oracle: access/ID/refresh tokens are independently signature-verified
   against the fixed fixed test public key (alg/kid, iss, aud, sub, client_id, scope,

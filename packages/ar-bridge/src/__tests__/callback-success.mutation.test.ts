@@ -403,7 +403,8 @@ describe('a completed sign-in', () => {
           upstream_id_token_encrypted: undefined,
           snap: 'shot',
         },
-        'default'
+        'default',
+        { kind: 'unchanged', path: 'bridge:callback' }
       );
       expect(M.registerProviderSession).toHaveBeenCalledWith(ENV, {
         tenantId: 'default',

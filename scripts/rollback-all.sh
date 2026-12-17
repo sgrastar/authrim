@@ -120,8 +120,15 @@ rollback_package() {
 
     echo "  🔄 Rolling back $package_name..."
 
+    # ar-lib-core defines the shared Durable Objects: every deployment of it, a rollback included,
+    # updates active objects immediately so no object keeps running the code being replaced.
+    local code_update_args=()
+    if [ "$package_name" = "ar-lib-core" ]; then
+        code_update_args=(--durable-objects-code-update-mode immediate)
+    fi
+
     # Use --env to target [env.xxx] section in wrangler.toml
-    if (cd "$package_path" && pnpm exec wrangler rollback --env "${DEPLOY_ENV}" 2>/dev/null); then
+    if (cd "$package_path" && pnpm exec wrangler rollback --env "${DEPLOY_ENV}" "${code_update_args[@]}" 2>/dev/null); then
         echo "  ✅ Rolled back: $package_name"
         return 0
     else

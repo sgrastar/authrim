@@ -1,5 +1,6 @@
 import { CompactSign, compactVerify, decodeProtectedHeader, importJWK, type JWK } from 'jose';
 import type { LookupBlindIndexKey } from './blind-index';
+import { encodeInternalSignedStateClaims } from '../../utils/internal-signed-state';
 
 export const LOOKUP_HMAC_KEY_STATE_JWS_TYPE = 'authrim-lookup-hmac-key-state+jws';
 export const LOOKUP_HMAC_KEY_STATE_AUDIENCE = 'authrim-lookup-directory';
@@ -267,7 +268,7 @@ export async function signLookupHmacKeyState(input: {
   validateJwk(input.privateJwk, true);
   const claims = normalizeClaims(input.state);
   const key = await importJWK(input.privateJwk, 'EdDSA');
-  return new CompactSign(encoder.encode(JSON.stringify(claims)))
+  return new CompactSign(encodeInternalSignedStateClaims(claims))
     .setProtectedHeader({
       alg: 'EdDSA',
       typ: LOOKUP_HMAC_KEY_STATE_JWS_TYPE,

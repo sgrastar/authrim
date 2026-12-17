@@ -18,6 +18,7 @@ import {
   registerExternalCapabilities,
 } from './external-capability-registration.js';
 import { publishDynamicPluginWorkerBundles } from './dynamic-plugin-publication.js';
+import { ensureLockTokenFamilyIdPersisted } from './lock-token-family.js';
 import { buildWorkerDeploymentResourceIds } from './deployment-resource-ids.js';
 import { assertR2BucketOwnershipForUse } from './cloudflare.js';
 
@@ -51,7 +52,7 @@ export async function refreshWorkerDeploymentArtifacts(input: {
     lock: input.lock,
     environmentId: input.env,
   });
-  const lock = projected.lock;
+  const lock = await ensureLockTokenFamilyIdPersisted(projected.lock, input.lockPath);
   await saveLockFile(lock, input.lockPath);
   input.onProgress?.(
     `Loaded Control DB bindings (+${projected.added.length} ~${projected.changed.length} -${projected.removed.length})`

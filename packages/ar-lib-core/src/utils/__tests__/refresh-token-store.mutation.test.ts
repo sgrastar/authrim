@@ -210,6 +210,8 @@ describe('getRefreshToken', () => {
       iat: Math.floor(NOW / 1000),
       exp: Math.floor((NOW + 60_000) / 1000),
       familyId: 'user-1:c1',
+      // A0: a family without a bound (pre-A0 or unversioned) reads as 'none', never undefined.
+      family_revocation_bound_at_ms: 'none',
     });
   });
 

@@ -161,10 +161,14 @@ export class PostgresTransientStateStore {
     assertIdentifier(input.sessionId, 'session ID');
     assertIdentifier(input.userId, 'user ID');
     assertTtlMs(input.ttlMs);
+    if (input.exactBoundAtMs !== undefined) assertTimestamp(input.exactBoundAtMs, 'session bound');
     const payload = jsonObject({
       userId: input.userId,
       ...(input.data ? { data: input.data } : {}),
     });
+    if (input.exactBoundAtMs !== undefined) {
+      return this.createSessionExact(input, payload, input.exactBoundAtMs);
+    }
     const result = await this.db.query<StoredRow>(
       `/* aws-transient:create-session */
        WITH at AS (SELECT ${DB_NOW_MS} AS now_ms),
@@ -195,6 +199,60 @@ export class PostgresTransientStateStore {
     const row = result.rows[0];
     if (!row) throw new Error('Session unavailable or ID already exists');
     return this.readSession(row, input.tenantId, input.sessionId);
+  }
+
+  /**
+   * Exact mode: the session's bound is `boundAtMs` unchanged. The account row is updated only
+   * while active and while its epoch is below the bound (the row lock orders it against a
+   * denial, whose epoch the UPDATE then re-reads), raising `last_login_at_ms` to at least the
+   * bound, in the same statement as the insert. Nothing is written when refused.
+   */
+  private async createSessionExact(
+    input: StoreSessionInput,
+    payload: string,
+    boundAtMs: number
+  ): Promise<TransientSession> {
+    const result = await this.db.query<StoredRow>(
+      `/* aws-transient:create-session-exact */
+       WITH at AS (SELECT ${DB_NOW_MS} AS now_ms),
+       account AS (
+         UPDATE authrim_aws_account_auth_state AS state
+            SET last_login_at_ms = GREATEST(COALESCE(state.last_login_at_ms, 0), $6::bigint)
+          WHERE state.tenant_id = $1 AND state.user_id = $3
+            AND state.account_id = 'account:' || $3
+            AND state.lifecycle = 'active'
+            AND (state.revoked_after_ms IS NULL OR state.revoked_after_ms < $6::bigint)
+          RETURNING state.revoked_after_ms
+       )
+       INSERT INTO ${TABLE} (tenant_id, kind, id, payload, immutable_payload,
+                             created_at_ms, expires_at_ms, consumed_at_ms,
+                             revocation_bound_at_ms)
+       SELECT $1, 'session', $2, $4::jsonb, '{}'::jsonb,
+              at.now_ms, at.now_ms + $5::bigint, NULL, $6::bigint
+       FROM at CROSS JOIN account
+       WHERE true
+       ON CONFLICT (tenant_id, kind, id) DO NOTHING
+       RETURNING payload, created_at_ms, expires_at_ms, revocation_bound_at_ms`,
+      [input.tenantId, input.sessionId, input.userId, payload, input.ttlMs, boundAtMs]
+    );
+    const row = result.rows[0];
+    if (row) return this.readSession(row, input.tenantId, input.sessionId);
+    // Nothing was written: answer a refusal when the epoch has reached the bound (it only grows,
+    // so an epoch that refused the statement is still seen here); otherwise the usual error.
+    const account = await this.db.query<{ revoked_after_ms: string | number | null }>(
+      `/* aws-transient:session-bound-account */
+       SELECT state.revoked_after_ms
+       FROM authrim_aws_account_auth_state AS state
+       WHERE state.tenant_id = $1 AND state.user_id = $2
+         AND state.account_id = 'account:' || $2
+         AND state.lifecycle = 'active'`,
+      [input.tenantId, input.userId]
+    );
+    const revoked = account.rows[0]?.revoked_after_ms;
+    if (revoked !== undefined && revoked !== null && asMs(revoked) >= boundAtMs) {
+      throw new Error('session_bound_refused');
+    }
+    throw new Error('Session unavailable or ID already exists');
   }
 
   async getSession(input: {

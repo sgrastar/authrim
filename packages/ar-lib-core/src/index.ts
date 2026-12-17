@@ -147,6 +147,10 @@ export * from './utils/issuer';
 export * from './utils/jwe';
 export * from './utils/request-object-encryption';
 export * from './utils/jwt';
+export * from './utils/protocol-surface';
+export * from './utils/own-assertion';
+export * from './utils/do-capability';
+export * from './utils/internal-signed-state';
 export * from './utils/oidc-signing';
 export * from './utils/issued-id-token';
 export * from './utils/mtls';
@@ -722,7 +726,13 @@ export { VersionManager } from './durable-objects/VersionManager';
 export { SAMLRequestStore } from './durable-objects/SAMLRequestStore';
 export { SAMLAggregateMetadataStore } from './durable-objects/SAMLAggregateMetadataStore';
 export { SessionStore } from './durable-objects/SessionStore';
-export type { Session, SessionData, SessionResponse } from './durable-objects/SessionStore';
+export type {
+  Session,
+  SessionData,
+  SessionResponse,
+  SessionBoundInput,
+  CreatedSession,
+} from './durable-objects/SessionStore';
 export { SessionRevocationStore } from './durable-objects/SessionRevocationStore';
 export type {
   AccountAuthenticationLifecycle,
@@ -730,11 +740,20 @@ export type {
   SessionRegistrationResult,
 } from './durable-objects/SessionRevocationStore';
 export { AuthorizationCodeStore } from './durable-objects/AuthorizationCodeStore';
+export type {
+  AbandonIssuedTokensResponse,
+  RegisterIssuedTokensV2Request,
+  RegisterIssuedTokensV2Response,
+} from './durable-objects/AuthorizationCodeStore';
+export { parseStoredCodeBound } from './durable-objects/authorization-code-authority';
+export type { StoredCodeBound } from './durable-objects/authorization-code-authority';
 export { RefreshTokenRotator } from './durable-objects/RefreshTokenRotator';
 export type {
   RefreshTokenAuthContext,
   RefreshTokenLifetimePolicy,
+  CreateFamilyResult,
 } from './durable-objects/RefreshTokenRotator';
+export * from './durable-objects/refresh-family-bound';
 export { RateLimiterCounter } from './durable-objects/RateLimiterCounter';
 export { PARRequestStore } from './durable-objects/PARRequestStore';
 export type { PARRequestData } from './durable-objects/PARRequestStore';

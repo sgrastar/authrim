@@ -5,7 +5,7 @@ import { ADMIN_CREDENTIAL_CONFIGURATION_ID } from '../types/vc-service';
  * End-user HAIP issuance of the identity credential is built across phase 1A; it stays off
  * everywhere until the whole path (setting, claims, consent, revocation) is in place.
  */
-export const END_USER_HAIP_ISSUANCE_AVAILABLE = false;
+export const END_USER_HAIP_ISSUANCE_AVAILABLE = true;
 
 /**
  * Whether end-user HAIP issuance is available. A function so tests can switch it; wallet scopes and

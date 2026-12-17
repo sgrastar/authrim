@@ -134,7 +134,12 @@ paths:
       description: >-
         Returns active token metadata only for an Authrim access or refresh token when the
         authenticated client owns the token or is named by the token's signed audience or resource
-        claim. ID tokens and other signed protocol JWTs are reported as inactive.
+        claim. ID tokens and other signed protocol JWTs are reported as inactive. An access
+        token marked with the authrim_gb protected header parameter is also admitted against its
+        account's revocation epoch (A0 grant bounds): one issued before a later suspension, lock,
+        deletion or revoke-all, or with a malformed bound, is reported as inactive. An unmarked
+        token keeps the earlier checks only. An account or authentication state that cannot be
+        read answers 503 server_error.
       security:
         - clientAuth: []
       requestBody:
@@ -153,6 +158,8 @@ paths:
         '200':
           $ref: '#/components/responses/Json'
         '401':
+          $ref: '#/components/responses/OAuthError'
+        '503':
           $ref: '#/components/responses/OAuthError'
   /revoke:
     post:

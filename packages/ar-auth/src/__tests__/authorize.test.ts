@@ -78,6 +78,11 @@ const mockResolveAccountDataContextFromHono = vi.hoisted(() =>
 // The statements the client's sign-in Flow requires at single sign-on, and what the user has
 // answered. Unset, the Flow requires none. Which statements a Flow requires and how an answer
 // satisfies a requirement are tested in ar-lib-core.
+/** A0: the grant admission seen by /authorize (the real one unless a test sets `admit`). */
+const grantFixture = vi.hoisted(() => ({
+  admit: null as null | ((...args: unknown[]) => Promise<unknown>),
+  calls: [] as unknown[][],
+}));
 const ssoStatementFixture = vi.hoisted(() => ({
   useReal: false,
   required: [] as string[],
@@ -89,6 +94,13 @@ vi.mock('@authrim/ar-lib-core', async () => {
   const actual = await vi.importActual('@authrim/ar-lib-core');
   return {
     ...actual,
+    admitGrant: vi.fn(async (...args: unknown[]) => {
+      grantFixture.calls.push(args.slice(1));
+      if (grantFixture.admit) return grantFixture.admit(...args);
+      return (actual as typeof import('@authrim/ar-lib-core')).admitGrant(
+        ...(args as Parameters<typeof import('@authrim/ar-lib-core').admitGrant>)
+      );
+    }),
     ssoConsentStatementsForTarget: vi.fn(async (...args: unknown[]) => {
       ssoStatementFixture.asked.push(args.slice(1));
       if (ssoStatementFixture.useReal)
@@ -3362,6 +3374,8 @@ describe('Authorization Handler', () => {
            * carries is the approved names among today's candidates).
            */
           release?: { approved: string[]; declined: string[] };
+          /** A0: the grant bound of the session the request is answered from. */
+          sessionBound?: number;
         } = {}
       ) {
         mockGetClient.mockResolvedValue({
@@ -3379,6 +3393,10 @@ describe('Authorization Handler', () => {
           options.release ? { trusted: false, skipAuthorizationConsent: false } : {}
         );
         seedSession(env, 'mapped-user');
+        if (options.sessionBound !== undefined) {
+          (getSessionMap(env).get(TEST_SESSION_ID) as Record<string, unknown>).revocationBoundAtMs =
+            options.sessionBound;
+        }
         if (options.release) {
           const consent = {
             scope: options.scope ?? 'openid profile',
@@ -3570,6 +3588,66 @@ describe('Authorization Handler', () => {
           }
         }
       );
+
+      describe('A0: the grant bound of the session (Tier 1, §4.7)', () => {
+        const B = 1_800_000_000_003;
+        beforeEach(() => {
+          grantFixture.calls.length = 0;
+          grantFixture.admit = async () => ({ outcome: 'allow', revokedAfterMs: null });
+        });
+        afterEach(() => {
+          grantFixture.admit = null;
+        });
+
+        it('marks the implicit access token with the session bound, admitted before the mint and again before the response', async () => {
+          const fragment = await authorizeFor('id_token token', { sessionBound: B });
+          const accessToken = decodeJwt(fragment.get('access_token')!);
+          expect(accessToken.authrim_grant_bound_ms).toBe(B);
+          expect(decodeJwt(fragment.get('id_token')!)).not.toHaveProperty('authrim_grant_bound_ms');
+          expect(grantFixture.calls).toEqual([
+            [{ tenantId: 'default', userId: 'mapped-user', boundAtMs: B }],
+            [{ tenantId: 'default', userId: 'mapped-user', boundAtMs: B }],
+          ]);
+        });
+
+        it('stores the session bound on a hybrid code', async () => {
+          await authorizeFor('code id_token token', { sessionBound: B });
+          expect(getAuthCodeStore(env).storeCodeRpc).toHaveBeenCalledWith(
+            expect.objectContaining({ bound: { kind: 'bound', ms: B } })
+          );
+        });
+
+        it.each([
+          ['deny', { outcome: 'deny', reason: 'grant_revoked' }, 'login_required'],
+          ['unavailable', { outcome: 'unavailable' }, 'temporarily_unavailable'],
+        ])('issues no token when the admission answers %s', async (_label, outcome, error) => {
+          grantFixture.admit = async () => outcome;
+          const fragment = await authorizeFor('id_token token', { sessionBound: B });
+          expect(fragment.get('error')).toBe(error);
+          expect(fragment.has('access_token')).toBe(false);
+          expect(fragment.has('id_token')).toBe(false);
+        });
+
+        it('issues nothing when a transition lands between the mint and the response', async () => {
+          grantFixture.admit = async () =>
+            grantFixture.calls.length > 1
+              ? { outcome: 'deny', reason: 'grant_revoked' }
+              : { outcome: 'allow', revokedAfterMs: null };
+          const fragment = await authorizeFor('id_token token', { sessionBound: B });
+          expect(fragment.get('error')).toBe('login_required');
+          expect(fragment.has('access_token')).toBe(false);
+        });
+
+        it('supplies no bound without a session bound (the store assigns Tier 2), and admits nothing', async () => {
+          await authorizeFor('code id_token', {});
+          const stored = vi.mocked(getAuthCodeStore(env).storeCodeRpc).mock.calls[0]?.[0] as Record<
+            string,
+            unknown
+          >;
+          expect(stored).not.toHaveProperty('bound');
+          expect(grantFixture.calls).toEqual([]);
+        });
+      });
 
       it('issues the sub the mapping derives, and the sealed account reference, in an ID token', async () => {
         const fragment = await authorizeFor('id_token token', { mapping: pairwise });

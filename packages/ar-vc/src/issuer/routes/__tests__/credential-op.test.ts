@@ -38,6 +38,8 @@ const core = vi.hoisted(() => ({
   checkGrant: vi.fn(),
   activate: vi.fn(),
   loadSetting: vi.fn(),
+  // A0: the epoch admission of an end-user grant (the decision before it is the real one).
+  admitGrant: vi.fn(),
 }));
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@authrim/ar-lib-core')>();
@@ -46,6 +48,10 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
   return {
     ...actual,
     recordReplayJti: core.recordReplayJti,
+    admitPresentedAccessToken: (
+      env: Parameters<typeof actual.admitPresentedAccessToken>[0],
+      input: Parameters<typeof actual.admitPresentedAccessToken>[1]
+    ) => actual.admitPresentedAccessToken(env, input, { admit: core.admitGrant }),
     haipIssuanceAvailable: (id: string) =>
       id !== 'AuthrimIdentityCredential' || core.identityAvailable.value,
     checkEndUserCredentialGrant: core.checkGrant,
@@ -452,6 +458,7 @@ beforeEach(() => {
   core.checkGrant.mockRejectedValue(new Error('unexpected_grant_check'));
   core.activate.mockResolvedValue({ outcome: 'activated' });
   core.loadSetting.mockRejectedValue(new Error('unexpected_setting_read'));
+  core.admitGrant.mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
   core.findOAuthClientConsentRevocation.mockResolvedValue({ generation: 0, revokedAt: null });
   core.transitionCredentialStatus.mockResolvedValue({ outcome: 'changed', previous: 'pending' });
   revocation.revoked = false;
@@ -1180,6 +1187,9 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
     authrim_grant_purpose: 'end_user_identity_credential',
     authrim_grant_subject_type: 'end_user',
   };
+  // A0: an end-user grant carries its bound (admitted here), so the checks below are reached.
+  const BOUND = { authrim_grant_bound_ms: 1_700_000_000_500 };
+  const MARKED = { authrim_own: 'family-1', authrim_gb: 1 };
 
   it('issues the admin credential for a token of the older format (no grant claims) and of the new one', async () => {
     for (const claims of [{}, ADMIN_GRANT]) {
@@ -1192,8 +1202,8 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
   it('refuses a purpose and subject type that do not belong to the configuration', async () => {
     for (const claims of [
       // The identity grant is valid, but the administrator configuration is asked for.
-      { ...IDENTITY_GRANT, authrim_end_user_grant: END_USER_GRANT_CLAIM },
-      { ...ADMIN_GRANT, authrim_grant_subject_type: 'end_user' },
+      { ...IDENTITY_GRANT, authrim_end_user_grant: END_USER_GRANT_CLAIM, ...BOUND },
+      { ...ADMIN_GRANT, authrim_grant_subject_type: 'end_user', ...BOUND },
       {
         ...ADMIN_GRANT,
         authrim_grant_purpose: 'end_user_identity_credential',
@@ -1201,7 +1211,7 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
       },
     ]) {
       const { env, harness } = setup();
-      const response = await call(env, { token: await opToken(claims) });
+      const response = await call(env, { token: await opToken(claims, MARKED) });
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: 'invalid_credential_request' });
       expect(harness.offerCalls).toEqual([]);
@@ -1227,11 +1237,15 @@ describe('HAIP credential issuance: the grant claims of the token (phase 1B, B4)
   it('refuses an identity token with the right purpose before any nonce, slot or signature (switch off)', async () => {
     const { env, harness } = setup();
     const response = await call(env, {
-      token: await opToken({
-        scope: 'authrim_identity_credential',
-        ...IDENTITY_GRANT,
-        authrim_end_user_grant: END_USER_GRANT_CLAIM,
-      }),
+      token: await opToken(
+        {
+          scope: 'authrim_identity_credential',
+          ...IDENTITY_GRANT,
+          authrim_end_user_grant: END_USER_GRANT_CLAIM,
+          ...BOUND,
+        },
+        MARKED
+      ),
       configuration: 'AuthrimIdentityCredential',
     });
     expect(response.status).toBe(400);
@@ -1329,6 +1343,8 @@ describe('end-user identity credential issuance (1C C6)', () => {
     authrim_grant_purpose: 'end_user_identity_credential',
     authrim_grant_subject_type: 'end_user',
     authrim_end_user_grant: END_USER_GRANT_CLAIM,
+    // A0: an end-user grant carries its bound, marked in the protected header.
+    authrim_grant_bound_ms: 1_700_000_000_500,
   };
   const CLAIMS = { given_name: 'Taro', family_name: 'Yamada', email: 'taro@example.com' };
   const preparation = (overrides: Record<string, unknown> = {}) => ({
@@ -1349,8 +1365,10 @@ describe('end-user identity credential issuance (1C C6)', () => {
     outcome: 'match',
     preparation: preparation(overrides),
   });
-  const identityToken = (overrides: Record<string, unknown> = {}) =>
-    opToken({ ...IDENTITY_TOKEN_CLAIMS, ...overrides });
+  const identityToken = (
+    overrides: Record<string, unknown> = {},
+    header: Record<string, unknown> = { authrim_own: 'family-1', authrim_gb: 1 }
+  ) => opToken({ ...IDENTITY_TOKEN_CLAIMS, ...overrides }, header);
   const issue = async (
     env: Env,
     input: { token?: string; level?: string } = {}
@@ -1549,6 +1567,106 @@ describe('end-user identity credential issuance (1C C6)', () => {
       expect((await issue(env, { token: malformed })).status).toBe(401);
       expect(harness.offerCalls).toEqual([]);
       expect(core.checkGrant).not.toHaveBeenCalled();
+    });
+
+    describe('A0: the grant bound against the account revocation epoch', () => {
+      type ReplayPorts = {
+        AUTH_RUNTIME_PORTS: {
+          replayGuard: { record: ReturnType<typeof vi.fn>; isRecorded: ReturnType<typeof vi.fn> };
+        };
+      };
+      /** Decided right after the token validation: nothing else was read or written. */
+      const untouched = (env: Env, harness: Harness) => {
+        const ports = (env as unknown as ReplayPorts).AUTH_RUNTIME_PORTS;
+        // The DPoP proof's and the access token's replay records (one replay guard).
+        expect(ports.replayGuard.record).not.toHaveBeenCalled();
+        expect(ports.replayGuard.isRecorded).not.toHaveBeenCalled();
+        expect(core.recordReplayJti).not.toHaveBeenCalled();
+        // The token revocation store, the proof nonce store, the server DPoP nonce.
+        expect(core.getRevocationStoreByJti).not.toHaveBeenCalled();
+        expect(harness.offerCalls).toEqual([]);
+        expect(lastHeaders['DPoP-Nonce']).toBeUndefined();
+        expect(core.checkGrant).not.toHaveBeenCalled();
+        expect(core.reserveCredentialStatusSlot).not.toHaveBeenCalled();
+        expect(harness.signSDJWTIssuerRpc).not.toHaveBeenCalled();
+      };
+      const revoked = () =>
+        core.admitGrant.mockResolvedValue({ outcome: 'deny', reason: 'grant_revoked' });
+      const unreadable = () =>
+        core.admitGrant.mockResolvedValue({
+          outcome: 'unavailable',
+          source: 'authentication_state',
+        });
+
+      it('a grant revoked by the epoch is not a token (401): nothing checked or written', async () => {
+        const { env, harness } = setup();
+        revoked();
+        const refused = await issue(env);
+        expect(refused.status).toBe(401);
+        expect(await refused.json()).toEqual({ error: 'invalid_token' });
+        expect(core.admitGrant).toHaveBeenCalledWith(
+          expect.anything(),
+          { tenantId: 'default', userId: 'user-1', boundAtMs: 1_700_000_000_500 },
+          expect.anything()
+        );
+        untouched(env, harness);
+      });
+
+      it('a revoked grant with a stale DPoP nonce is invalid_token, not use_dpop_nonce', async () => {
+        const { env, harness } = setup();
+        revoked();
+        const token = await identityToken();
+        const refused = await call(env, {
+          token,
+          configuration: IDENTITY,
+          dpop: await dpopProof(token, { nonce: 'stale.nonce' }),
+        });
+        expect(refused.status).toBe(401);
+        expect(await refused.json()).toEqual({ error: 'invalid_token' });
+        untouched(env, harness);
+      });
+
+      it('a revoked grant is invalid_token even while the identity configuration is not available', async () => {
+        core.identityAvailable.value = false;
+        const { env, harness } = setup();
+        revoked();
+        const refused = await issue(env);
+        expect(refused.status).toBe(401);
+        expect(await refused.json()).toEqual({ error: 'invalid_token' });
+        untouched(env, harness);
+      });
+
+      it('an unmarked end-user grant is not a token (401), with no epoch read', async () => {
+        const { env, harness } = setup();
+        const unmarked = await identityToken({ authrim_grant_bound_ms: undefined }, {});
+        const refused = await issue(env, { token: unmarked });
+        expect(refused.status).toBe(401);
+        expect(await refused.json()).toEqual({ error: 'invalid_token' });
+        expect(core.admitGrant).not.toHaveBeenCalled();
+        untouched(env, harness);
+      });
+
+      it('an unreadable epoch is 424 temporarily_unavailable, and the same token works later', async () => {
+        const { env, harness } = setup();
+        const token = await identityToken();
+        unreadable();
+        const refused = await issue(env, { token });
+        expect(refused.status).toBe(424);
+        expect(await refused.json()).toEqual({ error: 'temporarily_unavailable' });
+        untouched(env, harness);
+        core.admitGrant.mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
+        expect((await issue(env, { token })).status).toBe(200);
+      });
+
+      it('an unreadable epoch without a DPoP proof is 424, not invalid_dpop_proof', async () => {
+        const { env, harness } = setup();
+        unreadable();
+        const token = await identityToken();
+        const refused = await call(env, { token, configuration: IDENTITY, dpop: null });
+        expect(refused.status).toBe(424);
+        expect(await refused.json()).toEqual({ error: 'temporarily_unavailable' });
+        untouched(env, harness);
+      });
     });
 
     it('is not reachable while end-user issuance is not available', async () => {

@@ -12,6 +12,8 @@
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
 import type { Env } from '../../types';
 import {
+  admitPresentedAccessToken,
+  presentedAccountFromUserId,
   buildDOInstanceName,
   createLogger,
   findOAuthClientConsentRevocation,
@@ -68,6 +70,12 @@ export type OpTokenResult =
        */
       purpose?: WalletGrantPurpose;
       subjectType?: WalletGrantSubjectType;
+      /**
+       * An end-user grant only: its admission against the account's revocation epoch (A0). The
+       * credential endpoint enforces it right after this validation, before any other read or
+       * write (revocation, DPoP, configuration).
+       */
+      grantAdmission?: 'admitted' | 'refused' | 'unavailable';
       /**
        * What the end user consented to (consent id, claims digest, key generation, policy
        * revision, wallet instance key). Present exactly when the purpose is the end-user identity
@@ -127,13 +135,17 @@ export async function validateOpAccessToken(
     );
     if (!jwk) return fail('Unknown signing key');
 
-    const { payload } = await jwtVerify(accessToken, await importJWK(jwk, header.alg), {
-      issuer: input.issuer,
-      audience: input.issuer,
-      algorithms: OP_ACCESS_TOKEN_ALGORITHMS,
-      clockTolerance: CLOCK_TOLERANCE_SECONDS,
-      currentDate: input.now === undefined ? undefined : new Date(input.now),
-    });
+    const { payload, protectedHeader } = await jwtVerify(
+      accessToken,
+      await importJWK(jwk, header.alg),
+      {
+        issuer: input.issuer,
+        audience: input.issuer,
+        algorithms: OP_ACCESS_TOKEN_ALGORITHMS,
+        clockTolerance: CLOCK_TOLERANCE_SECONDS,
+        currentDate: input.now === undefined ? undefined : new Date(input.now),
+      }
+    );
 
     // The audience is exactly the credential issuer (a token for several targets is not ours).
     if (Array.isArray(payload.aud) && payload.aud.length !== 1) return fail('Invalid audience');
@@ -183,13 +195,33 @@ export async function validateOpAccessToken(
       grant = { purpose: purposeClaim, subjectType: subjectTypeClaim };
     }
     // The consent details travel with the identity purpose and with nothing else: present and
-    // well formed exactly when the purpose is the identity credential's.
+    // well formed exactly when the purpose is the identity credential's. Checked before the grant
+    // admission below, so a malformed grant is refused without reading the account's epoch.
     const endUserGrantClaim = payload[WALLET_GRANT_END_USER_CLAIM];
     const identityPurpose = grant?.purpose === 'end_user_identity_credential';
     let endUserGrant: EndUserGrantClaim | undefined;
     if (identityPurpose || endUserGrantClaim !== undefined) {
       endUserGrant = parseEndUserGrantClaim(endUserGrantClaim);
       if (!identityPurpose || !endUserGrant) return fail('Invalid grant purpose');
+    }
+    // A0 (base-drift item 4): an end-user grant is admitted against the account's revocation
+    // epoch, on the header and payload this verification parsed. No end-user wallet token
+    // predates the bound, so an unmarked one (nothing compared) is refused. Administrator grants
+    // are not accounts and take no read.
+    let grantAdmission: 'admitted' | 'refused' | 'unavailable' | undefined;
+    if (grant?.subjectType === 'end_user') {
+      const admission = await admitPresentedAccessToken(env as unknown as CoreEnv, {
+        tenantId: input.tenantId,
+        header: protectedHeader,
+        payload: payload as Record<string, unknown>,
+        account: presentedAccountFromUserId(account.userId),
+      });
+      grantAdmission =
+        admission.outcome === 'unavailable'
+          ? 'unavailable'
+          : admission.outcome === 'allow' && admission.admitted
+            ? 'admitted'
+            : 'refused';
     }
     return {
       valid: true,
@@ -201,6 +233,7 @@ export async function validateOpAccessToken(
       jkt: cnf.jkt,
       expiresAt: payload.exp,
       ...(grant ?? {}),
+      ...(grantAdmission !== undefined && { grantAdmission }),
       ...(endUserGrant ? { endUserGrant } : {}),
     };
   } catch (error) {

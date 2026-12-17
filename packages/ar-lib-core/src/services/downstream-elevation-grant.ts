@@ -421,7 +421,16 @@ export async function createElevationGrantSubjectToken(input: {
   const { env, tenantId, issuer, clientId, request, grant, expiresInSeconds } = input;
   const { privateKey, kid } = await getTenantSigningKey(env, tenantId);
   const claims = buildElevationGrantSubjectClaims(issuer, clientId, request, grant);
-  const { token, jti } = await createAccessToken(claims, privateKey, kid, expiresInSeconds);
+  const { token, jti } = await createAccessToken(
+    claims,
+    privateKey,
+    kid,
+    expiresInSeconds,
+    undefined,
+    {
+      tokenFamily: env,
+    }
+  );
 
   return {
     subjectToken: token,

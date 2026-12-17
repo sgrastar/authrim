@@ -110,9 +110,19 @@ export class MemoryDurableObjectStorage {
       get<TVal = unknown>(key: string): Promise<TVal | undefined>;
       put<TVal>(key: string, value: TVal): Promise<void>;
       delete(key: string): Promise<boolean>;
+      list<TVal = unknown>(options?: { prefix?: string }): Promise<Map<string, TVal>>;
+      getAlarm(): Promise<number | null>;
+      setAlarm(scheduledTime: number): Promise<void>;
+      deleteAlarm(): Promise<void>;
     }) => Promise<T>
   ): Promise<T> {
+    // A Durable Object transaction also lists keys and reads and writes the object's alarm (the
+    // authorization code store arms its obligation alarm in the transaction that records them).
     return callback({
+      list: <TVal = unknown>(options?: { prefix?: string }) => this.list<TVal>(options),
+      getAlarm: () => this.getAlarm(),
+      setAlarm: (scheduledTime: number) => this.setAlarm(scheduledTime),
+      deleteAlarm: () => this.deleteAlarm(),
       get: async <TVal = unknown>(key: string) => this.store.get(key) as TVal | undefined,
       put: async <TVal>(key: string, value: TVal) => {
         this.store.set(key, value);

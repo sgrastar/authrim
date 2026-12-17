@@ -137,7 +137,7 @@ describe('account wallet credentials API', () => {
         enabled: boolean;
         credentials: Array<Record<string, unknown>>;
       }>();
-      expect(body.enabled).toBe(false); // the issuance constant is still false
+      expect(body.enabled).toBe(true);
       expect(body.credentials.map((credential) => credential.id).sort()).toEqual([
         'mine',
         'mine-old',

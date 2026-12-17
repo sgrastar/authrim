@@ -54,6 +54,8 @@ function createMocks() {
     findAccount: vi.fn(),
     resolveAccountDataContext: vi.fn(),
     ensureAccountAuthenticationState: vi.fn(),
+    admitGrant: vi.fn(),
+    tier2BoundMs: vi.fn(),
     assertGuestSessionAuthenticationAllowed: vi.fn(),
     findConsentRevocation: vi.fn(),
     guestContract: vi.fn<() => unknown>(),
@@ -98,6 +100,8 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     },
     authenticateWalletClient: (...args: unknown[]): unknown => walletAuth.authenticate(...args),
     ensureAccountAuthenticationState: mocks.ensureAccountAuthenticationState,
+    admitGrant: mocks.admitGrant,
+    tier2BoundMs: mocks.tier2BoundMs,
     findCanonicalAccountAuthenticationState: vi.fn(
       async (_a: unknown, _t: string, userId: string) => ({
         userId,
@@ -303,6 +307,9 @@ export function resetHarness(): MockEnv {
       }
     );
   mocks.ensureAccountAuthenticationState.mockReset().mockResolvedValue({ lifecycle: 'active' });
+  // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+  mocks.admitGrant.mockReset().mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
+  mocks.tier2BoundMs.mockReset().mockResolvedValue({ kind: 'bound', ms: 1 });
   mocks.assertGuestSessionAuthenticationAllowed.mockReset().mockResolvedValue(undefined);
   mocks.findConsentRevocation.mockReset().mockResolvedValue({ generation: 0, revokedAt: null });
   mocks.guestContract.mockReset();

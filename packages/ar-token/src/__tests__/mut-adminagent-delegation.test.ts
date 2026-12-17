@@ -191,7 +191,8 @@ describe('Mode B delegation endpoint', () => {
     });
     const calls = signJwtSettings();
     expect(calls).toEqual({
-      header: { alg: 'RS256', typ: 'JWT', kid: 'kid-1' },
+      // A0 class T: the own-token header (no deployment family configured here).
+      header: { alg: 'RS256', typ: 'JWT', kid: 'kid-1', authrim_own: 'unset' },
       iss: ISSUER,
       sub: 'admin_user:admin-1',
       aud: TOKEN_URL,

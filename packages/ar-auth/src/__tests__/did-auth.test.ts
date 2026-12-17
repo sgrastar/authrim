@@ -822,7 +822,8 @@ describe('DID Authentication', () => {
             did: 'did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH',
             verification_method: validKid,
           }),
-          'default'
+          'default',
+          { kind: 'unchanged', path: 'did-auth:login' }
         );
       });
     });

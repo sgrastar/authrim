@@ -3,12 +3,7 @@
   "packageName": "@authrim/ar-userinfo",
   "worker": "ar-userinfo",
   "lookupBlindIndex": true,
-  "requiredDataRoles": [
-    "tenant_core/default",
-    "tenant_core/users",
-    "tenant_pii",
-    "lookup"
-  ],
+  "requiredDataRoles": ["tenant_core/default", "tenant_core/users", "tenant_pii", "lookup"],
   "bindings": [
     {
       "name": "SETTINGS",
@@ -75,6 +70,11 @@
     },
     {
       "name": "TOKEN_REVOCATION_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
+      "name": "SESSION_REVOCATION_STORE",
       "kind": "durable_object_namespace",
       "required": true
     },
