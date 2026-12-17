@@ -1,5 +1,5 @@
 import type { AccountGovernanceMutationCapability } from '../../db/adapter';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CanonicalAccountRemovedError,
   CanonicalIdentityRepository,
@@ -193,6 +193,54 @@ describe('CanonicalRuntimeUserWriter', () => {
       .join('\n');
     expect(queriedSql).not.toContain('users_core');
     expect(queriedSql).not.toContain('users_pii');
+  });
+
+  describe('claim-source hook (end-user credential re-evaluation)', () => {
+    const base = {
+      userId: 'user-1',
+      tenantId: 'tenant-a',
+      active: true,
+      displayName: 'Example Person',
+    } as const;
+    async function withHook() {
+      const hook = vi.fn().mockResolvedValue(undefined);
+      const hooked = new CanonicalRuntimeUserWriter(identityRepository, piiAdapter, hook);
+      await hooked.createFromRuntimeUser({ ...base, emailVerified: true });
+      hook.mockClear();
+      return { hook, hooked };
+    }
+
+    it('does not fire for an unchanged verification flag, and not for a write that names no claim source', async () => {
+      const { hook, hooked } = await withHook();
+      await hooked.syncFromRuntimeUser({ ...base, emailVerified: true, displayName: 'Other' });
+      await hooked.syncFromRuntimeUser({ ...base, phoneNumberVerified: true });
+      expect(hook).not.toHaveBeenCalled();
+    });
+
+    it('fires for a changed verification flag, or an input that names a claim source', async () => {
+      const { hook, hooked } = await withHook();
+      await hooked.syncFromRuntimeUser({ ...base, emailVerified: false });
+      expect(hook).toHaveBeenCalledTimes(1);
+      expect(hook).toHaveBeenCalledWith({ tenantId: 'tenant-a', userId: 'user-1' });
+      await hooked.syncFromRuntimeUser({
+        ...base,
+        piiFields: { email: true },
+        sensitiveValues: { email: 'a@example.test' },
+      });
+      expect(hook).toHaveBeenCalledTimes(2);
+    });
+
+    it('never fails the write when the hook fails', async () => {
+      const failing = new CanonicalRuntimeUserWriter(
+        identityRepository,
+        piiAdapter,
+        vi.fn().mockRejectedValue(new Error('queue down'))
+      );
+      await failing.createFromRuntimeUser({ ...base, emailVerified: true });
+      await expect(
+        failing.syncFromRuntimeUser({ ...base, emailVerified: false })
+      ).resolves.toMatchObject({ created: false });
+    });
   });
 
   it('syncs lifecycle for an existing canonical runtime user without recreating the graph', async () => {

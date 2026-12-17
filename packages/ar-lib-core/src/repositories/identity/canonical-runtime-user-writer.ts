@@ -112,11 +112,44 @@ function buildAccountMetadata(input: CanonicalRuntimeUserWriteInput): Record<str
  * the core database and canonical sensitive values to the PII database, preserving the existing
  * PII/non-PII storage boundary.
  */
+/**
+ * Told after a write to an existing account that may have changed a source of an end-user
+ * identity credential claim (given name, family name, email, its verification, birthdate). It
+ * must not throw into the write (the writer also guards it); it queues an optional re-evaluation
+ * that the daily re-check backs up.
+ */
+export type CanonicalUserClaimSourceHook = (input: {
+  tenantId: string;
+  userId: string;
+}) => Promise<void>;
+
+const CLAIM_SOURCE_FIELDS: ReadonlySet<string> = new Set([
+  'email',
+  'given_name',
+  'family_name',
+  'birthdate',
+]);
+
+function namesClaimSource(names: Iterable<string>): boolean {
+  for (const name of names) if (CLAIM_SOURCE_FIELDS.has(name)) return true;
+  return false;
+}
+
 export class CanonicalRuntimeUserWriter {
   constructor(
     private readonly repository: CanonicalIdentityRepository,
-    private readonly sensitiveValueAdapter: DatabaseAdapter
+    private readonly sensitiveValueAdapter: DatabaseAdapter,
+    private readonly onClaimSourceWritten?: CanonicalUserClaimSourceHook
   ) {}
+
+  private async claimSourceWritten(userId: string, tenantId: string): Promise<void> {
+    if (!this.onClaimSourceWritten) return;
+    try {
+      await this.onClaimSourceWritten({ tenantId, userId });
+    } catch {
+      // Optional latency event: the write stands and the daily re-check covers it.
+    }
+  }
 
   async createFromRuntimeUser(
     input: CanonicalRuntimeUserWriteInput,
@@ -208,6 +241,8 @@ export class CanonicalRuntimeUserWriter {
     if (!account) {
       return this.createFromRuntimeUserInternal(input);
     }
+    // The prior verification flag, before this write changes it.
+    const priorEmailVerified = Boolean(account.email_verified);
     // An account being deleted (or deleted) is not written back to life, nor given PII again.
     if (isRemovedLifecycleState(account.lifecycle_state)) {
       throw new CanonicalAccountRemovedError();
@@ -274,6 +309,23 @@ export class CanonicalRuntimeUserWriter {
       );
     }
 
+    // The writer does not compare the stored PII values here, so a named claim source may or may
+    // not have changed: it queues a re-evaluation (never a revoke) and the worker's review decides
+    // from the stored state. The verification flag is the one prior value at hand (the account
+    // row read above): a flag submitted unchanged (SCIM and CSV import send it every time) queues
+    // nothing by itself.
+    if (
+      (input.emailVerified !== undefined && priorEmailVerified !== input.emailVerified) ||
+      namesClaimSource([
+        ...Object.keys(input.sensitiveValues ?? {}),
+        ...Object.entries(input.piiFields ?? {})
+          .filter(([, present]) => present)
+          .map(([name]) => name),
+        ...Object.keys(input.inlineProfileFields ?? {}),
+      ])
+    ) {
+      await this.claimSourceWritten(input.userId, input.tenantId);
+    }
     return {
       graph: null,
       profileAttributeCount,
@@ -297,10 +349,19 @@ export class CanonicalRuntimeUserWriter {
   }): Promise<ExistingUserUpdateResult> {
     if (input.tenantId !== this.repository.boundTenantId)
       throw new Error('existing_user_update_tenant_mismatch');
-    return updateExistingUserProfile(
+    const result = await updateExistingUserProfile(
       { core: this.repository.coreAdapter, pii: this.sensitiveValueAdapter },
       input
     );
+    // Only what the update itself says changed (the stored values that differed, or a verification
+    // flag it submitted) queues a re-evaluation.
+    if (
+      result.status === 'ran' &&
+      (input.changes.emailVerified !== undefined || namesClaimSource(result.piiFieldsChanged))
+    ) {
+      await this.claimSourceWritten(input.userId, input.tenantId);
+    }
+    return result;
   }
 
   /** Whether an existing runtime user has a profile that `updateProfileFields` can write. */
@@ -379,6 +440,7 @@ export class CanonicalRuntimeUserWriter {
         account.id
       );
     }
+    if (namesClaimSource(fields)) await this.claimSourceWritten(input.userId, input.tenantId);
     return true;
   }
 

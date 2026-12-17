@@ -20,6 +20,7 @@ import {
 } from './canonical-runtime-user-projection';
 import {
   CanonicalRuntimeUserWriter,
+  type CanonicalUserClaimSourceHook,
   type CanonicalRuntimeUserWriteInput,
   type CanonicalRuntimeUserWriteResult,
 } from './canonical-runtime-user-writer';
@@ -28,6 +29,8 @@ export interface CanonicalRuntimeUserStoreOptions {
   coreAdapter: DatabaseAdapter;
   piiAdapter: DatabaseAdapter;
   tenantId: string;
+  /** See `CanonicalUserClaimSourceHook`; only the writers that have the runtime `env` pass it. */
+  onClaimSourceWritten?: CanonicalUserClaimSourceHook;
 }
 
 export interface CanonicalRuntimeUserCreateInput {
@@ -303,7 +306,11 @@ export class CanonicalRuntimeUserStore {
       options.tenantId,
       new CanonicalSensitiveValueResolver(options.piiAdapter)
     );
-    this.writer = new CanonicalRuntimeUserWriter(this.repository, options.piiAdapter);
+    this.writer = new CanonicalRuntimeUserWriter(
+      this.repository,
+      options.piiAdapter,
+      options.onClaimSourceWritten
+    );
   }
 
   async findById(

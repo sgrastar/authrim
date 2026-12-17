@@ -1,3 +1,6 @@
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { readCurrentStreamSql } from '../../../../../test/helpers/migration-source.mjs';
 import type { DatabaseAdapter, PreparedStatement } from '@authrim/ar-lib-core';
 import { renderPortableMigrationSql } from '../../../../ar-lib-core/dist/migrations/sql-portability';
@@ -73,4 +76,42 @@ export function seedSubjectAccount(
        registration_state, directory_publication_state, created_at, updated_at)
      VALUES (?, ?, ?, 'user', ?, 'registered', 'active', 1, 1)`
   ).run(`account:${tenantId}:${userId}`, tenantId, userId, lifecycleState);
+}
+
+/**
+ * Like `openCoreStore`, but the migrated database is built once per process (per test file under
+ * vitest's isolation) into a file, and every call opens its own copy of that file: the migrations
+ * are the slow part, a file copy is not. `db.close()` is wrapped to delete the copy.
+ */
+let templateDirectory: string | null = null;
+let templatePath: string | null = null;
+let templateCopies = 0;
+
+export function openTemplatedCoreStore(tenantId = 'tenant-a'): {
+  db: SQLiteDatabase;
+  adapter: DatabaseAdapter;
+} {
+  if (templatePath === null) {
+    templateDirectory = mkdtempSync(join(tmpdir(), 'authrim-core-template-'));
+    templatePath = join(templateDirectory, 'template.sqlite');
+    const template = new DatabaseSync(templatePath);
+    for (const sql of readCurrentStreamSql(CORE_MIGRATIONS)) {
+      template.exec(renderPortableMigrationSql(sql, 'sqlite'));
+    }
+    template.close();
+  }
+  templateCopies += 1;
+  const copyPath = join(templateDirectory as string, `copy-${templateCopies}.sqlite`);
+  copyFileSync(templatePath, copyPath);
+  const db = new DatabaseSync(copyPath);
+  const close = db.close.bind(db);
+  db.close = () => {
+    close();
+    rmSync(copyPath, { force: true });
+  };
+  db.prepare(
+    `INSERT INTO tenants (id, tenant_code, tenant_key, name, created_at, updated_at)
+     VALUES (?, ?, ?, ?, 1, 1)`
+  ).run(tenantId, `code-${tenantId}`, `key-${tenantId}`, `Tenant ${tenantId}`);
+  return { db, adapter: sqliteAdapterFor(db) };
 }

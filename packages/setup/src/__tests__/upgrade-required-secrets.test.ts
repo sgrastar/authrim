@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   assertDistributedSecretValues,
   assertRequiredWorkerSecrets,
@@ -315,5 +315,170 @@ describe('secrets a Worker cannot serve without', () => {
     );
     const web = await readFile(new URL('../web/api.ts', import.meta.url), 'utf-8');
     expect(web.split('await resolveDeployLookupHmacState(').length - 1).toBe(2);
+  });
+});
+
+describe('a regenerated claims-digest keyring', () => {
+  const NAME = 'VC_CLAIMS_DIGEST_HMAC_KEYRING';
+  const FILE = 'vc_claims_digest_hmac_keyring.json';
+  const made: string[] = [];
+  afterEach(async () => {
+    for (const dir of made.splice(0)) await rm(dir, { recursive: true, force: true });
+  });
+
+  async function keysDirectory(): Promise<string> {
+    const dir = await mkdtemp(join(process.cwd(), '.test-keys-keyring-guard-'));
+    made.push(dir);
+    return dir;
+  }
+  /** One setup run: ensure the supplemental files, then load the secrets a deploy distributes. */
+  async function run(keysDir: string) {
+    const { ensureSupplementalKeyFiles } = await import('../core/keys.js');
+    const result = await ensureSupplementalKeyFiles(keysDir);
+    const secrets = await loadDeploySecretsFromKeys(keysDir, ['ar-vc']);
+    return { created: result.createdFiles, secrets };
+  }
+  const deploy = (
+    secrets: Record<string, string>,
+    held: string[] | null,
+    extra: Partial<DeployOptions> = {}
+  ) =>
+    assertRequiredWorkerSecrets(
+      {
+        env: 'prod',
+        rootDir: '/tmp/none',
+        secrets,
+        existingComponents: held === null ? [] : ['ar-vc'],
+        lookupHmacSlots: ['A'],
+        onProgress: vi.fn(),
+        listWorkerSecretNames: async () => new Set(held ?? []),
+        ...extra,
+      } as unknown as DeployOptions,
+      ['ar-vc']
+    ).catch((error: Error) => {
+      // Other required secrets may be missing in this fixture; only the keyring guard matters.
+      if (error.message.startsWith('vc_claims_digest_keyring')) throw error;
+    });
+  const marker = (dir: string) => join(dir, `${FILE}.unconfirmed`);
+  const exists = (path: string) =>
+    readFile(path, 'utf8').then(
+      () => true,
+      () => false
+    );
+
+  it('generated in run A, deployed in run B: stops although run B did not generate it', async () => {
+    const dir = await keysDirectory();
+    const a = await run(dir); // run A: e.g. --skip-secrets, nothing deployed
+    expect(a.created).toContain(join(dir, FILE));
+    expect(await exists(marker(dir))).toBe(true);
+    const b = await run(dir); // run B: a fresh process finds the file, creates nothing
+    expect(b.created).toEqual([]);
+    await expect(deploy(b.secrets, [NAME])).rejects.toThrow(
+      'vc_claims_digest_keyring_regenerated:ar-vc'
+    );
+    // Never deleted: the file and the marker are both still there.
+    expect(await exists(join(dir, FILE))).toBe(true);
+    expect(await exists(marker(dir))).toBe(true);
+  });
+
+  it('the first deploy (no Worker holds the secret) goes through and confirms the keyring', async () => {
+    const dir = await keysDirectory();
+    const { secrets } = await run(dir);
+    await deploy(secrets, []);
+    expect(await exists(marker(dir))).toBe(false);
+    // The next deploy, with a Worker now holding it, is a normal update.
+    const next = await run(dir);
+    await deploy(next.secrets, [NAME]);
+    expect(await exists(join(dir, FILE))).toBe(true);
+  });
+
+  it('a Worker that does not exist yet does not hold anything: first distribution', async () => {
+    const dir = await keysDirectory();
+    const { secrets } = await run(dir);
+    await deploy(secrets, null);
+    expect(await exists(marker(dir))).toBe(false);
+  });
+
+  it('a normal update with an existing confirmed file is not stopped', async () => {
+    const dir = await keysDirectory();
+    await run(dir);
+    await rm(marker(dir)); // confirmed earlier
+    const { secrets } = await run(dir);
+    await deploy(secrets, [NAME]);
+  });
+
+  it('an operator who restored the original file: the stale marker is removed, deploy proceeds', async () => {
+    const dir = await keysDirectory();
+    await run(dir);
+    const original = JSON.stringify({ current: 1, keys: { '1': 'o'.repeat(43) } });
+    await writeFile(join(dir, FILE), original);
+    const { secrets } = await run(dir);
+    expect(secrets[NAME]).toBe(original);
+    expect(await exists(marker(dir))).toBe(false);
+    await deploy(secrets, [NAME]);
+    expect(await readFile(join(dir, FILE), 'utf8')).toBe(original);
+  });
+
+  it('rotation as setup does it today (keys added to the file by hand) is not stopped', async () => {
+    const dir = await keysDirectory();
+    await run(dir);
+    await rm(marker(dir)); // confirmed
+    const current = JSON.parse(await readFile(join(dir, FILE), 'utf8')) as {
+      current: number;
+      keys: Record<string, string>;
+    };
+    current.keys['2'] = 'r'.repeat(43);
+    current.current = 2;
+    await writeFile(join(dir, FILE), JSON.stringify(current));
+    const { secrets } = await run(dir);
+    await deploy(secrets, [NAME]);
+    expect(JSON.parse(await readFile(join(dir, FILE), 'utf8')).current).toBe(2);
+  });
+
+  it('two environments: one environment guard hit never touches the other', async () => {
+    const a = await keysDirectory();
+    const b = await keysDirectory();
+    const runA = await run(a); // generated, not yet deployed
+    const runB = await run(b);
+    // B's deploy is a first distribution; A's marker and file are untouched.
+    await deploy(runB.secrets, []);
+    expect(await exists(marker(b))).toBe(false);
+    expect(await exists(marker(a))).toBe(true);
+    // A's deploy meets a Worker that holds the secret: refused, A's file stays, B's is untouched.
+    await expect(deploy(runA.secrets, [NAME])).rejects.toThrow(
+      'vc_claims_digest_keyring_regenerated'
+    );
+    expect(await exists(join(a, FILE))).toBe(true);
+    expect(await exists(join(b, FILE))).toBe(true);
+  });
+
+  it('does not stop a deploy that does not distribute the keyring', async () => {
+    const dir = await keysDirectory();
+    await run(dir);
+    await deploy({}, [NAME]);
+    expect(await exists(marker(dir))).toBe(true);
+  });
+
+  it('needs to know which Workers exist before it clears the marker', async () => {
+    const dir = await keysDirectory();
+    const { secrets } = await run(dir);
+    await expect(
+      deploy(secrets, [], { existingComponents: undefined } as Partial<DeployOptions>)
+    ).rejects.toThrow('vc_claims_digest_keyring_worker_inventory_required');
+    expect(await exists(marker(dir))).toBe(true);
+  });
+
+  it('names the Workers that hold it, among existing Workers that take the secret', async () => {
+    const { findClaimsDigestKeyringHolders } = await import('../core/deploy.js');
+    const list = async (component: string) => new Set(component === 'ar-vc' ? [NAME] : ['OTHER']);
+    expect(
+      await findClaimsDigestKeyringHolders(
+        { existingComponents: ['ar-vc', 'ar-management', 'ar-router'] },
+        list as never
+      )
+    ).toEqual(['ar-vc']);
+    expect(await findClaimsDigestKeyringHolders({ existingComponents: [] }, list as never)).toEqual(
+      []
+    );
   });
 });
