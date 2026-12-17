@@ -26,6 +26,7 @@
 		canPreviewMetadata = false,
 		canImportMetadata = false,
 		mappingMissing = false,
+		issuer,
 		onbind,
 		onback
 	}: {
@@ -37,6 +38,8 @@
 		canPreviewMetadata?: boolean;
 		canImportMetadata?: boolean;
 		mappingMissing?: boolean;
+		/** The tenant's issuer, as the route reads it. */
+		issuer?: string;
 		onbind?: () => void;
 		onback?: () => void;
 	} = $props();
@@ -66,7 +69,7 @@
 		void (async () => {
 			const loaded: ConnectionSettingsResources =
 				kind === 'rp'
-					? { kind, detail: await clients.get('portal'), client: clients }
+					? { kind, detail: await clients.get('portal'), client: clients, issuer }
 					: {
 							kind,
 							detail: await saml.getServiceProvider('portal'),

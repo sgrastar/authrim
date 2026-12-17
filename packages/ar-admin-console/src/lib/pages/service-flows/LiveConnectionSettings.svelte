@@ -28,6 +28,7 @@
 	import DetailItem from '#lib/ui/patterns/DetailItem.svelte';
 	import ConfirmDialog from '#lib/ui/patterns/ConfirmDialog.svelte';
 	import Button from '#lib/ui/primitives/Button.svelte';
+	import TextRow from '#lib/ui/patterns/TextRow.svelte';
 	import RpSteps from './RpSteps.svelte';
 	import SpSteps from './SpSteps.svelte';
 	import SamlActivation from './SamlActivation.svelte';
@@ -36,11 +37,16 @@
 		entityIdProblem,
 		httpsUrlProblem,
 		redirectUriProblem,
-		rpRelatedOriginsReady
+		rpRelatedOriginsReady,
+		scopesProblem,
+		storedScopeList,
+		tokenTargetProblem
 	} from './connection-model';
 	import {
 		basicSettingsAnswers,
 		clientBasicUpdate,
+		clientUpdateChanges,
+		signsPeopleIn,
 		type ConnectionSettingsResources
 	} from './connection-basic-settings';
 
@@ -108,11 +114,56 @@
 	const versionAvailable = $derived(
 		resources.kind !== 'rp' || typeof client?.updatedAt === 'number'
 	);
+	const scopeProblem = $derived(
+		client && draft.value.rp.scopeText !== undefined
+			? scopesProblem(
+					draft.value.rp.scopeText,
+					client.scope,
+					signsPeopleIn(draft.value.advanced.grant_types)
+				)
+			: undefined
+	);
+	const targetProblem = $derived(
+		client
+			? tokenTargetProblem(
+					draft.value.rp.tokenTarget,
+					client.defaultResource,
+					client.allowedTokenTargets,
+					draft.value.advanced.default_audience
+				)
+			: undefined
+	);
+	/**
+	 * No target is set anywhere on the client (neither this field nor the default audience under
+	 * "Token exchange and service-to-service"): the token endpoint then refuses a request that
+	 * names no `resource` or `audience`.
+	 */
+	const targetMissing = $derived.by(() => {
+		const audience = draft.value.advanced.default_audience;
+		return (
+			draft.value.rp.tokenTarget !== undefined &&
+			draft.value.rp.tokenTarget.trim() === '' &&
+			!(typeof audience === 'string' && audience.trim())
+		);
+	});
+	/**
+	 * Sign-in checks a requested scope against the first of these that is set: the separate
+	 * requestable list (dynamic registration), the list under "Token exchange and
+	 * service-to-service", then the scopes typed here. While one of the first two is set, this
+	 * field does not decide what the app may request.
+	 */
+	const scopesOverride = $derived.by(() => {
+		if (client?.requestableScopes?.length) return 'requestable';
+		const allowed = draft.value.advanced.allowed_scopes;
+		return Array.isArray(allowed) && allowed.length > 0 ? 'allowed' : null;
+	});
 	const valid = $derived(
 		draft.value.rp.name.trim() !== '' &&
 			(resources.kind === 'rp'
 				? rpRelatedOriginsReady(draft.value.rp) &&
 					draft.value.rp.redirectUris.every((uri) => !redirectUriProblem(uri)) &&
+					!scopeProblem &&
+					!targetProblem &&
 					(draft.value.rp.authMethod !== 'private_key_jwt' ||
 						!publicKeyProblem(draft.value.rp, true))
 				: (!draft.value.sp.entityId && !draft.value.sp.acsUrl && !sp?.enabled) ||
@@ -136,12 +187,23 @@
 		saved = false;
 		try {
 			if (resources.kind === 'rp' && client) {
-				const detail = await resources.client.updateBasics(client.id, {
-					...clientBasicUpdate(client, value),
+				const update = {
+					...clientBasicUpdate(
+						client,
+						value,
+						value.advanced.grant_types,
+						value.advanced.default_audience
+					),
 					...(Object.keys(advancedPatch(client.advanced, value.advanced, RP_FIELDS)).length
 						? { advanced: advancedPatch(client.advanced, value.advanced, RP_FIELDS) }
 						: {})
-				});
+				};
+				// An edit that leaves every stored value as it is (scopes retyped with other
+				// separators, a trailing space in the name) has nothing to send: the API answers
+				// such a request without the client. The draft is put back on the stored values.
+				const detail = clientUpdateChanges(update)
+					? await resources.client.updateBasics(client.id, update)
+					: client;
 				accept({ ...resources, detail });
 			} else if (resources.kind === 'sp' && sp) {
 				const config: NonNullable<ServiceProviderBasicUpdate['config']> = advancedPatch(
@@ -251,6 +313,12 @@
 							<DetailItem label={t('sf.part.rp-redirect')}
 								>{client?.redirectUris.join(', ')}</DetailItem
 							>
+							<DetailItem label={t('sf.row.scopes')}
+								>{storedScopeList(client?.scope).join(', ') || t('sf.live.unset')}</DetailItem
+							>
+							<DetailItem label={t('sf.row.tokenTarget')}
+								>{client?.defaultResource ?? t('sf.live.unset')}</DetailItem
+							>
 							<DetailItem label={t('sf.rp.authLabel')}
 								>{client?.authMethod ?? t('sf.live.unset')}</DetailItem
 							>
@@ -272,6 +340,47 @@
 						></DetailList
 					>
 					<RpSteps step="rp-redirect" live editing allowIncomplete bind:form={draft.value.rp} />
+					{#if draft.value.rp.scopeText !== undefined}
+						<TextRow
+							label={t('sf.row.scopes')}
+							hint={t('sf.rp.scopesHint')}
+							placeholder="openid, profile, email"
+							error={scopeProblem}
+							bind:value={
+								() => draft.value.rp.scopeText ?? '', (value) => (draft.value.rp.scopeText = value)
+							}
+						/>
+					{:else}
+						<DetailList
+							><DetailItem label={t('sf.row.scopes')}><code>{client?.scope}</code></DetailItem
+							></DetailList
+						>
+						<Callout tone="info">{t('sf.rp.scopesComma')}</Callout>
+					{/if}
+					{#if scopesOverride}<Callout tone="info"
+							>{t(
+								scopesOverride === 'requestable'
+									? 'sf.rp.scopesRequestable'
+									: 'sf.rp.scopesOverridden'
+							)}{#if scopesOverride === 'requestable'}
+								<code>{client?.requestableScopes?.join(', ')}</code>{/if}</Callout
+						>{/if}
+					<TextRow
+						label={t('sf.row.tokenTarget')}
+						hint={t('sf.rp.tokenTargetHint')}
+						placeholder={resources.kind === 'rp' && resources.issuer
+							? resources.issuer
+							: 'https://id.example.com'}
+						error={targetProblem}
+						bind:value={
+							() => draft.value.rp.tokenTarget ?? '',
+							(value) => (draft.value.rp.tokenTarget = value)
+						}
+					/>
+					{#if targetMissing}<Callout tone="warning"
+							>{t('sf.rp.tokenTargetMissing')}{#if resources.kind === 'rp' && resources.issuer}
+								<code>{resources.issuer}</code>{/if}</Callout
+						>{/if}
 					<Disclosure title={t('sf.part.rp-signin')}>
 						<div class="settings-fields">
 							<RpSteps
