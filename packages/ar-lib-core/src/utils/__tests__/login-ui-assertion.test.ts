@@ -183,7 +183,13 @@ describe('login UI assertion', () => {
 
     it('drops a signed payload with an extra key or whitespace', async () => {
       const canonical = canonicalLoginUiAssertion(assertion());
-      for (const text of [canonical.replace('}', ',"extra":1}'), canonical.replace(',', ', ')]) {
+      const firstComma = canonical.indexOf(',');
+      expect(canonical.endsWith('}')).toBe(true);
+      expect(firstComma).toBeGreaterThan(0);
+      for (const text of [
+        `${canonical.slice(0, -1)},"extra":1}`,
+        `${canonical.slice(0, firstComma)}, ${canonical.slice(firstComma + 1)}`,
+      ]) {
         const [payload, mac] = await signedText(text);
         await expect(
           verifyLoginUiAssertion(SECRET, `${payload}.${mac}`, expectation)
