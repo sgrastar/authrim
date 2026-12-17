@@ -4,6 +4,7 @@ import { PLATFORM_MAPPING_TENANT_ID } from '../identity-mapping-owner';
 import {
   findMappingSetReferences,
   mappingSetReferenceBlock,
+  mappingSetReferencePattern,
   summarizeMappingSetReferences,
   MAPPING_SET_REFERENCE_ROW_LIMIT,
   type FindMappingSetReferencesInput,
@@ -421,6 +422,47 @@ describe('findMappingSetReferences', () => {
         expect.objectContaining({ area: 'scim_settings', tenantId: 'tenant-a' }),
       ]);
     });
+  });
+
+  it('finds an app by a set ID of the real length on a database that limits LIKE patterns to 50 bytes', async () => {
+    // D1 answers "LIKE or GLOB pattern too complex" to a longer pattern; the whole ID between two
+    // wildcards is 52 bytes. The search then found nothing and reported the place as not read.
+    const setId = 'field_mapping_8198ae8b-f9cd-442a-898e-0214d72402cd';
+    const other = 'field_mapping_00000000-f9cd-442a-898e-0214d72402cd';
+    const w = world();
+    const coreA = w.cores.get('tenant-a') as DatabaseSync;
+    addClient(coreA, 'tenant-a', 'app-1', { fieldMappingSetId: setId });
+    addClient(coreA, 'tenant-a', 'app-other', { fieldMappingSetId: other });
+    const likeD1 = <T extends object>(adapter: T): T =>
+      new Proxy(adapter, {
+        get(target, property, receiver) {
+          const value: unknown = Reflect.get(target, property, receiver);
+          if (typeof value !== 'function') return value;
+          return (...args: unknown[]) => {
+            const params = Array.isArray(args[1]) ? args[1] : [];
+            for (const param of params) {
+              if (
+                typeof param === 'string' &&
+                param.includes('%') &&
+                new TextEncoder().encode(param).length > 50
+              )
+                throw new Error('LIKE or GLOB pattern too complex');
+            }
+            return (value as (...a: unknown[]) => unknown).apply(target, args);
+          };
+        },
+      });
+    const base = w.input();
+    const scan = await findMappingSetReferences(
+      w.input({
+        setId,
+        adminAdapter: likeD1(base.adminAdapter),
+        contextCoreAdapter: likeD1(sqliteAdapter(coreA)),
+      })
+    );
+    expect(scan.unscanned).toEqual([]);
+    expect(scan.references).toEqual([{ kind: 'client', tenantId: 'tenant-a', clientId: 'app-1' }]);
+    expect(mappingSetReferencePattern(setId).length).toBeLessThanOrEqual(50);
   });
 
   it('stops reading at the row limit and says the count is a lower bound', async () => {

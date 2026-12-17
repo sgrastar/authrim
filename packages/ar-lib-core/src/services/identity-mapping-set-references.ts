@@ -192,6 +192,17 @@ function limitsOf(input: FindMappingSetReferencesInput): MappingSetReferenceLimi
   };
 }
 
+/**
+ * The LIKE pattern that narrows a search to the rows that may name the set. D1 refuses a LIKE
+ * pattern longer than 50 bytes ("LIKE or GLOB pattern too complex"), and a set ID alone is that
+ * long (`field_mapping_` and a UUID), so the pattern holds the end of the ID only. It is a
+ * pre-filter: every row it lets through is parsed and compared with the whole ID.
+ */
+const MAPPING_SET_REFERENCE_PATTERN_ID_CHARS = 40;
+export function mappingSetReferencePattern(setId: string): string {
+  return `%${setId.slice(-MAPPING_SET_REFERENCE_PATTERN_ID_CHARS)}%`;
+}
+
 function parseJsonObject(json: string | null): Record<string, unknown> {
   if (!json) return {};
   try {
@@ -270,8 +281,8 @@ export async function findMappingSetReferences(
           ${platformOwned ? '' : 'AND tenant_id = ?'}
         ORDER BY tenant_id`,
       platformOwned
-        ? [IDENTITY_MAPPING_SETTINGS_CATEGORY, `%${setId}%`]
-        : [IDENTITY_MAPPING_SETTINGS_CATEGORY, `%${setId}%`, ownerTenantId]
+        ? [IDENTITY_MAPPING_SETTINGS_CATEGORY, mappingSetReferencePattern(setId)]
+        : [IDENTITY_MAPPING_SETTINGS_CATEGORY, mappingSetReferencePattern(setId), ownerTenantId]
     );
     const found: MappingSetReference[] = [];
     for (const row of rows) {
@@ -370,7 +381,9 @@ export async function findMappingSetReferences(
           AND protocol_payload_json LIKE ?
           ${platformOwned ? '' : 'AND tenant_id = ?'}
         ORDER BY tenant_id, id`,
-      platformOwned ? [`%${setId}%`] : [`%${setId}%`, ownerTenantId]
+      platformOwned
+        ? [mappingSetReferencePattern(setId)]
+        : [mappingSetReferencePattern(setId), ownerTenantId]
     );
     const found: MappingSetReference[] = [];
     for (const row of rows) {
@@ -492,7 +505,7 @@ async function scanTenant(
             AND identity_mapping IS NOT NULL
             AND identity_mapping LIKE ?
           ORDER BY client_id`,
-        [tenantId, `%${input.setId}%`]
+        [tenantId, mappingSetReferencePattern(input.setId)]
       );
       const found: MappingSetReference[] = [];
       for (const row of rows) {
@@ -522,7 +535,7 @@ async function scanTenant(
             AND provider_quirks IS NOT NULL
             AND provider_quirks LIKE ?
           ORDER BY id`,
-        [tenantId, `%${input.setId}%`]
+        [tenantId, mappingSetReferencePattern(input.setId)]
       );
       const found: MappingSetReference[] = [];
       for (const row of rows) {
@@ -555,7 +568,7 @@ async function scanTenant(
             AND config_json IS NOT NULL
             AND config_json LIKE ?
           ORDER BY id`,
-        [tenantId, `%${input.setId}%`]
+        [tenantId, mappingSetReferencePattern(input.setId)]
       );
       const found: MappingSetReference[] = [];
       for (const row of rows) {
