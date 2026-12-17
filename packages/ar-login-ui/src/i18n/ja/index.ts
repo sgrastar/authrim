@@ -622,7 +622,32 @@ const ja = {
 	federation_picker_loadError:
 		'機関の一覧を読み込めませんでした。しばらくしてからもう一度お試しください。',
 	federation_picker_more: '先頭の結果のみ表示しています。検索を絞り込んでください。',
-	federation_picker_back: 'ログインに戻る'
+	federation_picker_back: 'ログインに戻る',
+	credentialConsent_title: '{walletName}に本人確認クレデンシャルを追加',
+	credentialConsent_subtitle: '{issuer}が、以下の内容のクレデンシャルを発行します。',
+	credentialConsent_issuer: '発行者',
+	credentialConsent_wallet: '追加先',
+	credentialConsent_claimsTitle: 'クレデンシャルに含まれる情報',
+	credentialConsent_claim_given_name: '名',
+	credentialConsent_claim_family_name: '姓',
+	credentialConsent_claim_email: 'メールアドレス',
+	credentialConsent_claim_birthdate: '生年月日',
+	credentialConsent_notIncluded: '含まれません',
+	credentialConsent_emailNotIncluded: '含まれません（確認済みのメールアドレスのみ追加できます）',
+	credentialConsent_validity:
+		'有効期間は{days}日です。取り消したい場合は、このサービスの管理者に依頼してください。',
+	credentialConsent_walletHolds:
+		'クレデンシャルはウォレットに保管され、あなたが選んだときに他の相手へ提示できます。',
+	credentialConsent_allow: 'クレデンシャルを発行',
+	credentialConsent_deny: 'キャンセル',
+	credentialConsent_back: 'ウォレットに戻る',
+	credentialConsent_refusal_no_claims:
+		'クレデンシャルに入れる情報がありません。アカウントで氏名または生年月日を登録するか、メールアドレスを確認してから、ウォレットでもう一度お試しください。',
+	credentialConsent_refusal_not_eligible: 'このアカウントにはクレデンシャルを発行できません。',
+	credentialConsent_refusal_claims_changed:
+		'画面を開いている間に登録情報が変わりました。ウォレットに戻り、最初からやり直して最新の内容を確認してください。',
+	credentialConsent_refusal_unavailable:
+		'現在クレデンシャルを準備できません。ウォレットに戻り、しばらくしてからもう一度お試しください。'
 } satisfies Translation;
 
 export default ja;

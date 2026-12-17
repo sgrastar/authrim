@@ -571,7 +571,32 @@ const ar = createTranslation({
 	federation_picker_noResults: 'No institution matches your search.',
 	federation_picker_loadError: 'The list of institutions could not be loaded. Try again later.',
 	federation_picker_more: 'Showing the first results. Narrow the search to find others.',
-	federation_picker_back: 'Back to sign in'
+	federation_picker_back: 'Back to sign in',
+	credentialConsent_title: 'إضافة وثيقة هويتك الرقمية إلى {walletName}',
+	credentialConsent_subtitle: 'ستصدر {issuer} وثيقة تتضمن البيانات التالية.',
+	credentialConsent_issuer: 'الجهة المُصدِرة',
+	credentialConsent_wallet: 'تُضاف إلى',
+	credentialConsent_claimsTitle: 'البيانات الواردة في الوثيقة',
+	credentialConsent_claim_given_name: 'الاسم الأول',
+	credentialConsent_claim_family_name: 'اسم العائلة',
+	credentialConsent_claim_email: 'عنوان البريد الإلكتروني',
+	credentialConsent_claim_birthdate: 'تاريخ الميلاد',
+	credentialConsent_notIncluded: 'غير مضمَّن',
+	credentialConsent_emailNotIncluded: 'غير مضمَّن (يمكن إضافة عنوان بريد إلكتروني مؤكَّد فقط)',
+	credentialConsent_validity:
+		'الوثيقة صالحة لمدة {days} يومًا. لإلغائها، اطلب ذلك من مسؤول هذه الخدمة.',
+	credentialConsent_walletHolds:
+		'تحتفظ المحفظة بالوثيقة ويمكنها عرضها على الآخرين عندما تختار ذلك.',
+	credentialConsent_allow: 'إصدار الوثيقة',
+	credentialConsent_deny: 'إلغاء',
+	credentialConsent_back: 'العودة إلى المحفظة',
+	credentialConsent_refusal_no_claims:
+		'لا توجد بيانات يمكن وضعها في الوثيقة. أضف اسمك أو تاريخ ميلادك، أو أكِّد عنوان بريدك الإلكتروني في حسابك، ثم حاول مرة أخرى من المحفظة.',
+	credentialConsent_refusal_not_eligible: 'لا يمكن إصدار وثيقة لهذا الحساب.',
+	credentialConsent_refusal_claims_changed:
+		'تغيّرت بياناتك أثناء فتح هذه الشاشة. ارجع إلى المحفظة وابدأ من جديد لرؤية البيانات الحالية.',
+	credentialConsent_refusal_unavailable:
+		'تعذّر تجهيز الوثيقة الآن. ارجع إلى المحفظة وحاول مرة أخرى لاحقًا.'
 });
 
 export default ar;

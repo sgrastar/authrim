@@ -15,12 +15,16 @@
 import type { Context } from 'hono';
 import {
   ADMIN_CREDENTIAL_SCOPE,
+  WALLET_GRANT_END_USER_CLAIM,
   WALLET_GRANT_PURPOSE_CLAIM,
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
   createAccessToken,
+  endUserGrantClaimValue,
   generateRegionAwareJti,
+  parseEndUserGrantClaim,
   revokeToken,
   walletGrantForScope,
+  type EndUserGrantClaim,
   type Env,
   type WalletGrantPurpose,
   type WalletGrantSubjectType,
@@ -48,6 +52,11 @@ export interface WalletCredentialGrantInput {
   /** What the code is for and whose sign-in produced it; must be one of the enabled combinations. */
   purpose: WalletGrantPurpose;
   subjectType: WalletGrantSubjectType;
+  /**
+   * What the end user consented to, from the consumed code: carried by the identity purpose only
+   * (the credential endpoint cannot read the code), never by the administrator credential.
+   */
+  endUserGrant?: EndUserGrantClaim;
   /** Records the token against its code, so a replay of the code revokes it (RFC 6749 4.1.2). */
   registerIssuedToken: (jti: string) => Promise<boolean>;
 }
@@ -85,6 +94,19 @@ export async function issueWalletCredentialGrantToken(
   ) {
     return refuse();
   }
+  // The consent details ride with the identity purpose and only with it; a grant the reader would
+  // not accept is never signed.
+  const endUserGrantClaim =
+    input.purpose === 'end_user_identity_credential' && input.endUserGrant
+      ? endUserGrantClaimValue(input.endUserGrant)
+      : undefined;
+  if (
+    input.purpose === 'end_user_identity_credential'
+      ? !endUserGrantClaim || parseEndUserGrantClaim(endUserGrantClaim) === undefined
+      : input.endUserGrant !== undefined
+  ) {
+    return refuse();
+  }
 
   let token: string;
   let jti: string;
@@ -102,6 +124,7 @@ export async function issueWalletCredentialGrantToken(
       // What the grant is for, so the credential endpoint can tell the credentials apart.
       [WALLET_GRANT_PURPOSE_CLAIM]: input.purpose,
       [WALLET_GRANT_SUBJECT_TYPE_CLAIM]: input.subjectType,
+      ...(endUserGrantClaim ? { [WALLET_GRANT_END_USER_CLAIM]: endUserGrantClaim } : {}),
       cnf: { jkt: input.code.dpopJkt },
     };
     const created = await createAccessToken(

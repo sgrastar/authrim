@@ -1,3 +1,5 @@
+import type { EndUserCredentialGrantPreparation } from '../vc/end-user-credential-grant';
+
 /**
  * Credential configuration issued only through the dedicated admin path. Credential Profiles must
  * never reference it.
@@ -154,6 +156,15 @@ export interface HaipLoginResult {
   verifiedAt: number;
 }
 
+/**
+ * Answer of `prepareEndUserCredentialConsent`: `available: false` while end-user issuance is not
+ * available; otherwise the preparation, whose claim values are for the consent screen only
+ * (they are never logged, stored or put in a URL).
+ */
+export type PrepareEndUserCredentialConsentResult =
+  | { available: false }
+  | { available: true; result: EndUserCredentialGrantPreparation };
+
 export interface VCIssuerServiceBinding {
   /** Start a login by a HAIP presentation. Throws `haip_login_unavailable` without a usable chain. */
   createHaipLoginRequest(input: CreateHaipLoginInput): Promise<CreateHaipLoginResult>;
@@ -190,6 +201,15 @@ export interface VCIssuerServiceBinding {
   createCredentialOffer(
     input: CreateCredentialOfferServiceInput
   ): Promise<CreateCredentialOfferServiceResult>;
+
+  /**
+   * Eligibility, the claim values and the keyed digest of the claim set for an end user's consent
+   * screen (phase 1C). `userId` must be a persisted user id.
+   */
+  prepareEndUserCredentialConsent(input: {
+    tenantId: string;
+    userId: string;
+  }): Promise<PrepareEndUserCredentialConsentResult>;
 }
 
 /** ar-vc → ar-management: issuance-time re-check of an admin's eligibility (design D4). */

@@ -243,6 +243,11 @@ describe('a code store that predates the grant fields (D9: the token endpoint ch
       authorizationServer: 'default',
       purpose: 'end_user_identity_credential',
       walletInstanceKeyThumbprint: INSTANCE_KEY,
+      // What the consent recorded (C10): the token carries it as the end-user grant claim.
+      claimsDigest: 'd'.repeat(64),
+      claimsDigestKeyGeneration: 1,
+      policyRevision: 3,
+      consentId: 'consent-1',
       ...extra,
     });
 
@@ -280,6 +285,10 @@ describe('a code store that predates the grant fields (D9: the token endpoint ch
     ['an administrator subject with the identity scope', { subjectType: 'admin_user' }],
     ['no subject type', { subjectType: undefined }],
     ['an extra scope', { scope: `${IDENTITY_SCOPE} openid` }],
+    ['no consent record on the code', { consentId: undefined }],
+    ['no claims digest on the code', { claimsDigest: undefined }],
+    ['no policy revision on the code', { policyRevision: undefined }],
+    ['no digest key generation on the code', { claimsDigestKeyGeneration: undefined }],
   ])('refuses %s', async (_name, extra) => {
     useCodeStore(env, reported(extra));
     expectOAuthError(await postToken(env, tokenRequest(), attestation), 400, 'invalid_grant');
@@ -308,6 +317,20 @@ describe('a code store that predates the grant fields (D9: the token endpoint ch
     useCodeStore(env, reported(extra));
     expectOAuthError(await postToken(env, tokenRequest(), attestation), 400, 'invalid_grant');
     expect(mocks.createAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('signs the identity token with the end-user grant claim (and the administrator token without it)', async () => {
+    useCodeStore(env, reported());
+    expect((await postToken(env, tokenRequest(), attestation)).response.status).toBe(200);
+    expect(accessTokenClaims()).toMatchObject({
+      authrim_end_user_grant: {
+        consent_id: 'consent-1',
+        claims_digest: 'd'.repeat(64),
+        claims_digest_key_generation: 1,
+        policy_revision: 3,
+        wallet_instance_key_thumbprint: INSTANCE_KEY,
+      },
+    });
   });
 
   it('does not offer the identity grant when end-user issuance is not available', async () => {

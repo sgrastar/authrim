@@ -103,6 +103,18 @@ export function walletGrantForScope(
   return enabledWalletGrants(options).find((grant) => grant.scope === scopes[0]);
 }
 
+/**
+ * Whether a wallet's scope list respects the exclusivity of the identity scope: it is only ever
+ * asked for alone. A list without the identity scope passes (the administrator scope keeps the
+ * behaviour it always had); a list with it passes only when it is that one scope.
+ */
+export function walletScopesAreExclusive(scope: string | readonly string[] | undefined): boolean {
+  const joined = typeof scope === 'string' || scope === undefined ? scope : scope.join(' ');
+  const scopes = parseScopeList(joined);
+  if (!scopes.includes(IDENTITY_CREDENTIAL_SCOPE)) return true;
+  return scopes.length === 1;
+}
+
 /** The combination a credential configuration is issued under (enabled or not). */
 export function walletGrantForConfigurationId(
   configurationId: string

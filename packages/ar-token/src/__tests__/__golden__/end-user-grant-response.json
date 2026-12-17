@@ -1,0 +1,6 @@
+{
+  "access_token": "mock-access-token",
+  "token_type": "DPoP",
+  "expires_in": 600,
+  "scope": "authrim_identity_credential"
+}
