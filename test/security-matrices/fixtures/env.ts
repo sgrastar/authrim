@@ -155,18 +155,33 @@ export async function createSecurityMatrixEnv(ledger: CallLedger): Promise<Secur
     fetch: async () => new Response('{}', { status: 200 }),
   };
 
+  // The revoked JTIs, in the order they were first revoked (the store is a set of JTIs).
   const revocationJtis: string[] = [];
+  const revocationExpiry = new Map<string, number>();
   const revocationStub = {
     fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
       const request = input instanceof Request ? input : new Request(input, init);
       const url = new URL(request.url);
       if (request.method === 'POST' && url.pathname.endsWith('/revoke')) {
-        const body = (await request.json()) as { jti?: string };
-        if (body.jti) revocationJtis.push(body.jti);
-        return new Response(JSON.stringify({ success: true }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        const body = (await request.json()) as { jti?: string; ttl?: number };
+        if (!body.jti || !body.ttl) {
+          return new Response(JSON.stringify({ error: 'invalid_request' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (!revocationJtis.includes(body.jti)) revocationJtis.push(body.jti);
+        // As TokenRevocationStore (max-expiry-v1): a write never shortens a recorded expiry, and
+        // the acknowledgement proves that semantic with the resulting expiry.
+        const expiresAt = Math.max(
+          revocationExpiry.get(body.jti) ?? 0,
+          Date.now() + body.ttl * 1000
+        );
+        revocationExpiry.set(body.jti, expiresAt);
+        return new Response(
+          JSON.stringify({ success: true, semantics: 'max-expiry-v1', expiresAt }),
+          { status: 201, headers: { 'Content-Type': 'application/json' } }
+        );
       }
       const jti = url.searchParams.get('jti') ?? '';
       return new Response(JSON.stringify({ revoked: revocationJtis.includes(jti) }), {

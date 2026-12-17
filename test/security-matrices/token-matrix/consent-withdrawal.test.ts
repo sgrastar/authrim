@@ -197,6 +197,27 @@ function rpcCalls(kit: SecurityMatrixEnvKit, method: string): number {
     .filter((entry) => entry.kind === 'do.rpc' && entry.target.endsWith(method)).length;
 }
 
+/**
+ * The family revocations of an exchange whose new family was refused: the consent confirmation
+ * revokes exactly that family by its first JWT ID, and the abandonment of the unpublished issuance
+ * (PR A0, token.ts `abandonIssued`) revokes it once more by the same first JWT ID (an idempotent
+ * call that finds it gone) and revokes the unreturned access token. Both calls go to the rotator
+ * instance that created the family; no family is revoked by user.
+ */
+function expectExactFamilyRevocation(kit: SecurityMatrixEnvKit): void {
+  const rpc = kit.ledger.all().filter((entry) => entry.kind === 'do.rpc');
+  const created = rpc.filter((entry) => entry.target.endsWith(':createFamilyRpc'));
+  expect(created).toHaveLength(1);
+  const instance = created[0].target.replace(/:createFamilyRpc$/, '');
+  const byFirstJti = rpc.filter((entry) => entry.target.endsWith(':revokeFamilyIfFirstJtiRpc'));
+  expect(byFirstJti.map((entry) => entry.target)).toEqual([
+    `${instance}:revokeFamilyIfFirstJtiRpc`,
+    `${instance}:revokeFamilyIfFirstJtiRpc`,
+  ]);
+  expect(rpcCalls(kit, 'revokeFamilyRpc')).toBe(0);
+  expect(kit.revocationJtis).toHaveLength(1);
+}
+
 /** The family the rotator holds for the test user, for the refresh token's rotator instance. */
 async function storedFamily(kit: SecurityMatrixEnvKit, refreshToken: string) {
   const payload = JSON.parse(
@@ -329,9 +350,7 @@ describe('token grants after a consent withdrawal', () => {
     expect(result.status).toBe(400);
     expect(result.body.error).toBe('invalid_grant');
     expect(result.body.refresh_token).toBeUndefined();
-    expect(rpcCalls(kit, 'createFamilyRpc')).toBe(1);
-    expect(rpcCalls(kit, 'revokeFamilyIfFirstJtiRpc')).toBe(1);
-    expect(rpcCalls(kit, 'revokeFamilyRpc')).toBe(0);
+    expectExactFamilyRevocation(kit);
   });
 
   it('refuses without offering a retry when the new family cannot be confirmed', async () => {
@@ -345,8 +364,7 @@ describe('token grants after a consent withdrawal', () => {
     expect(result.status).toBe(400);
     expect(result.body.error).toBe('invalid_grant');
     expect(result.body.refresh_token).toBeUndefined();
-    expect(rpcCalls(kit, 'createFamilyRpc')).toBe(1);
-    expect(rpcCalls(kit, 'revokeFamilyIfFirstJtiRpc')).toBe(1);
+    expectExactFamilyRevocation(kit);
   });
 
   it('refuses without offering a retry when the consumed code cannot be checked', async () => {

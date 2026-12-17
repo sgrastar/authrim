@@ -36,6 +36,11 @@ import {
   type TokenObservation,
 } from './observation';
 
+/**
+ * The registration of an issuance's JTIs on its code: `registerIssuedTokensV2Rpc` against an
+ * authority-mode store (PR A0, grant-bound.ts `registerCodeTokens`), the old RPC otherwise.
+ */
+const REGISTRATION_RPC = /:registerIssuedTokens(?:V2)?Rpc$/;
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 const WRONG_VERIFIER = 'wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong-wrong-123';
 const CODE_PREFIX = 'abcdefghijklmnopqrstuvwxyzABCDEFGH';
@@ -322,9 +327,7 @@ async function buildObservation(
   );
   const record = await codeRecord(kit, code);
   obs.codeUsed = record?.used;
-  obs.registrationCount = run.ledger
-    .all()
-    .filter((e) => e.target.includes('registerIssuedTokensRpc')).length;
+  obs.registrationCount = run.ledger.all().filter((e) => REGISTRATION_RPC.test(e.target)).length;
   const families = run.ledger.all().filter((e) => e.target.includes('createFamilyRpc'));
   obs.familyCount = families.length;
   obs.familyTenant = families.length > 0 ? extractTenantFromTarget(families[0].target) : null;
@@ -636,6 +639,19 @@ describe('token-matrix T-B: grant binding × issuance/postcondition', () => {
       const { run, code, proofJkt } = await runRow(entry);
       const observation = await buildObservation(kit, run, code, proofJkt);
       assertObservation(observation, expectedObservation(entry, decision, proofJkt));
+      if (decision.replayReached && String(entry.dimensions.downstream) !== 'revocation') {
+        // A replay settles the registered JTIs in the code store (PR A0): the access JTI in the
+        // revocation store, a registered refresh JTI as a family obligation at the rotator.
+        const familySettlements = run.ledger
+          .all()
+          .filter((e) => e.kind === 'do.rpc' && e.target.endsWith(':settleFamilyObligationRpc'));
+        expect(familySettlements.length).toBe(
+          String(entry.dimensions.jtiState) === 'access+refresh' ? 1 : 0
+        );
+        if (String(entry.dimensions.jtiState) !== 'none') {
+          expect(kit.revocationJtis).toEqual([`at-${code}`]);
+        }
+      }
     });
   }
 
@@ -719,7 +735,9 @@ describe('token-matrix T-B: grant binding × issuance/postcondition', () => {
     expected.registrationCount = 0;
     expected.familyCount = 0;
     expected.familyTenant = null;
-    expected.revocationCount = 0;
+    // The access token signed before the family is never returned: it is revoked (PR A0, an
+    // unpublished issuance is abandoned, token.ts `abandonIssued`). Nothing else is.
+    expected.revocationCount = 1;
     expected.foreignTenantAccess = false;
     expected.secretLeak = false;
     assertObservation(observation, expected);
