@@ -60,13 +60,14 @@ const databaseUrl = (globalThis as { process?: { env?: Record<string, string | u
         );
 
       // An epoch ahead of the clock (an independent revoke-all) and a bound registered past it.
-      // The suspension's version is below both; the caller's now is skewed by -5 s and +5 s.
+      // The suspension's version is below both; the caller's now is skewed behind the version
+      // (-1.5 s; a now must stay a positive timestamp) and 5 s ahead of it.
       for (const [suffix, skewMs] of [
-        ['minus', -5_000],
+        ['minus', -1_500],
         ['plus', 5_000],
       ] as const) {
         const ids = ['tenant-a', `user-${suffix}`, `account:user-${suffix}`] as const;
-        await seed(ids, { version: 1_000, revokedAfterMs: 50_000, lastLoginAtMs: 50_001 });
+        await seed(ids, { version: 1_000, revokedAfterMs: 50_000, lastLoginAtMs: 50_005 });
         const before = await a.getAccountStateRpc(...ids);
         const expected = adoptCoreLifecycle(before, {
           lifecycle: 'suspended',
@@ -81,8 +82,9 @@ const databaseUrl = (globalThis as { process?: { env?: Record<string, string | u
           2_000 + skewMs
         );
         expect(result.changed).toBe(true);
-        // max(prev + 2, watermark + 1, version) = 50,003, and equal to the shared rule.
-        expect(result.state.revokedAfterMs).toBe(50_003);
+        // max(prev + 2, watermark + 1, version) = max(50,002, 50,006, 2,000) = 50,006, and equal
+        // to the shared rule.
+        expect(result.state.revokedAfterMs).toBe(50_006);
         expect(result.state).toEqual(expected);
       }
 

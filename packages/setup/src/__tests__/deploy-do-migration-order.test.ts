@@ -49,6 +49,10 @@ const MIGRATIONS_TOML = [
   '',
 ].join('\n');
 
+/** The immediate Durable Object code update a retained ar-lib-core configuration must carry. */
+const IMMEDIATE_CODE_UPDATE_TOML =
+  '\n[env.test.durable_objects.code_update_strategy]\nmode = "immediate"\n';
+
 /** `migrationsIn` is the Worker whose wrangler config carries Durable Object migrations. */
 function createRoot(migrationsIn: 'ar-lib-core' | 'ar-token' = 'ar-lib-core'): string {
   const dir = mkdtempSync(join(tmpdir(), 'authrim-do-order-test-'));
@@ -58,7 +62,9 @@ function createRoot(migrationsIn: 'ar-lib-core' | 'ar-token' = 'ar-lib-core'): s
     mkdirSync(packageDir, { recursive: true });
     writeFileSync(
       join(packageDir, 'wrangler.toml'),
-      `name = "test-${component}"\n\n${component === migrationsIn ? MIGRATIONS_TOML : ''}`
+      `name = "test-${component}"\n\n${component === migrationsIn ? MIGRATIONS_TOML : ''}${
+        component === 'ar-lib-core' ? IMMEDIATE_CODE_UPDATE_TOML : ''
+      }`
     );
     writeFileSync(
       join(packageDir, 'package.json'),

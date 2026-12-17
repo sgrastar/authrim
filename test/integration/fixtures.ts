@@ -1261,6 +1261,19 @@ export async function createMockEnv(): Promise<Env> {
             const stored = clientId ? await this.clientsKV.get(clientId) : null;
             return stored ? JSON.parse(stored) : null;
           }
+          // The Core lifecycle gate (grant admission, account-lifecycle/gate-reader.ts): every
+          // account of this harness is active and published, as the session revocation store
+          // double reports its authentication state active.
+          if (
+            sql.includes('FROM identity_accounts a') &&
+            sql.includes('LEFT JOIN identity_subjects s')
+          ) {
+            return {
+              lifecycle_state: 'active',
+              directory_publication_state: 'active',
+              subject_lifecycle_state: 'active',
+            };
+          }
           // Mock user data for UserInfo tests
           if (sql.includes('SELECT') && sql.includes('users')) {
             const userId = boundParams[0];

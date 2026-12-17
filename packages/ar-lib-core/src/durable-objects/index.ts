@@ -95,7 +95,6 @@ export type {
   RevokeTokenAcknowledgement,
   BulkRevokeTokensAcknowledgement,
 } from './TokenRevocationStore';
-export { TOKEN_REVOCATION_SEMANTICS } from './TokenRevocationStore';
 
 export type {
   RuntimeState,
