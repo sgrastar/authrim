@@ -382,6 +382,14 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'This app has a separate list of requestable scopes registered. Sign-in is checked against that list, and changes here do not apply.',
 	'sf.rp.scopesComma':
 		'A registered scope contains a comma, so the scopes cannot be edited here. Change them through the Admin API.',
+	'sf.row.tokenTarget': 'Access token target',
+	'sf.rp.tokenTargetHint':
+		'The URL access tokens are issued for (aud) when the app names no resource. For an app that only signs people in and reads UserInfo, enter this tenant’s issuer (for an app that connects through a custom domain, that domain’s issuer).',
+	'sf.rp.tokenTargetMissing':
+		'No target is set. Until one is, tokens are issued only when the app sends a resource. For sign-in only, enter this tenant’s issuer.',
+	'sf.error.tokenTarget':
+		'Enter an absolute URI (for example https://id.example.com) with no # and no spaces.',
+	'sf.error.tokenTargetNotAllowed': 'This app’s tokens may only go to: {allowed}',
 	'sf.error.scopes': 'A scope contains a character that is not allowed, or there are too many.',
 	'sf.error.scopesOpenid': 'Sign-in needs openid.',
 	'sf.error.scopesRequired': 'Enter at least one scope.',

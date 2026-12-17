@@ -39,7 +39,8 @@
 		redirectUriProblem,
 		rpRelatedOriginsReady,
 		scopesProblem,
-		storedScopeList
+		storedScopeList,
+		tokenTargetProblem
 	} from './connection-model';
 	import {
 		basicSettingsAnswers,
@@ -122,6 +123,29 @@
 				)
 			: undefined
 	);
+	const targetProblem = $derived(
+		client
+			? tokenTargetProblem(
+					draft.value.rp.tokenTarget,
+					client.defaultResource,
+					client.allowedTokenTargets,
+					draft.value.advanced.default_audience
+				)
+			: undefined
+	);
+	/**
+	 * No target is set anywhere on the client (neither this field nor the default audience under
+	 * "Token exchange and service-to-service"): the token endpoint then refuses a request that
+	 * names no `resource` or `audience`.
+	 */
+	const targetMissing = $derived.by(() => {
+		const audience = draft.value.advanced.default_audience;
+		return (
+			draft.value.rp.tokenTarget !== undefined &&
+			draft.value.rp.tokenTarget.trim() === '' &&
+			!(typeof audience === 'string' && audience.trim())
+		);
+	});
 	/**
 	 * Sign-in checks a requested scope against the first of these that is set: the separate
 	 * requestable list (dynamic registration), the list under "Token exchange and
@@ -139,6 +163,7 @@
 				? rpRelatedOriginsReady(draft.value.rp) &&
 					draft.value.rp.redirectUris.every((uri) => !redirectUriProblem(uri)) &&
 					!scopeProblem &&
+					!targetProblem &&
 					(draft.value.rp.authMethod !== 'private_key_jwt' ||
 						!publicKeyProblem(draft.value.rp, true))
 				: (!draft.value.sp.entityId && !draft.value.sp.acsUrl && !sp?.enabled) ||
@@ -163,7 +188,12 @@
 		try {
 			if (resources.kind === 'rp' && client) {
 				const update = {
-					...clientBasicUpdate(client, value, value.advanced.grant_types),
+					...clientBasicUpdate(
+						client,
+						value,
+						value.advanced.grant_types,
+						value.advanced.default_audience
+					),
 					...(Object.keys(advancedPatch(client.advanced, value.advanced, RP_FIELDS)).length
 						? { advanced: advancedPatch(client.advanced, value.advanced, RP_FIELDS) }
 						: {})
@@ -286,6 +316,9 @@
 							<DetailItem label={t('sf.row.scopes')}
 								>{storedScopeList(client?.scope).join(', ') || t('sf.live.unset')}</DetailItem
 							>
+							<DetailItem label={t('sf.row.tokenTarget')}
+								>{client?.defaultResource ?? t('sf.live.unset')}</DetailItem
+							>
 							<DetailItem label={t('sf.rp.authLabel')}
 								>{client?.authMethod ?? t('sf.live.unset')}</DetailItem
 							>
@@ -331,6 +364,22 @@
 									: 'sf.rp.scopesOverridden'
 							)}{#if scopesOverride === 'requestable'}
 								<code>{client?.requestableScopes?.join(', ')}</code>{/if}</Callout
+						>{/if}
+					<TextRow
+						label={t('sf.row.tokenTarget')}
+						hint={t('sf.rp.tokenTargetHint')}
+						placeholder={resources.kind === 'rp' && resources.issuer
+							? resources.issuer
+							: 'https://id.example.com'}
+						error={targetProblem}
+						bind:value={
+							() => draft.value.rp.tokenTarget ?? '',
+							(value) => (draft.value.rp.tokenTarget = value)
+						}
+					/>
+					{#if targetMissing}<Callout tone="warning"
+							>{t('sf.rp.tokenTargetMissing')}{#if resources.kind === 'rp' && resources.issuer}
+								<code>{resources.issuer}</code>{/if}</Callout
 						>{/if}
 					<Disclosure title={t('sf.part.rp-signin')}>
 						<div class="settings-fields">

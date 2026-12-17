@@ -394,6 +394,15 @@ export const deServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 		'Für diese App ist eine eigene Liste anforderbarer Scopes registriert. Die Anmeldung wird gegen diese Liste geprüft; Änderungen hier wirken sich nicht aus.',
 	'sf.rp.scopesComma':
 		'Ein registrierter Scope enthält ein Komma, daher können die Scopes hier nicht bearbeitet werden. Ändern Sie sie über die Admin API.',
+	'sf.row.tokenTarget': 'Ziel der Zugriffstoken',
+	'sf.rp.tokenTargetHint':
+		'Die URL, für die Zugriffstoken ausgestellt werden (aud), wenn die App keine resource angibt. Für eine App, die nur anmeldet und UserInfo liest, tragen Sie den Issuer dieses Mandanten ein (bei einer App, die über eine eigene Domain verbindet, den Issuer dieser Domain).',
+	'sf.rp.tokenTargetMissing':
+		'Es ist kein Ziel festgelegt. Bis dahin werden Token nur ausgestellt, wenn die App eine resource sendet. Für die reine Anmeldung tragen Sie den Issuer dieses Mandanten ein.',
+	'sf.error.tokenTarget':
+		'Geben Sie einen absoluten URI ein (zum Beispiel https://id.example.com), ohne # und ohne Leerzeichen.',
+	'sf.error.tokenTargetNotAllowed':
+		'Die Token dieser App dürfen nur an folgende Ziele gehen: {allowed}',
 	'sf.error.scopes': 'Ein Scope enthält ein unzulässiges Zeichen, oder es sind zu viele.',
 	'sf.error.scopesOpenid': 'Für die Anmeldung ist openid erforderlich.',
 	'sf.error.scopesRequired': 'Geben Sie mindestens einen Scope ein.',

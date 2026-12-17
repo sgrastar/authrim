@@ -14,6 +14,8 @@ export interface LiveClientFixtureOptions {
 	refuseMissingCallbacks?: boolean;
 	/** The registered scopes, space-separated as the API stores them. */
 	scope?: string;
+	/** The default target of access tokens; unset when left out. */
+	defaultResource?: string;
 }
 
 function enableBlockers(client: ClientDetail): string[] {
@@ -48,6 +50,7 @@ export function liveClientSettingsFixture(options: LiveClientFixtureOptions = {}
 		pkce: options.pkce ?? true,
 		updatedAt: 1000,
 		...(options.scope !== undefined ? { scope: options.scope } : {}),
+		defaultResource: options.defaultResource ?? null,
 		...(options.auth === 'private_key_jwt' && !options.missingKeys
 			? { jwksUri: 'https://keys.example.test/jwks' }
 			: {}),
@@ -92,6 +95,9 @@ export function liveClientSettingsFixture(options: LiveClientFixtureOptions = {}
 				authMethod: input.token_endpoint_auth_method ?? stored.authMethod,
 				pkce: input.require_pkce ?? stored.pkce,
 				...(input.scope !== undefined ? { scope: input.scope } : {}),
+				...(input.default_resource !== undefined
+					? { defaultResource: input.default_resource }
+					: {}),
 				...(input.jwks_uri !== undefined ? { jwksUri: input.jwks_uri } : {}),
 				...(input.jwks !== undefined ? { jwks: input.jwks } : {}),
 				advanced: { ...stored.advanced, ...input.advanced },

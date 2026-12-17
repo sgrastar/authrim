@@ -79,6 +79,8 @@ export interface RpForm {
 	 * too). `scopes` below is the creation wizard's own choice.
 	 */
 	scopeText?: string;
+	/** The live general settings' default target of access tokens (`default_resource`). */
+	tokenTarget?: string;
 	relatedOriginsEnabled?: boolean;
 	relatedOrigins?: string[];
 	skipped?: boolean;
@@ -571,6 +573,44 @@ export function scopesProblem(
 	)
 		return t('sf.error.scopes');
 	if (openidRequired && !scopes.includes('openid')) return t('sf.error.scopesOpenid');
+	return undefined;
+}
+
+/**
+ * A problem with the default target of access tokens, or nothing. Empty is allowed (the app then
+ * names the target itself), and so is the stored value, whatever it is: only an edit is checked.
+ * As the server reads it, a target is an absolute URI without a fragment (RFC 8707); it need not
+ * be a web address. `allowed`: when the client lists the targets its tokens may have, a target
+ * outside the list would be refused at sign-in, so it is refused here. `fallback`: the default
+ * audience the client will have, which takes over when the target is cleared.
+ */
+export function tokenTargetProblem(
+	value: string | undefined,
+	stored: string | null | undefined = null,
+	allowed: readonly string[] = [],
+	fallback: unknown = undefined
+): string | undefined {
+	const target = (value ?? '').trim();
+	if (target === (stored ?? '')) return undefined;
+	if (target === '') {
+		// Clearing hands the choice to the default audience (`fallback`): one outside the list
+		// would be refused at sign-in just the same.
+		// Compared as it is stored: the server matches the audience exactly, untrimmed.
+		const audience = typeof fallback === 'string' ? fallback : '';
+		return allowed.length > 0 && audience.trim() !== '' && !allowed.includes(audience)
+			? t('sf.error.tokenTargetNotAllowed', { allowed: allowed.join(', ') })
+			: undefined;
+	}
+	let absolute = true;
+	try {
+		new URL(target);
+	} catch {
+		absolute = false;
+	}
+	if (!absolute || target.includes('#') || /\s/u.test(target) || target.length > 2048)
+		return t('sf.error.tokenTarget');
+	if (allowed.length > 0 && !allowed.includes(target))
+		return t('sf.error.tokenTargetNotAllowed', { allowed: allowed.join(', ') });
 	return undefined;
 }
 

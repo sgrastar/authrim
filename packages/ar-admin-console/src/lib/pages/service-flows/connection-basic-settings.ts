@@ -17,6 +17,7 @@ import {
 	scopesProblem,
 	scopesTypable,
 	storedScopeList,
+	tokenTargetProblem,
 	type Answers
 } from './connection-model';
 
@@ -25,6 +26,8 @@ export type ConnectionSettingsResources =
 			kind: 'rp';
 			detail: ClientDetail;
 			client: ClientSettingsClient;
+			/** The tenant's own issuer, when it could be read: suggested as the tokens' target. */
+			issuer?: string | null;
 			serviceFlow?: { client: RpServiceFlowClient; canRead: boolean; canEdit: boolean };
 	  }
 	| {
@@ -49,6 +52,7 @@ export function basicSettingsAnswers(
 		// Left unset (and so never sent) when a stored scope could not be typed back as it is.
 		if (scopesTypable(resources.detail.scope))
 			answers.rp.scopeText = storedScopeList(resources.detail.scope).join(', ');
+		answers.rp.tokenTarget = resources.detail.defaultResource ?? '';
 		answers.rp.relatedOrigins = [...(resources.detail.relatedOrigins ?? [])];
 		answers.rp.relatedOriginsEnabled = answers.rp.relatedOrigins.length > 0;
 		answers.rp.authMethod = resources.detail.authMethod ?? '';
@@ -98,12 +102,14 @@ export function clientUpdateChanges(update: ClientBasicUpdate): boolean {
 /** A partial update contains intended edits and public keys only; secrets and mapping are never copied. */
 /**
  * `grantTypes`: the grant types the client will have once this save is through (the draft's, when
- * the same form edits them); the stored ones otherwise.
+ * the same form edits them); the stored ones otherwise. `defaultAudience`: likewise, the default
+ * audience it will have.
  */
 export function clientBasicUpdate(
 	source: ClientDetail,
 	answers: Answers,
-	grantTypes: unknown = source.advanced?.grant_types
+	grantTypes: unknown = source.advanced?.grant_types,
+	defaultAudience: unknown = source.advanced?.default_audience
 ): ClientBasicUpdate {
 	const value = answers.rp;
 	const update: ClientBasicUpdate = {};
@@ -123,6 +129,20 @@ export function clientBasicUpdate(
 		const scopes = scopeList(value.scopeText);
 		// Sent only when the set itself changed: retyping the separators or the order is not an edit.
 		if (!sameScopes(scopes, storedScopeList(source.scope))) update.scope = scopes.join(' ');
+	}
+	// A form that never showed the field (no `tokenTarget`) leaves the stored target alone.
+	if (value.tokenTarget !== undefined) {
+		const target = value.tokenTarget.trim();
+		if (
+			tokenTargetProblem(
+				target,
+				source.defaultResource,
+				source.allowedTokenTargets,
+				defaultAudience
+			)
+		)
+			throw new Error('Invalid token target');
+		if (target !== (source.defaultResource ?? '')) update.default_resource = target || null;
 	}
 	if (value.authMethod !== (source.authMethod ?? '')) {
 		if (

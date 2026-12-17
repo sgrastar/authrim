@@ -36,6 +36,10 @@ export interface ClientDetail extends ClientOption {
 	scope?: string | null;
 	/** A separate list of requestable scopes (dynamic registration); sign-in checks it first. */
 	requestableScopes?: string[];
+	/** Where access tokens go when the app names no `resource` or `audience`; null when unset. */
+	defaultResource?: string | null;
+	/** When not empty, the only targets the client's tokens may have. Read-only here. */
+	allowedTokenTargets?: string[];
 }
 export interface ClientBasicUpdate {
 	webauthn_related_origins?: string[];
@@ -44,6 +48,8 @@ export interface ClientBasicUpdate {
 	redirect_uris?: string[];
 	/** Space-separated, as OAuth registers it. */
 	scope?: string;
+	/** Null clears it. */
+	default_resource?: string | null;
 	token_endpoint_auth_method?: 'client_secret_basic' | 'client_secret_post' | 'private_key_jwt';
 	jwks_uri?: string | null;
 	jwks?: Record<string, unknown> | null;
@@ -67,6 +73,7 @@ export interface CreateClientInput {
 	grant_types: ['authorization_code'];
 	response_types: ['code'];
 	scope: 'openid';
+	default_resource?: string;
 	token_endpoint_auth_method:
 		| 'client_secret_basic'
 		| 'client_secret_post'
@@ -134,6 +141,13 @@ function clientDetail(value: unknown): ClientDetail {
 				: null,
 		advanced: Object.fromEntries(RP_FIELDS.map(({ key }) => [key, row[key] ?? null])),
 		scope: typeof row.scope === 'string' ? row.scope : null,
+		defaultResource:
+			typeof row.default_resource === 'string' && row.default_resource
+				? row.default_resource
+				: null,
+		allowedTokenTargets: Array.isArray(row.allowed_token_exchange_resources)
+			? row.allowed_token_exchange_resources.filter((v): v is string => typeof v === 'string')
+			: [],
 		requestableScopes: Array.isArray(row.requestable_scopes)
 			? row.requestable_scopes.filter((v): v is string => typeof v === 'string')
 			: [],
@@ -202,6 +216,7 @@ export const httpClients: ClientsClient &
 				client_name: input.client_name,
 				redirect_uris: input.redirect_uris,
 				scope: input.scope,
+				default_resource: input.default_resource,
 				webauthn_related_origins: input.webauthn_related_origins,
 				token_endpoint_auth_method: input.token_endpoint_auth_method,
 				require_pkce: input.require_pkce,

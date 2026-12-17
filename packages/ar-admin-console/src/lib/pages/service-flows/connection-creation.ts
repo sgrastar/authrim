@@ -46,6 +46,14 @@ export interface ConnectionCreationResources {
 	federationSources?: FederationSourcesClient;
 	/** The mapping sets a federation's roles can be given. */
 	federationMappingSets?: () => Promise<FederationMappingOption[]>;
+	/**
+	 * The tenant's own issuer, or null when it cannot be read. It rejects only when the creation
+	 * must not go on: the tenant in view changed while the issuer was read, so the app would be
+	 * created in another tenant than the one whose issuer it got. A new app gets it as the default
+	 * target of its access tokens: without one, the token endpoint refuses an app that names no
+	 * `resource`.
+	 */
+	issuer?: () => Promise<string | null>;
 	canList?: (kind: ConnectionKind) => boolean;
 	canCreate: (kind: ConnectionKind) => boolean;
 }
@@ -71,7 +79,7 @@ export function rpRedirectsReady(form: RpForm): boolean {
 	);
 }
 
-export function rpCreateInput(form: RpForm): CreateClientInput {
+export function rpCreateInput(form: RpForm, issuer?: string | null): CreateClientInput {
 	const method = form.authMethod;
 	const publicClient = form.appType !== 'web';
 	if (
@@ -101,6 +109,7 @@ export function rpCreateInput(form: RpForm): CreateClientInput {
 		grant_types: ['authorization_code'],
 		response_types: ['code'],
 		scope: 'openid',
+		...(issuer ? { default_resource: issuer } : {}),
 		token_endpoint_auth_method: method,
 		require_pkce: form.pkce,
 		...(method === 'private_key_jwt' ? publicKeyInput(form, true) : {})
@@ -250,8 +259,13 @@ export async function createConnection(
 		throw new Error(t('sf.create.unavailable'));
 	}
 	switch (kind) {
-		case 'rp':
-			return { kind, ...(await resources.clients.create(rpCreateInput(answers.rp))) };
+		case 'rp': {
+			// Checked before the issuer is read, so an incomplete form fails without a request.
+			rpCreateInput(answers.rp);
+			// Not caught: it rejects only to stop the creation (the tenant changed while it was read).
+			const issuer = (await resources.issuer?.()) ?? null;
+			return { kind, ...(await resources.clients.create(rpCreateInput(answers.rp, issuer))) };
+		}
 		case 'sp':
 			return {
 				kind,

@@ -137,6 +137,43 @@ describe('live outgoing creation through HTTP', () => {
 		});
 		expect(connectionPath(result)).toBe('/admin/applications/all/sp/sp%2Fa');
 	});
+	it('gives a new RP the tenant issuer as the default target of its tokens, when it can be read', async () => {
+		const answers = emptyAnswers();
+		answers.direction = 'out';
+		answers.kind = 'rp';
+		Object.assign(answers.rp, {
+			name: 'Portal',
+			appType: 'web',
+			redirectUris: ['https://portal.example/callback'],
+			...defaultsForAppType('web')
+		});
+		const fetcher = vi
+			.fn()
+			.mockImplementation(async () => json({ client: { client_id: 'a', client_secret: 's' } }));
+		vi.stubGlobal('fetch', fetcher);
+		await createConnection(
+			{ ...resources, issuer: async () => 'https://id.example.com' },
+			answers,
+			''
+		);
+		expect(JSON.parse(fetcher.mock.calls[0][1].body).default_resource).toBe(
+			'https://id.example.com'
+		);
+		// An issuer that cannot be read does not stop the creation: the target is left unset.
+		fetcher.mockClear();
+		await createConnection({ ...resources, issuer: async () => null }, answers, '');
+		expect(JSON.parse(fetcher.mock.calls[0][1].body)).not.toHaveProperty('default_resource');
+		// A rejection means the tenant changed meanwhile: nothing is created.
+		fetcher.mockClear();
+		await expect(
+			createConnection(
+				{ ...resources, issuer: () => Promise.reject(new Error('tenant changed')) },
+				answers,
+				''
+			)
+		).rejects.toThrow('tenant changed');
+		expect(fetcher).not.toHaveBeenCalled();
+	});
 	it('propagates API errors and retries the actual POST with unchanged answers', async () => {
 		const answers = emptyAnswers();
 		answers.direction = 'out';

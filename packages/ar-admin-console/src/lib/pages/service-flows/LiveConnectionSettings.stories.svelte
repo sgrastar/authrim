@@ -108,6 +108,8 @@
 	const rp = fixture();
 	const callbacksMissing = fixture({ redirects: [] });
 	const scopesOnly = fixture({ scope: 'openid' });
+	const targetUnset = fixture({ scope: 'openid' });
+	const targetSet = fixture({ scope: 'openid', defaultResource: 'https://id.example.test' });
 	const missingConfiguration = fixture({ redirects: [] });
 	const callbacksCleared = fixture();
 	const ciba = fixture({ enabled: true, redirects: [], ciba: true });
@@ -788,5 +790,48 @@
 		await userEvent.click(save);
 		await waitFor(() => expect(field).toHaveValue('openid, profile, email'));
 		await expect(scopesOnly.clients.updateBasics).toHaveBeenCalledTimes(1);
+	}}
+/>
+
+<!-- Without a target the token endpoint refuses the app: the card says so and names the issuer to enter. -->
+<Story
+	name="RP access token target is missing, then set to the issuer"
+	args={{ ...targetUnset, issuer: 'https://id.example.test' }}
+	play={async ({ canvas, userEvent }) => {
+		const field = await canvas.findByRole('textbox', { name: t('sf.row.tokenTarget') });
+		await expect(field).toHaveValue('');
+		await expect(canvas.getByText(t('sf.rp.tokenTargetMissing'), { exact: false })).toBeVisible();
+		const save = canvas.getByRole('button', { name: t('common.save') });
+		await userEvent.type(field, 'id.example.test');
+		await expect(canvas.getByText(t('sf.error.tokenTarget'))).toBeVisible();
+		await expect(save).toBeDisabled();
+		await userEvent.clear(field);
+		await userEvent.type(field, 'https://id.example.test');
+		await expect(canvas.queryByText(t('sf.rp.tokenTargetMissing'), { exact: false })).toBeNull();
+		await userEvent.click(save);
+		await canvas.findByText(t('sf.live.saved'));
+		await expect(targetUnset.clients.updateBasics).toHaveBeenCalledWith('portal', {
+			default_resource: 'https://id.example.test',
+			expected_updated_at: 1000
+		});
+	}}
+/>
+
+<!-- Clearing a stored target is allowed (the app then names it itself) and is sent as null. -->
+<Story
+	name="RP access token target is cleared"
+	args={{ ...targetSet }}
+	play={async ({ canvas, userEvent }) => {
+		const field = await canvas.findByRole('textbox', { name: t('sf.row.tokenTarget') });
+		await expect(field).toHaveValue('https://id.example.test');
+		await expect(canvas.queryByText(t('sf.rp.tokenTargetMissing'), { exact: false })).toBeNull();
+		await userEvent.clear(field);
+		await expect(canvas.getByText(t('sf.rp.tokenTargetMissing'), { exact: false })).toBeVisible();
+		await userEvent.click(canvas.getByRole('button', { name: t('common.save') }));
+		await canvas.findByText(t('sf.live.saved'));
+		await expect(targetSet.clients.updateBasics).toHaveBeenCalledWith('portal', {
+			default_resource: null,
+			expected_updated_at: 1000
+		});
 	}}
 />

@@ -7,7 +7,7 @@ import {
 	clientBasicUpdate,
 	clientUpdateChanges
 } from './connection-basic-settings';
-import { emptyAnswers } from './connection-model';
+import { emptyAnswers, tokenTargetProblem } from './connection-model';
 
 const detail: ClientDetail = {
 	id: 'app',
@@ -111,5 +111,70 @@ describe('registered scopes in the live general settings', () => {
 		answers.rp.scopeText = 'api:read';
 		expect(() => clientBasicUpdate(source, answers)).toThrow('Invalid scopes');
 		expect(clientBasicUpdate(source, answers, ['client_credentials']).scope).toBe('api:read');
+	});
+});
+
+describe('default target of access tokens in the live general settings', () => {
+	it('shows the stored target, or nothing', () => {
+		expect(answersOf(detail).rp.tokenTarget).toBe('');
+		expect(answersOf({ ...detail, defaultResource: 'https://id.example.com' }).rp.tokenTarget).toBe(
+			'https://id.example.com'
+		);
+	});
+
+	it('sends a new target trimmed, and nothing while it is unchanged', () => {
+		const answers = answersOf(detail);
+		expect(clientBasicUpdate(detail, answers)).not.toHaveProperty('default_resource');
+		answers.rp.tokenTarget = ' https://id.example.com ';
+		expect(clientBasicUpdate(detail, answers).default_resource).toBe('https://id.example.com');
+	});
+
+	it('clears a stored target with null', () => {
+		const source = { ...detail, defaultResource: 'https://id.example.com' };
+		const answers = answersOf(source);
+		answers.rp.tokenTarget = '  ';
+		expect(clientBasicUpdate(source, answers).default_resource).toBeNull();
+	});
+
+	it('refuses an edit that is not an absolute URI, but leaves an older value alone', () => {
+		const answers = answersOf(detail);
+		for (const bad of ['id.example.com', 'https://a.example/#x', 'https://a b.example']) {
+			answers.rp.tokenTarget = bad;
+			expect(() => clientBasicUpdate(detail, answers)).toThrow('Invalid token target');
+		}
+		// Not only web addresses: the server takes any absolute URI without a fragment.
+		answers.rp.tokenTarget = 'svc://wallet-api';
+		expect(clientBasicUpdate(detail, answers).default_resource).toBe('svc://wallet-api');
+		const source = { ...detail, defaultResource: 'not a uri' };
+		const kept = answersOf(source);
+		kept.rp.name = 'Renamed';
+		expect(clientBasicUpdate(source, kept)).not.toHaveProperty('default_resource');
+		expect(tokenTargetProblem('not a uri', 'not a uri')).toBeUndefined();
+	});
+
+	it('refuses a target outside the list the client is limited to', () => {
+		const source = { ...detail, allowedTokenTargets: ['https://api.example.com'] };
+		const answers = answersOf(source);
+		answers.rp.tokenTarget = 'https://id.example.com';
+		expect(() => clientBasicUpdate(source, answers)).toThrow('Invalid token target');
+		answers.rp.tokenTarget = 'https://api.example.com';
+		expect(clientBasicUpdate(source, answers).default_resource).toBe('https://api.example.com');
+	});
+
+	it('refuses clearing the target when the default audience that takes over is outside the list', () => {
+		const source = {
+			...detail,
+			defaultResource: 'https://api.example.com',
+			allowedTokenTargets: ['https://api.example.com']
+		};
+		const answers = answersOf(source);
+		answers.rp.tokenTarget = '';
+		expect(clientBasicUpdate(source, answers).default_resource).toBeNull();
+		expect(() =>
+			clientBasicUpdate(source, answers, undefined, 'https://other.example.com')
+		).toThrow('Invalid token target');
+		expect(
+			clientBasicUpdate(source, answers, undefined, 'https://api.example.com').default_resource
+		).toBeNull();
 	});
 });
