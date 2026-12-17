@@ -29,6 +29,7 @@ import type { Context } from 'hono';
 import {
   AdminAuditLogRepository,
   AuditLogDeliveryError,
+  createLogger,
   type AdminAuthContext,
   type DatabaseAdapter,
   type Env,
@@ -37,6 +38,11 @@ import {
   type TransactionContext,
 } from '@authrim/ar-lib-core';
 import { buildAdminAuditRow, writeAdminAuditLog, type AdminAuditRowInput } from './admin-shared';
+import {
+  AdminAuditDeliveryTimeoutError,
+  adminAuditRequestWait,
+  waitForAdminAuditWrite,
+} from './admin-audit-wait';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyContext = Context<any, any, any>;
@@ -177,6 +183,27 @@ async function prepareRecord(c: AnyContext, db: DatabaseAdapter, input: AdminAud
 }
 
 /**
+ * The record written after a change that is already saved, whose failure is tolerated. The log
+ * store write has no time limit of its own, and nothing here acts on its answer, so the response
+ * does not wait for it past the request's limit: the write goes on behind the response.
+ */
+async function writeToleratedRecord(c: AnyContext, input: AdminAuditRowInput): Promise<void> {
+  try {
+    await waitForAdminAuditWrite(
+      writeAdminAuditLog(c, input),
+      adminAuditRequestWait(c),
+      input.action
+    );
+  } catch (error) {
+    // writeAdminAuditLog itself never throws: this is the wait running out.
+    if (!(error instanceof AdminAuditDeliveryTimeoutError)) throw error;
+    createLogger()
+      .module('ADMIN')
+      .error('Admin audit record not stored within the request wait', { action: input.action });
+  }
+}
+
+/**
  * Runs `change` and records it. See the file comment for what each deployment does with it.
  *
  * `adapter` is the Admin database adapter the handler already uses; `change` receives the adapter
@@ -190,8 +217,10 @@ export async function runAuditedAdminMutation<T>(
 ): Promise<T> {
   if (!adminAuditCoCommitEnabled(c.env as Env)) {
     const outcome = await change(adapter);
-    if (outcome.audit)
-      await (options.writeAfter ?? ((input) => writeAdminAuditLog(c, input)))(outcome.audit);
+    if (outcome.audit) {
+      if (options.writeAfter) await options.writeAfter(outcome.audit);
+      else await writeToleratedRecord(c, outcome.audit);
+    }
     return outcome.value;
   }
   // Only PostgreSQL's callback transaction can roll back; D1's runs each statement at once.
