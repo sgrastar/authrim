@@ -9,13 +9,25 @@ import type {
 	SamlMetadataClient,
 	SamlActivationClient
 } from '#lib/api/saml-providers.js';
-import { emptyAnswers, rpRelatedOriginsReady, type Answers } from './connection-model';
+import {
+	emptyAnswers,
+	rpRelatedOriginsReady,
+	sameScopes,
+	scopeList,
+	scopesProblem,
+	scopesTypable,
+	storedScopeList,
+	tokenTargetProblem,
+	type Answers
+} from './connection-model';
 
 export type ConnectionSettingsResources =
 	| {
 			kind: 'rp';
 			detail: ClientDetail;
 			client: ClientSettingsClient;
+			/** The tenant's own issuer, when it could be read: suggested as the tokens' target. */
+			issuer?: string | null;
 			serviceFlow?: { client: RpServiceFlowClient; canRead: boolean; canEdit: boolean };
 	  }
 	| {
@@ -37,6 +49,10 @@ export function basicSettingsAnswers(
 	if (resources.kind === 'rp') {
 		answers.active = resources.detail.enabled;
 		answers.rp.redirectUris = [...resources.detail.redirectUris];
+		// Left unset (and so never sent) when a stored scope could not be typed back as it is.
+		if (scopesTypable(resources.detail.scope))
+			answers.rp.scopeText = storedScopeList(resources.detail.scope).join(', ');
+		answers.rp.tokenTarget = resources.detail.defaultResource ?? '';
 		answers.rp.relatedOrigins = [...(resources.detail.relatedOrigins ?? [])];
 		answers.rp.relatedOriginsEnabled = answers.rp.relatedOrigins.length > 0;
 		answers.rp.authMethod = resources.detail.authMethod ?? '';
@@ -71,8 +87,30 @@ export function basicSettingsAnswers(
 	});
 }
 
+/** Whether these grant types include the authorization code grant (the default when none is set). */
+export function signsPeopleIn(grants: unknown): boolean {
+	return !Array.isArray(grants) || grants.length === 0 || grants.includes('authorization_code');
+}
+
+/** Whether an update would change anything: its version check alone is not a change. */
+export function clientUpdateChanges(update: ClientBasicUpdate): boolean {
+	return Object.entries(update).some(
+		([key, value]) => key !== 'expected_updated_at' && value !== undefined
+	);
+}
+
 /** A partial update contains intended edits and public keys only; secrets and mapping are never copied. */
-export function clientBasicUpdate(source: ClientDetail, answers: Answers): ClientBasicUpdate {
+/**
+ * `grantTypes`: the grant types the client will have once this save is through (the draft's, when
+ * the same form edits them); the stored ones otherwise. `defaultAudience`: likewise, the default
+ * audience it will have.
+ */
+export function clientBasicUpdate(
+	source: ClientDetail,
+	answers: Answers,
+	grantTypes: unknown = source.advanced?.grant_types,
+	defaultAudience: unknown = source.advanced?.default_audience
+): ClientBasicUpdate {
 	const value = answers.rp;
 	const update: ClientBasicUpdate = {};
 	if (!rpRelatedOriginsReady(value)) throw new Error('Invalid related origins');
@@ -84,6 +122,28 @@ export function clientBasicUpdate(source: ClientDetail, answers: Answers): Clien
 	if (value.name.trim() !== source.name) update.client_name = value.name.trim();
 	if (JSON.stringify(value.redirectUris) !== JSON.stringify(source.redirectUris))
 		update.redirect_uris = [...value.redirectUris];
+	// A form that never showed the field (no `scopeText`) leaves the stored scopes alone.
+	if (value.scopeText !== undefined) {
+		if (scopesProblem(value.scopeText, source.scope, signsPeopleIn(grantTypes)))
+			throw new Error('Invalid scopes');
+		const scopes = scopeList(value.scopeText);
+		// Sent only when the set itself changed: retyping the separators or the order is not an edit.
+		if (!sameScopes(scopes, storedScopeList(source.scope))) update.scope = scopes.join(' ');
+	}
+	// A form that never showed the field (no `tokenTarget`) leaves the stored target alone.
+	if (value.tokenTarget !== undefined) {
+		const target = value.tokenTarget.trim();
+		if (
+			tokenTargetProblem(
+				target,
+				source.defaultResource,
+				source.allowedTokenTargets,
+				defaultAudience
+			)
+		)
+			throw new Error('Invalid token target');
+		if (target !== (source.defaultResource ?? '')) update.default_resource = target || null;
+	}
 	if (value.authMethod !== (source.authMethod ?? '')) {
 		if (
 			(value.authMethod !== 'private_key_jwt' &&

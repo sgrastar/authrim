@@ -7,6 +7,7 @@
 	import { goto } from '$app/navigation';
 	import { httpRpServiceFlow } from '#lib/api/rp-service-flow.js';
 	import { httpClients } from '#lib/api/clients.js';
+	import { loadTenantIssuer } from '#lib/pages/service-flows/tenant-issuer.js';
 	import { httpSamlProviders, httpSamlMetadata } from '#lib/api/saml-providers.js';
 	import { httpIdentityMapping } from '#lib/api/identity-mapping.js';
 	import { httpDestinationProfiles } from '#lib/api/destination-profiles.js';
@@ -97,6 +98,7 @@
 					? {
 							kind,
 							detail: await httpClients.get(id),
+							issuer: await loadTenantIssuer(),
 							client: httpClients,
 							serviceFlow: {
 								client: httpRpServiceFlow,

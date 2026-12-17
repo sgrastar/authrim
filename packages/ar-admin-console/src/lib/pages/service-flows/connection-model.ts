@@ -74,6 +74,13 @@ export interface ImportForm {
 }
 
 export interface RpForm {
+	/**
+	 * The registered scopes as typed in the live settings: separated by commas (spaces are accepted
+	 * too). `scopes` below is the creation wizard's own choice.
+	 */
+	scopeText?: string;
+	/** The live general settings' default target of access tokens (`default_resource`). */
+	tokenTarget?: string;
 	relatedOriginsEnabled?: boolean;
 	relatedOrigins?: string[];
 	skipped?: boolean;
@@ -516,6 +523,95 @@ export function defaultsForAppType(appType: AppType): Pick<RpForm, 'authMethod' 
 	return appType === 'web'
 		? { authMethod: 'client_secret_basic', pkce: true }
 		: { authMethod: 'none', pkce: true };
+}
+
+/** The scopes of a typed list: split at commas and whitespace, without repeats. */
+export function scopeList(value: string | null | undefined): string[] {
+	return [...new Set((value ?? '').split(/[\s,]+/u).filter((scope) => scope !== ''))];
+}
+
+/** The scopes of a stored `scope` string: split at whitespace only, as the server reads it. */
+export function storedScopeList(value: string | null | undefined): string[] {
+	return [...new Set((value ?? '').split(/\s+/u).filter((scope) => scope !== ''))];
+}
+
+/**
+ * Whether stored scopes can be shown and typed back with commas between them: a stored token that
+ * itself holds a comma would come back as two scopes.
+ */
+export function scopesTypable(stored: string | null | undefined): boolean {
+	return storedScopeList(stored).every((scope) => !scope.includes(','));
+}
+
+/** The same scopes, in any order. */
+export function sameScopes(a: readonly string[], b: readonly string[]): boolean {
+	return a.length === b.length && a.every((scope) => b.includes(scope));
+}
+
+/**
+ * A problem with the typed scopes, or nothing. `stored` is what the client has registered: a list
+ * that still names the same scopes is never a problem (it is not an edit, and an older client may
+ * hold scopes this form would not accept), and clearing stored scopes is refused, because that
+ * would hand the choice back to the server's default. `openidRequired`: the client signs people in
+ * (authorization code), so its scopes must include `openid`.
+ */
+export function scopesProblem(
+	value: string | undefined,
+	stored: string | null | undefined = null,
+	openidRequired = true
+): string | undefined {
+	const scopes = scopeList(value);
+	if (sameScopes(scopes, storedScopeList(stored))) return undefined;
+	if (scopes.length === 0) return t('sf.error.scopesRequired');
+	// RFC 6749 scope-token: printable ASCII without space, double quote and backslash (and, here,
+	// without the comma that separates them). The Admin API takes at most 8192 characters for the
+	// whole space-separated string.
+	if (
+		scopes.length > 100 ||
+		scopes.join(' ').length > 8192 ||
+		scopes.some((scope) => !/^[\x21\x23-\x5B\x5D-\x7E]{1,256}$/u.test(scope))
+	)
+		return t('sf.error.scopes');
+	if (openidRequired && !scopes.includes('openid')) return t('sf.error.scopesOpenid');
+	return undefined;
+}
+
+/**
+ * A problem with the default target of access tokens, or nothing. Empty is allowed (the app then
+ * names the target itself), and so is the stored value, whatever it is: only an edit is checked.
+ * As the server reads it, a target is an absolute URI without a fragment (RFC 8707); it need not
+ * be a web address. `allowed`: when the client lists the targets its tokens may have, a target
+ * outside the list would be refused at sign-in, so it is refused here. `fallback`: the default
+ * audience the client will have, which takes over when the target is cleared.
+ */
+export function tokenTargetProblem(
+	value: string | undefined,
+	stored: string | null | undefined = null,
+	allowed: readonly string[] = [],
+	fallback: unknown = undefined
+): string | undefined {
+	const target = (value ?? '').trim();
+	if (target === (stored ?? '')) return undefined;
+	if (target === '') {
+		// Clearing hands the choice to the default audience (`fallback`): one outside the list
+		// would be refused at sign-in just the same.
+		// Compared as it is stored: the server matches the audience exactly, untrimmed.
+		const audience = typeof fallback === 'string' ? fallback : '';
+		return allowed.length > 0 && audience.trim() !== '' && !allowed.includes(audience)
+			? t('sf.error.tokenTargetNotAllowed', { allowed: allowed.join(', ') })
+			: undefined;
+	}
+	let absolute = true;
+	try {
+		new URL(target);
+	} catch {
+		absolute = false;
+	}
+	if (!absolute || target.includes('#') || /\s/u.test(target) || target.length > 2048)
+		return t('sf.error.tokenTarget');
+	if (allowed.length > 0 && !allowed.includes(target))
+		return t('sf.error.tokenTargetNotAllowed', { allowed: allowed.join(', ') });
+	return undefined;
 }
 
 /** A problem with one redirect URI, or nothing. */

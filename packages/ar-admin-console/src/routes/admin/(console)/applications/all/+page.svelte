@@ -15,6 +15,7 @@
 	import { tenantScope } from '#lib/auth/tenant-scope.svelte.js';
 	import { t } from '#lib/i18n/i18n.svelte.js';
 	import AccountServiceFlowsPage from '#lib/pages/service-flows/AccountServiceFlowsPage.svelte';
+	import { issuerForNewApp } from '#lib/pages/service-flows/tenant-issuer.js';
 	import { loadFederationMappingSets } from '#lib/pages/service-flows/federation-mapping-sets.js';
 	import { provideFlowResources } from '#lib/pages/service-flows/flow-resources-context.js';
 	import { httpSchemaSetting } from '#lib/api/schema-setting.js';
@@ -25,6 +26,7 @@
 		connectionCreation: {
 			previewMetadata: (input, kind, signal) => httpSamlMetadata.preview(input, kind, signal),
 			clients: httpClients,
+			issuer: () => issuerForNewApp(),
 			samlProviders: httpSamlProviders,
 			externalProviders: httpExternalProviders,
 			samlIdentityProviders: httpSamlProviders,

@@ -23,6 +23,11 @@ import {
 	nameOf,
 	partState,
 	redirectUriProblem,
+	sameScopes,
+	scopeList,
+	scopesProblem,
+	scopesTypable,
+	storedScopeList,
 	reviewRows,
 	SHARE_PART,
 	SIGNUP_FLOWS,
@@ -623,5 +628,59 @@ describe('stored choices in the overview', () => {
 		expect(ja.find((row) => row.label === t('sf.row.identifier'))?.value).toBe(
 			t('sf.sp.nameId.persistent')
 		);
+	});
+});
+
+describe('registered scopes typed in the live settings', () => {
+	it('splits at commas and whitespace and drops repeats and empty entries', () => {
+		expect(scopeList('openid, profile,email  openid,,')).toEqual(['openid', 'profile', 'email']);
+		expect(scopeList(null)).toEqual([]);
+		expect(scopeList('  ')).toEqual([]);
+	});
+
+	it('accepts a list with openid and refuses one without it', () => {
+		expect(scopesProblem('openid, profile')).toBeUndefined();
+		expect(scopesProblem('profile, email')).toBe(t('sf.error.scopesOpenid'));
+	});
+
+	it('refuses characters a scope token cannot hold', () => {
+		expect(scopesProblem('openid, pro"file')).toBe(t('sf.error.scopes'));
+		expect(scopesProblem('openid, back\\slash')).toBe(t('sf.error.scopes'));
+		expect(scopesProblem('openid, 日本語')).toBe(t('sf.error.scopes'));
+		expect(scopesProblem('openid, urn:example:read')).toBeUndefined();
+	});
+
+	it('leaves an empty field alone unless scopes are stored', () => {
+		expect(scopesProblem('')).toBeUndefined();
+		expect(scopesProblem(undefined)).toBeUndefined();
+		expect(scopesProblem(' , ', 'openid')).toBe(t('sf.error.scopesRequired'));
+	});
+
+	it('never faults a list that still names the stored scopes', () => {
+		expect(scopesProblem('api:read', 'api:read')).toBeUndefined();
+		expect(scopesProblem('api:read,', 'api:read')).toBeUndefined();
+		expect(scopesProblem('api:read, api:write', 'api:read')).toBe(t('sf.error.scopesOpenid'));
+	});
+
+	it('asks for openid only of a client that signs people in', () => {
+		expect(scopesProblem('api:read', null, false)).toBeUndefined();
+	});
+
+	it('keeps the whole list within what the Admin API takes', () => {
+		const long = Array.from({ length: 33 }, (_, n) => `${n}`.padEnd(256, 'a'));
+		expect(scopesProblem(['openid', ...long].join(', '))).toBe(t('sf.error.scopes'));
+	});
+
+	it('reads stored scopes at whitespace only, and knows which cannot be typed back', () => {
+		expect(storedScopeList('openid api,read')).toEqual(['openid', 'api,read']);
+		expect(scopesTypable('openid api,read')).toBe(false);
+		expect(scopesTypable('openid profile')).toBe(true);
+		expect(scopesTypable(null)).toBe(true);
+	});
+
+	it('treats a reordered list as the same scopes', () => {
+		expect(sameScopes(['a', 'b'], ['b', 'a'])).toBe(true);
+		expect(sameScopes(['a'], ['a', 'b'])).toBe(false);
+		expect(scopesProblem('api:write, api:read', 'api:read api:write')).toBeUndefined();
 	});
 });
