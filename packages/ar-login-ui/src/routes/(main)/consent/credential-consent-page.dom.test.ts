@@ -8,7 +8,7 @@ import { render, waitFor } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLocale } from '$i18n/i18n-svelte';
-import { credentialConsent } from '#lib/views/consent-fixtures';
+import { credentialConsent } from '#lib/views/consent-fixtures.js';
 
 const api = vi.hoisted(() => ({ getData: vi.fn(), submit: vi.fn() }));
 vi.mock('$app/state', () => ({
