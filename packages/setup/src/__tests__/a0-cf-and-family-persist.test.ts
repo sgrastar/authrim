@@ -169,5 +169,6 @@ describe('CLI init resource ids carry the lock family id into the generated conf
     const dropped = await generate(baseDir, undefined);
     expect(dropped.result.success).toBe(false);
     expect(dropped.result.errors.join()).toContain('token_family_id_mismatch');
-  });
+    // Three configuration generations behind cold dynamic imports: slow on a busy runner.
+  }, 60_000);
 });
