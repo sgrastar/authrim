@@ -28,6 +28,8 @@ const AUDITED_MUTATION_ROUTES = [
   'POST /api/account/totp/activate',
   'POST /api/account/totp/backup-codes/regenerate',
   'POST /api/account/totp/options',
+  // Audited by the credential status transition (credential_status audit row, actor = user).
+  'POST /api/account/wallet-credentials/:id/revoke',
 ] as const;
 
 // These routes only issue or consume short-lived navigation/authentication challenges.

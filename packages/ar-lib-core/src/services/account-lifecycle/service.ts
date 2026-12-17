@@ -49,10 +49,28 @@ import {
 
 export const ACCOUNT_LIFECYCLE_MAX_ATTEMPTS = 5;
 
+export interface AccountLifecycleCommittedEvent {
+  tenantId: string;
+  userId: string;
+  /** The lifecycle the account holds after the transition. */
+  lifecycleState: string;
+  /** The version Core records for it (epoch ms); null on a legacy row that never recorded one. */
+  versionMs: number | null;
+  operationId: string;
+  outcome: 'taken' | 'already_applied';
+}
+
 /** The authentication state of one account, as the service drives it. */
 export interface AccountAuthStateFollower {
   /** No authentication state behind it (a caller without one): nothing to settle or check. */
   readonly none?: true;
+  /**
+   * Told after a transition committed in Core (outcome `taken` or `already_applied`, so a retry
+   * of the same operation runs it again), with the lifecycle the account now holds. It rides on
+   * the follower because every writer builds one from its `env`. An error propagates to the
+   * caller of the transition, which retries it. Used to queue end-user credential revocation.
+   */
+  onLifecycleCommitted?(event: AccountLifecycleCommittedEvent): Promise<void>;
   adopt(input: {
     tenantId: string;
     userId: string;
@@ -192,6 +210,7 @@ export async function transitionAccountLifecycleOnCore(
   input: AccountLifecycleTransitionInput
 ): Promise<AccountLifecycleTransitionResult> {
   const report = input.onSessionsEnded;
+  const committedHook = deps.authState.onLifecycleCommitted?.bind(deps.authState);
   if (report) {
     const inner = deps.authState;
     const authState: AccountAuthStateFollower = {
@@ -251,6 +270,16 @@ export async function transitionAccountLifecycleOnCore(
       metadata: { lifecycle_outcome: result.outcome },
     });
     const { converged: _converged, ...answer } = result;
+    if (committedHook && (answer.outcome === 'taken' || answer.outcome === 'already_applied')) {
+      await committedHook({
+        tenantId: input.tenantId,
+        userId: input.userId,
+        lifecycleState: answer.snapshot.lifecycleState,
+        versionMs: answer.versionMs,
+        operationId: input.operationId,
+        outcome: answer.outcome,
+      });
+    }
     return answer;
   }
   throw new AccountLifecycleError('account_status_contended');

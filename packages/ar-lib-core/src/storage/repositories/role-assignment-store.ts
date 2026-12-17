@@ -43,8 +43,19 @@ function rowToRoleAssignment(row: RoleAssignmentRow): RoleAssignment {
 /**
  * RoleAssignmentStore implementation (D1-based)
  */
+/**
+ * Told after an assignment changed (created, updated, deleted) for a subject. Never throws into
+ * the write: it queues an optional end-user credential re-evaluation (the daily re-check covers
+ * a lost one). Other role writers (admin RBAC, identity mapping, JIT, invitations) do not call
+ * it and rely on that re-check.
+ */
+export type RoleAssignmentChangeHook = (tenantId: string, subjectId: string) => Promise<void>;
+
 export class RoleAssignmentStore implements IRoleAssignmentStore {
-  constructor(private adapter: IStorageAdapter) {}
+  constructor(
+    private adapter: IStorageAdapter,
+    private onChanged?: RoleAssignmentChangeHook
+  ) {}
 
   async getRoleAssignment(tenantId: string, assignmentId: string): Promise<RoleAssignment | null> {
     const results = await this.adapter.query<RoleAssignmentRow>(
@@ -112,6 +123,7 @@ export class RoleAssignmentStore implements IRoleAssignmentStore {
     );
     if (inserted?.rowsAffected !== 1) throw new SubjectRemovedError();
 
+    await this.onChanged?.(newAssignment.tenant_id, newAssignment.subject_id);
     return newAssignment;
   }
 
@@ -151,14 +163,20 @@ export class RoleAssignmentStore implements IRoleAssignmentStore {
       ]
     );
 
+    await this.onChanged?.(tenantId, existing.subject_id);
     return updated;
   }
 
   async deleteRoleAssignment(tenantId: string, assignmentId: string): Promise<void> {
+    // The subject is read only when someone listens (the delete itself does not need it).
+    const existing = this.onChanged
+      ? await this.getRoleAssignment(tenantId, assignmentId).catch(() => null)
+      : null;
     await this.adapter.execute('DELETE FROM role_assignments WHERE tenant_id = ? AND id = ?', [
       tenantId,
       assignmentId,
     ]);
+    if (existing) await this.onChanged?.(tenantId, existing.subject_id);
   }
 
   // ==========================================================================

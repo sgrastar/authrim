@@ -620,7 +620,51 @@ export interface ExtendedConsentScreenData extends ConsentScreenData {
    * The protocol of the request: a SAML SP's screen has no scopes or roles, and its
    * `client` is the SP (client_id = its entity ID). Absent: OIDC.
    */
-  protocol?: 'oidc' | 'saml';
+  protocol?: 'oidc' | 'saml' | 'credential';
+  /**
+   * An end user's identity credential consent (`protocol: 'credential'`): what the wallet would be
+   * given, or why it cannot be.
+   */
+  credential_consent?: ConsentCredentialScreen;
+}
+
+/** The refusals the credential consent screen can show instead of the claims. */
+export type ConsentCredentialRefusal =
+  /** Nothing to put in the credential (no name, birth date or verified email). */
+  | 'no_claims'
+  /** The user does not qualify (the reason is not disclosed). */
+  | 'not_eligible'
+  /** The values changed since the screen was prepared: start again from the wallet. */
+  | 'claims_changed'
+  /** The issuer could not be reached; start again from the wallet later. */
+  | 'unavailable';
+
+/** One claim of the identity credential on the consent screen. */
+export interface ConsentCredentialClaim {
+  /** `given_name`, `family_name`, `email` or `birthdate`. */
+  name: string;
+  /** The value that would be issued; absent when the claim is not included. */
+  value?: string;
+  /** False: not part of the credential (an unverified or absent email, a missing value). */
+  included: boolean;
+}
+
+export interface ConsentCredentialScreen {
+  /** The wallet app's name (its allowlist label). */
+  wallet_name: string;
+  /** The credential issuer (this tenant's issuer URL): who issues it. */
+  issuer: string;
+  /** The claims, in a fixed order; empty with a `refusal`. */
+  claims: ConsentCredentialClaim[];
+  validity_days: number;
+  /**
+   * Proof that the claims were presented: returned only with the values (never with a refusal),
+   * bound to the challenge and the claim set, and required back on the approval
+   * (`credential_presentation_key`).
+   */
+  presentation_key?: string;
+  /** Present instead of an approval: the screen offers a single way back to the wallet. */
+  refusal?: ConsentCredentialRefusal;
 }
 
 /**

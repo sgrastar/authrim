@@ -47,6 +47,11 @@ describe('admin step-up catalog coverage', () => {
     expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_credentials.revoke_by_wallet')).toBe(true);
   });
 
+  it('never switches off or exempts the credential event requeue and re-evaluation', () => {
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_credentials.requeue_event')).toBe(true);
+    expect(ADMIN_STEP_UP_ALWAYS_ENFORCED.has('end_user_credentials.reevaluate')).toBe(true);
+  });
+
   const text = SOURCES.flatMap(sources)
     .map((path) => readFileSync(path, 'utf8'))
     .join('\n');

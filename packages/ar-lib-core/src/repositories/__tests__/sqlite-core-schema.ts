@@ -1,3 +1,6 @@
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
   listMigrationSourceFiles,
@@ -48,6 +51,42 @@ export function sqliteAdapter(
   for (const file of files) {
     db.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));
   }
+  return { db, adapter: adapterOver(db) };
+}
+
+/**
+ * The fresh-install Core schema migrated once per process (per test file under vitest's
+ * isolation) into a file; every call opens its own copy. The migrations are the slow part, a file
+ * copy is not. `db.close()` also deletes the copy.
+ */
+let templateDirectory: string | null = null;
+let templatePath: string | null = null;
+let templateCopies = 0;
+
+export function sqliteCoreFromTemplate(): { db: DatabaseSync; adapter: DatabaseAdapter } {
+  if (templatePath === null) {
+    templateDirectory = mkdtempSync(join(tmpdir(), 'authrim-core-template-'));
+    templatePath = join(templateDirectory, 'template.sqlite');
+    const migrations = MIGRATIONS.core;
+    const template = new DatabaseSync(templatePath);
+    for (const file of ['001_0_5_0_core_baseline.sql', ...migrationsAfterBaseline(migrations)]) {
+      template.exec(renderPortableMigrationSql(readMigrationSource(migrations, file), 'sqlite'));
+    }
+    template.close();
+  }
+  templateCopies += 1;
+  const copyPath = join(templateDirectory as string, `copy-${templateCopies}.sqlite`);
+  copyFileSync(templatePath, copyPath);
+  const db = new DatabaseSync(copyPath);
+  const close = db.close.bind(db);
+  db.close = () => {
+    close();
+    rmSync(copyPath, { force: true });
+  };
+  return { db, adapter: adapterOver(db) };
+}
+
+function adapterOver(db: DatabaseSync): DatabaseAdapter {
   const run = (statement: PreparedStatement) => {
     const changes = Number(db.prepare(statement.sql).run(...values(statement.params)).changes);
     return { success: true, rowsAffected: changes };
@@ -80,7 +119,7 @@ export function sqliteAdapter(
       }
     },
   } as unknown as DatabaseAdapter;
-  return { db, adapter };
+  return adapter;
 }
 
 /**

@@ -31,6 +31,7 @@ import {
   parseEndUserGrantClaim,
   WALLET_GRANT_SUBJECT_TYPE_CLAIM,
   walletGrantMatches,
+  walletScopesAreExclusive,
 } from '../wallet-grants';
 import {
   WALLET_ALLOWLIST_SCOPES,
@@ -382,6 +383,32 @@ describe('the end-user grant claim (1C C3)', () => {
     for (const value of bad) expect(parseEndUserGrantClaim(value)).toBeUndefined();
     for (const value of [undefined, null, 'x', 5, [], [valid]]) {
       expect(parseEndUserGrantClaim(value)).toBeUndefined();
+    }
+  });
+});
+
+describe('walletScopesAreExclusive (C9)', () => {
+  it('is true without the identity scope, whatever else is asked (the administrator path is unchanged)', () => {
+    for (const scope of ['', 'openid', ADMIN, `openid ${ADMIN}`, `${ADMIN} email`]) {
+      expect(walletScopesAreExclusive(scope), scope).toBe(true);
+    }
+  });
+
+  it('is true only when the identity scope stands alone, on any whitespace', () => {
+    expect(walletScopesAreExclusive(IDENTITY)).toBe(true);
+    expect(walletScopesAreExclusive(`  ${IDENTITY}\t`)).toBe(true);
+  });
+
+  it('is false when the identity scope rides with anything else', () => {
+    for (const scope of [
+      `${IDENTITY} openid`,
+      `openid\t${IDENTITY}`,
+      `${ADMIN} ${IDENTITY}`,
+      `${IDENTITY}\n${ADMIN}`,
+      // A repeated scope is not "exactly the one scope": refused, not normalised.
+      `${IDENTITY} ${IDENTITY}`,
+    ]) {
+      expect(walletScopesAreExclusive(scope), scope).toBe(false);
     }
   });
 });

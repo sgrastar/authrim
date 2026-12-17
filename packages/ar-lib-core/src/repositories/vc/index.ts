@@ -41,6 +41,7 @@ export type {
   IssuedCredentialFilterOptions,
   CredentialStatus,
   EndUserCredentialReview,
+  EndUserHolderCredentialRow,
   EndUserCredentialReviewPage,
   EndUserCredentialPageOptions,
 } from './issued-credential';

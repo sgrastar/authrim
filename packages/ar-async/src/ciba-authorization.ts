@@ -18,6 +18,7 @@ import {
   getClientCached,
   getClientAllowedScopes,
   parseScopeList,
+  includesWalletOnlyScope,
   createErrorResponse,
   AR_ERROR_CODES,
   getLogger,
@@ -248,6 +249,10 @@ export async function cibaAuthorizationHandler(c: Context<{ Bindings: Env }>) {
     // CIBA may only request scopes registered for this client.
     const requestedScopes = parseScopeList(scope);
     const allowedScopes = getClientAllowedScopes(clientMetadata);
+    // The credential scopes are the wallets' alone, whatever the client is registered for.
+    if (includesWalletOnlyScope(scope)) {
+      return createErrorResponse(c, AR_ERROR_CODES.CLIENT_NOT_ALLOWED_SCOPE);
+    }
     if (
       !requestedScopes.includes('openid') ||
       requestedScopes.some((requested) => !allowedScopes.includes(requested))

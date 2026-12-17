@@ -950,6 +950,16 @@ import {
   processScheduledEndUserCredentialRevocation,
   pruneScheduledEndUserCredentialRevocationEvents,
 } from './end-user-credential-revocation-outbox';
+import { listEndUserRevocationTenantPage } from './end-user-revocation-tenants';
+import {
+  listAccountWalletCredentialsHandler,
+  revokeAccountWalletCredentialHandler,
+} from './account-wallet-credentials';
+import {
+  adminEndUserEventRequeueHandler,
+  adminEndUserEventsListHandler,
+  adminEndUserReevaluateHandler,
+} from './end-user-credential-events-admin';
 import { noRetryDatabaseAdapter } from './account-store-resolver';
 import { processStatementConsentProjectionJobs } from './statement-consent-projection-jobs';
 import { processTenantDisasterRecoveryLookupReprojection } from './tenant-disaster-recovery-lookup';
@@ -1625,6 +1635,8 @@ app.post('/api/account/totp/activate', activateAccountTotpCredentialHandler);
 app.post('/api/account/totp/backup-codes/regenerate', regenerateAccountTotpBackupCodesHandler);
 app.patch('/api/account/totp/:id', updateAccountTotpCredentialHandler);
 app.delete('/api/account/totp/:id', deleteAccountTotpCredentialHandler);
+app.get('/api/account/wallet-credentials', listAccountWalletCredentialsHandler);
+app.post('/api/account/wallet-credentials/:id/revoke', revokeAccountWalletCredentialHandler);
 app.get('/api/account/devices', listMyDevicesHandler);
 app.patch('/api/account/devices/:id', updateMyDeviceHandler);
 app.delete('/api/account/devices/:id', deleteMyDeviceHandler);
@@ -4088,6 +4100,12 @@ app.post(
   '/api/admin/credential-issuance/end-user/revoke-by-wallet',
   adminEndUserRevokeByWalletHandler
 );
+app.get('/api/admin/credential-issuance/end-user/events', adminEndUserEventsListHandler);
+app.post(
+  '/api/admin/credential-issuance/end-user/events/:id/requeue',
+  adminEndUserEventRequeueHandler
+);
+app.post('/api/admin/credential-issuance/end-user/reevaluate', adminEndUserReevaluateHandler);
 app.get('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuanceGetHandler);
 app.put('/api/admin/credential-issuance/pre-authorized', adminPreAuthorizedIssuancePutHandler);
 app.get('/api/admin/client-trust-policies', adminClientTrustPoliciesListHandler);
@@ -4685,14 +4703,11 @@ async function handleCoveredScheduled(
       });
     }
     try {
-      const page = await listMaintenanceTenantIds(
-        env,
-        log,
-        'jobs:end-user-credential-revocation:tenant-cursor'
-      );
+      // Tenant ids only: one tenant's unavailable shard must not stop this job's page.
+      const page = await listEndUserRevocationTenantPage(env);
       await processScheduledEndUserCredentialRevocation(
         env,
-        endUserRevocationTenantIds(page.targets),
+        page.tenantIds,
         (tenantId) => resolveEndUserRevocationMetadataAdapter(env, tenantId),
         log.module('END-USER-CREDENTIAL-REVOCATION')
       );
