@@ -11,6 +11,7 @@ export * from './tier2-bound';
 export * from './mint-bound';
 export * from './grant-subject';
 export * from './grant-admission';
+export * from './presented-grant';
 export * from './producer-bound';
 export * from './derived-session';
 export {

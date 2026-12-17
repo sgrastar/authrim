@@ -137,7 +137,7 @@ import type { CachedUser, CachedConsent } from '@authrim/ar-lib-core';
 import type { Session, SessionData, PARRequestData } from '@authrim/ar-lib-core';
 import type { PublicJWK, JWKS } from '@authrim/ar-lib-core';
 import { isSigningJWK } from '@authrim/ar-lib-core';
-import { safeFetch, safeFetchJson } from '@authrim/ar-lib-core';
+import { safeFetch, safeFetchJson, surfaceRefusal } from '@authrim/ar-lib-core';
 import { validateAuthorizationDetails } from '@authrim/ar-lib-core';
 import {
   admitGrant,
@@ -2167,6 +2167,15 @@ export async function authorizeHandler(c: Context<{ Bindings: Env }>) {
 
             publicKey = (await importJWK(signingKey, alg)) as CryptoKey;
           } else if (clientResult.jwks_uri && typeof clientResult.jwks_uri === 'string') {
+            // Early-check hook: a surface that does not mount jwks_uri fetches refuses before any
+            // fetch (a no-op on Cloudflare, which mounts everything).
+            const jwksUriRefusal = surfaceRefusal(c.env, 'client_jwks_uri');
+            if (jwksUriRefusal !== null) {
+              return c.json(
+                { error: 'invalid_request_object', error_description: jwksUriRefusal },
+                400
+              );
+            }
             // Fetch JWKS from jwks_uri
             // SSRF protection: Block requests to internal addresses
             if (isInternalUrl(clientResult.jwks_uri)) {

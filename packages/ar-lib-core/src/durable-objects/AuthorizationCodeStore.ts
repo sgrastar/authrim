@@ -18,6 +18,13 @@
  *
  * Configuration Priority:
  * - KV (AUTHRIM_CONFIG namespace) > Environment variable > Default value
+ *
+ * Grant authority (A0): this object is the single source of a code's grant bound, its revocation
+ * obligations and their settlement. Settlement needs a versioned acknowledgement from
+ * TokenRevocationStore plus a confirming write; until monotonic semantics are proven, an
+ * obligation is retried from a durable alarm. Deployment precondition: the `ar-lib-core` Worker
+ * deploys with immediate Durable Object code update (Setup sets it; a hand-run `wrangler deploy`
+ * outside Setup is not guarded).
  */
 
 import { DurableObject } from 'cloudflare:workers';

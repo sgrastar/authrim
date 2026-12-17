@@ -327,6 +327,16 @@ export async function credentialRoute(c: Context<{ Bindings: Env }>): Promise<Re
           'credential_configuration_id is not authorized by the access token'
         );
       }
+      // A0: an end-user grant must still be admitted against the account's revocation epoch;
+      // an unreadable state is retried by the wallet, as an unknown revocation.
+      if (opToken.subjectType === 'end_user') {
+        if (opToken.grantAdmission === 'unavailable') {
+          return vciError(c, 424, 'temporarily_unavailable');
+        }
+        if (opToken.grantAdmission !== 'admitted') {
+          return invalidDpopTokenError(c, 'invalid_token');
+        }
+      }
     } else if (configuration.id !== tokenResult.credentialConfigurationId) {
       return vciError(
         c,

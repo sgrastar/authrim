@@ -12,6 +12,8 @@
 import { decodeProtectedHeader, importJWK, jwtVerify, type JWK } from 'jose';
 import type { Env } from '../../types';
 import {
+  admitPresentedAccessToken,
+  presentedAccountFromUserId,
   buildDOInstanceName,
   createLogger,
   findOAuthClientConsentRevocation,
@@ -65,6 +67,11 @@ export type OpTokenResult =
        */
       purpose?: WalletGrantPurpose;
       subjectType?: WalletGrantSubjectType;
+      /**
+       * An end-user grant only: its admission against the account's revocation epoch (A0). The
+       * credential endpoint enforces it once the configuration accepts the grant.
+       */
+      grantAdmission?: 'admitted' | 'refused' | 'unavailable';
     }
   | { valid: false; error: string };
 
@@ -118,13 +125,17 @@ export async function validateOpAccessToken(
     );
     if (!jwk) return fail('Unknown signing key');
 
-    const { payload } = await jwtVerify(accessToken, await importJWK(jwk, header.alg), {
-      issuer: input.issuer,
-      audience: input.issuer,
-      algorithms: OP_ACCESS_TOKEN_ALGORITHMS,
-      clockTolerance: CLOCK_TOLERANCE_SECONDS,
-      currentDate: input.now === undefined ? undefined : new Date(input.now),
-    });
+    const { payload, protectedHeader } = await jwtVerify(
+      accessToken,
+      await importJWK(jwk, header.alg),
+      {
+        issuer: input.issuer,
+        audience: input.issuer,
+        algorithms: OP_ACCESS_TOKEN_ALGORITHMS,
+        clockTolerance: CLOCK_TOLERANCE_SECONDS,
+        currentDate: input.now === undefined ? undefined : new Date(input.now),
+      }
+    );
 
     // The audience is exactly the credential issuer (a token for several targets is not ours).
     if (Array.isArray(payload.aud) && payload.aud.length !== 1) return fail('Invalid audience');
@@ -173,6 +184,25 @@ export async function validateOpAccessToken(
       }
       grant = { purpose: purposeClaim, subjectType: subjectTypeClaim };
     }
+    // A0 (base-drift item 4): an end-user grant is admitted against the account's revocation
+    // epoch, on the header and payload this verification parsed. No end-user wallet token
+    // predates the bound, so an unmarked one (nothing compared) is refused. Administrator grants
+    // are not accounts and take no read.
+    let grantAdmission: 'admitted' | 'refused' | 'unavailable' | undefined;
+    if (grant?.subjectType === 'end_user') {
+      const admission = await admitPresentedAccessToken(env as unknown as CoreEnv, {
+        tenantId: input.tenantId,
+        header: protectedHeader,
+        payload: payload as Record<string, unknown>,
+        account: presentedAccountFromUserId(account.userId),
+      });
+      grantAdmission =
+        admission.outcome === 'unavailable'
+          ? 'unavailable'
+          : admission.outcome === 'allow' && admission.admitted
+            ? 'admitted'
+            : 'refused';
+    }
     return {
       valid: true,
       userId: account.userId,
@@ -183,6 +213,7 @@ export async function validateOpAccessToken(
       jkt: cnf.jkt,
       expiresAt: payload.exp,
       ...(grant ?? {}),
+      ...(grantAdmission !== undefined && { grantAdmission }),
     };
   } catch (error) {
     log.warn('OP access token validation failed', { reason: (error as Error).name });

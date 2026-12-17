@@ -8,6 +8,8 @@
 import { SignJWT, jwtVerify, importPKCS8, importJWK } from 'jose';
 import type { JWK, CryptoKey, JWTPayload } from 'jose';
 import { generateSecureRandomString } from './crypto';
+import { attachVerifiedProtectedHeader } from './verified-header';
+export { verifiedProtectedHeader } from './verified-header';
 import type { IDTokenClaims } from '../types/oidc';
 import type { OIDCSigningAlgorithm } from './oidc-signing';
 import {
@@ -280,12 +282,15 @@ export async function verifyToken(
     );
   }
 
-  const { payload } = await jwtVerify(token, publicKey, {
+  const { payload, protectedHeader } = await jwtVerify(token, publicKey, {
     issuer,
     // Only include audience in options if provided and not skipping
     ...(audience && !skipAudienceCheck && { audience }),
     algorithms: [...algorithms],
   });
+  // The header this verification parsed, for checks that must read the same parse as the
+  // signature (the grant bound).
+  attachVerifiedProtectedHeader(payload, protectedHeader);
 
   return payload;
 }

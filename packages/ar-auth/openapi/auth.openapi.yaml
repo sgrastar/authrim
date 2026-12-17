@@ -98,6 +98,14 @@ paths:
         resource/audience values and configured resource restrictions return invalid_target.
         The selected target, or the client default when omitted, is pinned through login and consent
         continuations into the authorization code. Token exchange cannot retarget that grant.
+        A0 grant bounds: reusing an existing sign-in (prompt=none or a session without a new
+        login) admits the session's account against its revocation epoch first; a session from
+        before a later suspension, lock, deletion or revoke-all answers login_required, and an
+        account or authentication state that cannot be read answers temporarily_unavailable. A
+        signed request object whose client registers a jwks_uri is refused with
+        invalid_request_object (error_description client_jwks_uri_unavailable) before any fetch
+        on a runtime whose protocol surface does not mount jwks_uri fetches; Cloudflare mounts
+        everything, so nothing changes there.
         Rejects response types that are disabled by the tenant OIDC policy. Internal consent
         continuations are accepted only from the originating live session and browser binding.
         With tenant assurance enabled, a default FAL of FAL3 (with fal3_requires_par) accepts only
@@ -1338,6 +1346,11 @@ paths:
         The credential is not an access token or a browser session. Only completed Flow responses
         return the one-time final direct_auth_artifact for /token or the managed session exchange.
         Email ownership verification does not create or switch accounts, or increase authentication assurance.
+        A0 grant bounds: a passkey proof records when it was made; the account is admitted
+        against its revocation epoch before the session and the final artifact are made, and
+        again before they are published. A proof from before a later suspension, lock, deletion
+        or revoke-all, or with a malformed bound, answers 403 invalid_grant; an account state
+        that cannot be read answers 503 temporarily_unavailable.
       security: []
       parameters:
         - name: interaction_id
@@ -2623,6 +2636,13 @@ paths:
         can establish the internal session needed to run their configured Flow.
         Disallowed methods return access_denied (403);
         Flow assignment storage failures return temporarily_unavailable (503).
+        With A0 grant bounds, a passkey artifact carries its proof bound and the session is derived
+        from it; an artifact whose bound is malformed or differs from its Flow completion answers
+        400 invalid_grant, a proof from before a later suspension, lock, deletion or revoke-all
+        answers 400 invalid_grant with error_details.code DIRECT_SESSION_GRANT_REVOKED (or
+        DIRECT_SESSION_ACCOUNT_NOT_ACTIVE), and a session or authentication state that cannot be
+        read answers 503 temporarily_unavailable with Retry-After. An artifact without a bound
+        (issued before grant bounds, or by a method without one) is handled as before.
         Credential authentication requires a completed guest upgrade. Uncommitted or deleting
         guest accounts cannot receive a regular authentication artifact or session. Unavailable
         lifecycle state returns temporarily_unavailable (503).

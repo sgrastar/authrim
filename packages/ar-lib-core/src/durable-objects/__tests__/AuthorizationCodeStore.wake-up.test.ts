@@ -1064,8 +1064,10 @@ describe('family settlement results carry the observed obligation revision (§3.
     const wrapper = new Proxy(real, {
       get(target, property, receiver) {
         if (property !== 'settleFamilyObligationRpc') {
-          const value = Reflect.get(target, property, receiver);
-          return typeof value === 'function' ? value.bind(target) : value;
+          const value: unknown = Reflect.get(target, property, receiver);
+          return typeof value === 'function'
+            ? (value as (...args: unknown[]) => unknown).bind(target)
+            : value;
         }
         return async (input: { firstJti: string; ownerHint?: string }) => {
           const result = await target.settleFamilyObligationRpc(input);
@@ -1168,12 +1170,12 @@ describe('family settlement results carry the observed obligation revision (§3.
     });
 
     // Stored without the field: revision 0.
-    expect(applyFamilySettlements(row(pending), absentAt(0), NOW)!.obligations![0]).toMatchObject({
+    expect(applyFamilySettlements(row(pending), absentAt(0), NOW)!.obligations[0]).toMatchObject({
       state: 'settled',
       outcome: 'absent',
     });
     expect(
-      applyFamilySettlements(row({ ...pending, revision: 2 }), absentAt(2), NOW)!.obligations![0]
+      applyFamilySettlements(row({ ...pending, revision: 2 }), absentAt(2), NOW)!.obligations[0]
     ).toMatchObject({ state: 'settled', outcome: 'absent', revision: 2 });
     // An older revision is dropped for every outcome: pending, due now, attempts unchanged.
     for (const outcome of ['absent', 'revoked', 'replaced'] as const) {
@@ -1181,7 +1183,7 @@ describe('family settlement results carry the observed obligation revision (§3.
         row({ ...pending, revision: 2, nextAttemptAtMs: NOW + 60_000 }),
         new Map([[RT, { firstJti: RT, revision: 1, outcome }]]),
         NOW
-      )!.obligations![0];
+      )!.obligations[0];
       expect(dropped).toEqual({ ...pending, revision: 2, nextAttemptAtMs: NOW });
     }
   });

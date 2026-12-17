@@ -79,6 +79,11 @@
       "required": true
     },
     {
+      "name": "SESSION_REVOCATION_STORE",
+      "kind": "durable_object_namespace",
+      "required": true
+    },
+    {
       "name": "LOGGING_DELIVERY_CRITICAL_QUEUE",
       "kind": "queue",
       "required": false

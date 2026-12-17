@@ -56,10 +56,19 @@ paths:
       tags:
         - UserInfo
       summary: Return OIDC claims for the bearer access token.
+      description: >
+        A0 grant bounds: an access token marked with the authrim_gb protected header parameter is
+        admitted against its account's revocation epoch: one issued before a later suspension,
+        lock, deletion or revoke-all, or with a malformed bound, answers 401 invalid_token. An
+        unmarked token (issued before grant bounds, or by an older deployment) keeps the earlier
+        checks only. An account or authentication state that cannot be read answers 503
+        temporarily_unavailable.
       responses:
         '200':
           $ref: '#/components/responses/UserInfo'
         '401':
+          $ref: '#/components/responses/Error'
+        '503':
           $ref: '#/components/responses/Error'
       security:
         - bearerAuth: []
@@ -67,10 +76,19 @@ paths:
       tags:
         - UserInfo
       summary: Return OIDC claims for the bearer access token.
+      description: >
+        A0 grant bounds: an access token marked with the authrim_gb protected header parameter is
+        admitted against its account's revocation epoch: one issued before a later suspension,
+        lock, deletion or revoke-all, or with a malformed bound, answers 401 invalid_token. An
+        unmarked token (issued before grant bounds, or by an older deployment) keeps the earlier
+        checks only. An account or authentication state that cannot be read answers 503
+        temporarily_unavailable.
       responses:
         '200':
           $ref: '#/components/responses/UserInfo'
         '401':
+          $ref: '#/components/responses/Error'
+        '503':
           $ref: '#/components/responses/Error'
       security:
         - bearerAuth: []
@@ -105,6 +123,12 @@ paths:
       tags:
         - Customer Profiles
       summary: Return a protected customer profile.
+      description: >
+        A grant token marked with the authrim_gb protected header parameter is admitted against
+        its account's revocation epoch (A0 grant bounds), also for masked and summary grants that
+        may otherwise be verified offline: one issued before a later suspension, lock, deletion or
+        revoke-all, or whose account state cannot be read, gets no offline decision, so the
+        request is refused unless the online check admits it. Unmarked tokens are unchanged.
       parameters:
         - name: userId
           in: path

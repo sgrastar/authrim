@@ -6,7 +6,7 @@
  * |-------------------------|------------------------------------------------------------|-----------|
  * | `non_account_principal` | client, machine or admin-agent principal (incl. downscope) | none      |
  * | `non_user_elevation`    | an elevation whose target subject is not a user            | none      |
- * | `external_subject`      | an external issuer asserted the sub, no sealed reference   | never an account: none; former account: deny; current account: admission (the caller resolves which, as today) |
+ * | `external_subject`      | an external issuer asserted the sub, no sealed reference   | no account route: none (no epoch read); an account route: admission |
  * | `account`               | otherwise                                                  | open the sealed reference (invalid: deny; unavailable: 503), then admission |
  */
 import type { Env } from '../../types/env';

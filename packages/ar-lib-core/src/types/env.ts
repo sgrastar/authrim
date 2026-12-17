@@ -489,6 +489,8 @@ export interface Env extends LogIcebergSettingsEnv {
   SAML_RUNTIME_PORTS?: SAMLRuntimePorts;
   /** Optional tenant-scoped sign-in state ports for non-Worker runtimes. */
   AUTH_RUNTIME_PORTS?: AuthRuntimePorts;
+  /** The OIDC protocol surface a runtime mounts; absent on Cloudflare (everything mounted). */
+  OIDC_PROTOCOL_SURFACE?: import('../utils/protocol-surface').OidcProtocolSurface;
   /** Optional HAIP / administrator-credential ports for non-Worker runtimes (absent on Cloudflare). */
   VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */

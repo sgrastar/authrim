@@ -147,6 +147,7 @@ export * from './utils/issuer';
 export * from './utils/jwe';
 export * from './utils/request-object-encryption';
 export * from './utils/jwt';
+export * from './utils/protocol-surface';
 export * from './utils/own-assertion';
 export * from './utils/do-capability';
 export * from './utils/internal-signed-state';
