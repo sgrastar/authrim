@@ -374,6 +374,25 @@ export const enServiceFlows: Record<keyof typeof jaServiceFlows, string> = {
 	'sf.import.usingFile': 'Using {file}, chosen earlier.',
 
 	'sf.rp.nameHint': 'Shown to your admins and on the consent screen.',
+	'sf.rp.scopesHint':
+		'The scopes the app may request, separated by commas. Example: openid, profile, email',
+	'sf.rp.scopesOverridden':
+		'“Scopes for Client Credentials” is set. Sign-in is checked against that list instead.',
+	'sf.rp.scopesRequestable':
+		'This app has a separate list of requestable scopes registered. Sign-in is checked against that list, and changes here do not apply.',
+	'sf.rp.scopesComma':
+		'A registered scope contains a comma, so the scopes cannot be edited here. Change them through the Admin API.',
+	'sf.row.tokenTarget': 'Access token target',
+	'sf.rp.tokenTargetHint':
+		'The URL access tokens are issued for (aud) when the app names no resource. For an app that only signs people in and reads UserInfo, enter this tenant’s issuer (for an app that connects through a custom domain, that domain’s issuer).',
+	'sf.rp.tokenTargetMissing':
+		'No target is set. Until one is, tokens are issued only when the app sends a resource. For sign-in only, enter this tenant’s issuer.',
+	'sf.error.tokenTarget':
+		'Enter an absolute URI (for example https://id.example.com) with no # and no spaces.',
+	'sf.error.tokenTargetNotAllowed': 'This app’s tokens may only go to: {allowed}',
+	'sf.error.scopes': 'A scope contains a character that is not allowed, or there are too many.',
+	'sf.error.scopesOpenid': 'Sign-in needs openid.',
+	'sf.error.scopesRequired': 'Enter at least one scope.',
 	'sf.rp.issuerNote':
 		'The issuer is this tenant’s own. It is the same for every app and cannot be changed here.',
 	'sf.rp.redirectHint': 'Where Authrim sends people back after they sign in. Exact addresses only.',
