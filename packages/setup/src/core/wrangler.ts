@@ -37,6 +37,7 @@ import {
 import { resolveRegisteredSchemaReferences } from './release-migrations.js';
 import type { ActivePluginRunnerResourceBinding } from './plugin-resource-deployment-projection.js';
 import { MANAGED_WORKER_DEPLOY_BUILD_COMMAND } from './managed-worker-deploy.js';
+import { parseTokenFamilyIdList, TOKEN_FAMILY_ID_VAR } from './token-family-id.js';
 
 // =============================================================================
 // Types
@@ -52,12 +53,15 @@ export interface ResourceIds {
   registeredSchemaReferences?: string[];
   controlKeyState?: ControlKeyState;
   pluginRunnerResources?: ActivePluginRunnerResourceBinding[];
+  /** AUTHRIM_TOKEN_FAMILY_ID from the lock, emitted into every Worker's vars. */
+  tokenFamilyId?: string;
 }
 
 export function buildResourceIdsFromLock(lock: AuthrimLock, config?: AuthrimConfig): ResourceIds {
   return {
     ...(lock.logArchive ? { logArchive: lock.logArchive } : {}),
     ...(lock.logArchiveCold ? { logArchiveCold: lock.logArchiveCold } : {}),
+    ...(lock.tokenFamilyId !== undefined ? { tokenFamilyId: lock.tokenFamilyId } : {}),
     d1: Object.fromEntries(
       Object.entries(lock.d1 || {}).map(([key, value]) => [key, { id: value.id, name: value.name }])
     ),
@@ -99,6 +103,8 @@ export interface WranglerConfig {
   pipelines?: Array<{ binding: string; stream: string }>;
   durable_objects?: {
     bindings: Array<{ name: string; class_name: string; script_name?: string }>;
+    /** Only on ar-lib-core: every deployment of it updates active objects immediately. */
+    code_update_strategy?: { mode: 'immediate' };
   };
   migrations?: Array<{ tag: string; new_sqlite_classes?: string[] }>;
   vars: Record<string, string>;
@@ -473,9 +479,12 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'CIBA_REQUEST_STORE',
     'DEVICE_SECRET_ROUTE_STORE',
   ],
+  // SESSION_REVOCATION_STORE: grant admission of marked access tokens (A0) reads the account's
+  // authentication state (revocation epoch).
   'ar-userinfo': [
     'KEY_MANAGER',
     'SESSION_STORE',
+    'SESSION_REVOCATION_STORE',
     'RATE_LIMITER',
     'DPOP_JTI_STORE',
     'TOKEN_REVOCATION_STORE',
@@ -513,12 +522,14 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
   // RATE_LIMITER: the Check API counts each client's requests atomically (fails closed if absent).
   // KEY_MANAGER, DPOP_JTI_STORE, TOKEN_REVOCATION_STORE: the Check API's self contract verifies
   // end-user access tokens as the other protected resources (UserInfo) do; revocation fails closed.
+  // SESSION_REVOCATION_STORE: grant admission of marked access tokens (A0).
   'ar-policy': [
     'PERMISSION_CHANGE_HUB',
     'RATE_LIMITER',
     'KEY_MANAGER',
     'DPOP_JTI_STORE',
     'TOKEN_REVOCATION_STORE',
+    'SESSION_REVOCATION_STORE',
   ],
   // RATE_LIMITER: the Admin API write limit (the same counter ar-management uses) on the SAML
   // admin routes, which ar-router sends here directly.
@@ -554,8 +565,9 @@ const COMPONENT_DO_BINDINGS: Record<WorkerComponent, string[]> = {
     'LITE_TXN_STORE',
   ],
   // DPOP_JTI_STORE: the HAIP credential endpoint records DPoP proofs and OP access token ids once.
-  // SESSION_REVOCATION_STORE: the end-user credential's eligibility reads the account's
-  // authentication state (lifecycle version and sign-in methods) there.
+  // SESSION_REVOCATION_STORE: the account's authentication state, read by grant admission of
+  // marked access tokens (A0) at the credential endpoint and the attribute verification
+  // middleware, and by the end-user credential's eligibility (lifecycle version, sign-in methods).
   'ar-vc': [
     'KEY_MANAGER',
     'RATE_LIMITER',
@@ -1013,6 +1025,9 @@ export function generateWranglerConfig(
         name: dob.name,
         class_name: dob.className,
       })),
+      // A hand `wrangler deploy` of this config sends the strategy too (see
+      // workerDeploymentCodeUpdateStrategy in cloudflare.ts).
+      code_update_strategy: { mode: 'immediate' },
     };
 
     if (options.includeDurableObjectMigrations !== false) {
@@ -1512,6 +1527,12 @@ export function generateWranglerConfig(
     wranglerConfig.vars['AUTHRIM_REPLICATION_WRITER'] = JSON.stringify(
       config.features.replicationWriter
     );
+  }
+
+  if (resourceIds.tokenFamilyId !== undefined) {
+    // Every Worker that signs or verifies own tokens reads it; all core Workers get the same list.
+    parseTokenFamilyIdList(resourceIds.tokenFamilyId);
+    wranglerConfig.vars[TOKEN_FAMILY_ID_VAR] = resourceIds.tokenFamilyId;
   }
 
   if (options.local) {
@@ -2263,6 +2284,11 @@ export function toToml(config: WranglerConfig, envName?: string): string {
         }
         lines.push('');
       }
+      if (config.durable_objects.code_update_strategy) {
+        lines.push(`[env.${envName}.durable_objects.code_update_strategy]`);
+        lines.push(`mode = "${config.durable_objects.code_update_strategy.mode}"`);
+        lines.push('');
+      }
     }
 
     // Environment variables
@@ -2470,6 +2496,11 @@ export function toToml(config: WranglerConfig, envName?: string): string {
         if (dob.script_name) {
           lines.push(`script_name = "${dob.script_name}"`);
         }
+        lines.push('');
+      }
+      if (config.durable_objects.code_update_strategy) {
+        lines.push('[durable_objects.code_update_strategy]');
+        lines.push(`mode = "${config.durable_objects.code_update_strategy.mode}"`);
         lines.push('');
       }
     }

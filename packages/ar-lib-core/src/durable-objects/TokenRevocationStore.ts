@@ -15,6 +15,13 @@
  * - ✅ Atomic operations (no race conditions)
  * - ✅ Automatic cleanup of expired entries
  * - ✅ Better performance (in-memory + persistent storage)
+ *
+ * Monotonic expiry (max-expiry-v1): a write never shortens a live marker. `expiresAt` becomes
+ * max(existing, now + ttl); the first `revokedAt` is kept and the reason changes only when the
+ * expiry grows. `/revoke` and `/bulk-revoke` acknowledge it with `semantics: 'max-expiry-v1'`
+ * and the resulting `expiresAt` (per JTI for bulk), which previous code cannot return. The
+ * guarantee for writers that still expect overwrite semantics depends on `ar-lib-core` being
+ * deployed with the immediate Durable Object code update strategy (setup does this).
  */
 
 import type { Env } from '../types/env';
@@ -37,6 +44,22 @@ export interface RevokeTokenRequest {
   jti: string;
   ttl: number; // Time to live in seconds (original token expiration time)
   reason?: string;
+}
+
+/** The acknowledged revocation semantic; old code answers without it. */
+export const TOKEN_REVOCATION_SEMANTICS = 'max-expiry-v1' as const;
+
+export interface RevokeTokenAcknowledgement {
+  success: true;
+  semantics: typeof TOKEN_REVOCATION_SEMANTICS;
+  expiresAt: number;
+}
+
+export interface BulkRevokeTokensAcknowledgement {
+  success: true;
+  revoked: number;
+  semantics: typeof TOKEN_REVOCATION_SEMANTICS;
+  expiresAt: Record<string, number>;
 }
 
 /**
@@ -170,18 +193,33 @@ export class TokenRevocationStore {
   }
 
   /**
-   * Revoke a token
+   * The marker after a write: expiry max(existing, now + ttl). An expired marker counts as absent.
+   * The first `revokedAt` is kept; the reason changes only when the expiry grows.
    */
-  async revokeToken(request: RevokeTokenRequest): Promise<void> {
+  private mergeRevocation(
+    jti: string,
+    now: number,
+    ttlSeconds: number,
+    reason: string | undefined
+  ): RevokedTokenRecord {
+    const requestedExpiresAt = now + ttlSeconds * 1000;
+    const existing = this.revokedTokens.get(jti);
+    if (!existing || existing.expiresAt <= now) {
+      return { jti, revokedAt: now, expiresAt: requestedExpiresAt, reason };
+    }
+    if (requestedExpiresAt > existing.expiresAt) {
+      return { ...existing, expiresAt: requestedExpiresAt, reason };
+    }
+    return existing;
+  }
+
+  /**
+   * Revoke a token. Never shortens a live marker; returns the stored marker.
+   */
+  async revokeToken(request: RevokeTokenRequest): Promise<RevokedTokenRecord> {
     await this.initializeState();
 
-    const now = Date.now();
-    const record: RevokedTokenRecord = {
-      jti: request.jti,
-      revokedAt: now,
-      expiresAt: now + request.ttl * 1000,
-      reason: request.reason,
-    };
+    const record = this.mergeRevocation(request.jti, Date.now(), request.ttl, request.reason);
 
     this.revokedTokens.set(request.jti, record);
     await this.saveState();
@@ -190,31 +228,31 @@ export class TokenRevocationStore {
     if (this.revokedTokens.size > this.MAX_ENTRIES) {
       void this.cleanupExpiredTokens();
     }
+    return record;
   }
 
   /**
-   * Bulk revoke tokens (used for authorization code reuse attack)
+   * Bulk revoke tokens (used for authorization code reuse attack). Never shortens a live marker;
+   * returns the resulting expiry per JTI.
    */
-  async bulkRevokeTokens(jtis: string[], ttl: number, reason: string): Promise<void> {
+  async bulkRevokeTokens(
+    jtis: string[],
+    ttl: number,
+    reason: string
+  ): Promise<Record<string, number>> {
     await this.initializeState();
 
     const now = Date.now();
-    let revoked = 0;
+    const expiresAt: Record<string, number> = {};
 
     for (const jti of jtis) {
-      const record: RevokedTokenRecord = {
-        jti,
-        revokedAt: now,
-        expiresAt: now + ttl * 1000,
-        reason,
-      };
-
+      const record = this.mergeRevocation(jti, now, ttl, reason);
       this.revokedTokens.set(jti, record);
-      revoked++;
+      expiresAt[jti] = record.expiresAt;
     }
 
-    if (revoked > 0) {
-      this.log.info('Bulk revoked tokens', { count: revoked, reason });
+    if (jtis.length > 0) {
+      this.log.info('Bulk revoked tokens', { count: jtis.length, reason });
       await this.saveState();
 
       // Trigger cleanup if too many entries
@@ -222,6 +260,7 @@ export class TokenRevocationStore {
         void this.cleanupExpiredTokens();
       }
     }
+    return expiresAt;
   }
 
   /**
@@ -303,9 +342,14 @@ export class TokenRevocationStore {
           );
         }
 
-        await this.revokeToken(body as RevokeTokenRequest);
+        const record = await this.revokeToken(body as RevokeTokenRequest);
+        const acknowledgement: RevokeTokenAcknowledgement = {
+          success: true,
+          semantics: TOKEN_REVOCATION_SEMANTICS,
+          expiresAt: record.expiresAt,
+        };
 
-        return new Response(JSON.stringify({ success: true }), {
+        return new Response(JSON.stringify(acknowledgement), {
           status: 201,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -332,18 +376,22 @@ export class TokenRevocationStore {
           );
         }
 
-        await this.bulkRevokeTokens(body.jtis, body.ttl, body.reason || 'Bulk revocation');
-
-        return new Response(
-          JSON.stringify({
-            success: true,
-            revoked: body.jtis.length,
-          }),
-          {
-            status: 201,
-            headers: { 'Content-Type': 'application/json' },
-          }
+        const expiresAt = await this.bulkRevokeTokens(
+          body.jtis,
+          body.ttl,
+          body.reason || 'Bulk revocation'
         );
+        const acknowledgement: BulkRevokeTokensAcknowledgement = {
+          success: true,
+          revoked: body.jtis.length,
+          semantics: TOKEN_REVOCATION_SEMANTICS,
+          expiresAt,
+        };
+
+        return new Response(JSON.stringify(acknowledgement), {
+          status: 201,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
 
       // DELETE /token/:jti - Delete revoked token record

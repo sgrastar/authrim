@@ -69,6 +69,11 @@ export interface CfWorkerConfig {
   triggers?: CfTrigger[];
   env: Record<string, CfBinding>;
   exports?: Record<string, { type: 'durable-object'; storage: 'sqlite' }>;
+  /**
+   * cf overlays `unsafe.metadata` onto the Worker upload metadata, which is where a Durable Object
+   * code update strategy travels (the shape `wrangler-migration` emits for it).
+   */
+  unsafe?: { metadata?: { code_update_strategy?: { mode: 'immediate' } } };
 }
 
 /** The document `cloudflare.config.ts` returns for one environment. */
@@ -228,6 +233,13 @@ export function toCfWorkerConfig(config: WranglerConfig): CfWorkerConfig {
     ...(triggers.length > 0 ? { triggers } : {}),
     env: Object.fromEntries(bindings),
     ...(exports ? { exports } : {}),
+    ...(config.durable_objects?.code_update_strategy
+      ? {
+          unsafe: {
+            metadata: { code_update_strategy: { ...config.durable_objects.code_update_strategy } },
+          },
+        }
+      : {}),
   };
 }
 

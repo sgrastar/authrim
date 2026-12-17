@@ -2979,6 +2979,11 @@ paths:
             jurisdiction (tenant.residency_profile_id) and shortens audit retention
             (tenant.audit_profile_id): make the two changes in separate requests, each with its
             own step-up.
+            The tokens category refuses a tokens.id_jag_allowed_issuers entry that exactly equals one
+            of this deployment's known own issuers with `own_issuer_not_allowed`
+            (`{error, message, issuer}`; best effort: an own issuer the known set does not hold is
+            saved, and such tokens are still refused at the token endpoint by their ownership
+            header).
         '409':
           description: >-
             The settings changed since ifMatch (conflict, with currentVersion).
@@ -3002,7 +3007,15 @@ paths:
                 properties:
                   error:
                     type: string
-                    enum: [backup_mutation_unavailable, temporarily_unavailable]
+                    description: >-
+                      `own_issuer_check_unavailable`: the tokens category could not read this
+                      deployment's known own issuers to check tokens.id_jag_allowed_issuers.
+                    enum:
+                      [
+                        backup_mutation_unavailable,
+                        temporarily_unavailable,
+                        own_issuer_check_unavailable,
+                      ]
                   message:
                     type: string
                   reason:
@@ -3337,6 +3350,13 @@ paths:
           $ref: '#/components/responses/SettingsV2Patch'
         '400':
           $ref: '#/components/responses/Error'
+          description: >-
+            Invalid patch.
+            The tokens category refuses a tokens.id_jag_allowed_issuers entry that exactly equals one
+            of this deployment's known own issuers with `own_issuer_not_allowed`
+            (`{error, message, issuer}`; best effort: an own issuer the known set does not hold is
+            saved, and such tokens are still refused at the token endpoint by their ownership
+            header).
         '409':
           description: >-
             The settings changed since ifMatch or expected_version, or the number of tenants
@@ -3362,7 +3382,15 @@ paths:
                 properties:
                   error:
                     type: string
-                    enum: [backup_mutation_unavailable, temporarily_unavailable]
+                    description: >-
+                      `own_issuer_check_unavailable`: the tokens category could not read this
+                      deployment's known own issuers to check tokens.id_jag_allowed_issuers.
+                    enum:
+                      [
+                        backup_mutation_unavailable,
+                        temporarily_unavailable,
+                        own_issuer_check_unavailable,
+                      ]
                   message:
                     type: string
       description: >-

@@ -12,6 +12,7 @@ const challengeStore = {
 
 const sessionStore = {
   createSessionRpc: vi.fn(),
+  invalidateSessionRpc: vi.fn(),
 };
 
 /** The Flow's profiles (flow-session-profile.ts): by default the tenant's, as without a Flow. */
@@ -173,11 +174,11 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as {
+    const body = await response.json<{
       error: string;
       error_description: string;
       error_details?: { code?: string; missing_fields?: string[] };
-    };
+    }>();
 
     expect(response.status).toBe(400);
     expect(body).toMatchObject({
@@ -352,7 +353,7 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body.ok).toBe(true);
@@ -372,7 +373,8 @@ describe('managed Direct Auth browser session finish', () => {
         userAgent: expect.stringContaining('iPhone'),
         countryCode: 'JP',
       }),
-      'tenant_test'
+      'tenant_test',
+      { kind: 'unchanged', path: 'direct-auth:session' }
     );
     expect(response.headers.get('set-cookie')).toContain('authrim_session=sess_managed_browser');
   }, 15000);
@@ -438,7 +440,8 @@ describe('managed Direct Auth browser session finish', () => {
         session_profile_id: 'short',
         session_extension: { enabled: false, max_lifetime_ms: 86400 * 1000 },
       }),
-      'tenant_test'
+      'tenant_test',
+      { kind: 'unchanged', path: 'direct-auth:session' }
     );
     expect(response.headers.get('set-cookie')).toContain('Max-Age=3600');
   }, 15000);
@@ -481,7 +484,8 @@ describe('managed Direct Auth browser session finish', () => {
       'user_123',
       86400,
       expect.objectContaining({ runtime_interaction_id: 'interaction_checked' }),
-      'tenant_test'
+      'tenant_test',
+      { kind: 'unchanged', path: 'direct-auth:session' }
     );
   }, 15000);
 
@@ -786,7 +790,7 @@ describe('managed Direct Auth browser session finish', () => {
         { SETTINGS: settings }
       ) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body.redirect_url).toBe('/mypage');
@@ -837,7 +841,7 @@ describe('managed Direct Auth browser session finish', () => {
         authorization_challenge_id: 'oauth_challenge_123',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('access_token');
@@ -990,7 +994,8 @@ describe('managed Direct Auth browser session finish', () => {
             reauth_proven_amr: ['external_idp'],
             reauth_proven_at: expect.any(Number),
           }),
-          expect.anything()
+          expect.anything(),
+          { kind: 'unchanged', path: 'direct-auth:session' }
         );
       }
     }
@@ -1053,7 +1058,8 @@ describe('managed Direct Auth browser session finish', () => {
             authTime: Math.floor(provenAt / 1000),
             proven_at: provenAt,
           }),
-          expect.anything()
+          expect.anything(),
+          { kind: 'unchanged', path: 'direct-auth:session' }
         );
       }
     }
@@ -1098,7 +1104,7 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'browser',
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).toMatchObject({
@@ -1144,7 +1150,7 @@ describe('managed Direct Auth browser session finish', () => {
         defer_authorization_continuation: true,
       }) as never
     );
-    const body = (await response.json()) as Record<string, unknown>;
+    const body = await response.json<Record<string, unknown>>();
 
     expect(response.status).toBe(200);
     expect(body).not.toHaveProperty('authorization');
@@ -1217,7 +1223,7 @@ describe('managed Direct Auth browser session finish', () => {
         defer_authorization_continuation: true,
         authorization_challenge_id: 'saml_challenge_1',
       });
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body).not.toHaveProperty('authorization');
@@ -1243,7 +1249,7 @@ describe('managed Direct Auth browser session finish', () => {
       } as never);
 
       const response = await finish({ authorization_challenge_id: 'saml_challenge_1' });
-      const body = (await response.json()) as Record<string, unknown>;
+      const body = await response.json<Record<string, unknown>>();
 
       expect(response.status).toBe(200);
       expect(body.redirect_url).toEqual(expect.stringContaining('/saml/idp/sso?'));
@@ -1262,10 +1268,110 @@ describe('managed Direct Auth browser session finish', () => {
         channel: 'native',
       }) as never
     );
-    const body = (await response.json()) as { error: string };
+    const body = await response.json<{ error: string }>();
 
     expect(response.status).toBe(400);
     expect(body.error).toBe('invalid_request');
     expect(challengeStore.consumeChallengeRpc).not.toHaveBeenCalled();
+  });
+
+  describe('A0: the proof bound of a passkey artifact (exact mode, §4.8, M24, M27)', () => {
+    const B = 1_700_000_000_123;
+    async function redeem(metadata: Record<string, unknown>) {
+      const verifier = 'verifier-for-proof-bound-session';
+      challengeStore.consumeChallengeRpc.mockResolvedValue({
+        challenge: await s256Challenge(verifier),
+        userId: 'user_123',
+        metadata: {
+          flow_final_artifact: true,
+          client_id: 'login-ui',
+          channel: 'browser',
+          ...metadata,
+        },
+      });
+      const { directSessionCreateHandler } = await import('../direct-auth');
+      return directSessionCreateHandler(
+        createContext({
+          direct_auth_artifact: 'artifact_bound',
+          client_id: 'login-ui',
+          code_verifier: verifier,
+          channel: 'browser',
+        }) as never
+      );
+    }
+
+    it('positive control: derives the session from the proof bound B, not the redemption time', async () => {
+      sessionStore.createSessionRpc.mockImplementation(async (id: string) => ({
+        id,
+        revocationBoundAtMs: B,
+        boundContract: 'v1',
+      }));
+      const response = await redeem({
+        method: 'passkey',
+        proof_bound_at_ms: B,
+        code_data: { bound: { kind: 'bound', ms: B } },
+      });
+      expect(response.status).toBe(200);
+      expect(sessionStore.createSessionRpc).toHaveBeenCalledWith(
+        'sess_managed_browser',
+        'user_123',
+        86400,
+        expect.objectContaining({ amr: ['passkey'] }),
+        'tenant_test',
+        { kind: 'derived', boundAtMs: B, source: 'artifact' }
+      );
+      expect(response.headers.get('set-cookie')).toContain('authrim_session=sess_managed_browser');
+    });
+
+    it('M24: an epoch at or past B (suspend → activate) refuses: no session, no cookie', async () => {
+      sessionStore.createSessionRpc.mockRejectedValue(new Error('session_bound_refused'));
+      const response = await redeem({ method: 'passkey', proof_bound_at_ms: B });
+      const body = await response.json<{ error: string; error_details?: { code: string } }>();
+      expect(response.status).toBe(400);
+      expect(body).toMatchObject({
+        error: 'invalid_grant',
+        error_details: { code: 'DIRECT_SESSION_GRANT_REVOKED' },
+      });
+      expect(response.headers.get('set-cookie')).toBeNull();
+      expect(sessionStore.invalidateSessionRpc).not.toHaveBeenCalled();
+    });
+
+    it('M24: an e-mail (Tier-2) artifact without a proof bound is made as today', async () => {
+      const response = await redeem({ method: 'email_code' });
+      expect(response.status).toBe(200);
+      expect(sessionStore.createSessionRpc).toHaveBeenCalledWith(
+        'sess_managed_browser',
+        'user_123',
+        86400,
+        expect.any(Object),
+        'tenant_test',
+        { kind: 'unchanged', path: 'direct-auth:session' }
+      );
+    });
+
+    it('M27: an old SessionStore (no bound contract) is withdrawn and answered 503 without a cookie', async () => {
+      sessionStore.createSessionRpc.mockImplementation(async (id: string) => ({
+        id,
+        revocationBoundAtMs: Date.now(),
+      }));
+      const response = await redeem({ method: 'passkey', proof_bound_at_ms: B });
+      expect(response.status).toBe(503);
+      expect((await response.json<{ error: string }>()).error).toBe('temporarily_unavailable');
+      expect(sessionStore.invalidateSessionRpc).toHaveBeenCalledWith('sess_managed_browser');
+      expect(response.headers.get('set-cookie')).toBeNull();
+    });
+
+    it.each([
+      ['not an integer', { proof_bound_at_ms: '1700000000123' }],
+      ['zero', { proof_bound_at_ms: 0 }],
+      [
+        'different from its code bound',
+        { proof_bound_at_ms: B, code_data: { bound: { kind: 'bound', ms: B + 1 } } },
+      ],
+    ])('refuses an artifact whose proof bound is %s, making no session', async (_label, extra) => {
+      const response = await redeem({ method: 'passkey', ...extra });
+      expect(response.status).toBe(400);
+      expect(sessionStore.createSessionRpc).not.toHaveBeenCalled();
+    });
   });
 });

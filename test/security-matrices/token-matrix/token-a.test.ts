@@ -28,6 +28,11 @@ import {
   type TokenObservation,
 } from './observation';
 
+/**
+ * The registration of an issuance's JTIs on its code: `registerIssuedTokensV2Rpc` against an
+ * authority-mode store (PR A0, grant-bound.ts `registerCodeTokens`), the old RPC otherwise.
+ */
+const REGISTRATION_RPC = /:registerIssuedTokens(?:V2)?Rpc$/;
 const VERIFIER = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
 const CODE_PREFIX = 'abcdefghijklmnopqrstuvwxyzABCDEFGH';
 const REDIRECT = 'https://client.example/callback';
@@ -365,9 +370,7 @@ async function buildObservation(
     .getStorage('tenant:default:auth-code')
     .get<{ used?: boolean }>(`code:${code}`);
   obs.codeUsed = record?.used;
-  obs.registrationCount = run.ledger
-    .all()
-    .filter((e) => e.target.includes('registerIssuedTokensRpc')).length;
+  obs.registrationCount = run.ledger.all().filter((e) => REGISTRATION_RPC.test(e.target)).length;
   const families = run.ledger.all().filter((e) => e.target.includes('createFamilyRpc'));
   obs.familyCount = families.length;
   obs.familyTenant = families.length > 0 ? extractTenantFromTarget(families[0].target) : null;
@@ -538,7 +541,15 @@ describe('token-matrix T-A: client authentication × code ownership/state', () =
       const observation = await buildObservation(kit, run, code);
       assertObservation(observation, expectedObservation(entry, decision));
       if (decision.revocationCount > 0) {
-        expect(kit.revocationJtis).toEqual([`at-${entry.id}`, `rt-${entry.id}`]);
+        // A replay settles the registered JTIs in the code store (PR A0): the access JTI in the
+        // revocation store, the refresh JTI as a family obligation at the rotator.
+        expect(kit.revocationJtis).toEqual([`at-${entry.id}`]);
+        expect(
+          run.ledger
+            .all()
+            .filter((e) => e.kind === 'do.rpc' && e.target.endsWith(':settleFamilyObligationRpc'))
+            .length
+        ).toBe(1);
       }
     });
   }
@@ -593,9 +604,17 @@ describe('token-matrix T-A: client authentication × code ownership/state', () =
     const refreshJti = decodeJwtPayloadUnverified(first.body.refresh_token as string).jti as string;
     expect(typeof accessJti).toBe('string');
     expect(typeof refreshJti).toBe('string');
-    expect(first.ledger.has('do.rpc', (target) => target.includes('registerIssuedTokensRpc'))).toBe(
-      true
-    );
+    expect(first.ledger.has('do.rpc', (target) => REGISTRATION_RPC.test(target))).toBe(true);
+    // The rotator instance that holds the refresh family of this exchange.
+    const familyTarget = first.ledger
+      .all()
+      .find((e) => e.kind === 'do.rpc' && e.target.endsWith(':createFamilyRpc'))?.target;
+    expect(familyTarget).toEqual(expect.stringMatching(/^rotator:.+:createFamilyRpc$/));
+    const rotatorInstance = String(familyTarget)
+      .replace(/^rotator:/, '')
+      .replace(/:createFamilyRpc$/, '');
+    const familyStorage = kit.rotatorNamespace.getStorage(rotatorInstance);
+    expect(await familyStorage.get('f:user-001')).toBeDefined();
 
     const generic = 'Authorization code is invalid or expired';
     for (const verifier of [
@@ -618,7 +637,17 @@ describe('token-matrix T-A: client authentication × code ownership/state', () =
     const replay = await tokenPost(app, kit, { ...base, code_verifier: VERIFIER });
     expect(replay.status).toBe(400);
     expect(replay.body.error).toBe('invalid_grant');
-    expect(kit.revocationJtis).toEqual([accessJti, refreshJti]);
+    // PR A0: the authority-mode code store settles the replay. The access JTI is revoked in the
+    // revocation store; the refresh token's family is revoked at the rotator (the family
+    // obligation), so the refresh token can no longer be used.
+    expect(kit.revocationJtis).toEqual([accessJti]);
+    expect(
+      replay.ledger.has(
+        'do.rpc',
+        (target) => target === `rotator:${rotatorInstance}:settleFamilyObligationRpc`
+      )
+    ).toBe(true);
+    expect(await familyStorage.get('f:user-001')).toBeUndefined();
   });
 
   it('legacy client_secret_jwt registrations fail closed because reversible shared secrets are not stored', async () => {

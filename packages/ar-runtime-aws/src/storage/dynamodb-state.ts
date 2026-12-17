@@ -530,14 +530,21 @@ export class DynamoTransientStateStore implements TransientStateStore {
   async createSession(input: StoreSessionInput): Promise<TransientSession> {
     identifier(input.userId, 'user ID');
     ttl(input.ttlMs);
+    const exact = input.exactBoundAtMs;
+    if (exact !== undefined) integer(exact, 'session bound');
     const key = this.key(input.tenantId, 'SESSION', input.sessionId);
     const accountKey = this.table.accountKey(input.tenantId, input.userId);
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
       const account = await this.table.get(accountKey);
       if (!account || snapshot(account).lifecycle !== 'active')
         throw new Error('Session unavailable or ID already exists');
+      const revokedAfterMs = snapshot(account).revokedAfterMs;
+      // Exact mode: an epoch at or past the bound refuses (the epoch only grows; a write that
+      // moves it meanwhile changes the revision this transaction is conditioned on).
+      if (exact !== undefined && revokedAfterMs !== null && exact <= revokedAfterMs)
+        throw new Error('session_bound_refused');
       const now = this.table.now();
-      const revocationBoundAtMs = Math.max(now, (snapshot(account).revokedAfterMs ?? 0) + 1);
+      const revocationBoundAtMs = exact ?? Math.max(now, (revokedAfterMs ?? 0) + 1);
       const item = {
         ...this.table.transient(
           key,

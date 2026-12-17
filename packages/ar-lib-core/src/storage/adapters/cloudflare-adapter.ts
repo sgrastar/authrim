@@ -34,6 +34,7 @@ import type {
 } from '../interfaces';
 import { RoleStore, RoleAssignmentStore, RelationshipStore } from '../repositories';
 import type { Env } from '../../types/env';
+import type { SessionBoundInput } from '../../durable-objects/SessionStore';
 import type { D1Result } from '../../utils/d1-retry';
 import { buildDOInstanceName } from '../../utils/tenant-context';
 import { createLogger } from '../../utils/logger';
@@ -64,7 +65,8 @@ type SessionStoreRpcStub = {
     userId: string,
     ttl: number,
     data: Record<string, unknown> | undefined,
-    tenantId: string
+    tenantId: string,
+    bound?: SessionBoundInput
   ): Promise<Session>;
   invalidateSessionRpc(sessionId: string): Promise<boolean>;
   extendSessionRpc(
@@ -288,7 +290,8 @@ export class CloudflareStorageAdapter implements IStorageAdapter {
       sessionData.user_id,
       ttl || 86400, // Default: 24 hours
       sessionData.data,
-      this.getConfiguredTenantId()
+      this.getConfiguredTenantId(),
+      { kind: 'unchanged', path: 'storage-adapter:set' }
     );
   }
 
@@ -966,7 +969,8 @@ export class SessionStore implements ISessionStore {
       session.user_id!,
       ttl,
       session.data,
-      this.adapter.getConfiguredTenantId()
+      this.adapter.getConfiguredTenantId(),
+      { kind: 'unchanged', path: 'storage-adapter:create' }
     );
     return result;
   }

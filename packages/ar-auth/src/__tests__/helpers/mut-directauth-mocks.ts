@@ -102,6 +102,7 @@ const mocks = vi.hoisted(() => {
     warn: vi.fn(),
     error: vi.fn(),
     advancePasskeyCounterRpc: vi.fn(),
+    reserveGrantBound: vi.fn(),
     createPIIContextFromHono: vi.fn(() => ({
       piiRepositories: {
         userPII,
@@ -361,6 +362,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getSessionRevocationStore: vi.fn(() => ({
       advancePasskeyCounterRpc: mocks.advancePasskeyCounterRpc,
     })),
+    reserveGrantBound: mocks.reserveGrantBound,
     createAuthContextFromHono: vi.fn(() => ({
       coreAdapter: mocks.coreAdapter,
       repositories: {

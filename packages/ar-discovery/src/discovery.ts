@@ -43,6 +43,7 @@ import {
   setBoundedMapEntry,
   EDUPERSON_ASSURANCE_CLAIM,
   parseIALAssuranceValues,
+  surfaceDigest,
 } from '@authrim/ar-lib-core';
 import type { JWK } from 'jose';
 import {
@@ -254,7 +255,7 @@ export async function discoveryHandler(c: Context<{ Bindings: Env }>) {
     }
   }
 
-  const settingsHash = `${currentSettingsJson}:acr=${acrValuesSupported.join(',')}:issuer=${issuer}:async=${asyncEnabled}:te=${tokenExchangeEnabled}:cc=${clientCredentialsEnabled}:ns=${nativeSSOEnabled}:rar=${rarEnabled}:ai=${aiScopesEnabled}:idjag=${idJagEnabled}:fe=${flowEngineEnabled}:${profileHash}:${logoutHash}:${signingAlgorithmsHash}:${assuranceClaimsHash}:cuc=${cibaUserCodeSupported}:pc=${promptCreateSupported}:dcrcap=${dcrCapabilityEnabled}:wallet=${walletAttestationEnabled}`;
+  const settingsHash = `${currentSettingsJson}:acr=${acrValuesSupported.join(',')}:issuer=${issuer}:async=${asyncEnabled}:te=${tokenExchangeEnabled}:cc=${clientCredentialsEnabled}:ns=${nativeSSOEnabled}:rar=${rarEnabled}:ai=${aiScopesEnabled}:idjag=${idJagEnabled}:fe=${flowEngineEnabled}:${profileHash}:${logoutHash}:${signingAlgorithmsHash}:${assuranceClaimsHash}:cuc=${cibaUserCodeSupported}:pc=${promptCreateSupported}:dcrcap=${dcrCapabilityEnabled}:wallet=${walletAttestationEnabled}:surface=${surfaceDigest(c.env)}`;
   // A digest of everything the metadata depends on: a fixed-length key, however long the settings
   // (a KV key is at most 512 bytes).
   const settingsDigest = Array.from(

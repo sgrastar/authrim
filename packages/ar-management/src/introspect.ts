@@ -7,6 +7,9 @@ import {
   isTokenRevoked,
   parseToken,
   verifyToken,
+  verifiedProtectedHeader,
+  admitPresentedAccessToken,
+  presentedAccountFromUserId,
   createAuthContextFromHono,
   getTenantIdFromContext,
   validateClientAssertion,
@@ -729,7 +732,9 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
   }
 
-  // Verify token signature
+  // Verify token signature. The verified payload and its protected header feed the grant
+  // admission below (the same parse as the signature).
+  let verifiedPayload: Record<string, unknown> | undefined;
   try {
     // Determine expected audience based on token content
     // For access tokens, aud should be the issuer URL
@@ -743,7 +748,9 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
       log.error('ISSUER_URL not configured', { action: 'introspect' });
       return createErrorResponse(c, AR_ERROR_CODES.INTERNAL_ERROR);
     }
-    await verifyToken(token, publicKey, expectedIssuer, { audience: expectedAud });
+    verifiedPayload = await verifyToken(token, publicKey, expectedIssuer, {
+      audience: expectedAud,
+    });
   } catch (error) {
     log.error('Token verification failed', { action: 'introspect' }, error as Error);
     // Token signature verification failed, return inactive
@@ -956,6 +963,28 @@ export async function introspectHandler(c: Context<{ Bindings: Env }>) {
     return c.json<IntrospectionResponse>({
       active: false,
     });
+  }
+  // A0 (§4.3): a marked token is admitted against its account's revocation epoch. An unmarked
+  // token (every pre-A0 one) and a non-account subject take no read here.
+  if (!nonAccountSubject) {
+    const header = verifiedProtectedHeader(verifiedPayload);
+    const admission = await admitPresentedAccessToken(c.env, {
+      tenantId,
+      header,
+      payload: header === undefined ? tokenPayload : verifiedPayload,
+      account:
+        accountState === 'active_without_account'
+          ? { kind: 'never_account' }
+          : presentedAccountFromUserId(accountUserId),
+    });
+    if (admission.outcome === 'unavailable') return accountStateUnavailableResponse(c);
+    if (admission.outcome === 'deny') {
+      log.warn('Introspected token refused at grant admission', {
+        action: 'introspect',
+        reason: admission.reason,
+      });
+      return c.json<IntrospectionResponse>({ active: false });
+    }
   }
   // ========== Account State and Consent Check END ==========
 

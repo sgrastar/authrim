@@ -172,7 +172,8 @@ describe('browser guest login', () => {
       'guest-a',
       3600,
       expect.objectContaining({ client_id: 'client-a', is_guest_session: true }),
-      'tenant-a'
+      'tenant-a',
+      { kind: 'unchanged', path: 'guest-login' }
     );
     expect(mocks.audit).toHaveBeenCalledWith(
       expect.anything(),
@@ -239,7 +240,8 @@ describe('browser guest login', () => {
         client_id: 'client-a',
         guest_resume_credential: true,
       }),
-      'tenant-a'
+      'tenant-a',
+      { kind: 'unchanged', path: 'guest-login' }
     );
     expect(response.headers.get('set-cookie')).toContain('HttpOnly');
     expect(mocks.execute).toHaveBeenCalledWith(

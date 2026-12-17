@@ -2,6 +2,10 @@ import type { Env } from '../types/env';
 import type { RefreshTokenData } from '../types/oidc';
 import { resolveEffectiveSettings } from '../services/effective-settings';
 import { createLogger } from './logger';
+import {
+  familyBoundForRefresh,
+  type FamilyBoundInput,
+} from '../durable-objects/refresh-family-bound';
 
 const log = createLogger().module('REFRESH_TOKEN_STORE');
 
@@ -17,7 +21,9 @@ export async function storeRefreshToken(
   env: Env,
   jti: string,
   data: RefreshTokenData,
-  tenantId: string
+  tenantId: string,
+  /** The family's grant bound (A0); without it the rotator assigns the Tier-2 bound itself. */
+  options: { bound?: FamilyBoundInput } = {}
 ): Promise<void> {
   if (!env.REFRESH_TOKEN_ROTATOR) {
     throw new Error('REFRESH_TOKEN_ROTATOR Durable Object not available');
@@ -57,6 +63,7 @@ export async function storeRefreshToken(
     tenantId,
     ...(data.resource_aud && { resourceAudience: data.resource_aud }),
     ...(data.auth_context && { authContext: data.auth_context }),
+    ...(options.bound !== undefined && { bound: options.bound }),
     ...(parsedJti.generation > 0 &&
       parsedJti.shardIndex !== null && {
         generation: parsedJti.generation,
@@ -106,6 +113,8 @@ export async function getRefreshToken(
       return null;
     }
 
+    // Absent vs malformed (§3.7): classification returns a value and never throws.
+    const familyBound = familyBoundForRefresh(result.family);
     return {
       jti,
       client_id: clientId,
@@ -125,6 +134,16 @@ export async function getRefreshToken(
       ...(typeof result.family.issued_subject === 'string' && {
         family_issued_subject: result.family.issued_subject,
       }),
+      ...(typeof result.family.first_jti === 'string' && {
+        family_first_jti: result.family.first_jti,
+      }),
+      ...(Number.isSafeInteger(result.family.version) && {
+        family_version: result.family.version,
+      }),
+      ...(familyBound.boundSource !== undefined && {
+        family_bound_source: familyBound.boundSource,
+      }),
+      family_revocation_bound_at_ms: familyBound.revocationBoundAtMs,
       iat: Math.floor(Date.now() / 1000),
       exp: Math.floor((result.family.expires_at || Date.now()) / 1000),
       familyId: `${userId}:${clientId}`,

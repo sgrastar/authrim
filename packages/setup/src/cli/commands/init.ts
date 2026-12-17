@@ -110,6 +110,10 @@ import {
   type AuthrimLock,
 } from '../../core/lock.js';
 import {
+  ensureLockTokenFamilyIdRecovered,
+  withLockTokenFamilyId,
+} from '../../core/lock-token-family.js';
+import {
   environmentOperationBlockMessage,
   evaluateEnvironmentOperation,
 } from '../../core/environment-operation-policy.js';
@@ -3346,9 +3350,15 @@ async function executeSetup(
     // Keep the final lock in memory until every required local deployment artifact is durable.
     // If setup stops before then, a retry can safely rediscover the deterministic remote names.
     const provisionedLock = createLockFile(env, provisionedResources);
-    const lockFile = environmentOperation.lock
-      ? mergeProvisionedResourcesIntoLock(environmentOperation.lock, provisionedLock)
-      : withNewEnvironmentWorkerDeploy(provisionedLock);
+    // AUTHRIM_TOKEN_FAMILY_ID is generated with the environment (an existing one is kept). The
+    // lock is saved after the master configurations, so a retry of an interrupted run takes the
+    // id back from those configurations instead of generating a different one.
+    const lockFile = await ensureLockTokenFamilyIdRecovered(
+      environmentOperation.lock
+        ? mergeProvisionedResourcesIntoLock(environmentOperation.lock, provisionedLock)
+        : withNewEnvironmentWorkerDeploy(provisionedLock),
+      { baseDir: outputDir, env }
+    );
 
     // Step 4: Save configuration (save to new structure: .authrim/{env}/config.json)
     const configSpinner = ora(t('config.saving')).start();
@@ -3387,7 +3397,8 @@ async function executeSetup(
     }
 
     // Step 5: Generate wrangler.toml files
-    const resourceIds = toResourceIds(provisionedResources);
+    // The configurations emit the family id the lock keeps (recovered or generated above).
+    const resourceIds = withLockTokenFamilyId(toResourceIds(provisionedResources), lockFile);
     const packagesDir = join(outputDir, 'packages');
     const baseDir = outputDir;
 

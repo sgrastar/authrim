@@ -2637,6 +2637,8 @@ async function createSession(
           : {}),
         ...profileData,
       },
+      // Tier 2 (D15): registered as today; no derived bound is ever sent over HTTP.
+      bound: { kind: 'unchanged', path: 'saml:acs' },
     }),
   });
 

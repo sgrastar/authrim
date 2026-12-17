@@ -48,8 +48,12 @@ export const m = {
   requireDedicatedAdminDatabaseAdapter: vi.fn(),
   resolveElevationGrantSubjectToken: vi.fn(),
   resolveAccountDataContextFromHono: vi.fn(),
+  resolveAccountDataContext: vi.fn(),
   readAccountAuthenticationState: vi.fn(),
   findOAuthClientConsentRevocation: vi.fn(),
+  admitGrant: vi.fn(),
+  tier2BoundMs: vi.fn(),
+  revokeToken: vi.fn(),
   publishEvent: vi.fn(),
   verifyExternalIdJag: vi.fn(),
   accountAdapter: { query: vi.fn() },
@@ -116,9 +120,13 @@ export function mockCore(actual: CoreModule): CoreModule {
     requireDedicatedAdminDatabaseAdapter: m.requireDedicatedAdminDatabaseAdapter,
     resolveElevationGrantSubjectToken: m.resolveElevationGrantSubjectToken,
     resolveAccountDataContextFromHono: m.resolveAccountDataContextFromHono,
+    resolveAccountDataContext: m.resolveAccountDataContext,
     createAccountAuthContextFromHono: () => ({ coreAdapter: m.accountAdapter }),
     readAccountAuthenticationState: m.readAccountAuthenticationState,
     findOAuthClientConsentRevocation: m.findOAuthClientConsentRevocation,
+    admitGrant: m.admitGrant,
+    tier2BoundMs: m.tier2BoundMs,
+    revokeToken: m.revokeToken,
     publishEvent: m.publishEvent,
   } as unknown as CoreModule;
 }
@@ -158,6 +166,7 @@ export function userSubject(overrides: Record<string, unknown> = {}): Record<str
     token_use: 'access',
     jti: 'subject-jti-1',
     scope: 'openid profile',
+    iat: Math.floor(Date.now() / 1000) - 60,
     exp: Math.floor(Date.now() / 1000) + 300,
     ...overrides,
   };
@@ -288,8 +297,13 @@ export function resetExchange(): void {
   });
   m.requireDedicatedAdminDatabaseAdapter.mockReturnValue({});
   m.resolveAccountDataContextFromHono.mockResolvedValue({});
+  m.resolveAccountDataContext.mockResolvedValue({});
   m.readAccountAuthenticationState.mockResolvedValue({ lifecycle: null });
   m.findOAuthClientConsentRevocation.mockResolvedValue({ generation: 0, revokedAt: null });
+  // A0 grant admission: allowed with no epoch; Tier 2 reads no epoch (bound 1).
+  m.admitGrant.mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
+  m.tier2BoundMs.mockResolvedValue({ kind: 'bound', ms: 1 });
+  m.revokeToken.mockResolvedValue(undefined);
   m.publishEvent.mockResolvedValue(undefined);
 }
 

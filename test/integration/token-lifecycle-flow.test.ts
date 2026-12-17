@@ -1,10 +1,20 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { decodeJwt } from 'jose';
 import { Hono } from 'hono';
 import type { Env } from '@authrim/ar-lib-core/types/env';
 import { generateSecureRandomString, hashClientSecret } from '@authrim/ar-lib-core/utils/crypto';
 import { tokenHandler } from '../../packages/ar-token/src/token';
 import { createMockEnv } from './fixtures';
+
+// The Core lifecycle gate of grant admission resolves the account's Core database through the
+// Lookup directory, which this harness does not run (it presets the account data context). Route
+// it to the harness database, which answers the gate read with an active, published account.
+vi.mock('../../packages/ar-lib-core/src/services/runtime-data-context', async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import('../../packages/ar-lib-core/src/services/runtime-data-context')
+  >()),
+  resolveAccountCoreForLifecycleGate: async (env: Env) => env.DB,
+}));
 
 const CLIENT_ID = 'critical-flow-client';
 const CLIENT_SECRET = 'critical-flow-secret';

@@ -18,6 +18,7 @@
 
 import { SignJWT, jwtVerify, decodeJwt, base64url } from 'jose';
 import type { JWTPayload, JWK } from 'jose';
+import { ownProtectedHeader, type TokenFamilyEnv } from './token-family';
 
 // =============================================================================
 // Types
@@ -113,6 +114,9 @@ export interface SDJWTAdvancedCreateOptions {
 
   /** Add holder binding with JWK */
   holderBinding?: JWK;
+
+  /** The deployment token family for the issuer JWT's `authrim_own` header */
+  tokenFamily?: TokenFamilyEnv;
 }
 
 /**
@@ -127,6 +131,8 @@ export interface SDJWTCreateOptions {
   holderBinding?: JWK;
   /** JWS algorithm used for the issuer-signed JWT */
   algorithm?: 'RS256' | 'ES256' | 'PS256';
+  /** The deployment token family for the issuer JWT's `authrim_own` header */
+  tokenFamily?: TokenFamilyEnv;
 }
 
 // =============================================================================
@@ -293,6 +299,7 @@ export async function createSDJWT(
     hashAlgorithm = 'sha-256',
     holderBinding,
     algorithm = 'RS256',
+    tokenFamily,
   } = options;
 
   const disclosures: SDJWTDisclosure[] = [];
@@ -331,7 +338,7 @@ export async function createSDJWT(
 
   // Sign the JWT
   const jwt = await new SignJWT(payload)
-    .setProtectedHeader({ alg: algorithm, typ: 'sd+jwt', kid })
+    .setProtectedHeader(ownProtectedHeader(tokenFamily, { alg: algorithm, typ: 'sd+jwt', kid }))
     .sign(privateKey);
 
   // Combine JWT and disclosures
@@ -362,7 +369,8 @@ export async function createSDJWTIDToken(
   privateKey: CryptoKey,
   kid: string,
   selectiveClaims: string[] = ['email', 'phone_number', 'address', 'birthdate'],
-  algorithm: 'RS256' | 'ES256' | 'PS256' = 'RS256'
+  algorithm: 'RS256' | 'ES256' | 'PS256' = 'RS256',
+  signing: { tokenFamily?: TokenFamilyEnv } = {}
 ): Promise<SDJWT> {
   // Required OIDC claims that must not be selective
   const requiredClaims = ['iss', 'sub', 'aud', 'exp', 'iat', 'nonce', 'auth_time', 'acr', 'amr'];
@@ -375,6 +383,7 @@ export async function createSDJWTIDToken(
   return createSDJWT(claims, privateKey, kid, {
     selectiveDisclosureClaims: allowedSelectiveClaims,
     algorithm,
+    tokenFamily: signing.tokenFamily,
   });
 }
 
@@ -873,6 +882,7 @@ export async function createAdvancedSDJWT(
     arrayElementDisclosure = {},
     hashAlgorithm = 'sha-256',
     holderBinding,
+    tokenFamily,
   } = options;
 
   const disclosures: SDJWTDisclosure[] = [];
@@ -949,7 +959,7 @@ export async function createAdvancedSDJWT(
 
   // Sign the JWT
   const jwt = await new SignJWT(payload)
-    .setProtectedHeader({ alg: 'RS256', typ: 'sd+jwt', kid })
+    .setProtectedHeader(ownProtectedHeader(tokenFamily, { alg: 'RS256', typ: 'sd+jwt', kid }))
     .sign(privateKey);
 
   // Combine JWT and disclosures

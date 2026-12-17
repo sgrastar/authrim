@@ -395,7 +395,8 @@ export async function guestLoginHandler(c: Context<{ Bindings: Env }>) {
         guest_resume_credential_hash: credentialHash,
         guest_resume_credential: true,
       },
-      tenantId
+      tenantId,
+      { kind: 'unchanged', path: 'guest-login' }
     );
     // Recheck after session creation. A concurrent deletion must not publish a usable session.
     const latest = await new GuestLifecycleRepository(auth.coreAdapter, tenantId).get(userId);

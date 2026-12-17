@@ -1033,7 +1033,8 @@ export function createDirectoryPasswordLoginHandler(fetcher?: DirectoryPasswordF
         ...(flowSession.interactionId ? { runtime_interaction_id: flowSession.interactionId } : {}),
         ...flowSession.profiled.snapshot,
       },
-      tenantId
+      tenantId,
+      { kind: 'unchanged', path: 'directory-password:login' }
     );
 
     publishEvent(c, {
@@ -2281,7 +2282,8 @@ async function createDirectorySessionSuccessResponse(
       wordwarden_connector_id: input.wordwardenConnectorId,
       ...profiled.snapshot,
     },
-    input.tenantId
+    input.tenantId,
+    { kind: 'unchanged', path: 'directory-password:session' }
   );
 
   publishEvent(c, {

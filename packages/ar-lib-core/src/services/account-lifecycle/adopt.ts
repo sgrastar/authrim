@@ -14,7 +14,8 @@
  *   past a later transition's) is ignored. Every Core transition takes a version past the state
  *   it settled first, so a newer Core decision always arrives with a higher version.
  * - Otherwise: lifecycle = Core's, version = max(v_auth + 1, v_core), operation = Core's; a
- *   denying lifecycle moves the epoch to max(epoch, last sign-in, version).
+ *   denying lifecycle moves the epoch to max(epoch + 2, last sign-in + 1, version)
+ *   (nextRevocationEpoch: past every bound handed out before, with no clock term).
  *
  * Legacy migration: a state initialized without an operation (the old hydration, version from
  * the account's update time) always adopts Core, whatever its version. A legacy state written by
@@ -26,6 +27,7 @@ import type {
   AccountAuthenticationLifecycle,
   AccountAuthenticationSnapshot,
 } from '../../durable-objects/SessionRevocationStore';
+import { nextRevocationEpoch } from './decide';
 
 export const LIFECYCLE_DIVERGENCE_TERMINAL = 'lifecycle_divergence_terminal';
 
@@ -94,7 +96,7 @@ function adoptUnchecked(
     // recorded no operation: its version then orders later snapshots against it.
     lifecycleOperationId: core.operationId ?? CORE_FOLLOW_OPERATION,
     revokedAfterMs: isDenyingLifecycle(core.lifecycle)
-      ? Math.max(state.revokedAfterMs ?? 0, state.lastLoginAtMs ?? 0, versionMs)
+      ? nextRevocationEpoch(state, versionMs)
       : state.revokedAfterMs,
   };
 }

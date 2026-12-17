@@ -6,7 +6,9 @@
  * The claims are the golden of ar-token (`end-user-grant-token-claims.json`), written by its
  * chain test (`end-user-grant-chain.test.ts`) from the real stores and the real token endpoint.
  * The signature, the issuer, the audience, the wallet marker and the key binding are real; only
- * the account and consent reads are stubbed.
+ * the account and consent reads are stubbed. A0: the token endpoint signs this grant marked
+ * (`authrim_gb` header, `authrim_grant_bound_ms` claim from the code's bound), so the token here
+ * carries both and the account's epoch admission is a stand-in.
  */
 import { readFileSync } from 'node:fs';
 import { SignJWT, exportJWK, generateKeyPair, type JWK } from 'jose';
@@ -18,6 +20,7 @@ const core = vi.hoisted(() => ({
   resolveTenantMetadataContext: vi.fn(),
   findOAuthClientConsentRevocation: vi.fn(),
   isAccessTokenConsentWithdrawn: vi.fn(),
+  admitGrant: vi.fn(),
 }));
 
 vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
@@ -28,6 +31,11 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     resolveTenantMetadataContext: core.resolveTenantMetadataContext,
     findOAuthClientConsentRevocation: core.findOAuthClientConsentRevocation,
     isAccessTokenConsentWithdrawn: core.isAccessTokenConsentWithdrawn,
+    // The real decision; only the epoch admission is a stand-in.
+    admitPresentedAccessToken: (
+      env: Parameters<typeof actual.admitPresentedAccessToken>[0],
+      input: Parameters<typeof actual.admitPresentedAccessToken>[1]
+    ) => actual.admitPresentedAccessToken(env, input, { admit: core.admitGrant }),
   };
 });
 
@@ -63,12 +71,16 @@ beforeEach(() => {
   core.resolveTenantMetadataContext.mockResolvedValue({ coreDb: 'core-db' });
   core.findOAuthClientConsentRevocation.mockResolvedValue('consent-state');
   core.isAccessTokenConsentWithdrawn.mockReturnValue(false);
+  core.admitGrant.mockResolvedValue({ outcome: 'allow', revokedAfterMs: null });
 });
 
-/** What createAccessToken adds to the claims: the issue and expiry times and the token id. */
+/**
+ * What createAccessToken adds to the claims: the issue and expiry times, the token id and (A0)
+ * the grant bound with its protected-header marker.
+ */
 const sign = (claims: Record<string, unknown>) =>
-  new SignJWT({ ...claims, jti: 'jti-golden', iat: NOW, exp: NOW + 600 })
-    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid: 'op-key' })
+  new SignJWT({ ...claims, jti: 'jti-golden', iat: NOW, exp: NOW + 600, authrim_grant_bound_ms: 9 })
+    .setProtectedHeader({ alg: 'RS256', typ: 'JWT', kid: 'op-key', authrim_gb: 1 })
     .sign(privateKey);
 
 describe('credential endpoint accepts the end user identity grant token (golden)', () => {
@@ -90,6 +102,7 @@ describe('credential endpoint accepts the end user identity grant token (golden)
       expiresAt: NOW + 600,
       purpose: 'end_user_identity_credential',
       subjectType: 'end_user',
+      grantAdmission: 'admitted',
       endUserGrant: {
         consentId: 'consent-1',
         claimsDigest: 'a'.repeat(64),
@@ -98,6 +111,11 @@ describe('credential endpoint accepts the end user identity grant token (golden)
         walletInstanceKeyThumbprint: 'T'.repeat(43),
       },
     });
+    expect(core.admitGrant).toHaveBeenCalledWith(
+      expect.anything(),
+      { tenantId: 'default', userId: 'user-1', boundAtMs: 9 },
+      expect.anything()
+    );
   });
 
   it('refuses the identity token without its end-user grant claim', async () => {

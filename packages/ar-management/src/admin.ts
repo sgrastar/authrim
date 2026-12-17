@@ -2319,7 +2319,8 @@ export async function adminTestSessionCreateHandler(c: Context<{ Bindings: Env }
           email: userEmail,
           name: userName,
         },
-        getTenantIdFromContext(c)
+        getTenantIdFromContext(c),
+        { kind: 'unchanged', path: 'admin:test-session' }
       );
     } catch (error) {
       const incomplete = logQueryErrorResponse(c, error);

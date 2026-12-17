@@ -18,6 +18,11 @@ import type { DeletionWorkerIdentity, ProvisionedResources } from './cloudflare.
 import { getAuthrimRoot, getEnvironmentPaths, getLegacyPaths } from './paths.js';
 import { D1_DATABASES, KV_NAMESPACES, getD1DatabaseName, getKVNamespaceName } from './naming.js';
 import { isTenantDatabaseBinding } from './tenant-database.js';
+import {
+  assertTokenFamilyIdAppendOnly,
+  isValidTokenFamilyIdList,
+  TOKEN_FAMILY_ID_INVALID,
+} from './token-family-id.js';
 
 // =============================================================================
 // Schema
@@ -303,6 +308,14 @@ export const AuthrimLockSchema = z.object({
   r2: z.record(z.string(), R2ResourceEntrySchema).optional(),
   logArchive: LogArchiveLockSchema.optional(),
   logArchiveCold: LogArchiveColdLockSchema.optional(),
+  /**
+   * AUTHRIM_TOKEN_FAMILY_ID: the deployment token family ids (comma-separated, first one minted).
+   * Generated once before the first deployment that needs it; only ever appended to.
+   */
+  tokenFamilyId: z
+    .string()
+    .refine(isValidTokenFamilyIdList, { message: TOKEN_FAMILY_ID_INVALID })
+    .optional(),
   /** Exact provider identities for retired Pages projects retained only for safe cleanup. */
   pages: z.record(z.string(), PagesResourceEntrySchema).optional(),
   dns: z.partialRecord(DnsOwnershipRoleSchema, DnsOwnershipEntrySchema).optional(),
@@ -2014,6 +2027,16 @@ export function lockToResourceIds(lock: AuthrimLock): {
   };
 }
 
+/** A merge keeps the existing family ids; new data may only append to them. */
+function mergedTokenFamilyId(
+  existing: string | undefined,
+  next: string | undefined
+): string | undefined {
+  if (next === undefined) return existing;
+  assertTokenFamilyIdAppendOnly(existing, next);
+  return next;
+}
+
 /**
  * Merge two lock files (for updating existing)
  */
@@ -2027,6 +2050,7 @@ export function mergeLockFiles(existing: AuthrimLock, newData: Partial<AuthrimLo
     r2: { ...existing.r2, ...newData.r2 },
     logArchive: newData.logArchive ?? existing.logArchive,
     logArchiveCold: newData.logArchiveCold ?? existing.logArchiveCold,
+    tokenFamilyId: mergedTokenFamilyId(existing.tokenFamilyId, newData.tokenFamilyId),
     pages: { ...existing.pages, ...newData.pages },
     workers: { ...existing.workers, ...newData.workers },
     updatedAt: new Date().toISOString(),

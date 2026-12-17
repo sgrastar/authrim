@@ -17,6 +17,7 @@ import type { Env } from '../types/env';
 import type { CryptoKey, JWTPayload, JWK } from 'jose';
 import { importJWK } from 'jose';
 import { verifyToken } from './jwt';
+import { verifiedProtectedHeader } from './verified-header';
 import { isTokenRevoked } from './kv';
 import { extractDPoPProof, validateDPoPProof, isDPoPBoundToken, extractDPoPToken } from './dpop';
 import { buildIssuerUrl } from './issuer';
@@ -42,6 +43,10 @@ import {
   findOAuthClientConsentRevocation,
   isAccessTokenConsentWithdrawn,
 } from '../services/oauth-client-consent-revocation';
+import {
+  admitPresentedAccessToken,
+  presentedAccountFromUserId,
+} from '../services/account-lifecycle/presented-grant';
 
 const log = createLogger().module('TOKEN_INTROSPECTION');
 
@@ -738,6 +743,31 @@ export async function introspectToken(
         },
       };
     }
+  }
+
+  // A0 (§4.3): a marked token is admitted against its account's revocation epoch, read from the
+  // header and payload this verification parsed. An unmarked token takes no read here.
+  const admission = await admitPresentedAccessToken(request.env, {
+    tenantId,
+    header: verifiedProtectedHeader(tokenClaims),
+    payload: tokenClaims,
+    account: presentedAccountFromUserId(referencedAccountUserId ?? tokenClaims.sub),
+  });
+  if (admission.outcome !== 'allow') {
+    const unavailable = admission.outcome === 'unavailable';
+    if (!unavailable)
+      log.warn('Access token refused at grant admission', { reason: admission.reason });
+    return {
+      valid: false,
+      error: {
+        error: unavailable ? 'temporarily_unavailable' : 'invalid_token',
+        error_description: unavailable
+          ? 'Account state is unavailable'
+          : 'The access token is invalid',
+        wwwAuthenticate: isDPoP ? 'DPoP error="invalid_token"' : 'Bearer error="invalid_token"',
+        statusCode: unavailable ? 503 : 401,
+      },
+    };
   }
 
   // Token is valid - return claims

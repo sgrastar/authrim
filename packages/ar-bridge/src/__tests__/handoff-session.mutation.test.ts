@@ -261,6 +261,7 @@ describe('the RP session', () => {
           token_type: 'Cookie',
         },
         'tenant-1',
+        { kind: 'unchanged', path: 'bridge:handoff' },
       ],
     ]);
   });

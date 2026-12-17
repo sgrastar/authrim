@@ -7,7 +7,7 @@ import type {
   ChallengeType,
   StoreChallengeRequest,
 } from '@authrim/ar-lib-core/durable-objects/ChallengeStore';
-import type { Session } from '@authrim/ar-lib-core/durable-objects/SessionStore';
+import type { Session, SessionBoundInput } from '@authrim/ar-lib-core/durable-objects/SessionStore';
 import type { RegionKey } from '@authrim/ar-lib-core/utils/region-sharding';
 import type { DatabaseSource } from '@authrim/ar-lib-core';
 import {
@@ -27,6 +27,9 @@ import type {
 } from './storage/state-ports';
 
 const SESSION_REVOCATION_AUTHORITY = 'user-session-do-v1' as const;
+/** ar-lib-core SessionStore's `SESSION_BOUND_CONTRACT` (that module is Cloudflare-only). */
+const SESSION_BOUND_CONTRACT = 'v1' as const;
+const SESSION_BOUND_PATH = /^[a-z0-9][a-z0-9._:/-]{0,127}$/u;
 const TENANT_ID_PATTERN = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/u;
 const REGION_KEYS = new Set<RegionKey>(['apac', 'weur', 'eeur', 'enam', 'wnam', 'oc', 'afr', 'me']);
 
@@ -105,6 +108,31 @@ function challengeRecord(row: TransientChallenge): Challenge {
     ...(row.metadata !== undefined ? { metadata: row.metadata } : {}),
     ...(row.consumedBy !== undefined ? { consumedBy: row.consumedBy } : {}),
   };
+}
+
+/** The Cloudflare SessionStore's bound-input validation, with the same error. */
+function validateSessionBoundInput(bound: unknown): SessionBoundInput | undefined {
+  if (bound === undefined) return undefined;
+  if (bound === null || typeof bound !== 'object') throw new Error('session_bound_input_invalid');
+  const input = bound as Record<string, unknown>;
+  if (input.kind === 'derived') {
+    if (
+      typeof input.boundAtMs !== 'number' ||
+      !Number.isSafeInteger(input.boundAtMs) ||
+      input.boundAtMs < 1 ||
+      (input.source !== 'artifact' && input.source !== 'session')
+    ) {
+      throw new Error('session_bound_input_invalid');
+    }
+    return { kind: 'derived', boundAtMs: input.boundAtMs, source: input.source };
+  }
+  if (input.kind === 'unchanged') {
+    if (typeof input.path !== 'string' || !SESSION_BOUND_PATH.test(input.path)) {
+      throw new Error('session_bound_input_invalid');
+    }
+    return { kind: 'unchanged', path: input.path };
+  }
+  throw new Error('session_bound_input_invalid');
 }
 
 function sessionRecord(row: TransientSession): Session {
@@ -350,7 +378,8 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
         assertIdentity(identity.sessionId, 'session_id');
         const { tenantId, sessionId } = identity;
         return {
-          async createSessionRpc(requestedSessionId, userId, ttl, data, requestedTenantId) {
+          async createSessionRpc(requestedSessionId, userId, ttl, data, requestedTenantId, bound) {
+            const boundInput = validateSessionBoundInput(bound);
             if (requestedTenantId !== tenantId || requestedSessionId !== sessionId) {
               throw new Error('auth_runtime_session_identity_mismatch');
             }
@@ -385,6 +414,7 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               userId,
               ttlMs: ttl * 1000,
               ...(data ? { data } : {}),
+              ...(boundInput?.kind === 'derived' ? { exactBoundAtMs: boundInput.boundAtMs } : {}),
             });
             try {
               await requireActiveSessionAccount(input.accountAuthentication, gate, row);
@@ -392,7 +422,11 @@ export function createAuthRuntimePorts(input: CreateAuthRuntimePortsInput): Auth
               await input.state.deleteSession({ tenantId, sessionId });
               throw error;
             }
-            return sessionRecord(row);
+            // A caller that states its bound input gets the contract proof, as from the
+            // Cloudflare SessionStore; a caller that predates it gets the record as before.
+            return boundInput
+              ? { ...sessionRecord(row), boundContract: SESSION_BOUND_CONTRACT }
+              : sessionRecord(row);
           },
           async getSessionRpc(requestedSessionId) {
             if (requestedSessionId !== sessionId) {

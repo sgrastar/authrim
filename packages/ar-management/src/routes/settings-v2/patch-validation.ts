@@ -49,6 +49,10 @@ import {
   type Env,
   type SettingsPatchRequest,
   profileUpdateFieldsProblem,
+  buildR2IssuerSet,
+  ensureDatabaseAdapter,
+  getTenantBindingPolicy,
+  normalizeIssuerExact,
 } from '@authrim/ar-lib-core';
 
 /** Every UI path a tenant can set (`tenant.ui_*_path`), including those runtime reads later. */
@@ -168,6 +172,99 @@ export function validateTokensPatch(body: SettingsPatchRequest): string | null {
     }
   }
   return null;
+}
+
+/** The ID-JAG allowed issuers a PATCH sets, when it sets a list of strings (else none). */
+function patchedIdJagIssuers(body: SettingsPatchRequest): string[] {
+  const issuers = body.set?.['tokens.id_jag_allowed_issuers'];
+  return Array.isArray(issuers)
+    ? issuers.filter((issuer): issuer is string => typeof issuer === 'string')
+    : [];
+}
+
+/**
+ * The known own issuer strings (A0 D17, best effort): the R2 entries of the tenant the save is for
+ * (its binding policy read with `strictVanity`), plus the canonical issuers of every registered,
+ * non-deleted tenant of the deployment. A platform save has no tenant of its own, so only the
+ * registry is read. Throws when either read fails. Other tenants' custom issuers, former aliases
+ * and cached vanity results are not in it.
+ */
+export async function knownOwnIssuers(
+  env: Env,
+  target: { tenantId: string | null }
+): Promise<Set<string>> {
+  const known = new Set<string>();
+  if (target.tenantId) {
+    const policy = await getTenantBindingPolicy(env.AUTHRIM_CONFIG, env, target.tenantId, {
+      strictVanity: true,
+    });
+    for (const issuer of buildR2IssuerSet({
+      env,
+      tenantId: target.tenantId,
+      request: null,
+      policy,
+    })) {
+      known.add(issuer);
+    }
+  }
+  if (!env.DB) throw new Error('tenant_registry_unavailable');
+  const rows = await ensureDatabaseAdapter(env.DB).query<{ id: string }>(
+    "SELECT id FROM tenants WHERE lifecycle_state <> 'deleted' ORDER BY id ASC"
+  );
+  for (const row of rows) {
+    for (const issuer of buildR2IssuerSet({
+      env,
+      tenantId: row.id,
+      request: null,
+      policy: null,
+    })) {
+      known.add(issuer);
+    }
+  }
+  return known;
+}
+
+/**
+ * A0 D17: an ID-JAG allowed issuer that exactly matches a known own issuer string is refused
+ * (`own_issuer_not_allowed`); when the known set cannot be read, the save is refused as
+ * unavailable (`own_issuer_check_unavailable`). Nothing is read unless the PATCH sets the list. Best effort: what the known set does not hold is
+ * saved, and R1 still refuses such tokens. Runs after the synchronous format check.
+ */
+export async function ownIssuerAllowedIssuersProblem(
+  env: Env,
+  body: SettingsPatchRequest,
+  target: { tenantId: string | null },
+  readKnown: typeof knownOwnIssuers = knownOwnIssuers
+): Promise<
+  | { kind: 'ok' }
+  | { kind: 'own_issuer_not_allowed'; issuer: string; message: string }
+  | { kind: 'own_issuer_check_unavailable'; message: string }
+> {
+  const issuers = patchedIdJagIssuers(body);
+  if (issuers.length === 0) return { kind: 'ok' };
+  let known: Set<string>;
+  try {
+    known = await readKnown(env, target);
+  } catch {
+    return {
+      kind: 'own_issuer_check_unavailable',
+      message:
+        "This deployment's own issuers cannot be read right now, so tokens.id_jag_allowed_issuers cannot be checked; try again",
+    };
+  }
+  for (const issuer of issuers) {
+    const normalized = normalizeIssuerExact(issuer);
+    // Refusing another registered tenant's canonical issuer reveals nothing new: that host
+    // answers public discovery, so registry membership under BASE_DOMAIN is already public.
+    if (normalized !== null && known.has(normalized)) {
+      return {
+        kind: 'own_issuer_not_allowed',
+        issuer,
+        message: `tokens.id_jag_allowed_issuers may not list this deployment's own issuer: ${issuer}`,
+      };
+    }
+  }
+  return { kind: 'ok' };
 }
 
 /**

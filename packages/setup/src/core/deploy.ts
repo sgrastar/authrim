@@ -91,7 +91,11 @@ import {
   createManagedWorkerDeployTicket,
   hasManagedWorkerDeployGuard,
 } from './managed-worker-deploy.js';
-import { BOOTSTRAP_WRANGLER_CONFIG_FILE, checkWranglerStatus } from './wrangler-sync.js';
+import {
+  BOOTSTRAP_WRANGLER_CONFIG_FILE,
+  checkWranglerStatus,
+  extractEnvironmentSectionFromToml,
+} from './wrangler-sync.js';
 import { resolveCfEntry } from './cf-cli.js';
 import {
   CF_BUILD_OUTPUT_DIRECTORY,
@@ -108,6 +112,7 @@ import {
 } from './cf-worker-deploy.js';
 import { readPrivateFileSecurely, writePrivateFileAtomically } from './atomic-file.js';
 import { assertVcCaFilesConsistent } from './vc-issuing-ca.js';
+import { TOKEN_FAMILY_ID_MISMATCH, TOKEN_FAMILY_ID_VAR } from './token-family-id.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   beginPhase,
@@ -1993,6 +1998,9 @@ function getVarOverrides(
   // The cold place was verified against the lock; a CLI override would replace it afterwards.
   if (Object.keys(vars).some((name) => name.startsWith('AUTHRIM_LOG_ARCHIVE_COLD_')))
     throw new Error('log_archive_cold_identity_var_override_refused');
+  // The family ids come from the lock only (append-only); an override would replace them.
+  if (Object.prototype.hasOwnProperty.call(vars, TOKEN_FAMILY_ID_VAR))
+    throw new Error(TOKEN_FAMILY_ID_MISMATCH);
   return vars;
 }
 
@@ -2258,6 +2266,47 @@ async function runWorkerTriggersCommand(
   );
 }
 
+/**
+ * The Durable Object code update precondition of a Wrangler deployment: the configuration Wrangler
+ * will read (a retained, hand-edited `wrangler.toml` included) must carry the immediate strategy
+ * for the environment section it uses. Fails before anything is uploaded.
+ */
+export function wranglerConfigHasImmediateCodeUpdate(content: string, env: string): boolean {
+  const section = extractEnvironmentSectionFromToml(content, env);
+  const table = new RegExp(
+    `^\\[env\\.${env.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.durable_objects\\.code_update_strategy\\]\\s*(?:#.*)?$`
+  );
+  const lines = section.split('\n').map((line) => line.trim());
+  const start = lines.findIndex((line) => table.test(line));
+  if (start === -1) return false;
+  for (const line of lines.slice(start + 1)) {
+    if (line.startsWith('[')) return false;
+    if (/^mode\s*=\s*["']immediate["']\s*(?:#.*)?$/.test(line)) return true;
+  }
+  return false;
+}
+
+async function assertWranglerCodeUpdateStrategy(
+  context: WorkerDeploymentContext,
+  options: DeployOptions
+): Promise<void> {
+  if (context.component !== 'ar-lib-core') return;
+  let content: string;
+  try {
+    content = await readFile(
+      join(context.packageDir, options.configFile ?? 'wrangler.toml'),
+      'utf8'
+    );
+  } catch {
+    throw new Error('wrangler_code_update_strategy_missing:ar-lib-core');
+  }
+  if (!wranglerConfigHasImmediateCodeUpdate(content, options.env)) {
+    throw new Error(
+      `wrangler_code_update_strategy_missing:ar-lib-core: add [env.${options.env}.durable_objects.code_update_strategy] with mode = "immediate" to the retained wrangler.toml (or regenerate it)`
+    );
+  }
+}
+
 async function runManagedWranglerBuild<T>(
   context: WorkerDeploymentContext,
   options: DeployOptions,
@@ -2291,6 +2340,8 @@ async function runManagedWranglerBuild<T>(
       throw new Error(`managed_worker_deploy_config_mismatch:${context.component}`);
     }
   }
+  // The retained package configuration is what Wrangler reads: check it, not the generated master.
+  if (tool === 'wrangler') await assertWranglerCodeUpdateStrategy(context, options);
   // Written right before use, under the same workspace lock as the package's wrangler.toml.
   const cfConfigFile =
     tool === 'cf'

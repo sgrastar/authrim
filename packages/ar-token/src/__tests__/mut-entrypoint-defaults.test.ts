@@ -189,7 +189,8 @@ describe('default signer', () => {
       'private-key',
       'active-kid',
       60,
-      expect.any(String)
+      expect.any(String),
+      expect.objectContaining({ tokenFamily: expect.anything() as unknown })
     );
   });
 

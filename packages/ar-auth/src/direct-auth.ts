@@ -38,6 +38,10 @@ import {
   signInAttemptInteractionFromMetadata,
   isInteractionChallengeMismatchError,
   isRegisteredClientOrigin,
+  createDerivedSession,
+  ensureAccountAuthenticationState,
+  reserveGrantBound,
+  tier2CodeBound,
 } from '@authrim/ar-lib-core';
 import { settleRegistrationPending } from './registration-pending';
 import {
@@ -1681,6 +1685,8 @@ async function readDirectAuthAssurance(
   }
 }
 
+type DirectAuthCodeBound = { kind: 'proof'; boundAtMs: number } | { kind: 'tier2' };
+
 /**
  * Generate auth_code and store in ChallengeStore. Returns the code and its lifetime in seconds
  * (`oauth.auth_code_ttl` for the client or tenant), which both stores and the response use.
@@ -1692,7 +1698,12 @@ async function generateAuthCode(
   codeChallenge: string,
   metadata: Record<string, unknown> | undefined,
   /** Read by the caller beforehand (readDirectAuthAssurance). */
-  assuranceSettings: Record<string, unknown>
+  assuranceSettings: Record<string, unknown>,
+  /**
+   * The grant bound (§4.7): a passkey proof's reserved bound (Tier 1, also recorded on the artifact
+   * as `proof_bound_at_ms`), or the read-only Tier-2 decision for the other methods.
+   */
+  grantBound: DirectAuthCodeBound
 ): Promise<{ code: string; expiresIn: number }> {
   const authCode = crypto.randomUUID();
   const clientId = typeof metadata?.client_id === 'string' ? metadata.client_id : undefined;
@@ -1758,6 +1769,10 @@ async function generateAuthCode(
             ...(assuranceAcr ? { assuranceAcr } : {}),
           }
         : {}),
+      bound:
+        grantBound.kind === 'proof'
+          ? { kind: 'bound', ms: grantBound.boundAtMs }
+          : await tier2CodeBound(env, { tenantId, userId }),
     };
     codeData = codeRequest;
     if (env.AUTH_RUNTIME_PORTS) {
@@ -1784,6 +1799,8 @@ async function generateAuthCode(
     metadata: {
       ...metadata,
       ...(codeData ? { code_data: codeData } : {}),
+      // A redemption carries this bound unchanged (exact mode); only a fresh proof moves it.
+      ...(grantBound.kind === 'proof' ? { proof_bound_at_ms: grantBound.boundAtMs } : {}),
       created_at: Date.now(),
       // Set here, from the challenge as stored, never from the request: /token refuses the
       // artifact, which only the browser session finish redeems.
@@ -2247,6 +2264,33 @@ export async function directPasskeyLoginFinishHandler(c: Context<{ Bindings: Env
         passkey.user_id
       );
     }
+    // The grant bound of this proof, reserved in the request that verified it (§4.7).
+    const proofBound = await reserveGrantBound(c.env, {
+      tenantId,
+      userId: passkey.user_id,
+      provenAtMs: proofVerifiedAtMs,
+    });
+    if (proofBound.outcome === 'unavailable') {
+      return failed(
+        c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'Authentication state unavailable.',
+          },
+          503,
+          { 'Retry-After': '1' }
+        ),
+        'service_unavailable',
+        passkey.user_id
+      );
+    }
+    if (proofBound.outcome === 'deny') {
+      return failed(
+        createErrorResponse(c, AR_ERROR_CODES.AUTH_PASSKEY_FAILED),
+        'account_unavailable',
+        passkey.user_id
+      );
+    }
 
     c.executionCtx.waitUntil(
       samlDrAll([
@@ -2290,7 +2334,8 @@ export async function directPasskeyLoginFinishHandler(c: Context<{ Bindings: Env
             }
           : {}),
       },
-      assurance.settings
+      assurance.settings,
+      { kind: 'proof', boundAtMs: proofBound.boundAtMs }
     );
 
     // Publish success event
@@ -2999,6 +3044,8 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
     if (!verified || !registrationInfo) {
       return createErrorResponse(c, AR_ERROR_CODES.AUTH_PASSKEY_FAILED);
     }
+    // When the attestation was verified: the proof instant of the grant bound reserved below.
+    const proofVerifiedAtMs = Date.now();
 
     // Handle @simplewebauthn version compatibility
     const regInfo = registrationInfo as unknown as RegistrationInfoCompat;
@@ -3097,6 +3144,36 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
       );
     }
 
+    // The grant bound of this proof, reserved in the request that verified it (§4.7). The new
+    // account's authentication state is initialized first (reservation refuses an absent one).
+    failureStage = 'grant_bound_reserve';
+    try {
+      await ensureAccountAuthenticationState(c.env, tenantId, userId, () =>
+        runtimeUsers.findAccountAuthenticationState(userId)
+      );
+    } catch (error) {
+      if (!isAccountAuthenticationDeniedError(error)) throw error;
+      return createErrorResponse(c, AR_ERROR_CODES.AUTH_PASSKEY_FAILED);
+    }
+    const proofBound = await reserveGrantBound(c.env, {
+      tenantId,
+      userId,
+      provenAtMs: proofVerifiedAtMs,
+    });
+    if (proofBound.outcome === 'unavailable') {
+      return c.json(
+        {
+          error: 'temporarily_unavailable',
+          error_description: 'Authentication state unavailable.',
+        },
+        503,
+        { 'Retry-After': '1' }
+      );
+    }
+    if (proofBound.outcome === 'deny') {
+      return createErrorResponse(c, AR_ERROR_CODES.AUTH_PASSKEY_FAILED);
+    }
+
     // Generate auth_code
     failureStage = 'auth_code_issue';
     const { code: authCode, expiresIn: authCodeExpiresIn } = await generateAuthCode(
@@ -3117,7 +3194,8 @@ export async function directPasskeySignupFinishHandler(c: Context<{ Bindings: En
           ? { runtime_interaction_id: challengeData.metadata.runtime_interaction_id }
           : {}),
       },
-      assurance.settings
+      assurance.settings,
+      { kind: 'proof', boundAtMs: proofBound.boundAtMs }
     );
 
     return c.json({
@@ -3382,7 +3460,9 @@ async function completeDirectEmailVerification(
           }
         : {}),
     },
-    assuranceSettings
+    assuranceSettings,
+    // Tier 2 (D15): provenance unchanged; the code stores the read-only epoch-relative bound.
+    { kind: 'tier2' }
   );
 
   if (method === 'email_code') {
@@ -4619,7 +4699,8 @@ export function directSessionCreateHandler(c: Context<{ Bindings: Env }>) {
 /** Internal proof step: its session identifier never leaves the Flow authentication handler. */
 export async function createDirectManagedSession(
   c: Context<{ Bindings: Env }>,
-  flowAuthentication?: { interactionId: string }
+  /** Flow: its interaction, and the proof bound it admitted (absent when the artifact has none). */
+  flowAuthentication?: { interactionId: string; proofBoundAtMs?: number }
 ) {
   const log = getLogger(c).module('DIRECT-AUTH');
 
@@ -4787,6 +4868,22 @@ export async function createDirectManagedSession(
         {
           error: 'invalid_grant',
           error_description: 'Direct Auth artifact PKCE verification failed',
+        },
+        400
+      );
+    }
+
+    // A passkey artifact's proof bound (§4.7): the session is derived from it in exact mode and
+    // never raised. Without one (pre-A0, or a Tier-2 method) the session is made as before.
+    const proofBound = artifactProofBound(metadata);
+    if (
+      proofBound === 'malformed' ||
+      (flowAuthentication && flowAuthentication.proofBoundAtMs !== (proofBound ?? undefined))
+    ) {
+      return c.json(
+        {
+          error: 'invalid_grant',
+          error_description: 'Direct Auth artifact grant bound is invalid',
         },
         400
       );
@@ -4996,44 +5093,88 @@ export async function createDirectManagedSession(
 
     const { stub: sessionStore, sessionId } = await getSessionStoreForNewSession(c.env, tenantId);
 
-    await sessionStore.createSessionRpc(
-      sessionId,
-      artifactData.userId,
-      sessionTtl.seconds,
-      {
-        ...getSessionClientMetadata(c.req.raw),
-        email: runtimeUser.email || null,
-        name: runtimeUser.name,
-        amr,
-        acr,
-        authTime,
-        client_id,
-        direct_auth_channel: channel,
-        ...(flowAuthentication ? { flow_authentication: flowAuthentication.interactionId } : {}),
-        // Non-secret correlation: a BFF can recover a lost exchange response only for the exact
-        // verified attempt, never an earlier login cookie for the same person or Flow.
-        ...(typeof metadata.transaction_id === 'string'
-          ? { direct_auth_transaction_id: metadata.transaction_id }
-          : {}),
-        // The interaction the sign-in ran in (the one its start checked, else the artifact's).
-        ...(runtimeInteractionId ? { runtime_interaction_id: runtimeInteractionId } : {}),
-        // What the session keeps of its profile: extending it later follows the same rules.
-        ...profiled.snapshot,
-        // When the authentication was proven, not when it is stored or redeemed: an assurance
-        // step-up counts only proof made after it began.
-        ...directSessionProvenAt(metadata),
-        // The method a re-authentication takes and when (a verified new upstream login).
-        ...directSessionReauthProof(metadata),
-        // An external IdP login's upstream acr (from its validated ID token), for assurance.
-        ...(metadata.method === 'external_idp' &&
-        typeof metadata.upstream_acr === 'string' &&
-        metadata.upstream_acr.length > 0 &&
-        metadata.upstream_acr.length <= 1024
-          ? { upstream_acr: metadata.upstream_acr }
-          : {}),
-      },
-      tenantId
-    );
+    const sessionData = {
+      ...getSessionClientMetadata(c.req.raw),
+      email: runtimeUser.email || null,
+      name: runtimeUser.name,
+      amr,
+      acr,
+      authTime,
+      client_id,
+      direct_auth_channel: channel,
+      ...(flowAuthentication ? { flow_authentication: flowAuthentication.interactionId } : {}),
+      // Non-secret correlation: a BFF can recover a lost exchange response only for the exact
+      // verified attempt, never an earlier login cookie for the same person or Flow.
+      ...(typeof metadata.transaction_id === 'string'
+        ? { direct_auth_transaction_id: metadata.transaction_id }
+        : {}),
+      // The interaction the sign-in ran in (the one its start checked, else the artifact's).
+      ...(runtimeInteractionId ? { runtime_interaction_id: runtimeInteractionId } : {}),
+      // What the session keeps of its profile: extending it later follows the same rules.
+      ...profiled.snapshot,
+      // When the authentication was proven, not when it is stored or redeemed: an assurance
+      // step-up counts only proof made after it began.
+      ...directSessionProvenAt(metadata),
+      // The method a re-authentication takes and when (a verified new upstream login).
+      ...directSessionReauthProof(metadata),
+      // An external IdP login's upstream acr (from its validated ID token), for assurance.
+      ...(metadata.method === 'external_idp' &&
+      typeof metadata.upstream_acr === 'string' &&
+      metadata.upstream_acr.length > 0 &&
+      metadata.upstream_acr.length <= 1024
+        ? { upstream_acr: metadata.upstream_acr }
+        : {}),
+    };
+    // The session's registered bound, for the Flow's final code.
+    let sessionBoundAtMs: number | undefined;
+    if (proofBound !== null) {
+      const derived = await createDerivedSession(sessionStore, {
+        sessionId,
+        userId: artifactData.userId,
+        ttlSeconds: sessionTtl.seconds,
+        data: sessionData,
+        tenantId,
+        boundAtMs: proofBound,
+        source: 'artifact',
+      });
+      if (derived.outcome === 'unavailable') {
+        return c.json(
+          {
+            error: 'temporarily_unavailable',
+            error_description: 'The session store is being updated; try again.',
+          },
+          503,
+          { 'Retry-After': '1' }
+        );
+      }
+      if (derived.outcome === 'refused') {
+        return c.json(
+          {
+            error: 'invalid_grant',
+            error_description: 'The authentication is no longer valid; sign in again.',
+            error_details: {
+              code:
+                derived.reason === 'grant_revoked'
+                  ? 'DIRECT_SESSION_GRANT_REVOKED'
+                  : 'DIRECT_SESSION_ACCOUNT_NOT_ACTIVE',
+            },
+          },
+          400
+        );
+      }
+      sessionBoundAtMs = derived.session.revocationBoundAtMs;
+    } else {
+      const created = (await sessionStore.createSessionRpc(
+        sessionId,
+        artifactData.userId,
+        sessionTtl.seconds,
+        sessionData,
+        tenantId,
+        { kind: 'unchanged', path: 'direct-auth:session' }
+      )) as Partial<Session> | null;
+      sessionBoundAtMs =
+        typeof created?.revocationBoundAtMs === 'number' ? created.revocationBoundAtMs : undefined;
+    }
 
     if (flowAuthentication) {
       c.header('Cache-Control', 'no-store');
@@ -5041,6 +5182,7 @@ export async function createDirectManagedSession(
         session_id: sessionId,
         user_id: artifactData.userId,
         expires_in: sessionTtl.seconds,
+        ...(sessionBoundAtMs !== undefined ? { revocation_bound_at_ms: sessionBoundAtMs } : {}),
       });
     }
 
@@ -5520,6 +5662,19 @@ export async function directPasskeyRegisterFinishHandler(c: Context<{ Bindings: 
  *
  * Returns current session and user information.
  */
+/**
+ * The proof bound a Direct Auth artifact carries (`proof_bound_at_ms`): `null` when it has none,
+ * `'malformed'` when it is not a positive safe integer or differs from its code's stored bound.
+ */
+function artifactProofBound(metadata: Record<string, unknown>): number | null | 'malformed' {
+  if (!Object.prototype.hasOwnProperty.call(metadata, 'proof_bound_at_ms')) return null;
+  const bound = metadata.proof_bound_at_ms;
+  if (typeof bound !== 'number' || !Number.isSafeInteger(bound) || bound < 1) return 'malformed';
+  const codeBound = (metadata.code_data as StoreCodeRequest | undefined)?.bound;
+  if (codeBound?.kind === 'bound' && codeBound.ms !== bound) return 'malformed';
+  return bound;
+}
+
 function directSessionProvenAt(metadata: Record<string, unknown>): { proven_at?: number } {
   // When its producer verified the authentication (proven_at). An external IdP login has none: the
   // IdP's time is in its own clock (see the bridge callback). Unknown: never combined.

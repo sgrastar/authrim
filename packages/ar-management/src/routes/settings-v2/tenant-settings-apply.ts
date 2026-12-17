@@ -49,6 +49,7 @@ import { guardTenantSettingsChangeForLite, patchTouchesLiteMode } from './lite-s
 import {
   categoryPatchNeedsState,
   categoryValidationKind,
+  ownIssuerAllowedIssuersProblem,
   validateCategoryPatchAt,
   type ValidationKind,
 } from './patch-validation';
@@ -397,6 +398,19 @@ export async function applyTenantSettingsChange(
           reason: `${category.replace('-', '_')}_validation_failed`,
         });
         return errorResponse(c, 'validation_failed', categoryError, 400);
+      }
+
+      if (category === 'tokens') {
+        const ownIssuer = await ownIssuerAllowedIssuersProblem(c.env, body, { tenantId });
+        if (ownIssuer.kind !== 'ok') {
+          input.onRefusal?.({ kind: 'state', code: 'value_invalid' });
+          await auditFailure({ category, scope, reason: ownIssuer.kind });
+          return ownIssuer.kind === 'own_issuer_check_unavailable'
+            ? errorResponse(c, ownIssuer.kind, ownIssuer.message, 503)
+            : errorResponse(c, ownIssuer.kind, ownIssuer.message, 400, {
+                issuer: ownIssuer.issuer,
+              });
+        }
       }
 
       if (category === 'dcr') {

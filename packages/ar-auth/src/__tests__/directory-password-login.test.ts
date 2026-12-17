@@ -453,7 +453,8 @@ describe('directory password login handler', () => {
         directory_connector_id: 'campus',
         wordwarden_connector_id: 'wwcon_8K4M2Q9F7D3H6P1X',
       }),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
     expect(mocks.publishEvent).toHaveBeenCalledWith(
       expect.anything(),
@@ -1054,7 +1055,8 @@ describe('directory password login handler', () => {
         // The new passkey proves nothing yet, so the session was authenticated by the password.
         authTime: 1,
       }),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
     expect(response.headers.get('set-cookie')).toContain('authrim_session=sess_directory');
     expect(JSON.stringify(mocks.coreAdapter.execute.mock.calls)).not.toContain('migration-token');
@@ -1446,7 +1448,8 @@ describe('directory password login handler', () => {
         reauth_proven_amr: ['otp'],
         reauth_proven_at: expect.any(Number),
       }),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
     expect(JSON.stringify(mocks.coreAdapter.execute.mock.calls)).not.toContain(
       'migration-email-token'
@@ -1527,7 +1530,8 @@ describe('directory password login handler', () => {
       expect.objectContaining({
         amr: ['directory', 'otp'],
       }),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
   });
 
@@ -1708,7 +1712,8 @@ describe('directory password login handler', () => {
       expect.objectContaining({
         directory_connector_id: 'campus',
       }),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
   });
 
@@ -2797,7 +2802,8 @@ describe('directory password login handler', () => {
       'user_existing',
       86400,
       expect.anything(),
-      'tenant-a'
+      'tenant-a',
+      expect.objectContaining({ kind: 'unchanged' })
     );
   });
 

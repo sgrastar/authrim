@@ -15,8 +15,8 @@ import ora from '../timed-ora.js';
 import { setPhaseTimingTarget, timePhase } from '../../core/phase-timings.js';
 import { confirm, password, select } from '@inquirer/prompts';
 import { t, getLocale } from '../../i18n/index.js';
-import { existsSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { readFile } from 'node:fs/promises';
 import { AuthrimConfigSchema, type AuthrimConfig } from '../../core/config.js';
 import { consumePrivateFileSecurely, writePrivateFileAtomically } from '../../core/atomic-file.js';
@@ -228,6 +228,8 @@ import {
 } from '../../core/control-token-bootstrap-orchestrator.js';
 import { validateSetupDomainInputs } from '../../web/domain-form-state.js';
 import type { SyncAction } from '../../core/wrangler-sync.js';
+import { ensureLockTokenFamilyIdPersisted } from '../../core/lock-token-family.js';
+import { selfTrustListingFromGeneratedConfig } from '../../core/token-family-id.js';
 import {
   BOOTSTRAP_WORKER_COMPONENTS,
   saveMasterWranglerConfigs,
@@ -383,6 +385,23 @@ export function onlyRegeneratedConfigsDiffer(
  * Components whose package file matches the master copy now, with that file's digest; null when
  * that cannot be read.
  */
+/**
+ * The D17 self-trust listing (best effort): known own issuers found in the generated token
+ * Worker's TRUSTED_JWT_ISSUERS. It lists, removes nothing, and states the inventory is incomplete.
+ */
+function printSelfTrustListing(files: readonly string[], env: string): void {
+  const tokenConfig = files.find((file) => basename(file) === 'ar-token.toml');
+  if (!tokenConfig || !existsSync(tokenConfig)) return;
+  try {
+    const listing = selfTrustListingFromGeneratedConfig(readFileSync(tokenConfig, 'utf-8'), env);
+    for (const line of listing.lines) {
+      console.log(listing.matches.length > 0 ? chalk.yellow(line) : chalk.gray(line));
+    }
+  } catch {
+    // A diagnostic only: it never blocks the deployment.
+  }
+}
+
 async function packageConfigsInSync(input: {
   baseDir: string;
   env: string;
@@ -2633,6 +2652,11 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
           abortLockedDeployment('control_key_state_projection_failed');
         }
       }
+      // AUTHRIM_TOKEN_FAMILY_ID: generated once and kept in the lock before any Worker is
+      // generated with it (never printed).
+      currentLock = await ensureLockTokenFamilyIdPersisted(currentLock, lockPath, {
+        dryRun: options.dryRun,
+      });
       const resourceIds = await buildWorkerDeploymentResourceIds({
         lock: currentLock,
         config,
@@ -2669,6 +2693,7 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
       }
 
       masterSpinner.succeed(`Refreshed ${masterResult.files.length} generated wrangler config(s)`);
+      printSelfTrustListing(masterResult.files, env);
 
       if (!options.dryRun) {
         const controlDatabaseId = currentLock.d1?.CONTROL_DB?.id;
@@ -2923,6 +2948,11 @@ export async function deployCommand(options: DeployCommandOptions): Promise<void
       const genSpinner = startDeploySpinner('Generating wrangler configs from lock file...');
 
       try {
+        // AUTHRIM_TOKEN_FAMILY_ID: generated once and kept in the lock before any Worker is
+        // generated with it (never printed).
+        currentLock = await ensureLockTokenFamilyIdPersisted(currentLock, lockPath, {
+          dryRun: options.dryRun,
+        });
         const resourceIds = await buildWorkerDeploymentResourceIds({
           lock: currentLock,
           config,

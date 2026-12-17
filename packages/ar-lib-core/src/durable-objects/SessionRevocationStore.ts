@@ -3,6 +3,7 @@ import {
   ACCOUNT_LIFECYCLE_OPERATION_ID,
   adoptCoreLifecycle,
 } from '../services/account-lifecycle/adopt';
+import { nextRevocationEpoch } from '../services/account-lifecycle/decide';
 import { DurableObject } from 'cloudflare:workers';
 import type { Env } from '../types/env';
 import {
@@ -118,6 +119,26 @@ export interface SessionRegistrationResult {
   revocationBoundAtMs: number;
 }
 
+/**
+ * How a session registration sets its bound. Absent (today's mode): `max(requested,
+ * revokedAfterMs + 1)`, with `requested` the storage instant. `exact`: the bound is `requested`
+ * unchanged (a Tier-1 derivation carrying its source's bound), refused when an epoch has reached
+ * it (`session_bound_refused`); expiry is checked against the storage instant, not the bound.
+ * Code that predates the mode ignores it and applies `max`, so a caller compares the returned
+ * bound with `requested`.
+ */
+export interface SessionRegistrationOptions {
+  mode: 'exact';
+}
+
+export const SESSION_BOUND_REFUSED = 'session_bound_refused';
+
+/** The proof `reserveGrantBoundRpc` exists and applied its rule; previous code cannot return it. */
+export interface GrantBoundReservation {
+  v: 1;
+  boundAtMs: number;
+}
+
 export interface AccountAuthenticationSnapshot {
   revokedAfterMs: number | null;
   lastLoginAtMs: number | null;
@@ -139,6 +160,7 @@ export const SAML_DR_SESSION_REVOCATION_SURFACE = {
     'getSamlDrNameIdRpc',
     'putSamlDrNameIdRpc',
     'registerSessionRpc',
+    'reserveGrantBoundRpc',
     'unregisterSessionRpc',
     'updateSessionExpirationRpc',
     'listActiveSessionsRpc',
@@ -360,14 +382,19 @@ export class SessionRevocationStore extends DurableObject<Env> {
     requestedAtMs: number,
     sessionId: string,
     expiresAtMs: number,
-    metadata?: { ipAddress?: string; userAgent?: string }
+    metadata?: { ipAddress?: string; userAgent?: string },
+    options?: SessionRegistrationOptions
   ): Promise<SessionRegistrationResult> {
     return runSamlDrCoveredOperation(this.env, undefined, async () => {
       const identity = this.#validateIdentity(tenantId, userId, accountId);
       const requested = this.#validateTimestamp(requestedAtMs, 'session_registration');
       const validatedSessionId = this.#validateSessionId(sessionId);
       const expiresAt = this.#validateTimestamp(expiresAtMs, 'session_expiration');
-      if (expiresAt <= requested) throw new Error('session_expiration_invalid');
+      const exact = this.#validateRegistrationMode(options);
+      // Exact mode: the bound may be ahead of the storage instant (its source's bound was set
+      // past an epoch ahead of the clock), so expiry is checked against the storage instant.
+      const storedAt = exact ? Date.now() : requested;
+      if (expiresAt <= storedAt) throw new Error('session_expiration_invalid');
       return this.ctx.storage.transaction(async (storage) => {
         await this.#ensureIdentity(storage, identity);
         const state = (await storage.get<SessionRevocationState>(STATE_KEY)) ?? {
@@ -377,7 +404,12 @@ export class SessionRevocationStore extends DurableObject<Env> {
         if (state.lifecycle !== undefined && state.lifecycle !== null) {
           this.#requireActive(this.#normalizeState(state));
         }
-        const revocationBoundAtMs = Math.max(requested, (state.revokedAfterMs ?? 0) + 1);
+        if (exact && state.revokedAfterMs !== null && requested <= state.revokedAfterMs) {
+          throw new Error(SESSION_BOUND_REFUSED);
+        }
+        const revocationBoundAtMs = exact
+          ? requested
+          : Math.max(requested, (state.revokedAfterMs ?? 0) + 1);
         await storage.put(STATE_KEY, {
           ...state,
           lastLoginAtMs: Math.max(state.lastLoginAtMs ?? 0, revocationBoundAtMs),
@@ -392,13 +424,53 @@ export class SessionRevocationStore extends DurableObject<Env> {
           tenantId,
           userId,
           accountId,
-          createdAtMs: requested,
+          createdAtMs: storedAt,
           expiresAtMs: expiresAt,
           revocationBoundAtMs,
           ipAddress: metadata?.ipAddress ?? null,
           userAgent: metadata?.userAgent ?? null,
         } satisfies UserSessionIndexEntry);
         return { revokedAfterMs: state.revokedAfterMs, revocationBoundAtMs };
+      });
+    });
+  }
+
+  #validateRegistrationMode(options: SessionRegistrationOptions | undefined): boolean {
+    if (options === undefined || options === null) return false;
+    if (typeof options !== 'object' || options.mode !== 'exact') {
+      throw new Error('session_registration_mode_invalid');
+    }
+    return true;
+  }
+
+  /**
+   * Reserve a grant bound for a fresh proof of authentication verified in the calling request
+   * (Tier-1 code producers): the session-registration transaction without a session. Refuses
+   * unless the account's authentication state is active; the bound is
+   * `max(provenAtMs, revokedAfterMs + 1)` and raises the watermark `lastLoginAtMs` to it, so the
+   * next revoking move overtakes it. The `v: 1` field proves the method ran.
+   */
+  async reserveGrantBoundRpc(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    provenAtMs: number
+  ): Promise<GrantBoundReservation> {
+    return runSamlDrCoveredOperation(this.env, undefined, async () => {
+      const identity = this.#validateIdentity(tenantId, userId, accountId);
+      const proven = this.#validateTimestamp(provenAtMs, 'grant_bound_reservation');
+      return this.ctx.storage.transaction(async (storage) => {
+        await this.#ensureIdentity(storage, identity);
+        const stored = await storage.get<SessionRevocationState>(STATE_KEY);
+        const state = this.#normalizeState(stored);
+        this.#requireActive(state);
+        const boundAtMs = Math.max(proven, (state.revokedAfterMs ?? 0) + 1);
+        await storage.put(STATE_KEY, {
+          ...stored,
+          revokedAfterMs: state.revokedAfterMs,
+          lastLoginAtMs: Math.max(state.lastLoginAtMs ?? 0, boundAtMs),
+        } satisfies SessionRevocationState);
+        return { v: 1, boundAtMs };
       });
     });
   }
@@ -934,9 +1006,8 @@ export class SessionRevocationStore extends DurableObject<Env> {
         lifecycle: validatedLifecycle,
         lifecycleVersionMs: version,
         lifecycleOperationId: operationId,
-        revokedAfterMs: revokeSessions
-          ? Math.max(state.revokedAfterMs ?? 0, state.lastLoginAtMs ?? 0, version)
-          : state.revokedAfterMs,
+        // Past every bound handed out before (nextRevocationEpoch), with no clock term.
+        revokedAfterMs: revokeSessions ? nextRevocationEpoch(state, version) : state.revokedAfterMs,
       } satisfies AccountAuthenticationSnapshot;
       await storage.put(STATE_KEY, next);
       if (receiptRequest) {
@@ -1164,7 +1235,9 @@ export class SessionRevocationStore extends DurableObject<Env> {
         revokedAfterMs: null,
         lastLoginAtMs: null,
       };
-      const effectiveRevokedAfterMs = Math.max(state.revokedAfterMs ?? 0, requested);
+      // Each call is a new revocation: past every bound handed out before it (the epoch-relative
+      // ones and the registered ones in the watermark), and at least the requested instant.
+      const effectiveRevokedAfterMs = nextRevocationEpoch(state, requested);
       await storage.put(STATE_KEY, {
         ...state,
         revokedAfterMs: effectiveRevokedAfterMs,

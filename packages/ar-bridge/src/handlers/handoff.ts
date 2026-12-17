@@ -649,7 +649,8 @@ async function createHandoffSession(
       token_type: options.dpopJkt ? 'DPoP' : 'Cookie',
       ...(options.dpopJkt ? { cnf: { jkt: options.dpopJkt } } : {}),
     },
-    tenantId
+    tenantId,
+    { kind: 'unchanged', path: 'bridge:handoff' }
   );
 
   log.info('Handoff successful', {

@@ -35,7 +35,10 @@ export interface Env extends SamlDrWriterEnv {
   DPOP_JTI_STORE?: DurableObjectNamespace;
   /** Revocation of OP access tokens (HAIP credential endpoint). */
   TOKEN_REVOCATION_STORE?: DurableObjectNamespace;
-  /** Account authentication state (end-user credential eligibility reads it). */
+  /**
+   * Account authentication state: grant admission of end-user tokens (A0) and the end-user
+   * credential eligibility read it.
+   */
   SESSION_REVOCATION_STORE?: DurableObjectNamespace;
 
   // Service Bindings

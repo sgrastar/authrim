@@ -3236,7 +3236,8 @@ describe('Admin API Handlers', () => {
         'test-session-user',
         THIRTY_DAYS_S,
         expect.anything(),
-        'default'
+        'default',
+        { kind: 'unchanged', path: 'admin:test-session' }
       );
       await expect(response.json()).resolves.toMatchObject({
         cookie_value: expect.stringContaining(`Max-Age=${THIRTY_DAYS_S}`),

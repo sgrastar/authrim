@@ -602,12 +602,15 @@ export function decideTokenA(row: Row): TokenADecision {
     case 'wrong-tenant':
     case 'replayed':
       // The consume RPC is reached and fails (already consumed / expired / mismatch /
-      // replay classification), so it is ledger-observable.
+      // replay classification), so it is ledger-observable. A replay of a code whose access and
+      // refresh JTIs were registered revokes the access JTI in the revocation store; the refresh
+      // JTI is a family obligation the authority-mode code store settles at the rotator
+      // (PR A0, AuthorizationCodeStore.settleRpc), not a revocation-store write.
       return {
         authResult: 'success',
         outcome: { kind: 'invalid_grant' },
         codeConsumed: true,
-        revocationCount: row.codeState === 'replayed' ? 2 : 0,
+        revocationCount: row.codeState === 'replayed' ? 1 : 0,
       };
     default:
       throw new Error(`Unknown T-A codeState: ${String(row.codeState)}`);
@@ -689,13 +692,14 @@ export function decideTokenB(row: Row): TokenBDecision {
   }
   if (replayReached) {
     // Authenticated replay: the consume RPC is reached, the code is NOT transitioned to
-    // used again, and the registered JTIs are revoked (AuthorizationCodeStore:705-761,
-    // token.ts:1948-2000).
+    // used again, and the registered JTIs are settled by the authority-mode code store
+    // (PR A0, settleRpc): the access JTI is revoked in the revocation store, a registered
+    // refresh JTI is a family obligation settled at the rotator (not a revocation-store write).
     return {
       ...base,
       codeConsumed: true,
       outcome: { kind: 'invalid_grant' },
-      revocationCount,
+      revocationCount: revocations === 'none' ? 0 : 1,
     };
   }
 
@@ -705,7 +709,14 @@ export function decideTokenB(row: Row): TokenBDecision {
     return { ...base, outcome: { kind: 'server_error' } };
   }
   if (downstream === 'family') {
-    return { ...base, outcome: { kind: 'server_error' }, familyCreated: false };
+    // The access token was signed before the family; it is never returned, so it is revoked
+    // (PR A0: an unpublished issuance is abandoned, token.ts `abandonIssued`).
+    return {
+      ...base,
+      outcome: { kind: 'server_error' },
+      familyCreated: false,
+      revocationCount: 1,
+    };
   }
   if (downstream === 'registration') {
     // The raced registration is attempted (one RPC call) but rejected, revoking the

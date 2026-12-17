@@ -116,6 +116,7 @@ const mocks = vi.hoisted(() => {
     warn: vi.fn(),
     error: vi.fn(),
     advancePasskeyCounterRpc: vi.fn(),
+    reserveGrantBound: vi.fn(),
     createPIIContextFromHono: vi.fn(() => ({
       piiRepositories: {
         userPII,
@@ -382,6 +383,7 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     getSessionRevocationStore: vi.fn(() => ({
       advancePasskeyCounterRpc: mocks.advancePasskeyCounterRpc,
     })),
+    reserveGrantBound: mocks.reserveGrantBound,
     createAuthContextFromHono: vi.fn(() => ({
       coreAdapter: mocks.coreAdapter,
       repositories: {
@@ -645,6 +647,12 @@ describe('Direct Auth primary passkey and email-code flows', () => {
     mocks.passkey.updateCounterAfterAuth.mockResolvedValue(undefined);
     mocks.passkey.mirrorCounterAfterAuth.mockResolvedValue(true);
     mocks.advancePasskeyCounterRpc.mockResolvedValue({ counter: 5, advanced: true });
+    mocks.reserveGrantBound.mockReset();
+    mocks.reserveGrantBound.mockImplementation(async (_env, input: { provenAtMs: number }) => ({
+      outcome: 'bound',
+      boundAtMs: input.provenAtMs,
+      source: 'reserved',
+    }));
     mocks.passkey.create.mockResolvedValue(undefined);
     mocks.emailNotifier.send.mockResolvedValue({ success: true, messageId: 'message_1' });
     mocks.getNotifier.mockReturnValue(mocks.emailNotifier);
@@ -2565,6 +2573,86 @@ describe('Direct Auth primary passkey and email-code flows', () => {
         codeChallenge,
       })
     );
+  });
+
+  describe('A0: a passkey sign-up reserves its grant bound at the attestation (§4.7)', () => {
+    async function signupFinish() {
+      const codeVerifier = 'passkey-signup-code-verifier';
+      const codeChallenge = await s256Challenge(codeVerifier);
+      mocks.challengeStore.getChallengeRpc.mockResolvedValue({
+        userId: 'user_new',
+      });
+      mocks.challengeStore.consumeChallengeRpc.mockResolvedValue({
+        challenge: 'passkey-signup-challenge',
+        email: 'new@example.com',
+        metadata: {
+          code_challenge: codeChallenge,
+          client_id: 'web-client',
+          channel: 'browser',
+          scope: 'openid email',
+          origin: 'https://app.example.com',
+          rpID: 'app.example.com',
+          custom_fields: { affiliation: 'Faculty' },
+        },
+      });
+      mocks.userCore.findById.mockResolvedValue({
+        id: 'user_new',
+        is_active: true,
+        created_at: Date.now(),
+      });
+      mocks.publishTenantD1PasskeyRoute.mockResolvedValue(201);
+      const { directPasskeySignupFinishHandler } = await import('../direct-auth');
+
+      const response = await directPasskeySignupFinishHandler(
+        createContext({
+          challenge_id: 'signup_challenge',
+          credential: {
+            id: 'new-credential',
+            rawId: 'new-credential',
+            response: {
+              transports: ['internal'],
+            },
+            type: 'public-key',
+          },
+          code_verifier: codeVerifier,
+          channel: 'browser',
+        }) as never
+      );
+      return response;
+    }
+
+    it('initializes the authentication state, reserves, and stores the bound on the code and the artifact', async () => {
+      const B = 1_800_000_000_002;
+      mocks.reserveGrantBound.mockResolvedValue({
+        outcome: 'bound',
+        boundAtMs: B,
+        source: 'reserved',
+      });
+      const response = await signupFinish();
+      expect(response.status).toBe(200);
+      expect(mocks.reserveGrantBound).toHaveBeenCalledWith(expect.anything(), {
+        tenantId: 'tenant_test',
+        userId: 'user_new',
+        provenAtMs: expect.any(Number),
+      });
+      expect(mocks.authCodeStore.storeCodeRpc).toHaveBeenCalledWith(
+        expect.objectContaining({ bound: { kind: 'bound', ms: B } })
+      );
+      const artifact = mocks.challengeStore.storeChallengeRpc.mock.calls
+        .map((call) => call[0] as { type: string; metadata: Record<string, unknown> })
+        .find((stored) => stored.type === 'direct_auth_code');
+      expect(artifact?.metadata.proof_bound_at_ms).toBe(B);
+    });
+
+    it.each([
+      ['unavailable', { outcome: 'unavailable' }, 503],
+      ['denied', { outcome: 'deny', reason: 'account_not_active' }, 400],
+    ])('makes no code when the reservation is %s', async (_label, outcome, status) => {
+      mocks.reserveGrantBound.mockResolvedValue(outcome);
+      const response = await signupFinish();
+      expect(response.status).toBe(status);
+      expect(mocks.authCodeStore.storeCodeRpc).not.toHaveBeenCalled();
+    });
   });
 
   it('finishes tenant-exclusive passkey signup using the routed account database context', async () => {

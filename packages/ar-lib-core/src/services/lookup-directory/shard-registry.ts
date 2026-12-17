@@ -1,6 +1,7 @@
 import { CompactSign, compactVerify, decodeProtectedHeader, importJWK, type JWK } from 'jose';
 import { LOOKUP_MAX_VIRTUAL_BUCKET, LOOKUP_VIRTUAL_BUCKET_COUNT } from './contract.js';
 import type { ActiveLookupBucketAssignment, LookupBucketAssignmentProvider } from './resolver';
+import { encodeInternalSignedStateClaims } from '../../utils/internal-signed-state';
 
 export const LOOKUP_SHARD_REGISTRY_JWS_TYPE = 'authrim-lookup-shard-registry+jws';
 export const LOOKUP_SHARD_REGISTRY_AUDIENCE = 'authrim-lookup-directory';
@@ -261,7 +262,7 @@ export async function signLookupShardRegistry(input: {
   validateJwk(input.privateJwk, true);
   const claims = normalizeClaims(input.registry);
   const key = await importJWK(input.privateJwk, 'EdDSA');
-  return new CompactSign(new TextEncoder().encode(JSON.stringify(claims)))
+  return new CompactSign(encodeInternalSignedStateClaims(claims))
     .setProtectedHeader({
       alg: 'EdDSA',
       typ: LOOKUP_SHARD_REGISTRY_JWS_TYPE,
