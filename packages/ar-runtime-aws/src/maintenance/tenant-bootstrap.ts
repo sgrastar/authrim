@@ -4,7 +4,8 @@
  *
  * - `tenant-bootstrap`: records what the tenant runtime is prepared for (its issuer and login UI
  *   origins and its token family id: fixed by the first run, `aws_tenant_layout_immutable` for any
- *   other value later), creates its signing keys, writes its settings, its login client with the
+ *   other value later), creates its signing keys and the secrets its sign-in path reads
+ *   (keys/tenant-secrets.ts: made once, never replaced), writes its settings, its login client with the
  *   approved origin and its region shard document (tenant-bootstrap-writes.ts), assigns the
  *   passkey-only login Flow while the baseline's is still assigned (tenant-bootstrap-login-flow.ts),
  *   re-applies the rights of its own roles, then checks its readiness exactly as the
@@ -45,6 +46,7 @@ import {
   type AbortableKeyStateDataKeyPort,
   type KmsKeyStateClient,
 } from '../keys/kms-data-keys';
+import { initializeTenantSecrets } from '../keys/tenant-secrets';
 import { AWS_RUNTIME_STAGE } from '../stage';
 import type { AwsSamlDeploymentSecrets } from '../startup/deployment-config';
 import { createAwsStateStores } from '../storage/create-state-stores';
@@ -63,6 +65,8 @@ import {
   tenantPiiEndUserGrantStatements,
   tenantCorePublicationGrantStatements,
   tenantLookupPublicationGrantStatements,
+  adminIdentityMappingReaderGrantStatements,
+  adminIdentityMappingReviewWriterGrantStatements,
   type MaintenanceTenantRuntimeReaders,
 } from './database';
 import { createMaintenanceCoreAdapter, initializeSigningKeys } from './signing-keys';
@@ -188,6 +192,8 @@ export interface TenantBootstrapResult {
   changed: {
     phase: boolean;
     signingKeys: boolean;
+    /** Whether a sign-in secret the key state lacked was written. */
+    tenantSecrets: boolean;
     settings: string[];
     loginClient: boolean;
     approvedOrigin: boolean;
@@ -297,6 +303,12 @@ export async function tenantBootstrap(
     tenantId: context.tenantId,
     now: context.now(),
   });
+  const secrets = await initializeTenantSecrets({
+    adapter: context.coreOwner,
+    dataKeys: context.signingKeyDataKeys,
+    tenantId: context.tenantId,
+    now: context.now(),
+  });
   const settings = await writeTenantRuntimeSettings(context);
   const login = await writeTenantLoginClient(context, deployment.loginUiOrigin);
   const loginFlow = await writeTenantPasskeyLoginFlow(context);
@@ -313,6 +325,7 @@ export async function tenantBootstrap(
     changed: {
       phase: phaseChanged,
       signingKeys: keys.changed,
+      tenantSecrets: secrets.changed,
       settings,
       loginClient: login.loginClient,
       approvedOrigin: login.approvedOrigin,
@@ -501,6 +514,12 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
   const lookupEndUserPublication = createTenantMaintenanceAdapter(
     input.readers.lookupEndUserPublication.connectionString
   );
+  const identityMappingReader = createTenantMaintenanceAdapter(
+    input.readers.identityMappingReader.connectionString
+  );
+  const identityMappingReviewWriter = createTenantMaintenanceAdapter(
+    input.readers.identityMappingReviewWriter.connectionString
+  );
   const dataKeys =
     input.dataKeys ??
     createKmsKeyStateDataKeys({
@@ -544,6 +563,16 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         input.lookupOwnerUrl,
         tenantLookupPublicationGrantStatements(input.readers.lookupEndUserPublication.user)
       );
+      await inOwnerTransaction(
+        input.adminOwnerUrl,
+        adminIdentityMappingReaderGrantStatements(input.readers.identityMappingReader.user)
+      );
+      await inOwnerTransaction(
+        input.adminOwnerUrl,
+        adminIdentityMappingReviewWriterGrantStatements(
+          input.readers.identityMappingReviewWriter.user
+        )
+      );
     },
     assertTenantReady: async (deployment) => {
       const state = await openState();
@@ -555,6 +584,8 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         piiEndUserDb: piiEndUser,
         coreEndUserPublicationDb: coreEndUserPublication,
         lookupEndUserPublicationDb: lookupEndUserPublication,
+        identityMappingReaderDb: identityMappingReader,
+        identityMappingReviewWriterDb: identityMappingReviewWriter,
         stateDb: state,
         dataKeys,
         kmsKeyArn: input.kmsKeyArn,
@@ -575,6 +606,8 @@ export function openTenantBootstrapContext(input: OpenTenantBootstrapInput): {
         piiEndUser.close(),
         coreEndUserPublication.close(),
         lookupEndUserPublication.close(),
+        identityMappingReader.close(),
+        identityMappingReviewWriter.close(),
         ...(stateDb ? [stateDb.end()] : []),
       ]);
     },
@@ -594,6 +627,8 @@ export async function assertOwnerSideTenantReady(input: {
   piiEndUserDb: DatabaseAdapter;
   coreEndUserPublicationDb: DatabaseAdapter;
   lookupEndUserPublicationDb: DatabaseAdapter;
+  identityMappingReaderDb: DatabaseAdapter;
+  identityMappingReviewWriterDb: DatabaseAdapter;
   stateDb: Parameters<typeof assertAwsRuntimeSchemaReady>[0];
   dataKeys: Parameters<typeof createAwsFreshTenantEnv>[0]['dataKeys'];
   kmsKeyArn: string;
@@ -620,6 +655,8 @@ export async function assertOwnerSideTenantReady(input: {
     piiEndUserDb: input.piiEndUserDb,
     coreEndUserPublicationDb: input.coreEndUserPublicationDb,
     lookupEndUserPublicationDb: input.lookupEndUserPublicationDb,
+    identityMappingReaderDb: input.identityMappingReaderDb,
+    identityMappingReviewWriterDb: input.identityMappingReviewWriterDb,
     stateStores: stores,
     audit: createPostgresAuditRuntimePorts(input.stateDb, [TENANT_ID]),
     assertStateReady,
@@ -637,6 +674,8 @@ export async function assertOwnerSideTenantReady(input: {
     piiEndUserDb: input.piiEndUserDb,
     coreEndUserPublicationDb: input.coreEndUserPublicationDb,
     lookupEndUserPublicationDb: input.lookupEndUserPublicationDb,
+    identityMappingReaderDb: input.identityMappingReaderDb,
+    identityMappingReviewWriterDb: input.identityMappingReviewWriterDb,
     loginUiOrigin: input.deployment.loginUiOrigin,
     assertStateReady,
     kmsProbe,

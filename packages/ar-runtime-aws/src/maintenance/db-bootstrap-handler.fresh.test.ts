@@ -120,13 +120,15 @@ function freshEnv(overrides: Record<string, string | undefined> = {}) {
 
 const state: { seed: unknown; runtime?: string } = { seed: SEED };
 
-/** The runtime secret's keys of the tenant runtime's five roles (generated with the Lookup database). */
+/** The runtime secret's keys of the tenant runtime's seven roles (generated with the Lookup database). */
 const TENANT_ROLE_KEYS = [
   'tenantCoreEndUserDatabaseUrl',
   'adminSettingsReaderDatabaseUrl',
   'tenantPiiEndUserDatabaseUrl',
   'tenantCoreEndUserPublicationDatabaseUrl',
   'tenantLookupEndUserPublicationDatabaseUrl',
+  'adminIdentityMappingReaderDatabaseUrl',
+  'adminIdentityMappingReviewWriterDatabaseUrl',
 ] as const;
 const TENANT_ROLE_NAMES = [
   'authrim_dr_runtime_core_end_user',
@@ -134,6 +136,8 @@ const TENANT_ROLE_NAMES = [
   'authrim_dr_runtime_pii_end_user',
   'authrim_dr_runtime_core_end_user_route',
   'authrim_dr_runtime_lookup_end_user_route',
+  'authrim_dr_runtime_admin_mapping_reader',
+  'authrim_dr_runtime_admin_mapping_review',
 ];
 /** A stored secret without the tenant runtime's roles (as one written before they existed). */
 function withoutTenantRoles(secret: Record<string, unknown>): Record<string, unknown> {
@@ -428,6 +432,16 @@ describe('fresh environment actions', () => {
     const piiEndUser = new URL(stored.tenantPiiEndUserDatabaseUrl);
     const corePublication = new URL(stored.tenantCoreEndUserPublicationDatabaseUrl);
     const lookupPublication = new URL(stored.tenantLookupEndUserPublicationDatabaseUrl);
+    const mappingReader = new URL(stored.adminIdentityMappingReaderDatabaseUrl);
+    const mappingReview = new URL(stored.adminIdentityMappingReviewWriterDatabaseUrl);
+    expect(decodeURIComponent(mappingReader.username)).toBe(
+      'authrim_dr_runtime_admin_mapping_reader'
+    );
+    expect(mappingReader.pathname).toBe('/authrim_dr_runtime_admin');
+    expect(decodeURIComponent(mappingReview.username)).toBe(
+      'authrim_dr_runtime_admin_mapping_review'
+    );
+    expect(mappingReview.pathname).toBe('/authrim_dr_runtime_admin');
     expect(decodeURIComponent(corePublication.username)).toBe(
       'authrim_dr_runtime_core_end_user_route'
     );
@@ -442,12 +456,20 @@ describe('fresh environment actions', () => {
     expect(endUser.pathname).toBe('/authrim_dr_runtime_core');
     expect(decodeURIComponent(settings.username)).toBe('authrim_dr_runtime_admin_settings_reader');
     expect(settings.pathname).toBe('/authrim_dr_runtime_admin');
-    const all = [endUser, settings, piiEndUser, corePublication, lookupPublication];
+    const all = [
+      endUser,
+      settings,
+      piiEndUser,
+      corePublication,
+      lookupPublication,
+      mappingReader,
+      mappingReview,
+    ];
     for (const reader of all) {
       expect(reader.searchParams.get('sslmode')).toBe('verify-full');
       expect(decodeURIComponent(reader.password)).toMatch(/^[A-Za-z0-9_-]{43}$/u);
     }
-    expect(new Set(all.map((reader) => reader.password)).size).toBe(5);
+    expect(new Set(all.map((reader) => reader.password)).size).toBe(7);
     const passed = h.initDatabases.mock.calls[0][0] as {
       tenantRuntimeReaders?: {
         coreEndUser: { user: string; connectionString: string };
@@ -455,6 +477,8 @@ describe('fresh environment actions', () => {
         piiEndUser: { user: string; connectionString: string };
         coreEndUserPublication: { user: string; connectionString: string };
         lookupEndUserPublication: { user: string; connectionString: string };
+        identityMappingReader: { user: string; connectionString: string };
+        identityMappingReviewWriter: { user: string; connectionString: string };
       };
     };
     expect(passed.tenantRuntimeReaders?.coreEndUser).toMatchObject({
@@ -477,12 +501,23 @@ describe('fresh environment actions', () => {
       user: 'authrim_dr_runtime_lookup_end_user_route',
       connectionString: stored.tenantLookupEndUserPublicationDatabaseUrl,
     });
+    expect(passed.tenantRuntimeReaders?.identityMappingReader).toMatchObject({
+      user: 'authrim_dr_runtime_admin_mapping_reader',
+      connectionString: stored.adminIdentityMappingReaderDatabaseUrl,
+    });
+    expect(passed.tenantRuntimeReaders?.identityMappingReviewWriter).toMatchObject({
+      user: 'authrim_dr_runtime_admin_mapping_review',
+      connectionString: stored.adminIdentityMappingReviewWriterDatabaseUrl,
+    });
     // The response names no role, password or URL.
     const result = await run({ action: 'initialize' }, freshEnv(WITH_LOOKUP));
     const response = JSON.stringify(result);
     for (const name of [
       'end_user',
       'settings_reader',
+      'mapping_re',
+      mappingReader.password,
+      mappingReview.password,
       endUser.password,
       settings.password,
       piiEndUser.password,
@@ -506,6 +541,8 @@ describe('fresh environment actions', () => {
       tenantPiiEndUserDatabaseUrl: piiEndUser,
       tenantCoreEndUserPublicationDatabaseUrl: corePublication,
       tenantLookupEndUserPublicationDatabaseUrl: lookupPublication,
+      adminIdentityMappingReaderDatabaseUrl: mappingReader,
+      adminIdentityMappingReviewWriterDatabaseUrl: mappingReview,
       ...earlier
     } = stored;
     state.runtime = canonicalRestoreJson(earlier);
@@ -532,7 +569,14 @@ describe('fresh environment actions', () => {
       tombstoneHmacKeyring: _keyring,
       ...withoutLookup
     } = stored;
+    const { adminIdentityMappingReviewWriterDatabaseUrl: _review, ...withoutReviewWriter } = stored;
+    const otherMappingUser = new URL(String(mappingReader));
+    otherMappingUser.username = 'authrim_dr_runtime_admin_settings_reader';
     for (const secret of [
+      { ...earlier, adminIdentityMappingReaderDatabaseUrl: mappingReader },
+      { ...earlier, adminIdentityMappingReviewWriterDatabaseUrl: mappingReview },
+      withoutReviewWriter,
+      { ...stored, adminIdentityMappingReaderDatabaseUrl: otherMappingUser.toString() },
       { ...earlier, tenantCoreEndUserDatabaseUrl: endUser },
       { ...earlier, adminSettingsReaderDatabaseUrl: settings },
       { ...earlier, tenantPiiEndUserDatabaseUrl: piiEndUser },

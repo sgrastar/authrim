@@ -6,6 +6,10 @@ import type {
   AccountAuthenticationSnapshot,
 } from '@authrim/ar-lib-core';
 import type { StoreCodeRequest } from '@authrim/ar-lib-core/durable-objects/AuthorizationCodeStore';
+import type {
+  SessionClientsPort,
+  TokenRevocationPort,
+} from '@authrim/ar-lib-core/types/auth-runtime-ports';
 
 export interface TransientSession {
   tenantId: string;
@@ -178,6 +182,17 @@ export interface AccountAuthStateStore {
     newCounter: number,
     observedAtMs: number
   ): Promise<{ counter: number; advanced: boolean }>;
+  /**
+   * Reserve the grant bound of a fresh proof of authentication (`max(provenAtMs, revokedAfterMs
+   * + 1)`, raising the watermark to it). A store without it leaves the sign-in to carry the
+   * proof instant clamped against the epoch read instead.
+   */
+  reserveGrantBoundRpc?(
+    tenantId: string,
+    userId: string,
+    accountId: string,
+    provenAtMs: number
+  ): Promise<{ v: 1; boundAtMs: number }>;
 }
 
 export interface CheckRateLimitInput {
@@ -222,4 +237,8 @@ export interface AwsStateStores {
   rateLimit: RateLimitStore;
   replayGuard: ReplayGuardStore;
   persistentNameIDs: PersistentNameIDStore;
+  /** Revoked token JWT IDs (PostgreSQL only; a runtime without it refuses token issuance). */
+  tokenRevocation?: TokenRevocationPort;
+  /** A session's relying parties and its `sid` aliases (PostgreSQL only). */
+  sessionClients?: SessionClientsPort;
 }

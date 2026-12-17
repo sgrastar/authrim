@@ -41,6 +41,12 @@ export interface StandbyWriteException {
   tablePrivileges?: readonly ('INSERT' | 'DELETE')[];
   /** Specific columns permitted for `UPDATE` in `read_only` standby mode (e.g. passkey counter). */
   updatableColumns?: readonly string[];
+  /**
+   * An `INSERT` of these columns only (never beside a whole-table INSERT): a column the list does
+   * not name keeps its default, so a role that inserts a row of one kind cannot fill in what a row
+   * of another kind needs.
+   */
+  insertableColumns?: readonly string[];
 }
 
 export interface RuntimeRolePermissionManifest {
@@ -107,9 +113,15 @@ export interface RuntimeRolePermissionManifest {
    */
   adminUserWriterReadTables?: readonly string[];
   /**
-   * The writes the tenant runtime's end-user login role (`<database>_end_user`) holds besides
-   * SELECT on every manifest table (Core: the consumption of a passkey enrolment link). Absent: the
-   * role reads and writes nothing else. Read through `tenantRuntimeRoleGrant`.
+   * The tables the tenant runtime's end-user login role (`<database>_end_user`) may SELECT, where
+   * that is fewer than every manifest table (PII: what sign-in reads and writes there). Absent:
+   * every manifest table (Core). Read through `tenantRuntimeRoleGrant`.
+   */
+  endUserReadTables?: readonly string[];
+  /**
+   * The writes of that end-user role besides its reads (Core: consuming a passkey enrolment link
+   * and signing in; PII: the answers of a Flow screen). Absent: the role writes nothing. Read
+   * through `tenantRuntimeRoleGrant`.
    */
   endUserWriteExceptions?: readonly StandbyWriteException[];
   /**
@@ -142,6 +154,12 @@ function exceptionGrantStatements(
       statements.push(
         `GRANT ${exception.tablePrivileges.join(', ')} ON TABLE ${targetTable} TO ${grantee}`
       );
+    }
+    if (exception.insertableColumns && exception.insertableColumns.length > 0) {
+      if (exception.tablePrivileges?.includes('INSERT'))
+        throw new Error(`runtime_role_permission_insert_ambiguous:${exception.table}`);
+      const cols = exception.insertableColumns.map(pgIdentifier).join(', ');
+      statements.push(`GRANT INSERT (${cols}) ON TABLE ${targetTable} TO ${grantee}`);
     }
     if (exception.updatableColumns && exception.updatableColumns.length > 0) {
       const cols = exception.updatableColumns.map(pgIdentifier).join(', ');
@@ -246,8 +264,31 @@ function profileWriteExceptions(
 export interface RuntimeRolePrivilege {
   table: string;
   privilege: 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
-  /** Set for a column privilege (`UPDATE` of one column). */
+  /**
+   * Set for a column privilege: `UPDATE` of one column, or an `INSERT` or `SELECT` limited to the
+   * columns listed this way.
+   */
   column?: string;
+}
+
+/** The privileges one write exception grants, in the order its statements grant them. */
+function exceptionPrivileges(exception: StandbyWriteException): RuntimeRolePrivilege[] {
+  return [
+    ...(exception.tablePrivileges ?? []).map((privilege) => ({
+      table: exception.table,
+      privilege,
+    })),
+    ...(exception.insertableColumns ?? []).map((column) => ({
+      table: exception.table,
+      privilege: 'INSERT' as const,
+      column,
+    })),
+    ...(exception.updatableColumns ?? []).map((column) => ({
+      table: exception.table,
+      privilege: 'UPDATE' as const,
+      column,
+    })),
+  ];
 }
 
 /**
@@ -277,12 +318,7 @@ export function runtimeRolePrivileges(
     privilege: 'SELECT',
   }));
   for (const exceptions of profileWriteExceptions(manifest, profile))
-    for (const exception of exceptions) {
-      for (const privilege of exception.tablePrivileges ?? [])
-        privileges.push({ table: exception.table, privilege });
-      for (const column of exception.updatableColumns ?? [])
-        privileges.push({ table: exception.table, privilege: 'UPDATE', column });
-    }
+    for (const exception of exceptions) privileges.push(...exceptionPrivileges(exception));
   return privileges;
 }
 
@@ -423,12 +459,7 @@ export function adminDirectoryWriterPrivileges(
     table,
     privilege: 'SELECT',
   }));
-  for (const exception of exceptions) {
-    for (const privilege of exception.tablePrivileges ?? [])
-      privileges.push({ table: exception.table, privilege });
-    for (const column of exception.updatableColumns ?? [])
-      privileges.push({ table: exception.table, privilege: 'UPDATE', column });
-  }
+  for (const exception of exceptions) privileges.push(...exceptionPrivileges(exception));
   return privileges;
 }
 
@@ -443,7 +474,8 @@ export interface TenantRuntimeRoleGrant {
 
 /**
  * The grant of a tenant runtime login role, read from its manifest's lists: the end-user role reads
- * every manifest table and holds `endUserWriteExceptions`; the publication role reads
+ * `endUserReadTables` (absent: every manifest table) and holds `endUserWriteExceptions`; the
+ * publication role reads
  * `endUserPublicationReadTables` and holds `endUserPublicationWriteExceptions`. The one source for
  * the role's GRANT statements and for the readiness check of the connected role, so the two cannot
  * drift. A family without a publication list, a read table that is not one of the family's, a
@@ -458,7 +490,10 @@ export function tenantRuntimeRoleGrant(
   };
   const grant =
     kind === 'end_user'
-      ? { readTables: manifest.tables, writes: manifest.endUserWriteExceptions ?? [] }
+      ? {
+          readTables: manifest.endUserReadTables ?? manifest.tables,
+          writes: manifest.endUserWriteExceptions ?? [],
+        }
       : kind === 'end_user_publication'
         ? {
             readTables: manifest.endUserPublicationReadTables ?? fail(),
@@ -472,7 +507,10 @@ export function tenantRuntimeRoleGrant(
     grant.writes.some(
       (write) =>
         !grant.readTables.includes(write.table) ||
-        (!write.tablePrivileges?.length && !write.updatableColumns?.length)
+        (!write.tablePrivileges?.length &&
+          !write.insertableColumns?.length &&
+          !write.updatableColumns?.length) ||
+        Boolean(write.tablePrivileges?.includes('INSERT') && write.insertableColumns?.length)
     )
   )
     fail();
@@ -512,12 +550,7 @@ export function tenantRuntimeRolePrivileges(
     table,
     privilege: 'SELECT',
   }));
-  for (const write of grant.writes) {
-    for (const privilege of write.tablePrivileges ?? [])
-      privileges.push({ table: write.table, privilege });
-    for (const column of write.updatableColumns ?? [])
-      privileges.push({ table: write.table, privilege: 'UPDATE', column });
-  }
+  for (const write of grant.writes) privileges.push(...exceptionPrivileges(write));
   return privileges;
 }
 
@@ -1442,20 +1475,147 @@ export const CORE_RUNTIME_PERMISSION_MANIFEST = {
     },
   ],
   // The tenant runtime's end-user role (`<core database>_end_user`): SELECT on every table, and
-  // exactly the writes of consuming a passkey enrolment link (passkey-enrolment-link/consume.ts),
-  // one batch: the account hold (S1, `identity_accounts.updated_at = updated_at`), the link row
-  // `issued` -> `consumed` (S2), the passkey (S3), its route publication row `prepared` (S4) and
-  // the audit event (S5), each an INSERT ... SELECT. No DELETE anywhere, no other column, and no
-  // INSERT into `core_coordination_state` (only an administrator issues a link).
+  // exactly the writes of what an end user does through it, each traced to its statements:
+  // - consuming a passkey enrolment link (passkey-enrolment-link/consume.ts), one batch: the
+  //   account hold (`identity_accounts.updated_at = updated_at`), the link row `issued` ->
+  //   `consumed`, the passkey, its route publication row `prepared` and the audit event;
+  // - signing in with a passkey (direct-auth.ts): the counter mirror (PasskeyRepository
+  //   .mirrorCounterAfterAuth: counter, last_used_at) and the last sign-in (recordLastLoginStatement:
+  //   metadata_json, updated_at). Not `credential_id`: its rewrite only repairs a passkey stored
+  //   in the old base64 form, which an enrolment never writes;
+  // - the login Flow's interaction (login-runtime-flow.ts, flow-authentication.ts,
+  //   flow-screen-answer-cleanup.ts): its row and the columns its steps move on;
+  // - the OIDC release consent (consent-store.ts): the decision row and its history event;
+  // - a consent statement (statement-consent-writes.ts, statement-consent-transitions.ts): the
+  //   record, its idempotency key, its history event and the retention of earlier events, and the
+  //   guard rows. The guard rows are INSERTed with the columns their statements name only: never
+  //   `expires_at` (nor the lease columns), which an enrolment link row must carry to be consumed,
+  //   so the role cannot make a link of its own. PostgreSQL cannot narrow an INSERT by row, so
+  //   which namespace it writes is held by its statements (pinned by
+  //   end-user-coordination-inserts.test.ts).
+  // No DELETE anywhere.
   endUserWriteExceptions: [
-    { table: 'identity_accounts', updatableColumns: ['updated_at'] },
+    // Needed by the last sign-in (recordLastLoginStatement: metadata_json.last_login_at and
+    // updated_at) and the enrolment link's account hold (updated_at alone). PostgreSQL cannot
+    // narrow a column grant to one JSON key, so the role may also rewrite the rest of
+    // metadata_json, which carries the account's lifecycle status fields (suspended_at,
+    // locked_until and the like, with the lifecycle version and operation), on any account row;
+    // only the statements keep the writes to `last_login_at` on an active account.
+    { table: 'identity_accounts', updatableColumns: ['updated_at', 'metadata_json'] },
     {
       table: 'core_coordination_state',
-      updatableColumns: ['status', 'epoch_or_version', 'correlation_id', 'updated_at'],
+      insertableColumns: [
+        'scope_id',
+        'namespace',
+        'state_key',
+        'status',
+        'epoch_or_version',
+        'fencing_token',
+        'correlation_id',
+        'value_json',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: [
+        'status',
+        'epoch_or_version',
+        'correlation_id',
+        'updated_at',
+        'fencing_token',
+      ],
     },
-    { table: 'passkeys', tablePrivileges: ['INSERT'] },
+    {
+      table: 'passkeys',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['counter', 'last_used_at'],
+    },
     { table: 'core_event_outbox', tablePrivileges: ['INSERT'] },
-    { table: 'core_audit_events', tablePrivileges: ['INSERT'] },
+    {
+      // UPDATE: the retention of a consent item's earlier history events when a statement is
+      // answered again (statement-consent-transitions.ts: retention_until, event_at, updated_at).
+      // These columns exist on every audit row, so the grant also lets the role move the
+      // retention and time of any audit event, not only consent history; only the statement's
+      // WHERE (event_category 'consent_item', the subject, a later retention only) keeps it there.
+      table: 'core_audit_events',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['retention_until', 'event_at', 'updated_at'],
+    },
+    {
+      table: 'flow_interactions',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'state',
+        'user_id',
+        'current_node_id',
+        'current_step_id',
+        'current_step_index',
+        'steps_json',
+        'context_json',
+        'contract_hash',
+        'signature',
+        'submit_claim_id',
+        'submit_claim_expires_at',
+        'completed_at',
+        'updated_at',
+      ],
+    },
+    {
+      // A decision re-granted after a revocation rewrites the row as a new one (id, status,
+      // created_at); otherwise the scopes, versions and release columns move on.
+      table: 'protocol_release_consents',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'id',
+        'status',
+        'scope',
+        'selected_scopes',
+        'granted_at',
+        'expires_at',
+        'privacy_policy_version',
+        'tos_version',
+        'consent_version',
+        'consent_generation',
+        'presented_json',
+        'approved_json',
+        'declined_json',
+        'release_mode',
+        'release_basis',
+        'decided_at',
+        'created_at',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'user_consent_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: [
+        'account_id',
+        'version_id',
+        'version',
+        'status',
+        'revision',
+        'withdrawal_generation',
+        'granted_at',
+        'withdrawn_at',
+        'expires_at',
+        'client_id',
+        'ip_address_hash',
+        'user_agent',
+        'receipt_id',
+        'retain_until',
+        'consent_settings_snapshot_at',
+        'record_retention_days_snapshot',
+        'reconsent_interval_days_snapshot',
+        'content_hash',
+        'history_json',
+        'updated_at',
+      ],
+    },
+    {
+      table: 'idempotency_records',
+      tablePrivileges: ['INSERT'],
+      updatableColumns: ['status', 'response_body', 'updated_at'],
+    },
   ],
   // The tenant runtime's publication role (`<core database>_end_user_route`): publishing the
   // Lookup route of a passkey the end-user role registered. It reads the passkey
@@ -1500,6 +1660,42 @@ export const PII_RUNTIME_PERMISSION_MANIFEST = {
   views: [],
   migrationTables: ['migration_metadata'],
   readOnlyWriteExceptions: [],
+  // The tenant runtime's end-user role (`<pii database>_end_user`): what sign-in reads (the
+  // account's PII record and identifiers) and what a login Flow screen step writes
+  // (login-runtime-flow.ts saveRuntimeScreenResponse, clearRuntimeScreenResponse): the answers,
+  // committed with the account's PII anchor (ensureActiveAccountPiiAnchorStatement), which reads
+  // the erasure tombstones so nothing is kept for an account being erased. The anchor inserts
+  // the record's identity and empty claims only, never a profile value, and bumps its version.
+  endUserReadTables: [
+    'account_pii_records',
+    'linked_identities',
+    'pii_erasure_tombstones',
+    'screen_responses',
+    'subject_identifiers',
+  ],
+  endUserWriteExceptions: [
+    {
+      table: 'account_pii_records',
+      insertableColumns: [
+        'tenant_id',
+        'account_id',
+        'user_id',
+        'subject_id',
+        'lifecycle_state',
+        'claims_json',
+        'custom_attributes_json',
+        'version',
+        'created_at',
+        'updated_at',
+      ],
+      updatableColumns: ['version', 'updated_at'],
+    },
+    {
+      table: 'screen_responses',
+      tablePrivileges: ['INSERT', 'DELETE'],
+      updatableColumns: ['answers_json', 'updated_at'],
+    },
+  ],
   // The Admin API's PII writer (`<pii database>_admin_writer`, the `users` level only): the PII
   // writes of creating a user (mutateAccountPiiRecord) and of deleting one (the freeze, the
   // retention tombstone, the deletion snapshot, the erasure and its anchor), and the webhook

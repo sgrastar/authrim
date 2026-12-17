@@ -68,6 +68,26 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
 
       await bootstrapFreshAwsRuntimeSchema(db);
       await expect(assertAwsRuntimeSchemaReady(db)).resolves.toBeUndefined();
+      // The installed schema defines no database code at all.
+      expect(
+        (
+          await client.query(
+            `SELECT count(*)::integer AS count FROM pg_catalog.pg_proc p
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = current_schema()`
+          )
+        ).rows
+      ).toEqual([{ count: 0 }]);
+      // A database that still has the older schema's function is not ready, whatever its tables.
+      await client.query(
+        `CREATE FUNCTION authrim_aws_store_authorization_code(integer)
+           RETURNS integer LANGUAGE sql AS 'SELECT 1'`
+      );
+      await expect(assertAwsRuntimeSchemaReady(db)).rejects.toThrow(
+        'aws_runtime_schema_legacy_function'
+      );
+      await client.query('DROP FUNCTION authrim_aws_store_authorization_code(integer)');
+      await expect(assertAwsRuntimeSchemaReady(db)).resolves.toBeUndefined();
       expect(
         (await client.query(`SELECT id FROM identity_accounts WHERE tenant_id = 'tenant-a'`)).rows
       ).toEqual([{ id: 'account:user-a' }]);
@@ -91,6 +111,71 @@ const databaseUrl = process.env.AUTHRIM_AWS_TEST_DATABASE_URL;
           )
         ).rows
       ).toEqual(beforeRetry.rows);
+    } finally {
+      if (schemaCreated) {
+        await client.query('SET search_path TO public');
+        await client.query(`DROP SCHEMA "${schema}" CASCADE`);
+      }
+      if (connected) await client.end();
+    }
+  }
+);
+
+(databaseUrl ? it : it.skip)(
+  'refuses an older state database whose transient-state kind CHECK lacks the OIDC sid alias',
+  async () => {
+    if (!databaseUrl) throw new Error('AUTHRIM_AWS_TEST_DATABASE_URL is required');
+    const moduleName = 'pg';
+    const { Client } = (await import(moduleName)) as unknown as {
+      Client: new (options: { connectionString: string }) => TestPgClient;
+    };
+    const client = new Client({ connectionString: databaseUrl });
+    const schema = `aws_kind_check_test_${randomUUID().replaceAll('-', '')}`;
+    let connected = false;
+    let schemaCreated = false;
+    const kindChecks = async () =>
+      (
+        (
+          await client.query(
+            `SELECT c.conname::text AS name FROM pg_catalog.pg_constraint c
+               JOIN pg_catalog.pg_class t ON t.oid = c.conrelid
+               JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+              WHERE n.nspname = current_schema() AND t.relname = 'authrim_aws_transient_state'
+                AND c.contype = 'c' AND pg_catalog.pg_get_constraintdef(c.oid) LIKE '%saml_request%'`
+          )
+        ).rows as Array<{ name: string }>
+      ).map((row) => row.name);
+    try {
+      await client.connect();
+      connected = true;
+      await client.query(`CREATE SCHEMA "${schema}"`);
+      schemaCreated = true;
+      await client.query(`SET search_path TO "${schema}"`);
+      const db = client as unknown as PostgresQueryClient;
+      await bootstrapFreshAwsRuntimeSchema(db);
+      await expect(assertAwsRuntimeSchemaReady(db)).resolves.toBeUndefined();
+      const [current] = await kindChecks();
+      expect(current).toBeDefined();
+      // The CHECK an earlier schema created: every kind but the alias.
+      await client.query(`ALTER TABLE authrim_aws_transient_state DROP CONSTRAINT "${current}"`);
+      await client.query(
+        `ALTER TABLE authrim_aws_transient_state ADD CONSTRAINT authrim_aws_transient_kind_old
+           CHECK (kind IN ('session', 'challenge', 'saml_request', 'kv'))`
+      );
+      await expect(assertAwsRuntimeSchemaReady(db)).rejects.toThrow(
+        'aws_runtime_schema_incomplete'
+      );
+      // The same CHECK with the alias, as the current schema creates it, is ready again.
+      await client.query(
+        'ALTER TABLE authrim_aws_transient_state DROP CONSTRAINT authrim_aws_transient_kind_old'
+      );
+      await client.query(
+        `ALTER TABLE authrim_aws_transient_state ADD CONSTRAINT authrim_aws_transient_kind_new
+           CHECK (kind IN ('session', 'challenge', 'saml_request', 'kv', 'oidc_sid_alias'))`
+      );
+      await expect(assertAwsRuntimeSchemaReady(db)).resolves.toBeUndefined();
+      // The CHECKs over `kind` and another column together are not this check.
+      expect(await kindChecks()).toEqual(['authrim_aws_transient_kind_new']);
     } finally {
       if (schemaCreated) {
         await client.query('SET search_path TO public');

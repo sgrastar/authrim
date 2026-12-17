@@ -72,6 +72,18 @@ export interface AwsAdminTaskLogger {
   error(message: string, context?: Record<string, unknown>, error?: Error): void;
 }
 
+export interface AwsAdminTaskStateSweep {
+  expiredCodes(input: { limit: number; budgetMs: number }): Promise<{
+    attempted: number;
+    pending: number;
+    failed: number;
+    deletedCodes: number;
+    deletedAdmissions: number;
+  }>;
+  revokedTokens(limit: number): Promise<number>;
+  sessionClients(limit: number): Promise<number>;
+}
+
 export interface AwsAdminTaskTickInput {
   env: Env;
   tenantId: string;
@@ -79,6 +91,7 @@ export interface AwsAdminTaskTickInput {
   log: AwsAdminTaskLogger;
   startedAtMs?: number;
   nowMs?: () => number;
+  stateSweep?: AwsAdminTaskStateSweep;
 }
 
 export interface AwsAdminTaskStageResult {
@@ -98,4 +111,8 @@ export interface AwsAdminTaskTickResult {
 
 export declare function runAwsAdminTaskTick(
   input: AwsAdminTaskTickInput
+): Promise<AwsAdminTaskTickResult>;
+
+export declare function runAwsAdminTaskStateSweepTick(
+  input: Omit<AwsAdminTaskTickInput, 'env' | 'stateSweep'> & { stateSweep: AwsAdminTaskStateSweep }
 ): Promise<AwsAdminTaskTickResult>;

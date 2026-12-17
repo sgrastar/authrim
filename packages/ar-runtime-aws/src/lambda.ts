@@ -90,6 +90,7 @@ function adminTaskHandler() {
         tenantId: loaded.platformAdmin.tenantId,
         admin: loaded.platformAdmin.admin,
         state: loaded.transientState,
+        ...(loaded.stateSweep ? { stateSweep: loaded.stateSweep } : {}),
         close: () => loaded.close(),
       };
     },

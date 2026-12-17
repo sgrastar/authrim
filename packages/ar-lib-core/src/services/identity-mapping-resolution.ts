@@ -7,6 +7,8 @@
  *   with it.
  * - A selection that names a set fails with `admin_database_unavailable` when DB_ADMIN is not
  *   bound or cannot be read. There is no fallback to the Core database, which holds no mappings.
+ * - A runtime without DB_ADMIN reads the set through `IDENTITY_MAPPING_READ_PORTS` instead, with
+ *   the same checks and the same errors.
  *
  * `applyOIDCIdentityMapping` (the release of claims) and the consent screen call this;
  * `toOidcIdentityMappingRuntimeError` (oidc-identity-mapping.ts) turns its failures into the
@@ -14,14 +16,21 @@
  */
 import type { DatabaseAdapter } from '../db/adapter';
 import type { Env } from '../types/env';
+import type { IdentityMappingReadPorts } from '../types/identity-mapping-ports';
 import { ensureAdminDatabaseAdapter } from './admin-database-adapter';
 import type { EffectiveSettingsEnv } from './effective-settings';
+import { RuntimeIdentityMappingOwnerError } from './identity-mapping-owner';
 import type { RuntimeIdentityMappingBinding } from './identity-mapping-runtime-resolver';
-import { loadMappingBindingBySetId } from './identity-mapping-set-binding';
+import {
+  IdentityMappingResolutionError,
+  identityMappingResolutionReasonCode,
+  loadMappingBindingBySetId,
+  type IdentityMappingTier,
+} from './identity-mapping-set-binding';
 import { selectIdentityMapping, type IdentityMappingSelection } from './identity-mapping-selection';
 
 export interface ResolveOidcIdentityMappingBindingInput {
-  env: EffectiveSettingsEnv & Partial<Pick<Env, 'DB_ADMIN'>>;
+  env: EffectiveSettingsEnv & Partial<Pick<Env, 'DB_ADMIN' | 'IDENTITY_MAPPING_READ_PORTS'>>;
   tenantId: string;
   /** The app the call is for, so an activation scoped to it can be told from the others. */
   clientId?: string;
@@ -60,6 +69,17 @@ export async function resolveOidcIdentityMappingBinding(
   });
   if (selection.kind === 'none') return { selection, binding: null };
 
+  const ports = input.adminAdapter ? undefined : input.env.IDENTITY_MAPPING_READ_PORTS;
+  if (ports) {
+    const binding = await loadBindingThroughPorts(ports, {
+      tenantId: input.tenantId,
+      setId: selection.setId,
+      tier: selection.tier,
+      versionId: selection.selector?.fieldMappingVersionId,
+      clientId: input.clientId,
+    });
+    return { selection, binding };
+  }
   const adapter =
     input.adminAdapter ?? ensureAdminDatabaseAdapter(input.env, 'oidc-identity-mapping');
   const binding = await loadMappingBindingBySetId({
@@ -73,4 +93,41 @@ export async function resolveOidcIdentityMappingBinding(
     clientId: input.clientId,
   });
   return { selection, binding };
+}
+
+/**
+ * The port's binding, with any failure that is not one of the resolution's own errors taken as
+ * the read being unavailable (`admin_database_unavailable`), as a failed DB_ADMIN read is.
+ */
+async function loadBindingThroughPorts(
+  ports: IdentityMappingReadPorts,
+  input: {
+    tenantId: string;
+    setId: string;
+    tier: IdentityMappingTier;
+    versionId?: string;
+    clientId?: string;
+  }
+): Promise<RuntimeIdentityMappingBinding> {
+  try {
+    return await ports.loadBinding({
+      tenantId: input.tenantId,
+      setId: input.setId,
+      tier: input.tier,
+      ...(input.versionId !== undefined ? { versionId: input.versionId } : {}),
+      ...(input.clientId !== undefined ? { clientId: input.clientId } : {}),
+    });
+  } catch (error) {
+    if (
+      error instanceof IdentityMappingResolutionError ||
+      error instanceof RuntimeIdentityMappingOwnerError
+    )
+      throw error;
+    throw new IdentityMappingResolutionError(
+      'admin_database_unavailable',
+      input.tier,
+      input.setId,
+      identityMappingResolutionReasonCode(error)
+    );
+  }
 }

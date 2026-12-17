@@ -2,7 +2,7 @@
 -- Apply before enabling the AWS SAML IdP runtime; do not apply to Cloudflare D1.
 CREATE TABLE IF NOT EXISTS authrim_aws_transient_state (
   tenant_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK (kind IN ('session', 'challenge', 'saml_request', 'kv')),
+  kind TEXT NOT NULL CHECK (kind IN ('session', 'challenge', 'saml_request', 'kv', 'oidc_sid_alias')),
   id TEXT NOT NULL,
   payload JSONB NOT NULL CHECK (jsonb_typeof(payload) = 'object'),
   immutable_payload JSONB NOT NULL DEFAULT '{}'::jsonb

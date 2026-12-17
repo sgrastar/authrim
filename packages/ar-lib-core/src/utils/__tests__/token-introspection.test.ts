@@ -272,7 +272,11 @@ describe('Token Introspection Utility', () => {
       ).token;
       const env = {
         ...mockEnv,
-        AUTH_RUNTIME_PORTS: { replayGuard: { record: async () => 'recorded' } },
+        AUTH_RUNTIME_PORTS: {
+          replayGuard: { record: async () => 'recorded' },
+          // With ports the revocation state is required; this token is not revoked.
+          tokenRevocation: { isRevoked: async () => false },
+        },
       } as unknown as Env;
       const makeRequest = async (jti: string, cert: string | undefined) => {
         const proof = await new SignJWT({

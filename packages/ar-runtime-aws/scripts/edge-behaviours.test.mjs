@@ -53,7 +53,7 @@ const ADMIN_GROUP = [
 ];
 
 test('the build stage is read from the stage constant', () => {
-  assert.equal(buildStage(), 'B2');
+  assert.equal(buildStage(), 'C');
   assert.deepEqual(STAGES, ['A', 'B1', 'B2', 'C', 'D']);
   assert.equal(EDGE_BEHAVIOUR_QUOTA, 25);
 });
@@ -416,10 +416,10 @@ const committed = await readFile(TEMPLATE_PATH, 'utf8');
 
 test('the committed template equals the generator output', () => {
   assert.equal(generatePublicHostEdgeTemplate(), committed);
-  assert.equal(generatePublicHostEdgeTemplate({ stage: 'B2' }), committed);
+  assert.equal(generatePublicHostEdgeTemplate({ stage: 'C' }), committed);
+  assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'B2' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'B1' }), committed);
   assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'A' }), committed);
-  assert.notEqual(generatePublicHostEdgeTemplate({ stage: 'D' }), committed);
 });
 
 const template = parse(committed);
@@ -711,8 +711,11 @@ test('each kind of behaviour uses the policies the console distribution used for
 });
 
 test('a separate login host sends the enrolment calls to the API: POST with a body, the API policies, never cached', () => {
-  const { reduce } = evaluator(parametersFor(LAYOUTS.allSeparate, true));
-  const login = reduce(resources.LoginDistribution.Properties.DistributionConfig);
+  // Generated for the stage that first serves them on their own: from the next stage on, the
+  // whole API prefix (which covers them) is one behaviour with the same policies.
+  const atB2 = parse(generatePublicHostEdgeTemplate({ stage: 'B2' }));
+  const { reduce } = evaluator(parametersFor(LAYOUTS.allSeparate, true), atB2);
+  const login = reduce(atB2.Resources.LoginDistribution.Properties.DistributionConfig);
   const policy = (item, key) => item[key]['Fn::FindInMap'][2];
   const enrolment = login.CacheBehaviors.find((item) => item.PathPattern === ENROLMENT_API);
   const statement = login.CacheBehaviors.find(
@@ -732,6 +735,28 @@ test('a separate login host sends the enrolment calls to the API: POST with a bo
     login.Origins.some((item) => item.Id === 'api'),
     'the login distribution has the API origin'
   );
+});
+
+test('a separate login host sends every sign-in API call to the API, never cached, and keeps the token and userinfo endpoints on the issuer', () => {
+  const { reduce } = evaluator(parametersFor(LAYOUTS.allSeparate, true));
+  const login = reduce(resources.LoginDistribution.Properties.DistributionConfig);
+  const policy = (item, key) => item[key]['Fn::FindInMap'][2];
+  const patterns = login.CacheBehaviors.map((item) => item.PathPattern);
+  for (const pattern of ['/api/*', '/auth/*', '/authorize', '/logout']) {
+    const behaviour = login.CacheBehaviors.find((item) => item.PathPattern === pattern);
+    assert.ok(behaviour, pattern);
+    assert.equal(behaviour.TargetOriginId, 'api');
+    assert.ok(behaviour.AllowedMethods.includes('POST'));
+    assert.equal(behaviour.ViewerProtocolPolicy, 'https-only');
+    assert.equal(policy(behaviour, 'CachePolicyId'), 'CachingDisabled');
+    assert.equal(policy(behaviour, 'OriginRequestPolicyId'), 'AllViewerAndCloudFrontHeaders');
+  }
+  // The API prefix covers the enrolment calls and the statement reads.
+  assert.ok(!patterns.includes(ENROLMENT_API));
+  assert.ok(!patterns.includes('/token'));
+  assert.ok(!patterns.includes('/userinfo'));
+  // The login UI's own language switch stays ahead of the API prefix.
+  assert.ok(patterns.indexOf('/api/set-language') < patterns.indexOf('/api/*'));
 });
 
 test('the console static bucket admits only the distribution that serves the console and requires TLS', () => {

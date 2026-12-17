@@ -15,6 +15,7 @@ const m = vi.hoisted(() => ({
   apply: vi.fn<(input: ApplyInput) => Promise<{ claims: Record<string, unknown> }>>(),
   assurance: vi.fn<(input: AssuranceInput) => Promise<Record<string, unknown>>>(),
   settings: vi.fn(),
+  disclosed: vi.fn<(...args: unknown[]) => Promise<Record<string, unknown>>>(),
   coreAdapter: { name: 'core' },
   accountAdapter: { name: 'account' },
 }));
@@ -36,11 +37,21 @@ vi.mock('@authrim/ar-lib-core', async (importOriginal) => {
     resolveEffectiveSettings: m.settings,
     deriveOIDCSubject: m.derive,
     applyOIDCIdentityMapping: m.apply,
+    resolveDisclosedServerClaims: (...args: unknown[]) =>
+      m.disclosed.getMockImplementation()
+        ? m.disclosed(...args)
+        : actual.resolveDisclosedServerClaims(
+            ...(args as Parameters<typeof actual.resolveDisclosedServerClaims>)
+          ),
   };
 });
 
-import { ReleaseCandidatesUnavailableError, computeReleaseCandidates } from '../release-candidates';
-import { parseClaimsRequest } from '@authrim/ar-lib-core';
+import {
+  ReleaseCandidatesUnavailableError,
+  computeReleaseCandidates,
+  isDisclosureUnavailable,
+} from '../release-candidates';
+import { DisclosedServerClaimsUnavailableError, parseClaimsRequest } from '@authrim/ar-lib-core';
 
 const client = {
   client_id: 'app',
@@ -70,6 +81,7 @@ function applied(surface: string): ApplyInput {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  m.disclosed.mockReset();
   m.assurance.mockResolvedValue({});
   m.settings.mockResolvedValue({ values: {} });
   m.derive.mockResolvedValue('sub-for-app');
@@ -138,5 +150,26 @@ describe('computeReleaseCandidates', () => {
     expect(userinfo).not.toHaveProperty('claimsAuthorizedByRequest');
     const idToken = applied('id_token');
     expect(idToken.userInfoClaimsInIdToken).toBe(true);
+  });
+
+  it('reports an unreadable Destination Profile as an unavailable disclosure', async () => {
+    m.disclosed.mockImplementation(async () => {
+      throw new DisclosedServerClaimsUnavailableError();
+    });
+    const error = await run().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ReleaseCandidatesUnavailableError);
+    expect(isDisclosureUnavailable(error)).toBe(true);
+    expect(m.apply).not.toHaveBeenCalled();
+  });
+
+  it('passes any other disclosure failure through unchanged, not as unavailable', async () => {
+    const cause = new Error('bug');
+    m.disclosed.mockImplementation(async () => {
+      throw cause;
+    });
+    const error = await run().catch((e: unknown) => e);
+    expect(error).toBe(cause);
+    expect(isDisclosureUnavailable(error)).toBe(false);
+    expect(isDisclosureUnavailable(new ReleaseCandidatesUnavailableError(cause))).toBe(false);
   });
 });

@@ -3,18 +3,24 @@ import {
   executePreparedRuntimeMapping,
 } from '@authrim/ar-lib-field-mapping/runtime';
 import type { MappingStepPreparer } from '@authrim/ar-lib-field-mapping/runtime';
+import type { KeyRuntimePorts } from '../types/key-runtime-ports';
 import type {
   MappingEvaluationValue,
   MappingInput,
   MappingRuleGraph,
 } from '@authrim/ar-lib-field-mapping/contract';
 
-/** Minimum existing KeyManager RPC surface; callers cannot supply a secret in step settings. */
+/**
+ * Minimum existing KeyManager RPC surface; callers cannot supply a secret in step settings. Where
+ * tenant secrets are read through `KEY_RUNTIME_PORTS`, the key is read from the tenant's key state
+ * instead (and never made there: the tenant's setup or an import brings it).
+ */
 export interface MappingHashEnvironment {
   KEY_MANAGER?: {
     idFromName(name: string): DurableObjectId;
     get(id: DurableObjectId): object;
   };
+  KEY_RUNTIME_PORTS?: Pick<KeyRuntimePorts, 'getSecret'>;
 }
 
 function isKeyReader(stub: object): stub is { getExistingSecretRpc(ref: string): unknown } {
@@ -55,10 +61,19 @@ export function tenantMappingHashPreparer(
 ): MappingStepPreparer {
   let key: Promise<CryptoKey | null> | undefined;
   const loadKey = async (): Promise<CryptoKey | null> => {
-    if (!env.KEY_MANAGER || !tenantId) return null;
-    const stub = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
-    if (!isKeyReader(stub)) return null;
-    const stored = await stub.getExistingSecretRpc(MAPPING_HASH_SECRET_REF);
+    if (!tenantId) return null;
+    let stored: unknown;
+    if (env.KEY_RUNTIME_PORTS) {
+      stored = await env.KEY_RUNTIME_PORTS.getSecret({
+        tenantId,
+        secretRef: MAPPING_HASH_SECRET_REF,
+      });
+    } else {
+      if (!env.KEY_MANAGER) return null;
+      const stub = env.KEY_MANAGER.get(env.KEY_MANAGER.idFromName(`${tenantId}-v3`));
+      if (!isKeyReader(stub)) return null;
+      stored = await stub.getExistingSecretRpc(MAPPING_HASH_SECRET_REF);
+    }
     if (!record(stored) || stored.secretRef !== MAPPING_HASH_SECRET_REF || !record(stored.active))
       return null;
     const value = stored.active.value;

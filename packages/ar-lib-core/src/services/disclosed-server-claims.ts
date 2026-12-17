@@ -16,8 +16,13 @@ import {
   isOidcFieldApplicableToScopes,
   loadDestinationProfileConsentDescriptor,
 } from './destination-profile-consent';
-import { PLATFORM_MAPPING_TENANT_ID } from './identity-mapping-owner';
+import {
+  PLATFORM_MAPPING_TENANT_ID,
+  RuntimeIdentityMappingOwnerError,
+} from './identity-mapping-owner';
 import { resolveOidcIdentityMappingBinding } from './identity-mapping-resolution';
+import { IdentityMappingSelectionError } from './identity-mapping-selection';
+import { IdentityMappingResolutionError } from './identity-mapping-set-binding';
 import { getTenantSettingsDocument } from '../utils/tenant-settings';
 import { getIDTokenRBACClaims } from '../utils/rbac-claims';
 
@@ -39,9 +44,34 @@ export interface ServerClaimsDisclosureInput {
 }
 
 /**
+ * Where the runtime reads through ports (`IDENTITY_MAPPING_READ_PORTS`, `KEY_RUNTIME_PORTS`), the
+ * mapping or its profile could not be read. Disclosing none would let a rule see the person as
+ * having no such claims, so the request is not answered instead.
+ */
+export class DisclosedServerClaimsUnavailableError extends Error {
+  readonly code = 'identity_mapping_read_unavailable';
+  constructor() {
+    super('identity_mapping_read_unavailable');
+    this.name = 'DisclosedServerClaimsUnavailableError';
+  }
+}
+
+/** Whether a failure of the disclosure is a read that could not be made (not a configuration). */
+function isUnavailableRead(error: unknown): boolean {
+  if (error instanceof IdentityMappingSelectionError) return error.code === 'settings_unreadable';
+  if (error instanceof IdentityMappingResolutionError)
+    return error.code === 'admin_database_unavailable';
+  // Anything else (the profile read, a port) is not a decision about the mapping.
+  return !(error instanceof RuntimeIdentityMappingOwnerError);
+}
+
+/**
  * A deep copy of the claims of `input.claims` that the app's Destination Profile lists for the
- * surface. An app with no mapping, no profile or a profile that cannot be read is disclosed none.
- * (The copy is the caller's to hand to an evaluator that edits values in place.)
+ * surface. An app with no mapping, no profile or a profile that cannot be read is disclosed none,
+ * except where the runtime reads through ports: there a read that could not be made throws
+ * `DisclosedServerClaimsUnavailableError` (a mapping that is set but unusable still discloses
+ * none: the release reports it). (The copy is the caller's to hand to an evaluator that edits
+ * values in place.)
  */
 export async function resolveDisclosedServerClaims(
   input: ServerClaimsDisclosureInput
@@ -58,11 +88,19 @@ export async function resolveDisclosedServerClaims(
       clientSelector: input.selector,
     });
     if (!binding?.destinationProfileId || binding.destinationProfileIds.length !== 1) return {};
-    const descriptor = await loadDestinationProfileConsentDescriptor(
-      requireDedicatedAdminDatabaseAdapter(input.env, 'oidc-destination-profile-disclosure'),
-      binding.tenantId === PLATFORM_MAPPING_TENANT_ID ? PLATFORM_MAPPING_TENANT_ID : input.tenantId,
-      binding.destinationProfileId
-    );
+    const ownerTenantId =
+      binding.tenantId === PLATFORM_MAPPING_TENANT_ID ? PLATFORM_MAPPING_TENANT_ID : input.tenantId;
+    const ports = input.env.IDENTITY_MAPPING_READ_PORTS;
+    const descriptor = ports
+      ? await ports.loadDestinationProfile({
+          tenantId: ownerTenantId,
+          profileId: binding.destinationProfileId,
+        })
+      : await loadDestinationProfileConsentDescriptor(
+          requireDedicatedAdminDatabaseAdapter(input.env, 'oidc-destination-profile-disclosure'),
+          ownerTenantId,
+          binding.destinationProfileId
+        );
     if (descriptor?.destinationType !== 'oidc') return {};
     const surfaces: string[] = [input.surface, ...(input.alsoSurfaces ?? [])];
     const granted = input.grantedScopes ? new Set(input.grantedScopes) : null;
@@ -79,7 +117,12 @@ export async function resolveDisclosedServerClaims(
         .filter((name) => listed.has(name))
         .map((name) => [name, structuredClone(input.claims[name])])
     );
-  } catch {
+  } catch (error) {
+    const readsThroughPorts =
+      input.env.IDENTITY_MAPPING_READ_PORTS !== undefined ||
+      input.env.KEY_RUNTIME_PORTS !== undefined;
+    if (readsThroughPorts && isUnavailableRead(error))
+      throw new DisclosedServerClaimsUnavailableError();
     // The release itself reports an unusable mapping; here nothing is disclosed.
     return {};
   }

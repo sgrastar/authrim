@@ -149,16 +149,31 @@ describe('the tenant runtime readers of the maintenance grants', () => {
     `GRANT SELECT ON TABLE ${quoted(tables)} TO "${role}"`,
   ];
 
-  /** The writes of consuming a passkey enrolment link: the only ones the role holds. */
+  /**
+   * The writes of consuming a passkey enrolment link and of signing in (the login Flow, the OIDC
+   * release consent, consent statements, the passkey counter and the last sign-in): the only ones
+   * the role holds.
+   */
   const ENROLMENT_WRITES = [
-    'GRANT UPDATE ("updated_at") ON TABLE "identity_accounts" TO "p_core_end_user"',
-    'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at") ON TABLE "core_coordination_state" TO "p_core_end_user"',
+    'GRANT UPDATE ("updated_at", "metadata_json") ON TABLE "identity_accounts" TO "p_core_end_user"',
+    'GRANT INSERT ("scope_id", "namespace", "state_key", "status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "p_core_end_user"',
+    'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at", "fencing_token") ON TABLE "core_coordination_state" TO "p_core_end_user"',
     'GRANT INSERT ON TABLE "passkeys" TO "p_core_end_user"',
+    'GRANT UPDATE ("counter", "last_used_at") ON TABLE "passkeys" TO "p_core_end_user"',
     'GRANT INSERT ON TABLE "core_event_outbox" TO "p_core_end_user"',
     'GRANT INSERT ON TABLE "core_audit_events" TO "p_core_end_user"',
+    'GRANT UPDATE ("retention_until", "event_at", "updated_at") ON TABLE "core_audit_events" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "flow_interactions" TO "p_core_end_user"',
+    'GRANT UPDATE ("state", "user_id", "current_node_id", "current_step_id", "current_step_index", "steps_json", "context_json", "contract_hash", "signature", "submit_claim_id", "submit_claim_expires_at", "completed_at", "updated_at") ON TABLE "flow_interactions" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "protocol_release_consents" TO "p_core_end_user"',
+    'GRANT UPDATE ("id", "status", "scope", "selected_scopes", "granted_at", "expires_at", "privacy_policy_version", "tos_version", "consent_version", "consent_generation", "presented_json", "approved_json", "declined_json", "release_mode", "release_basis", "decided_at", "created_at", "updated_at") ON TABLE "protocol_release_consents" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "user_consent_records" TO "p_core_end_user"',
+    'GRANT UPDATE ("account_id", "version_id", "version", "status", "revision", "withdrawal_generation", "granted_at", "withdrawn_at", "expires_at", "client_id", "ip_address_hash", "user_agent", "receipt_id", "retain_until", "consent_settings_snapshot_at", "record_retention_days_snapshot", "reconsent_interval_days_snapshot", "content_hash", "history_json", "updated_at") ON TABLE "user_consent_records" TO "p_core_end_user"',
+    'GRANT INSERT ON TABLE "idempotency_records" TO "p_core_end_user"',
+    'GRANT UPDATE ("status", "response_body", "updated_at") ON TABLE "idempotency_records" TO "p_core_end_user"',
   ];
 
-  it('gives the Core end-user role SELECT on every Core manifest table, the enrolment writes, no view, nothing else', () => {
+  it('gives the Core end-user role SELECT on every Core manifest table, the enrolment and sign-in writes, no view, nothing else', () => {
     const grants = tenantCoreEndUserGrantStatements('p_core_end_user');
     expect(grants).toEqual([
       ...selectOnly('p_core_end_user', CORE_RUNTIME_PERMISSION_MANIFEST.tables),

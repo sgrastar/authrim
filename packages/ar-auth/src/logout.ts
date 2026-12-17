@@ -74,6 +74,11 @@ import {
   getBrowserStateCookieSameSite,
   resolvePresentedTokenAccount,
   tokenSubjectAccountSource,
+  surfaceRefusal,
+  RuntimePortUnavailableError,
+  getUIConfig,
+  buildUIUrl,
+  type UIConfig,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
 import {
@@ -128,6 +133,36 @@ function signOutUnavailableResponse(
     );
   }
   return null;
+}
+
+/**
+ * The answer to a logout whose session store could not tell which session a hint names or which
+ * apps a session has been signed in to, on a runtime with ports: nothing has been ended and the
+ * cookies are kept, so the same logout can be sent again.
+ */
+function logoutStoreUnavailableResponse(c: Context<{ Bindings: Env }>, code: string): Response {
+  return c.json({ error: 'temporarily_unavailable', error_description: code }, 503, {
+    'Cache-Control': 'no-store',
+  });
+}
+
+/** The refusal code of a store failure: the missing port's name, else `fallback`. */
+function storeFailureCode(error: unknown, fallback: string): string {
+  return error instanceof RuntimePortUnavailableError ? error.code : fallback;
+}
+
+/**
+ * The login UI of a runtime with ports, where the pages after a logout are served (its signed-out
+ * and error pages); null elsewhere, or when it is not configured or cannot be read. Such a runtime
+ * may serve the login UI on a host of its own, where the issuer's `/logged-out` would not reach it.
+ */
+async function portRuntimeLoginUi(env: Env, tenantId: string): Promise<UIConfig | null> {
+  if (!env.AUTH_RUNTIME_PORTS) return null;
+  try {
+    return await getUIConfig(env, tenantId);
+  } catch {
+    return null;
+  }
 }
 
 function escapeLogoutHtml(value: string): string {
@@ -260,6 +295,13 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     let state: string | undefined;
     let requestedLogoutScope: string | undefined;
 
+    // With nothing to end, the browser goes straight to the signed-out page: the login UI's own on a
+    // runtime with ports (see portRuntimeLoginUi), else the issuer's.
+    const loggedOutRedirect = async () => {
+      const loginUi = await portRuntimeLoginUi(c.env, getTenantIdFromContext(c));
+      return c.redirect(loginUi ? buildUIUrl(loginUi, 'loggedOut') : `${issuer}/logged-out`, 302);
+    };
+
     const showLogoutConfirmation = () => {
       const confirmationToken = crypto.randomUUID();
       setCookie(c, LOGOUT_CONFIRMATION_COOKIE_NAME, confirmationToken, {
@@ -302,7 +344,7 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
       // double-submit token may mutate ambient browser session state.
       if (!confirmationToken) {
         if (!browserSessionId && !idTokenHint) {
-          return c.redirect(`${issuer}/logged-out`, 302);
+          return loggedOutRedirect();
         }
         return showLogoutConfirmation();
       }
@@ -324,7 +366,7 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
       requestedLogoutScope = c.req.query('logout_scope');
 
       if (!browserSessionId && !idTokenHint) {
-        return c.redirect(`${issuer}/logged-out`, 302);
+        return loggedOutRedirect();
       }
 
       return showLogoutConfirmation();
@@ -408,10 +450,13 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     const sessionsToNotify: SessionNotificationTarget[] = [];
     // Sessions whose clients could not be read: they are not told, and their records are kept.
     const targetReadFailed = new Set<string>();
+    // A runtime with ports: the sessions whose apps were read before any session was ended.
+    const portRuntime = Boolean(c.env.AUTH_RUNTIME_PORTS);
+    const prefetchedTargets = new Set<string>();
 
     const collectSessionData = async (sessId: string, fallbackUserId?: string) => {
       // Avoid duplicate work if the same session is encountered twice
-      if (sessionsToNotify.some((s) => s.sessionId === sessId)) {
+      if (prefetchedTargets.has(sessId) || sessionsToNotify.some((s) => s.sessionId === sessId)) {
         return;
       }
 
@@ -482,7 +527,23 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     // Resolve the RP-specific OIDC sid to the internal OP session key. The two
     // identifiers deliberately occupy different namespaces.
     let hintedSessionId: string | null = null;
-    if (idTokenValid && sid) {
+    if (portRuntime && idTokenValid && sid && !isShardedSessionId(sid)) {
+      // With ports the alias is the only way from the hint to its session: when it cannot be read
+      // the logout stops here, before anything is ended, rather than leaving that session signed
+      // in while the browser is told it signed out. An alias not found is a session already gone.
+      try {
+        hintedSessionId = await resolveSessionIdFromOidcSidStore(c.env, tenantId, sid);
+      } catch (error) {
+        log.warn('Failed to resolve OIDC sid alias', {
+          error: (error as Error).message,
+          action: 'Logout',
+        });
+        return logoutStoreUnavailableResponse(
+          c,
+          storeFailureCode(error, 'oidc_sid_alias_unavailable')
+        );
+      }
+    } else if (idTokenValid && sid) {
       hintedSessionId = isShardedSessionId(sid)
         ? sid // Compatibility for ID tokens issued before RP-specific sid derivation.
         : await resolveSessionIdFromOidcSidStore(c.env, tenantId, sid).catch((error) => {
@@ -498,7 +559,57 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     // the session names their user (and so, where accounts are routed, their database), and a
     // failure keeps the session, so that the logout can be retried instead of leaving the secrets
     // usable. The id_token_hint's client narrows only the session the hint is for.
-    const nativeSSOEnabled = await isNativeSSOEnabled(c.env);
+    // A runtime whose declared surface does not mount Native SSO never issued a device secret:
+    // there is nothing to revoke, and its setting is not read.
+    const nativeSSOEnabled =
+      surfaceRefusal(c.env, 'native_sso') === null && (await isNativeSSOEnabled(c.env));
+
+    // With ports the apps of every session this logout may end are read first, and a failure to
+    // read them stops the logout before anything is ended: their records must not be removed
+    // without anyone knowing which apps the user had signed in to.
+    if (portRuntime) {
+      for (const target of [sessionId, hintedSessionId]) {
+        if (!target || !isShardedSessionId(target) || prefetchedTargets.has(target)) continue;
+        try {
+          const targets = await resolveLogoutTargetsFromSessionClientStore(
+            c.env,
+            tenantId,
+            target,
+            authCtx.repositories.sessionClient,
+            issuer
+          );
+          prefetchedTargets.add(target);
+          const { backchannelClients, frontchannelClients, webhookClients } = targets ?? {
+            backchannelClients: [],
+            frontchannelClients: [],
+            webhookClients: [],
+          };
+          if (
+            backchannelClients.length > 0 ||
+            frontchannelClients.length > 0 ||
+            webhookClients.length > 0
+          ) {
+            sessionsToNotify.push({
+              sessionId: target,
+              userId: userId ?? '',
+              backchannelClients,
+              frontchannelClients,
+              webhookClients,
+            });
+          }
+        } catch (error) {
+          log.warn('Failed to load logout clients', {
+            error: (error as Error).message,
+            action: 'Logout',
+          });
+          return logoutStoreUnavailableResponse(
+            c,
+            storeFailureCode(error, 'logout_targets_unavailable')
+          );
+        }
+      }
+    }
+
     const revokeEndingSessionDeviceSecrets = async (
       endingSessionId: string,
       session: Session | null
@@ -730,19 +841,65 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
       c.executionCtx?.waitUntil(auditPromise);
     }
 
+    // A runtime whose declared surface does not mount logout propagation sends no back-channel
+    // logout token, front-channel page or logout webhook: each needs a call to the app that the
+    // runtime cannot make. The sessions still end (a user is never kept signed in for it). Each app
+    // registered for one of them that was therefore not told is recorded as an unsent notice is
+    // (the failure list and the audit log) and counted in the log; the ended sessions' records are
+    // then removed, as nothing later reads them.
+    const propagationRefusal = surfaceRefusal(c.env, 'logout_propagation');
+    if (propagationRefusal && c.executionCtx) {
+      const unsent = sessionsToNotify.map((session) => ({
+        ...session,
+        // A front-channel app is not told either: recorded with the back-channel ones.
+        backchannelClients: [...session.backchannelClients, ...session.frontchannelClients],
+      }));
+      const ended = [...deletedSessions];
+      c.executionCtx.waitUntil(
+        (async () => {
+          try {
+            const summary = await reportLogoutNotSent(c.env, {
+              tenantId,
+              trigger: 'user_logout',
+              sessions: unsent,
+              backchannelEnabled: true,
+              webhookEnabled: true,
+              reason: propagationRefusal,
+              log,
+            });
+            if (summary.clients > 0) {
+              log.warn('Logout propagation not sent', {
+                code: propagationRefusal,
+                metric: 'logout_propagation_not_sent',
+                sessionCount: summary.sessions,
+                clientCount: summary.clients,
+              });
+            }
+          } catch (error) {
+            log.error('Failed to record unsent logout propagation', {}, error as Error);
+          }
+          if (ended.length > 0) {
+            await purgeEndedSessionsFromSessionClientStore(c.env, tenantId, ended);
+          }
+        })()
+      );
+    }
+
     // ========================================
     // Step 2.5: Send Backchannel Logout notifications (async)
     // ========================================
     // Use waitUntil() to send notifications without blocking the response
     // Get logout config for both backchannel and frontchannel
-    const logoutConfig = await getLogoutConfig(c.env, getTenantIdFromContext(c));
+    const logoutConfig = propagationRefusal
+      ? DEFAULT_LOGOUT_CONFIG
+      : await getLogoutConfig(c.env, getTenantIdFromContext(c));
 
     // The logout tokens and webhooks carry the tenant's canonical issuer, not one made from the
     // host this request came in on. The lookup starts here (tried again a few times if it fails)
     // and the sending, after the response, waits for it. When it still fails there is no other
     // issuer to sign with: nothing is sent, and the apps not told are recorded (see below).
     const logoutIssuer =
-      deletedSessions.length > 0 && c.executionCtx
+      !propagationRefusal && deletedSessions.length > 0 && c.executionCtx
         ? resolveLogoutIssuerWithRetry(c.env, tenantId, { log })
         : null;
 
@@ -998,6 +1155,12 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     // Step 5: Build redirect URL
     // ========================================
     let redirectUrl: string;
+    // Where the issuer's signed-out and error pages would send the browser on, without the hop
+    // through them (on a runtime with ports; see portRuntimeLoginUi).
+    const loginUi =
+      canRedirectToRequestedUri && postLogoutRedirectUri
+        ? null
+        : await portRuntimeLoginUi(c.env, tenantId);
 
     if (canRedirectToRequestedUri && postLogoutRedirectUri) {
       // Validation passed - redirect to requested URI
@@ -1010,12 +1173,16 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     } else if (validationError) {
       // Validation failed - redirect to error page
       // Per OIDC spec, OP SHOULD display an error page when validation fails
-      const errorUrl = new URL(`${issuer}/logout-error`);
-      errorUrl.searchParams.set('error', validationError);
-      redirectUrl = errorUrl.toString();
+      if (loginUi) {
+        redirectUrl = buildUIUrl(loginUi, 'error', { error: validationError });
+      } else {
+        const errorUrl = new URL(`${issuer}/logout-error`);
+        errorUrl.searchParams.set('error', validationError);
+        redirectUrl = errorUrl.toString();
+      }
     } else {
       // No URI requested and no error - redirect to default logout success page
-      redirectUrl = `${issuer}/logged-out`;
+      redirectUrl = loginUi ? buildUIUrl(loginUi, 'loggedOut') : `${issuer}/logged-out`;
     }
 
     // ========================================
@@ -1026,7 +1193,7 @@ export async function frontChannelLogoutHandler(c: Context<{ Bindings: Env }>) {
     // Note: We check sessionsToNotify instead of deletedSessions because
     // session may not exist in Durable Object (expired) but we still have
     // client registrations to notify.
-    if (logoutConfig.frontchannel.enabled && sessionsToNotify.length > 0) {
+    if (!propagationRefusal && logoutConfig.frontchannel.enabled && sessionsToNotify.length > 0) {
       // Collect all frontchannel logout clients from sessions
       const frontchannelClients = [];
       for (const { frontchannelClients: clients } of sessionsToNotify) {

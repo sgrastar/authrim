@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { handle, type LambdaEvent, type LambdaContext } from 'hono/aws-lambda';
 import { isIP } from 'node:net';
-import type { Env } from '@authrim/ar-lib-core';
+import { LOGIN_UI_ASSERTION_HEADER, PRESENTED_ORIGIN_HEADER, type Env } from '@authrim/ar-lib-core';
 import { SAML_LOGIN_CANCEL_PATH } from '@authrim/ar-lib-core/services/saml-login-cancel';
 import { createSAMLIdPApp } from '@authrim/ar-saml/idp-app';
 import { fetchAwsPasskeyIdpAuth, isAwsPasskeyIdpAuthRoute } from '@authrim/ar-auth/aws-passkey-idp';
@@ -242,6 +242,10 @@ async function tenantHandlerFor(
   const bootstrap = await import('@authrim/ar-management/aws-public-bootstrap');
   if (bootstrap.isAwsPublicBootstrapRoute(method, pathname))
     return bootstrap.fetchAwsPublicBootstrap;
+  const token = await import('@authrim/ar-token/aws-token');
+  if (token.isAwsTokenRoute(method, pathname)) return token.fetchAwsToken;
+  const userinfo = await import('@authrim/ar-userinfo/aws-userinfo');
+  if (userinfo.isAwsUserinfoRoute(method, pathname)) return userinfo.fetchAwsUserinfo;
   return undefined;
 }
 
@@ -327,6 +331,14 @@ function fetchFreshEnvironment(
     return runTenantOperation(tenant.env, (env, execution) => serve(request, env, execution));
   };
   return async (raw) => noStoreUnlessSuccessful(await answer(raw));
+}
+
+/** A copy of `headers` without the browser-origin evidence and the login UI's statement. */
+function withoutClientEvidence(headers: Headers): Headers {
+  const result = new Headers(headers);
+  result.delete(PRESENTED_ORIGIN_HEADER);
+  result.delete(LOGIN_UI_ASSERTION_HEADER);
+  return result;
 }
 
 const PROTOCOL_PATHS = new Set([
@@ -423,15 +435,16 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     const url = new URL(c.req.url);
     const adminTenant = adminHosts.get(url.host);
     if (adminTenant) {
+      // The console's handlers never see browser-origin evidence or a login UI statement a client
+      // sent: only the fresh environment's ingress sets them, and not on this path.
+      const adminRaw = new Request(c.req.raw, {
+        headers: withoutClientEvidence(c.req.raw.headers),
+      });
       // A fresh environment has no tenant host to answer readiness on: its console host does.
       if (platformAdmin && c.req.method === 'GET' && url.pathname === '/health/ready') {
-        return fetchAwsAdminReadiness(
-          c.req.raw,
-          adminTenant,
-          c.env?.requestContext?.http?.sourceIp
-        );
+        return fetchAwsAdminReadiness(adminRaw, adminTenant, c.env?.requestContext?.http?.sourceIp);
       }
-      return fetchAwsAdminRequest(c.req.raw, adminTenant, c.env?.requestContext?.http?.sourceIp);
+      return fetchAwsAdminRequest(adminRaw, adminTenant, c.env?.requestContext?.http?.sourceIp);
     }
     const tenant = tenants.get(url.host);
     const host = c.req.header('host');
@@ -474,20 +487,10 @@ export function createAwsSamlRuntime(options: AwsSamlRuntimeOptions) {
     if (!sourceIp || !isIP(sourceIp)) {
       return c.json({ error: 'untrusted_ingress' }, 400);
     }
-    // Only API Gateway's integration context supplies the IP used by auth/rate limiting.
-    const headers = new Headers(c.req.raw.headers);
-    for (const header of [
-      'cf-connecting-ip',
-      'true-client-ip',
-      'x-real-ip',
-      'x-forwarded-for',
-      'x-forwarded-host',
-      'forwarded',
-      'x-authrim-ui-proxy',
-      'x-authrim-browser-origin',
-      'x-authrim-forwarded-host',
-    ])
-      headers.delete(header);
+    // Only API Gateway's integration context supplies the IP used by auth/rate limiting. Every
+    // header an ingress alone may set goes, the browser-origin evidence included: no ingress on
+    // this path sets it, so any copy of it came from the client.
+    const headers = stripIngressHeaders(c.req.raw.headers);
     headers.set('x-forwarded-for', sourceIp);
     headers.set('x-forwarded-proto', 'https');
     const request = new Request(c.req.raw, { headers });

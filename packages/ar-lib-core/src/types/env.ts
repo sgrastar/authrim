@@ -495,6 +495,12 @@ export interface Env extends LogIcebergSettingsEnv {
   VC_RUNTIME_PORTS?: VcRuntimePorts;
   /** Optional tenant key and secret reads for non-Worker runtimes (absent on Cloudflare). */
   KEY_RUNTIME_PORTS?: KeyRuntimePorts;
+  /** Optional identity mapping reads for runtimes without DB_ADMIN (absent on Cloudflare). */
+  IDENTITY_MAPPING_READ_PORTS?: import('./identity-mapping-ports').IdentityMappingReadPorts;
+  /** Optional mapping failure counting for runtimes without DB_ADMIN (absent on Cloudflare). */
+  IDENTITY_MAPPING_REVIEW_WRITE_PORTS?: import('./identity-mapping-ports').IdentityMappingReviewWritePorts;
+  /** Optional named profile reads for runtimes without DB_ADMIN (absent on Cloudflare). */
+  NAMED_PROFILE_READ_PORTS?: import('./identity-mapping-ports').NamedProfileReadPorts;
   /** Optional account store resolution for non-Worker runtimes (absent on Cloudflare). */
   ACCOUNT_STORES?: AccountStoreResolver;
   /** Optional Lookup HMAC key provider for non-Worker runtimes (absent on Cloudflare). */

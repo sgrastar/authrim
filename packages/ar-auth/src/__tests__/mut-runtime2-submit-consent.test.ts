@@ -176,6 +176,34 @@ describe('the statements of a step, at its submit', () => {
     expect(call[5]).not.toContain('203.0.113.9');
   });
 
+  it('answers 503 and records nothing when the tenant IP salt cannot be read', async () => {
+    const getSecret = vi.fn(async () => Promise.reject(new Error('key store down')));
+    const { response, data } = await submit(
+      signed,
+      {
+        runtime: flowOf(consentStep(), complete),
+        current: 'consent',
+        session: sessionOf(),
+        headers: { 'X-Forwarded-For': '203.0.113.9' },
+        env: { KEY_RUNTIME_PORTS: { getSecret } } as never,
+      },
+      agreed
+    );
+    expect(response.status).toBe(503);
+    expect(data).toEqual({
+      error: 'temporarily_unavailable',
+      error_description: 'consent_ip_salt_unavailable',
+    });
+    expect(getSecret).toHaveBeenCalled();
+    expect(mocks.processConsentItemDecisions).not.toHaveBeenCalled();
+    // The interaction is not taken for the user either: the step can be submitted again.
+    expect(
+      mocks.coreAdapter.execute.mock.calls.some(([sql]) =>
+        String(sql).includes('SET user_id = ?, updated_at = ?')
+      )
+    ).toBe(false);
+  });
+
   it('records, for each statement, only its latest answer held from before sign-in', async () => {
     mocks.statementFake.seed({ id: 'statement_news' });
     const optional = {

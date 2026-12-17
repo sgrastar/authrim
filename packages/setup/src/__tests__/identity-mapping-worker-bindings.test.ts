@@ -66,7 +66,10 @@ function runtimeSourceFiles(directory: string): string[] {
 function packagesCallingTheResolution(): Map<string, string[]> {
   const callers = new Map<string, string[]>();
   for (const entry of readdirSync(PACKAGES_DIR, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === 'ar-lib-core') continue;
+    // The AWS runtime is not a Worker: it has no bindings, and what these calls read reaches it
+    // through its ports, which its own readiness checks.
+    if (!entry.isDirectory() || entry.name === 'ar-lib-core' || entry.name === 'ar-runtime-aws')
+      continue;
     const sourceDirectory = join(PACKAGES_DIR, entry.name, 'src');
     let files: string[];
     try {

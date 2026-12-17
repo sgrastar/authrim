@@ -20,6 +20,7 @@ import {
   enforceIDTokenAttributeRelease,
   IDTokenSubjectReferenceUnavailableError,
   idTokenGrantClaims,
+  issuedSubjectClaims,
   mapIDTokenClaims,
   releaseIDTokenClaims,
   type IDTokenReleaseContext,
@@ -344,6 +345,70 @@ describe('ID token release', () => {
         ).rejects.toBeInstanceOf(IDTokenSubjectReferenceUnavailableError);
       }
     );
+  });
+
+  describe('the tenant secret behind the account reference', () => {
+    const grant = { userId: 'user-1', consentGeneration: 3 };
+    // A runtime that reads tenant secrets through its key ports: the reference can be sealed only
+    // when this tenant holds its secret, so the check asks for that tenant's secret.
+    const portEnv = (secret: unknown) => {
+      const getSecret = vi.fn(async (_input: { tenantId: string; secretRef: string }) => secret);
+      return { env: { KEY_RUNTIME_PORTS: { getSecret } } as unknown as Env, getSecret };
+    };
+
+    it('refuses a mapped sub when the tenant holds no secret to seal its reference', async () => {
+      const { env, getSecret } = portEnv(null);
+      await expect(
+        idTokenGrantClaims(env, 'tenant-a', 'client-a', { ...baseClaims, sub: 'pairwise' }, grant)
+      ).rejects.toBeInstanceOf(IDTokenSubjectReferenceUnavailableError);
+      expect(getSecret).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant-a' }));
+    });
+
+    it('refuses an access token subject for the binding tenant without its secret', async () => {
+      const { env, getSecret } = portEnv(null);
+      await expect(
+        issuedSubjectClaims(env, { tenantId: 'tenant-b', clientId: 'client-a' }, 'pairwise', 'u1')
+      ).rejects.toBeInstanceOf(IDTokenSubjectReferenceUnavailableError);
+      expect(getSecret).toHaveBeenCalledWith(expect.objectContaining({ tenantId: 'tenant-b' }));
+    });
+
+    it('refuses when the secret cannot be read', async () => {
+      const getSecret = vi.fn(async () => {
+        throw new Error('store down');
+      });
+      const env = { KEY_RUNTIME_PORTS: { getSecret } } as unknown as Env;
+      await expect(
+        issuedSubjectClaims(env, { tenantId: 'tenant-a', clientId: 'client-a' }, 'pairwise', 'u1')
+      ).rejects.toBeInstanceOf(IDTokenSubjectReferenceUnavailableError);
+    });
+
+    it('reads no secret when the sub is the account itself', async () => {
+      const { env, getSecret } = portEnv(null);
+      await expect(
+        issuedSubjectClaims(env, { tenantId: 'tenant-a', clientId: 'client-a' }, 'u1', 'u1')
+      ).resolves.toEqual({ sub: 'u1' });
+      expect(getSecret).not.toHaveBeenCalled();
+    });
+
+    it('seals with the root key exactly as before when no key ports are present', async () => {
+      const env = { OBJECT_ENCRYPTION_ROOT_KEY: ROOT_KEY } as Env;
+      const claims = await issuedSubjectClaims(
+        env,
+        { tenantId: 'tenant-a', clientId: 'client-a' },
+        'pairwise',
+        'u1'
+      );
+      await expect(
+        openSubjectReference(
+          env,
+          { tenantId: 'tenant-a', clientId: 'client-a' },
+          claims.authrim_subject_ref as string
+        )
+      ).resolves.toBe('u1');
+      await expect(
+        issuedSubjectClaims({} as Env, { tenantId: 't', clientId: 'c' }, 'pairwise', 'u1')
+      ).rejects.toBeInstanceOf(IDTokenSubjectReferenceUnavailableError);
+    });
   });
 
   describe('releaseIDTokenClaims', () => {

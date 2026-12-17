@@ -8,6 +8,7 @@ import {
   createAwsAdminTaskHandler,
   createAwsAdminTaskLog,
   createAwsAdminTaskStateStore,
+  createAwsAdminTaskStateSweep,
   createAwsLambdaEntry,
   type AwsAdminTaskDeployment,
 } from './admin-task';
@@ -122,24 +123,74 @@ describe('the admin task handler', () => {
     ['m4_clients', 'read_write'],
     ['m3_directory', 'read_write'],
     ['m0', 'read_only'],
-  ])('is disabled under %s and closes the deployment it loaded', async (profile, mode) => {
-    const { loaded, close } = deployment(profile, mode);
-    const tick = vi.fn();
-    const log = quietLog();
-    const handler = createAwsAdminTaskHandler({
-      deploymentKind: 'fresh_environment',
-      load: async () => loaded,
-      tick,
-      log,
-    });
-    await expect(handler(TASK_EVENT)).resolves.toEqual({ status: 'disabled' });
-    expect(tick).not.toHaveBeenCalled();
-    expect(close).toHaveBeenCalledTimes(1);
-    expect(log.info).toHaveBeenCalledWith('admin_recovery_disabled', {
-      reason: 'profile',
-      profile,
-    });
-  });
+  ])(
+    'is disabled under %s without a state sweep, and closes the deployment it loaded',
+    async (profile, mode) => {
+      const { loaded, close } = deployment(profile, mode);
+      const tick = vi.fn();
+      const log = quietLog();
+      const handler = createAwsAdminTaskHandler({
+        deploymentKind: 'fresh_environment',
+        load: async () => loaded,
+        tick,
+        log,
+      });
+      await expect(handler(TASK_EVENT)).resolves.toEqual({ status: 'disabled' });
+      expect(tick).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(log.info).toHaveBeenCalledWith('admin_recovery_disabled', {
+        reason: 'profile',
+        profile,
+      });
+    }
+  );
+
+  it.each([
+    ['m4_clients', 'read_write'],
+    ['m0_setup', 'read_only'],
+  ])(
+    'runs the state sweep alone under %s: sign-in state expires whatever the Admin API writes',
+    async (profile, mode) => {
+      const { loaded, close, state } = deployment(profile, mode);
+      const stateSweep = {
+        expiredCodes: vi.fn(async () => ({
+          attempted: 1,
+          pending: 0,
+          failed: 0,
+          deletedCodes: 2,
+          deletedAdmissions: 0,
+        })),
+        revokedTokens: vi.fn(async () => 3),
+        sessionClients: vi.fn(async () => 0),
+      };
+      const tick = vi.fn();
+      const handler = createAwsAdminTaskHandler({
+        deploymentKind: 'fresh_environment',
+        load: async () => ({ ...loaded, stateSweep }),
+        tick,
+        log: quietLog(),
+      });
+      const outcome = await handler(TASK_EVENT);
+      // The real sweep-only tick: the state-sweep stage ran, the user stages did not.
+      expect(outcome).toMatchObject({
+        status: 'completed',
+        result: {
+          'state-sweep': { units: 6, failed: 0 },
+          prune: { units: 0 },
+          recovery: { units: 0 },
+          routing: { units: 0 },
+          settlement: { units: 0 },
+        },
+      });
+      expect(tick).not.toHaveBeenCalled();
+      expect(stateSweep.expiredCodes).toHaveBeenCalledTimes(1);
+      expect(stateSweep.revokedTokens).toHaveBeenCalledTimes(1);
+      expect(stateSweep.sessionClients).toHaveBeenCalledTimes(1);
+      // One unit record, for the sweep, cleared when it returned.
+      expect(state.values.get('admin-task:admin_task_unit')?.[1]).toBe('');
+      expect(close).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('runs one tick under m5_users from the invocation start, with its cursors in the state store, then closes', async () => {
     const { loaded, close, state } = deployment('m5_users');
@@ -174,6 +225,52 @@ describe('the admin task handler', () => {
     ]);
     expect(AWS_ADMIN_TASK_STATE_TTL_MS).toBe(30 * 24 * 60 * 60 * 1000);
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands the tick the state database sweep of the loaded deployment', async () => {
+    const { loaded } = deployment('m5_users');
+    const stateSweep = {
+      expiredCodes: vi.fn(),
+      revokedTokens: vi.fn(),
+      sessionClients: vi.fn(),
+    };
+    const tick = vi.fn(async () => ({ unfinished_repeats: 0 }));
+    const handler = createAwsAdminTaskHandler({
+      deploymentKind: 'fresh_environment',
+      load: async () => ({ ...loaded, stateSweep }),
+      tick,
+      log: quietLog(),
+    });
+    await expect(handler(TASK_EVENT)).resolves.toMatchObject({ status: 'completed' });
+    expect(tick).toHaveBeenCalledWith(expect.objectContaining({ stateSweep }));
+  });
+
+  it('sweeps over the PostgreSQL stores with bounded pages, each removal re-checking expiry', async () => {
+    const sql: string[] = [];
+    const db = {
+      query: vi.fn(async (text: string, params?: unknown[]) => {
+        sql.push(text);
+        expect(params?.[0]).toBe(text.includes('authorization') ? 5 : 500);
+        return { rows: [], rowCount: 0 };
+      }),
+    };
+    const sweep = createAwsAdminTaskStateSweep(db as never);
+    await expect(sweep.revokedTokens(500)).resolves.toBe(0);
+    await expect(sweep.sessionClients(500)).resolves.toBe(0);
+    await expect(sweep.expiredCodes({ limit: 5, budgetMs: 1_000 })).resolves.toEqual({
+      attempted: 0,
+      pending: 0,
+      failed: 0,
+      deletedCodes: 0,
+      deletedAdmissions: 0,
+    });
+    for (const text of sql.filter((statement) => statement.includes('DELETE')))
+      expect(text).toMatch(/expires_at_ms <= |latest_expires_at_ms <= /u);
+    // A limit past the stores' own bound is refused, not widened.
+    await expect(sweep.revokedTokens(10_001)).rejects.toThrow();
+    await expect(sweep.expiredCodes({ limit: 1_001, budgetMs: 1 })).rejects.toThrow(
+      'aws_authorization_code_sweep_limit_invalid'
+    );
   });
 
   it('fails the invocation when the tick throws, and still closes every connection', async () => {

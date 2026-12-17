@@ -31,6 +31,7 @@ import type { AuthChallengeStoreRpc } from '@authrim/ar-lib-core/types/auth-runt
 import {
   CONSENT_CONFIRMATION_COOKIE_NAME,
   buildAuthorizeContinuationUrl,
+  continuationBrowserOrigin,
   createAuthorizationRequestContinuation,
 } from './authorization-continuation';
 import {
@@ -372,7 +373,8 @@ export async function credentialConsentPost(
       consumedMetadata,
       confirmation.id,
       c.env.ISSUER_URL || 'https://authrim.local',
-      '_consent_confirmation_challenge'
+      '_consent_confirmation_challenge',
+      await continuationBrowserOrigin(c)
     );
     const response = c.json({ redirect_url: redirectUrl });
     response.headers.append(

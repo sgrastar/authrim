@@ -26,6 +26,7 @@ import type { AwsPlatformAdminRuntime } from '../http-runtime';
 import type { AwsAdminIngress } from '../admin/admin-http';
 import type { AwsAdminAuditLogStore } from '../admin/admin-audit-store';
 import type { AwsAdminChallengeKeyStore } from '../admin/admin-webauthn-challenge-store';
+import { createAwsAdminTaskStateSweep, type AwsAdminTaskStateSweep } from '../admin/admin-task';
 import { createAwsStateStores } from '../storage/create-state-stores';
 import { createPostgresAuditRuntimePorts } from '../storage/postgres-audit';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -59,6 +60,13 @@ export interface LoadAwsFreshTenantInput {
    * tenantLookupEndUserPublicationDatabaseUrl).
    */
   lookupEndUserPublicationDatabaseUrl: string;
+  /** `<admin database>_mapping_reader` (deployment secret adminIdentityMappingReaderDatabaseUrl). */
+  identityMappingReaderDatabaseUrl: string;
+  /**
+   * `<admin database>_mapping_review` (deployment secret
+   * adminIdentityMappingReviewWriterDatabaseUrl).
+   */
+  identityMappingReviewWriterDatabaseUrl: string;
   flowHmacSecret: string;
   loginUiProxySecret: string;
 }
@@ -115,6 +123,8 @@ export interface LoadedAwsFreshEnvironment {
    * loadAwsFreshEnvironment; optional for the loader seam's stand-ins).
    */
   transientState?: AwsAdminChallengeKeyStore;
+  /** The state database's sweep of expired sign-in state (the admin task's state-sweep stage). */
+  stateSweep?: AwsAdminTaskStateSweep;
   /** The tenant runtime, where the manifest has its `oidc` block (and not withoutTenant). */
   tenant?: AwsFreshTenantRuntime;
   /** Set exactly when `tenant` is; pass both to createAwsSamlRuntime. */
@@ -164,6 +174,8 @@ export async function loadAwsFreshEnvironment(
         authorizationCodes: stores.authorizationCodes,
         rateLimit: stores.rateLimit,
         replayGuard: stores.replayGuard,
+        // Ending a user's sessions from the console reads which apps each session signed in to.
+        ...(stores.sessionClients ? { sessionClients: stores.sessionClients } : {}),
         // The platform admin runtime serves no end-user accounts: no Core lifecycle to read.
         lifecycleCore: null,
       }),
@@ -203,6 +215,7 @@ export async function loadAwsFreshEnvironment(
     return {
       platformAdmin: { tenantId: PLATFORM_TENANT_ID, admin, ingress: { ...input.ingress } },
       transientState: stores.state,
+      stateSweep: createAwsAdminTaskStateSweep(stateDb),
       ...(tenant ? { tenant, freshIngress: tenant.freshIngress } : {}),
       close,
     };
@@ -239,6 +252,10 @@ function openTenant(
   cleanup.push(() => coreEndUserPublicationDb.close());
   const lookupEndUserPublicationDb = openDatabase(tenant.lookupEndUserPublicationDatabaseUrl);
   cleanup.push(() => lookupEndUserPublicationDb.close());
+  const identityMappingReaderDb = openDatabase(tenant.identityMappingReaderDatabaseUrl);
+  cleanup.push(() => identityMappingReaderDb.close());
+  const identityMappingReviewWriterDb = openDatabase(tenant.identityMappingReviewWriterDatabaseUrl);
+  cleanup.push(() => identityMappingReviewWriterDb.close());
   return createAwsFreshTenantRuntime({
     manifest: tenant.manifest,
     environmentName: input.environmentName,
@@ -247,6 +264,8 @@ function openTenant(
     piiEndUserDb,
     coreEndUserPublicationDb,
     lookupEndUserPublicationDb,
+    identityMappingReaderDb,
+    identityMappingReviewWriterDb,
     stateStores: createAwsStateStores({ backend: 'postgresql', db: stateDb }),
     audit: createPostgresAuditRuntimePorts(stateDb, [tenant.manifest.tenantId]),
     assertStateReady: () => assertAwsRuntimeSchemaReady(stateDb),

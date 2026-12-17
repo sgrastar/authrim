@@ -41,7 +41,12 @@ import {
   resolveAssuranceClaims,
   resolveDisclosedServerClaims,
   loadSubjectServerClaims,
+  DisclosedServerClaimsUnavailableError,
+  IdentityMappingResolutionError,
+  IdentityMappingSelectionError,
+  RuntimePortUnavailableError,
 } from '@authrim/ar-lib-core';
+import { clientSurfaceRefusal } from './client-surface';
 import {
   resolveUserInfoSigningAlgorithm,
   resolveIDTokenSigningAlgorithm,
@@ -84,6 +89,30 @@ function getSigningKeyFromKeyManager(
   });
 }
 
+/** A retryable refusal that carries no claims. */
+function unavailable(c: Context<{ Bindings: Env }>, description: string) {
+  c.header('Cache-Control', 'no-store');
+  c.header('Pragma', 'no-cache');
+  return c.json({ error: 'temporarily_unavailable', error_description: description }, 503);
+}
+
+/**
+ * Whether this runtime reads the app's identity mapping through ports. A read that cannot be made
+ * there is the runtime being unavailable (retryable), where Cloudflare answers it as a fault.
+ */
+function readsMappingThroughPorts(env: Env): boolean {
+  return env.AUTH_RUNTIME_PORTS !== undefined || env.KEY_RUNTIME_PORTS !== undefined;
+}
+
+/** Whether the mapping could not be applied because a store it reads could not answer. */
+function isMappingReadUnavailable(error: unknown): boolean {
+  if (error instanceof RuntimePortUnavailableError) return true;
+  if (error instanceof IdentityMappingSelectionError) return error.code === 'settings_unreadable';
+  if (error instanceof IdentityMappingResolutionError)
+    return error.code === 'admin_database_unavailable';
+  return error instanceof OIDCIdentityMappingRuntimeError && error.details.infrastructure === true;
+}
+
 /**
  * UserInfo Endpoint Handler
  * https://openid.net/specs/openid-connect-core-1_0.html#UserInfo
@@ -100,12 +129,21 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   // Perform comprehensive token validation (including DPoP if present)
   // UserInfo is a protected resource in its own right. Accept the endpoint URL as the
   // resource indicator while retaining issuer-scoped access tokens for compatibility.
-  const introspection = await introspectTokenFromContext(c, {
-    audience: [requestIssuer, `${requestIssuer.replace(/\/$/u, '')}/userinfo`],
-    // An app that is given a pairwise sub holds a token whose sub is not the user's id: the account
-    // is opened from its sealed reference.
-    allowSubjectReference: true,
-  });
+  let introspection: Awaited<ReturnType<typeof introspectTokenFromContext>>;
+  try {
+    introspection = await introspectTokenFromContext(c, {
+      audience: [requestIssuer, `${requestIssuer.replace(/\/$/u, '')}/userinfo`],
+      // An app that is given a pairwise sub holds a token whose sub is not the user's id: the
+      // account is opened from its sealed reference.
+      allowSubjectReference: true,
+    });
+  } catch (error) {
+    // A runtime with ports reads a token's revocation from its own store and refuses to answer
+    // when that cannot be read (a revoked token must not be served). Never claims, and retryable.
+    if (!(error instanceof RuntimePortUnavailableError)) throw error;
+    log.error('UserInfo token state is unavailable', { port: error.code });
+    return unavailable(c, 'Token state is unavailable');
+  }
 
   if (!introspection.valid) {
     // Token validation failed - return error
@@ -260,6 +298,20 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
   // Extract client_id from token claims
   const client_id = tokenClaims.client_id as string;
   const clientMetadata = client_id ? await getClientCached(c, c.env, client_id) : null;
+  // A runtime that mounts less than everything (it declares a protocol surface) cannot answer an
+  // app registered for what it does not mount: a pairwise sub or an encrypted response. No claim
+  // is released for it. Without a declared surface (Cloudflare) nothing is refused here.
+  const surfaceRefusal = clientMetadata ? clientSurfaceRefusal(c.env, clientMetadata) : null;
+  if (surfaceRefusal) {
+    log.warn('UserInfo client is registered beyond the mounted protocol surface', {
+      client_id,
+      refusal: surfaceRefusal,
+    });
+    c.header('Cache-Control', 'no-store');
+    c.header('Pragma', 'no-cache');
+    return c.json({ error: 'invalid_client_metadata', error_description: surfaceRefusal }, 400);
+  }
+
   if (pairwiseTokenLacksReference(tokenClaims, clientMetadata)) {
     // A pairwise app's token issued before its tokens carried the account reference.
     return c.json(
@@ -332,6 +384,11 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
       ),
     });
   } catch (error) {
+    if (error instanceof DisclosedServerClaimsUnavailableError) {
+      // The identity mapping could not be read: retryable, and no claim is guessed.
+      log.error('Identity mapping unavailable for UserInfo claims', { code: error.code });
+      return unavailable(c, 'Identity mapping is temporarily unavailable');
+    }
     // The same as at the token endpoint: the response goes on without claims it cannot compute.
     log.error('Failed to read RBAC claims for UserInfo', { client_id }, error as Error);
   }
@@ -440,6 +497,9 @@ export async function userinfoHandler(c: Context<{ Bindings: Env }>) {
         { client_id },
         mappingError as Error
       );
+      if (readsMappingThroughPorts(c.env) && isMappingReadUnavailable(mappingError)) {
+        return unavailable(c, 'Identity mapping is temporarily unavailable');
+      }
       if (mappingError instanceof OIDCIdentityMappingRuntimeError) {
         return c.json(
           {

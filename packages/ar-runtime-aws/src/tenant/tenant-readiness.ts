@@ -20,10 +20,12 @@ import { tokenFamilyIds } from '@authrim/ar-lib-core/utils/token-family';
 import { assertAwsEventPolicyReady } from '../event-runtime';
 import { assertPasskeyOnlyOidcFlowReady } from '../ui/passkey-flow-profile';
 import { KMS_PROBE_UNAVAILABLE, type KmsProbe } from '../keys/kms-probe';
+import { tenantSignInSecretRefs } from '../keys/tenant-secret-refs';
 import {
   assertAwsFreshEndUserGrantsReady,
   type AwsFreshEndUserGrantRoles,
 } from './end-user-grants';
+import { assertIdentityMappingDependenciesReady } from './identity-mapping-readiness';
 import {
   assertLoginFlowFeaturesReady,
   assertLoginUiProfileReady,
@@ -31,6 +33,7 @@ import {
   type SettingsKeyReader,
 } from './login-settings-checks';
 import { OIDC_PROTOCOL_SURFACE_INVALID } from './oidc-surface';
+import type { AwsTenantRoleConnections } from './tenant-connections';
 import { TENANT_PHASE_UNAVAILABLE } from './tenant-phase';
 
 export const DEFAULT_TENANT_READINESS_CACHE_TTL_MS = 5_000;
@@ -45,6 +48,20 @@ export const AWS_LOGIN_UI_CLIENT_ID = 'login-ui';
  * recorded: the tenant was prepared for another deployment and must never be served by this one.
  */
 export const AWS_TENANT_DEPLOYMENT_MISMATCH = 'aws_tenant_deployment_mismatch';
+
+/**
+ * The Env lacks a port sign-in needs: the authorization code store, the token revocation store or
+ * the session client store of the auth state ports, or the identity mapping or named profile
+ * ports.
+ */
+export const AWS_TENANT_RUNTIME_PORTS_UNAVAILABLE = 'aws_tenant_runtime_ports_unavailable';
+/**
+ * A secret sign-in reads from the tenant's key state (the consent IP salt, the default identifier
+ * salt, the mapping hash secret, the subject reference secret) does not exist or cannot be read.
+ */
+export const AWS_TENANT_SIGN_IN_SECRET_UNAVAILABLE = 'aws_tenant_sign_in_secret_unavailable';
+/** The state database still has a database function an earlier schema created. */
+export const AWS_RUNTIME_SCHEMA_LEGACY_FUNCTION = 'aws_runtime_schema_legacy_function';
 
 /** A readiness failure; `message` is the code and carries nothing else. */
 export class TenantReadinessError extends Error {
@@ -79,16 +96,11 @@ export const passkeyOnlyOidcLoginFlowCheck: AwsTenantLoginFlowCheck = ({
   clientId,
 }) => assertPasskeyOnlyOidcFlowReady(coreDb, tenantId, loginUiOrigin, clientId);
 
-export interface AwsTenantReadinessInput {
+/** Each login role over its own connection (tenant-connections.ts). */
+export interface AwsTenantReadinessInput extends AwsTenantRoleConnections {
   tenantId: string;
   /** The tenant's Env (fresh-tenant-env.ts). */
   env: Env;
-  coreEndUserDb: DatabaseAdapter;
-  settingsReaderDb: DatabaseAdapter;
-  piiEndUserDb: DatabaseAdapter;
-  /** The two roles that publish an enrolled passkey's Lookup route (`_end_user_route`). */
-  coreEndUserPublicationDb: DatabaseAdapter;
-  lookupEndUserPublicationDb: DatabaseAdapter;
   loginUiOrigin: string;
   /** The state database's AWS runtime schema check (assertAwsRuntimeSchemaReady). */
   assertStateReady(this: void): Promise<void>;
@@ -133,6 +145,8 @@ function isTrue(value: unknown): boolean {
 export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput): Promise<void> {
   const { env, tenantId } = input;
   const settings = env.SETTINGS as unknown as SettingsKeyReader;
+  // The codes are written out here (as in tenant-action-codes.ts) so the list of readiness codes
+  // can be read off this file.
   await step(
     'aws_end_user_grants_invalid',
     [
@@ -141,6 +155,8 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
       'aws_end_user_grants_pii_invalid',
       'aws_end_user_grants_core_publication_invalid',
       'aws_end_user_grants_lookup_publication_invalid',
+      'aws_end_user_grants_identity_mapping_reader_invalid',
+      'aws_end_user_grants_identity_mapping_review_writer_invalid',
     ],
     () =>
       (input.assertGrantsReady ?? assertAwsFreshEndUserGrantsReady)({
@@ -149,10 +165,30 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
         piiEndUser: input.piiEndUserDb,
         coreEndUserPublication: input.coreEndUserPublicationDb,
         lookupEndUserPublication: input.lookupEndUserPublicationDb,
+        identityMappingReader: input.identityMappingReaderDb,
+        identityMappingReviewWriter: input.identityMappingReviewWriterDb,
       })
   );
-  await step('aws_runtime_schema_incomplete', ['aws_runtime_schema_incomplete'], () =>
-    input.assertStateReady()
+  // The ports sign-in runs through: the token endpoint redeems codes against the code store and
+  // writes what a replay owes to the revocation store, a session's clients are kept for its
+  // logout, and the release reads its mapping through the mapping ports. Only the PostgreSQL state
+  // backend has the revocation and session client stores.
+  await step(AWS_TENANT_RUNTIME_PORTS_UNAVAILABLE, [], () => {
+    const auth = env.AUTH_RUNTIME_PORTS;
+    if (
+      !auth?.authorizationCodes ||
+      !auth.tokenRevocation ||
+      !auth.sessionClients ||
+      !env.IDENTITY_MAPPING_READ_PORTS ||
+      !env.IDENTITY_MAPPING_REVIEW_WRITE_PORTS ||
+      !env.NAMED_PROFILE_READ_PORTS
+    )
+      throw new Error(AWS_TENANT_RUNTIME_PORTS_UNAVAILABLE);
+  });
+  await step(
+    'aws_runtime_schema_incomplete',
+    ['aws_runtime_schema_incomplete', AWS_RUNTIME_SCHEMA_LEGACY_FUNCTION],
+    () => input.assertStateReady()
   );
   await step(OIDC_PROTOCOL_SURFACE_INVALID, [], () => {
     const surface = protocolSurface(env);
@@ -191,6 +227,16 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
     const published = await keys.getPublicKeys({ tenantId, set: 'oidc' });
     if (published.keys.length === 0) throw new Error(KMS_PROBE_UNAVAILABLE);
     await input.kmsProbe.probe(tenantId);
+  });
+  // Read through the key state just opened: a secret that does not exist is never made here.
+  await step(AWS_TENANT_SIGN_IN_SECRET_UNAVAILABLE, [], async () => {
+    const keys = env.KEY_RUNTIME_PORTS;
+    if (!keys) throw new Error(AWS_TENANT_SIGN_IN_SECRET_UNAVAILABLE);
+    for (const secretRef of tenantSignInSecretRefs(tenantId)) {
+      const secret = await keys.getSecret({ tenantId, secretRef });
+      if (typeof secret?.active?.value !== 'string' || secret.active.value.length === 0)
+        throw new Error(AWS_TENANT_SIGN_IN_SECRET_UNAVAILABLE);
+    }
   });
   await step('aws_region_shard_unavailable', [], () =>
     getRegionShardConfig(env, tenantId, { bypassCache: true })
@@ -251,6 +297,14 @@ export async function assertAwsFreshTenantReady(input: AwsTenantReadinessInput):
       'aws_event_policy_unavailable',
     ],
     () => assertAwsEventPolicyReady(input.coreEndUserDb, tenantId)
+  );
+  await step('aws_tenant_identity_mapping_dependency_unavailable', [], () =>
+    assertIdentityMappingDependenciesReady({
+      env,
+      tenantId,
+      coreDb: input.coreEndUserDb,
+      mappingReaderDb: input.identityMappingReaderDb,
+    })
   );
 }
 

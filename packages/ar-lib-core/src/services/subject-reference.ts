@@ -5,10 +5,14 @@
  * introspection of it can still find the account (its state and its consent withdrawals).
  *
  * AES-256-GCM under a key derived (HKDF) from OBJECT_ENCRYPTION_ROOT_KEY for this purpose only,
- * bound to the tenant and to the client whose consent the token was granted under.
+ * bound to the tenant and to the client whose consent the token was granted under. Where tenant
+ * secrets are read through `KEY_RUNTIME_PORTS`, the HKDF input is instead the tenant's own
+ * subject reference secret from its key state, so no key shared by every tenant is handed to the
+ * tenant's runtime; the root key is then never read.
  */
 
 import type { Env } from '../types/env';
+import type { KeyRuntimePorts } from '../types/key-runtime-ports';
 import { isNonAccountSubject } from '../utils/id';
 import { ACCESS_TOKEN_SUBJECT_ISSUER_CLAIM } from '../utils/jwt-bearer';
 import {
@@ -30,7 +34,16 @@ const ROOT_KEY_HEX = /^[0-9a-fA-F]{64}$/u;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-type SubjectReferenceEnv = Pick<Env, 'OBJECT_ENCRYPTION_ROOT_KEY'>;
+/** A key state secret as the key manager makes it: 32 random bytes, base64url without padding. */
+const TENANT_SECRET_VALUE = /^[A-Za-z0-9_-]{43}$/u;
+
+type SubjectReferenceEnv = Pick<Env, 'OBJECT_ENCRYPTION_ROOT_KEY'> & {
+  KEY_RUNTIME_PORTS?: Pick<KeyRuntimePorts, 'getSecret'>;
+};
+
+/** The subject reference secret's name in a tenant's key state. */
+export const subjectReferenceSecretRef = (tenantId: string): string =>
+  `tenant:${tenantId}:subject-reference`;
 
 export interface SubjectReferenceBinding {
   tenantId: string;
@@ -60,19 +73,71 @@ function fromBase64Url(value: string): Uint8Array {
   return Uint8Array.from(binary, (char) => char.charCodeAt(0));
 }
 
-/** Whether subject references can be sealed and opened here. */
+/**
+ * Whether subject references can be sealed and opened here, as far as can be told without a
+ * tenant: the root key is set, or tenant secrets are read through `KEY_RUNTIME_PORTS` (whether a
+ * given tenant holds its secret is `isSubjectReferenceAvailableForTenant`).
+ */
 export function isSubjectReferenceAvailable(env: SubjectReferenceEnv): boolean {
+  if (env.KEY_RUNTIME_PORTS) return true;
   return (
     typeof env.OBJECT_ENCRYPTION_ROOT_KEY === 'string' &&
     ROOT_KEY_HEX.test(env.OBJECT_ENCRYPTION_ROOT_KEY)
   );
 }
 
-async function referenceKey(env: SubjectReferenceEnv): Promise<CryptoKey> {
+/**
+ * Whether subject references of `tenantId` can be sealed and opened here. Without
+ * `KEY_RUNTIME_PORTS` this is `isSubjectReferenceAvailable`; with it, the tenant's secret is read
+ * and must be usable. A read that fails answers false.
+ */
+export async function isSubjectReferenceAvailableForTenant(
+  env: SubjectReferenceEnv,
+  tenantId: string
+): Promise<boolean> {
+  if (!env.KEY_RUNTIME_PORTS) return isSubjectReferenceAvailable(env);
+  try {
+    return (await tenantReferenceKeyMaterial(env.KEY_RUNTIME_PORTS, tenantId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+/** The tenant's secret's bytes, or null when it has none that is usable. Throws on a failed read. */
+async function tenantReferenceKeyMaterial(
+  ports: Pick<KeyRuntimePorts, 'getSecret'>,
+  tenantId: string
+): Promise<Uint8Array | null> {
+  if (!tenantId) return null;
+  const secretRef = subjectReferenceSecretRef(tenantId);
+  const secret = await ports.getSecret({ tenantId, secretRef });
+  const value = secret?.secretRef === secretRef ? secret.active?.value : undefined;
+  if (typeof value !== 'string' || !TENANT_SECRET_VALUE.test(value)) return null;
+  return fromBase64Url(value);
+}
+
+async function referenceKeyMaterial(
+  env: SubjectReferenceEnv,
+  tenantId: string
+): Promise<Uint8Array> {
+  if (env.KEY_RUNTIME_PORTS) {
+    let material: Uint8Array | null;
+    try {
+      material = await tenantReferenceKeyMaterial(env.KEY_RUNTIME_PORTS, tenantId);
+    } catch {
+      throw new Error('subject_reference_key_unavailable');
+    }
+    if (!material) throw new Error('subject_reference_key_unavailable');
+    return material;
+  }
   if (!isSubjectReferenceAvailable(env)) throw new Error('subject_reference_key_unavailable');
+  return hexToBytes(env.OBJECT_ENCRYPTION_ROOT_KEY as string);
+}
+
+async function referenceKey(env: SubjectReferenceEnv, tenantId: string): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey(
     'raw',
-    hexToBytes(env.OBJECT_ENCRYPTION_ROOT_KEY as string),
+    await referenceKeyMaterial(env, tenantId),
     'HKDF',
     false,
     ['deriveKey']
@@ -104,7 +169,7 @@ export async function sealSubjectReference(
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ciphertext = await crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: additionalData(binding), tagLength: 128 },
-    await referenceKey(env),
+    await referenceKey(env, binding.tenantId),
     encoder.encode(userId)
   );
   return `${REFERENCE_PREFIX}${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
@@ -119,7 +184,7 @@ export async function openSubjectReference(
   binding: SubjectReferenceBinding,
   reference: string
 ): Promise<string | null> {
-  const key = await referenceKey(env);
+  const key = await referenceKey(env, binding.tenantId);
   if (!reference.startsWith(REFERENCE_PREFIX)) return null;
   const [iv, ciphertext, ...rest] = reference.slice(REFERENCE_PREFIX.length).split('.');
   if (!iv || !ciphertext || rest.length > 0) return null;

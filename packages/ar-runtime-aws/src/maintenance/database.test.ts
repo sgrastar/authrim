@@ -14,6 +14,8 @@ import {
   adminPiiWriterGrantStatements,
   adminRuntimeGrantStatements,
   adminSettingsReaderGrantStatements,
+  adminIdentityMappingReaderGrantStatements,
+  adminIdentityMappingReviewWriterGrantStatements,
   assertMaintenanceTls,
   DATABASE_FAMILIES,
   initializeMaintenanceDatabases,
@@ -1481,6 +1483,18 @@ describe('optional admin database family', () => {
         connectionString:
           'postgresql://test_lookup_end_user_route:password@db.example/lookup?sslmode=verify-full',
       },
+      identityMappingReader: {
+        user: 'test_admin_mapping_reader',
+        password: 'l'.repeat(43),
+        connectionString:
+          'postgresql://test_admin_mapping_reader:password@db.example/admin?sslmode=verify-full',
+      },
+      identityMappingReviewWriter: {
+        user: 'test_admin_mapping_review',
+        password: 'm'.repeat(43),
+        connectionString:
+          'postgresql://test_admin_mapping_review:password@db.example/admin?sslmode=verify-full',
+      },
     };
     // The publication roles need the Lookup database, which comes with the two writers.
     const lookupDb = {
@@ -1519,6 +1533,8 @@ describe('optional admin database family', () => {
       ['test_pii_end_user', 'test_pii', 'g'],
       ['test_core_end_user_route', 'test_core', 'h'],
       ['test_lookup_end_user_route', 'test_lookup', 'i'],
+      ['test_admin_mapping_reader', 'test_admin', 'l'],
+      ['test_admin_mapping_review', 'test_admin', 'm'],
     ] as const;
     const run = async (
       readers: typeof tenantRuntimeReaders = tenantRuntimeReaders,
@@ -1563,7 +1579,7 @@ describe('optional admin database family', () => {
       );
     };
 
-    it('creates the five roles once, with CONNECT on their own database, and their exact grants', async () => {
+    it('creates the seven roles once, with CONNECT on their own database, and their exact grants', async () => {
       const { master, core, pii, admin, lookup } = await run();
       for (const [role, database, password] of ROLES) {
         expect(master).toContain(
@@ -1590,34 +1606,86 @@ describe('optional admin database family', () => {
       expect(grantsTo(lookup, 'test_lookup_end_user_route')).toEqual(
         tenantLookupPublicationGrantStatements('test_lookup_end_user_route')
       );
+      expect(grantsTo(admin, 'test_admin_mapping_reader')).toEqual(
+        adminIdentityMappingReaderGrantStatements('test_admin_mapping_reader')
+      );
+      expect(grantsTo(admin, 'test_admin_mapping_review')).toEqual(
+        adminIdentityMappingReviewWriterGrantStatements('test_admin_mapping_review')
+      );
     });
 
-    it('gives the PII end-user role SELECT on exactly its three tables', () => {
+    it('gives the PII end-user role its reads and exactly the Flow screen writes', () => {
       const statements = tenantPiiEndUserGrantStatements('test_pii_end_user');
       expect(statements).toEqual([
         'GRANT USAGE ON SCHEMA public TO "test_pii_end_user"',
         'REVOKE CREATE ON SCHEMA public FROM "test_pii_end_user"',
         'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_pii_end_user"',
         'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "test_pii_end_user"',
-        'GRANT SELECT ON TABLE "account_pii_records", "linked_identities", "subject_identifiers" TO "test_pii_end_user"',
+        'GRANT SELECT ON TABLE "account_pii_records", "linked_identities", "pii_erasure_tombstones", "screen_responses", "subject_identifiers" TO "test_pii_end_user"',
+        'GRANT INSERT ("tenant_id", "account_id", "user_id", "subject_id", "lifecycle_state", "claims_json", "custom_attributes_json", "version", "created_at", "updated_at") ON TABLE "account_pii_records" TO "test_pii_end_user"',
+        'GRANT UPDATE ("version", "updated_at") ON TABLE "account_pii_records" TO "test_pii_end_user"',
+        'GRANT INSERT, DELETE ON TABLE "screen_responses" TO "test_pii_end_user"',
+        'GRANT UPDATE ("answers_json", "updated_at") ON TABLE "screen_responses" TO "test_pii_end_user"',
       ]);
-      expect(statements.join('\n')).not.toMatch(/migration_metadata|INSERT|UPDATE|DELETE/u);
+      expect(statements.join('\n')).not.toMatch(
+        /migration_metadata|pii_audit_events|pii_event_outbox|TRUNCATE|"claims_json"\) ON|UPDATE \([^)]*"claims_json"/u
+      );
       expect(() => tenantPiiEndUserGrantStatements('bad"role')).toThrow();
     });
 
-    it('gives the Core end-user role exactly the enrolment link consumption writes', () => {
+    it('gives the Core end-user role exactly the writes of enrolment and sign-in', () => {
       const writes = tenantCoreEndUserGrantStatements('test_core_end_user').filter(
         (sql) => !/^(GRANT USAGE|REVOKE|GRANT SELECT)/u.test(sql)
       );
       expect(writes).toEqual([
-        'GRANT UPDATE ("updated_at") ON TABLE "identity_accounts" TO "test_core_end_user"',
-        'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at") ON TABLE "core_coordination_state" TO "test_core_end_user"',
+        'GRANT UPDATE ("updated_at", "metadata_json") ON TABLE "identity_accounts" TO "test_core_end_user"',
+        'GRANT INSERT ("scope_id", "namespace", "state_key", "status", "epoch_or_version", "fencing_token", "correlation_id", "value_json", "created_at", "updated_at") ON TABLE "core_coordination_state" TO "test_core_end_user"',
+        'GRANT UPDATE ("status", "epoch_or_version", "correlation_id", "updated_at", "fencing_token") ON TABLE "core_coordination_state" TO "test_core_end_user"',
         'GRANT INSERT ON TABLE "passkeys" TO "test_core_end_user"',
+        'GRANT UPDATE ("counter", "last_used_at") ON TABLE "passkeys" TO "test_core_end_user"',
         'GRANT INSERT ON TABLE "core_event_outbox" TO "test_core_end_user"',
         'GRANT INSERT ON TABLE "core_audit_events" TO "test_core_end_user"',
+        'GRANT UPDATE ("retention_until", "event_at", "updated_at") ON TABLE "core_audit_events" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "flow_interactions" TO "test_core_end_user"',
+        'GRANT UPDATE ("state", "user_id", "current_node_id", "current_step_id", "current_step_index", "steps_json", "context_json", "contract_hash", "signature", "submit_claim_id", "submit_claim_expires_at", "completed_at", "updated_at") ON TABLE "flow_interactions" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "protocol_release_consents" TO "test_core_end_user"',
+        'GRANT UPDATE ("id", "status", "scope", "selected_scopes", "granted_at", "expires_at", "privacy_policy_version", "tos_version", "consent_version", "consent_generation", "presented_json", "approved_json", "declined_json", "release_mode", "release_basis", "decided_at", "created_at", "updated_at") ON TABLE "protocol_release_consents" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "user_consent_records" TO "test_core_end_user"',
+        'GRANT UPDATE ("account_id", "version_id", "version", "status", "revision", "withdrawal_generation", "granted_at", "withdrawn_at", "expires_at", "client_id", "ip_address_hash", "user_agent", "receipt_id", "retain_until", "consent_settings_snapshot_at", "record_retention_days_snapshot", "reconsent_interval_days_snapshot", "content_hash", "history_json", "updated_at") ON TABLE "user_consent_records" TO "test_core_end_user"',
+        'GRANT INSERT ON TABLE "idempotency_records" TO "test_core_end_user"',
+        'GRANT UPDATE ("status", "response_body", "updated_at") ON TABLE "idempotency_records" TO "test_core_end_user"',
       ]);
+      // Never a DELETE, nor the expiry or lease of a coordination row.
+      expect(writes.join('\n')).not.toMatch(
+        /DELETE|"expires_at"[^\n]*"core_coordination_state"|"lease_owner"/u
+      );
       expect(() => tenantCorePublicationGrantStatements('bad"role')).toThrow();
       expect(() => tenantLookupPublicationGrantStatements('bad"role')).toThrow();
+    });
+
+    it('gives the identity mapping roles exactly their columns of the Admin database', () => {
+      const reader = adminIdentityMappingReaderGrantStatements('test_admin_mapping_reader');
+      expect(reader.slice(0, 4)).toEqual([
+        'GRANT USAGE ON SCHEMA public TO "test_admin_mapping_reader"',
+        'REVOKE CREATE ON SCHEMA public FROM "test_admin_mapping_reader"',
+        'REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "test_admin_mapping_reader"',
+        'REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "test_admin_mapping_reader"',
+      ]);
+      expect(reader.slice(4).every((sql) => /^GRANT SELECT \("/u.test(sql))).toBe(true);
+      expect(reader.join('\n')).toContain(
+        'GRANT SELECT ("account_id", "audience", "exception_action", "identifier_value", "record_kind", "salt_name", "scope_name", "tenant_id") ON TABLE "mapped_identifiers" TO "test_admin_mapping_reader"'
+      );
+      expect(reader.join('\n')).not.toMatch(
+        /INSERT|UPDATE|DELETE|settings_documents|migration_metadata/u
+      );
+      const writer = adminIdentityMappingReviewWriterGrantStatements('test_admin_mapping_review');
+      expect(writer.slice(4).map((sql) => sql.replace(/ \(.*\)/u, ''))).toEqual([
+        'GRANT SELECT ON TABLE "identity_mapping_reviews" TO "test_admin_mapping_review"',
+        'GRANT INSERT ON TABLE "identity_mapping_reviews" TO "test_admin_mapping_review"',
+        'GRANT UPDATE ON TABLE "identity_mapping_reviews" TO "test_admin_mapping_review"',
+      ]);
+      expect(() => adminIdentityMappingReaderGrantStatements('bad"role')).toThrow();
+      expect(() => adminIdentityMappingReviewWriterGrantStatements('bad"role')).toThrow();
     });
 
     it('re-applies the grants on a re-run without creating any role again', async () => {
@@ -1641,7 +1709,11 @@ describe('optional admin database family', () => {
         return { rows, rowCount: rows.length };
       });
       const clients = FIVE.map((family) => targetFor(family, { initialized: true }));
-      const { master, core, pii, lookup } = await run(tenantRuntimeReaders, existing, clients);
+      const { master, core, pii, admin, lookup } = await run(
+        tenantRuntimeReaders,
+        existing,
+        clients
+      );
       expect(master.some((sql) => sql.startsWith('CREATE'))).toBe(false);
       for (const [role, database] of ROLES)
         expect(master).toContain(`GRANT CONNECT ON DATABASE "${database}" TO "${role}"`);
@@ -1656,6 +1728,9 @@ describe('optional admin database family', () => {
       );
       expect(grantsTo(lookup, 'test_lookup_end_user_route')).toEqual(
         tenantLookupPublicationGrantStatements('test_lookup_end_user_route')
+      );
+      expect(grantsTo(admin, 'test_admin_mapping_review')).toEqual(
+        adminIdentityMappingReviewWriterGrantStatements('test_admin_mapping_review')
       );
     });
 
@@ -1710,6 +1785,30 @@ describe('optional admin database family', () => {
         'a short Lookup publication password',
         { lookupEndUserPublication: { password: 'i'.repeat(42) } },
       ],
+      [
+        'a mapping reader not named <database>_mapping_reader',
+        { identityMappingReader: { user: 'test_admin_identity_mapping_reader' } },
+      ],
+      [
+        'a mapping reader equal to the settings reader',
+        { identityMappingReader: { user: 'test_admin_settings_reader' } },
+      ],
+      [
+        'a mapping reader on the Core database',
+        { identityMappingReader: { user: 'test_core_mapping_reader' } },
+      ],
+      [
+        'a review writer equal to the mapping reader',
+        { identityMappingReviewWriter: { user: 'test_admin_mapping_reader' } },
+      ],
+      [
+        'a review writer equal to the Admin runtime role',
+        { identityMappingReviewWriter: { user: 'test_admin_runtime' } },
+      ],
+      [
+        'a short review writer password',
+        { identityMappingReviewWriter: { password: 'm'.repeat(42) } },
+      ],
     ])('refuses %s before any query', async (_label, change) => {
       const master = masterOf();
       const readers = Object.fromEntries(
@@ -1723,7 +1822,7 @@ describe('optional admin database family', () => {
     });
 
     it.each(Object.keys(tenantRuntimeReaders))(
-      'refuses the five roles when %s is missing',
+      'refuses the seven roles when %s is missing',
       async (missing) => {
         const master = masterOf();
         const rest = Object.fromEntries(
@@ -1786,6 +1885,8 @@ describe('admin reader role names', () => {
       `${prefix}_core_end_user`,
       `${prefix}_admin_settings_reader`,
       `${prefix}_lookup_end_user_route`,
+      `${prefix}_admin_mapping_reader`,
+      `${prefix}_admin_mapping_review`,
     ])
       expect(name.length).toBeLessThanOrEqual(63);
   });

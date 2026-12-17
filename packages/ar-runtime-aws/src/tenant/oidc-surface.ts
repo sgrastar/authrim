@@ -38,6 +38,41 @@ const METADATA_ONLY = frozen({
   features: [],
 });
 
+/**
+ * First sign-in: authorization code with PKCE (S256), the ID token and access token at the token
+ * endpoint, userinfo and RP-initiated logout. No refresh token (so no `refresh_token` grant and
+ * no `offline_access`), no implicit or hybrid response, no PAR or `request_uri`, no request
+ * object encryption, no pairwise subjects, no token encryption, no logout propagation, no
+ * mTLS. A request object by value is accepted (its signature checked against inline client
+ * keys only); `jwks_uri` is never fetched.
+ */
+const CODE_SIGN_IN = frozen({
+  version: 2,
+  endpoints: [
+    'discovery',
+    'jwks',
+    'webfinger',
+    'authorization',
+    'token',
+    'userinfo',
+    'end_session',
+  ],
+  grantTypes: ['authorization_code'],
+  responseTypes: ['code'],
+  responseModes: ['query', 'form_post'],
+  subjectTypes: ['public'],
+  tokenEndpointAuthMethods: [
+    'client_secret_basic',
+    'client_secret_post',
+    'client_secret_jwt',
+    'private_key_jwt',
+    'none',
+  ],
+  requestObjects: { byValue: true },
+  logout: ['rp_initiated'],
+  features: ['dpop', 'resource_indicators'],
+});
+
 export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   Partial<Record<AwsRuntimeStage, OidcProtocolSurface>>
 > = Object.freeze({
@@ -47,6 +82,7 @@ export const AWS_OIDC_SURFACE_BY_STAGE: Readonly<
   B1: METADATA_ONLY,
   // Passkey enrolment through an administrator's link is not a protocol endpoint either.
   B2: METADATA_ONLY,
+  C: CODE_SIGN_IN,
 });
 
 /** The surface of `stage` (default: the stage this build serves); throws when it has none. */

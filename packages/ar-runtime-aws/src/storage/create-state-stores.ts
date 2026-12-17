@@ -6,6 +6,8 @@ import { PostgresAuthorizationCodeStore } from './postgres-authorization-code';
 import { PostgresRateLimitStore } from './postgres-rate-limit';
 import { PostgresReplayGuardStore } from './postgres-replay-guard';
 import { PostgresPersistentNameIDRegistry } from './postgres-persistent-nameid';
+import { PostgresTokenRevocationStore } from './postgres-token-revocation';
+import { PostgresSessionClientStore } from './postgres-session-clients';
 import {
   DynamoStateTable,
   DynamoTransientStateStore,
@@ -30,6 +32,8 @@ export function createAwsStateStores(
       rateLimit: new PostgresRateLimitStore(input.db),
       replayGuard: new PostgresReplayGuardStore(input.db),
       persistentNameIDs: new PostgresPersistentNameIDRegistry(input.db),
+      tokenRevocation: new PostgresTokenRevocationStore(input.db),
+      sessionClients: new PostgresSessionClientStore(input.db),
     };
   }
   if (input.backend !== 'dynamodb') throw new Error('aws_state_backend_unsupported');

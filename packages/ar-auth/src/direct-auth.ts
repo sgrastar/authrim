@@ -110,7 +110,9 @@ import {
   getClient,
   getWebOriginRegistry, // Native SSO logout propagation
   isNativeSSOEnabled,
+  surfaceRefusal,
   normalizeDeviceSecretLogoutScope, // Refresh Token
+  issuesRefreshTokens,
   listRefreshTokenFamiliesByUser,
   expireRefreshTokenFamiliesByUser,
   createCompatibilityErrorResponse,
@@ -205,6 +207,7 @@ import {
 import { verifyEmailVerificationProtocol } from './email-verification-protocol';
 import {
   buildAuthorizeContinuationUrl,
+  continuationBrowserOrigin,
   createAuthorizationRequestContinuation,
 } from './authorization-continuation';
 import {
@@ -796,7 +799,8 @@ async function readAuthorizationContinuation(
   env: Env,
   tenantId: string,
   challengeId: string,
-  authenticatedUserId: string
+  authenticatedUserId: string,
+  browserOrigin: string | undefined
 ): Promise<{
   type: AuthorizationChallengeType;
   redirectUrl: string;
@@ -811,7 +815,9 @@ async function readAuthorizationContinuation(
     redirectUrl: buildAuthorizeContinuationUrl(
       { issuer: confirmation.issuer },
       confirmation.id,
-      confirmation.issuer
+      confirmation.issuer,
+      undefined,
+      browserOrigin
     ),
     requirement: readConfirmationRequirement(confirmation.metadata),
   };
@@ -947,7 +953,8 @@ export async function consumeAuthorizationChallengeContinuation(
         env,
         tenantId,
         challengeId,
-        authenticatedUserId
+        authenticatedUserId,
+        await continuationBrowserOrigin(c)
       );
     } catch {
       return refuse(
@@ -1057,7 +1064,13 @@ export async function consumeAuthorizationChallengeContinuation(
 
   return {
     type,
-    redirectUrl: buildAuthorizeContinuationUrl(metadata, confirmationId, fallbackIssuer),
+    redirectUrl: buildAuthorizeContinuationUrl(
+      metadata,
+      confirmationId,
+      fallbackIssuer,
+      undefined,
+      await continuationBrowserOrigin(c)
+    ),
   };
 }
 
@@ -5815,6 +5828,20 @@ export async function directLogoutHandler(c: Context<{ Bindings: Env }>) {
       ? normalizeDeviceSecretLogoutScope(body.logout_scope)
       : 'local';
 
+    // A runtime that issues no refresh token has no refresh store to revoke them from. Refused
+    // before anything changes (the session is kept), so a caller never takes the end of the
+    // session for the revocation it asked for.
+    if (revoke_tokens && !issuesRefreshTokens(c.env)) {
+      return c.json(
+        {
+          error: 'invalid_request',
+          error_description: 'refresh_token_revocation_unavailable',
+        },
+        400,
+        { 'Cache-Control': 'no-store' }
+      );
+    }
+
     // Get session from cookie or Authorization header
     const sessionId = getSessionIdFromRequest(c);
     let logoutSession: Session | null = null;
@@ -5838,7 +5865,13 @@ export async function directLogoutHandler(c: Context<{ Bindings: Env }>) {
           // Likewise the session's Native SSO device secrets: the session names their user (and
           // so, where accounts are routed, their database), and a failure keeps the session for a
           // retry instead of answering a logout that left the secrets usable.
-          if (session && (await isNativeSSOEnabled(c.env))) {
+          // A runtime whose declared surface does not mount Native SSO never issued a device
+          // secret: nothing to revoke, and its setting is not read.
+          if (
+            session &&
+            surfaceRefusal(c.env, 'native_sso') === null &&
+            (await isNativeSSOEnabled(c.env))
+          ) {
             const result = await revokeSessionDeviceSecrets(c, {
               tenantId: getTenantIdFromContext(c),
               issuer: getRequestIssuer(c),

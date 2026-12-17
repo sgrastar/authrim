@@ -437,7 +437,7 @@ describe('Consent Handlers', () => {
     });
 
     describe('statement consent items', () => {
-      function consentScreenContext() {
+      function consentScreenContext(env?: Record<string, unknown>) {
         const challengeStore = createMockChallengeStore({
           id: 'consent-items-challenge',
           type: 'consent',
@@ -462,9 +462,25 @@ describe('Consent Handlers', () => {
           challengeStore,
           db: mockDB,
           accountDb,
+          ...(env ? { env } : {}),
         }) as unknown as Parameters<typeof consentGetHandler>[0];
         return { c, metadataDb: mockDB, accountDb };
       }
+
+      it('falls back to the KV default language only where there are no key ports', async () => {
+        const KV = { get: vi.fn(async () => 'ja') };
+        const kvContext = consentScreenContext({ KV });
+        expect((await consentGetHandler(kvContext.c)).status).toBe(200);
+        expect(KV.get).toHaveBeenCalledWith('consent:default_language');
+        expect(vi.mocked(getConsentItemsForScreen).mock.calls[0][5]).toBe('ja');
+
+        vi.mocked(getConsentItemsForScreen).mockClear();
+        KV.get.mockClear();
+        const ported = consentScreenContext({ KV, KEY_RUNTIME_PORTS: {} });
+        expect((await consentGetHandler(ported.c)).status).toBe(200);
+        expect(KV.get).not.toHaveBeenCalledWith('consent:default_language');
+        expect(vi.mocked(getConsentItemsForScreen).mock.calls[0][5]).toBe('en');
+      });
 
       it('reads definitions from the metadata store and records from the account store', async () => {
         const { c, metadataDb, accountDb } = consentScreenContext();

@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
-import { resolveAuthCodeStoreForCode, selectAuthCodeStoreForIssue } from '../auth-code-store';
+import {
+  AUTHORIZATION_CODE_AUTHORITY_METHODS,
+  authorizationCodeAuthorityPort,
+  resolveAuthCodeStoreForCode,
+  selectAuthCodeStoreForIssue,
+} from '../auth-code-store';
 import { RuntimePortUnavailableError } from '../runtime-ports';
 import {
   buildAuthCodeShardInstanceName,
@@ -127,6 +132,69 @@ describe('resolveAuthCodeStoreForCode', () => {
         currentShardCount: shardCount,
       });
       expect(redeemed.instanceName).toBe(issued.instanceName);
+    }
+  });
+});
+
+describe('code authority port of a runtime', () => {
+  function authorityPort(methods: readonly string[] = AUTHORIZATION_CODE_AUTHORITY_METHODS) {
+    const port: Record<string, unknown> = { store: vi.fn() };
+    for (const name of methods) port[name] = vi.fn();
+    return port;
+  }
+
+  it('answers issue and redemption with the port, ahead of any binding, without shards', () => {
+    const port = authorityPort();
+    const { env, idFromName } = envWithNamespace();
+    const withPorts = { ...env, AUTH_RUNTIME_PORTS: { authorizationCodes: port } } as Env;
+    const issued = selectAuthCodeStoreForIssue(withPorts, {
+      ...base,
+      sessionId: 'g1:apac:7:session_abc',
+      shardCount: 4,
+    });
+    expect(issued).toEqual({
+      code: 'RANDOM',
+      instanceName: buildDOInstanceName('auth-code', 'acme'),
+      shardIndex: null,
+      stub: port,
+    });
+    // A code that looks shard-prefixed needs no shard count: there is one store.
+    const redeemed = resolveAuthCodeStoreForCode(withPorts, { tenantId: 'acme', code: '2_OPAQUE' });
+    expect(redeemed.stub).toBe(port);
+    expect(redeemed.actualShardIndex).toBeUndefined();
+    expect(idFromName).not.toHaveBeenCalled();
+  });
+
+  it('is absent for a runtime without ports or with a store-only port', () => {
+    expect(authorizationCodeAuthorityPort({})).toBeNull();
+    expect(
+      authorizationCodeAuthorityPort({
+        AUTH_RUNTIME_PORTS: { authorizationCodes: { store: vi.fn() } },
+      } as unknown as Env)
+    ).toBeNull();
+    const storeOnly = {
+      AUTH_RUNTIME_PORTS: { authorizationCodes: { store: vi.fn() } },
+    } as unknown as Env;
+    try {
+      resolveAuthCodeStoreForCode(storeOnly, { tenantId: 'acme', code: 'LEGACY' });
+      expect.unreachable();
+    } catch (error) {
+      expect((error as RuntimePortUnavailableError).code).toBe('auth_code_store_unavailable');
+    }
+  });
+
+  it('refuses a port offering only some of the operations', () => {
+    for (const missing of AUTHORIZATION_CODE_AUTHORITY_METHODS) {
+      const env = {
+        AUTH_RUNTIME_PORTS: {
+          authorizationCodes: authorityPort(
+            AUTHORIZATION_CODE_AUTHORITY_METHODS.filter((name) => name !== missing)
+          ),
+        },
+      } as unknown as Env;
+      expect(() => resolveAuthCodeStoreForCode(env, { tenantId: 'acme', code: 'X' })).toThrow(
+        'auth_code_authority_port_incomplete'
+      );
     }
   });
 });

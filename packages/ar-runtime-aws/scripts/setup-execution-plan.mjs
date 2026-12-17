@@ -404,14 +404,10 @@ export function normalizeExecutionConfig(input) {
     if ((environment.console === undefined) !== (environment.oidc === undefined)) fail();
     if ((environment.console === undefined) !== (environment.loginUi === undefined)) fail();
     const oidc = normalizeSetupOidc(input, adminApi.origin);
-    // A console (or login) host of its own is another workload domain, whose right the admin task
-    // roles stack carries: an environment configured without that stack keeps one shared host.
-    if (
-      oidc !== undefined &&
-      input.stacks[ADMIN_TASK_ROLES_STACK] === undefined &&
-      (oidc.layout.admin !== oidc.layout.issuer || oidc.certificates.login !== undefined)
-    )
-      fail();
+    // Public hosts sign end users in, and only the scheduled admin task sweeps the sign-in state
+    // they leave (its schedule role is the admin task roles stack's). The same stack carries the
+    // right to a console or login host of its own.
+    if (oidc !== undefined && input.stacks[ADMIN_TASK_ROLES_STACK] === undefined) fail();
     // The serving manifest's environment name rule (parseAwsFreshEnvironmentManifest).
     text(environment.environmentName, /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u);
     // Regional (API Gateway) certificate of the public host the workload's custom domain serves

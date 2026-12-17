@@ -5,9 +5,8 @@
  * never fails because of it, but the failure is logged and counted). On a runtime without ports
  * (Cloudflare) neither helper changes behaviour: the effect runs exactly as the caller wrote it.
  *
- * Nothing calls these helpers yet. Planned adopters: session-client and `sid` alias (token and
- * authorize), passkey success (direct auth), consent items and consent record (consent), family
- * index and `token.*` events (token refresh).
+ * A required effect's refusal is named `<effect>_unavailable` (for example
+ * `oidc_sid_alias_unavailable`), so the caller answers 503 with the effect's name.
  */
 
 import type { Env } from '../types/env';
@@ -19,7 +18,7 @@ export type EffectClass = 'required' | 'telemetry';
 export type ReportedEffectName =
   | 'family_index'
   | 'session_client'
-  | 'sid_alias'
+  | 'oidc_sid_alias'
   | 'token_events'
   | 'passkey_success'
   | 'consent_items'
@@ -29,7 +28,7 @@ export const EFFECT_CLASSIFICATION: Readonly<Record<ReportedEffectName, EffectCl
   Object.freeze({
     family_index: 'required',
     session_client: 'required',
-    sid_alias: 'required',
+    oidc_sid_alias: 'required',
     token_events: 'telemetry',
     passkey_success: 'telemetry',
     consent_items: 'telemetry',

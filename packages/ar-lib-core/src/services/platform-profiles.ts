@@ -13,6 +13,7 @@
  *   carried into an environment without its platform profile does not outlive it).
  * A tenant's own profile (no base) holds its own values.
  */
+import type { DatabaseAdapter } from '../db/adapter';
 import type { Env } from '../types/env';
 import {
   NamedProfileRepository,
@@ -83,6 +84,49 @@ export function overrideSetAsideReason(
   return null;
 }
 
+/**
+ * The three reads a named profile needs: through `NAMED_PROFILE_READ_PORTS` where the runtime has
+ * it, else the Admin database (DB_ADMIN, which must then be bound).
+ */
+function namedProfileReads(env: Env, kind: PlatformProfileKind): NamedProfileReads {
+  const ports = env.NAMED_PROFILE_READ_PORTS;
+  if (ports) {
+    return {
+      findTenantProfile: (tenantId, id) => ports.findTenantProfile({ kind, tenantId, id }),
+      findPlatformProfile: (id) => ports.findPlatformProfile({ kind, id }),
+      findTenantOverride: (tenantId, id) =>
+        ports.findTenantOverride({ kind, tenantId, platformProfileId: id }),
+    };
+  }
+  return createNamedProfileReads(
+    requireDedicatedAdminDatabaseAdapter(env, `${kind}-profile`),
+    kind
+  );
+}
+
+export interface NamedProfileReads {
+  findTenantProfile(
+    tenantId: string,
+    id: string
+  ): Promise<{ values: Record<string, unknown> } | null>;
+  findPlatformProfile(id: string): Promise<PlatformProfile | null>;
+  findTenantOverride(tenantId: string, platformProfileId: string): Promise<ProfileOverride | null>;
+}
+
+/** The named profile reads over an Admin database adapter (any engine), for `kind`. */
+export function createNamedProfileReads(
+  adapter: DatabaseAdapter,
+  kind: PlatformProfileKind
+): NamedProfileReads {
+  const tenantRepo = new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]);
+  const platformRepo = new PlatformProfileRepository(adapter, kind);
+  return {
+    findTenantProfile: (tenantId, id) => tenantRepo.find(tenantId, id),
+    findPlatformProfile: (id) => platformRepo.find(id),
+    findTenantOverride: (tenantId, id) => tenantRepo.findOverride(tenantId, id),
+  };
+}
+
 export async function resolveNamedProfile(
   env: Env,
   tenantId: string,
@@ -90,15 +134,14 @@ export async function resolveNamedProfile(
   ref: string,
   options: { fresh?: boolean } = {}
 ): Promise<NamedProfileResolution> {
-  const adapter = requireDedicatedAdminDatabaseAdapter(env, `${kind}-profile`);
-  const tenantRepo = new NamedProfileRepository(adapter, PROFILE_DOC_KIND[kind]);
+  const reads = namedProfileReads(env, kind);
   if (!isPlatformProfileId(kind, ref)) {
-    const own = await tenantRepo.find(tenantId, ref);
+    const own = await reads.findTenantProfile(tenantId, ref);
     return own ? { kind: 'tenant', id: ref, values: own.values } : { kind: 'missing', id: ref };
   }
-  const platform = await new PlatformProfileRepository(adapter, kind).find(ref);
+  const platform = await reads.findPlatformProfile(ref);
   if (!platform) return { kind: 'missing', id: ref };
-  const override = await tenantRepo.findOverride(tenantId, ref);
+  const override = await reads.findTenantOverride(tenantId, ref);
   // The switch is read only when there is a copy it could set aside.
   const overrideApplies =
     override !== null &&

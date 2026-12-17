@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import type { DatabaseAdapter } from '@authrim/ar-lib-core/db/adapter';
 import { generateAwsAdminAuditLogStore } from '../admin/admin-audit-store';
+import { AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS } from '../import/aws-schema-bootstrap';
 import { canonicalRestoreJson } from '../import/restore-evidence';
 import { AWS_RUNTIME_STAGE, AWS_RUNTIME_STAGES } from '../stage';
 import type { PostgresQueryClient } from '../storage/postgres-transient-state';
@@ -81,6 +82,8 @@ const tenantSecrets = {
   tenantPiiEndUserDatabaseUrl: url('authrim_pii_end_user', 'authrim_pii'),
   tenantCoreEndUserPublicationDatabaseUrl: url('authrim_core_end_user_route', 'authrim_core'),
   tenantLookupEndUserPublicationDatabaseUrl: url('authrim_lookup_end_user_route', 'authrim_lookup'),
+  adminIdentityMappingReaderDatabaseUrl: url('authrim_admin_mapping_reader', 'authrim_admin'),
+  adminIdentityMappingReviewWriterDatabaseUrl: url('authrim_admin_mapping_review', 'authrim_admin'),
   loginUiProxySecret: 'P'.repeat(43),
   loginUiOriginVerifySecret: 'L'.repeat(43),
 };
@@ -399,6 +402,11 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         'authrim_lookup_end_user_route',
         'authrim_lookup'
       ),
+      adminIdentityMappingReaderDatabaseUrl: url('authrim_admin_mapping_reader', 'authrim_admin'),
+      adminIdentityMappingReviewWriterDatabaseUrl: url(
+        'authrim_admin_mapping_review',
+        'authrim_admin'
+      ),
     };
     const load = (secretValue: unknown) => {
       const value = assets(freshManifest(), secretValue);
@@ -420,7 +428,11 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       );
       const serialized = JSON.stringify(value.loadEnvironment.mock.calls[0][0]);
       for (const [key, stored] of Object.entries(readers))
-        if (key.startsWith('tenant') || key.startsWith('adminSettings'))
+        if (
+          key.startsWith('tenant') ||
+          key.startsWith('adminSettings') ||
+          key.startsWith('adminIdentityMapping')
+        )
           expect(serialized).not.toContain(stored);
     });
 
@@ -430,7 +442,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         { ...lookupSecrets, tenantCoreEndUserDatabaseUrl: readers.tenantCoreEndUserDatabaseUrl },
       ],
       [
-        'the five without the Lookup database',
+        'the seven without the Lookup database',
         {
           ...readers,
           lookupDatabaseOwnerUrl: undefined,
@@ -546,6 +558,43 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         { ...readers, adminSettingsReaderDatabaseUrl: secret.adminDatabaseUrl },
       ],
       [
+        'the five without the identity mapping roles',
+        {
+          ...readers,
+          adminIdentityMappingReaderDatabaseUrl: undefined,
+          adminIdentityMappingReviewWriterDatabaseUrl: undefined,
+        },
+      ],
+      [
+        'a mapping reader that is the settings reader',
+        {
+          ...readers,
+          adminIdentityMappingReaderDatabaseUrl: readers.adminSettingsReaderDatabaseUrl,
+        },
+      ],
+      [
+        'one user for the two identity mapping roles',
+        {
+          ...readers,
+          adminIdentityMappingReviewWriterDatabaseUrl:
+            readers.adminIdentityMappingReaderDatabaseUrl,
+        },
+      ],
+      [
+        'a mapping review writer on the Core database',
+        {
+          ...readers,
+          adminIdentityMappingReviewWriterDatabaseUrl: url(
+            'authrim_admin_mapping_review',
+            'authrim_core'
+          ),
+        },
+      ],
+      [
+        'a mapping reader that is the Admin runtime role',
+        { ...readers, adminIdentityMappingReaderDatabaseUrl: secret.adminDatabaseUrl },
+      ],
+      [
         'one user for both',
         {
           tenantCoreEndUserDatabaseUrl: url('authrim_tenant_reader', 'authrim_core'),
@@ -589,7 +638,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       };
     };
 
-    it('hands on the oidc block with the five roles, the flow key and the login UI secret', async () => {
+    it('hands on the oidc block with the seven roles, the flow key and the login UI secret', async () => {
       const { value, result } = load(oidcFreshManifest(), { ...secret, ...tenantSecrets });
       await result;
       const input = value.loadEnvironment.mock.calls[0][0];
@@ -601,6 +650,9 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
         coreEndUserPublicationDatabaseUrl: tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
         lookupEndUserPublicationDatabaseUrl:
           tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
+        identityMappingReaderDatabaseUrl: tenantSecrets.adminIdentityMappingReaderDatabaseUrl,
+        identityMappingReviewWriterDatabaseUrl:
+          tenantSecrets.adminIdentityMappingReviewWriterDatabaseUrl,
         flowHmacSecret: secret.flowHmacSecret,
         loginUiProxySecret: tenantSecrets.loginUiProxySecret,
       });
@@ -624,6 +676,8 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
       ['no PII end-user role', { tenantPiiEndUserDatabaseUrl: undefined }],
       ['no Core publication role', { tenantCoreEndUserPublicationDatabaseUrl: undefined }],
       ['no Lookup publication role', { tenantLookupEndUserPublicationDatabaseUrl: undefined }],
+      ['no mapping reader', { adminIdentityMappingReaderDatabaseUrl: undefined }],
+      ['no mapping review writer', { adminIdentityMappingReviewWriterDatabaseUrl: undefined }],
       ['no login UI secret', { loginUiProxySecret: undefined }],
       ['no login UI origin secret', { loginUiOriginVerifySecret: undefined }],
     ])('refuses the oidc block with %s', async (_name, change) => {
@@ -704,17 +758,7 @@ describe('loadAwsFreshEnvironmentDeployment', () => {
 });
 
 /** The AWS runtime state schema's required columns, as assertAwsRuntimeSchemaReady checks them. */
-const STATE_COLUMNS: Record<string, string[]> = {
-  authrim_aws_account_auth_state: ['tenant_id', 'user_id', 'lifecycle', 'revoked_after_ms'],
-  authrim_aws_passkey_counters: ['tenant_id', 'user_id', 'credential_id', 'counter'],
-  authrim_aws_transient_state: ['tenant_id', 'kind', 'id', 'expires_at_ms'],
-  authrim_aws_rate_limit_counters: ['scope_kind', 'scope_id', 'key_hash', 'request_count'],
-  authrim_aws_replay_jtis: ['tenant_id', 'key_hash', 'expires_at_ms'],
-  authrim_aws_audit_events: ['tenant_id', 'id', 'payload'],
-  authrim_aws_saml_persistent_nameids: ['tenant_id', 'registry_key', 'value_json'],
-  authrim_aws_authorization_codes: ['tenant_id', 'code_sha256', 'expires_at_ms'],
-  authrim_aws_restore_activations: ['tenant_id', 'restore_id', 'status', 'evidence_sha256'],
-};
+const STATE_COLUMNS = AWS_RUNTIME_SCHEMA_REQUIRED_COLUMNS;
 
 function loaderHarness(options: { seeded?: boolean; stateReady?: boolean } = {}) {
   const seeded = options.seeded ?? true;
@@ -847,6 +891,9 @@ describe('loadAwsFreshEnvironment', () => {
           coreEndUserPublicationDatabaseUrl: tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
           lookupEndUserPublicationDatabaseUrl:
             tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
+          identityMappingReaderDatabaseUrl: tenantSecrets.adminIdentityMappingReaderDatabaseUrl,
+          identityMappingReviewWriterDatabaseUrl:
+            tenantSecrets.adminIdentityMappingReviewWriterDatabaseUrl,
           flowHmacSecret: secret.flowHmacSecret,
           loginUiProxySecret: tenantSecrets.loginUiProxySecret,
         },
@@ -868,7 +915,7 @@ describe('loadAwsFreshEnvironment', () => {
       };
     }
 
-    it('opens the five tenant roles and its own state pool, and never waits for the tenant', async () => {
+    it('opens the seven tenant roles and its own state pool, and never waits for the tenant', async () => {
       const harness = tenantHarness();
       const loaded = await loadAwsFreshEnvironment(harness.input, harness.dependencies);
       // The console's Env names the login UI's origin (the origin an enrolment link is for).
@@ -881,6 +928,8 @@ describe('loadAwsFreshEnvironment', () => {
         tenantSecrets.tenantPiiEndUserDatabaseUrl,
         tenantSecrets.tenantCoreEndUserPublicationDatabaseUrl,
         tenantSecrets.tenantLookupEndUserPublicationDatabaseUrl,
+        tenantSecrets.adminIdentityMappingReaderDatabaseUrl,
+        tenantSecrets.adminIdentityMappingReviewWriterDatabaseUrl,
       ]);
       expect(harness.dependencies.createTenantStateDb).toHaveBeenCalledWith(
         secret.stateDatabaseUrl,

@@ -12,7 +12,7 @@
  *
  * Not wired into any runtime yet: OIDC on AWS is a later stage.
  */
-import type { KeyRuntimePorts } from '@authrim/ar-lib-core';
+import type { KeyRuntimePorts, KeyRuntimeSecret } from '@authrim/ar-lib-core';
 import {
   openKeyManagerState,
   parseKeyManagerStateEnvelope,
@@ -172,10 +172,39 @@ export function createAwsKeyRuntimePorts(options: AwsKeyRuntimePortsOptions): Ke
     return started;
   }
 
-  const ports = createKeyRuntimePortsFromState(load, { now });
+  const ports = withSecretUpdatedAt(createKeyRuntimePortsFromState(load, { now }), load);
   return options.publicSetFilter === 'exclude_request_object_encryption'
     ? withoutRequestObjectEncryptionKeys(ports)
     : ports;
+}
+
+/**
+ * The ports with `getSecret` answering from one read of the state, with the secret's `updatedAt`
+ * as the state records it: a caller that checks a secret's history (the consent IP salt) needs
+ * it, and reading it in a second load could pair it with another revision.
+ */
+function withSecretUpdatedAt(
+  ports: KeyRuntimePorts,
+  load: (tenantId: string) => Promise<LoadedKeyManagerState | null>
+): KeyRuntimePorts {
+  return {
+    ...ports,
+    async getSecret({ tenantId, secretRef }): Promise<KeyRuntimeSecret | null> {
+      const state = await load(tenantId);
+      if (!state) return null;
+      const secrets = state.snapshot.rsa.secrets;
+      if (!Object.hasOwn(secrets, secretRef)) return null;
+      const secret = secrets[secretRef];
+      return {
+        secretRef: secret.secretRef,
+        active: { ...secret.active },
+        ...(secret.previous ? { previous: { ...secret.previous } } : {}),
+        updatedAt: secret.updatedAt,
+        revision: state.revision,
+        digest: state.digest,
+      };
+    },
+  };
 }
 
 /**

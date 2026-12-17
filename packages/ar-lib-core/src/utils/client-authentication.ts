@@ -15,6 +15,7 @@ import { parseBasicAuth } from './basic-auth';
 import { parseToken } from './jwt';
 import { getDPoPJTIStoreForNewJTI } from './dpop-jti-sharding';
 import { recordRuntimeReplay } from './jti-replay-guard';
+import { protocolSurface, surfaceRefusal } from './protocol-surface';
 
 const log = createLogger().module('CLIENT_AUTH');
 const MAX_CLIENT_ASSERTION_SIZE_BYTES = 16 * 1024;
@@ -398,6 +399,41 @@ export async function authenticateConfidentialOAuthClient(
 }
 
 /**
+ * The refusal code for a client whose authentication at the token endpoint needs something the
+ * runtime's declared protocol surface does not mount, or null (always null without a surface):
+ * - `mtls_unavailable`: a mutual-TLS method or certificate-bound tokens (no client certificate
+ *   reaches such a runtime);
+ * - `client_jwks_uri_unavailable`: private_key_jwt with keys at a `jwks_uri` (fetching them is a
+ *   call such a runtime does not make; keys registered inline are verified as anywhere else).
+ * Answered as `invalid_client` before any credential is checked.
+ */
+export function clientAuthenticationSurfaceRefusal(
+  env: Pick<Env, 'OIDC_PROTOCOL_SURFACE'>,
+  client: Pick<
+    ClientMetadata,
+    'jwks_uri' | 'token_endpoint_auth_method' | 'tls_client_certificate_bound_access_tokens'
+  >
+): string | null {
+  if (protocolSurface(env) === null) return null;
+  const method: string | undefined = client.token_endpoint_auth_method;
+  if (
+    method === 'tls_client_auth' ||
+    method === 'self_signed_tls_client_auth' ||
+    client.tls_client_certificate_bound_access_tokens === true
+  ) {
+    const refusal = surfaceRefusal(env, 'mtls');
+    if (refusal) return refusal;
+  }
+  // A record without a method may still authenticate with an assertion (see
+  // validateRegisteredClientAuthenticationMethod).
+  if (client.jwks_uri && (method === 'private_key_jwt' || method === undefined)) {
+    const refusal = surfaceRefusal(env, 'client_jwks_uri');
+    if (refusal) return refusal;
+  }
+  return null;
+}
+
+/**
  * Validate Client Assertion JWT
  *
  * Validates private_key_jwt authentication
@@ -424,6 +460,13 @@ export async function validateClientAssertion(
     clockSkewSeconds = 0,
     allowedAlgorithms = ALLOWED_ASYMMETRIC_ALGS,
   } = options;
+
+  // A runtime that does not mount fetching a client's jwks_uri refuses such a client here, before
+  // the assertion is read or any call is attempted.
+  if (client.jwks_uri && options.replayProtection) {
+    const refusal = surfaceRefusal(options.replayProtection.env, 'client_jwks_uri');
+    if (refusal) return { valid: false, error: 'invalid_client', error_description: refusal };
+  }
 
   try {
     const sizeError = validateAssertionSize(assertion);

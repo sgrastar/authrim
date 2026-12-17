@@ -1,6 +1,6 @@
 // A new environment's tenant runtime over SQLite stand-ins (the Admin, Core, PII and Lookup
-// databases migrated from their current streams, one adapter per role), an in-memory KMS data key port and stub state stores. Used by the
-// tenant runtime tests; not a test file itself.
+// databases migrated from their current streams, one adapter per role), an in-memory KMS data key
+// port and stub state stores. Used by the tenant runtime tests; not a test file itself.
 import { resolve } from 'node:path';
 import { vi } from 'vitest';
 import { sealKeyManagerState } from '@authrim/ar-lib-core/services/tenant-portability/key-manager-state-envelope';
@@ -21,10 +21,12 @@ import { createSettingsManager } from '@authrim/ar-lib-core/utils/settings-manag
 import { readCurrentStreamSql } from '../../../../test/helpers/migration-source.mjs';
 import { createAwsAdminSettingsStore } from '../admin/admin-settings-store';
 import { createKeyStateStore } from '../keys/key-state-store';
+import { tenantSignInSecretRefs } from '../keys/tenant-secrets';
 import type { AbortableKeyStateDataKeyPort } from '../keys/kms-data-keys';
 import type { AwsFreshOidcManifest } from '../startup/deployment-config';
 import { AWS_RUNTIME_STAGE } from '../stage';
 import type { AwsStateStores } from '../storage/state-ports';
+import { PostgresAuthorizationCodeStore } from '../storage/postgres-authorization-code';
 import {
   createAwsFreshTenantRuntime,
   type CreateAwsFreshTenantRuntimeInput,
@@ -56,9 +58,21 @@ export function oidcManifest(overrides: Partial<AwsFreshOidcManifest> = {}): Aws
 }
 
 let snapshot: KeyManagerTenantBackupSnapshot | undefined;
-async function keySnapshot(): Promise<KeyManagerTenantBackupSnapshot> {
+/**
+ * The tenant's signing keys and, unless `signingKeysOnly`, the sign-in secrets maintenance writes
+ * beside them.
+ */
+async function keySnapshot(signingKeysOnly = false): Promise<KeyManagerTenantBackupSnapshot> {
   snapshot ??= (await initializeOidcKeyState({ now: 1_800_000_000_000 })).snapshot;
-  return snapshot;
+  if (signingKeysOnly) return snapshot;
+  const secrets = { ...snapshot.rsa.secrets };
+  for (const secretRef of tenantSignInSecretRefs(TENANT))
+    secrets[secretRef] = {
+      secretRef,
+      active: { kid: `secret-${secretRef}`, value: btoa(secretRef), createdAt: 1_800_000_000_000 },
+      updatedAt: 1_800_000_000_000,
+    };
+  return { ...snapshot, rsa: { ...snapshot.rsa, secrets } };
 }
 
 /** Data keys held in memory; `failure` makes every call fail (KMS unreachable). */
@@ -106,10 +120,23 @@ export function stubStateStores() {
   return {
     state,
     accountAuthentication: {},
-    authorizationCodes: {},
+    // The tenant redeems codes, so its code store must be the PostgreSQL authority; no query is
+    // expected from the tests that use this stub.
+    authorizationCodes: new PostgresAuthorizationCodeStore({
+      query: () => Promise.reject(new Error('state_store_not_expected')),
+    }),
     rateLimit,
     replayGuard: {},
     persistentNameIDs: {},
+    // Only the PostgreSQL backend has these two, and the tenant runtime refuses to start without
+    // them; no call is expected from the tests that use this stub.
+    tokenRevocation: { revoke: unexpected(), isRevoked: unexpected() },
+    sessionClients: {
+      register: unexpected(),
+      list: unexpected(),
+      resolveOidcSid: unexpected(),
+      purgeEndedSessions: unexpected(),
+    },
   } as unknown as AwsStateStores & { rateLimit: typeof rateLimit };
 }
 
@@ -208,6 +235,9 @@ export async function freshTenantDatabases() {
   // The publication roles' own connections (the same stand-in databases, separate adapters).
   const coreEndUserPublication = sqliteAdapter(coreDb);
   const lookupEndUserPublication = sqliteAdapter(lookupDb);
+  // The two identity mapping roles' own connections to the Admin stand-in.
+  const identityMappingReader = sqliteAdapter(adminDb);
+  const identityMappingReviewWriter = sqliteAdapter(adminDb);
   const kms = memoryKms();
   const settings = createSettingsManager({
     env: {},
@@ -229,12 +259,17 @@ export async function freshTenantDatabases() {
     piiEndUser,
     coreEndUserPublication,
     lookupEndUserPublication,
+    identityMappingReader,
+    identityMappingReviewWriter,
     kms,
-    /** Seal the tenant's signing-key state into Core, as maintenance does. */
-    async sealKeys() {
+    /**
+     * Seal the tenant's signing-key state into Core, as maintenance does; `signingKeysOnly` leaves
+     * the sign-in secrets out (the state before they are made).
+     */
+    async sealKeys(options: { signingKeysOnly?: boolean } = {}) {
       const envelope = await sealKeyManagerState({
         tenantId: TENANT,
-        snapshot: await keySnapshot(),
+        snapshot: await keySnapshot(options.signingKeysOnly),
         dataKeys: kms.port,
       });
       await coreEndUser.batch(
@@ -345,6 +380,8 @@ export function freshTenantRuntime(
     piiEndUserDb: databases.piiEndUser,
     coreEndUserPublicationDb: databases.coreEndUserPublication,
     lookupEndUserPublicationDb: databases.lookupEndUserPublication,
+    identityMappingReaderDb: databases.identityMappingReader,
+    identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
     stateStores,
     audit,
     assertStateReady,

@@ -44,6 +44,11 @@ info:
     before any rate limit or data is read. A registered passkey is stored with the link's
     consumption; publishing its sign-in route may finish later (the verify answer says so),
     and the console's background task publishes what remains.
+    An OpenID Connect authorization code sign-in with a passkey is served on the same hosts:
+    /authorize on the issuer host, and the login UI's calls for it (the pending request, the
+    session status, the sign-in Flow's interaction, the passkey sign-in, the browser session
+    and the consent screen) wherever the login UI is. Browser POSTs among them are checked
+    against the browser's own origin as the CloudFront ingress presents it.
 servers:
   - url: /
 security: []
@@ -53,6 +58,9 @@ tags:
   - name: Discovery
   - name: Login UI public reads
   - name: Passkey enrolment link
+  - name: Token endpoint
+  - name: UserInfo endpoint
+  - name: Authorization code sign-in
 paths:
   /health/ready:
     get:
@@ -479,6 +487,759 @@ paths:
           $ref: '#/components/responses/SharedPublicRead'
         '413':
           $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /token:
+    post:
+      operationId: postAwsToken
+      tags: [Token endpoint]
+      summary: Redeem an authorization code for tokens
+      description: >-
+        Served on the issuer host only, POST only (other methods return 404; the CORS preflight
+        is answered), under the same conditions as the other tenant routes. Only the
+        authorization code grant is served: a form with any other grant_type (or more than one)
+        is answered 400 `unsupported_grant_type` before the rate limit or any store is read. No
+        refresh token is issued, whatever scope the code was granted. The request and the other
+        answers are the ones the Token API describes for this route; every answer carries
+        Cache-Control no-store. 503 `temporarily_unavailable` is answered when a store the
+        grant needs (codes, token revocation, session clients, keys) is missing or cannot
+        answer; the code is then neither reported invalid nor spent by a request that was not
+        answered.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, code, redirect_uri]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                code:
+                  type: string
+                redirect_uri:
+                  type: string
+                code_verifier:
+                  type: string
+                client_id:
+                  type: string
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+  /userinfo:
+    get:
+      operationId: getAwsUserinfo
+      tags: [UserInfo endpoint]
+      summary: Read the claims of the person an access token was issued for
+      description: >-
+        Served on the issuer host only, GET and POST (the access token may also be sent as the
+        `access_token` form field of a POST), and the CORS preflight; other methods return 404.
+        The request and the answers are the ones the UserInfo API describes for this route, under
+        the same conditions as the other tenant routes. Every answer carries Cache-Control
+        no-store. A token that has been revoked is answered 401 `invalid_token`. 503
+        `temporarily_unavailable` is answered, with no claims, when a store the answer needs
+        (token revocation, the account's data, the app's identity mapping) is missing or cannot
+        answer. An app registered for a pairwise sub or an encrypted UserInfo response is refused
+        with 400 `invalid_client_metadata` (`pairwise_subject_unavailable`,
+        `token_encryption_unavailable`), because this runtime does not mount them.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+    post:
+      operationId: postAwsUserinfo
+      tags: [UserInfo endpoint]
+      summary: Read the claims of the person an access token was issued for (POST)
+      description: >-
+        The same answers as the GET form. With no Authorization header, the access token is the
+        `access_token` field of an `application/x-www-form-urlencoded` body.
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                access_token:
+                  type: string
+              additionalProperties: false
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/UntrustedIngress'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /authorize:
+    get:
+      operationId: getAwsAuthorize
+      tags: [Authorization code sign-in]
+      summary: Start an authorization code sign-in
+      description: >-
+        Served on the issuer host only (GET, and POST with a form), under the same conditions
+        as the other tenant routes. Only the authorization code flow is served: response_type
+        code, response_mode query or form_post, a request object by value. A request that asks
+        for what this runtime does not mount is answered 400 before anything is stored:
+        request_uri (PAR or https) invalid_request_uri, an encrypted request object
+        invalid_request_object, another response type unsupported_response_type, another
+        response mode, prompt=create or the claims parameter invalid_request,
+        authorization_details invalid_authorization_details; the same applies to these
+        parameters inside a request object. An app registered for a pairwise sub or encrypted
+        responses is refused with unauthorized_client. Every other answer (the redirect to the
+        login UI, the redirect with the code, the consent screen) is the one the Auth API
+        describes. 503 temporarily_unavailable is answered when a store the request needs
+        (keys, codes, sessions, the account's state) is missing or cannot answer.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+    post:
+      operationId: postAwsAuthorize
+      tags: [Authorization code sign-in]
+      summary: Start an authorization code sign-in (form POST)
+      description: >-
+        Served on the issuer host only (GET, and POST with a form), under the same conditions
+        as the other tenant routes. Only the authorization code flow is served: response_type
+        code, response_mode query or form_post, a request object by value. A request that asks
+        for what this runtime does not mount is answered 400 before anything is stored:
+        request_uri (PAR or https) invalid_request_uri, an encrypted request object
+        invalid_request_object, another response type unsupported_response_type, another
+        response mode, prompt=create or the claims parameter invalid_request,
+        authorization_details invalid_authorization_details; the same applies to these
+        parameters inside a request object. An app registered for a pairwise sub or encrypted
+        responses is refused with unauthorized_client. Every other answer (the redirect to the
+        login UI, the redirect with the code, the consent screen) is the one the Auth API
+        describes. 503 temporarily_unavailable is answered when a store the request needs
+        (keys, codes, sessions, the account's state) is missing or cannot answer.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /auth/consent:
+    get:
+      operationId: getAwsConsent
+      tags: [Authorization code sign-in]
+      summary: Read the consent screen of a pending authorization
+      description: >-
+        Served on the issuer host and a separate login host. The consent screen's read (GET)
+        and answer (POST), as the Auth API describes them. A POST is checked against the
+        browser's own origin as the CloudFront ingress presents it: only the tenant's login UI
+        origin is accepted. 503 temporarily_unavailable is answered, with nothing recorded and
+        the approval kept, when the tenant's consent records, the information to release or
+        the key that hashes the client address cannot be read.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+    post:
+      operationId: postAwsConsent
+      tags: [Authorization code sign-in]
+      summary: Answer the consent screen of a pending authorization
+      description: >-
+        Served on the issuer host and a separate login host. The consent screen's read (GET)
+        and answer (POST), as the Auth API describes them. A POST is checked against the
+        browser's own origin as the CloudFront ingress presents it: only the tenant's login UI
+        origin is accepted. 503 temporarily_unavailable is answered, with nothing recorded and
+        the approval kept, when the tenant's consent records, the information to release or
+        the key that hashes the client address cannot be read.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /auth/login-challenge:
+    get:
+      operationId: getAwsLoginChallenge
+      tags: [Authorization code sign-in]
+      summary: Read the pending authorization the login UI shows
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/sessions/status:
+    get:
+      operationId: getAwsSessionStatus
+      tags: [Authorization code sign-in]
+      summary: Read whether the browser is signed in
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/login/interactions/start:
+    post:
+      operationId: postAwsLoginInteractionStart
+      tags: [Authorization code sign-in]
+      summary: Start the sign-in Flow of a pending authorization
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/login/interactions/{interaction_id}/submit:
+    post:
+      operationId: postAwsLoginInteractionSubmit
+      tags: [Authorization code sign-in]
+      summary: Submit a step of the sign-in Flow
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._~-]+$'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/login/interactions/{interaction_id}/back:
+    post:
+      operationId: postAwsLoginInteractionBack
+      tags: [Authorization code sign-in]
+      summary: Return to the previous step of the sign-in Flow
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._~-]+$'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/login/interactions/{interaction_id}/cancel:
+    post:
+      operationId: postAwsLoginInteractionCancel
+      tags: [Authorization code sign-in]
+      summary: Cancel the sign-in Flow
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._~-]+$'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/login/interactions/{interaction_id}/authenticate:
+    post:
+      operationId: postAwsLoginInteractionAuthenticate
+      tags: [Authorization code sign-in]
+      summary: Authenticate within the sign-in Flow
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      parameters:
+        - name: interaction_id
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[A-Za-z0-9._~-]+$'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/direct/passkey/login/start:
+    post:
+      operationId: postAwsPasskeyLoginStart
+      tags: [Authorization code sign-in]
+      summary: Start a passkey sign-in
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/direct/passkey/login/finish:
+    post:
+      operationId: postAwsPasskeyLoginFinish
+      tags: [Authorization code sign-in]
+      summary: Finish a passkey sign-in
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/direct/session:
+    post:
+      operationId: postAwsDirectSession
+      tags: [Authorization code sign-in]
+      summary: Turn a finished sign-in into the browser session
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route; other methods return 404 and the CORS preflight is
+        answered. A browser POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: only the tenant's login UI origin (or the origin of a registered
+        app, where the Auth API allows one) is accepted, and a missing or other origin is
+        refused with 403 before the handler runs.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '401':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/SharedPublicRead'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /api/v1/auth/direct/logout:
+    post:
+      operationId: postAwsDirectLogout
+      tags: [Authorization code sign-in]
+      summary: End the browser session of a Direct Auth sign-in
+      description: >-
+        Served where /api/auth/authentication-methods is (the issuer host, and a separate
+        login host), under the same conditions. The request and answers are the ones the Auth
+        API describes for this route, except that revoke_tokens=true is refused with 400
+        invalid_request refresh_token_revocation_unavailable, with the session kept, because
+        this runtime issues no refresh tokens. Other methods return 404 and the CORS preflight
+        is answered. A browser POST is checked against the browser's own origin as the
+        CloudFront ingress presents it: only the tenant's login UI origin (or the origin of a
+        registered app, where the Auth API allows one) is accepted, and a missing or other
+        origin is refused with 403 before the handler runs.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+  /logout:
+    get:
+      operationId: getAwsLogout
+      tags: [Authorization code sign-in]
+      summary: Show the logout confirmation page
+      description: >-
+        Served on the issuer host and a separate login host when the tenant's surface mounts
+        the end_session endpoint (404 otherwise). GET only shows the logout confirmation page;
+        the logout itself is the POST that page sends with its confirmation token, as the Auth
+        API describes. A POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: the tenant's login UI origin, the issuer origin (the confirmation
+        page) or the origin of a registered app is accepted, a missing or other origin is
+        refused with 403 before the handler runs. An id_token_hint is verified with the
+        tenant's signing keys; its sid is resolved to the session it was issued in. The
+        sessions found are ended and their app records removed. Back-channel, front-channel and
+        webhook logout are not sent on this runtime: an app registered for them is signed out
+        here only, and the logout is recorded as not sent. post_logout_redirect_uri is
+        validated as the Auth API describes; without one the browser is sent to the login
+        UI's signed-out page. 503 temporarily_unavailable is answered, with no session ended,
+        when the signing keys, the sid alias (oidc_sid_alias_unavailable) or a session's app
+        records (logout_targets_unavailable, session_client_store_unavailable) cannot be read.
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '302':
+          description: Redirect to the app's post-logout URI or the login UI.
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/SharedPublicRead'
+        '503':
+          $ref: '#/components/responses/SharedPublicRead'
+    post:
+      operationId: postAwsLogout
+      tags: [Authorization code sign-in]
+      summary: Sign the browser out (RP-initiated logout)
+      description: >-
+        Served on the issuer host and a separate login host when the tenant's surface mounts
+        the end_session endpoint (404 otherwise). GET only shows the logout confirmation page;
+        the logout itself is the POST that page sends with its confirmation token, as the Auth
+        API describes. A POST is checked against the browser's own origin as the CloudFront
+        ingress presents it: the tenant's login UI origin, the issuer origin (the confirmation
+        page) or the origin of a registered app is accepted, a missing or other origin is
+        refused with 403 before the handler runs. An id_token_hint is verified with the
+        tenant's signing keys; its sid is resolved to the session it was issued in. The
+        sessions found are ended and their app records removed. Back-channel, front-channel and
+        webhook logout are not sent on this runtime: an app registered for them is signed out
+        here only, and the logout is recorded as not sent. post_logout_redirect_uri is
+        validated as the Auth API describes; without one the browser is sent to the login
+        UI's signed-out page. 503 temporarily_unavailable is answered, with no session ended,
+        when the signing keys, the sid alias (oidc_sid_alias_unavailable) or a session's app
+        records (logout_targets_unavailable, session_client_store_unavailable) cannot be read.
+      requestBody:
+        required: false
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          $ref: '#/components/responses/SharedPublicRead'
+        '302':
+          description: Redirect to the app's post-logout URI or the login UI.
+        '400':
+          $ref: '#/components/responses/SharedPublicRead'
+        '403':
+          $ref: '#/components/responses/EnrolmentOriginRefused'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/SharedPublicRead'
         '503':

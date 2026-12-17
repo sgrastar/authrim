@@ -48,6 +48,7 @@ import {
   ensureDatabaseAdapter,
 } from '@authrim/ar-lib-core';
 import { getRequestIssuer } from './issuer';
+import { browserCsrfProtection } from './browser-csrf';
 
 // Import handlers
 import { authorizeHandler } from './authorize';
@@ -703,19 +704,12 @@ app.use(
   })
 );
 app.use('/api/auth/email-codes/verify', authRequestDiagnosticCheckpoint('auth_csrf'));
-app.use(
-  '/api/sessions/*',
-  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
-);
-app.use(
-  '/api/v1/auth/direct/*',
-  csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })
-);
+app.use('/api/sessions/*', browserCsrfProtection({ additionalOrigin: registeredRpOrigin }));
+app.use('/api/v1/auth/direct/*', browserCsrfProtection({ additionalOrigin: registeredRpOrigin }));
 app.use('/api/v1/login/interactions/*', flowAuthenticationMiddleware);
+const interactionCsrf = browserCsrfProtection({ additionalOrigin: registeredRpOrigin });
 app.use('/api/v1/login/interactions/*', async (c, next) =>
-  c.get(FLOW_SESSION_CONTEXT)
-    ? next()
-    : csrfProtectionMiddleware({ isAdditionalAllowedOrigin: registeredRpOrigin })(c, next)
+  c.get(FLOW_SESSION_CONTEXT) ? next() : interactionCsrf(c, next)
 );
 app.use('/api/v1/login/interactions/start', authRequestDiagnosticCheckpoint('auth_csrf'));
 // A lite tenant's Flow interactions and their email verification challenges are written before
@@ -728,7 +722,19 @@ app.use(
   '/api/v1/login/interactions/:interaction_id/email-verification/challenge',
   liteTenantBudget('liteFlowEmailChallenge', { perIpPerMinute: 30, perTenantPerMinute: 3000 })
 );
-app.use('/auth/consent', csrfProtectionMiddleware());
+app.use('/auth/consent', browserCsrfProtection());
+// RP-initiated logout: its POST is either an app's own form (which only shows the confirmation
+// page) or the confirmation page posting back with its double-submit token. Behind the AWS ingress
+// the browser's origin is checked as well: the login UI's, the issuer's (the confirmation page) or
+// a registered app's. Elsewhere nothing is added to the confirmation token it has always relied on.
+app.use(
+  '/logout',
+  browserCsrfProtection({
+    additionalOrigin: registeredRpOrigin,
+    issuerOrigin: true,
+    ingressOnly: true,
+  })
+);
 app.use('/api/flow/*', csrfProtectionMiddleware());
 app.use('/api/v1/invitations/email-verification/*', csrfProtectionMiddleware());
 

@@ -34,6 +34,8 @@ export type Rows = {
   session?: Record<string, unknown> | null;
   context?: Record<string, unknown>;
   headers?: Record<string, string>;
+  /** Bindings added to the request's env. */
+  env?: Parameters<typeof createContext>[0]['env'];
 };
 
 export async function signedInteraction(): Promise<Signed> {
@@ -122,6 +124,7 @@ export async function submit(signed: Signed, rows: Rows, body: Record<string, un
   const response = await loginRuntimeInteractionSubmitHandler(
     createContext({
       params: { interaction_id: 'interaction_1' },
+      ...(rows.env ? { env: rows.env } : {}),
       headers: {
         ...(rows.session ? { Cookie: 'authrim_session=sess_runtime_1' } : {}),
         ...rows.headers,

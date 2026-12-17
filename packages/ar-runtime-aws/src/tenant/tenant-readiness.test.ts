@@ -17,6 +17,7 @@ import {
 } from '../__tests__/fresh-tenant-fixture';
 import { createKeyStateStore } from '../keys/key-state-store';
 import { createKmsProbe } from '../keys/kms-probe';
+import { tenantSignInSecretRefs } from '../keys/tenant-secrets';
 import {
   assertAwsFreshTenantReady,
   createAwsTenantReadiness,
@@ -43,6 +44,8 @@ function input(overrides: Partial<AwsTenantReadinessInput> = {}): AwsTenantReadi
     piiEndUserDb: databases.piiEndUser,
     coreEndUserPublicationDb: databases.coreEndUserPublication,
     lookupEndUserPublicationDb: databases.lookupEndUserPublication,
+    identityMappingReaderDb: databases.identityMappingReader,
+    identityMappingReviewWriterDb: databases.identityMappingReviewWriter,
     loginUiOrigin: LOGIN,
     assertStateReady: fixture.assertStateReady,
     kmsProbe: createKmsProbe({
@@ -106,7 +109,87 @@ describe('tenant readiness', () => {
       piiEndUser: databases.piiEndUser,
       coreEndUserPublication: databases.coreEndUserPublication,
       lookupEndUserPublication: databases.lookupEndUserPublication,
+      identityMappingReader: databases.identityMappingReader,
+      identityMappingReviewWriter: databases.identityMappingReviewWriter,
     });
+  });
+
+  it.each([
+    'aws_end_user_grants_identity_mapping_reader_invalid',
+    'aws_end_user_grants_identity_mapping_review_writer_invalid',
+  ])('names an identity mapping role whose grants are invalid: %s', async (code) => {
+    const grants = vi.fn(async () => {
+      throw new Error(code);
+    });
+    expect(await codeOf(assertAwsFreshTenantReady(input({ assertGrantsReady: grants })))).toBe(
+      code
+    );
+  });
+
+  it('requires every port sign-in runs through', async () => {
+    const env = fixture.runtime.env as unknown as Record<string, unknown>;
+    const auth = env.AUTH_RUNTIME_PORTS as Record<string, unknown>;
+    for (const broken of [
+      { ...env, IDENTITY_MAPPING_READ_PORTS: undefined },
+      { ...env, IDENTITY_MAPPING_REVIEW_WRITE_PORTS: undefined },
+      { ...env, NAMED_PROFILE_READ_PORTS: undefined },
+      { ...env, AUTH_RUNTIME_PORTS: { ...auth, tokenRevocation: undefined } },
+      { ...env, AUTH_RUNTIME_PORTS: { ...auth, sessionClients: undefined } },
+      { ...env, AUTH_RUNTIME_PORTS: { ...auth, authorizationCodes: undefined } },
+    ])
+      expect(
+        await codeOf(assertAwsFreshTenantReady(input({ env: broken as unknown as Env })))
+      ).toBe('aws_tenant_runtime_ports_unavailable');
+  });
+
+  it('refuses to build a tenant runtime over state stores without the PostgreSQL stores', () => {
+    const stores = fixture.stateStores as unknown as Record<string, unknown>;
+    for (const missing of ['tokenRevocation', 'sessionClients'])
+      expect(() =>
+        freshTenantRuntime(databases, {
+          stateStores: { ...stores, [missing]: undefined } as never,
+        })
+      ).toThrow('aws_fresh_tenant_auth_stores_unavailable');
+  });
+
+  it('requires every sign-in secret of the tenant key state', async () => {
+    const env = fixture.runtime.env;
+    const keys = env.KEY_RUNTIME_PORTS;
+    if (!keys) throw new Error('key_ports_missing');
+    for (const secretRef of tenantSignInSecretRefs(TENANT)) {
+      const missing = {
+        ...env,
+        KEY_RUNTIME_PORTS: {
+          ...keys,
+          getSecret: (request: { tenantId: string; secretRef: string }) =>
+            request.secretRef === secretRef ? Promise.resolve(null) : keys.getSecret(request),
+        },
+      } as unknown as Env;
+      expect(await codeOf(assertAwsFreshTenantReady(input({ env: missing }))), secretRef).toBe(
+        'aws_tenant_sign_in_secret_unavailable'
+      );
+    }
+  });
+
+  it('requires a mapping an app selects to resolve', async () => {
+    // An app naming a Mapping Set that does not exist.
+    const core = databases.coreEndUser;
+    const withApp = new Proxy(core, {
+      get(target, key, receiver) {
+        if (key === 'query')
+          return (sql: string, params?: unknown[]) =>
+            sql.includes('FROM oauth_clients WHERE tenant_id = ? ORDER BY client_id')
+              ? Promise.resolve([
+                  { client_id: 'app-1', identity_mapping: '{"fieldMappingSetId":"set-missing"}' },
+                ])
+              : target.query(sql, params);
+        const value: unknown = Reflect.get(target, key, receiver);
+        return typeof value === 'function' ? (value.bind(target) as unknown) : value;
+      },
+    });
+    expect(await codeOf(assertAwsFreshTenantReady(input({ coreEndUserDb: withApp })))).toBe(
+      'aws_tenant_identity_mapping_dependency_unavailable'
+    );
   });
 
   it.each([
@@ -144,10 +227,18 @@ describe('tenant readiness', () => {
   });
 
   it('checks the state schema', async () => {
-    const state = vi.fn(async () => {
-      throw new Error('aws_runtime_schema_incomplete');
+    for (const code of ['aws_runtime_schema_incomplete', 'aws_runtime_schema_legacy_function']) {
+      const state = vi.fn(async () => {
+        throw new Error(code);
+      });
+      expect(await codeOf(assertAwsFreshTenantReady(input({ assertStateReady: state })))).toBe(
+        code
+      );
+    }
+    const other = vi.fn(async () => {
+      throw new Error('connection refused');
     });
-    expect(await codeOf(assertAwsFreshTenantReady(input({ assertStateReady: state })))).toBe(
+    expect(await codeOf(assertAwsFreshTenantReady(input({ assertStateReady: other })))).toBe(
       'aws_runtime_schema_incomplete'
     );
   });

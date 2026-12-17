@@ -272,6 +272,11 @@ export class DestinationProfileReleaseValidationError extends Error {
   }
 }
 
+function requiredAdminAdapter(adapter: DatabaseAdapter | undefined): DatabaseAdapter {
+  if (!adapter) throw new Error('DB_ADMIN is not configured');
+  return adapter;
+}
+
 export async function loadDestinationProfileConsentDescriptor(
   adminAdapter: DatabaseAdapter,
   tenantId: string,
@@ -308,9 +313,16 @@ export async function loadDestinationProfileConsentDescriptor(
   };
 }
 
+/** Reads a Destination Profile, by the tenant it is for (its own or the platform's). */
+export interface DestinationProfileReader {
+  load(tenantId: string, profileId: string): Promise<DestinationProfileConsentDescriptor | null>;
+}
+
 export async function filterOidcClaimsByDestinationConsent(input: {
   coreAdapter: DatabaseAdapter;
-  adminAdapter: DatabaseAdapter;
+  /** Where the profile is read: the Admin database, or a reader in its place. One is required. */
+  adminAdapter?: DatabaseAdapter;
+  profileReader?: DestinationProfileReader;
   tenantId: string;
   subjectId: string;
   clientId: string;
@@ -360,11 +372,13 @@ export async function filterOidcClaimsByDestinationConsent(input: {
    */
   serverComputedPending?: boolean;
 }): Promise<Record<string, unknown>> {
-  const descriptor = await loadDestinationProfileConsentDescriptor(
-    input.adminAdapter,
-    input.tenantId,
-    input.profileId
-  );
+  const descriptor = input.profileReader
+    ? await input.profileReader.load(input.tenantId, input.profileId)
+    : await loadDestinationProfileConsentDescriptor(
+        requiredAdminAdapter(input.adminAdapter),
+        input.tenantId,
+        input.profileId
+      );
   if (!descriptor) {
     throw new DestinationProfileReleaseValidationError(
       'OIDC destination profile is unavailable',
