@@ -66,8 +66,8 @@ describe('registry', () => {
     ]);
   });
 
-  it('keeps the constant off, so nothing here depends on a test switch in production', () => {
-    expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(false);
+  it('has the constant on: both wallet grants are enabled in production', () => {
+    expect(END_USER_HAIP_ISSUANCE_AVAILABLE).toBe(true);
   });
 
   it('enables the administrator grant always and the identity grant only when available', () => {
